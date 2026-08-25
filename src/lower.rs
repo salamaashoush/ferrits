@@ -122,7 +122,7 @@ const PRELUDE: &str = r#"; `undefined` is the null pointer; `null` is this singl
 ; compare unequal exactly as they do in JavaScript.
 @ts.null = internal unnamed_addr global i8 0
 
-%TsString = type { i64, ptr, ptr, ptr, i64 }
+%TsString = type { i32, i32, i64, ptr, ptr, ptr, i64 }
 %TsClosure = type { ptr, ptr }
 %TsArray = type { i64, i64, i64, ptr }
 
@@ -452,7 +452,9 @@ impl<'a> Lower<'a> {
         );
         let _ = writeln!(
             self.globals_ir,
-            "@.str.{n} = private unnamed_addr constant %TsString {{ i64 {}, ptr @.sdata.{n}, ptr null, ptr null, i64 {} }}",
+            // rc 0 marks the literal persistent: it lives in read-only memory,
+            // so refcounting has to leave it alone rather than fault on it.
+            "@.str.{n} = private unnamed_addr constant %TsString {{ i32 0, i32 0, i64 {}, ptr @.sdata.{n}, ptr null, ptr null, i64 {} }}",
             bytes.len(),
             s.encode_utf16().count()
         );

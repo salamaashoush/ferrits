@@ -25,11 +25,27 @@
 // with flat strings because every step copies the whole prefix; a rope makes
 // each concatenation O(1) and pays the copy once, when the bytes are actually
 // needed. This is what V8's ConsString and JSC's rope strings do.
+// Every heap object starts with a reference count using Lean 4's encoding:
+// positive is a thread-local count updated without atomics, negative is a
+// count shared across threads and updated atomically, and zero means the
+// object is persistent and refcounting skips it entirely. String literals are
+// emitted as LLVM constants in read-only memory and must be zero, because a
+// write to one would fault.
+#define TS_RC_PERSISTENT 0
+
+// Which of a TsString's pointer fields are live. A view borrows another
+// string's buffer instead of copying it, which is what makes split() cheap,
+// and it has to keep that string alive: `left` is unused for a view, so the
+// owner goes there rather than costing another word.
+enum { TS_STR_FLAT = 0, TS_STR_VIEW = 1, TS_STR_ROPE = 2 };
+
 typedef struct TsString {
+  int32_t rc;
+  int32_t kind;
   int64_t len;  // bytes
   const char *data;
-  struct TsString *left;
-  struct TsString *right;
+  struct TsString *left;   // ROPE: left child.  VIEW: the string owning `data`.
+  struct TsString *right;  // ROPE: right child.
   // JavaScript indexes strings by UTF-16 code unit, not by byte. For ASCII
   // the two coincide and `u16len == len`, which is the fast path every
   // indexing operation checks first.
@@ -186,6 +202,8 @@ void *ts_alloc(int64_t size) {
 
 static TsString *str_alloc(char *data, int64_t len) {
   TsString *s = bump_k(sizeof(TsString), TS_K_STR_HDR);
+  s->rc = 1;
+  s->kind = TS_STR_FLAT;
   s->len = len;
   s->data = data;
   s->left = NULL;
@@ -249,11 +267,12 @@ static void rope_copy(TsString *s, char **out) {
 
 const char *ts_str_flatten(TsString *s) {
   if (s->data) return s->data;
-  char *buf = bump((size_t)s->len + 1);
+  char *buf = bump_k((size_t)s->len + 1, TS_K_STR_DATA);
   char *out = buf;
   rope_copy(s, &out);
   *out = 0;
   s->data = buf;
+  s->kind = TS_STR_FLAT;
   s->left = NULL;
   s->right = NULL;
   return buf;
@@ -276,6 +295,7 @@ TsString *ts_str_concat(TsString *a, TsString *b) {
   TsString *s = bump(sizeof(TsString));
   s->len = n;
   s->data = NULL;
+  s->kind = TS_STR_ROPE;
   s->left = a;
   s->right = b;
   s->u16len = a->u16len + b->u16len;
@@ -535,9 +555,11 @@ static TsString *str_sub(TsString *s, int64_t from, int64_t to) {
   const char *base = ts_str_flatten(s);
   int64_t n = to - from;
   TsString *v = bump_k(sizeof(TsString), TS_K_STR_HDR);
+  v->rc = 1;
+  v->kind = TS_STR_VIEW;
   v->len = n;
   v->data = base + from;
-  v->left = NULL;
+  v->left = s;  // the owner of `data`, kept alive for as long as the view is
   v->right = NULL;
   // An all-ASCII parent has all-ASCII slices, so the scan is skipped.
   v->u16len = (s->u16len == s->len) ? n : u16_len_of(base + from, n);
