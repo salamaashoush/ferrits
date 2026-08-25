@@ -369,9 +369,12 @@ fn build_via_mir(
     module_name: &str,
 ) -> Result<String, infer::Error> {
     let mut b = build::Builder::new(analysis, semantic);
+    b.declare_globals(program);
     let mut bodies = b.build_functions(program)?;
     bodies.extend(b.build_classes(program)?);
     bodies.push(b.build_main(program)?);
+    // Lambdas are lifted out of the expressions that made them.
+    bodies.extend(std::mem::take(&mut b.extra));
     for body in &bodies {
         if let Err(problems) = verify::verify(body) {
             for p in &problems {
@@ -382,6 +385,8 @@ fn build_via_mir(
     }
     let strings = b.strings.clone();
     let mut e = emit::Emitter::new(analysis, &strings);
+    e.envs = std::mem::take(&mut b.envs);
+    e.globals_of(&b.global_defs());
     Ok(e.module(&bodies, module_name))
 }
 

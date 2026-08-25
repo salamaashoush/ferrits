@@ -48,6 +48,9 @@ pub struct Body {
     pub is_async: bool,
     /// Set for a method; `this` is then `locals[0]`.
     pub self_class: Option<String>,
+    /// Set for a lifted lambda: the environment is `locals[0]` and holds the
+    /// captured variables in the layout named here.
+    pub env_shape: Option<u32>,
     /// The module's top level. It becomes C's `main`, so it takes argc and
     /// argv, hands them to the runtime, drains the event loop before it
     /// returns, and returns a status rather than nothing.
@@ -66,6 +69,7 @@ impl Body {
             ret,
             is_async: false,
             self_class: None,
+            env_shape: None,
             is_entry: false,
         }
     }
@@ -225,6 +229,8 @@ pub enum FieldOwner {
     Class(String),
     Shape(u32),
     Tuple(u32),
+    /// A closure's captured environment, by layout index.
+    Env(u32),
 }
 
 /// A value read, and whether reading it transferred ownership.

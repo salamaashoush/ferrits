@@ -28,6 +28,10 @@ pub struct Emitter<'a> {
     globals: String,
     /// Intrinsic declarations, deduplicated.
     intrinsics: BTreeSet<String>,
+    /// Captured-environment layouts, in the order the builder assigned them.
+    pub envs: Vec<Vec<&'static str>>,
+    /// The LLVM type held in each module global.
+    global_ll: std::collections::HashMap<String, &'static str>,
 }
 
 /// LLVM name for a local's slot.
@@ -50,6 +54,18 @@ impl<'a> Emitter<'a> {
             used_rt: BTreeSet::new(),
             globals: String::new(),
             intrinsics: BTreeSet::new(),
+            envs: Vec::new(),
+            global_ll: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Define the module's globals. A pointer starts null and a number starts
+    /// zero, which is what a binding reads before main assigns it.
+    pub fn globals_of(&mut self, defs: &[(String, &'static str)]) {
+        for (name, ll) in defs {
+            let init = if *ll == "double" { "0.0" } else { "zeroinitializer" };
+            let _ = writeln!(self.globals, "@{name} = internal global {ll} {init}");
+            self.global_ll.insert(name.clone(), ll);
         }
     }
 
@@ -101,6 +117,10 @@ impl<'a> Emitter<'a> {
         }
         for (layout, tys) in tuple_layouts(self.a) {
             let _ = writeln!(m, "%T.{layout} = type {{ {} }}", tys.join(", "));
+        }
+        for (i, fields) in self.envs.iter().enumerate() {
+            let f = if fields.is_empty() { "i8".to_string() } else { fields.join(", ") };
+            let _ = writeln!(m, "%Env.{i} = type {{ {f} }}");
         }
         for name in &self.a.class_order {
             let c = &self.a.classes[name];
@@ -155,13 +175,36 @@ impl<'a> Emitter<'a> {
 
         let params: Vec<String> = if b.is_entry {
             vec!["i32 %argc".into(), "ptr %argvp".into()]
+        } else if b.env_shape.is_some() {
+            b.params
+                .iter()
+                .map(|&p| {
+                    let d = &b.locals[p as usize];
+                    // The closure ABI is uniform: environment first, then every
+                    // number as a double.
+                    let ll = if p == 0 {
+                        "ptr"
+                    } else if d.ty.is_num() {
+                        "double"
+                    } else {
+                        d.ty.ll_repr(b.repr_of(p))
+                    };
+                    format!("{ll} %arg{p}")
+                })
+                .collect()
         } else {
             b.params
                 .iter()
                 .map(|&p| format!("{} %arg{p}", b.locals[p as usize].ty.ll_repr(b.repr_of(p))))
                 .collect()
         };
-        let ret_ll = if b.is_entry { "i32" } else { b.ret.0.ll_repr(b.ret.1) };
+        let ret_ll = if b.is_entry {
+            "i32"
+        } else if b.env_shape.is_some() && b.ret.0.is_num() {
+            "double"
+        } else {
+            b.ret.0.ll_repr(b.ret.1)
+        };
 
         // Allocas go in their own entry block so every one dominates every
         // use, which is what mem2reg requires.
@@ -174,8 +217,28 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(entry, "  {} = alloca {ll}", slot(i as LocalId));
         }
         for &p in &b.params {
-            let ll = b.locals[p as usize].ty.ll_repr(b.repr_of(p));
-            let _ = writeln!(entry, "  store {ll} %arg{p}, ptr {}", slot(p));
+            let d = &b.locals[p as usize];
+            let held = if d.boxed { "ptr" } else { d.ty.ll_repr(b.repr_of(p)) };
+            let given = if b.env_shape.is_some() {
+                if p == 0 {
+                    "ptr"
+                } else if d.ty.is_num() {
+                    "double"
+                } else {
+                    held
+                }
+            } else {
+                held
+            };
+            if given == held {
+                let _ = writeln!(entry, "  store {held} %arg{p}, ptr {}", slot(p));
+            } else {
+                // The uniform closure ABI hands over a double where the body
+                // holds an integer.
+                let cvt = format!("%p{p}");
+                let _ = writeln!(entry, "  {cvt} = fptosi double %arg{p} to i64");
+                let _ = writeln!(entry, "  store {held} {cvt}, ptr {}", slot(p));
+            }
         }
         if b.is_entry {
             // process.argv reads what was passed here, so the runtime has to
@@ -253,7 +316,12 @@ impl<'a> Emitter<'a> {
             Place::Cell(l) => b.locals[*l as usize].ty.ll_repr(b.repr_of(*l)).into(),
             Place::Field { owner, index, .. } => self.field_ll(owner, *index),
             Place::Index { base, .. } => self.elem_ll(b, *base).into(),
-            Place::Global(_) => "ptr".into(),
+            Place::Global(g) => self
+                .global_ll
+                .get(g.as_str())
+                .copied()
+                .unwrap_or("ptr")
+                .into(),
         }
     }
 
@@ -340,6 +408,7 @@ impl<'a> Emitter<'a> {
             FieldOwner::Class(c) => format!("%C.{c}"),
             FieldOwner::Shape(i) => format!("%S.{i}"),
             FieldOwner::Tuple(i) => format!("%T.{i}"),
+            FieldOwner::Env(i) => format!("%Env.{i}"),
         }
     }
 
@@ -395,6 +464,32 @@ impl<'a> Emitter<'a> {
                 self.array(b, elem, *elem_repr, items)
             }
             RValue::New { class, args, on_stack } => self.new_object(b, class, args, *on_stack),
+            RValue::Closure { func, env, env_shape } => {
+                self.rt_used("ts_alloc");
+                let envp = self.t();
+                let n = env.len().max(1) * 8;
+                self.line(format!("{envp} = call ptr @ts_alloc(i64 {n})"));
+                for (i, e) in env.iter().enumerate() {
+                    let (v, ll) = self.operand(b, e);
+                    let want = self.field_ll(&FieldOwner::Env(*env_shape), i as u32);
+                    let v = self.coerce(&v, &ll, &want);
+                    let p = self.t();
+                    self.line(format!(
+                        "{p} = getelementptr inbounds %Env.{env_shape}, ptr {envp}, i32 0, i32 {i}"
+                    ));
+                    self.line(format!("store {want} {v}, ptr {p}"));
+                }
+                let clo = self.t();
+                self.line(format!("{clo} = call ptr @ts_alloc(i64 16)"));
+                let sym = func.trim_start_matches('@');
+                self.line(format!("store ptr @{sym}, ptr {clo}"));
+                let pe = self.t();
+                self.line(format!(
+                    "{pe} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 1"
+                ));
+                self.line(format!("store ptr {envp}, ptr {pe}"));
+                (clo, "ptr".into())
+            }
             RValue::Object { shape, fields } => {
                 let size = self.a.shapes.get(*shape as usize).map(|s| s.size).unwrap_or(8);
                 self.rt_used("ts_alloc");
@@ -472,9 +567,10 @@ impl<'a> Emitter<'a> {
                 (t, ll.into())
             }
             Place::Global(g) => {
+                let ll = self.global_ll.get(g.as_str()).copied().unwrap_or("ptr");
                 let t = self.t();
-                self.line(format!("{t} = load ptr, ptr @{g}"));
-                (t, "ptr".into())
+                self.line(format!("{t} = load {ll}, ptr @{g}"));
+                (t, ll.into())
             }
         }
     }
@@ -496,6 +592,15 @@ impl<'a> Emitter<'a> {
                 None => "ptr".into(),
             },
             FieldOwner::Tuple(_) => "ptr".into(),
+            // Every captured slot is held in the widest form, so a lambda's
+            // view of a capture does not depend on how the frame held it.
+            FieldOwner::Env(i) => self
+                .envs
+                .get(*i as usize)
+                .and_then(|fs: &Vec<&'static str>| fs.get(index as usize))
+                .copied()
+                .unwrap_or("ptr")
+                .into(),
         }
     }
 
@@ -738,6 +843,37 @@ impl<'a> Emitter<'a> {
                 self.line(format!("{t} = call {ret} @{name}({})", parts.join(", ")));
                 (t, (*ret).into())
             }
+            Callee::Closure(f) => {
+                let (clo, _) = self.operand(b, f);
+                let code = self.t();
+                self.line(format!("{code} = load ptr, ptr {clo}"));
+                let pe = self.t();
+                self.line(format!(
+                    "{pe} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 1"
+                ));
+                let env = self.t();
+                self.line(format!("{env} = load ptr, ptr {pe}"));
+                let mut parts = vec![format!("ptr {env}")];
+                for a in args {
+                    let (v, ll) = self.operand(b, a);
+                    // A closure's ABI passes every number as a double, so a
+                    // caller holding one as an integer widens at the boundary.
+                    let want = if ll == "i64" { "double" } else { &ll };
+                    let v = self.coerce(&v, &ll, want);
+                    parts.push(format!("{want} {v}"));
+                }
+                let ret_ll = want
+                    .as_ref()
+                    .map(|(t, _)| if t.is_num() { "double" } else { t.ll() })
+                    .unwrap_or("void");
+                if ret_ll == "void" {
+                    self.line(format!("call void {code}({})", parts.join(", ")));
+                    return (String::new(), "void".into());
+                }
+                let t = self.t();
+                self.line(format!("{t} = call {ret_ll} {code}({})", parts.join(", ")));
+                (t, ret_ll.into())
+            }
             other => unimplemented!("emit: call {other:?}"),
         }
     }
@@ -790,8 +926,14 @@ impl<'a> Emitter<'a> {
                 }
             }
             Term::Return(Some(o)) => {
-                let (v, _) = self.operand(b, o);
-                self.line(format!("ret {} {v}", b.ret.0.ll_repr(b.ret.1)));
+                let (v, ll) = self.operand(b, o);
+                let want = if b.env_shape.is_some() && b.ret.0.is_num() {
+                    "double"
+                } else {
+                    b.ret.0.ll_repr(b.ret.1)
+                };
+                let v = self.coerce(&v, &ll, want);
+                self.line(format!("ret {want} {v}"));
             }
             Term::Unreachable => self.line("unreachable"),
             Term::Switch { scrutinee, arms, default } => {

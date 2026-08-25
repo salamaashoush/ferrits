@@ -33,6 +33,23 @@ fn err<T>(span: Span, msg: impl Into<String>) -> R<T> {
     Err(Error { span, msg: msg.into() })
 }
 
+/// What a lambda's body is written as.
+enum LamBody<'x> {
+    Block(&'x FunctionBody<'x>),
+    Arrow(&'x ArrowFunctionExpression<'x>),
+}
+
+/// Builder state parked while a lifted body is built.
+struct SavedState {
+    body: Body,
+    cur: BlockId,
+    vars: HashMap<SymbolId, LocalId>,
+    loops: Vec<LoopTargets>,
+    labels: HashMap<String, LoopTargets>,
+    unwind: Vec<BlockId>,
+    this_local: Option<LocalId>,
+}
+
 /// Where `break` and `continue` go for one enclosing loop or switch.
 #[derive(Clone)]
 struct LoopTargets {
@@ -57,6 +74,13 @@ pub struct Builder<'a> {
     span: Span,
     /// The receiver of the method being built, which is its first local.
     this_local: Option<LocalId>,
+    /// Top-level bindings some function body reads, which live at module scope
+    /// rather than in main's frame.
+    globals: HashMap<SymbolId, (String, Ty, Repr)>,
+    /// Captured-environment layouts, one per lambda, in assignment order.
+    pub envs: Vec<Vec<&'static str>>,
+    /// Bodies lifted out of expressions, emitted alongside the rest.
+    pub extra: Vec<Body>,
     /// Innermost-last stack of blocks a throw unwinds to. Empty means the
     /// throw leaves the function.
     unwind: Vec<BlockId>,
@@ -84,6 +108,9 @@ impl<'a> Builder<'a> {
             strings: Vec::new(),
             string_index: HashMap::new(),
             used_rt: std::collections::BTreeSet::new(),
+            globals: HashMap::new(),
+            envs: Vec::new(),
+            extra: Vec::new(),
         }
     }
 
@@ -162,6 +189,37 @@ impl<'a> Builder<'a> {
     // ------------------------------------------------------------ bodies
 
     /// Build the module's top level as a body named `main`.
+    /// A top-level binding that no function reads can live in main's frame,
+    /// where it stays in a register. One that a function does read has to be a
+    /// module global, because the function has no other way to reach it.
+    pub fn declare_globals(&mut self, program: &'a Program<'a>) {
+        for stmt in &program.body {
+            let Statement::VariableDeclaration(decl) = stmt else { continue };
+            for d in &decl.declarations {
+                let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
+                let Some(sym) = self.sym_of(id) else { continue };
+                if !self.a.captured.contains(&sym) {
+                    continue;
+                }
+                let ty = self.a.var_ty.get(&sym).cloned().unwrap_or(Ty::Void);
+                let repr = self.a.var_repr.get(&sym).copied().unwrap_or(Repr::Int);
+                let name = format!("g.{}", sanitise(id.name.as_str()));
+                self.globals.insert(sym, (name, ty, repr));
+            }
+        }
+    }
+
+    /// Every module global, for the emitter to define.
+    pub fn global_defs(&self) -> Vec<(String, &'static str)> {
+        let mut out: Vec<(String, &'static str)> = self
+            .globals
+            .values()
+            .map(|(n, t, r)| (n.clone(), t.ll_repr(*r)))
+            .collect();
+        out.sort();
+        out
+    }
+
     pub fn build_main(&mut self, program: &'a Program<'a>) -> R<Body> {
         self.body = Body::new("main".into(), (Ty::Void, Repr::Int));
         self.body.is_entry = true;
@@ -526,6 +584,13 @@ impl<'a> Builder<'a> {
                 return err(d.span, "destructuring is not supported yet in the MIR builder");
             };
             let Some(sym) = self.sym_of(id) else { continue };
+            if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
+                if let Some(init) = &d.init {
+                    let (rv, _, _) = self.expr_as(init, &ty, repr)?;
+                    self.emit(StmtKind::Assign(Place::Global(name), rv));
+                }
+                continue;
+            }
             let ty = self.a.var_ty.get(&sym).cloned().unwrap_or(Ty::Void);
             let repr = self.a.var_repr.get(&sym).copied().unwrap_or(Repr::Int);
             let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
@@ -882,6 +947,13 @@ impl<'a> Builder<'a> {
             Expression::TemplateLiteral(t) => self.template(t),
             Expression::NewExpression(n) => self.new_expr(n),
             Expression::ObjectExpression(o) => self.object_lit(o),
+            Expression::ArrowFunctionExpression(f) => {
+                self.lambda(f.node_id(), &f.params, LamBody::Arrow(f), f.span)
+            }
+            Expression::FunctionExpression(f) => match &f.body {
+                Some(fb) => self.lambda(f.node_id(), &f.params, LamBody::Block(fb), f.span),
+                None => err(f.span, "a function expression needs a body"),
+            },
             Expression::ThisExpression(t) => match self.this_local {
                 Some(l) => {
                     let ty = self.body.ty_of(l).clone();
@@ -979,6 +1051,9 @@ impl<'a> Builder<'a> {
                 format!("`{}` is not supported yet in the MIR builder", id.name),
             );
         };
+        if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
+            return Ok((RValue::Load(Place::Global(name)), ty, repr));
+        }
         let Some(&l) = self.vars.get(&sym) else {
             return err(
                 id.span,
@@ -1344,6 +1419,26 @@ impl<'a> Builder<'a> {
         RValue::Use(Operand::Copy(Place::Local(dest)))
     }
 
+    /// A call through a closure value, which like a direct call can throw.
+    fn indirect_call(&mut self, f: Callee, args: Vec<Operand>, ty: Ty, repr: Repr) -> RValue {
+        match self.unwind_target() {
+            None => RValue::Call { func: f, args },
+            Some(unwind) => {
+                let dest = self.temp(ty.clone(), repr);
+                let next = self.fresh();
+                self.terminate(Term::Call {
+                    func: f,
+                    args,
+                    dest: Some(Place::Local(dest)),
+                    ret: next,
+                    unwind: Some(unwind),
+                });
+                self.start(next);
+                RValue::Use(Operand::Copy(Place::Local(dest)))
+            }
+        }
+    }
+
     /// A call to a function the program declared. These can throw, so inside a
     /// `try` they end their block.
     fn user_call(&mut self, ll: String, args: Vec<Operand>, ty: Ty, repr: Repr) -> RValue {
@@ -1427,6 +1522,17 @@ impl<'a> Builder<'a> {
             // A local of function type shadows a declaration of the same name,
             // and is called through its closure rather than directly.
             let shadowed = sym.is_some_and(|s| self.vars.contains_key(&s));
+            if shadowed {
+                let l = self.vars[&sym.unwrap()];
+                if matches!(self.body.ty_of(l).inner(), Ty::Fn(_)) {
+                    let Ty::Fn(f) = self.body.ty_of(l).inner().clone() else { unreachable!() };
+                    let args =
+                        self.args_as(c, &f.params, &vec![Repr::F64; f.params.len()])?;
+                    let callee = Callee::Closure(Operand::Copy(Place::Local(l)));
+                    let rv = self.indirect_call(callee, args, f.ret.clone(), Repr::F64);
+                    return Ok((rv, f.ret.clone(), Repr::F64));
+                }
+            }
             if !shadowed {
                 if let Some(sig) = self.a.fns.get(id.name.as_str()).cloned() {
                     let mut args = self.args_as(c, &sig.params, &sig.param_repr)?;
@@ -2225,6 +2331,203 @@ impl<'a> Builder<'a> {
     /// An object literal takes the layout `infer.rs` assigned it. Two literals
     /// with the same field list share a layout, which is what makes a
     /// structural type have a fixed offset at all.
+    /// An arrow function or function expression becomes a lifted body plus a
+    /// closure pair: the code pointer and an environment holding the free
+    /// variables. The body is built here and now, with the builder's state
+    /// saved around it, so a lambda inside a lambda works without a queue.
+    fn lambda(
+        &mut self,
+        node: NodeId,
+        params: &'a FormalParameters<'a>,
+        body: LamBody<'a>,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(lam) = self.a.lambdas.get(&node).cloned() else {
+            return err(span, "this function value is not supported yet in the MIR builder");
+        };
+
+        // The environment layout is one slot per capture, each held in the
+        // widest form so the lambda's view does not depend on the frame's.
+        let env_shape = self.envs.len() as u32;
+        self.envs.push(
+            lam.captures
+                .iter()
+                .map(|sym| {
+                    let ty = self.a.var_ty.get(sym).cloned().unwrap_or(Ty::Void);
+                    if self.a.boxed.contains(sym) {
+                        "ptr"
+                    } else if ty.is_num() {
+                        "double"
+                    } else {
+                        ty.ll_repr(Repr::F64)
+                    }
+                })
+                .collect(),
+        );
+
+        // Read each capture out of the enclosing frame before the state swap.
+        let mut env_values = Vec::new();
+        for sym in &lam.captures {
+            if let Some((name, ty, repr)) = self.globals.get(sym).cloned() {
+                let v = self.into_temp(RValue::Load(Place::Global(name)), ty.clone(), repr);
+                let widened = self.coerce(v, ty, repr, Repr::F64);
+                env_values.push(widened);
+                continue;
+            }
+            let Some(&l) = self.vars.get(sym) else {
+                return err(span, "a capture from an enclosing scope is not supported yet in the MIR builder");
+            };
+            let ty = self.body.ty_of(l).clone();
+            let repr = self.body.repr_of(l);
+            // A captured, assigned variable lives in a heap cell shared with
+            // the frame, so what travels is the cell and not a copy.
+            let o = if self.body.locals[l as usize].boxed {
+                Operand::Copy(Place::Local(l))
+            } else {
+                let v = Operand::Copy(Place::Local(l));
+                self.coerce(v, ty, repr, Repr::F64)
+            };
+            env_values.push(o);
+        }
+
+        let saved = self.swap_out();
+        let built = self.build_lambda_body(&lam, env_shape, params, body);
+        self.swap_in(saved);
+        let lifted = built?;
+        self.extra.push(lifted);
+
+        let ty = Ty::Fn(Box::new(crate::ty::FnTy {
+            params: lam.params.clone(),
+            ret: lam.ret.clone(),
+        }));
+        Ok((
+            RValue::Closure {
+                func: lam.ll_name.trim_start_matches('@').to_string(),
+                env: env_values,
+                env_shape,
+            },
+            ty,
+            Repr::F64,
+        ))
+    }
+
+    fn build_lambda_body(
+        &mut self,
+        lam: &crate::infer::Lambda,
+        env_shape: u32,
+        params: &'a FormalParameters<'a>,
+        body: LamBody<'a>,
+    ) -> R<Body> {
+        let name = lam.ll_name.trim_start_matches('@').to_string();
+        self.body = Body::new(name, (lam.ret.clone(), lam.ret_repr));
+        self.body.env_shape = Some(env_shape);
+
+        // The environment is an opaque pointer as far as the body is
+        // concerned; only the field reads know its layout.
+        let env = self.body.new_local(Ty::Undef, Repr::F64, Some("env".into()));
+        self.body.params.push(env);
+
+        for (i, p) in params.items.iter().enumerate() {
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else {
+                return err(p.span, "destructured parameters are not supported yet");
+            };
+            let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            let l = self.body.new_local(ty, repr, Some(id.name.to_string()));
+            self.body.params.push(l);
+            if let Some(sym) = self.sym_of(id) {
+                self.vars.insert(sym, l);
+            }
+        }
+
+        let entry = self.fresh();
+        self.start(entry);
+
+        // Captures are read out of the environment into ordinary locals, so
+        // the rest of the body does not have to know where they came from.
+        for (i, sym) in lam.captures.iter().enumerate() {
+            let ty = self.a.var_ty.get(sym).cloned().unwrap_or(Ty::Void);
+            let repr = self.a.var_repr.get(sym).copied().unwrap_or(Repr::F64);
+            let boxed = self.a.boxed.contains(sym);
+            let l = self.body.new_local(ty.clone(), repr, None);
+            self.body.locals[l as usize].boxed = boxed;
+            let read = RValue::Load(Place::Field {
+                base: env,
+                index: i as u32,
+                owner: FieldOwner::Env(env_shape),
+            });
+            let rv = if boxed {
+                read
+            } else {
+                let v = self.into_temp(read, Ty::Num, Repr::F64);
+                let (c, _, _) = self.convert(RValue::Use(v), Ty::Num, Repr::F64, &ty, repr);
+                if ty.is_num() { c } else { RValue::Load(Place::Field {
+                    base: env,
+                    index: i as u32,
+                    owner: FieldOwner::Env(env_shape),
+                }) }
+            };
+            self.emit(StmtKind::Assign(Place::Local(l), rv));
+            self.vars.insert(*sym, l);
+        }
+
+        match body {
+            LamBody::Block(fb) => {
+                for st in &fb.statements {
+                    self.stmt(st)?;
+                }
+                if lam.ret == Ty::Void {
+                    self.terminate(Term::Return(None));
+                } else {
+                    self.terminate(Term::Unreachable);
+                }
+            }
+            LamBody::Arrow(f) => match &f.body {
+                // `x => e` carries the expression directly; its value is the
+                // result.
+                ArrowFunctionBody::FunctionBody(fb) => {
+                    for st in &fb.statements {
+                        self.stmt(st)?;
+                    }
+                    if lam.ret == Ty::Void {
+                        self.terminate(Term::Return(None));
+                    } else {
+                        self.terminate(Term::Unreachable);
+                    }
+                }
+                body => {
+                    let e = body.as_expression().expect("an arrow body is a body or an expression");
+                    let (rv, t, r) = self.expr_as(e, &lam.ret.clone(), lam.ret_repr)?;
+                    let o = self.materialise(rv, t, r);
+                    self.terminate(Term::Return(Some(o)));
+                }
+            },
+        }
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    fn swap_out(&mut self) -> SavedState {
+        SavedState {
+            body: std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))),
+            cur: self.cur,
+            vars: std::mem::take(&mut self.vars),
+            loops: std::mem::take(&mut self.loops),
+            labels: std::mem::take(&mut self.labels),
+            unwind: std::mem::take(&mut self.unwind),
+            this_local: self.this_local.take(),
+        }
+    }
+
+    fn swap_in(&mut self, s: SavedState) {
+        self.body = s.body;
+        self.cur = s.cur;
+        self.vars = s.vars;
+        self.loops = s.loops;
+        self.labels = s.labels;
+        self.unwind = s.unwind;
+        self.this_local = s.this_local;
+    }
+
     fn object_lit(&mut self, o: &'a ObjectExpression<'a>) -> R<(RValue, Ty, Repr)> {
         let node = o.node_id();
         let ty = self.node_ty(node);
@@ -2336,6 +2639,9 @@ impl<'a> Builder<'a> {
                 else {
                     return err(id.span, format!("`{}` is not a value", id.name));
                 };
+                if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
+                    return Ok((Place::Global(name), ty, repr));
+                }
                 let Some(&l) = self.vars.get(&sym) else {
                     return err(
                         id.span,
@@ -2451,6 +2757,11 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Assign(place.clone(), rv));
         Ok((RValue::Use(Operand::Copy(place)), ty, repr))
     }
+}
+
+/// A source name, made safe for an LLVM symbol.
+fn sanitise(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
 }
 
 /// Whether any field carries an initialiser, which means a constructor has to
