@@ -63,6 +63,7 @@ fn main() {
     let mut unchecked_index = false;
     let mut show_repr = false;
     let mut stats = false;
+    let mut lto = true;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -74,6 +75,7 @@ fn main() {
             "--unchecked-index" => unchecked_index = true,
             "--show-repr" => show_repr = true,
             "--stats" => stats = true,
+            "--no-lto" => lto = false,
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = a.clone(),
             "-o" => output = it.next().map(PathBuf::from),
             "-h" | "--help" => return usage(),
@@ -176,6 +178,13 @@ fn main() {
         .arg("-Wno-deprecated-declarations");
     if stats {
         cc.arg("-DTS_STATS");
+    }
+    // The runtime is a separate translation unit, so without this every call
+    // into it survives as a call. That costs nothing today, where the calls
+    // left are large ones like ts_str_replace, but refcounting puts a
+    // two-instruction dup and drop on the hot path and those have to inline.
+    if lto {
+        cc.arg("-flto");
     }
     let status = cc
         .arg(&ll)
@@ -289,6 +298,7 @@ OPTIONS
     --stats       count allocations in the runtime and print the totals to
                   stderr on exit; off by default, so an ordinary build's
                   allocation path is unchanged
+    --no-lto      link the runtime without cross-module inlining
     --emit-llvm   same as the `emit` command
     --run         same as the `run` command"
     );
