@@ -372,6 +372,9 @@ TsArray *ts_array_new(int64_t elem_size, int64_t len) {
   return a;
 }
 
+// The memset looks like waste for a push, which overwrites its slot straight
+// away, but taking it out measured slower: it faults the new pages in one
+// sequential sweep instead of one at a time under the fill loop.
 static void grow_to(TsArray *a, int64_t cap) {
   int64_t n = a->cap ? a->cap : 8;
   while (n < cap) n *= 2;
@@ -1234,10 +1237,11 @@ TsArray *ts_str_chars(TsString *s);
 TsArray *ts_str_units(TsString *s);
 
 TsArray *ts_str_split(TsString *s, TsString *sep) {
-  TsArray *out = ts_array_new(8, 0);
   const char *d = ts_str_flatten(s);
   if (sep->len == 0) return ts_str_units(s);
   const char *sd = ts_str_flatten(sep);
+
+  TsArray *out = ts_array_new(8, 0);
   int64_t start = 0;
   for (int64_t i = 0; i + sep->len <= s->len;) {
     int64_t at = find_sub(d, s->len, sd, sep->len, i);
@@ -1757,7 +1761,9 @@ void ts_array_adopt(TsArray *dst, TsArray *src) {
 /// stream.
 TsArray *ts_str_units(TsString *s) {
   ts_str_flatten(s);
-  TsArray *out = ts_array_new(8, 0);
+  // One entry per UTF-16 code unit, and `u16len` already counted them.
+  TsArray *out = ts_array_new(8, s->u16len);
+  out->len = 0;
   const char *d = s->data;
   for (int64_t i = 0; i < s->len;) {
     int adv = utf8_adv((unsigned char)d[i]);
