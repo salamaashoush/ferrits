@@ -48,6 +48,10 @@ pub struct Body {
     pub is_async: bool,
     /// Set for a method; `this` is then `locals[0]`.
     pub self_class: Option<String>,
+    /// The module's top level. It becomes C's `main`, so it takes argc and
+    /// argv, hands them to the runtime, drains the event loop before it
+    /// returns, and returns a status rather than nothing.
+    pub is_entry: bool,
 }
 
 pub const ENTRY: BlockId = 0;
@@ -62,6 +66,7 @@ impl Body {
             ret,
             is_async: false,
             self_class: None,
+            is_entry: false,
         }
     }
 
@@ -345,6 +350,9 @@ pub enum Callee {
     /// A runtime helper. These never unwind unless marked, and never take
     /// ownership of their arguments.
     Runtime(&'static str),
+    /// An LLVM intrinsic, with the type it returns. These fold for constant
+    /// arguments and become one instruction otherwise.
+    Intrinsic(String, &'static str),
 }
 
 #[derive(Debug)]

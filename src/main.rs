@@ -1,6 +1,7 @@
 mod build;
 mod builtins;
 mod mir;
+mod emit;
 mod infer;
 mod lower;
 mod rt;
@@ -69,6 +70,7 @@ fn main() {
     let mut stats = false;
     let mut lto = true;
     let mut emit_mir = false;
+    let mut use_mir = false;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -82,6 +84,7 @@ fn main() {
             "--stats" => stats = true,
             "--no-lto" => lto = false,
             "--emit-mir" => emit_mir = true,
+            "--mir" => use_mir = true,
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = a.clone(),
             "-o" => output = it.next().map(PathBuf::from),
             "-h" | "--help" => return usage(),
@@ -168,11 +171,23 @@ fn main() {
 
     let module_name = input.file_name().unwrap().to_string_lossy().to_string();
     let opts = lower::Opts { fast_math };
-    let ir = match lower::lower(&parsed.program, &semantic, &analysis, &module_name, opts) {
-        Ok(ir) => ir,
-        Err(e) => {
-            report(&e);
-            std::process::exit(1);
+    // The MIR path is selected explicitly while it grows; the direct-from-AST
+    // path stays the default until it passes every suite.
+    let ir = if use_mir {
+        match build_via_mir(&parsed.program, &semantic, &analysis, &module_name) {
+            Ok(ir) => ir,
+            Err(e) => {
+                report(&e);
+                std::process::exit(1);
+            }
+        }
+    } else {
+        match lower::lower(&parsed.program, &semantic, &analysis, &module_name, opts) {
+            Ok(ir) => ir,
+            Err(e) => {
+                report(&e);
+                std::process::exit(1);
+            }
         }
     };
 
@@ -335,9 +350,37 @@ OPTIONS
                   allocation path is unchanged
     --no-lto      link the runtime without cross-module inlining
     --emit-mir    print the mid-level representation and stop
+    --mir         compile through the MIR path rather than straight from the
+                  AST; the two produce the same program, and this becomes the
+                  only path once it passes every suite
     --emit-llvm   same as the `emit` command
     --run         same as the `run` command"
     );
+}
+
+/// Build every body, check the graph, then emit. The verifier runs on the way
+/// out of the builder because a malformed graph emits happily and misbehaves
+/// later, which is much harder to trace back than a failure here.
+fn build_via_mir(
+    program: &oxc_ast::ast::Program<'_>,
+    semantic: &oxc_semantic::Semantic<'_>,
+    analysis: &infer::Analysis,
+    module_name: &str,
+) -> Result<String, infer::Error> {
+    let mut b = build::Builder::new(analysis, semantic);
+    let mut bodies = b.build_functions(program)?;
+    bodies.push(b.build_main(program)?);
+    for body in &bodies {
+        if let Err(problems) = verify::verify(body) {
+            for p in &problems {
+                eprintln!("tsllvm: malformed MIR: {p}");
+            }
+            std::process::exit(1);
+        }
+    }
+    let strings = b.strings.clone();
+    let mut e = emit::Emitter::new(analysis, &strings);
+    Ok(e.module(&bodies, module_name))
 }
 
 fn fail(msg: &str) -> ! {

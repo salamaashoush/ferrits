@@ -23,7 +23,7 @@ use oxc_syntax::node::NodeId;
 use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator};
 use oxc_syntax::symbol::SymbolId;
 
-use crate::infer::{Analysis, Error};
+use crate::infer::{Analysis, Error, FnSig};
 use crate::mir::*;
 use crate::ty::{Repr, Ty};
 
@@ -161,6 +161,7 @@ impl<'a> Builder<'a> {
     /// Build the module's top level as a body named `main`.
     pub fn build_main(&mut self, program: &'a Program<'a>) -> R<Body> {
         self.body = Body::new("main".into(), (Ty::Void, Repr::Int));
+        self.body.is_entry = true;
         let entry = self.fresh();
         self.start(entry);
         for stmt in &program.body {
@@ -178,6 +179,64 @@ impl<'a> Builder<'a> {
             self.stmt(stmt)?;
         }
         self.terminate(Term::Return(None));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// Every function declaration in the module, as its own body. Nested
+    /// declarations are reached the same way, since a function body is just
+    /// more statements.
+    pub fn build_functions(&mut self, program: &'a Program<'a>) -> R<Vec<Body>> {
+        let mut out = Vec::new();
+        for stmt in &program.body {
+            let Statement::FunctionDeclaration(f) = stmt else { continue };
+            let Some(id) = &f.id else { continue };
+            let Some(sig) = self.a.fns.get(id.name.as_str()).cloned() else { continue };
+            let Some(fbody) = &f.body else { continue };
+            out.push(self.build_one(&sig, &f.params, fbody, f.span)?);
+        }
+        Ok(out)
+    }
+
+    fn build_one(
+        &mut self,
+        sig: &FnSig,
+        params: &'a FormalParameters<'a>,
+        fbody: &'a FunctionBody<'a>,
+        span: Span,
+    ) -> R<Body> {
+        let name = sig.ll_name.trim_start_matches('@').to_string();
+        self.body = Body::new(name, (sig.ret.clone(), sig.ret_repr));
+        self.body.is_async = sig.is_async;
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+
+        for (i, p) in params.items.iter().enumerate() {
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else {
+                return err(p.span, "destructured parameters are not supported yet");
+            };
+            let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            let l = self.body.new_local(ty, repr, Some(id.name.to_string()));
+            self.body.params.push(l);
+            if let Some(sym) = self.sym_of(id) {
+                self.vars.insert(sym, l);
+            }
+        }
+
+        let entry = self.fresh();
+        self.start(entry);
+        for st in &fbody.statements {
+            self.stmt(st)?;
+        }
+        // Falling off the end is only legal when nothing was promised.
+        if sig.ret == Ty::Void {
+            self.terminate(Term::Return(None));
+        } else {
+            self.terminate(Term::Unreachable);
+        }
+        let _ = span;
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
 
@@ -473,10 +532,16 @@ impl<'a> Builder<'a> {
 
     fn ident(&mut self, id: &'a IdentifierReference<'a>) -> R<(RValue, Ty, Repr)> {
         let Some(sym) = self.sem.scoping().get_reference(id.reference_id()).symbol_id() else {
-            return err(id.span, format!("`{}` is not a value this compiler knows", id.name));
+            return err(
+                id.span,
+                format!("`{}` is not supported yet in the MIR builder", id.name),
+            );
         };
         let Some(&l) = self.vars.get(&sym) else {
-            return err(id.span, format!("`{}` is not in scope in the MIR builder", id.name));
+            return err(
+                id.span,
+                format!("`{}` is not supported yet in the MIR builder", id.name),
+            );
         };
         let ty = self.body.ty_of(l).clone();
         let repr = self.body.repr_of(l);
@@ -494,10 +559,15 @@ impl<'a> Builder<'a> {
         // operation as numeric addition and the release pass has to see that.
         if b.operator == BinaryOperator::Addition && ty == Ty::Str {
             let (lrv, lt, lr) = self.expr(&b.left)?;
-            let l = self.materialise(lrv, lt, lr);
+            let l = self.materialise(lrv, lt.clone(), lr);
+            // Either side may be a number or a boolean, which has to become a
+            // string before the concatenation, by what it is rather than by
+            // what the result type says.
+            let l = self.to_string_op(l, &lt, lr);
             let (rrv, rt, rr) = self.expr(&b.right)?;
-            let r = self.materialise(rrv, rt, rr);
-            return Ok((RValue::Binary(BinOp::Concat, l, r), Ty::Str, Repr::Int));
+            let r = self.materialise(rrv, rt.clone(), rr);
+            let r = self.to_string_op(r, &rt, rr);
+            return Ok((RValue::Binary(BinOp::Concat, l, r), Ty::Str, Repr::F64));
         }
 
         let op = match b.operator {
@@ -519,7 +589,7 @@ impl<'a> Builder<'a> {
             BinaryOperator::ShiftRight => BinOp::Shr,
             BinaryOperator::ShiftRightZeroFill => BinOp::UShr,
             other => {
-                return err(b.span, format!("`{}` is not supported", other.as_str()));
+                return err(b.span, format!("`{}` is not supported yet in the MIR builder", other.as_str()));
             }
         };
 
@@ -560,7 +630,7 @@ impl<'a> Builder<'a> {
             UnaryOperator::LogicalNot => UnOp::Not,
             UnaryOperator::BitwiseNot => UnOp::BitNot,
             UnaryOperator::UnaryPlus => return self.expr(&u.argument),
-            other => return err(u.span, format!("`{}` is not supported", other.as_str())),
+            other => return err(u.span, format!("`{}` is not supported yet in the MIR builder", other.as_str())),
         };
         let (rv, t, r) = self.expr(&u.argument)?;
         let v = self.materialise(rv, t, r);
@@ -739,7 +809,7 @@ impl<'a> Builder<'a> {
         let mut out = Vec::new();
         for (i, arg) in c.arguments.iter().enumerate() {
             let Some(e) = arg.as_expression() else {
-                return err(c.span, "spread arguments are not supported");
+                return err(c.span, "spread arguments are not supported yet in the MIR builder");
             };
             let want = params.get(i).cloned().unwrap_or(Ty::Void);
             let wr = reprs.get(i).copied().unwrap_or(Repr::F64);
@@ -759,8 +829,21 @@ impl<'a> Builder<'a> {
             let prop = m.property.name.as_str().to_string();
             if let Expression::Identifier(obj) = &m.object {
                 if self.sem.scoping().get_reference(obj.reference_id()).symbol_id().is_none() {
-                    if obj.name == "console" && matches!(prop.as_str(), "log" | "error" | "warn" | "info") {
-                        return self.console_log(c, prop != "log" && prop != "info");
+                    match obj.name.as_str() {
+                        "console" if matches!(prop.as_str(), "log" | "error" | "warn" | "info") => {
+                            return self.console_log(c, prop != "log" && prop != "info");
+                        }
+                        "Date" if prop == "now" => {
+                            let rv = self.rt_call("ts_now_ms", vec![], Ty::Num, Repr::Int);
+                            return Ok((rv, Ty::Num, Repr::Int));
+                        }
+                        "Math" => return self.math_call(c, &prop, ty, repr),
+                        other => {
+                            return err(
+                                m.span,
+                                format!("`{other}.{prop}` is not supported yet in the MIR builder"),
+                            )
+                        }
                     }
                 }
             }
@@ -808,7 +891,7 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Eval(rv));
         for arg in &c.arguments {
             let Some(e) = arg.as_expression() else {
-                return err(c.span, "spread arguments are not supported");
+                return err(c.span, "spread arguments are not supported yet in the MIR builder");
             };
             let (rv, t, r) = self.expr(e)?;
             let o = self.materialise(rv, t.clone(), r);
@@ -827,6 +910,47 @@ impl<'a> Builder<'a> {
         Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
     }
 
+    /// `Math` maps onto LLVM intrinsics, which fold at compile time for
+    /// constant arguments and become a single instruction otherwise.
+    fn math_call(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        prop: &str,
+        ty: Ty,
+        repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        let params = vec![Ty::Num; c.arguments.len()];
+        let reprs = vec![Repr::F64; c.arguments.len()];
+        let args = self.args_as(c, &params, &reprs)?;
+        if let Some((_, intr)) = crate::infer::MATH_UNARY.iter().find(|(n, _)| *n == prop) {
+            if args.len() != 1 {
+                return err(c.span, format!("`Math.{prop}` takes one argument"));
+            }
+            return Ok((
+                RValue::Call {
+                    func: Callee::Intrinsic(format!("llvm.{intr}.f64"), "double"),
+                    args,
+                },
+                ty,
+                repr,
+            ));
+        }
+        if let Some((_, intr)) = crate::infer::MATH_BINARY.iter().find(|(n, _)| *n == prop) {
+            if args.len() != 2 {
+                return err(c.span, format!("`Math.{prop}` takes two arguments"));
+            }
+            return Ok((
+                RValue::Call {
+                    func: Callee::Intrinsic(format!("llvm.{intr}.f64"), "double"),
+                    args,
+                },
+                ty,
+                repr,
+            ));
+        }
+        err(c.span, format!("`Math.{prop}` is not supported yet in the MIR builder"))
+    }
+
     fn method_call(
         &mut self,
         c: &'a CallExpression<'a>,
@@ -842,7 +966,7 @@ impl<'a> Builder<'a> {
         match &base {
             Ty::Str => {
                 let Some(sg) = crate::builtins::string_method(&prop) else {
-                    return err(m.span, format!("`String` has no method `{prop}`"));
+                    return err(m.span, format!("`String.{prop}` is not supported yet in the MIR builder"));
                 };
                 let args = self.args_as(c, &sg.params, &vec![Repr::F64; sg.params.len()])?;
                 return self.string_method(&prop, recv, args, ty, repr, m.span);
@@ -940,7 +1064,7 @@ impl<'a> Builder<'a> {
             "localeCompare" => {
                 self.rt_call("ts_str_cmp", vec![recv, args.remove(0)], ty.clone(), repr)
             }
-            other => return err(span, format!("`String.{other}` is not supported")),
+            other => return err(span, format!("`String.{other}` is not supported yet in the MIR builder")),
         };
         Ok((rv, ty, repr))
     }
@@ -965,7 +1089,7 @@ impl<'a> Builder<'a> {
                     Ok((rv, ty, repr))
                 }
                 Ty::Array(_) => Ok((RValue::Len(o), ty, repr)),
-                other => err(m.span, format!("{other} has no length")),
+                other => err(m.span, format!("`{other}.length` is not supported yet in the MIR builder")),
             };
         }
 
@@ -978,7 +1102,7 @@ impl<'a> Builder<'a> {
             };
             let o = self.materialise(orv, ot, or_);
             let Some(l) = o.local() else {
-                return err(m.span, "field access needs a place");
+                return err(m.span, "this field access is not supported yet in the MIR builder");
             };
             let place = Place::Field {
                 base: l,
@@ -999,13 +1123,13 @@ impl<'a> Builder<'a> {
         let (irv, it, ir) = self.expr(&m.expression)?;
         let idx = self.materialise(irv, it, ir);
         let Some(l) = o.local() else {
-            return err(m.span, "indexing needs a place");
+            return err(m.span, "this index expression is not supported yet in the MIR builder");
         };
         match ot.inner() {
             Ty::Array(_) => {
                 Ok((RValue::Load(Place::Index { base: l, index: Box::new(idx) }), ty, repr))
             }
-            other => err(m.span, format!("indexing {other} is not supported yet")),
+            other => err(m.span, format!("indexing {other} is not supported yet in the MIR builder")),
         }
     }
 
@@ -1013,7 +1137,7 @@ impl<'a> Builder<'a> {
         let node = a.node_id();
         let ty = self.node_ty(node);
         let Ty::Array(elem) = ty.inner().clone() else {
-            return err(a.span, "array literal without an array type");
+            return err(a.span, "an array literal of this type is not supported yet in the MIR builder");
         };
         let elem_repr = match &*elem {
             Ty::Num => self.node_repr(node),
@@ -1022,7 +1146,7 @@ impl<'a> Builder<'a> {
         let mut items = Vec::new();
         for el in &a.elements {
             let Some(e) = el.as_expression() else {
-                return err(a.span, "holes and spreads in array literals are not supported");
+                return err(a.span, "holes and spreads in array literals are not supported yet in the MIR builder");
             };
             let (rv, t, r) = self.expr_as(e, &elem, elem_repr)?;
             let o = self.materialise(rv, t, r);
@@ -1035,7 +1159,7 @@ impl<'a> Builder<'a> {
     /// interpolation converted by what it is.
     fn template(&mut self, t: &'a TemplateLiteral<'a>) -> R<(RValue, Ty, Repr)> {
         let mut acc: Option<Operand> = None;
-        let mut push = |b: &mut Self, o: Operand, acc: &mut Option<Operand>| {
+        let push = |b: &mut Self, o: Operand, acc: &mut Option<Operand>| {
             *acc = Some(match acc.take() {
                 None => o,
                 Some(prev) => {
@@ -1102,11 +1226,20 @@ impl<'a> Builder<'a> {
                     AssignmentOperator::Division => BinOp::Div,
                     AssignmentOperator::Remainder => BinOp::Rem,
                     other => {
-                        return err(a.span, format!("`{}` is not supported", other.as_str()))
+                        return err(a.span, format!("`{}` is not supported yet in the MIR builder", other.as_str()))
                     }
                 };
-                let (rrv, rt, rr) = self.expr_as(&a.right, &ty, repr)?;
-                let r = self.materialise(rrv, rt, rr);
+                let (rrv, rt, rr) = if bin == BinOp::Concat {
+                    self.expr(&a.right)?
+                } else {
+                    self.expr_as(&a.right, &ty, repr)?
+                };
+                let r = self.materialise(rrv, rt.clone(), rr);
+                let r = if bin == BinOp::Concat {
+                    self.to_string_op(r, &rt, rr)
+                } else {
+                    r
+                };
                 RValue::Binary(bin, Operand::Copy(place.clone()), r)
             }
         };

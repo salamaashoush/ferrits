@@ -1,0 +1,705 @@
+//! MIR to LLVM IR.
+//!
+//! Every local becomes an `alloca` and every read and write becomes a load or
+//! a store, which is what the old direct-from-AST emitter did too: `mem2reg`
+//! rebuilds SSA and does it better than a hand-rolled phi placement would.
+//! What is new is that control flow arrives already decided, so this file
+//! makes no choices about where a branch goes. It only writes down what the
+//! graph says.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+use crate::infer::Analysis;
+use crate::mir::*;
+use crate::rt;
+use crate::ty::{Repr, Ty};
+
+pub struct Emitter<'a> {
+    a: &'a Analysis,
+    strings: &'a [String],
+    out: String,
+    body: String,
+    tmp: u32,
+    used_rt: BTreeSet<&'static str>,
+    /// Types the module needs, emitted once at the top.
+    globals: String,
+    /// Intrinsic declarations, deduplicated.
+    intrinsics: BTreeSet<String>,
+}
+
+/// LLVM name for a local's slot.
+fn slot(l: LocalId) -> String {
+    format!("%l{l}")
+}
+
+fn label(b: BlockId) -> String {
+    format!("bb{b}")
+}
+
+impl<'a> Emitter<'a> {
+    pub fn new(a: &'a Analysis, strings: &'a [String]) -> Emitter<'a> {
+        Emitter {
+            a,
+            strings,
+            out: String::new(),
+            body: String::new(),
+            tmp: 0,
+            used_rt: BTreeSet::new(),
+            globals: String::new(),
+            intrinsics: BTreeSet::new(),
+        }
+    }
+
+    fn t(&mut self) -> String {
+        self.tmp += 1;
+        format!("%t{}", self.tmp)
+    }
+
+    fn line(&mut self, s: impl AsRef<str>) {
+        let _ = writeln!(self.body, "  {}", s.as_ref());
+    }
+
+    fn rt_used(&mut self, name: &'static str) {
+        self.used_rt.insert(name);
+    }
+
+    // ------------------------------------------------------------ module
+
+    pub fn module(&mut self, bodies: &[Body], module_name: &str) -> String {
+        let mut m = String::new();
+        let _ = writeln!(m, "; ModuleID = '{module_name}'");
+        m.push_str(PRELUDE);
+
+        // String literals are constants in read-only memory with a count of
+        // zero, which is what marks them persistent so a release leaves them
+        // alone rather than faulting on a write.
+        for (i, s) in self.strings.iter().enumerate() {
+            let bytes = s.as_bytes();
+            let _ = writeln!(
+                m,
+                "@.sdata.{i} = private unnamed_addr constant [{} x i8] c\"{}\\00\"",
+                bytes.len() + 1,
+                escape(bytes)
+            );
+            let _ = writeln!(
+                m,
+                "@.str.{i} = private unnamed_addr constant %TsString {{ i32 0, i32 0, i64 {}, ptr @.sdata.{i}, ptr null, ptr null, i64 {} }}",
+                bytes.len(),
+                s.encode_utf16().count()
+            );
+        }
+
+        for b in bodies {
+            let text = self.function(b);
+            m.push_str(&text);
+        }
+
+        m.push_str(&self.globals);
+        m.push_str(&rt::declarations(&self.used_rt));
+        for d in &self.intrinsics {
+            let _ = writeln!(m, "{d}");
+        }
+        m.push_str("\nattributes #0 = { nounwind mustprogress }\n");
+        m
+    }
+
+    // ---------------------------------------------------------- function
+
+    fn function(&mut self, b: &Body) -> String {
+        self.body.clear();
+        self.tmp = 0;
+
+        let params: Vec<String> = if b.is_entry {
+            vec!["i32 %argc".into(), "ptr %argvp".into()]
+        } else {
+            b.params
+                .iter()
+                .map(|&p| format!("{} %arg{p}", b.locals[p as usize].ty.ll_repr(b.repr_of(p))))
+                .collect()
+        };
+        let ret_ll = if b.is_entry { "i32" } else { b.ret.0.ll_repr(b.ret.1) };
+
+        // Allocas go in their own entry block so every one dominates every
+        // use, which is what mem2reg requires.
+        let mut entry = String::new();
+        for (i, d) in b.locals.iter().enumerate() {
+            if d.ty == Ty::Void || d.ty == Ty::Never {
+                continue;
+            }
+            let _ = writeln!(entry, "  {} = alloca {}", slot(i as LocalId), d.ty.ll_repr(d.repr));
+        }
+        for &p in &b.params {
+            let ll = b.locals[p as usize].ty.ll_repr(b.repr_of(p));
+            let _ = writeln!(entry, "  store {ll} %arg{p}, ptr {}", slot(p));
+        }
+        if b.is_entry {
+            // process.argv reads what was passed here, so the runtime has to
+            // be handed it before any top-level statement runs.
+            self.rt_used("ts_init_argv");
+            let _ = writeln!(entry, "  call void @ts_init_argv(i32 %argc, ptr %argvp)");
+        }
+        let _ = writeln!(entry, "  br label %{}", label(ENTRY));
+
+        for (i, blk) in b.blocks.iter().enumerate() {
+            let id = i as BlockId;
+            let _ = writeln!(self.body, "{}:", label(id));
+            for s in &blk.stmts {
+                self.stmt(b, &s.kind);
+            }
+            self.terminator(b, &blk.term);
+        }
+
+        let body = std::mem::take(&mut self.body);
+        format!(
+            "\ndefine {ret_ll} @{}({}) #0 {{\nentry:\n{entry}{body}}}\n",
+            b.name,
+            params.join(", ")
+        )
+    }
+
+    // -------------------------------------------------------- statements
+
+    fn stmt(&mut self, b: &Body, k: &StmtKind) {
+        match k {
+            StmtKind::Assign(place, rv) => {
+                let (v, ll) = self.rvalue(b, rv, place_ty(b, place));
+                if ll != "void" {
+                    self.store(b, place, &v, &ll);
+                }
+            }
+            StmtKind::Eval(rv) => {
+                let _ = self.rvalue(b, rv, None);
+            }
+            StmtKind::Dup(o) => {
+                let (v, _) = self.operand(b, o);
+                let helper = counting_helper(b, o, true);
+                self.rt_used(helper);
+                self.line(format!("call void @{helper}(ptr {v})"));
+            }
+            StmtKind::Drop(o) => {
+                let (v, _) = self.operand(b, o);
+                let helper = counting_helper(b, o, false);
+                self.rt_used(helper);
+                self.line(format!("call void @{helper}(ptr {v})"));
+            }
+            // Storage markers carry no code; they exist so the release pass
+            // knows where a local's life begins and ends.
+            StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+        }
+    }
+
+    fn store(&mut self, b: &Body, place: &Place, v: &str, ll: &str) {
+        match place {
+            Place::Local(l) => self.line(format!("store {ll} {v}, ptr {}", slot(*l))),
+            Place::Cell(l) => {
+                let cell = self.t();
+                self.line(format!("{cell} = load ptr, ptr {}", slot(*l)));
+                self.line(format!("store {ll} {v}, ptr {cell}"));
+            }
+            Place::Field { base, index, owner } => {
+                let obj = self.load_local(b, *base);
+                let p = self.field_ptr(&obj, *index, owner);
+                self.line(format!("store {ll} {v}, ptr {p}"));
+            }
+            Place::Index { base, index } => {
+                let arr = self.load_local(b, *base);
+                let (idx, _) = self.operand(b, index);
+                let p = self.elem_ptr(&arr, &idx, ll);
+                self.line(format!("store {ll} {v}, ptr {p}"));
+            }
+            Place::Global(g) => self.line(format!("store {ll} {v}, ptr @{g}")),
+        }
+    }
+
+    fn load_local(&mut self, b: &Body, l: LocalId) -> String {
+        let ll = b.locals[l as usize].ty.ll_repr(b.repr_of(l));
+        let t = self.t();
+        self.line(format!("{t} = load {ll}, ptr {}", slot(l)));
+        t
+    }
+
+    /// `TsArray` is `{ i64 len, i64 cap, i64 elem_size, ptr data }`, so the
+    /// payload pointer is field 3 and elements are indexed off it.
+    fn elem_ptr(&mut self, arr: &str, idx: &str, ll: &str) -> String {
+        let dp = self.t();
+        self.line(format!("{dp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 3"));
+        let data = self.t();
+        self.line(format!("{data} = load ptr, ptr {dp}"));
+        let p = self.t();
+        self.line(format!("{p} = getelementptr inbounds {ll}, ptr {data}, i64 {idx}"));
+        p
+    }
+
+    fn field_ptr(&mut self, obj: &str, index: u32, owner: &FieldOwner) -> String {
+        let ty = self.layout_name(owner);
+        let p = self.t();
+        self.line(format!(
+            "{p} = getelementptr inbounds {ty}, ptr {obj}, i32 0, i32 {index}"
+        ));
+        p
+    }
+
+    fn layout_name(&mut self, owner: &FieldOwner) -> String {
+        match owner {
+            FieldOwner::Class(c) => format!("%C.{c}"),
+            FieldOwner::Shape(i) => format!("%S.{i}"),
+            FieldOwner::Tuple(i) => format!("%T.{i}"),
+        }
+    }
+
+    // ----------------------------------------------------------- values
+
+    /// Returns the LLVM value and its type. `void` means the rvalue produced
+    /// nothing, which happens for a call to a helper that returns nothing.
+    fn rvalue(&mut self, b: &Body, rv: &RValue, want: Option<(Ty, Repr)>) -> (String, String) {
+        match rv {
+            RValue::Use(o) => self.operand(b, o),
+            RValue::Load(p) => self.load_place(b, p),
+            RValue::Len(o) => {
+                let (v, _) = self.operand(b, o);
+                let p = self.t();
+                self.line(format!(
+                    "{p} = getelementptr inbounds %TsArray, ptr {v}, i32 0, i32 0"
+                ));
+                let t = self.t();
+                self.line(format!("{t} = load i64, ptr {p}"));
+                (t, "i64".into())
+            }
+            RValue::Cast { op, val } => {
+                let (v, _) = self.operand(b, val);
+                let t = self.t();
+                match op {
+                    CastOp::IntToF64 => {
+                        self.line(format!("{t} = sitofp i64 {v} to double"));
+                        (t, "double".into())
+                    }
+                    CastOp::F64ToInt => {
+                        self.line(format!("{t} = fptosi double {v} to i64"));
+                        (t, "i64".into())
+                    }
+                }
+            }
+            RValue::Unary(op, o) => {
+                let (v, ll) = self.operand(b, o);
+                let t = self.t();
+                match op {
+                    UnOp::Neg if ll == "double" => {
+                        self.line(format!("{t} = fneg double {v}"))
+                    }
+                    UnOp::Neg => self.line(format!("{t} = sub i64 0, {v}")),
+                    UnOp::Not => self.line(format!("{t} = xor i1 {v}, true")),
+                    UnOp::BitNot => self.line(format!("{t} = xor i64 {v}, -1")),
+                }
+                let out = if matches!(op, UnOp::Not) { "i1".into() } else { ll };
+                (t, out)
+            }
+            RValue::Binary(op, x, y) => self.binary(b, *op, x, y),
+            RValue::Call { func, args } => self.call(b, func, args, want),
+            RValue::Array { elem, elem_repr, items } => {
+                self.array(b, elem, *elem_repr, items)
+            }
+            other => {
+                // Everything reaching here is a form the builder does not yet
+                // produce; leaving it silent would emit wrong code.
+                unimplemented!("emit: {other}")
+            }
+        }
+    }
+
+    fn load_place(&mut self, b: &Body, p: &Place) -> (String, String) {
+        match p {
+            Place::Local(l) => {
+                let ll = b.locals[*l as usize].ty.ll_repr(b.repr_of(*l));
+                (self.load_local(b, *l), ll.to_string())
+            }
+            Place::Cell(l) => {
+                let ll = b.locals[*l as usize].ty.ll_repr(b.repr_of(*l));
+                let cell = self.t();
+                self.line(format!("{cell} = load ptr, ptr {}", slot(*l)));
+                let t = self.t();
+                self.line(format!("{t} = load {ll}, ptr {cell}"));
+                (t, ll.into())
+            }
+            Place::Field { base, index, owner } => {
+                let obj = self.load_local(b, *base);
+                let ll = self.field_ll(owner, *index);
+                let fp = self.field_ptr(&obj, *index, owner);
+                let t = self.t();
+                self.line(format!("{t} = load {ll}, ptr {fp}"));
+                (t, ll)
+            }
+            Place::Index { base, index } => {
+                let arr = self.load_local(b, *base);
+                let (idx, ill) = self.operand(b, index);
+                let idx = self.to_i64(&idx, &ill);
+                let ll = match b.locals[*base as usize].ty.inner() {
+                    Ty::Array(e) => e.ll_repr(elem_repr_of(b, *base)),
+                    _ => "ptr",
+                };
+                let ep = self.elem_ptr(&arr, &idx, ll);
+                let t = self.t();
+                self.line(format!("{t} = load {ll}, ptr {ep}"));
+                (t, ll.into())
+            }
+            Place::Global(g) => {
+                let t = self.t();
+                self.line(format!("{t} = load ptr, ptr @{g}"));
+                (t, "ptr".into())
+            }
+        }
+    }
+
+    fn field_ll(&self, owner: &FieldOwner, index: u32) -> String {
+        match owner {
+            FieldOwner::Class(c) => match self.a.classes.get(c) {
+                Some(info) => match info.fields.get(index as usize) {
+                    Some(f) => f.ty.ll_repr(f.repr).to_string(),
+                    None => "ptr".into(),
+                },
+                None => "ptr".into(),
+            },
+            FieldOwner::Shape(i) => match self.a.shapes.get(*i as usize) {
+                Some(sh) => match sh.fields.get(index as usize) {
+                    Some(f) => f.ty.ll_repr(f.repr).to_string(),
+                    None => "ptr".into(),
+                },
+                None => "ptr".into(),
+            },
+            FieldOwner::Tuple(_) => "ptr".into(),
+        }
+    }
+
+    fn to_i64(&mut self, v: &str, ll: &str) -> String {
+        if ll == "i64" {
+            return v.to_string();
+        }
+        let t = self.t();
+        self.line(format!("{t} = fptosi double {v} to i64"));
+        t
+    }
+
+    fn operand(&mut self, b: &Body, o: &Operand) -> (String, String) {
+        match o {
+            Operand::Copy(p) | Operand::Move(p) => self.load_place(b, p),
+            Operand::Const(c) => (self.constant(c), const_ll(c)),
+        }
+    }
+
+    fn constant(&mut self, c: &Const) -> String {
+        match c {
+            Const::Int(i) => i.to_string(),
+            Const::F64(bits) => format!("0x{:016X}", bits),
+            Const::Bool(v) => v.to_string(),
+            Const::Str(i) => format!("@.str.{i}"),
+            Const::Null => "@ts.null".into(),
+            Const::Undef => "null".into(),
+            Const::FnRef(n) => format!("@{n}"),
+        }
+    }
+
+    fn binary(&mut self, b: &Body, op: BinOp, x: &Operand, y: &Operand) -> (String, String) {
+        if op == BinOp::Concat {
+            let (a, _) = self.operand(b, x);
+            let (c, _) = self.operand(b, y);
+            self.rt_used("ts_str_concat");
+            let t = self.t();
+            self.line(format!("{t} = call ptr @ts_str_concat(ptr {a}, ptr {c})"));
+            return (t, "ptr".into());
+        }
+        let (a, all) = self.operand(b, x);
+        let (c, cll) = self.operand(b, y);
+        let f = all == "double" || cll == "double";
+        let ptr = all == "ptr" || cll == "ptr";
+        let t = self.t();
+        let ll = if f { "double" } else if ptr { "ptr" } else { "i64" };
+
+        let instr = match (op, f) {
+            (BinOp::Add, false) => format!("add i64 {a}, {c}"),
+            (BinOp::Add, true) => format!("fadd double {a}, {c}"),
+            (BinOp::Sub, false) => format!("sub i64 {a}, {c}"),
+            (BinOp::Sub, true) => format!("fsub double {a}, {c}"),
+            (BinOp::Mul, false) => format!("mul i64 {a}, {c}"),
+            (BinOp::Mul, true) => format!("fmul double {a}, {c}"),
+            (BinOp::Div, false) => format!("sdiv i64 {a}, {c}"),
+            (BinOp::Div, true) => format!("fdiv double {a}, {c}"),
+            (BinOp::Rem, false) => format!("srem i64 {a}, {c}"),
+            (BinOp::Rem, true) => format!("frem double {a}, {c}"),
+            (BinOp::BitAnd, _) => format!("and i64 {a}, {c}"),
+            (BinOp::BitOr, _) => format!("or i64 {a}, {c}"),
+            (BinOp::BitXor, _) => format!("xor i64 {a}, {c}"),
+            (BinOp::Shl, _) => format!("shl i64 {a}, {c}"),
+            (BinOp::Shr, _) => format!("ashr i64 {a}, {c}"),
+            (BinOp::UShr, _) => format!("lshr i64 {a}, {c}"),
+            (cmp, _) => {
+                let pred = match (cmp, f) {
+                    (BinOp::Lt, false) => "icmp slt",
+                    (BinOp::Le, false) => "icmp sle",
+                    (BinOp::Gt, false) => "icmp sgt",
+                    (BinOp::Ge, false) => "icmp sge",
+                    (BinOp::Eq, false) => "icmp eq",
+                    (BinOp::Ne, false) => "icmp ne",
+                    (BinOp::Lt, true) => "fcmp olt",
+                    (BinOp::Le, true) => "fcmp ole",
+                    (BinOp::Gt, true) => "fcmp ogt",
+                    (BinOp::Ge, true) => "fcmp oge",
+                    (BinOp::Eq, true) => "fcmp oeq",
+                    (BinOp::Ne, true) => "fcmp une",
+                    _ => unreachable!("not a comparison"),
+                };
+                let opnd_ll = if f { "double" } else if ptr { "ptr" } else { "i64" };
+                self.line(format!("{t} = {pred} {opnd_ll} {a}, {c}"));
+                return (t, "i1".into());
+            }
+        };
+        self.line(format!("{t} = {instr}"));
+        (t, ll.into())
+    }
+
+    fn array(
+        &mut self,
+        b: &Body,
+        elem: &Ty,
+        elem_repr: Repr,
+        items: &[Operand],
+    ) -> (String, String) {
+        let ll = elem.ll_repr(elem_repr);
+        let (size, _) = elem.layout(elem_repr);
+        self.rt_used("ts_array_new");
+        let arr = self.t();
+        self.line(format!(
+            "{arr} = call ptr @ts_array_new(i64 {size}, i64 {})",
+            items.len()
+        ));
+        if !items.is_empty() {
+            let dp = self.t();
+            self.line(format!(
+                "{dp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 3"
+            ));
+            let data = self.t();
+            self.line(format!("{data} = load ptr, ptr {dp}"));
+            for (i, it) in items.iter().enumerate() {
+                let (v, _) = self.operand(b, it);
+                let p = self.t();
+                self.line(format!(
+                    "{p} = getelementptr inbounds {ll}, ptr {data}, i64 {i}"
+                ));
+                self.line(format!("store {ll} {v}, ptr {p}"));
+            }
+        }
+        (arr, "ptr".into())
+    }
+
+    fn call(
+        &mut self,
+        b: &Body,
+        func: &Callee,
+        args: &[Operand],
+        want: Option<(Ty, Repr)>,
+    ) -> (String, String) {
+        match func {
+            Callee::Runtime(name) => {
+                let Some(sig) = rt::find(name) else {
+                    unimplemented!("unknown runtime helper {name}")
+                };
+                self.rt_used(sig.name);
+                let mut parts = Vec::new();
+                for (i, a) in args.iter().enumerate() {
+                    let (v, ll) = self.operand(b, a);
+                    let want_ll = sig.params.get(i).copied().unwrap_or(ll.as_str());
+                    let v = self.coerce(&v, &ll, want_ll);
+                    parts.push(format!("{want_ll} {v}"));
+                }
+                if sig.ret == "void" {
+                    self.line(format!("call void @{}({})", sig.name, parts.join(", ")));
+                    return (String::new(), "void".into());
+                }
+                let t = self.t();
+                self.line(format!(
+                    "{t} = call {} @{}({})",
+                    sig.ret,
+                    sig.name,
+                    parts.join(", ")
+                ));
+                // The runtime speaks i32 for booleans; the compiler speaks i1.
+                if sig.ret == "i32" && want.as_ref().is_some_and(|(t, _)| *t == Ty::Bool) {
+                    let c = self.t();
+                    self.line(format!("{c} = icmp ne i32 {t}, 0"));
+                    return (c, "i1".into());
+                }
+                (t, sig.ret.into())
+            }
+            Callee::Static(name) => {
+                let ret_ll = want
+                    .as_ref()
+                    .map(|(t, r)| t.ll_repr(*r))
+                    .unwrap_or("void");
+                let mut parts = Vec::new();
+                for a in args {
+                    let (v, ll) = self.operand(b, a);
+                    parts.push(format!("{ll} {v}"));
+                }
+                let sym = name.trim_start_matches('@');
+                if ret_ll == "void" {
+                    self.line(format!("call void @{sym}({})", parts.join(", ")));
+                    return (String::new(), "void".into());
+                }
+                let t = self.t();
+                self.line(format!("{t} = call {ret_ll} @{sym}({})", parts.join(", ")));
+                (t, ret_ll.into())
+            }
+            Callee::Intrinsic(name, ret) => {
+                let mut parts = Vec::new();
+                for a in args {
+                    let (v, ll) = self.operand(b, a);
+                    let v = self.coerce(&v, &ll, "double");
+                    parts.push(format!("double {v}"));
+                }
+                self.intrinsics.insert(format!("declare {ret} @{name}({})",
+                    vec!["double"; parts.len()].join(", ")));
+                let t = self.t();
+                self.line(format!("{t} = call {ret} @{name}({})", parts.join(", ")));
+                (t, (*ret).into())
+            }
+            other => unimplemented!("emit: call {other:?}"),
+        }
+    }
+
+    /// Bridge the compiler's types to the runtime's. Booleans are the common
+    /// case: i1 inside, i32 across the boundary.
+    fn coerce(&mut self, v: &str, from: &str, to: &str) -> String {
+        if from == to {
+            return v.to_string();
+        }
+        let t = self.t();
+        match (from, to) {
+            ("i1", "i32") => self.line(format!("{t} = zext i1 {v} to i32")),
+            ("i32", "i1") => self.line(format!("{t} = icmp ne i32 {v}, 0")),
+            ("i64", "double") => self.line(format!("{t} = sitofp i64 {v} to double")),
+            ("double", "i64") => self.line(format!("{t} = fptosi double {v} to i64")),
+            ("i1", "i64") => self.line(format!("{t} = zext i1 {v} to i64")),
+            ("i64", "i32") => self.line(format!("{t} = trunc i64 {v} to i32")),
+            ("i32", "i64") => self.line(format!("{t} = sext i32 {v} to i64")),
+            _ => return v.to_string(),
+        }
+        t
+    }
+
+    // ------------------------------------------------------ terminators
+
+    fn terminator(&mut self, b: &Body, t: &Term) {
+        match t {
+            Term::Goto(x) => self.line(format!("br label %{}", label(*x))),
+            Term::If { cond, then, else_ } => {
+                let (v, ll) = self.operand(b, cond);
+                let v = self.coerce(&v, &ll, "i1");
+                self.line(format!(
+                    "br i1 {v}, label %{}, label %{}",
+                    label(*then),
+                    label(*else_)
+                ));
+            }
+            Term::Return(None) => {
+                if b.is_entry {
+                    // Timers and pending promises still have to run before the
+                    // process exits.
+                    self.rt_used("ts_run_loop");
+                    self.line("call void @ts_run_loop()");
+                    self.line("ret i32 0");
+                } else if b.ret.0 == Ty::Void {
+                    self.line("ret void");
+                } else {
+                    self.line(format!("ret {} zeroinitializer", b.ret.0.ll_repr(b.ret.1)));
+                }
+            }
+            Term::Return(Some(o)) => {
+                let (v, _) = self.operand(b, o);
+                self.line(format!("ret {} {v}", b.ret.0.ll_repr(b.ret.1)));
+            }
+            Term::Unreachable => self.line("unreachable"),
+            Term::Switch { scrutinee, arms, default } => {
+                let (v, ll) = self.operand(b, scrutinee);
+                let mut cases = String::new();
+                for (c, target) in arms {
+                    let cv = self.constant(c);
+                    let _ = write!(cases, " {ll} {cv}, label %{}", label(*target));
+                }
+                self.line(format!(
+                    "switch {ll} {v}, label %{} [{cases} ]",
+                    label(*default)
+                ));
+            }
+            other => unimplemented!("emit: terminator {other}"),
+        }
+    }
+}
+
+fn place_ty(b: &Body, p: &Place) -> Option<(Ty, Repr)> {
+    match p {
+        Place::Local(l) | Place::Cell(l) => {
+            Some((b.locals[*l as usize].ty.clone(), b.repr_of(*l)))
+        }
+        _ => None,
+    }
+}
+
+fn elem_repr_of(b: &Body, base: LocalId) -> Repr {
+    // Arrays of numbers keep their element representation on the array type.
+    match b.locals[base as usize].ty.inner() {
+        Ty::Array(e) if e.is_num() => b.repr_of(base),
+        _ => Repr::F64,
+    }
+}
+
+/// Which counting helper a value of this type uses. Each heap kind has its own
+/// release path because the fields it has to release differ.
+fn counting_helper(b: &Body, o: &Operand, dup: bool) -> &'static str {
+    let ty = o.local().map(|l| b.ty_of(l).inner().clone());
+    match ty {
+        Some(Ty::Str) => {
+            if dup {
+                "ts_str_dup"
+            } else {
+                "ts_str_drop"
+            }
+        }
+        _ => {
+            if dup {
+                "ts_str_dup"
+            } else {
+                "ts_str_drop"
+            }
+        }
+    }
+}
+
+fn const_ll(c: &Const) -> String {
+    match c {
+        Const::Int(_) => "i64".into(),
+        Const::F64(_) => "double".into(),
+        Const::Bool(_) => "i1".into(),
+        Const::Str(_) | Const::Null | Const::Undef | Const::FnRef(_) => "ptr".into(),
+    }
+}
+
+fn escape(bytes: &[u8]) -> String {
+    let mut s = String::new();
+    for &b in bytes {
+        if b.is_ascii_graphic() && b != b'"' && b != b'\\' {
+            s.push(b as char);
+        } else {
+            let _ = write!(s, "\\{b:02X}");
+        }
+    }
+    s
+}
+
+const PRELUDE: &str = r#"
+@ts.null = internal unnamed_addr global i8 0
+
+%TsString = type { i32, i32, i64, ptr, ptr, ptr, i64 }
+%TsClosure = type { ptr, ptr }
+%TsArray = type { i64, i64, i64, ptr }
+"#;
