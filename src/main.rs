@@ -1,3 +1,4 @@
+mod build;
 mod builtins;
 mod mir;
 mod infer;
@@ -65,6 +66,7 @@ fn main() {
     let mut show_repr = false;
     let mut stats = false;
     let mut lto = true;
+    let mut emit_mir = false;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -77,6 +79,7 @@ fn main() {
             "--show-repr" => show_repr = true,
             "--stats" => stats = true,
             "--no-lto" => lto = false,
+            "--emit-mir" => emit_mir = true,
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = a.clone(),
             "-o" => output = it.next().map(PathBuf::from),
             "-h" | "--help" => return usage(),
@@ -130,6 +133,23 @@ fn main() {
 
     if show_repr {
         dump_repr(&analysis, &semantic);
+    }
+
+    if emit_mir {
+        let mut b = build::Builder::new(&analysis, &semantic);
+        match b.build_main(&parsed.program) {
+            Ok(body) => {
+                for (i, s) in b.strings.iter().enumerate() {
+                    println!("str#{i} = {s:?}");
+                }
+                println!("{body}");
+            }
+            Err(e) => {
+                report(&e);
+                std::process::exit(1);
+            }
+        }
+        return;
     }
 
     let module_name = input.file_name().unwrap().to_string_lossy().to_string();
@@ -300,6 +320,7 @@ OPTIONS
                   stderr on exit; off by default, so an ordinary build's
                   allocation path is unchanged
     --no-lto      link the runtime without cross-module inlining
+    --emit-mir    print the mid-level representation and stop
     --emit-llvm   same as the `emit` command
     --run         same as the `run` command"
     );
