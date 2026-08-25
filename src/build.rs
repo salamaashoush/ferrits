@@ -1474,6 +1474,113 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// A temporary whose slot holds a pointer to a value rather than the value.
+    /// The runtime hands back a slot to write into for push and friends, and
+    /// this is how the graph names "the thing that pointer points at".
+    fn boxed_temp(&mut self, ty: Ty, repr: Repr) -> LocalId {
+        let l = self.body.new_temp(ty, repr);
+        self.body.locals[l as usize].boxed = true;
+        l
+    }
+
+    fn array_method(
+        &mut self,
+        prop: &str,
+        recv: Operand,
+        elem: &Ty,
+        c: &'a CallExpression<'a>,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let elem_repr = Repr::F64;
+        match prop {
+            "push" => {
+                // The runtime grows the array and returns the slot to fill, so
+                // the value is written through that pointer.
+                let mut last = None;
+                for arg in &c.arguments {
+                    let Some(e) = arg.as_expression() else {
+                        return err(span, "spread arguments are not supported yet in the MIR builder");
+                    };
+                    let (rv, t, r) = self.expr_as(e, elem, elem_repr)?;
+                    let v = self.materialise(rv, t, r);
+                    let slot = self.boxed_temp(elem.clone(), elem_repr);
+                    let call =
+                        self.rt_call("ts_array_push_slot", vec![recv.clone()], elem.clone(), elem_repr);
+                    self.emit(StmtKind::Assign(Place::Local(slot), call));
+                    self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
+                    last = Some(());
+                }
+                let _ = last;
+                Ok((RValue::Len(recv), Ty::Num, Repr::Int))
+            }
+            "pop" | "shift" => {
+                let helper: &'static str =
+                    if prop == "pop" { "ts_array_pop_slot" } else { "ts_array_shift_slot" };
+                let slot = self.boxed_temp(elem.clone(), elem_repr);
+                let call = self.rt_call(helper, vec![recv], elem.clone(), elem_repr);
+                self.emit(StmtKind::Assign(Place::Local(slot), call));
+                let got = RValue::Load(Place::Cell(slot));
+                Ok(self.convert(got, elem.clone(), elem_repr, &ty, repr))
+            }
+            "join" => {
+                let sep = match c.arguments.first().and_then(|a| a.as_expression()) {
+                    Some(e) => {
+                        let (rv, t, r) = self.expr_as(e, &Ty::Str, Repr::F64)?;
+                        self.materialise(rv, t, r)
+                    }
+                    None => {
+                        let i = self.intern(",");
+                        Operand::Const(Const::Str(i))
+                    }
+                };
+                let kind = crate::builtins::elem_kind(elem, false);
+                let rv = self.rt_call(
+                    "ts_array_join",
+                    vec![recv, sep, Operand::Const(Const::Int(kind as i64))],
+                    ty.clone(),
+                    repr,
+                );
+                Ok((rv, ty, repr))
+            }
+            "reverse" => {
+                let rv = self.rt_call("ts_array_reverse", vec![recv.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                Ok((RValue::Use(recv), ty, repr))
+            }
+            "slice" => {
+                let zero = Operand::Const(Const::F64(0f64.to_bits()));
+                let got = c.arguments.len();
+                let params = vec![Ty::Num; got];
+                let args = self.args_as(c, &params, &vec![Repr::F64; got])?;
+                let from = args.first().cloned().unwrap_or(zero.clone());
+                let to = args.get(1).cloned().unwrap_or(zero);
+                let rv = self.rt_call(
+                    "ts_array_slice",
+                    vec![recv, from, to, Operand::Const(Const::Bool(got > 1))],
+                    ty.clone(),
+                    repr,
+                );
+                Ok((rv, ty, repr))
+            }
+            "concat" => {
+                let args = self.args_as(c, &[ty.clone()], &[Repr::F64])?;
+                let rv = self.rt_call(
+                    "ts_array_concat",
+                    vec![recv, args[0].clone()],
+                    ty.clone(),
+                    repr,
+                );
+                Ok((rv, ty, repr))
+            }
+            other => err(
+                span,
+                format!("`Array.{other}` is not supported yet in the MIR builder"),
+            ),
+        }
+    }
+
     fn method_call(
         &mut self,
         c: &'a CallExpression<'a>,
@@ -1493,6 +1600,10 @@ impl<'a> Builder<'a> {
                 };
                 let args = self.args_as(c, &sg.params, &vec![Repr::F64; sg.params.len()])?;
                 return self.string_method(&prop, recv, args, ty, repr, m.span);
+            }
+            Ty::Array(elem) => {
+                let e = (**elem).clone();
+                return self.array_method(&prop, recv, &e, c, ty, repr, m.span);
             }
             Ty::Class(name) => {
                 let Some(sig) = self.a.classes.get(name).and_then(|c| c.methods.get(&prop)).cloned()
