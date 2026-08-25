@@ -352,6 +352,9 @@ pub enum UnOp {
     /// Wrap to 32 bits and sign-extend back, which is what the bitwise
     /// operators and Math.imul do in JavaScript.
     Trunc32,
+    /// Wrap to 32 bits and zero-extend, which is what `>>>` produces: an
+    /// unsigned quantity that can exceed what a signed 32-bit value holds.
+    ToUint32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

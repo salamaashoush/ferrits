@@ -468,6 +468,11 @@ impl<'a> Emitter<'a> {
                         self.line(format!("{n} = trunc i64 {v} to i32"));
                         self.line(format!("{t} = sext i32 {n} to i64"));
                     }
+                    UnOp::ToUint32 => {
+                        let n = self.t();
+                        self.line(format!("{n} = trunc i64 {v} to i32"));
+                        self.line(format!("{t} = zext i32 {n} to i64"));
+                    }
                 }
                 let out = if matches!(op, UnOp::Not) { "i1".into() } else { ll };
                 (t, out)

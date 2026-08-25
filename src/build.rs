@@ -1438,9 +1438,64 @@ impl<'a> Builder<'a> {
 
         let (lrv, lt, lr) = self.expr(&b.left)?;
         let l = self.materialise(lrv, lt.clone(), lr);
-        let l = self.coerce(l, lt, lr, want_repr);
         let (rrv, rt, rr) = self.expr(&b.right)?;
         let r = self.materialise(rrv, rt.clone(), rr);
+
+        // Strings order by content. Comparing the pointers would order them by
+        // where they happen to sit in memory.
+        if lt.inner() == &Ty::Str && rt.inner() == &Ty::Str {
+            if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                let c = self.rt_call("ts_str_cmp", vec![l, r], Ty::Num, Repr::Int);
+                let c = self.materialise(c, Ty::Num, Repr::Int);
+                return Ok((
+                    RValue::Binary(op, c, Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                ));
+            }
+            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                let e = self.rt_call("ts_str_eq", vec![l, r], Ty::Bool, Repr::Int);
+                return Ok(match op {
+                    BinOp::Eq => (e, Ty::Bool, Repr::Int),
+                    _ => {
+                        let v = self.materialise(e, Ty::Bool, Repr::Int);
+                        (RValue::Unary(UnOp::Not, v), Ty::Bool, Repr::Int)
+                    }
+                });
+            }
+        }
+
+        // The bitwise operators work on 32-bit integers whatever the operands
+        // were, and `>>>` produces an unsigned one, which is why -1 >>> 0 is
+        // 4294967295 rather than -1.
+        if matches!(
+            op,
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr
+        ) {
+            let li = self.coerce(l, lt, lr, Repr::Int);
+            let ri = self.coerce(r, rt, rr, Repr::Int);
+            let wrap = if op == BinOp::UShr { UnOp::ToUint32 } else { UnOp::Trunc32 };
+            let a = self.into_temp(RValue::Unary(wrap, li), Ty::Num, Repr::Int);
+            // Only the low five bits of a shift count are used.
+            let b_op = if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::UShr) {
+                self.into_temp(
+                    RValue::Binary(BinOp::BitAnd, ri, Operand::Const(Const::Int(31))),
+                    Ty::Num,
+                    Repr::Int,
+                )
+            } else {
+                self.into_temp(RValue::Unary(UnOp::Trunc32, ri), Ty::Num, Repr::Int)
+            };
+            let raw = self.into_temp(RValue::Binary(op, a, b_op), Ty::Num, Repr::Int);
+            let out = if op == BinOp::UShr {
+                RValue::Unary(UnOp::ToUint32, raw)
+            } else {
+                RValue::Unary(UnOp::Trunc32, raw)
+            };
+            return Ok(self.convert(out, Ty::Num, Repr::Int, &ty, repr));
+        }
+
+        let l = self.coerce(l, lt, lr, want_repr);
         let r = self.coerce(r, rt, rr, want_repr);
         Ok((RValue::Binary(op, l, r), ty, repr))
     }
@@ -1497,6 +1552,19 @@ impl<'a> Builder<'a> {
         };
         let (rv, t, r) = self.expr(&u.argument)?;
         let v = self.materialise(rv, t.clone(), r);
+        if matches!(op, UnOp::BitNot) {
+            // Like the binary bitwise operators, complement is 32-bit.
+            let i = self.coerce(v, t, r, Repr::Int);
+            let w = self.into_temp(RValue::Unary(UnOp::Trunc32, i), Ty::Num, Repr::Int);
+            let n = self.into_temp(RValue::Unary(UnOp::BitNot, w), Ty::Num, Repr::Int);
+            return Ok(self.convert(
+                RValue::Unary(UnOp::Trunc32, n),
+                Ty::Num,
+                Repr::Int,
+                &ty,
+                repr,
+            ));
+        }
         // Negation keeps the operand's representation, so the operand has to be
         // brought to the one the result is held in first.
         let v = if matches!(op, UnOp::Neg) { self.coerce(v, t, r, repr) } else { v };
@@ -1594,6 +1662,17 @@ impl<'a> Builder<'a> {
     fn truthy(&mut self, o: Operand, ty: &Ty) -> Operand {
         if *ty == Ty::Bool {
             return o;
+        }
+        // An empty string is falsy even though its pointer is not null, so the
+        // test is on the length rather than on the reference.
+        if ty.inner() == &Ty::Str && !ty.is_opt() {
+            let len = self.rt_call("ts_str_u16_len", vec![o], Ty::Num, Repr::Int);
+            let len = self.materialise(len, Ty::Num, Repr::Int);
+            return self.into_temp(
+                RValue::Binary(BinOp::Ne, len, Operand::Const(Const::Int(0))),
+                Ty::Bool,
+                Repr::Int,
+            );
         }
         // Everything else compares against its own zero, which for a pointer is
         // null and for a number is the zero of whichever representation it is
@@ -1806,8 +1885,17 @@ impl<'a> Builder<'a> {
             return self.method_call(c, m, ty, repr);
         }
 
+        if matches!(&c.callee, Expression::Super(_)) {
+            return self.super_ctor(c);
+        }
+
         if let Expression::Identifier(id) = &c.callee {
             let sym = self.sem.scoping().get_reference(id.reference_id()).symbol_id();
+            if sym.is_none() {
+                if let Some(v) = self.global_fn(id.name.as_str(), c, ty.clone(), repr)? {
+                    return Ok(v);
+                }
+            }
             if let Some((module, member)) = sym.and_then(|s| self.a.imports.get(&s)).cloned() {
                 return self.module_call(&module, &member, c);
             }
@@ -1854,6 +1942,108 @@ impl<'a> Builder<'a> {
 
     /// `console.log(a, b)` becomes a begin, one call per argument typed by what
     /// it is, and an end. The runtime owns the separator and the newline.
+    /// `super(...)` runs the base constructor on the object being built. It is
+    /// not a call through a vtable: the class is known at the call site.
+    fn super_ctor(&mut self, c: &'a CallExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let Some(cls) = self.body.self_class.clone() else {
+            return err(c.span, "`super()` outside a constructor");
+        };
+        let Some(base) = self.a.classes.get(&cls).and_then(|i| i.base.clone()) else {
+            return err(c.span, format!("`{cls}` has no base class"));
+        };
+        let Some(this) = self.this_local else {
+            return err(c.span, "`super()` outside a constructor");
+        };
+        let info = self.a.classes[&base].clone();
+        let params = info.ctor.clone().unwrap_or_default();
+        let mut args = vec![Operand::Copy(Place::Local(this))];
+        args.extend(self.args_as(c, &params, &info.ctor_repr)?);
+        if params.len() > info.ctor_min {
+            let given = c.arguments.len();
+            for (t, r) in params.iter().zip(&info.ctor_repr).skip(given) {
+                args.push(zero_of(t, *r));
+            }
+            args.push(Operand::Const(Const::Int(given as i64)));
+        }
+        let rv = self.user_call(format!("ts.{base}.ctor"), args, Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+    }
+
+    /// The conversion functions that are not attached to anything: String(x),
+    /// Number(s), parseInt and friends.
+    fn global_fn(
+        &mut self,
+        name: &str,
+        c: &'a CallExpression<'a>,
+        ty: Ty,
+        repr: Repr,
+    ) -> R<Option<(RValue, Ty, Repr)>> {
+        let Some(sig) = crate::builtins::global_fn(name) else { return Ok(None) };
+        // A local binding of the same name wins, and the caller already ruled
+        // that out before reaching here.
+        match name {
+            "String" => {
+                let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                    return err(c.span, "`String` takes one argument");
+                };
+                let (rv, t, r) = self.expr(e)?;
+                let o = self.materialise(rv, t.clone(), r);
+                let out = self.to_string_op(o, &t, r);
+                Ok(Some((RValue::Use(out), Ty::Str, Repr::F64)))
+            }
+            "Number" => {
+                let args = self.args_as(c, &sig.params, &[Repr::F64])?;
+                let rv = self.rt_call("ts_str_to_num", args, ty.clone(), repr);
+                Ok(Some((rv, ty, repr)))
+            }
+            "parseFloat" => {
+                let args = self.args_as(c, &sig.params, &[Repr::F64])?;
+                let rv = self.rt_call("ts_parse_float", args, ty.clone(), repr);
+                Ok(Some((rv, ty, repr)))
+            }
+            "parseInt" => {
+                let args = self.args_as(c, &sig.params, &[Repr::F64, Repr::F64])?;
+                // An omitted radix means "work it out", which the runtime
+                // spells as zero: a leading 0x is then hexadecimal. Passing ten
+                // instead would read "0x1f" as nothing at all.
+                let radix = args
+                    .get(1)
+                    .cloned()
+                    .unwrap_or(Operand::Const(Const::F64(0f64.to_bits())));
+                let rv = self.rt_call(
+                    "ts_parse_int",
+                    vec![args[0].clone(), radix],
+                    ty.clone(),
+                    repr,
+                );
+                Ok(Some((rv, ty, repr)))
+            }
+            "isNaN" | "isFinite" => {
+                let args = self.args_as(c, &sig.params, &[Repr::F64])?;
+                let v = args[0].clone();
+                if name == "isNaN" {
+                    return Ok(Some((
+                        RValue::Binary(BinOp::Ne, v.clone(), v),
+                        Ty::Bool,
+                        Repr::Int,
+                    )));
+                }
+                let abs = self.into_temp(
+                    RValue::Call {
+                        func: Callee::Intrinsic("llvm.fabs.f64".into(), "double"),
+                        args: vec![v],
+                    },
+                    Ty::Num,
+                    Repr::F64,
+                );
+                let inf = Operand::Const(Const::F64(f64::INFINITY.to_bits()));
+                Ok(Some((RValue::Binary(BinOp::Lt, abs, inf), Ty::Bool, Repr::Int)))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// A call into one of the `node:` modules. The table in `modules.rs` says
     /// which helper it becomes and how the arguments line up, so nothing about
     /// the shape of a built-in is written down twice.
@@ -2328,6 +2518,100 @@ impl<'a> Builder<'a> {
                     repr,
                 );
                 Ok((rv, ty, repr))
+            }
+            "indexOf" | "lastIndexOf" | "includes" => {
+                // A linear scan, inlined: the comparison depends on the element
+                // type, which a generic runtime helper would have to branch on.
+                let args = self.args_as(c, &[elem.clone()], &[elem_repr])?;
+                let Some(needle) = args.first().cloned() else {
+                    return err(span, format!("`{prop}` needs a value"));
+                };
+                let want_index = prop != "includes";
+                let out = self.temp(ty.clone(), repr);
+                let seed = if want_index {
+                    Operand::Const(Const::Int(-1))
+                } else {
+                    Operand::Const(Const::Bool(false))
+                };
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(seed)));
+
+                let idx = self.body.new_temp(Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(
+                    Place::Local(idx),
+                    RValue::Use(Operand::Const(Const::Int(0))),
+                ));
+                let head = self.fresh();
+                let body_b = self.fresh();
+                let step_b = self.fresh();
+                let exit = self.fresh();
+                self.terminate(Term::Goto(head));
+
+                self.start(head);
+                let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+                let more = self.into_temp(
+                    RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+
+                self.start(body_b);
+                let Some(base) = recv.local() else {
+                    return err(span, format!("`{prop}` on this expression is not supported yet"));
+                };
+                let item = self.into_temp(
+                    RValue::Load(Place::Index {
+                        base,
+                        index: Box::new(Operand::Copy(Place::Local(idx))),
+                    }),
+                    elem.clone(),
+                    elem_repr,
+                );
+                // Strings compare by content, everything else by value.
+                let same = if *elem == Ty::Str {
+                    self.rt_call(
+                        "ts_str_eq",
+                        vec![item, needle.clone()],
+                        Ty::Bool,
+                        Repr::Int,
+                    )
+                } else {
+                    RValue::Binary(BinOp::Eq, item, needle.clone())
+                };
+                let hit_c = self.materialise(same, Ty::Bool, Repr::Int);
+                let hit = self.fresh();
+                let after = self.fresh();
+                self.terminate(Term::If { cond: hit_c, then: hit, else_: after });
+
+                self.start(hit);
+                let found = if want_index {
+                    Operand::Copy(Place::Local(idx))
+                } else {
+                    Operand::Const(Const::Bool(true))
+                };
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(found)));
+                // lastIndexOf keeps looking; the others stop at the first hit.
+                if prop == "lastIndexOf" {
+                    self.terminate(Term::Goto(after));
+                } else {
+                    self.terminate(Term::Goto(exit));
+                }
+                self.start(after);
+                self.terminate(Term::Goto(step_b));
+
+                self.start(step_b);
+                self.emit(StmtKind::Assign(
+                    Place::Local(idx),
+                    RValue::Binary(
+                        BinOp::Add,
+                        Operand::Copy(Place::Local(idx)),
+                        Operand::Const(Const::Int(1)),
+                    ),
+                ));
+                self.terminate(Term::Goto(head));
+
+                self.start(exit);
+                Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
             }
             "concat" => {
                 let args = self.args_as(c, &[ty.clone()], &[Repr::F64])?;
@@ -2816,7 +3100,7 @@ impl<'a> Builder<'a> {
                 let radix = args
                     .get(1)
                     .cloned()
-                    .unwrap_or(Operand::Const(Const::F64(10f64.to_bits())));
+                    .unwrap_or(Operand::Const(Const::F64(0f64.to_bits())));
                 let rv = self.rt_call("ts_parse_int", vec![v, radix], ty.clone(), repr);
                 Ok((rv, ty, repr))
             }
