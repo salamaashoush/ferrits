@@ -153,6 +153,15 @@ impl<'a> Emitter<'a> {
             );
         }
 
+        // `Error` is synthesised when the program uses it without declaring
+        // one, and its constructor is small enough to write out directly.
+        if self.a.builtin_error {
+            m.push_str(
+                "\ndefine void @ts.Error.ctor(ptr %arg.this, ptr %m) #0 {\nentry:\n  \
+                 store ptr %m, ptr %arg.this\n  ret void\n}\n",
+            );
+        }
+
         for b in bodies {
             let text = self.function(b);
             m.push_str(&text);
@@ -960,6 +969,38 @@ impl<'a> Emitter<'a> {
                     "switch {ll} {v}, label %{} [{cases} ]",
                     label(*default)
                 ));
+            }
+            Term::Throw(o) => {
+                let (v, _) = self.operand(b, o);
+                self.rt_used("ts_throw");
+                self.line(format!("call void @ts_throw(ptr {v})"));
+                self.line("unreachable");
+            }
+            // A handler that does not catch lets the exception carry on. With
+            // setjmp unwinding that means jumping to the next handler out,
+            // which the runtime already knows how to find.
+            Term::Resume => {
+                self.rt_used("ts_current_exc");
+                self.rt_used("ts_throw");
+                let e = self.t();
+                self.line(format!("{e} = call ptr @ts_current_exc()"));
+                self.line(format!("call void @ts_throw(ptr {e})"));
+                self.line("unreachable");
+            }
+            // The unwind edge is recorded in the graph but not branched on:
+            // longjmp transfers control without the caller's participation.
+            // Emitting a landing pad here is what a leak-free throw needs.
+            Term::Call { func, args, dest, ret, .. } => {
+                let want = dest.as_ref().and_then(|d| place_ty(b, d));
+                let (v, ll) = self.call(b, func, args, want);
+                if let Some(d) = dest {
+                    if ll != "void" {
+                        let w = self.place_ll(b, d);
+                        let v = self.coerce(&v, &ll, &w);
+                        self.store(b, d, &v, &w);
+                    }
+                }
+                self.line(format!("br label %{}", label(*ret)));
             }
             other => unimplemented!("emit: terminator {other}"),
         }

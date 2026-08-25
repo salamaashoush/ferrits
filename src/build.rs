@@ -40,14 +40,29 @@ enum LamBody<'x> {
 }
 
 /// Builder state parked while a lifted body is built.
-struct SavedState {
+struct SavedState<'a> {
     body: Body,
     cur: BlockId,
     vars: HashMap<SymbolId, LocalId>,
     loops: Vec<LoopTargets>,
     labels: HashMap<String, LoopTargets>,
     unwind: Vec<BlockId>,
+    cleanups: Vec<Cleanup<'a>>,
     this_local: Option<LocalId>,
+    reachable: std::collections::HashSet<BlockId>,
+    dead: bool,
+}
+
+/// Work that has to run on every way out of a `try`, innermost last.
+///
+/// Leaving by falling off the end is the easy case. A return, a break or a
+/// continue also leaves, and each has to pop the handler it pushed and run any
+/// finally on the way, or the handler stack drifts and the finally silently
+/// does not happen.
+#[derive(Clone, Copy)]
+enum Cleanup<'x> {
+    PopHandler,
+    Finally(&'x BlockStatement<'x>),
 }
 
 /// Where `break` and `continue` go for one enclosing loop or switch.
@@ -72,6 +87,11 @@ pub struct Builder<'a> {
     pending_label: Option<String>,
     /// Source position for statements emitted right now.
     span: Span,
+    /// No edge reaches the current point, so nothing more is written down.
+    dead: bool,
+    /// Blocks some terminator names. Anything else is unreachable, and a join
+    /// both arms left by returning is exactly that.
+    reachable: std::collections::HashSet<BlockId>,
     /// The receiver of the method being built, which is its first local.
     this_local: Option<LocalId>,
     /// Top-level bindings some function body reads, which live at module scope
@@ -87,6 +107,8 @@ pub struct Builder<'a> {
     /// Innermost-last stack of blocks a throw unwinds to. Empty means the
     /// throw leaves the function.
     unwind: Vec<BlockId>,
+    /// Handler pops and finally blocks owed by the enclosing `try`s.
+    cleanups: Vec<Cleanup<'a>>,
     /// Interned string literals, shared across every body in the module.
     pub strings: Vec<String>,
     string_index: HashMap<String, u32>,
@@ -106,8 +128,11 @@ impl<'a> Builder<'a> {
             labels: HashMap::new(),
             pending_label: None,
             span: Span::default(),
+            dead: false,
+            reachable: std::collections::HashSet::new(),
             this_local: None,
             unwind: Vec::new(),
+            cleanups: Vec::new(),
             strings: Vec::new(),
             string_index: HashMap::new(),
             used_rt: std::collections::BTreeSet::new(),
@@ -121,31 +146,53 @@ impl<'a> Builder<'a> {
     // ----------------------------------------------------------- plumbing
 
     fn emit(&mut self, k: StmtKind) {
+        // Nothing after a return, a break or a throw can run, so it is not
+        // written down. Emitting it anyway leaves statements in a block no edge
+        // reaches, which the verifier rejects and the backend would emit for
+        // nothing.
+        if self.dead {
+            return;
+        }
         let b = self.cur;
         let span = self.span;
         self.body.block(b).stmts.push(Stmt::new(k, span));
     }
 
     fn terminate(&mut self, t: Term) {
+        if self.dead {
+            return;
+        }
         let b = self.cur;
         let span = self.span;
         if matches!(self.body.blocks[b as usize].term, Term::Unreachable) {
+            // Naming a block as a successor is what makes it reachable, and a
+            // block nothing named is one no statement should be written into.
+            for succ in t.successors() {
+                self.reachable.insert(succ);
+            }
             let blk = self.body.block(b);
             blk.term = t;
             blk.span = span;
         }
     }
 
-    /// Lower `f` with `span` as the source position for everything it emits.
-    fn at<T>(&mut self, span: Span, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
-        let saved = std::mem::replace(&mut self.span, span);
-        let r = f(self);
-        self.span = saved;
-        r
-    }
-
     fn start(&mut self, b: BlockId) {
         self.cur = b;
+        self.dead = !self.reachable.contains(&b);
+    }
+
+    /// Begin a body at a block nothing jumps to, because control arrives from
+    /// outside the graph.
+    fn start_entry(&mut self, b: BlockId) {
+        self.reachable.insert(b);
+        self.start(b);
+    }
+
+    /// Everything from here to the next block start is unreachable.
+    fn stop(&mut self) {
+        let dead = self.fresh();
+        self.start(dead);
+        self.dead = true;
     }
 
     fn fresh(&mut self) -> BlockId {
@@ -245,7 +292,8 @@ impl<'a> Builder<'a> {
         self.body = Body::new("main".into(), (Ty::Void, Repr::Int));
         self.body.is_entry = true;
         let entry = self.fresh();
-        self.start(entry);
+        self.reachable.clear();
+        self.start_entry(entry);
         for stmt in &program.body {
             // Declarations are emitted as their own bodies elsewhere.
             if matches!(
@@ -368,7 +416,8 @@ impl<'a> Builder<'a> {
         }
 
         let entry = self.fresh();
-        self.start(entry);
+        self.reachable.clear();
+        self.start_entry(entry);
         if let Some((m, _)) = declared {
             let params = info.ctor.clone().unwrap_or_default();
             self.bind_defaults(&m.value.params, &params, &info.ctor_repr, info.ctor_min)?;
@@ -450,7 +499,8 @@ impl<'a> Builder<'a> {
         }
 
         let entry = self.fresh();
-        self.start(entry);
+        self.reachable.clear();
+        self.start_entry(entry);
         self.flush_param_cells();
         self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
         for st in &fbody.statements {
@@ -555,7 +605,8 @@ impl<'a> Builder<'a> {
         }
 
         let entry = self.fresh();
-        self.start(entry);
+        self.reachable.clear();
+        self.start_entry(entry);
         self.flush_param_cells();
         self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
         for st in &fbody.statements {
@@ -599,11 +650,12 @@ impl<'a> Builder<'a> {
             Statement::ThrowStatement(s) => {
                 let (rv, ty, repr) = self.expr(&s.argument)?;
                 let o = self.materialise(rv, ty, repr);
+                self.used_rt.insert("ts_throw");
                 self.terminate(Term::Throw(o));
-                let dead = self.fresh();
-                self.start(dead);
+                self.stop();
                 Ok(())
             }
+            Statement::TryStatement(s) => self.try_stmt(s),
             Statement::ForOfStatement(s) => self.for_of(s),
             Statement::SwitchStatement(s) => self.switch_stmt(s),
             Statement::LabeledStatement(s) => {
@@ -801,6 +853,102 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// `try` / `catch` / `finally`.
+    ///
+    /// The runtime unwinds with setjmp and longjmp, so a throw jumps straight
+    /// to the nearest handler and the frames in between never run. That is why
+    /// the unwind edge recorded here is not branched on by the emitter: it
+    /// says where a release would have to go, which is what the release pass
+    /// needs, and turning it into a real landing pad is what makes a throw
+    /// through a frame stop leaking that frame.
+    fn try_stmt(&mut self, t: &'a TryStatement<'a>) -> R<()> {
+        let body_b = self.fresh();
+        let catch_b = self.fresh();
+        let end_b = self.fresh();
+
+        let jb = self.into_temp(
+            self.rt_call_pure("ts_handler_push"),
+            Ty::Undef,
+            Repr::F64,
+        );
+        let r = self.into_temp(
+            RValue::Call { func: Callee::Runtime("_setjmp"), args: vec![jb] },
+            Ty::Num,
+            Repr::Int,
+        );
+        self.used_rt.insert("ts_handler_push");
+        self.used_rt.insert("_setjmp");
+        let fresh_entry = self.into_temp(
+            RValue::Binary(BinOp::Eq, r, Operand::Const(Const::Int(0))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: fresh_entry, then: body_b, else_: catch_b });
+
+        // Inside the block, a call that throws lands in the handler.
+        self.start(body_b);
+        self.unwind.push(catch_b);
+        let depth = self.cleanups.len();
+        self.cleanups.push(Cleanup::PopHandler);
+        if let Some(f) = &t.finalizer {
+            self.cleanups.push(Cleanup::Finally(f));
+        }
+        for st in &t.block.body {
+            self.stmt(st)?;
+        }
+        // Falling off the end owes the same work every other exit does.
+        self.run_cleanups(depth)?;
+        self.cleanups.truncate(depth);
+        self.unwind.pop();
+        self.terminate(Term::Goto(end_b));
+
+        // The handler runs with its own try's cleanups already discharged: the
+        // runtime popped the handler when it jumped here.
+        self.start(catch_b);
+        // The runtime popped the handler when it jumped here, so the catch owes
+        // only the finally. It still owes it on every way out, including a
+        // return from inside the handler.
+        let catch_depth = self.cleanups.len();
+        if let Some(f) = &t.finalizer {
+            self.cleanups.push(Cleanup::Finally(f));
+        }
+        if let Some(handler) = &t.handler {
+            if let Some(param) = &handler.param {
+                let BindingPattern::BindingIdentifier(id) = &param.pattern else {
+                    return err(t.span, "a destructured catch binding is not supported yet");
+                };
+                if let Some(sym) = self.sym_of(id) {
+                    let ty = self.var_ty(sym);
+                    let repr = self.var_repr(sym);
+                    let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
+                    self.vars.insert(sym, l);
+                    let exc = self.rt_call("ts_current_exc", vec![], ty, repr);
+                    self.emit(StmtKind::Assign(Place::Local(l), exc));
+                }
+            }
+            for st in &handler.body.body {
+                self.stmt(st)?;
+            }
+        }
+        self.run_cleanups(catch_depth)?;
+        self.cleanups.truncate(catch_depth);
+        // With no catch clause the exception carries on outward, after the
+        // finally has run.
+        if t.handler.is_none() {
+            self.terminate(Term::Resume);
+        } else {
+            self.terminate(Term::Goto(end_b));
+        }
+
+        self.start(end_b);
+        Ok(())
+    }
+
+    /// A runtime call with no arguments that cannot throw.
+    fn rt_call_pure(&self, name: &'static str) -> RValue {
+        RValue::Call { func: Callee::Runtime(name), args: vec![] }
+    }
+
     /// `for (const x of xs)`. Over an array this is an index loop rather than
     /// an iterator: the length is read once per turn and the element is loaded
     /// directly, which is what lets the bounds check fall away.
@@ -914,7 +1062,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(default_target));
 
         // Bodies second, each falling into the one after it.
-        self.loops.push(LoopTargets { brk: exit, cont: None, finally_depth: self.unwind.len() });
+        self.loops.push(LoopTargets { brk: exit, cont: None, finally_depth: self.cleanups.len() });
         for (i, case) in s.cases.iter().enumerate() {
             self.start(bodies[i]);
             for st in &case.consequent {
@@ -930,6 +1078,8 @@ impl<'a> Builder<'a> {
     }
 
     fn return_stmt(&mut self, s: &'a ReturnStatement<'a>) -> R<()> {
+        // The value is computed before the cleanups run, because a finally can
+        // see and change the state the expression read.
         let val = match &s.argument {
             None => None,
             Some(e) => {
@@ -938,9 +1088,9 @@ impl<'a> Builder<'a> {
                 Some(self.materialise(rv, t, r))
             }
         };
+        self.run_cleanups(0)?;
         self.terminate(Term::Return(val));
-        let dead = self.fresh();
-        self.start(dead);
+        self.stop();
         Ok(())
     }
 
@@ -952,9 +1102,9 @@ impl<'a> Builder<'a> {
         let Some(t) = target else {
             return err(s.span, "break outside a loop or switch");
         };
+        self.run_cleanups(t.finally_depth)?;
         self.terminate(Term::Goto(t.brk));
-        let dead = self.fresh();
-        self.start(dead);
+        self.stop();
         Ok(())
     }
 
@@ -966,14 +1116,32 @@ impl<'a> Builder<'a> {
         let Some(t) = target.and_then(|t| t.cont.map(|c| (c, t.finally_depth))) else {
             return err(s.span, "continue outside a loop");
         };
+        self.run_cleanups(t.1)?;
         self.terminate(Term::Goto(t.0));
-        let dead = self.fresh();
-        self.start(dead);
+        self.stop();
+        Ok(())
+    }
+
+    /// Run everything owed above `depth`, innermost first.
+    fn run_cleanups(&mut self, depth: usize) -> R<()> {
+        for i in (depth..self.cleanups.len()).rev() {
+            match self.cleanups[i] {
+                Cleanup::PopHandler => {
+                    let rv = self.rt_call("ts_handler_pop", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(rv));
+                }
+                Cleanup::Finally(block) => {
+                    for st in &block.body {
+                        self.stmt(st)?;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
     fn push_loop(&mut self, cont: BlockId, brk: BlockId) {
-        let t = LoopTargets { brk, cont: Some(cont), finally_depth: self.unwind.len() };
+        let t = LoopTargets { brk, cont: Some(cont), finally_depth: self.cleanups.len() };
         if let Some(name) = self.pending_label.take() {
             self.labels.insert(name, t.clone());
         }
@@ -1801,14 +1969,23 @@ impl<'a> Builder<'a> {
     fn console_log(&mut self, c: &'a CallExpression<'a>, to_err: bool) -> R<(RValue, Ty, Repr)> {
         let begin = if to_err { "ts_err_begin" } else { "ts_log_begin" };
         let end = if to_err { "ts_err_end" } else { "ts_log_end" };
-        let rv = self.rt_call(begin, vec![], Ty::Void, Repr::Int);
-        self.emit(StmtKind::Eval(rv));
+
+        // Every argument is evaluated before the line is opened. That is the
+        // order JavaScript uses, and it is what keeps a console.log inside an
+        // argument from printing in the middle of this one.
+        let mut values = Vec::new();
         for arg in &c.arguments {
             let Some(e) = arg.as_expression() else {
                 return err(c.span, "spread arguments are not supported yet in the MIR builder");
             };
             let (rv, t, r) = self.expr(e)?;
             let o = self.materialise(rv, t.clone(), r);
+            values.push((o, t, r));
+        }
+
+        let rv = self.rt_call(begin, vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        for (o, t, r) in values {
             self.log_one(o, &t, r)?;
         }
         let rv = self.rt_call(end, vec![], Ty::Void, Repr::Int);
@@ -2892,7 +3069,8 @@ impl<'a> Builder<'a> {
         }
 
         let entry = self.fresh();
-        self.start(entry);
+        self.reachable.clear();
+        self.start_entry(entry);
         self.flush_param_cells();
 
         // Captures are read out of the environment into ordinary locals, so
@@ -2967,26 +3145,32 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn swap_out(&mut self) -> SavedState {
+    fn swap_out(&mut self) -> SavedState<'a> {
         SavedState {
+            reachable: std::mem::take(&mut self.reachable),
+            dead: self.dead,
             body: std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))),
             cur: self.cur,
             vars: std::mem::take(&mut self.vars),
             loops: std::mem::take(&mut self.loops),
             labels: std::mem::take(&mut self.labels),
             unwind: std::mem::take(&mut self.unwind),
+            cleanups: std::mem::take(&mut self.cleanups),
             this_local: self.this_local.take(),
         }
     }
 
-    fn swap_in(&mut self, s: SavedState) {
+    fn swap_in(&mut self, s: SavedState<'a>) {
         self.body = s.body;
         self.cur = s.cur;
         self.vars = s.vars;
         self.loops = s.loops;
         self.labels = s.labels;
         self.unwind = s.unwind;
+        self.cleanups = s.cleanups;
         self.this_local = s.this_local;
+        self.reachable = s.reachable;
+        self.dead = s.dead;
     }
 
     fn object_lit(&mut self, o: &'a ObjectExpression<'a>) -> R<(RValue, Ty, Repr)> {
