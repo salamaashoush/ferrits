@@ -74,20 +74,33 @@ void ts_oob(int64_t index, int64_t len) {
 //
 // Everything here is behind `-DTS_STATS`, which the driver passes only for
 // `--stats`, so an ordinary build allocates exactly as it did before.
+// What each allocation was for. Knowing that a workload is 90% string
+// headers and 10% array payload decides which one is worth fixing first.
+enum TsAllocKind {
+  TS_K_OBJECT, TS_K_STR_HDR, TS_K_STR_DATA, TS_K_ARRAY_HDR, TS_K_ARRAY_DATA,
+  TS_K_MAP, TS_K_TASK, TS_K_MISC, TS_K__N
+};
 #ifdef TS_STATS
+static const char *const ts_kind_name[TS_K__N] = {
+  "object", "str.hdr", "str.data", "arr.hdr", "arr.data", "map", "task", "misc"
+};
 static struct {
   uint64_t allocs;
   uint64_t bytes;
   uint64_t reserved;
   uint64_t live;
   uint64_t peak;
+  uint64_t k_allocs[TS_K__N];
+  uint64_t k_bytes[TS_K__N];
 } ts_stats;
 
-static void stat_req(size_t n) {
+static void stat_req_k(size_t n, enum TsAllocKind k) {
   ts_stats.allocs++;
   ts_stats.bytes += n;
   ts_stats.live += n;
   if (ts_stats.live > ts_stats.peak) ts_stats.peak = ts_stats.live;
+  ts_stats.k_allocs[k]++;
+  ts_stats.k_bytes[k] += n;
 }
 static void stat_reserve(size_t n) { ts_stats.reserved += n; }
 static void stat_release(size_t n) { ts_stats.live -= n; }
@@ -98,26 +111,33 @@ static void ts_stats_dump(void) {
           (unsigned long long)ts_stats.allocs, (unsigned long long)ts_stats.bytes,
           (unsigned long long)ts_stats.reserved, (unsigned long long)ts_stats.peak,
           (unsigned long long)ts_stats.live);
+  for (int i = 0; i < TS_K__N; i++) {
+    if (!ts_stats.k_allocs[i]) continue;
+    fprintf(stderr, "tsllvm-stats   %-9s allocs=%-10llu bytes=%llu\n",
+            ts_kind_name[i], (unsigned long long)ts_stats.k_allocs[i],
+            (unsigned long long)ts_stats.k_bytes[i]);
+  }
 }
 __attribute__((constructor)) static void ts_stats_install(void) {
   atexit(ts_stats_dump);
 }
 #else
-#define stat_req(n)     ((void)0)
-#define stat_reserve(n) ((void)0)
-#define stat_release(n) ((void)0)
+#define stat_req_k(n, k) ((void)0)
+#define stat_reserve(n)  ((void)0)
+#define stat_release(n)  ((void)0)
 #endif
 
-static void *xalloc(size_t n) {
+static void *xalloc_k(size_t n, enum TsAllocKind k) {
   void *p = calloc(1, n ? n : 1);
   if (!p) {
     fputs("tsllvm: out of memory\n", stderr);
     exit(1);
   }
-  stat_req(n ? n : 1);
+  stat_req_k(n ? n : 1, k);
   stat_reserve(n ? n : 1);
   return p;
 }
+#define xalloc(n) xalloc_k((n), TS_K_MISC)
 
 // Nothing is ever freed (there is no GC yet), so object allocation is a
 // pointer bump inside 1 MiB chunks rather than a malloc call. Escaping objects
@@ -126,7 +146,7 @@ static void *xalloc(size_t n) {
 static char *bump_ptr = NULL;
 static size_t bump_left = 0;
 
-static void *bump(size_t n) {
+static void *bump_k(size_t n, enum TsAllocKind k) {
   n = (n + 15) & ~(size_t)15;
   if (n > bump_left) {
     size_t chunk = n > TS_CHUNK ? n : TS_CHUNK;
@@ -144,9 +164,10 @@ static void *bump(size_t n) {
   void *p = bump_ptr;
   bump_ptr += n;
   bump_left -= n;
-  stat_req(n);
+  stat_req_k(n, k);
   return p;
 }
+#define bump(n) bump_k((n), TS_K_MISC)
 
 static void trap(const char *msg) {
   fprintf(stderr, "tsllvm: %s\n", msg);
@@ -156,7 +177,7 @@ static void trap(const char *msg) {
 const char *ts_str_flatten(TsString *s);
 
 void *ts_alloc(int64_t size) {
-  void *p = bump((size_t)size);
+  void *p = bump_k((size_t)size, TS_K_OBJECT);
   memset(p, 0, (size_t)size);
   return p;
 }
@@ -164,7 +185,7 @@ void *ts_alloc(int64_t size) {
 // ---------------------------------------------------------------- strings
 
 static TsString *str_alloc(char *data, int64_t len) {
-  TsString *s = bump(sizeof(TsString));
+  TsString *s = bump_k(sizeof(TsString), TS_K_STR_HDR);
   s->len = len;
   s->data = data;
   s->left = NULL;
@@ -271,13 +292,13 @@ int32_t ts_str_eq(TsString *a, TsString *b) {
 // spec's fixed-vs-exponential formatting rules, which %g does not match.
 TsString *ts_num_to_str(double x) {
   char buf[64], out[64];
-  if (isnan(x)) return str_alloc(strcpy(xalloc(4), "NaN"), 3);
+  if (isnan(x)) return str_alloc(strcpy(xalloc_k(4, TS_K_STR_DATA), "NaN"), 3);
   if (isinf(x)) {
     const char *s = x > 0 ? "Infinity" : "-Infinity";
     int64_t n = (int64_t)strlen(s);
-    return str_alloc(memcpy(xalloc((size_t)n + 1), s, (size_t)n + 1), n);
+    return str_alloc(memcpy(xalloc_k((size_t)n + 1, TS_K_STR_DATA), s, (size_t)n + 1), n);
   }
-  if (x == 0) return str_alloc(strcpy(xalloc(2), "0"), 1);
+  if (x == 0) return str_alloc(strcpy(xalloc_k(2, TS_K_STR_DATA), "0"), 1);
 
   for (int prec = 0; prec <= 17; prec++) {
     snprintf(buf, sizeof buf, "%.*e", prec, x);
@@ -324,30 +345,30 @@ TsString *ts_num_to_str(double x) {
   }
   *o = 0;
   int64_t len = o - out;
-  return str_alloc(memcpy(xalloc((size_t)len + 1), out, (size_t)len + 1), len);
+  return str_alloc(memcpy(xalloc_k((size_t)len + 1, TS_K_STR_DATA), out, (size_t)len + 1), len);
 }
 
 // Integers skip the shortest-round-trip search entirely.
 TsString *ts_int_to_str(int64_t v) {
   char buf[24];
   int n = snprintf(buf, sizeof buf, "%lld", (long long)v);
-  return str_alloc(memcpy(xalloc((size_t)n + 1), buf, (size_t)n + 1), n);
+  return str_alloc(memcpy(xalloc_k((size_t)n + 1, TS_K_STR_DATA), buf, (size_t)n + 1), n);
 }
 
 TsString *ts_bool_to_str(int32_t b) {
   const char *s = b ? "true" : "false";
   int64_t n = (int64_t)strlen(s);
-  return str_alloc(memcpy(xalloc((size_t)n + 1), s, (size_t)n + 1), n);
+  return str_alloc(memcpy(xalloc_k((size_t)n + 1, TS_K_STR_DATA), s, (size_t)n + 1), n);
 }
 
 // ----------------------------------------------------------------- arrays
 
 TsArray *ts_array_new(int64_t elem_size, int64_t len) {
-  TsArray *a = xalloc(sizeof(TsArray));
+  TsArray *a = xalloc_k(sizeof(TsArray), TS_K_ARRAY_HDR);
   a->len = len;
   a->cap = len < 8 ? 8 : len;
   a->elem_size = elem_size;
-  a->data = xalloc((size_t)(a->cap * elem_size));
+  a->data = xalloc_k((size_t)(a->cap * elem_size), TS_K_ARRAY_DATA);
   return a;
 }
 
@@ -356,7 +377,7 @@ static void grow_to(TsArray *a, int64_t cap) {
   while (n < cap) n *= 2;
   char *d = realloc(a->data, (size_t)(n * a->elem_size));
   if (!d) trap("out of memory");
-  stat_req((size_t)((n - a->cap) * a->elem_size));
+  stat_req_k((size_t)((n - a->cap) * a->elem_size), TS_K_ARRAY_DATA);
   stat_reserve((size_t)((n - a->cap) * a->elem_size));
   memset(d + a->cap * a->elem_size, 0, (size_t)((n - a->cap) * a->elem_size));
   a->data = d;
@@ -397,7 +418,7 @@ static Handler *ts_handlers = NULL;
 static void *ts_exc = NULL;
 
 void *ts_handler_push(void) {
-  Handler *h = xalloc(sizeof(Handler));
+  Handler *h = xalloc_k(sizeof(Handler), TS_K_MISC);
   h->prev = ts_handlers;
   ts_handlers = h;
   return h->buf;
@@ -510,7 +531,7 @@ static TsString *str_sub(TsString *s, int64_t from, int64_t to) {
   if (to < from) to = from;
   const char *base = ts_str_flatten(s);
   int64_t n = to - from;
-  TsString *v = bump(sizeof(TsString));
+  TsString *v = bump_k(sizeof(TsString), TS_K_STR_HDR);
   v->len = n;
   v->data = base + from;
   v->left = NULL;
@@ -1094,19 +1115,19 @@ static int map_eq(TsMap *m, MapEntry *e, double kn, TsString *ks) {
 }
 
 TsMap *ts_map_new(int32_t key_is_string) {
-  TsMap *m = xalloc(sizeof(TsMap));
+  TsMap *m = xalloc_k(sizeof(TsMap), TS_K_MAP);
   m->key_is_string = key_is_string;
   m->cap = 8;
-  m->entries = xalloc(sizeof(MapEntry) * (size_t)m->cap);
+  m->entries = xalloc_k(sizeof(MapEntry) * (size_t)m->cap, TS_K_MAP);
   m->index_cap = 16;
-  m->index = xalloc(sizeof(int64_t) * (size_t)m->index_cap);
+  m->index = xalloc_k(sizeof(int64_t) * (size_t)m->index_cap, TS_K_MAP);
   return m;
 }
 
 static void map_reindex(TsMap *m, int64_t new_cap) {
   free(m->index);
   m->index_cap = new_cap;
-  m->index = xalloc(sizeof(int64_t) * (size_t)new_cap);
+  m->index = xalloc_k(sizeof(int64_t) * (size_t)new_cap, TS_K_MAP);
   for (int64_t i = 0; i < m->used; i++) {
     if (!m->entries[i].live) continue;
     uint64_t slot = m->entries[i].hash & (uint64_t)(new_cap - 1);
@@ -1142,7 +1163,7 @@ uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
       m->cap *= 2;
       m->entries = realloc(m->entries, sizeof(MapEntry) * (size_t)m->cap);
       if (!m->entries) trap("out of memory");
-      stat_req(sizeof(MapEntry) * (size_t)m->cap / 2);
+      stat_req_k(sizeof(MapEntry) * (size_t)m->cap / 2, TS_K_MAP);
       stat_reserve(sizeof(MapEntry) * (size_t)m->cap / 2);
     }
     map_reindex(m, m->index_cap);
@@ -1478,7 +1499,7 @@ static double now_ms_f(void) {
 }
 
 TsPromise *ts_promise_new(void) {
-  TsPromise *p = xalloc(sizeof(TsPromise));
+  TsPromise *p = xalloc_k(sizeof(TsPromise), TS_K_MISC);
   return p;
 }
 
@@ -1524,12 +1545,12 @@ static void task_trampoline(void) {
 }
 
 TsPromise *ts_spawn(void (*entry)(void *), void *arg) {
-  TsTask *t = xalloc(sizeof(TsTask));
+  TsTask *t = xalloc_k(sizeof(TsTask), TS_K_TASK);
   // A pooled stack was already counted when it was first taken from the OS.
   int fresh_stack = !stack_pool_n;
   t->stack = stack_pool_n ? stack_pool[--stack_pool_n] : malloc(TS_STACK_SIZE);
   if (!t->stack) trap("out of memory for a task stack");
-  if (fresh_stack) { stat_req(TS_STACK_SIZE); stat_reserve(TS_STACK_SIZE); }
+  if (fresh_stack) { stat_req_k(TS_STACK_SIZE, TS_K_TASK); stat_reserve(TS_STACK_SIZE); }
   t->entry = entry;
   t->arg = arg;
   t->promise = ts_promise_new();
@@ -1634,7 +1655,7 @@ void ts_run_loop(void) {
 }
 
 TsPromise *ts_timer(double ms) {
-  Timer *t = xalloc(sizeof(Timer));
+  Timer *t = xalloc_k(sizeof(Timer), TS_K_MISC);
   t->due_ms = now_ms_f() + (ms < 0 ? 0 : ms);
   t->promise = ts_promise_new();
   t->next = timers;
