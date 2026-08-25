@@ -170,7 +170,8 @@ impl<'a> Emitter<'a> {
             if d.ty == Ty::Void || d.ty == Ty::Never {
                 continue;
             }
-            let _ = writeln!(entry, "  {} = alloca {}", slot(i as LocalId), d.ty.ll_repr(d.repr));
+            let ll = if d.boxed { "ptr" } else { d.ty.ll_repr(d.repr) };
+            let _ = writeln!(entry, "  {} = alloca {ll}", slot(i as LocalId));
         }
         for &p in &b.params {
             let ll = b.locals[p as usize].ty.ll_repr(b.repr_of(p));
@@ -208,7 +209,14 @@ impl<'a> Emitter<'a> {
             StmtKind::Assign(place, rv) => {
                 let (v, ll) = self.rvalue(b, rv, place_ty(b, place));
                 if ll != "void" {
-                    self.store(b, place, &v, &ll);
+                    // Store at the destination's type, not the value's. With
+                    // opaque pointers an i64 written into a slot holding a
+                    // double passes the verifier and reads back as garbage, so
+                    // the conversion belongs here rather than at each of the
+                    // places that could produce a mismatch.
+                    let want = self.place_ll(b, place);
+                    let v = self.coerce(&v, &ll, &want);
+                    self.store(b, place, &v, &want);
                 }
             }
             StmtKind::Eval(rv) => {
@@ -232,6 +240,33 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// The LLVM type held at a place.
+    fn place_ll(&self, b: &Body, place: &Place) -> String {
+        match place {
+            Place::Local(l) => {
+                if b.locals[*l as usize].boxed {
+                    "ptr".into()
+                } else {
+                    b.locals[*l as usize].ty.ll_repr(b.repr_of(*l)).into()
+                }
+            }
+            Place::Cell(l) => b.locals[*l as usize].ty.ll_repr(b.repr_of(*l)).into(),
+            Place::Field { owner, index, .. } => self.field_ll(owner, *index),
+            Place::Index { base, .. } => self.elem_ll(b, *base).into(),
+            Place::Global(_) => "ptr".into(),
+        }
+    }
+
+    /// What one element of an array occupies. A number is always held as a
+    /// double so that boxing and indexing agree, and every other element type
+    /// keeps its own shape.
+    fn elem_ll(&self, b: &Body, base: LocalId) -> &'static str {
+        match b.locals[base as usize].ty.inner() {
+            Ty::Array(e) => e.ll_repr(Repr::F64),
+            _ => "ptr",
+        }
+    }
+
     fn store(&mut self, b: &Body, place: &Place, v: &str, ll: &str) {
         match place {
             Place::Local(l) => self.line(format!("store {ll} {v}, ptr {}", slot(*l))),
@@ -247,7 +282,8 @@ impl<'a> Emitter<'a> {
             }
             Place::Index { base, index } => {
                 let arr = self.load_local(b, *base);
-                let (idx, _) = self.operand(b, index);
+                let (idx, ill) = self.operand(b, index);
+                let idx = self.to_i64(&idx, &ill);
                 let p = self.elem_ptr(&arr, &idx, ll);
                 self.line(format!("store {ll} {v}, ptr {p}"));
             }
@@ -256,7 +292,11 @@ impl<'a> Emitter<'a> {
     }
 
     fn load_local(&mut self, b: &Body, l: LocalId) -> String {
-        let ll = b.locals[l as usize].ty.ll_repr(b.repr_of(l));
+        let ll = if b.locals[l as usize].boxed {
+            "ptr"
+        } else {
+            b.locals[l as usize].ty.ll_repr(b.repr_of(l))
+        };
         let t = self.t();
         self.line(format!("{t} = load {ll}, ptr {}", slot(l)));
         t
@@ -355,6 +395,21 @@ impl<'a> Emitter<'a> {
                 self.array(b, elem, *elem_repr, items)
             }
             RValue::New { class, args, on_stack } => self.new_object(b, class, args, *on_stack),
+            RValue::Box(o) => {
+                let (v, ll) = self.operand(b, o);
+                let v = self.coerce(&v, &ll, "double");
+                self.rt_used("ts_alloc");
+                let p = self.t();
+                self.line(format!("{p} = call ptr @ts_alloc(i64 8)"));
+                self.line(format!("store double {v}, ptr {p}"));
+                (p, "ptr".into())
+            }
+            RValue::Unbox(o) => {
+                let (v, _) = self.operand(b, o);
+                let t = self.t();
+                self.line(format!("{t} = load double, ptr {v}"));
+                (t, "double".into())
+            }
             other => {
                 // Everything reaching here is a form the builder does not yet
                 // produce; leaving it silent would emit wrong code.
@@ -366,7 +421,11 @@ impl<'a> Emitter<'a> {
     fn load_place(&mut self, b: &Body, p: &Place) -> (String, String) {
         match p {
             Place::Local(l) => {
-                let ll = b.locals[*l as usize].ty.ll_repr(b.repr_of(*l));
+                let ll = if b.locals[*l as usize].boxed {
+                    "ptr"
+                } else {
+                    b.locals[*l as usize].ty.ll_repr(b.repr_of(*l))
+                };
                 (self.load_local(b, *l), ll.to_string())
             }
             Place::Cell(l) => {
@@ -389,10 +448,7 @@ impl<'a> Emitter<'a> {
                 let arr = self.load_local(b, *base);
                 let (idx, ill) = self.operand(b, index);
                 let idx = self.to_i64(&idx, &ill);
-                let ll = match b.locals[*base as usize].ty.inner() {
-                    Ty::Array(e) => e.ll_repr(Repr::F64),
-                    _ => "ptr",
-                };
+                let ll = self.elem_ll(b, *base);
                 let ep = self.elem_ptr(&arr, &idx, ll);
                 let t = self.t();
                 self.line(format!("{t} = load {ll}, ptr {ep}"));
@@ -468,7 +524,15 @@ impl<'a> Emitter<'a> {
         let f = all == "double" || cll == "double";
         let ptr = all == "ptr" || cll == "ptr";
         let t = self.t();
-        let ll = if f { "double" } else if ptr { "ptr" } else { "i64" };
+        let ll = if f {
+            "double"
+        } else if ptr {
+            "ptr"
+        } else if all == "i1" {
+            "i1"
+        } else {
+            "i64"
+        };
 
         let instr = match (op, f) {
             (BinOp::Add, false) => format!("add i64 {a}, {c}"),
@@ -481,6 +545,9 @@ impl<'a> Emitter<'a> {
             (BinOp::Div, true) => format!("fdiv double {a}, {c}"),
             (BinOp::Rem, false) => format!("srem i64 {a}, {c}"),
             (BinOp::Rem, true) => format!("frem double {a}, {c}"),
+            (BinOp::BitAnd, _) if all == "i1" => format!("and i1 {a}, {c}"),
+            (BinOp::BitOr, _) if all == "i1" => format!("or i1 {a}, {c}"),
+            (BinOp::BitXor, _) if all == "i1" => format!("xor i1 {a}, {c}"),
             (BinOp::BitAnd, _) => format!("and i64 {a}, {c}"),
             (BinOp::BitOr, _) => format!("or i64 {a}, {c}"),
             (BinOp::BitXor, _) => format!("xor i64 {a}, {c}"),

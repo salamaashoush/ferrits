@@ -289,6 +289,10 @@ impl<'a> Builder<'a> {
 
         let entry = self.fresh();
         self.start(entry);
+        if let Some((m, _)) = declared {
+            let params = info.ctor.clone().unwrap_or_default();
+            self.bind_defaults(&m.value.params, &params, &info.ctor_repr, info.ctor_min)?;
+        }
         // Field initialisers run before the constructor body, as they do in
         // JavaScript.
         for el in &class.body.body {
@@ -359,6 +363,7 @@ impl<'a> Builder<'a> {
 
         let entry = self.fresh();
         self.start(entry);
+        self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
         for st in &fbody.statements {
             self.stmt(st)?;
         }
@@ -370,6 +375,58 @@ impl<'a> Builder<'a> {
         self.this_local = None;
         let _ = span;
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// Defaults are evaluated in the callee, so a default may name an earlier
+    /// parameter. The caller passes a slot for every parameter plus the count
+    /// it actually supplied, and each defaulted parameter is overwritten when
+    /// the count says it was not given.
+    fn bind_defaults(
+        &mut self,
+        params: &'a FormalParameters<'a>,
+        tys: &[Ty],
+        reprs: &[Repr],
+        min_args: usize,
+    ) -> R<()> {
+        if min_args >= tys.len() {
+            return Ok(());
+        }
+        let argc = self.body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
+        self.body.params.push(argc);
+
+        for (i, p) in params.items.iter().enumerate() {
+            if i < min_args {
+                continue;
+            }
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
+            let Some(sym) = self.sym_of(id) else { continue };
+            let Some(&l) = self.vars.get(&sym) else { continue };
+            let ty = tys.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = reprs.get(i).copied().unwrap_or(Repr::F64);
+
+            let missing = self.into_temp(
+                RValue::Binary(
+                    BinOp::Le,
+                    Operand::Copy(Place::Local(argc)),
+                    Operand::Const(Const::Int(i as i64)),
+                ),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let use_default = self.fresh();
+            let done = self.fresh();
+            self.terminate(Term::If { cond: missing, then: use_default, else_: done });
+            self.start(use_default);
+            let rv = match &p.initializer {
+                Some(init) => self.expr_as(init, &ty, repr)?.0,
+                // `x?: T` with no initialiser is undefined when omitted.
+                None => RValue::Use(Operand::Const(Const::Undef)),
+            };
+            self.emit(StmtKind::Assign(Place::Local(l), rv));
+            self.terminate(Term::Goto(done));
+            self.start(done);
+        }
+        Ok(())
     }
 
     fn build_one(
@@ -402,6 +459,7 @@ impl<'a> Builder<'a> {
 
         let entry = self.fresh();
         self.start(entry);
+        self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
         for st in &fbody.statements {
             self.stmt(st)?;
         }
@@ -668,6 +726,17 @@ impl<'a> Builder<'a> {
             Expression::ParenthesizedExpression(p) => self.expr(&p.expression),
             Expression::TSAsExpression(t) => self.expr(&t.expression),
             Expression::TSNonNullExpression(t) => self.expr(&t.expression),
+            Expression::Identifier(id)
+                if id.name == "undefined"
+                    && self
+                        .sem
+                        .scoping()
+                        .get_reference(id.reference_id())
+                        .symbol_id()
+                        .is_none() =>
+            {
+                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64))
+            }
             Expression::Identifier(id) => self.ident(id),
             Expression::BinaryExpression(b) => self.binary(b),
             Expression::LogicalExpression(l) => self.logical(l),
@@ -696,19 +765,70 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Lower an expression and coerce it to the wanted type and machine
+    /// Lower an expression and convert it to the wanted type and machine
     /// representation.
     fn expr_as(&mut self, e: &'a Expression<'a>, want: &Ty, wr: Repr) -> R<(RValue, Ty, Repr)> {
         let (rv, ty, repr) = self.expr(e)?;
-        if ty == *want && repr == wr {
-            return Ok((rv, ty, repr));
+        Ok(self.convert(rv, ty, repr, want, wr))
+    }
+
+    /// The one place a value changes type. Widening into an option boxes when
+    /// the payload is not already a pointer, narrowing out of one reads the box
+    /// back, and anything else is a representation change.
+    fn convert(
+        &mut self,
+        rv: RValue,
+        ty: Ty,
+        repr: Repr,
+        want: &Ty,
+        wr: Repr,
+    ) -> (RValue, Ty, Repr) {
+        if matches!(want, Ty::Void | Ty::Never) || (ty == *want && repr == wr) {
+            return (rv, ty, repr);
         }
-        if ty.is_num() && want.is_num() && repr != wr {
-            let o = self.materialise(rv, ty, repr);
-            let op = if wr == Repr::F64 { CastOp::IntToF64 } else { CastOp::F64ToInt };
-            return Ok((RValue::Cast { op, val: o }, want.clone(), wr));
+        // A literal null or undefined flowing into a slot that cannot hold one
+        // only happens on a branch the condition already excluded, but the
+        // value still has to be well typed.
+        match ty {
+            Ty::Null if !want.is_opt() && !want.is_ptr() => {
+                return (RValue::Use(zero_of(want, wr)), want.clone(), wr)
+            }
+            Ty::Undef if !want.is_opt() && !want.is_ptr() => {
+                return (RValue::Use(zero_of(want, wr)), want.clone(), wr)
+            }
+            Ty::Null | Ty::Undef => return (rv, want.clone(), wr),
+            _ => {}
         }
-        Ok((rv, ty, repr))
+        match (want, &ty) {
+            (Ty::Opt(inner, _), got) if !got.is_opt() => {
+                if inner.is_ptr() {
+                    (rv, want.clone(), wr)
+                } else {
+                    let o = self.materialise(rv, ty.clone(), repr);
+                    let o = self.coerce(o, ty, repr, Repr::F64);
+                    (RValue::Box(o), want.clone(), wr)
+                }
+            }
+            (w, Ty::Opt(inner, _)) if !w.is_opt() => {
+                if inner.is_ptr() {
+                    (rv, w.clone(), wr)
+                } else {
+                    let o = self.materialise(rv, ty.clone(), repr);
+                    let unboxed = self.into_temp(RValue::Unbox(o), Ty::Num, Repr::F64);
+                    let out = self.coerce(unboxed, Ty::Num, Repr::F64, wr);
+                    (RValue::Use(out), w.clone(), wr)
+                }
+            }
+            _ => {
+                if ty.is_num() && want.is_num() && repr != wr {
+                    let o = self.materialise(rv, ty, repr);
+                    let op = if wr == Repr::F64 { CastOp::IntToF64 } else { CastOp::F64ToInt };
+                    (RValue::Cast { op, val: o }, want.clone(), wr)
+                } else {
+                    (rv, ty, repr)
+                }
+            }
+        }
     }
 
     /// Force an rvalue into an operand, introducing a temporary when it is not
@@ -737,7 +857,20 @@ impl<'a> Builder<'a> {
         let repr = self.body.repr_of(l);
         let place =
             if self.body.locals[l as usize].boxed { Place::Cell(l) } else { Place::Local(l) };
-        Ok((RValue::Use(Operand::Copy(place)), ty, repr))
+        let rv = RValue::Use(Operand::Copy(place));
+
+        // A control flow narrowing gives this use a tighter type than the
+        // declaration has. Reading `number | undefined` as `number` after the
+        // undefined case is excluded has to read the box, so the narrowed type
+        // is what the read produces.
+        let node = id.node_id();
+        match self.a.ty.get(&node).cloned() {
+            Some(narrowed) if narrowed != ty => {
+                let wr = self.a.repr.get(&node).copied().unwrap_or(repr);
+                Ok(self.convert(rv, ty, repr, &narrowed, wr))
+            }
+            _ => Ok((rv, ty, repr)),
+        }
     }
 
     fn binary(&mut self, b: &'a BinaryExpression<'a>) -> R<(RValue, Ty, Repr)> {
@@ -766,6 +899,20 @@ impl<'a> Builder<'a> {
             BinaryOperator::Multiplication => BinOp::Mul,
             BinaryOperator::Division => BinOp::Div,
             BinaryOperator::Remainder => BinOp::Rem,
+            BinaryOperator::Exponential => {
+                let (lrv, lt, lr) = self.expr(&b.left)?;
+                let l = self.materialise(lrv, lt, lr);
+                let (rrv, rt, rr) = self.expr(&b.right)?;
+                let r = self.materialise(rrv, rt, rr);
+                return Ok((
+                    RValue::Call {
+                        func: Callee::Intrinsic("llvm.pow.f64".into(), "double"),
+                        args: vec![l, r],
+                    },
+                    ty,
+                    Repr::F64,
+                ));
+            }
             BinaryOperator::LessThan => BinOp::Lt,
             BinaryOperator::LessEqualThan => BinOp::Le,
             BinaryOperator::GreaterThan => BinOp::Gt,
@@ -854,30 +1001,53 @@ impl<'a> Builder<'a> {
             other => return err(u.span, format!("`{}` is not supported yet in the MIR builder", other.as_str())),
         };
         let (rv, t, r) = self.expr(&u.argument)?;
-        let v = self.materialise(rv, t, r);
+        let v = self.materialise(rv, t.clone(), r);
+        // Negation keeps the operand's representation, so the operand has to be
+        // brought to the one the result is held in first.
+        let v = if matches!(op, UnOp::Neg) { self.coerce(v, t, r, repr) } else { v };
         Ok((RValue::Unary(op, v), ty, repr))
     }
 
-    /// `&&` and `||` short-circuit, so each side lands in its own block and the
-    /// result is a local both sides write.
+    /// `&&`, `||` and `??` short-circuit, so each side lands in its own block
+    /// and the result is a local both sides write.
+    ///
+    /// `??` is not `||`. It tests only for null and undefined, so `0 ?? 7` is
+    /// 0 and `"" ?? "x"` is the empty string. That also means the left operand
+    /// has to be evaluated at its own type rather than at the result type: the
+    /// whole point of the test is that the left is the wider one.
     fn logical(&mut self, l: &'a LogicalExpression<'a>) -> R<(RValue, Ty, Repr)> {
         let node = node_id_of_logical(l);
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
         let out = self.temp(ty.clone(), repr);
 
-        let (lrv, lt, lr) = self.expr_as(&l.left, &ty, repr)?;
-        let lv = self.materialise(lrv, lt, lr);
-        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(lv.clone())));
-
         let rhs = self.fresh();
+        let take_left = self.fresh();
         let join = self.fresh();
-        let cond = self.truthy(lv, &ty);
-        match l.operator {
-            LogicalOperator::And => self.terminate(Term::If { cond, then: rhs, else_: join }),
-            LogicalOperator::Or => self.terminate(Term::If { cond, then: join, else_: rhs }),
-            LogicalOperator::Coalesce => {
-                self.terminate(Term::If { cond, then: join, else_: rhs })
+
+        if l.operator == LogicalOperator::Coalesce {
+            let (lrv, lt, lr) = self.expr(&l.left)?;
+            let lv = self.materialise(lrv, lt.clone(), lr);
+            let cond = self.is_nullish(lv.clone(), &lt);
+            self.terminate(Term::If { cond, then: rhs, else_: take_left });
+
+            self.start(take_left);
+            // The left is the wider type, so keeping it means narrowing out of
+            // the option, which for a number reads the box. A representation
+            // change alone would store the pointer.
+            let (kept, _, _) = self.convert(RValue::Use(lv), lt, lr, &ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), kept));
+            self.terminate(Term::Goto(join));
+        } else {
+            let (lrv, lt, lr) = self.expr_as(&l.left, &ty, repr)?;
+            let lv = self.materialise(lrv, lt.clone(), lr);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(lv.clone())));
+            let cond = self.truthy(lv, &lt);
+            match l.operator {
+                LogicalOperator::And => {
+                    self.terminate(Term::If { cond, then: rhs, else_: join })
+                }
+                _ => self.terminate(Term::If { cond, then: join, else_: rhs }),
             }
         }
 
@@ -890,13 +1060,56 @@ impl<'a> Builder<'a> {
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
     }
 
+    /// True when a value is null or undefined. `undefined` is the null pointer
+    /// and `null` is a distinct singleton address, so a type that can be either
+    /// has to be tested against both.
+    fn is_nullish(&mut self, o: Operand, ty: &Ty) -> Operand {
+        let Some(n) = ty.nullish() else {
+            // Nothing about this type can be nullish, so the test is constant.
+            return Operand::Const(Const::Bool(false));
+        };
+        let undef = if n.undef {
+            Some(self.into_temp(
+                RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            ))
+        } else {
+            None
+        };
+        let null = if n.null {
+            Some(self.into_temp(
+                RValue::Binary(BinOp::Eq, o, Operand::Const(Const::Null)),
+                Ty::Bool,
+                Repr::Int,
+            ))
+        } else {
+            None
+        };
+        match (undef, null) {
+            (Some(u), Some(nl)) => {
+                self.into_temp(RValue::Binary(BinOp::BitOr, u, nl), Ty::Bool, Repr::Int)
+            }
+            (Some(u), None) => u,
+            (None, Some(nl)) => nl,
+            (None, None) => Operand::Const(Const::Bool(false)),
+        }
+    }
+
     fn truthy(&mut self, o: Operand, ty: &Ty) -> Operand {
         if *ty == Ty::Bool {
             return o;
         }
-        // Everything else compares against its own zero, which for a pointer
-        // is null and for a number is 0.
-        let zero = if ty.is_num() { Const::Int(0) } else { Const::Null };
+        // Everything else compares against its own zero, which for a pointer is
+        // null and for a number is the zero of whichever representation it is
+        // held in.
+        let zero = if ty.is_ptr() || ty.is_opt() {
+            Const::Undef
+        } else if self.operand_repr(&o) == Repr::Int {
+            Const::Int(0)
+        } else {
+            Const::F64(0)
+        };
         self.into_temp(
             RValue::Binary(BinOp::Ne, o, Operand::Const(zero)),
             Ty::Bool,
@@ -1116,15 +1329,7 @@ impl<'a> Builder<'a> {
             };
             let (rv, t, r) = self.expr(e)?;
             let o = self.materialise(rv, t.clone(), r);
-            let helper: &'static str = match (&t, r) {
-                (Ty::Str, _) => "ts_log_str",
-                (Ty::Bool, _) => "ts_log_bool",
-                (Ty::Num, Repr::Int) => "ts_log_int",
-                (Ty::Num, Repr::F64) => "ts_log_num",
-                _ => "ts_log_str",
-            };
-            let rv = self.rt_call(helper, vec![o], Ty::Void, Repr::Int);
-            self.emit(StmtKind::Eval(rv));
+            self.log_one(o, &t, r)?;
         }
         let rv = self.rt_call(end, vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
@@ -1169,7 +1374,104 @@ impl<'a> Builder<'a> {
                 repr,
             ));
         }
-        err(c.span, format!("`Math.{prop}` is not supported yet in the MIR builder"))
+        match prop {
+            "round" => {
+                if args.len() != 1 {
+                    return err(c.span, "`Math.round` takes one argument");
+                }
+                // JavaScript rounds halves up, towards positive infinity, which
+                // llvm.round does not: it rounds away from zero.
+                let half = Operand::Const(Const::F64(0.5f64.to_bits()));
+                let sum = self.into_temp(
+                    RValue::Binary(BinOp::Add, args[0].clone(), half),
+                    Ty::Num,
+                    Repr::F64,
+                );
+                Ok((
+                    RValue::Call {
+                        func: Callee::Intrinsic("llvm.floor.f64".into(), "double"),
+                        args: vec![sum],
+                    },
+                    ty,
+                    repr,
+                ))
+            }
+            _ => err(c.span, format!("`Math.{prop}` is not supported yet in the MIR builder")),
+        }
+    }
+
+    /// Print one value by what it is. An option is a branch: undefined and
+    /// null print as themselves, and anything else is read out of the option
+    /// first, which for a number means reading the box.
+    fn log_one(&mut self, o: Operand, ty: &Ty, repr: Repr) -> R<()> {
+        if *ty == Ty::Undef {
+            return self.log_word("undefined");
+        }
+        if *ty == Ty::Null {
+            return self.log_word("null");
+        }
+        if let Ty::Opt(inner, n) = ty {
+            let inner = (**inner).clone();
+            let done = self.fresh();
+            let present = self.fresh();
+
+            if n.undef {
+                let is_undef = self.into_temp(
+                    RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Undef)),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let undef_b = self.fresh();
+                let next = self.fresh();
+                self.terminate(Term::If { cond: is_undef, then: undef_b, else_: next });
+                self.start(undef_b);
+                self.log_word("undefined")?;
+                self.terminate(Term::Goto(done));
+                self.start(next);
+            }
+            if n.null {
+                let is_null = self.into_temp(
+                    RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Null)),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let null_b = self.fresh();
+                self.terminate(Term::If { cond: is_null, then: null_b, else_: present });
+                self.start(null_b);
+                self.log_word("null")?;
+                self.terminate(Term::Goto(done));
+            } else {
+                self.terminate(Term::Goto(present));
+            }
+
+            self.start(present);
+            let (urv, ut, ur) =
+                self.convert(RValue::Use(o), ty.clone(), repr, &inner, Repr::F64);
+            let uo = self.materialise(urv, ut.clone(), ur);
+            self.log_one(uo, &ut, ur)?;
+            self.terminate(Term::Goto(done));
+
+            self.start(done);
+            return Ok(());
+        }
+        let helper: &'static str = match (ty, repr) {
+            (Ty::Str, _) => "ts_log_str",
+            (Ty::Bool, _) => "ts_log_bool",
+            (Ty::Num, Repr::Int) => "ts_log_int",
+            (Ty::Num, Repr::F64) => "ts_log_num",
+            _ => "ts_log_str",
+        };
+        let rv = self.rt_call(helper, vec![o], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        Ok(())
+    }
+
+    fn log_word(&mut self, word: &str) -> R<()> {
+        let i = self.intern(word);
+        let rv =
+            self.rt_call("ts_log_str", vec![Operand::Const(Const::Str(i))], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        Ok(())
     }
 
     fn method_call(
@@ -1347,17 +1649,58 @@ impl<'a> Builder<'a> {
             return err(m.span, "this index expression is not supported yet in the MIR builder");
         };
         match ot.inner() {
-            Ty::Array(_) => {
+            Ty::Array(elem) => {
+                let e = (**elem).clone();
+                let elem_ty = if e.is_num() { Ty::Num } else { e };
                 let idx = self.to_int(idx);
-                self.bounds_check(o.clone(), idx.clone(), m.node_id());
-                let load = RValue::Load(Place::Index { base: l, index: Box::new(idx) });
-                // The payload holds doubles whatever the element type says, so
-                // an integer-typed read converts on the way out.
-                if ty.is_num() && repr == Repr::Int {
-                    let v = self.into_temp(load, Ty::Num, Repr::F64);
-                    return Ok((RValue::Cast { op: CastOp::F64ToInt, val: v }, ty, repr));
+                let node = m.node_id();
+
+                // Two different readings of the same syntax. Where the index
+                // was proved in range, or where the program asked for
+                // TypeScript's default typing, the read is a plain element and
+                // going outside traps. Under noUncheckedIndexedAccess it is
+                // `T | undefined` and going outside yields undefined, which
+                // means the read itself is a branch.
+                if !ty.is_opt() || self.a.unchecked.contains(&node) {
+                    self.bounds_check(o.clone(), idx.clone(), node);
+                    let load = RValue::Load(Place::Index { base: l, index: Box::new(idx) });
+                    return Ok(self.convert(load, elem_ty, Repr::F64, &ty, repr));
                 }
-                Ok((load, ty, Repr::F64))
+
+                let out = self.temp(ty.clone(), repr);
+                let len = self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int);
+                let below = self.into_temp(
+                    RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let above = self.into_temp(
+                    RValue::Binary(BinOp::Lt, idx.clone(), len),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let in_range =
+                    self.into_temp(RValue::Binary(BinOp::BitAnd, below, above), Ty::Bool, Repr::Int);
+                let have = self.fresh();
+                let missing = self.fresh();
+                let join = self.fresh();
+                self.terminate(Term::If { cond: in_range, then: have, else_: missing });
+
+                self.start(have);
+                let load = RValue::Load(Place::Index { base: l, index: Box::new(idx) });
+                let (widened, _, _) = self.convert(load, elem_ty, Repr::F64, &ty, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), widened));
+                self.terminate(Term::Goto(join));
+
+                self.start(missing);
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(Operand::Const(Const::Undef)),
+                ));
+                self.terminate(Term::Goto(join));
+
+                self.start(join);
+                Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
             }
             other => err(m.span, format!("indexing {other} is not supported yet in the MIR builder")),
         }
@@ -1578,6 +1921,7 @@ impl<'a> Builder<'a> {
                     Ty::Array(elem) => {
                         let e = (**elem).clone();
                         let repr = Repr::F64;
+                        let _ = &e;
                         let idx = self.to_int(idx);
                         self.ensure_capacity(o.clone(), idx.clone());
                         Ok((

@@ -295,6 +295,14 @@ pub enum RValue {
     Closure { func: String, env: Vec<Operand>, env_shape: u32 },
     /// A cell for a captured, assigned variable.
     NewCell(Operand),
+    /// Widening a number or a boolean into `T | null`. There is no spare bit
+    /// pattern in a double, so the value goes on the heap and the option is the
+    /// pointer to it. The box always holds the double form, so that boxing and
+    /// unboxing agree however the source was represented.
+    Box(Operand),
+    /// Reading a boxed option back. Only valid where the null case has already
+    /// been excluded.
+    Unbox(Operand),
     /// A call that cannot throw, so it does not need to end its block. Most
     /// runtime helpers are in this class; anything that can unwind is a
     /// `Term::Call` instead, because a release has to be able to run on the
@@ -533,6 +541,8 @@ impl std::fmt::Display for RValue {
             RValue::Len(o) => write!(f, "len {o}"),
             RValue::Closure { func, env, .. } => write!(f, "closure {func}[{}]", join(env)),
             RValue::NewCell(o) => write!(f, "cell {o}"),
+            RValue::Box(o) => write!(f, "box {o}"),
+            RValue::Unbox(o) => write!(f, "unbox {o}"),
             RValue::Call { func, args } => write!(f, "call {func:?}({})", join(args)),
         }
     }
