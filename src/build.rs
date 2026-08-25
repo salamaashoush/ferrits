@@ -1181,6 +1181,22 @@ impl<'a> Builder<'a> {
             Expression::TSAsExpression(t) => self.expr(&t.expression),
             Expression::TSNonNullExpression(t) => self.expr(&t.expression),
             Expression::Identifier(id)
+                if matches!(id.name.as_str(), "NaN" | "Infinity")
+                    && self
+                        .sem
+                        .scoping()
+                        .get_reference(id.reference_id())
+                        .symbol_id()
+                        .is_none() =>
+            {
+                let v = if id.name == "NaN" { f64::NAN } else { f64::INFINITY };
+                Ok((
+                    RValue::Use(Operand::Const(Const::F64(v.to_bits()))),
+                    Ty::Num,
+                    Repr::F64,
+                ))
+            }
+            Expression::Identifier(id)
                 if id.name == "undefined"
                     && self
                         .sem
@@ -1855,6 +1871,26 @@ impl<'a> Builder<'a> {
 
         if let Expression::StaticMemberExpression(m) = &c.callee {
             let prop = m.property.name.as_str().to_string();
+            if matches!(&m.object, Expression::Super(_)) {
+                // Calling through `super` names the implementation directly, so
+                // it never goes through the vtable.
+                let Some(cls) = self.body.self_class.clone() else {
+                    return err(m.span, "`super` outside a class");
+                };
+                let Some(base) = self.a.classes.get(&cls).and_then(|i| i.base.clone()) else {
+                    return err(m.span, format!("`{cls}` has no base class"));
+                };
+                let Some(sig) = self.a.classes[&base].methods.get(&prop).cloned() else {
+                    return err(m.span, format!("`{base}` has no method `{prop}`"));
+                };
+                let Some(this) = self.this_local else {
+                    return err(m.span, "`super` outside a method");
+                };
+                let mut args = vec![Operand::Copy(Place::Local(this))];
+                args.extend(self.args_as(c, &sig.params, &sig.param_repr)?);
+                let rv = self.user_call(sig.ll_name.clone(), args, ty.clone(), repr);
+                return Ok((rv, ty, repr));
+            }
             if let Some(module) = self.module_of(&m.object) {
                 return self.module_call(&module, &prop, c);
             }
@@ -1870,6 +1906,28 @@ impl<'a> Builder<'a> {
                         }
                         "Math" => return self.math_call(c, &prop, ty, repr),
                         "Number" => return self.number_static(c, &prop, ty, repr),
+                        "Array" if prop == "from" => {
+                            let Some(e) = c.arguments.first().and_then(|a| a.as_expression())
+                            else {
+                                return err(m.span, "`Array.from` takes one argument");
+                            };
+                            let (rv, at, ar) = self.expr(e)?;
+                            let o = self.materialise(rv, at.clone(), ar);
+                            let rv = match at.inner() {
+                                Ty::Str => self.rt_call("ts_str_chars", vec![o], ty.clone(), repr),
+                                Ty::Array(_) => RValue::Use(o),
+                                Ty::Iter(_) => {
+                                    self.rt_call("ts_iter_rest", vec![o], ty.clone(), repr)
+                                }
+                                other => {
+                                    return err(
+                                        m.span,
+                                        format!("`Array.from` over {other} is not supported yet in the MIR builder"),
+                                    )
+                                }
+                            };
+                            return Ok((rv, ty, repr));
+                        }
                         "Object" if prop == "keys" => {
                             return self.object_keys(c, ty, repr)
                         }
@@ -2238,7 +2296,14 @@ impl<'a> Builder<'a> {
                 repr,
             ));
         }
-        if let Some((_, intr)) = crate::infer::MATH_BINARY.iter().find(|(n, _)| *n == prop) {
+        // min and max are in MATH_BINARY as llvm.minnum and llvm.maxnum, which
+        // return the operand that is not NaN. JavaScript returns the NaN, and
+        // they take any number of arguments, so they are folded below instead.
+        if let Some((_, intr)) = crate::infer::MATH_BINARY
+            .iter()
+            .filter(|(n, _)| !matches!(*n, "min" | "max"))
+            .find(|(n, _)| *n == prop)
+        {
             if args.len() != 2 {
                 return err(c.span, format!("`Math.{prop}` takes two arguments"));
             }
@@ -2254,13 +2319,29 @@ impl<'a> Builder<'a> {
         match prop {
             "min" | "max" if args.len() >= 2 => {
                 let op = if prop == "min" { BinOp::Lt } else { BinOp::Gt };
+                // Every comparison against NaN is false, so a plain fold would
+                // keep the other side and Math.min(1, NaN) would answer 1.
+                // JavaScript propagates the NaN, so it is taken explicitly.
+                let float = args.iter().any(|a| self.operand_repr(a) == Repr::F64);
                 let mut acc = args[0].clone();
                 for next in &args[1..] {
-                    let better = self.into_temp(
+                    let mut better = self.into_temp(
                         RValue::Binary(op, next.clone(), acc.clone()),
                         Ty::Bool,
                         Repr::Int,
                     );
+                    if float {
+                        let is_nan = self.into_temp(
+                            RValue::Binary(BinOp::Ne, next.clone(), next.clone()),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        better = self.into_temp(
+                            RValue::Binary(BinOp::BitOr, better, is_nan),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                    }
                     let out = self.temp(Ty::Num, Repr::F64);
                     let take = self.fresh();
                     let keep = self.fresh();
@@ -2391,6 +2472,69 @@ impl<'a> Builder<'a> {
         let rv =
             self.rt_call("ts_log_str", vec![Operand::Const(Const::Str(i))], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
+        Ok(())
+    }
+
+    /// Append every element of `src` to `dst`.
+    fn append_all(
+        &mut self,
+        dst: LocalId,
+        src: Operand,
+        elem: &Ty,
+        elem_repr: Repr,
+        span: Span,
+    ) -> R<()> {
+        let Some(base) = src.local() else {
+            return err(span, "spreading this expression is not supported yet in the MIR builder");
+        };
+        let idx = self.body.new_temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Use(Operand::Const(Const::Int(0))),
+        ));
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let len = self.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+
+        self.start(body_b);
+        let item = self.into_temp(
+            RValue::Load(Place::Index {
+                base,
+                index: Box::new(Operand::Copy(Place::Local(idx))),
+            }),
+            elem.clone(),
+            elem_repr,
+        );
+        let slot = self.boxed_temp(elem.clone(), elem_repr);
+        let call = self.rt_call(
+            "ts_array_push_slot",
+            vec![Operand::Copy(Place::Local(dst))],
+            elem.clone(),
+            elem_repr,
+        );
+        self.emit(StmtKind::Assign(Place::Local(slot), call));
+        self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(item)));
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(idx)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+
+        self.start(exit);
         Ok(())
     }
 
@@ -2612,6 +2756,71 @@ impl<'a> Builder<'a> {
 
                 self.start(exit);
                 Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+            }
+            "sort" => {
+                // With no comparator the runtime uses its own ordering for the
+                // element kind, which is why the kind is passed either way.
+                let cmp = match c.arguments.first().and_then(|a| a.as_expression()) {
+                    Some(e) => {
+                        let (rv, t, r) = self.expr(e)?;
+                        self.materialise(rv, t, r)
+                    }
+                    None => Operand::Const(Const::Undef),
+                };
+                let kind = crate::builtins::elem_kind(elem, false);
+                let rv = self.rt_call(
+                    "ts_array_sort",
+                    vec![recv.clone(), cmp, Operand::Const(Const::Int(kind as i64))],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(rv));
+                Ok((RValue::Use(recv), ty, repr))
+            }
+            "fill" => {
+                let args = self.args_as(c, &[elem.clone()], &[elem_repr])?;
+                let Some(v) = args.first().cloned() else {
+                    return err(span, "`fill` needs a value");
+                };
+                let idx = self.body.new_temp(Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(
+                    Place::Local(idx),
+                    RValue::Use(Operand::Const(Const::Int(0))),
+                ));
+                let head = self.fresh();
+                let body_b = self.fresh();
+                let exit = self.fresh();
+                self.terminate(Term::Goto(head));
+                self.start(head);
+                let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+                let more = self.into_temp(
+                    RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+                self.start(body_b);
+                let Some(base) = recv.local() else {
+                    return err(span, "`fill` on this expression is not supported yet");
+                };
+                self.emit(StmtKind::Assign(
+                    Place::Index {
+                        base,
+                        index: Box::new(Operand::Copy(Place::Local(idx))),
+                    },
+                    RValue::Use(v.clone()),
+                ));
+                self.emit(StmtKind::Assign(
+                    Place::Local(idx),
+                    RValue::Binary(
+                        BinOp::Add,
+                        Operand::Copy(Place::Local(idx)),
+                        Operand::Const(Const::Int(1)),
+                    ),
+                ));
+                self.terminate(Term::Goto(head));
+                self.start(exit);
+                Ok((RValue::Use(recv), ty, repr))
             }
             "concat" => {
                 let args = self.args_as(c, &[ty.clone()], &[Repr::F64])?;
@@ -3403,6 +3612,11 @@ impl<'a> Builder<'a> {
         let repr = self.node_repr(node);
         let base = ot.inner().clone();
 
+        if prop == "size" && matches!(base, Ty::Map(..) | Ty::Set(_)) {
+            let rv = self.rt_call("ts_map_size", vec![o], Ty::Num, Repr::F64);
+            return Ok(self.convert(rv, Ty::Num, Repr::F64, &ty, repr));
+        }
+
         if prop == "length" {
             // A length is a plain integer whatever the surrounding expression
             // wants it as, so it is produced as one and widened after. Claiming
@@ -3908,16 +4122,94 @@ impl<'a> Builder<'a> {
             return err(a.span, "an array literal of this type is not supported yet in the MIR builder");
         };
         let elem_repr = Repr::F64;
-        let mut items = Vec::new();
-        for el in &a.elements {
-            let Some(e) = el.as_expression() else {
-                return err(a.span, "holes and spreads in array literals are not supported yet in the MIR builder");
-            };
-            let (rv, t, r) = self.expr_as(e, &elem, elem_repr)?;
-            let o = self.materialise(rv, t, r);
-            items.push(o);
+        // A literal with no spread is built in one go, which is the common case
+        // and lets the elements be stored straight into the payload.
+        if !a.elements.iter().any(|e| matches!(e, ArrayExpressionElement::SpreadElement(_))) {
+            let mut items = Vec::new();
+            for el in &a.elements {
+                let Some(e) = el.as_expression() else {
+                    return err(
+                        a.span,
+                        "holes in array literals are not supported yet in the MIR builder",
+                    );
+                };
+                let (rv, t, r) = self.expr_as(e, &elem, elem_repr)?;
+                let o = self.materialise(rv, t, r);
+                items.push(o);
+            }
+            return Ok((RValue::Array { elem: (*elem).clone(), elem_repr, items }, ty, Repr::F64));
         }
-        Ok((RValue::Array { elem: (*elem).clone(), elem_repr, items }, ty, Repr::F64))
+
+        // With a spread the length is not known until it is run, so the array
+        // is grown as it goes.
+        let out = self.temp(ty.clone(), Repr::F64);
+        let (size, _) = elem.layout(elem_repr);
+        let seed = self.rt_call(
+            "ts_array_new",
+            vec![
+                Operand::Const(Const::Int(size as i64)),
+                Operand::Const(Const::Int(0)),
+            ],
+            ty.clone(),
+            Repr::F64,
+        );
+        self.emit(StmtKind::Assign(Place::Local(out), seed));
+        for el in &a.elements {
+            match el {
+                ArrayExpressionElement::SpreadElement(sp) => {
+                    let (rv, st, sr) = self.expr(&sp.argument)?;
+                    let src = self.materialise(rv, st.clone(), sr);
+                    // Spreading a string walks it by code point, which is what
+                    // the iterator protocol does; splitting on "" would give
+                    // UTF-16 code units instead and break outside the BMP.
+                    let src = if st.inner() == &Ty::Str {
+                        let chars = self.rt_call(
+                            "ts_str_chars",
+                            vec![src],
+                            Ty::Array(Box::new(Ty::Str)),
+                            Repr::F64,
+                        );
+                        self.materialise(chars, Ty::Array(Box::new(Ty::Str)), Repr::F64)
+                    } else if matches!(st.inner(), Ty::Array(_)) {
+                        src
+                    } else if matches!(st.inner(), Ty::Iter(_)) {
+                        let arr = self.rt_call(
+                            "ts_iter_rest",
+                            vec![src],
+                            Ty::Array(elem.clone()),
+                            Repr::F64,
+                        );
+                        self.materialise(arr, Ty::Array(elem.clone()), Repr::F64)
+                    } else {
+                        return err(
+                            sp.span,
+                            format!("spreading {st} is not supported yet in the MIR builder"),
+                        );
+                    };
+                    self.append_all(out, src, &elem, elem_repr, sp.span)?;
+                }
+                other => {
+                    let Some(e) = other.as_expression() else {
+                        return err(
+                            a.span,
+                            "holes in array literals are not supported yet in the MIR builder",
+                        );
+                    };
+                    let (rv, t, r) = self.expr_as(e, &elem, elem_repr)?;
+                    let v = self.materialise(rv, t, r);
+                    let slot = self.boxed_temp((*elem).clone(), elem_repr);
+                    let call = self.rt_call(
+                        "ts_array_push_slot",
+                        vec![Operand::Copy(Place::Local(out))],
+                        (*elem).clone(),
+                        elem_repr,
+                    );
+                    self.emit(StmtKind::Assign(Place::Local(slot), call));
+                    self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
+                }
+            }
+        }
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, Repr::F64))
     }
 
     /// A template literal is a left-to-right fold of concatenations, with each
