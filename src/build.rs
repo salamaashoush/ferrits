@@ -61,6 +61,8 @@ pub struct Builder<'a> {
     /// Interned string literals, shared across every body in the module.
     pub strings: Vec<String>,
     string_index: HashMap<String, u32>,
+    /// Runtime helpers this module calls, so only those are declared.
+    pub used_rt: std::collections::BTreeSet<&'static str>,
 }
 
 impl<'a> Builder<'a> {
@@ -78,6 +80,7 @@ impl<'a> Builder<'a> {
             unwind: Vec::new(),
             strings: Vec::new(),
             string_index: HashMap::new(),
+            used_rt: std::collections::BTreeSet::new(),
         }
     }
 
@@ -435,6 +438,11 @@ impl<'a> Builder<'a> {
             Expression::AssignmentExpression(a) => self.assign(a),
             Expression::ConditionalExpression(c) => self.conditional(c),
             Expression::UpdateExpression(u) => self.update(u),
+            Expression::CallExpression(c) => self.call(c),
+            Expression::StaticMemberExpression(m) => self.static_member(m),
+            Expression::ComputedMemberExpression(m) => self.computed_member(m),
+            Expression::ArrayExpression(a) => self.array_lit(a),
+            Expression::TemplateLiteral(t) => self.template(t),
             other => err(other.span(), "this expression is not supported yet in the MIR builder"),
         }
     }
@@ -675,6 +683,399 @@ impl<'a> Builder<'a> {
         Ok((RValue::Use(result), ty, repr))
     }
 
+    // ------------------------------------------------------- calls
+
+    /// A call to a runtime helper. The table says whether it can throw, which
+    /// decides whether it stays inside the block or ends it with an unwind
+    /// edge, so a release placed on that edge actually runs.
+    fn rt_call(&mut self, name: &'static str, args: Vec<Operand>, ty: Ty, repr: Repr) -> RValue {
+        self.used_rt.insert(name);
+        let unwinds = crate::rt::find(name).is_some_and(|r| r.unwinds());
+        if !unwinds || self.unwind_target().is_none() {
+            return RValue::Call { func: Callee::Runtime(name), args };
+        }
+        let dest = self.temp(ty.clone(), repr);
+        let next = self.fresh();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Call {
+            func: Callee::Runtime(name),
+            args,
+            dest: Some(Place::Local(dest)),
+            ret: next,
+            unwind,
+        });
+        self.start(next);
+        RValue::Use(Operand::Copy(Place::Local(dest)))
+    }
+
+    /// A call to a function the program declared. These can throw, so inside a
+    /// `try` they end their block.
+    fn user_call(&mut self, ll: String, args: Vec<Operand>, ty: Ty, repr: Repr) -> RValue {
+        match self.unwind_target() {
+            None => RValue::Call { func: Callee::Static(ll), args },
+            Some(unwind) => {
+                let dest = self.temp(ty.clone(), repr);
+                let next = self.fresh();
+                self.terminate(Term::Call {
+                    func: Callee::Static(ll),
+                    args,
+                    dest: Some(Place::Local(dest)),
+                    ret: next,
+                    unwind: Some(unwind),
+                });
+                self.start(next);
+                RValue::Use(Operand::Copy(Place::Local(dest)))
+            }
+        }
+    }
+
+    /// Lower each argument to the parameter type the callee declared.
+    fn args_as(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        params: &[Ty],
+        reprs: &[Repr],
+    ) -> R<Vec<Operand>> {
+        let mut out = Vec::new();
+        for (i, arg) in c.arguments.iter().enumerate() {
+            let Some(e) = arg.as_expression() else {
+                return err(c.span, "spread arguments are not supported");
+            };
+            let want = params.get(i).cloned().unwrap_or(Ty::Void);
+            let wr = reprs.get(i).copied().unwrap_or(Repr::F64);
+            let (rv, t, r) = self.expr_as(e, &want, wr)?;
+            let o = self.materialise(rv, t, r);
+            out.push(o);
+        }
+        Ok(out)
+    }
+
+    fn call(&mut self, c: &'a CallExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let node = c.node_id();
+        let ty = self.node_ty(node);
+        let repr = self.node_repr(node);
+
+        if let Expression::StaticMemberExpression(m) = &c.callee {
+            let prop = m.property.name.as_str().to_string();
+            if let Expression::Identifier(obj) = &m.object {
+                if self.sem.scoping().get_reference(obj.reference_id()).symbol_id().is_none() {
+                    if obj.name == "console" && matches!(prop.as_str(), "log" | "error" | "warn" | "info") {
+                        return self.console_log(c, prop != "log" && prop != "info");
+                    }
+                }
+            }
+            return self.method_call(c, m, ty, repr);
+        }
+
+        if let Expression::Identifier(id) = &c.callee {
+            let sym = self.sem.scoping().get_reference(id.reference_id()).symbol_id();
+            // A local of function type shadows a declaration of the same name,
+            // and is called through its closure rather than directly.
+            let shadowed = sym.is_some_and(|s| self.vars.contains_key(&s));
+            if !shadowed {
+                if let Some(sig) = self.a.fns.get(id.name.as_str()).cloned() {
+                    let mut args = self.args_as(c, &sig.params, &sig.param_repr)?;
+                    // Defaults are evaluated in the callee, which needs to know
+                    // how many arguments actually arrived.
+                    if sig.params.len() > sig.min_args {
+                        let given = c.arguments.len();
+                        for (t, r) in
+                            sig.params.iter().zip(&sig.param_repr).skip(given)
+                        {
+                            args.push(zero_of(t, *r));
+                        }
+                        args.push(Operand::Const(Const::Int(given as i64)));
+                    }
+                    let ret = if sig.is_async {
+                        Ty::Promise(Box::new(sig.ret.clone()))
+                    } else {
+                        ty.clone()
+                    };
+                    let rv = self.user_call(sig.ll_name.clone(), args, ret.clone(), repr);
+                    return Ok((rv, ret, repr));
+                }
+            }
+        }
+        err(c.span, "this call form is not supported yet in the MIR builder")
+    }
+
+    /// `console.log(a, b)` becomes a begin, one call per argument typed by what
+    /// it is, and an end. The runtime owns the separator and the newline.
+    fn console_log(&mut self, c: &'a CallExpression<'a>, to_err: bool) -> R<(RValue, Ty, Repr)> {
+        let begin = if to_err { "ts_err_begin" } else { "ts_log_begin" };
+        let end = if to_err { "ts_err_end" } else { "ts_log_end" };
+        let rv = self.rt_call(begin, vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        for arg in &c.arguments {
+            let Some(e) = arg.as_expression() else {
+                return err(c.span, "spread arguments are not supported");
+            };
+            let (rv, t, r) = self.expr(e)?;
+            let o = self.materialise(rv, t.clone(), r);
+            let helper: &'static str = match (&t, r) {
+                (Ty::Str, _) => "ts_log_str",
+                (Ty::Bool, _) => "ts_log_bool",
+                (Ty::Num, Repr::Int) => "ts_log_int",
+                (Ty::Num, Repr::F64) => "ts_log_num",
+                _ => "ts_log_str",
+            };
+            let rv = self.rt_call(helper, vec![o], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+        }
+        let rv = self.rt_call(end, vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+    }
+
+    fn method_call(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        m: &'a StaticMemberExpression<'a>,
+        ty: Ty,
+        repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        let prop = m.property.name.as_str().to_string();
+        let (orv, ot, or_) = self.expr(&m.object)?;
+        let recv = self.materialise(orv, ot.clone(), or_);
+        let base = ot.inner().clone();
+
+        match &base {
+            Ty::Str => {
+                let Some(sg) = crate::builtins::string_method(&prop) else {
+                    return err(m.span, format!("`String` has no method `{prop}`"));
+                };
+                let args = self.args_as(c, &sg.params, &vec![Repr::F64; sg.params.len()])?;
+                return self.string_method(&prop, recv, args, ty, repr, m.span);
+            }
+            Ty::Class(name) => {
+                let Some(sig) = self.a.classes.get(name).and_then(|c| c.methods.get(&prop)).cloned()
+                else {
+                    return err(m.span, format!("`{name}` has no method `{prop}`"));
+                };
+                let mut args = vec![recv];
+                args.extend(self.args_as(c, &sig.params, &sig.param_repr)?);
+                let rv = self.user_call(sig.ll_name.clone(), args, ty.clone(), repr);
+                return Ok((rv, ty, repr));
+            }
+            _ => {}
+        }
+        err(m.span, format!("calling `{prop}` on {base} is not supported yet in the MIR builder"))
+    }
+
+    /// Each string method names the helper it becomes and how its arguments
+    /// marshal. The runtime takes doubles for indices regardless of what
+    /// representation the caller had.
+    fn string_method(
+        &mut self,
+        prop: &str,
+        recv: Operand,
+        mut args: Vec<Operand>,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let got = args.len();
+        let zero = Operand::Const(Const::F64(0f64.to_bits()));
+        let flag = |b: bool| Operand::Const(Const::Bool(b));
+        let rv = match prop {
+            "toUpperCase" => self.rt_call("ts_str_upper", vec![recv], ty.clone(), repr),
+            "toLowerCase" => self.rt_call("ts_str_lower", vec![recv], ty.clone(), repr),
+            "trim" | "trimStart" | "trimEnd" => {
+                let (st, en) = match prop {
+                    "trimStart" => (true, false),
+                    "trimEnd" => (false, true),
+                    _ => (true, true),
+                };
+                self.rt_call("ts_str_trim", vec![recv, flag(st), flag(en)], ty.clone(), repr)
+            }
+            "slice" | "substring" => {
+                let f = if prop == "slice" { "ts_str_slice" } else { "ts_str_substring" };
+                let b = if got > 1 { args[1].clone() } else { zero };
+                self.rt_call(f, vec![recv, args[0].clone(), b, flag(got > 1)], ty.clone(), repr)
+            }
+            "indexOf" => {
+                let from = if got > 1 { args[1].clone() } else { zero };
+                self.rt_call("ts_str_index_of", vec![recv, args[0].clone(), from], ty.clone(), repr)
+            }
+            "lastIndexOf" => {
+                self.rt_call("ts_str_last_index_of", vec![recv, args.remove(0)], ty.clone(), repr)
+            }
+            "includes" => self.rt_call("ts_str_includes", vec![recv, args.remove(0)], ty.clone(), repr),
+            "startsWith" => {
+                self.rt_call("ts_str_starts_with", vec![recv, args.remove(0)], ty.clone(), repr)
+            }
+            "endsWith" => {
+                self.rt_call("ts_str_ends_with", vec![recv, args.remove(0)], ty.clone(), repr)
+            }
+            "split" => self.rt_call("ts_str_split", vec![recv, args.remove(0)], ty.clone(), repr),
+            "repeat" => self.rt_call("ts_str_repeat", vec![recv, args.remove(0)], ty.clone(), repr),
+            "charAt" | "at" => {
+                self.rt_call("ts_str_char_at", vec![recv, args.remove(0)], ty.clone(), repr)
+            }
+            "charCodeAt" | "codePointAt" => {
+                self.rt_call("ts_str_char_code_at", vec![recv, args.remove(0)], ty.clone(), repr)
+            }
+            "replace" | "replaceAll" => {
+                let all = flag(prop == "replaceAll");
+                let to = args.remove(1);
+                let from = args.remove(0);
+                self.rt_call("ts_str_replace", vec![recv, from, to, all], ty.clone(), repr)
+            }
+            "padStart" | "padEnd" => {
+                let at_start = flag(prop == "padStart");
+                let pad = if got > 1 {
+                    args[1].clone()
+                } else {
+                    let i = self.intern(" ");
+                    Operand::Const(Const::Str(i))
+                };
+                self.rt_call(
+                    "ts_str_pad",
+                    vec![recv, args[0].clone(), pad, at_start],
+                    ty.clone(),
+                    repr,
+                )
+            }
+            "concat" => self.rt_call("ts_str_concat", vec![recv, args.remove(0)], ty.clone(), repr),
+            "localeCompare" => {
+                self.rt_call("ts_str_cmp", vec![recv, args.remove(0)], ty.clone(), repr)
+            }
+            other => return err(span, format!("`String.{other}` is not supported")),
+        };
+        Ok((rv, ty, repr))
+    }
+
+    // ------------------------------------------------ member access
+
+    fn static_member(&mut self, m: &'a StaticMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let node = m.node_id();
+        let ty = self.node_ty(node);
+        let repr = self.node_repr(node);
+        let prop = m.property.name.as_str();
+        let (orv, ot, or_) = self.expr(&m.object)?;
+        let base = ot.inner().clone();
+
+        if prop == "length" {
+            let o = self.materialise(orv, ot, or_);
+            return match base {
+                // A string's length is in UTF-16 code units, which is only the
+                // byte count when it is all ASCII, so the runtime decides.
+                Ty::Str => {
+                    let rv = self.rt_call("ts_str_u16_len", vec![o], ty.clone(), repr);
+                    Ok((rv, ty, repr))
+                }
+                Ty::Array(_) => Ok((RValue::Len(o), ty, repr)),
+                other => err(m.span, format!("{other} has no length")),
+            };
+        }
+
+        if let Ty::Class(name) = &base {
+            let Some(info) = self.a.classes.get(name) else {
+                return err(m.span, format!("unknown class `{name}`"));
+            };
+            let Some(index) = info.fields.iter().position(|f| f.name == prop) else {
+                return err(m.span, format!("`{name}` has no field `{prop}`"));
+            };
+            let o = self.materialise(orv, ot, or_);
+            let Some(l) = o.local() else {
+                return err(m.span, "field access needs a place");
+            };
+            let place = Place::Field {
+                base: l,
+                index: index as u32,
+                owner: FieldOwner::Class(name.clone()),
+            };
+            return Ok((RValue::Load(place), ty, repr));
+        }
+        err(m.span, format!("reading `{prop}` off {base} is not supported yet in the MIR builder"))
+    }
+
+    fn computed_member(&mut self, m: &'a ComputedMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let node = m.node_id();
+        let ty = self.node_ty(node);
+        let repr = self.node_repr(node);
+        let (orv, ot, or_) = self.expr(&m.object)?;
+        let o = self.materialise(orv, ot.clone(), or_);
+        let (irv, it, ir) = self.expr(&m.expression)?;
+        let idx = self.materialise(irv, it, ir);
+        let Some(l) = o.local() else {
+            return err(m.span, "indexing needs a place");
+        };
+        match ot.inner() {
+            Ty::Array(_) => {
+                Ok((RValue::Load(Place::Index { base: l, index: Box::new(idx) }), ty, repr))
+            }
+            other => err(m.span, format!("indexing {other} is not supported yet")),
+        }
+    }
+
+    fn array_lit(&mut self, a: &'a ArrayExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let node = a.node_id();
+        let ty = self.node_ty(node);
+        let Ty::Array(elem) = ty.inner().clone() else {
+            return err(a.span, "array literal without an array type");
+        };
+        let elem_repr = match &*elem {
+            Ty::Num => self.node_repr(node),
+            _ => Repr::F64,
+        };
+        let mut items = Vec::new();
+        for el in &a.elements {
+            let Some(e) = el.as_expression() else {
+                return err(a.span, "holes and spreads in array literals are not supported");
+            };
+            let (rv, t, r) = self.expr_as(e, &elem, elem_repr)?;
+            let o = self.materialise(rv, t, r);
+            items.push(o);
+        }
+        Ok((RValue::Array { elem: (*elem).clone(), elem_repr, items }, ty, Repr::F64))
+    }
+
+    /// A template literal is a left-to-right fold of concatenations, with each
+    /// interpolation converted by what it is.
+    fn template(&mut self, t: &'a TemplateLiteral<'a>) -> R<(RValue, Ty, Repr)> {
+        let mut acc: Option<Operand> = None;
+        let mut push = |b: &mut Self, o: Operand, acc: &mut Option<Operand>| {
+            *acc = Some(match acc.take() {
+                None => o,
+                Some(prev) => {
+                    b.into_temp(RValue::Binary(BinOp::Concat, prev, o), Ty::Str, Repr::F64)
+                }
+            });
+        };
+        let mut exprs = t.expressions.iter();
+        for (i, q) in t.quasis.iter().enumerate() {
+            let raw = q.value.cooked.as_ref().map(|c| c.to_string()).unwrap_or_default();
+            if !raw.is_empty() || (i == 0 && t.quasis.len() == 1) {
+                let s = self.intern(&raw);
+                push(self, Operand::Const(Const::Str(s)), &mut acc);
+            }
+            if let Some(e) = exprs.next() {
+                let (rv, ety, er) = self.expr(e)?;
+                let o = self.materialise(rv, ety.clone(), er);
+                let o = self.to_string_op(o, &ety, er);
+                push(self, o, &mut acc);
+            }
+        }
+        let out = acc.unwrap_or_else(|| {
+            let s = self.intern("");
+            Operand::Const(Const::Str(s))
+        });
+        Ok((RValue::Use(out), Ty::Str, Repr::F64))
+    }
+
+    fn to_string_op(&mut self, o: Operand, ty: &Ty, repr: Repr) -> Operand {
+        let helper: &'static str = match (ty, repr) {
+            (Ty::Str, _) => return o,
+            (Ty::Bool, _) => "ts_bool_to_str",
+            (Ty::Num, Repr::Int) => "ts_int_to_str",
+            (Ty::Num, Repr::F64) => "ts_num_to_str",
+            _ => return o,
+        };
+        let rv = self.rt_call(helper, vec![o], Ty::Str, Repr::F64);
+        self.into_temp(rv, Ty::Str, Repr::F64)
+    }
+
     fn assign(&mut self, a: &'a AssignmentExpression<'a>) -> R<(RValue, Ty, Repr)> {
         let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left else {
             return err(a.span, "this assignment target is not supported yet in the MIR builder");
@@ -712,6 +1113,17 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Assign(place.clone(), rv));
         Ok((RValue::Use(Operand::Copy(place)), ty, repr))
     }
+}
+
+/// The all-zero value of a type, used to fill in a parameter the caller left
+/// off so the callee can supply its default.
+fn zero_of(t: &Ty, r: Repr) -> Operand {
+    Operand::Const(match t {
+        Ty::Num if r == Repr::Int => Const::Int(0),
+        Ty::Num => Const::F64(0),
+        Ty::Bool => Const::Bool(false),
+        _ => Const::Undef,
+    })
 }
 
 // oxc exposes node ids through the AST nodes rather than the enum, so these

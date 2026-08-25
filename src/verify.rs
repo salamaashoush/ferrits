@@ -221,8 +221,14 @@ pub fn check_initialised(body: &Body) -> Result<(), Vec<Problem>> {
     let preds = body.predecessors();
 
     // Forward dataflow: a local is definitely-written at a point when it was
-    // written on every path reaching it. Parameters start written.
-    let mut entry_state: Vec<Vec<bool>> = vec![vec![false; n]; body.blocks.len()];
+    // written on every path reaching it.
+    //
+    // The meet is intersection, so every block other than the entry starts
+    // optimistically at "everything written" and the iteration only removes.
+    // Starting them empty instead would let a loop's back edge hold the head
+    // at empty forever, and every read in a loop would be reported.
+    let mut entry_state: Vec<Vec<bool>> = vec![vec![true; n]; body.blocks.len()];
+    entry_state[ENTRY as usize] = vec![false; n];
     for &param in &body.params {
         entry_state[ENTRY as usize][param as usize] = true;
     }
@@ -234,7 +240,7 @@ pub fn check_initialised(body: &Body) -> Result<(), Vec<Problem>> {
         changed = false;
         rounds += 1;
         for &b in &order {
-            let mut st = if b == ENTRY {
+            let st = if b == ENTRY {
                 entry_state[ENTRY as usize].clone()
             } else {
                 match preds.get(&b) {
@@ -248,14 +254,11 @@ pub fn check_initialised(body: &Body) -> Result<(), Vec<Problem>> {
                         }
                         acc
                     }
+                    // Nothing reaches this block, so nothing is written on the
+                    // way in. Unreachable code is reported separately.
                     _ => vec![false; n],
                 }
             };
-            if b == ENTRY {
-                for &param in &body.params {
-                    st[param as usize] = true;
-                }
-            }
             if st != entry_state[b as usize] {
                 entry_state[b as usize] = st;
                 changed = true;
