@@ -395,6 +395,23 @@ impl<'a> Emitter<'a> {
                 self.array(b, elem, *elem_repr, items)
             }
             RValue::New { class, args, on_stack } => self.new_object(b, class, args, *on_stack),
+            RValue::Object { shape, fields } => {
+                let size = self.a.shapes.get(*shape as usize).map(|s| s.size).unwrap_or(8);
+                self.rt_used("ts_alloc");
+                let obj = self.t();
+                self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
+                for (i, f) in fields.iter().enumerate() {
+                    let (v, ll) = self.operand(b, f);
+                    let want = self.field_ll(&FieldOwner::Shape(*shape), i as u32);
+                    let v = self.coerce(&v, &ll, &want);
+                    let p = self.t();
+                    self.line(format!(
+                        "{p} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {i}"
+                    ));
+                    self.line(format!("store {want} {v}, ptr {p}"));
+                }
+                (obj, "ptr".into())
+            }
             RValue::Box(o) => {
                 let (v, ll) = self.operand(b, o);
                 let v = self.coerce(&v, &ll, "double");

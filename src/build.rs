@@ -507,6 +507,8 @@ impl<'a> Builder<'a> {
                 self.start(dead);
                 Ok(())
             }
+            Statement::ForOfStatement(s) => self.for_of(s),
+            Statement::SwitchStatement(s) => self.switch_stmt(s),
             Statement::LabeledStatement(s) => {
                 self.pending_label = Some(s.label.name.to_string());
                 self.stmt(&s.body)
@@ -644,6 +646,134 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// `for (const x of xs)`. Over an array this is an index loop rather than
+    /// an iterator: the length is read once per turn and the element is loaded
+    /// directly, which is what lets the bounds check fall away.
+    fn for_of(&mut self, s: &'a ForOfStatement<'a>) -> R<()> {
+        let ForStatementLeft::VariableDeclaration(decl) = &s.left else {
+            return err(s.span, "this for-of binding is not supported yet in the MIR builder");
+        };
+        let Some(d) = decl.declarations.first() else {
+            return err(s.span, "for-of without a binding");
+        };
+        let BindingPattern::BindingIdentifier(id) = &d.id else {
+            return err(s.span, "destructuring in for-of is not supported yet in the MIR builder");
+        };
+
+        let (rv, subject_ty, sr) = self.expr(&s.right)?;
+        let subject = self.materialise(rv, subject_ty.clone(), sr);
+        let Ty::Array(elem) = subject_ty.inner().clone() else {
+            return err(
+                s.span,
+                format!("iterating {subject_ty} is not supported yet in the MIR builder"),
+            );
+        };
+        let elem = (*elem).clone();
+
+        let Some(sym) = self.sym_of(id) else { return Ok(()) };
+        let var_ty = self.a.var_ty.get(&sym).cloned().unwrap_or(elem.clone());
+        let var_repr = self.a.var_repr.get(&sym).copied().unwrap_or(Repr::F64);
+        let item = self.body.new_local(var_ty.clone(), var_repr, Some(id.name.to_string()));
+        self.vars.insert(sym, item);
+
+        let idx = self.body.new_temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Use(Operand::Const(Const::Int(0))),
+        ));
+
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let step_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let len = self.into_temp(RValue::Len(subject.clone()), Ty::Num, Repr::Int);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+
+        self.push_loop(step_b, exit);
+        self.start(body_b);
+        let Some(base) = subject.local() else {
+            return err(s.span, "iterating this expression is not supported yet in the MIR builder");
+        };
+        let load = RValue::Load(Place::Index {
+            base,
+            index: Box::new(Operand::Copy(Place::Local(idx))),
+        });
+        let got = if elem.is_num() { Ty::Num } else { elem.clone() };
+        let (conv, _, _) = self.convert(load, got, Repr::F64, &var_ty, var_repr);
+        self.emit(StmtKind::Assign(Place::Local(item), conv));
+        self.stmt(&s.body)?;
+        self.terminate(Term::Goto(step_b));
+        self.pop_loop();
+
+        self.start(step_b);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(idx)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+
+        self.start(exit);
+        Ok(())
+    }
+
+    /// `switch` falls through, so each clause's body flows into the next
+    /// unless it breaks. The tests run first, in source order, and the bodies
+    /// are chained afterwards.
+    fn switch_stmt(&mut self, s: &'a SwitchStatement<'a>) -> R<()> {
+        let (rv, dty, dr) = self.expr(&s.discriminant)?;
+        let subject = self.materialise(rv, dty.clone(), dr);
+
+        let exit = self.fresh();
+        let bodies: Vec<BlockId> = s.cases.iter().map(|_| self.fresh()).collect();
+        let mut default_target = exit;
+
+        // Tests first: a chain of comparisons ending at the default.
+        for (i, case) in s.cases.iter().enumerate() {
+            let Some(test) = &case.test else {
+                default_target = bodies[i];
+                continue;
+            };
+            let (trv, tt, tr) = self.expr_as(test, &dty, dr)?;
+            let tv = self.materialise(trv, tt, tr);
+            let hit = self.into_temp(
+                RValue::Binary(BinOp::Eq, subject.clone(), tv),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let next = self.fresh();
+            self.terminate(Term::If { cond: hit, then: bodies[i], else_: next });
+            self.start(next);
+        }
+        self.terminate(Term::Goto(default_target));
+
+        // Bodies second, each falling into the one after it.
+        self.loops.push(LoopTargets { brk: exit, cont: None, finally_depth: self.unwind.len() });
+        for (i, case) in s.cases.iter().enumerate() {
+            self.start(bodies[i]);
+            for st in &case.consequent {
+                self.stmt(st)?;
+            }
+            let fallthrough = bodies.get(i + 1).copied().unwrap_or(exit);
+            self.terminate(Term::Goto(fallthrough));
+        }
+        self.loops.pop();
+
+        self.start(exit);
+        Ok(())
+    }
+
     fn return_stmt(&mut self, s: &'a ReturnStatement<'a>) -> R<()> {
         let val = match &s.argument {
             None => None,
@@ -751,6 +881,7 @@ impl<'a> Builder<'a> {
             Expression::ArrayExpression(a) => self.array_lit(a),
             Expression::TemplateLiteral(t) => self.template(t),
             Expression::NewExpression(n) => self.new_expr(n),
+            Expression::ObjectExpression(o) => self.object_lit(o),
             Expression::ThisExpression(t) => match self.this_local {
                 Some(l) => {
                     let ty = self.body.ty_of(l).clone();
@@ -1754,6 +1885,30 @@ impl<'a> Builder<'a> {
                 let e = (**elem).clone();
                 return self.array_method(&prop, recv, &e, c, ty, repr, m.span);
             }
+            Ty::Num => {
+                let args = self.args_as(c, &[Ty::Num], &[Repr::F64])?;
+                let rv = match prop.as_str() {
+                    "toFixed" => {
+                        let digits = args
+                            .first()
+                            .cloned()
+                            .unwrap_or(Operand::Const(Const::F64(0f64.to_bits())));
+                        let recv = self.coerce(recv, Ty::Num, or_, Repr::F64);
+                        self.rt_call("ts_num_to_fixed", vec![recv, digits], ty.clone(), repr)
+                    }
+                    "toString" => {
+                        let recv = self.coerce(recv, Ty::Num, or_, Repr::F64);
+                        self.rt_call("ts_num_to_str", vec![recv], ty.clone(), repr)
+                    }
+                    other => {
+                        return err(
+                            m.span,
+                            format!("`Number.{other}` is not supported yet in the MIR builder"),
+                        )
+                    }
+                };
+                return Ok((rv, ty, repr));
+            }
             Ty::Class(name) => {
                 let Some(sig) = self.a.classes.get(name).and_then(|c| c.methods.get(&prop)).cloned()
                 else {
@@ -1879,6 +2034,21 @@ impl<'a> Builder<'a> {
             };
         }
 
+        if let Ty::Shape(idx) = &base {
+            let Some(shape) = self.a.shapes.get(*idx as usize).cloned() else {
+                return err(m.span, "unknown object layout");
+            };
+            let Some(index) = shape.fields.iter().position(|f| f.name == prop) else {
+                return err(m.span, format!("this object has no field `{prop}`"));
+            };
+            let o = self.materialise(orv, ot, or_);
+            let Some(l) = o.local() else {
+                return err(m.span, "this field access is not supported yet in the MIR builder");
+            };
+            let place =
+                Place::Field { base: l, index: index as u32, owner: FieldOwner::Shape(*idx) };
+            return Ok((RValue::Load(place), ty, repr));
+        }
         if let Ty::Class(name) = &base {
             let Some(info) = self.a.classes.get(name) else {
                 return err(m.span, format!("unknown class `{name}`"));
@@ -2050,6 +2220,47 @@ impl<'a> Builder<'a> {
         let on_stack = self.a.stack_new.contains(&n.node_id());
         let ty = Ty::Class(cname.clone());
         Ok((RValue::New { class: cname, args, on_stack }, ty, Repr::F64))
+    }
+
+    /// An object literal takes the layout `infer.rs` assigned it. Two literals
+    /// with the same field list share a layout, which is what makes a
+    /// structural type have a fixed offset at all.
+    fn object_lit(&mut self, o: &'a ObjectExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let node = o.node_id();
+        let ty = self.node_ty(node);
+        let Ty::Shape(idx) = ty.inner().clone() else {
+            return err(o.span, "an object literal of this type is not supported yet in the MIR builder");
+        };
+        let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
+            return err(o.span, "unknown object layout");
+        };
+
+        // Fields are written in layout order, not source order, so a literal
+        // that lists them the other way round still lands in the right slots.
+        let mut values: Vec<Option<Operand>> = vec![None; shape.fields.len()];
+        for prop in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                return err(o.span, "spread in an object literal is not supported yet in the MIR builder");
+            };
+            let Some(name) = crate::infer::prop_name(&p.key) else {
+                return err(o.span, "a computed key is not supported yet in the MIR builder");
+            };
+            let Some(at) = shape.fields.iter().position(|f| f.name == name) else {
+                return err(o.span, format!("this layout has no field `{name}`"));
+            };
+            let f = shape.fields[at].clone();
+            let (rv, t, r) = self.expr_as(&p.value, &f.ty, f.repr)?;
+            values[at] = Some(self.materialise(rv, t, r));
+        }
+
+        let mut fields = Vec::new();
+        for (i, v) in values.into_iter().enumerate() {
+            fields.push(match v {
+                Some(o) => o,
+                None => zero_of(&shape.fields[i].ty, shape.fields[i].repr),
+            });
+        }
+        Ok((RValue::Object { shape: idx, fields }, ty, Repr::F64))
     }
 
     fn array_lit(&mut self, a: &'a ArrayExpression<'a>) -> R<(RValue, Ty, Repr)> {
