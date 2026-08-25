@@ -137,6 +137,14 @@ impl Ty {
         }
     }
 
+    /// The element type of an array, if this is one.
+    pub fn into_elem(self) -> Option<Ty> {
+        match self {
+            Ty::Array(e) => Some(*e),
+            _ => None,
+        }
+    }
+
     pub fn is_num(&self) -> bool {
         matches!(self, Ty::Num)
     }
