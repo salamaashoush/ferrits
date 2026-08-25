@@ -1,0 +1,243 @@
+/// The TypeScript-level type. This is what `tsc` would say.
+#[derive(Clone, PartialEq, Eq, Debug, Hash)]
+pub enum Ty {
+    Num,
+    Bool,
+    Str,
+    Void,
+    /// The type of the `null` literal.
+    Null,
+    /// The type of the `undefined` literal, and of a missing value.
+    Undef,
+    /// The type of a `throw`, and of a function that never returns.
+    Never,
+    Array(Box<Ty>),
+    Class(String),
+    /// A structural object type: an `interface`, a type alias for an object
+    /// type, or the type of an object literal. The index is into
+    /// `Analysis::shapes`, and shapes with identical field lists are shared.
+    Shape(u32),
+    Fn(Box<FnTy>),
+    /// `T | null`, `T | undefined`, or both. `undefined` is the null pointer
+    /// and `null` is a distinct singleton address, so `x === null` and
+    /// `x === undefined` give the answers JavaScript gives. Pointer-shaped `T`
+    /// costs nothing; `number | null` is boxed, there being no spare bit
+    /// pattern in a double.
+    Opt(Box<Ty>, Nullish),
+    Map(Box<Ty>, Box<Ty>),
+    Set(Box<Ty>),
+    Promise(Box<Ty>),
+    /// What `Map.keys()`, `Set.values()` and friends return. It is iterable
+    /// and has `next()`, but deliberately has no array methods, because in
+    /// JavaScript calling `.join()` on one is a TypeError.
+    Iter(Box<Ty>),
+    /// A fixed-length heterogeneous list, e.g. `[string, number]`.
+    Tuple(Vec<Ty>),
+}
+
+/// Which of `null` and `undefined` a value may be.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub struct Nullish {
+    pub null: bool,
+    pub undef: bool,
+}
+
+impl Nullish {
+    pub const NULL: Nullish = Nullish { null: true, undef: false };
+    pub const UNDEF: Nullish = Nullish { null: false, undef: true };
+    pub const BOTH: Nullish = Nullish { null: true, undef: true };
+
+    pub fn union(self, o: Nullish) -> Nullish {
+        Nullish { null: self.null || o.null, undef: self.undef || o.undef }
+    }
+    pub fn covers(self, o: Nullish) -> bool {
+        (!o.null || self.null) && (!o.undef || self.undef)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Hash)]
+pub struct FnTy {
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+}
+
+/// How a `number` is actually held in a machine register.
+///
+/// TypeScript says `number` and means IEEE-754 double. Most `number`s in real
+/// code are integers: loop counters, array indices, lengths, sizes. Holding
+/// those as `i64` removes the `fptosi`/`sitofp` round trip on every array
+/// index, lets `getelementptr` fold the index arithmetic, and lets LLVM's
+/// induction-variable machinery recognise the loop. `Repr` is inferred by a
+/// demotion fixpoint in `infer.rs`; it never changes what `Ty` a value has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
+pub enum Repr {
+    Int,
+    F64,
+}
+
+impl Repr {
+    pub fn join(self, other: Repr) -> Repr {
+        if self == Repr::Int && other == Repr::Int { Repr::Int } else { Repr::F64 }
+    }
+    pub fn ll(self) -> &'static str {
+        match self {
+            Repr::Int => "i64",
+            Repr::F64 => "double",
+        }
+    }
+}
+
+impl Ty {
+    /// True when values of this type are a single pointer, so `T | null` costs
+    /// nothing beyond allowing the null pointer.
+    pub fn is_ptr(&self) -> bool {
+        matches!(
+            self,
+            Ty::Str
+                | Ty::Array(_)
+                | Ty::Class(_)
+                | Ty::Shape(_)
+                | Ty::Fn(_)
+                | Ty::Map(..)
+                | Ty::Set(_)
+                | Ty::Promise(_)
+                | Ty::Iter(_)
+                | Ty::Tuple(_)
+                | Ty::Null
+                | Ty::Undef
+        )
+    }
+
+    pub fn ll(&self) -> &'static str {
+        match self {
+            Ty::Num => "double",
+            Ty::Bool => "i1",
+            Ty::Void => "void",
+            Ty::Never => "void",
+            _ => "ptr",
+        }
+    }
+
+    /// LLVM type once representation selection has run.
+    pub fn ll_repr(&self, r: Repr) -> &'static str {
+        match self {
+            Ty::Num => r.ll(),
+            other => other.ll(),
+        }
+    }
+
+    pub fn layout(&self, r: Repr) -> (u64, u64) {
+        match self {
+            Ty::Bool => (1, 1),
+            Ty::Void | Ty::Never => (0, 1),
+            Ty::Num => match r {
+                Repr::Int | Repr::F64 => (8, 8),
+            },
+            _ => (8, 8),
+        }
+    }
+
+    pub fn is_num(&self) -> bool {
+        matches!(self, Ty::Num)
+    }
+
+    /// Strips the nullish part, leaving the underlying type.
+    pub fn inner(&self) -> &Ty {
+        match self {
+            Ty::Opt(t, _) => t,
+            other => other,
+        }
+    }
+
+    pub fn nullish(&self) -> Option<Nullish> {
+        match self {
+            Ty::Opt(_, n) => Some(*n),
+            Ty::Null => Some(Nullish::NULL),
+            Ty::Undef => Some(Nullish::UNDEF),
+            _ => None,
+        }
+    }
+
+    pub fn opt_with(self, n: Nullish) -> Ty {
+        match self {
+            Ty::Null | Ty::Undef => self,
+            Ty::Opt(t, m) => Ty::Opt(t, m.union(n)),
+            other => Ty::Opt(Box::new(other), n),
+        }
+    }
+
+    /// `T | undefined`, which is what a missing lookup produces.
+    pub fn opt(self) -> Ty {
+        self.opt_with(Nullish::UNDEF)
+    }
+
+    pub fn is_opt(&self) -> bool {
+        self.nullish().is_some()
+    }
+
+    /// Whether a value of type `self` can be used where `want` is expected.
+    /// Deliberately narrow: no structural subtyping, no numeric widening.
+    pub fn assignable_to(&self, want: &Ty) -> bool {
+        if self == want || *self == Ty::Never {
+            return true;
+        }
+        match (self, want) {
+            (Ty::Null, w) => w.nullish().is_some_and(|n| n.null),
+            (Ty::Undef, w) => w.nullish().is_some_and(|n| n.undef),
+            (Ty::Opt(s, sn), Ty::Opt(w, wn)) => wn.covers(*sn) && s.assignable_to(w),
+            (s, Ty::Opt(w, _)) => s.assignable_to(w),
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for Ty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Ty::Num => f.write_str("number"),
+            Ty::Bool => f.write_str("boolean"),
+            Ty::Str => f.write_str("string"),
+            Ty::Void => f.write_str("void"),
+            Ty::Null => f.write_str("null"),
+            Ty::Undef => f.write_str("undefined"),
+            Ty::Never => f.write_str("never"),
+            Ty::Array(t) => write!(f, "{t}[]"),
+            Ty::Class(n) => f.write_str(n),
+            Ty::Shape(i) => write!(f, "object#{i}"),
+            Ty::Opt(t, n) => {
+                write!(f, "{t}")?;
+                if n.null {
+                    f.write_str(" | null")?;
+                }
+                if n.undef {
+                    f.write_str(" | undefined")?;
+                }
+                Ok(())
+            }
+            Ty::Map(k, v) => write!(f, "Map<{k}, {v}>"),
+            Ty::Set(t) => write!(f, "Set<{t}>"),
+            Ty::Promise(t) => write!(f, "Promise<{t}>"),
+            Ty::Iter(t) => write!(f, "IterableIterator<{t}>"),
+            Ty::Tuple(ts) => {
+                f.write_str("[")?;
+                for (i, t) in ts.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{t}")?;
+                }
+                f.write_str("]")
+            }
+            Ty::Fn(ft) => {
+                f.write_str("(")?;
+                for (i, p) in ft.params.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{p}")?;
+                }
+                write!(f, ") => {}", ft.ret)
+            }
+        }
+    }
+}

@@ -1,0 +1,4493 @@
+//! Type checking and representation selection.
+//!
+//! Two things happen here. First a source-order walk assigns every expression a
+//! `Ty` (what `tsc` would say) and reports type errors. Then a demotion
+//! fixpoint decides, for every `number`-typed variable, parameter, return value
+//! and field, whether it is held as `i64` or `double`.
+//!
+//! The fixpoint starts optimistic: everything is `Int`. Any construct that can
+//! produce a non-integral value (`/`, a float literal, `Math.sqrt`) demotes its
+//! destination to `F64`, and demotion propagates through assignments, calls and
+//! returns until nothing changes. Demotion is monotone, so it terminates.
+//!
+//! A third walk marks array accesses whose bounds check is provably redundant
+//! and records the loop shape that proves it.
+
+use std::collections::{HashMap, HashSet};
+
+use oxc_ast::ast::*;
+use oxc_semantic::Semantic;
+use oxc_span::{GetSpan, Span};
+use oxc_syntax::node::NodeId;
+use oxc_syntax::operator::{
+    AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator,
+};
+use oxc_syntax::symbol::SymbolId;
+
+use crate::builtins;
+use crate::ty::{Nullish, Repr, Ty};
+
+pub struct Error {
+    pub span: Span,
+    pub msg: String,
+}
+
+#[derive(Clone)]
+pub struct FnSig {
+    pub ll_name: String,
+    /// Parameters before the first one with a default.
+    pub min_args: usize,
+    /// The body runs as a coroutine and the callable returns a promise.
+    pub is_async: bool,
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    pub param_repr: Vec<Repr>,
+    pub ret_repr: Repr,
+}
+
+#[derive(Clone)]
+pub struct Field {
+    pub name: String,
+    pub ty: Ty,
+    pub repr: Repr,
+}
+
+#[derive(Clone)]
+pub struct ClassInfo {
+    pub name: String,
+    pub base: Option<String>,
+    pub fields: Vec<Field>,
+    pub methods: HashMap<String, FnSig>,
+    /// Virtual dispatch slot for each method reachable on this class,
+    /// inherited slots keeping their base-class index.
+    pub vslots: Vec<String>,
+    /// True when the class takes part in a hierarchy, in which case objects
+    /// carry a vtable pointer. A standalone class pays nothing.
+    pub polymorphic: bool,
+    pub getters: HashMap<String, FnSig>,
+    pub setters: HashMap<String, FnSig>,
+    pub ctor: Option<Vec<Ty>>,
+    pub ctor_repr: Vec<Repr>,
+    pub ctor_min: usize,
+    pub size: u64,
+}
+
+impl ClassInfo {
+    pub fn field(&self, name: &str) -> Option<(usize, &Field)> {
+        self.fields.iter().position(|f| f.name == name).map(|i| (i, &self.fields[i]))
+    }
+}
+
+#[derive(Default)]
+pub struct Analysis {
+    pub ty: HashMap<NodeId, Ty>,
+    pub repr: HashMap<NodeId, Repr>,
+    pub var_ty: HashMap<SymbolId, Ty>,
+    pub var_repr: HashMap<SymbolId, Repr>,
+    pub var_mut: HashMap<SymbolId, bool>,
+    pub is_global: HashSet<SymbolId>,
+    /// Top-level bindings that some function body actually reads or writes.
+    /// Everything else can live in `main`'s frame instead of a module global,
+    /// which keeps it in a register across calls the optimiser cannot see into.
+    pub captured: HashSet<SymbolId>,
+    pub fns: HashMap<String, FnSig>,
+    pub classes: HashMap<String, ClassInfo>,
+    pub class_order: Vec<String>,
+    /// Computed-member nodes whose index is provably within bounds.
+    pub unchecked: HashSet<NodeId>,
+    /// `new` expressions whose object provably does not escape its frame.
+    pub stack_new: HashSet<NodeId>,
+    pub unchecked_index: bool,
+    /// Layout index for each tuple type that appears in the program.
+    pub tuple_shape: HashMap<Vec<Ty>, u32>,
+    /// Structural object layouts, indexed by `Ty::Shape`.
+    pub shapes: Vec<Shape>,
+    /// One entry per arrow function or function expression.
+    pub lambdas: HashMap<NodeId, Lambda>,
+    /// Captured variables that are also assigned, so they live in a heap cell
+    /// shared between the closure and the frame that declared them.
+    pub boxed: HashSet<SymbolId>,
+    /// True when `Error` was synthesised rather than declared.
+    pub builtin_error: bool,
+    /// `import { readFileSync } from "node:fs"` binds a symbol to a builtin.
+    pub imports: HashMap<SymbolId, (String, String)>,
+    /// `import * as fs from "node:fs"` binds a symbol to a whole module.
+    pub namespaces: HashMap<SymbolId, String>,
+}
+
+/// A structural object type. Fields are held in name order so that two object
+/// literals written with their keys in different orders share one layout,
+/// which is what makes a fixed field offset well defined at all.
+#[derive(Clone, Default)]
+pub struct Shape {
+    pub name: Option<String>,
+    pub fields: Vec<Field>,
+    pub size: u64,
+}
+
+impl Shape {
+    pub fn field(&self, name: &str) -> Option<(usize, &Field)> {
+        self.fields.iter().position(|f| f.name == name).map(|i| (i, &self.fields[i]))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum FnKey {
+    Free(String),
+    Method(String, String),
+    Ctor(String),
+    Lambda(NodeId),
+}
+
+#[derive(Clone)]
+pub struct Lambda {
+    pub ll_name: String,
+    pub params: Vec<Ty>,
+    pub param_repr: Vec<Repr>,
+    pub ret: Ty,
+    pub ret_repr: Repr,
+    /// Free variables, in env-slot order.
+    pub captures: Vec<SymbolId>,
+}
+
+impl Analysis {
+    pub fn ty_of(&self, e: &Expression<'_>) -> Ty {
+        self.ty.get(&e.node_id()).cloned().unwrap_or(Ty::Void)
+    }
+    pub fn repr_of(&self, e: &Expression<'_>) -> Repr {
+        self.repr.get(&e.node_id()).copied().unwrap_or(Repr::F64)
+    }
+}
+
+pub struct Infer<'a> {
+    sem: &'a Semantic<'a>,
+    /// `type X = ...` bodies, resolved on demand so aliases may be recursive.
+    aliases: HashMap<String, &'a TSType<'a>>,
+    shape_by_name: HashMap<String, u32>,
+    shape_intern: HashMap<Vec<(String, Ty)>, u32>,
+    lambda_n: u32,
+    pub a: Analysis,
+    pub errors: Vec<Error>,
+    cur_fn: Option<FnKey>,
+    cur_class: Option<String>,
+    changed: bool,
+    force_f64: bool,
+    /// Compile under TypeScript's default index typing (`a[i]: T`) instead of
+    /// `noUncheckedIndexedAccess`.
+    unchecked_index: bool,
+    in_async: bool,
+    /// Flow-narrowed types, keyed by a canonical access path.
+    narrowed: HashMap<String, Ty>,
+    /// Final pass: record per-node reprs instead of only propagating.
+    recording: bool,
+    this_sym: Vec<Ty>,
+    loop_facts: Vec<LoopFact>,
+}
+
+/// A loop whose induction variable is known to stay inside an array's bounds.
+#[derive(Clone)]
+struct LoopFact {
+    iv: SymbolId,
+    /// Array whose `.length` bounds the induction variable, if any.
+    bound_array: Option<SymbolId>,
+    /// The induction variable starts at a provably non-negative value.
+    nonneg: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Options {
+    pub strict_f64: bool,
+    pub unchecked_index: bool,
+}
+
+pub fn analyze<'a>(
+    program: &'a Program<'a>,
+    sem: &'a Semantic<'a>,
+    opts: Options,
+) -> Result<Analysis, Vec<Error>> {
+    let strict_f64 = opts.strict_f64;
+    let mut inf = Infer {
+        sem,
+        aliases: HashMap::new(),
+        shape_by_name: HashMap::new(),
+        shape_intern: HashMap::new(),
+        lambda_n: 0,
+        a: Analysis::default(),
+        errors: Vec::new(),
+        cur_fn: None,
+        cur_class: None,
+        changed: false,
+        force_f64: false,
+        unchecked_index: opts.unchecked_index,
+        in_async: false,
+        narrowed: HashMap::new(),
+        recording: false,
+        this_sym: Vec::new(),
+        loop_facts: Vec::new(),
+    };
+    inf.collect_imports(&program.body);
+    inf.builtin_error(&program.body);
+    inf.collect_types(&program.body);
+    inf.collect_classes(&program.body);
+    inf.resolve_hierarchy();
+    inf.collect_fns(&program.body);
+    if !inf.errors.is_empty() {
+        return Err(inf.errors);
+    }
+
+    // Pass 0: prove which array accesses are in range. This is purely
+    // syntactic, and it has to run first because whether `a[i]` has type `T`
+    // or `T | undefined` depends on it.
+    inf.a.unchecked_index = opts.unchecked_index;
+    inf.bce_pass(program);
+
+    // Pass A: type every expression, bind variable types, report type errors.
+    inf.typecheck(program);
+    if !inf.errors.is_empty() {
+        return Err(inf.errors);
+    }
+
+    // Pass B: representation fixpoint. Demotion only, so this converges.
+    if strict_f64 {
+        inf.force_f64 = true;
+        inf.demote_everything();
+    } else {
+        for _ in 0..64 {
+            inf.changed = false;
+            inf.repr_pass(program);
+            // Every implementation of a virtual slot is reached through one
+            // function pointer, so they must agree on how a `number` is
+            // passed and returned.
+            inf.unify_virtual_reprs();
+            if !inf.changed {
+                break;
+            }
+        }
+    }
+    // Final pass records the settled representation of every expression.
+    inf.recording = true;
+    inf.repr_pass(program);
+
+    // Tuples borrow the structural-layout machinery, so every tuple type that
+    // survived type checking needs a layout allocated before codegen.
+    inf.intern_all_tuples();
+
+    // Pass D: escape analysis.
+    inf.escape_pass(program);
+
+    Ok(inf.a)
+}
+
+// ---------------------------------------------------------------- utilities
+
+impl<'a> Infer<'a> {
+    fn err(&mut self, span: Span, msg: impl Into<String>) {
+        if self.errors.len() < 20 {
+            self.errors.push(Error { span, msg: msg.into() });
+        }
+    }
+
+    fn sym_of(&self, id: &IdentifierReference<'a>) -> Option<SymbolId> {
+        let rid = id.reference_id.get()?;
+        self.sem.scoping().get_reference(rid).symbol_id()
+    }
+
+    fn binding_sym(&self, id: &BindingIdentifier<'a>) -> Option<SymbolId> {
+        id.symbol_id.get()
+    }
+
+    fn set_ty(&mut self, node: NodeId, t: Ty) -> Ty {
+        self.a.ty.insert(node, t.clone());
+        t
+    }
+
+    fn set_repr(&mut self, node: NodeId, r: Repr) -> Repr {
+        let r = if self.force_f64 { Repr::F64 } else { r };
+        if self.recording {
+            self.a.repr.insert(node, r);
+        }
+        r
+    }
+
+    fn demote_var(&mut self, s: SymbolId) {
+        if self.a.var_repr.get(&s) != Some(&Repr::F64) {
+            self.a.var_repr.insert(s, Repr::F64);
+            self.changed = true;
+        }
+    }
+
+    fn var_r(&self, s: SymbolId) -> Repr {
+        if self.force_f64 {
+            return Repr::F64;
+        }
+        self.a.var_repr.get(&s).copied().unwrap_or(Repr::Int)
+    }
+
+    fn demote_everything(&mut self) {
+        // `var_repr` only holds entries for variables that were demoted, and
+        // an absent entry reads back as `Int`, so every numeric symbol needs an
+        // explicit entry here rather than just rewriting the ones present.
+        let nums: Vec<SymbolId> = self
+            .a
+            .var_ty
+            .iter()
+            .filter(|(_, t)| t.is_num())
+            .map(|(s, _)| *s)
+            .collect();
+        for s in nums {
+            self.a.var_repr.insert(s, Repr::F64);
+        }
+        for f in self.a.fns.values_mut() {
+            f.ret_repr = Repr::F64;
+            f.param_repr.iter_mut().for_each(|p| *p = Repr::F64);
+        }
+        let names: Vec<String> = self.a.class_order.clone();
+        for n in names {
+            let c = self.a.classes.get_mut(&n).unwrap();
+            c.fields.iter_mut().for_each(|f| f.repr = Repr::F64);
+            c.ctor_repr.iter_mut().for_each(|p| *p = Repr::F64);
+            for m in c.methods.values_mut() {
+                m.ret_repr = Repr::F64;
+                m.param_repr.iter_mut().for_each(|p| *p = Repr::F64);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------ declarations
+
+impl<'a> Infer<'a> {
+    /// Registers every `interface` and `type` name before any body is
+    /// resolved, so a type may refer to itself or to one declared later.
+    fn collect_imports(&mut self, body: &'a [Statement<'a>]) {
+        for stmt in body {
+            let Statement::ImportDeclaration(d) = stmt else { continue };
+            let spec = d.source.value.as_str();
+            let Some(module) = builtins::normalise_module(spec) else {
+                self.err(d.span, format!("cannot import `{spec}`; only node: builtins are supported"));
+                continue;
+            };
+            let Some(specs) = &d.specifiers else { continue };
+            for sp in specs {
+                match sp {
+                    ImportDeclarationSpecifier::ImportSpecifier(is) => {
+                        let name = match &is.imported {
+                            ModuleExportName::IdentifierName(i) => i.name.as_str().to_string(),
+                            ModuleExportName::IdentifierReference(i) => i.name.as_str().to_string(),
+                            ModuleExportName::StringLiteral(l) => l.value.as_str().to_string(),
+                        };
+                        if builtins::module_member(module, &name).is_none()
+                            && builtins::module_property(module, &name).is_none()
+                        {
+                            self.err(is.span, format!("`{module}.{name}` is not supported"));
+                        }
+                        if let Some(sym) = self.binding_sym(&is.local) {
+                            self.a.imports.insert(sym, (module.to_string(), name));
+                        }
+                    }
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(ds) => {
+                        if let Some(sym) = self.binding_sym(&ds.local) {
+                            self.a.namespaces.insert(sym, module.to_string());
+                        }
+                    }
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
+                        if let Some(sym) = self.binding_sym(&ns.local) {
+                            self.a.namespaces.insert(sym, module.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The module a member expression is reaching into, if any: either an
+    /// imported namespace or the ambient `process` global.
+    pub fn module_of(&self, e: &Expression<'_>) -> Option<String> {
+        let Expression::Identifier(id) = e else { return None };
+        match self.sym_of(id) {
+            Some(s) => self.a.namespaces.get(&s).cloned(),
+            None => match id.name.as_str() {
+                "process" => Some("process".into()),
+                _ => None,
+            },
+        }
+    }
+
+    fn collect_types(&mut self, body: &'a [Statement<'a>]) {
+        for stmt in body {
+            match stmt {
+                Statement::TSInterfaceDeclaration(d) => {
+                    let name = d.id.name.as_str().to_string();
+                    let idx = self.a.shapes.len() as u32;
+                    self.a.shapes.push(Shape { name: Some(name.clone()), ..Default::default() });
+                    self.shape_by_name.insert(name, idx);
+                }
+                Statement::TSTypeAliasDeclaration(d) => {
+                    self.aliases.insert(d.id.name.as_str().to_string(), &d.type_annotation);
+                }
+                _ => {}
+            }
+        }
+        for stmt in body {
+            let Statement::TSInterfaceDeclaration(d) = stmt else { continue };
+            if !d.extends.is_empty() {
+                self.err(d.span, "interface `extends` is not supported");
+            }
+            let idx = self.shape_by_name[d.id.name.as_str()];
+            let fields = self.signature_fields(&d.body.body);
+            self.a.shapes[idx as usize].fields = fields;
+        }
+    }
+
+    fn signature_fields(&mut self, members: &'a [TSSignature<'a>]) -> Vec<Field> {
+        let mut fields: Vec<Field> = Vec::new();
+        for m in members {
+            match m {
+                TSSignature::TSPropertySignature(p) => {
+                    let Some(name) = prop_name(&p.key) else {
+                        self.err(p.span, "computed property names are not supported");
+                        continue;
+                    };
+                    let Some(ann) = &p.type_annotation else {
+                        self.err(p.span, "property needs a type annotation");
+                        continue;
+                    };
+                    let mut ty = self.resolve(&ann.type_annotation);
+                    if p.optional {
+                        ty = ty.opt_with(Nullish::UNDEF);
+                    }
+                    fields.push(Field { name, ty, repr: Repr::Int });
+                }
+                TSSignature::TSMethodSignature(m2) => {
+                    let Some(name) = prop_name(&m2.key) else { continue };
+                    let params = self.param_types(&m2.params);
+                    let ret = match &m2.return_type {
+                        Some(a) => self.resolve(&a.type_annotation),
+                        None => Ty::Void,
+                    };
+                    fields.push(Field {
+                        name,
+                        ty: Ty::Fn(Box::new(crate::ty::FnTy { params, ret })),
+                        repr: Repr::Int,
+                    });
+                }
+                other => self.err(other.span(), "this member is outside the supported subset"),
+            }
+        }
+        fields.sort_by(|a, b| a.name.cmp(&b.name));
+        fields
+    }
+
+    /// Interns an anonymous object layout, so `{x, y}` and `{y, x}` written in
+    /// two places are one type with one field order.
+    fn intern_shape(&mut self, fields: Vec<Field>) -> u32 {
+        let key: Vec<(String, Ty)> =
+            fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
+        if let Some(i) = self.shape_intern.get(&key) {
+            return *i;
+        }
+        let idx = self.a.shapes.len() as u32;
+        self.a.shapes.push(Shape { name: None, fields, size: 0 });
+        self.shape_intern.insert(key, idx);
+        idx
+    }
+
+    /// Walks every type the program mentions and gives each tuple a layout.
+    fn intern_all_tuples(&mut self) {
+        let mut seen: Vec<Ty> = Vec::new();
+        let collect = |t: &Ty, out: &mut Vec<Ty>| {
+            fn walk(t: &Ty, out: &mut Vec<Ty>) {
+                match t {
+                    Ty::Tuple(es) => {
+                        for e in es {
+                            walk(e, out);
+                        }
+                        out.push(t.clone());
+                    }
+                    Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) | Ty::Promise(e) | Ty::Opt(e, _) => {
+                        walk(e, out)
+                    }
+                    Ty::Map(k, v) => {
+                        walk(k, out);
+                        walk(v, out);
+                    }
+                    Ty::Fn(f) => {
+                        for p in &f.params {
+                            walk(p, out);
+                        }
+                        walk(&f.ret, out);
+                    }
+                    _ => {}
+                }
+            }
+            walk(t, out);
+        };
+        for t in self.a.ty.values() {
+            collect(t, &mut seen);
+        }
+        for t in self.a.var_ty.values() {
+            collect(t, &mut seen);
+        }
+        for f in self.a.fns.values() {
+            for p in &f.params {
+                collect(p, &mut seen);
+            }
+            collect(&f.ret, &mut seen);
+        }
+        let shape_fields: Vec<Ty> = self
+            .a
+            .shapes
+            .iter()
+            .flat_map(|s| s.fields.iter().map(|f| f.ty.clone()))
+            .collect();
+        for t in &shape_fields {
+            collect(t, &mut seen);
+        }
+        for t in seen {
+            if let Ty::Tuple(es) = &t {
+                if !self.a.tuple_shape.contains_key(es) {
+                    let idx = self.tuple_shape(es);
+                    self.a.tuple_shape.insert(es.clone(), idx);
+                }
+            }
+        }
+    }
+
+    /// A tuple reuses the structural-layout machinery with positional names,
+    /// so field offsets, sizes and `getelementptr` all work unchanged.
+    pub fn tuple_shape(&mut self, elems: &[Ty]) -> u32 {
+        let fields: Vec<Field> = elems
+            .iter()
+            .enumerate()
+            .map(|(i, t)| Field { name: i.to_string(), ty: t.clone(), repr: Repr::F64 })
+            .collect();
+        self.intern_shape(fields)
+    }
+
+    fn resolve(&mut self, t: &'a TSType<'a>) -> Ty {
+        match t {
+            TSType::TSNumberKeyword(_) => Ty::Num,
+            TSType::TSBooleanKeyword(_) => Ty::Bool,
+            TSType::TSStringKeyword(_) => Ty::Str,
+            TSType::TSVoidKeyword(_) => Ty::Void,
+            TSType::TSNeverKeyword(_) => Ty::Never,
+            TSType::TSNullKeyword(_) => Ty::Null,
+            TSType::TSUndefinedKeyword(_) => Ty::Undef,
+            TSType::TSArrayType(a) => {
+                let e = self.resolve(&a.element_type);
+                Ty::Array(Box::new(e))
+            }
+            TSType::TSParenthesizedType(p) => self.resolve(&p.type_annotation),
+            TSType::TSTupleType(t) => {
+                let mut elems = Vec::new();
+                for m in &t.element_types {
+                    match m {
+                        TSTupleElement::TSOptionalType(o) => {
+                            let e = self.resolve(&o.type_annotation);
+                            elems.push(e.opt());
+                        }
+                        other => match other.as_ts_type() {
+                            Some(x) => {
+                                let e = self.resolve(x);
+                                elems.push(e);
+                            }
+                            None => self.err(t.span, "unsupported tuple element"),
+                        },
+                    }
+                }
+                Ty::Tuple(elems)
+            }
+            TSType::TSTypeLiteral(l) => {
+                let fields = self.signature_fields(&l.members);
+                Ty::Shape(self.intern_shape(fields))
+            }
+            TSType::TSFunctionType(f) => {
+                let params = self.param_types(&f.params);
+                let ret = self.resolve(&f.return_type.type_annotation);
+                Ty::Fn(Box::new(crate::ty::FnTy { params, ret }))
+            }
+            // Only `T | null` and `T | undefined` are supported. A general
+            // union has no single machine layout.
+            TSType::TSUnionType(u) => {
+                let mut base: Option<Ty> = None;
+                let mut n = Nullish { null: false, undef: false };
+                for m in &u.types {
+                    let r = self.resolve(m);
+                    match r {
+                        Ty::Null => n.null = true,
+                        Ty::Undef => n.undef = true,
+                        r if base.is_none() => base = Some(r),
+                        r if base.as_ref() == Some(&r) => {}
+                        _ => {
+                            self.err(
+                                u.span,
+                                "only unions with `null` and `undefined` are supported",
+                            );
+                            return Ty::Num;
+                        }
+                    }
+                }
+                match base {
+                    Some(b) if n.null || n.undef => b.opt_with(n),
+                    Some(b) => b,
+                    None if n.null && !n.undef => Ty::Null,
+                    None if n.undef && !n.null => Ty::Undef,
+                    None => Ty::Undef,
+                }
+            }
+            TSType::TSTypeReference(r) => {
+                let TSTypeName::IdentifierReference(id) = &r.type_name else {
+                    self.err(r.span, "qualified type names are not supported");
+                    return Ty::Num;
+                };
+                let n = id.name.as_str().to_string();
+                let arg = |me: &mut Self, i: usize| -> Ty {
+                    match &r.type_arguments {
+                        Some(a) if a.params.len() > i => me.resolve(&a.params[i]),
+                        _ => {
+                            me.err(r.span, format!("`{n}` needs a type argument"));
+                            Ty::Num
+                        }
+                    }
+                };
+                match n.as_str() {
+                    "Array" | "ReadonlyArray" => return Ty::Array(Box::new(arg(self, 0))),
+                    "Promise" => return Ty::Promise(Box::new(arg(self, 0))),
+                    "Set" | "ReadonlySet" => return Ty::Set(Box::new(arg(self, 0))),
+                    "Map" | "ReadonlyMap" => {
+                        let k = arg(self, 0);
+                        let v = arg(self, 1);
+                        return Ty::Map(Box::new(k), Box::new(v));
+                    }
+                    "Record" => {
+                        let k = arg(self, 0);
+                        let v = arg(self, 1);
+                        if k != Ty::Str {
+                            self.err(r.span, "`Record` keys must be `string` here");
+                        }
+                        return Ty::Map(Box::new(Ty::Str), Box::new(v));
+                    }
+                    _ => {}
+                }
+                if let Some(i) = self.shape_by_name.get(&n) {
+                    return Ty::Shape(*i);
+                }
+                if self.a.classes.contains_key(&n) {
+                    return Ty::Class(n);
+                }
+                if let Some(body) = self.aliases.get(&n).copied() {
+                    return self.resolve(body);
+                }
+                self.err(r.span, format!("unknown type `{n}`"));
+                Ty::Num
+            }
+            TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_) => {
+                self.err(
+                    t.span(),
+                    "`any`/`unknown` have no static layout; this compiler needs a concrete type",
+                );
+                Ty::Num
+            }
+            other => {
+                self.err(other.span(), "this type is outside the supported subset");
+                Ty::Num
+            }
+        }
+    }
+
+    fn param_types(&mut self, params: &'a FormalParameters<'a>) -> Vec<Ty> {
+        if params.rest.is_some() {
+            self.err(params.span, "rest parameters are not supported");
+        }
+        params
+            .items
+            .iter()
+            .map(|p| {
+                let t = match &p.type_annotation {
+                    Some(a) => self.resolve(&a.type_annotation),
+                    None => match &p.initializer {
+                        // `function f(n = 1)` gives `n` the initialiser's type.
+                        Some(e) => self.tc_expr(e, None),
+                        None => {
+                            self.err(p.span, "parameter needs a type annotation");
+                            Ty::Num
+                        }
+                    },
+                };
+                // `x?: T` is `T | undefined`, as it is in TypeScript.
+                if p.optional { t.opt() } else { t }
+            })
+            .collect()
+    }
+
+    /// `Error` exists unless the program declares one, so `throw new
+    /// Error("...")` and `e.message` work without a prelude file.
+    fn builtin_error(&mut self, body: &[Statement<'a>]) {
+        let declared = body.iter().any(|s| {
+            matches!(s, Statement::ClassDeclaration(c)
+                if c.id.as_ref().is_some_and(|i| i.name == "Error"))
+        });
+        if declared {
+            return;
+        }
+        self.a.class_order.push("Error".into());
+        self.a.classes.insert(
+            "Error".into(),
+            ClassInfo {
+                name: "Error".into(),
+                base: None,
+                vslots: vec![],
+                polymorphic: false,
+                getters: HashMap::new(),
+                setters: HashMap::new(),
+                fields: vec![Field { name: "message".into(), ty: Ty::Str, repr: Repr::F64 }],
+                methods: HashMap::new(),
+                ctor: Some(vec![Ty::Str]),
+                ctor_repr: vec![Repr::F64],
+                ctor_min: 1,
+                size: 8,
+            },
+        );
+        self.a.builtin_error = true;
+    }
+
+    fn collect_classes(&mut self, body: &'a [Statement<'a>]) {
+        for stmt in body {
+            let Statement::ClassDeclaration(class) = stmt else { continue };
+            let Some(id) = &class.id else {
+                self.err(class.span, "anonymous classes are not supported");
+                continue;
+            };
+            let name = id.name.as_str().to_string();
+            self.a.class_order.push(name.clone());
+            self.a.classes.insert(
+                name.clone(),
+                ClassInfo {
+                    name,
+                    base: None,
+                    vslots: vec![],
+                    polymorphic: false,
+                    getters: HashMap::new(),
+                    setters: HashMap::new(),
+                    fields: vec![],
+                    methods: HashMap::new(),
+                    ctor: None,
+                    ctor_repr: vec![],
+                    ctor_min: 0,
+                    size: 0,
+                },
+            );
+        }
+
+        // Bases are recorded before members so a subclass may be declared
+        // before the class it extends.
+        for stmt in body {
+            let Statement::ClassDeclaration(class) = stmt else { continue };
+            let Some(id) = &class.id else { continue };
+            let Some(h) = &class.heritage else { continue };
+            let name = id.name.as_str().to_string();
+            let Expression::Identifier(sup) = &h.expression else {
+                self.err(class.span, "a base class must be named directly");
+                continue;
+            };
+            let base = sup.name.as_str().to_string();
+            if !self.a.classes.contains_key(&base) {
+                self.err(class.span, format!("unknown base class `{base}`"));
+                continue;
+            }
+            if let Some(c) = self.a.classes.get_mut(&name) {
+                c.base = Some(base.clone());
+                c.polymorphic = true;
+            }
+            if let Some(b) = self.a.classes.get_mut(&base) {
+                b.polymorphic = true;
+            }
+        }
+        for stmt in body {
+            let Statement::ClassDeclaration(class) = stmt else { continue };
+            let Some(id) = &class.id else { continue };
+            let name = id.name.as_str().to_string();
+            let mut fields: Vec<Field> = Vec::new();
+            let mut methods = HashMap::new();
+            let mut getters = HashMap::new();
+            let mut setters = HashMap::new();
+            let mut ctor = None;
+            let mut ctor_repr = vec![];
+            let mut ctor_min = 0usize;
+            for el in &class.body.body {
+                match el {
+                    ClassElement::PropertyDefinition(p) => {
+                        if p.r#static {
+                            self.err(p.span, "static fields are not supported");
+                        }
+                        let Some(fname) = prop_name(&p.key) else {
+                            self.err(p.span, "computed field names are not supported");
+                            continue;
+                        };
+                        let ty = match &p.type_annotation {
+                            Some(a) => self.resolve(&a.type_annotation),
+                            None => {
+                                self.err(p.span, "field needs a type annotation");
+                                Ty::Num
+                            }
+                        };
+                        fields.push(Field { name: fname, ty, repr: Repr::Int });
+                    }
+                    ClassElement::MethodDefinition(m) => {
+                        let f = &m.value;
+                        let params = self.param_types(&f.params);
+                        match m.kind {
+                            MethodDefinitionKind::Constructor => {
+                                ctor_repr = vec![Repr::Int; params.len()];
+                                ctor_min = required_args(&f.params);
+                                ctor = Some(params);
+                            }
+                            MethodDefinitionKind::Method => {
+                                let Some(mname) = prop_name(&m.key) else {
+                                    self.err(m.span, "computed method names are not supported");
+                                    continue;
+                                };
+                                let ret = match &f.return_type {
+                                    Some(a) => self.resolve(&a.type_annotation),
+                                    None => Ty::Void,
+                                };
+                                let n = params.len();
+                                methods.insert(
+                                    mname.clone(),
+                                    FnSig {
+                                        min_args: required_args(&f.params),
+                                        is_async: false,
+                                        ll_name: format!("@ts.{name}.{mname}"),
+                                        params,
+                                        ret,
+                                        param_repr: vec![Repr::Int; n],
+                                        ret_repr: Repr::Int,
+                                    },
+                                );
+                            }
+                            MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
+                                let Some(pname) = prop_name(&m.key) else { continue };
+                                let is_get = m.kind == MethodDefinitionKind::Get;
+                                let ret = match &f.return_type {
+                                    Some(a) => self.resolve(&a.type_annotation),
+                                    None if is_get => {
+                                        self.err(m.span, "a getter needs a return type");
+                                        Ty::Num
+                                    }
+                                    None => Ty::Void,
+                                };
+                                let n = params.len();
+                                let sig = FnSig {
+                                    min_args: n,
+                                    is_async: false,
+                                    ll_name: format!(
+                                        "@ts.{name}.{}{pname}",
+                                        if is_get { "get$" } else { "set$" }
+                                    ),
+                                    params,
+                                    ret,
+                                    param_repr: vec![Repr::F64; n],
+                                    ret_repr: Repr::F64,
+                                };
+                                if is_get {
+                                    getters.insert(pname, sig);
+                                } else {
+                                    setters.insert(pname, sig);
+                                }
+                            }
+                        }
+                    }
+                    _ => self.err(el.span(), "unsupported class element"),
+                }
+            }
+            let c = self.a.classes.get_mut(&name).unwrap();
+            c.fields = fields;
+            c.methods = methods;
+            c.getters = getters;
+            c.setters = setters;
+            c.ctor = ctor;
+            c.ctor_repr = ctor_repr;
+            c.ctor_min = ctor_min;
+        }
+    }
+
+    /// Flattens each class against its base: fields are laid out base-first so
+    /// a `Derived*` is also a valid `Base*`, inherited members become visible,
+    /// and every method reachable on the class gets a dispatch slot. An
+    /// override keeps the slot its base assigned.
+    fn resolve_hierarchy(&mut self) {
+        let order = self.a.class_order.clone();
+        let mut done: HashSet<String> = HashSet::new();
+        for name in &order {
+            self.flatten_class(name, &mut done, &mut Vec::new());
+        }
+    }
+
+    fn flatten_class(&mut self, name: &str, done: &mut HashSet<String>, chain: &mut Vec<String>) {
+        if done.contains(name) {
+            return;
+        }
+        if chain.iter().any(|c| c == name) {
+            let span = Span::default();
+            self.err(span, format!("`{name}` inherits from itself"));
+            done.insert(name.to_string());
+            return;
+        }
+        let Some(base) = self.a.classes.get(name).and_then(|c| c.base.clone()) else {
+            let vslots: Vec<String> = {
+                let c = &self.a.classes[name];
+                let mut m: Vec<String> = c.methods.keys().cloned().collect();
+                m.sort();
+                m
+            };
+            if let Some(c) = self.a.classes.get_mut(name) {
+                c.vslots = vslots;
+            }
+            done.insert(name.to_string());
+            return;
+        };
+        chain.push(name.to_string());
+        self.flatten_class(&base, done, chain);
+        chain.pop();
+
+        let b = self.a.classes[&base].clone();
+        let c = self.a.classes.get_mut(name).unwrap();
+        // Base fields come first so the prefix layouts agree.
+        let own = std::mem::take(&mut c.fields);
+        let mut fields = b.fields.clone();
+        for f in own {
+            if let Some(existing) = fields.iter_mut().find(|x| x.name == f.name) {
+                *existing = f;
+            } else {
+                fields.push(f);
+            }
+        }
+        c.fields = fields;
+        for (k, v) in &b.methods {
+            c.methods.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        for (k, v) in &b.getters {
+            c.getters.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        for (k, v) in &b.setters {
+            c.setters.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        if c.ctor.is_none() {
+            c.ctor = b.ctor.clone();
+            c.ctor_repr = b.ctor_repr.clone();
+            c.ctor_min = b.ctor_min;
+        }
+        let mut slots = b.vslots.clone();
+        let mut extra: Vec<String> = c
+            .methods
+            .keys()
+            .filter(|m| !slots.contains(m))
+            .cloned()
+            .collect();
+        extra.sort();
+        slots.append(&mut extra);
+        c.vslots = slots;
+        c.polymorphic = true;
+        done.insert(name.to_string());
+    }
+
+    /// Whether `sub` is `base` or inherits from it.
+    pub fn derives_from(a: &Analysis, sub: &str, base: &str) -> bool {
+        let mut cur = Some(sub.to_string());
+        while let Some(n) = cur {
+            if n == base {
+                return true;
+            }
+            cur = a.classes.get(&n).and_then(|c| c.base.clone());
+        }
+        false
+    }
+
+    /// Struct size depends on field representations, so it is recomputed after
+    /// the fixpoint settles.
+    pub fn finish_layouts(a: &mut Analysis) {
+        for sh in &mut a.shapes {
+            // Structural types keep a uniform representation: two shapes that
+            // compare equal must also have the same machine layout.
+            for f in &mut sh.fields {
+                f.repr = Repr::F64;
+            }
+            let mut size = 0u64;
+            let mut al = 1u64;
+            for f in &sh.fields {
+                let (fs, fa) = f.ty.layout(f.repr);
+                size = size.div_ceil(fa) * fa + fs;
+                al = al.max(fa);
+            }
+            sh.size = (size.div_ceil(al) * al).max(1);
+        }
+        for name in a.class_order.clone() {
+            let c = a.classes.get_mut(&name).unwrap();
+            let mut size: u64 = if c.polymorphic { 8 } else { 0 };
+            let mut max_align: u64 = if c.polymorphic { 8 } else { 1 };
+            for f in &c.fields {
+                let (s, al) = f.ty.layout(f.repr);
+                size = size.div_ceil(al) * al + s;
+                max_align = max_align.max(al);
+            }
+            c.size = (size.div_ceil(max_align) * max_align).max(1);
+        }
+    }
+
+    fn collect_fns(&mut self, body: &'a [Statement<'a>]) {
+        for stmt in body {
+            let Statement::FunctionDeclaration(f) = stmt else { continue };
+            let Some(id) = &f.id else {
+                self.err(f.span, "function needs a name");
+                continue;
+            };
+            if f.generator {
+                self.err(f.span, "generator functions are not supported");
+            }
+            let name = id.name.as_str().to_string();
+            let params = self.param_types(&f.params);
+            let declared = match &f.return_type {
+                Some(a) => self.resolve(&a.type_annotation),
+                None => Ty::Void,
+            };
+            // The body returns `T`; callers see `Promise<T>`.
+            let ret = if f.r#async {
+                match &declared {
+                    Ty::Promise(t) => (**t).clone(),
+                    other => other.clone(),
+                }
+            } else {
+                declared
+            };
+            let n = params.len();
+            self.a.fns.insert(
+                name.clone(),
+                FnSig {
+                    min_args: required_args(&f.params),
+                    is_async: f.r#async,
+                    ll_name: format!("@ts.{name}"),
+                    params,
+                    ret,
+                    param_repr: vec![Repr::Int; n],
+                    ret_repr: Repr::Int,
+                },
+            );
+        }
+    }
+}
+
+/// Parameters that must be supplied: everything before the first default or
+/// optional marker.
+pub fn required_args(params: &FormalParameters<'_>) -> usize {
+    params
+        .items
+        .iter()
+        .position(|p| p.initializer.is_some() || p.optional)
+        .unwrap_or(params.items.len())
+}
+
+pub fn prop_name(key: &PropertyKey<'_>) -> Option<String> {
+    match key {
+        PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().to_string()),
+        PropertyKey::StringLiteral(s) => Some(s.value.as_str().to_string()),
+        _ => None,
+    }
+}
+
+pub fn is_integral(v: f64) -> bool {
+    v.fract() == 0.0 && v.abs() < 9.007_199_254_740_992e15 && v.is_finite()
+}
+
+// ------------------------------------------------------- pass A: typecheck
+
+impl<'a> Infer<'a> {
+    fn typecheck(&mut self, program: &'a Program<'a>) {
+        for stmt in &program.body {
+            if let Statement::VariableDeclaration(d) = stmt {
+                for decl in &d.declarations {
+                    if let BindingPattern::BindingIdentifier(id) = &decl.id {
+                        if let Some(s) = self.binding_sym(id) {
+                            self.a.is_global.insert(s);
+                        }
+                    }
+                }
+            }
+        }
+        for stmt in &program.body {
+            match stmt {
+                Statement::FunctionDeclaration(f) => self.tc_function(f),
+                Statement::ClassDeclaration(c) => self.tc_class(c),
+                other => self.tc_stmt(other),
+            }
+        }
+    }
+
+    fn tc_function(&mut self, f: &'a Function<'a>) {
+        let Some(id) = &f.id else { return };
+        let name = id.name.as_str().to_string();
+        let sig = self.a.fns[&name].clone();
+        self.bind_params(&f.params, &sig.params);
+        let prev = self.cur_fn.replace(FnKey::Free(name));
+        if let Some(body) = &f.body {
+            for s in &body.statements {
+                self.tc_stmt(s);
+            }
+            if sig.ret != Ty::Void && !always_returns(&body.statements) {
+                self.err(f.span, "not all code paths return a value");
+            }
+        } else {
+            self.err(f.span, "function needs a body");
+        }
+        self.cur_fn = prev;
+    }
+
+    fn tc_class(&mut self, class: &'a Class<'a>) {
+        let Some(id) = &class.id else { return };
+        let cname = id.name.as_str().to_string();
+        for el in &class.body.body {
+            if let ClassElement::PropertyDefinition(p) = el {
+                if let Some(v) = &p.value {
+                    let want = prop_name(&p.key)
+                        .and_then(|n| self.a.classes[&cname].field(&n).map(|(_, f)| f.ty.clone()));
+                    self.this_sym.push(Ty::Class(cname.clone()));
+                    let got = self.tc_expr(v, want.as_ref());
+                    self.this_sym.pop();
+                    if let Some(w) = want {
+                        self.check(v.span(), &got, &w);
+                    }
+                }
+            }
+        }
+        for el in &class.body.body {
+            let ClassElement::MethodDefinition(m) = el else { continue };
+            let f = &m.value;
+            self.this_sym.push(Ty::Class(cname.clone()));
+            self.cur_class = Some(cname.clone());
+            match m.kind {
+                MethodDefinitionKind::Constructor => {
+                    let params = self.a.classes[&cname].ctor.clone().unwrap_or_default();
+                    self.bind_params(&f.params, &params);
+                    let prev = self.cur_fn.replace(FnKey::Ctor(cname.clone()));
+                    if let Some(b) = &f.body {
+                        for s in &b.statements {
+                            self.tc_stmt(s);
+                        }
+                    }
+                    self.cur_fn = prev;
+                }
+                MethodDefinitionKind::Method => {
+                    let Some(mname) = prop_name(&m.key) else { continue };
+                    let sig = self.a.classes[&cname].methods[&mname].clone();
+                    self.bind_params(&f.params, &sig.params);
+                    let prev = self.cur_fn.replace(FnKey::Method(cname.clone(), mname.clone()));
+                    if let Some(b) = &f.body {
+                        for s in &b.statements {
+                            self.tc_stmt(s);
+                        }
+                        if sig.ret != Ty::Void && !always_returns(&b.statements) {
+                            self.err(m.span, "not all code paths return a value");
+                        }
+                    }
+                    self.cur_fn = prev;
+                }
+                MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
+                    let Some(pname) = prop_name(&m.key) else {
+                        self.cur_class = None;
+                        self.this_sym.pop();
+                        continue;
+                    };
+                    let table = if m.kind == MethodDefinitionKind::Get {
+                        self.a.classes[&cname].getters.get(&pname).cloned()
+                    } else {
+                        self.a.classes[&cname].setters.get(&pname).cloned()
+                    };
+                    let Some(sig) = table else {
+                        self.cur_class = None;
+                        self.this_sym.pop();
+                        continue;
+                    };
+                    self.bind_params(&f.params, &sig.params);
+                    let prev = self
+                        .cur_fn
+                        .replace(FnKey::Method(cname.clone(), format!("$acc.{pname}")));
+                    if let Some(b) = &f.body {
+                        for s in &b.statements {
+                            self.tc_stmt(s);
+                        }
+                    }
+                    self.cur_fn = prev;
+                }
+            }
+            self.cur_class = None;
+            self.this_sym.pop();
+        }
+    }
+
+    fn bind_params(&mut self, params: &'a FormalParameters<'a>, tys: &[Ty]) {
+        for (p, ty) in params.items.iter().zip(tys) {
+            // A default value is an ordinary expression and needs typing, both
+            // to check it and so codegen knows its representation.
+            if let Some(init) = &p.initializer {
+                let want = ty.inner().clone();
+                let got = self.tc_expr(init, Some(&want));
+                self.check_assign(init.span(), &got, &want);
+            }
+            self.bind_pattern(&p.pattern, ty.clone(), true);
+        }
+    }
+
+    fn check(&mut self, span: Span, got: &Ty, want: &Ty) {
+        self.check_assign(span, got, want);
+    }
+
+    /// Structural compatibility. Shapes match when their field lists match,
+    /// which is decidable because field order is canonical.
+    pub fn compatible(&self, got: &Ty, want: &Ty) -> bool {
+        if got.assignable_to(want) {
+            return true;
+        }
+        match (got, want) {
+            (Ty::Class(a), Ty::Class(b)) => Self::derives_from(&self.a, a, b),
+            (Ty::Shape(a), Ty::Shape(b)) => {
+                let (sa, sb) = (&self.a.shapes[*a as usize], &self.a.shapes[*b as usize]);
+                sa.fields.len() == sb.fields.len()
+                    && sa.fields.iter().zip(&sb.fields).all(|(x, y)| {
+                        x.name == y.name && self.compatible(&x.ty, &y.ty)
+                    })
+            }
+            (g, Ty::Opt(w, _)) => self.compatible(g, w),
+            (Ty::Fn(a), Ty::Fn(b)) => {
+                a.params.len() <= b.params.len()
+                    && a.params.iter().zip(&b.params).all(|(x, y)| self.compatible(x, y))
+                    && (b.ret == Ty::Void || self.compatible(&a.ret, &b.ret))
+            }
+            _ => false,
+        }
+    }
+
+    fn check_assign(&mut self, span: Span, got: &Ty, want: &Ty) {
+        if !self.compatible(got, want) {
+            self.err(span, format!("expected `{want}`, found `{got}`"));
+        }
+    }
+
+    fn tc_stmt(&mut self, stmt: &'a Statement<'a>) {
+        match stmt {
+            Statement::VariableDeclaration(decl) => self.tc_var_decl(decl),
+            Statement::ExpressionStatement(e) => {
+                self.tc_expr(&e.expression, None);
+            }
+            Statement::ReturnStatement(r) => {
+                let want = self.cur_ret();
+                match (&r.argument, want) {
+                    (None, Ty::Void) => {}
+                    (None, t) => self.err(r.span, format!("expected a `{t}` return value")),
+                    (Some(e), Ty::Void) => {
+                        self.tc_expr(e, None);
+                        self.err(r.span, "this function returns void");
+                    }
+                    (Some(e), t) => {
+                        let got = self.tc_expr(e, Some(&t));
+                        self.check(e.span(), &got, &t);
+                    }
+                }
+            }
+            Statement::BlockStatement(b) => {
+                for s in &b.body {
+                    self.tc_stmt(s);
+                }
+            }
+            Statement::IfStatement(s) => {
+                self.tc_cond(&s.test);
+                let saved = self.narrow(&s.test, true);
+                self.tc_stmt(&s.consequent);
+                self.unnarrow(saved);
+                if let Some(a) = &s.alternate {
+                    let saved = self.narrow(&s.test, false);
+                    self.tc_stmt(a);
+                    self.unnarrow(saved);
+                }
+            }
+            Statement::WhileStatement(s) => {
+                self.tc_cond(&s.test);
+                let saved = self.narrow(&s.test, true);
+                self.tc_stmt(&s.body);
+                self.unnarrow(saved);
+            }
+            Statement::DoWhileStatement(s) => {
+                self.tc_stmt(&s.body);
+                self.tc_cond(&s.test);
+            }
+            Statement::ForStatement(s) => {
+                match &s.init {
+                    Some(ForStatementInit::VariableDeclaration(d)) => self.tc_var_decl(d),
+                    Some(other) => {
+                        if let Some(e) = other.as_expression() {
+                            self.tc_expr(e, None);
+                        }
+                    }
+                    None => {}
+                }
+                if let Some(t) = &s.test {
+                    self.tc_cond(t);
+                }
+                self.tc_stmt(&s.body);
+                if let Some(u) = &s.update {
+                    self.tc_expr(u, None);
+                }
+            }
+            Statement::ForOfStatement(s) => {
+                let arr = self.tc_expr(&s.right, None);
+                let elem = match arr.inner() {
+                    Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) => (**e).clone(),
+                    Ty::Str => Ty::Str,
+                    Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
+                    other => {
+                        self.err(
+                            s.right.span(),
+                            format!("`for...of` needs an array, iterator, set or string, got `{other}`"),
+                        );
+                        Ty::Num
+                    }
+                };
+                if let ForStatementLeft::VariableDeclaration(d) = &s.left {
+                    let mutable = d.kind != VariableDeclarationKind::Const;
+                    self.bind_pattern(&d.declarations[0].id, elem, mutable);
+                } else {
+                    self.err(s.span, "`for...of` needs a `const`/`let` binding");
+                }
+                self.tc_stmt(&s.body);
+            }
+            Statement::ThrowStatement(t) => {
+                let ty = self.tc_expr(&t.argument, None);
+                if !ty.is_ptr() {
+                    self.err(t.span, format!("cannot throw a `{ty}`; throw an object"));
+                }
+            }
+            Statement::TryStatement(t) => {
+                for s in &t.block.body {
+                    self.tc_stmt(s);
+                }
+                if let Some(f) = &t.finalizer {
+                    for s in &f.body {
+                        self.tc_stmt(s);
+                    }
+                }
+                if let Some(h) = &t.handler {
+                    if let Some(param) = &h.param {
+                        let BindingPattern::BindingIdentifier(id) = &param.pattern else {
+                            self.err(h.span, "destructuring a catch parameter is not supported");
+                            return;
+                        };
+                        let ty = match &param.type_annotation {
+                            Some(a) => self.resolve(&a.type_annotation),
+                            None => Ty::Class("Error".into()),
+                        };
+                        if let Some(sym) = self.binding_sym(id) {
+                            self.a.var_ty.insert(sym, ty);
+                            self.a.var_mut.insert(sym, false);
+                        }
+                    }
+                    for s in &h.body.body {
+                        self.tc_stmt(s);
+                    }
+                }
+            }
+            Statement::SwitchStatement(s) => {
+                let d = self.tc_expr(&s.discriminant, None);
+                for case in &s.cases {
+                    if let Some(t) = &case.test {
+                        let got = self.tc_expr(t, Some(&d));
+                        if !self.compatible(&got, &d) && !self.compatible(&d, &got) {
+                            self.err(t.span(), format!("cannot compare `{got}` with `{d}`"));
+                        }
+                    }
+                    for st in &case.consequent {
+                        self.tc_stmt(st);
+                    }
+                }
+            }
+            Statement::LabeledStatement(l) => self.tc_stmt(&l.body),
+            Statement::BreakStatement(_)
+            | Statement::ContinueStatement(_)
+            | Statement::EmptyStatement(_)
+            | Statement::TSTypeAliasDeclaration(_)
+            | Statement::TSInterfaceDeclaration(_)
+            | Statement::ImportDeclaration(_) => {}
+            Statement::FunctionDeclaration(f) => {
+                self.err(f.span, "nested functions need closure conversion; declare it at top level")
+            }
+            other => self.err(other.span(), "this statement is outside the supported subset"),
+        }
+    }
+
+    fn cur_ret(&self) -> Ty {
+        match &self.cur_fn {
+            None | Some(FnKey::Ctor(_)) => Ty::Void,
+            Some(FnKey::Free(n)) => self.a.fns.get(n).map(|f| f.ret.clone()).unwrap_or(Ty::Void),
+            Some(FnKey::Method(c, m)) => {
+                let ci = self.a.classes.get(c);
+                if let Some(p) = m.strip_prefix("$acc.") {
+                    return ci
+                        .and_then(|ci| ci.getters.get(p))
+                        .map(|s| s.ret.clone())
+                        .unwrap_or(Ty::Void);
+                }
+                ci.and_then(|c| c.methods.get(m))
+                    .map(|s| s.ret.clone())
+                    .unwrap_or(Ty::Void)
+            }
+            Some(FnKey::Lambda(n)) => {
+                self.a.lambdas.get(n).map(|l| l.ret.clone()).unwrap_or(Ty::Void)
+            }
+        }
+    }
+
+    fn tc_cond(&mut self, e: &'a Expression<'a>) {
+        let t = self.tc_expr(e, None);
+        if !(matches!(t, Ty::Bool | Ty::Num | Ty::Str) || t.is_opt() || t.is_ptr()) {
+            self.err(e.span(), format!("`{t}` is not usable as a condition"));
+        }
+    }
+
+    /// Binds every name a pattern introduces. Array elements are
+    /// `T | undefined` because an array may be shorter than the pattern, which
+    /// is what `tsc --noUncheckedIndexedAccess` says too.
+    fn bind_pattern(&mut self, pat: &'a BindingPattern<'a>, ty: Ty, mutable: bool) {
+        match pat {
+            BindingPattern::BindingIdentifier(id) => {
+                if let Some(s) = self.binding_sym(id) {
+                    self.a.var_ty.insert(s, ty);
+                    self.a.var_mut.insert(s, mutable);
+                }
+            }
+            BindingPattern::AssignmentPattern(ap) => {
+                // A default removes `undefined` from what the binding can be.
+                let inner = match ty.nullish() {
+                    Some(n) if n.undef => {
+                        let rest = Nullish { null: n.null, undef: false };
+                        if rest.null {
+                            ty.inner().clone().opt_with(rest)
+                        } else {
+                            ty.inner().clone()
+                        }
+                    }
+                    _ => ty.clone(),
+                };
+                let got = self.tc_expr(&ap.right, Some(&inner));
+                self.check_assign(ap.right.span(), &got, &inner);
+                self.bind_pattern(&ap.left, inner, mutable);
+            }
+            BindingPattern::ObjectPattern(op) => {
+                if op.rest.is_some() {
+                    self.err(op.span, "rest properties are not supported");
+                }
+                for prop in &op.properties {
+                    if prop.computed {
+                        self.err(prop.span, "computed keys are not supported here");
+                        continue;
+                    }
+                    let Some(name) = prop_name(&prop.key) else { continue };
+                    let ft = self.tc_member_of(ty.clone(), &name, prop.span);
+                    self.bind_pattern(&prop.value, ft, mutable);
+                }
+            }
+            BindingPattern::ArrayPattern(ap) => {
+                if ap.rest.is_some() {
+                    self.err(ap.span, "rest elements are not supported");
+                }
+                if let Ty::Tuple(ts) = ty.inner() {
+                    let ts = ts.clone();
+                    for (i, el) in ap.elements.iter().enumerate() {
+                        let Some(el) = el else { continue };
+                        let t = ts.get(i).cloned().unwrap_or(Ty::Undef);
+                        self.bind_pattern(el, t, mutable);
+                    }
+                    return;
+                }
+                let elem = match ty.inner() {
+                    Ty::Array(e) => (**e).clone().opt(),
+                    other => {
+                        self.err(ap.span, format!("cannot destructure a `{other}` as an array"));
+                        Ty::Num
+                    }
+                };
+                for el in ap.elements.iter().flatten() {
+                    self.bind_pattern(el, elem.clone(), mutable);
+                }
+            }
+        }
+    }
+
+    fn tc_var_decl(&mut self, decl: &'a VariableDeclaration<'a>) {
+        for d in &decl.declarations {
+            let mutable = decl.kind != VariableDeclarationKind::Const;
+            if !matches!(d.id, BindingPattern::BindingIdentifier(_)) {
+                let ty = match (&d.type_annotation, &d.init) {
+                    (Some(a), Some(e)) => {
+                        let want = self.resolve(&a.type_annotation);
+                        let got = self.tc_expr(e, Some(&want));
+                        self.check_assign(e.span(), &got, &want);
+                        want
+                    }
+                    (Some(a), None) => self.resolve(&a.type_annotation),
+                    (None, Some(e)) => self.tc_expr(e, None),
+                    (None, None) => {
+                        self.err(d.span, "a destructuring declaration needs an initializer");
+                        Ty::Num
+                    }
+                };
+                self.bind_pattern(&d.id, ty, mutable);
+                continue;
+            }
+            let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
+            let ty = match (&d.type_annotation, &d.init) {
+                (Some(a), Some(e)) => {
+                    let want = self.resolve(&a.type_annotation);
+                    let got = self.tc_expr(e, Some(&want));
+                    self.check(e.span(), &got, &want);
+                    want
+                }
+                (Some(a), None) => self.resolve(&a.type_annotation),
+                (None, Some(e)) => self.tc_expr(e, None),
+                (None, None) => {
+                    self.err(d.span, "declaration needs a type or an initializer");
+                    Ty::Num
+                }
+            };
+            if ty == Ty::Void {
+                self.err(d.span, "cannot declare a variable of type void");
+            }
+            if let Some(s) = self.binding_sym(id) {
+                self.a.var_ty.insert(s, ty);
+                self.a
+                    .var_mut
+                    .insert(s, decl.kind != VariableDeclarationKind::Const);
+            }
+        }
+    }
+}
+
+/// Conservative "every path returns" check: enough to catch the common shapes
+/// without building a CFG.
+fn always_returns(stmts: &[Statement<'_>]) -> bool {
+    stmts.iter().any(stmt_returns)
+}
+
+fn stmt_returns(s: &Statement<'_>) -> bool {
+    match s {
+        Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => true,
+        Statement::BlockStatement(b) => always_returns(&b.body),
+        Statement::IfStatement(i) => {
+            i.alternate.as_ref().is_some_and(|a| stmt_returns(&i.consequent) && stmt_returns(a))
+        }
+        Statement::WhileStatement(w) => {
+            matches!(&w.test, Expression::BooleanLiteral(b) if b.value) && !has_break(&w.body)
+        }
+        Statement::ForStatement(f) => f.test.is_none() && !has_break(&f.body),
+        Statement::LabeledStatement(l) => stmt_returns(&l.body),
+        // Exhaustive only when a `default` exists and no arm falls out.
+        Statement::SwitchStatement(s) => {
+            s.cases.iter().any(|c| c.test.is_none())
+                && s.cases.iter().all(|c| c.consequent.is_empty() || always_returns(&c.consequent))
+        }
+        Statement::TryStatement(t) => {
+            always_returns(&t.block.body)
+                && t.handler.as_ref().is_none_or(|h| always_returns(&h.body.body))
+        }
+        _ => false,
+    }
+}
+
+fn has_break(s: &Statement<'_>) -> bool {
+    match s {
+        Statement::BreakStatement(_) => true,
+        Statement::BlockStatement(b) => b.body.iter().any(has_break),
+        Statement::IfStatement(i) => {
+            has_break(&i.consequent) || i.alternate.as_ref().is_some_and(has_break)
+        }
+        _ => false,
+    }
+}
+
+// --------------------------------------------------- pass A: expressions
+
+pub const MATH_UNARY: &[(&str, &str)] = &[
+    ("floor", "floor"),
+    ("ceil", "ceil"),
+    ("sqrt", "sqrt"),
+    ("abs", "fabs"),
+    ("trunc", "trunc"),
+    ("sin", "sin"),
+    ("cos", "cos"),
+    ("exp", "exp"),
+    ("log", "log"),
+];
+pub const MATH_BINARY: &[(&str, &str)] = &[("pow", "pow"), ("min", "minnum"), ("max", "maxnum")];
+/// `Math` calls whose result is always integral, so the value can stay in i64.
+pub const MATH_INTEGRAL: &[&str] = &["floor", "ceil", "trunc", "round", "imul", "sign"];
+
+impl<'a> Infer<'a> {
+    fn tc_expr(&mut self, e: &'a Expression<'a>, hint: Option<&Ty>) -> Ty {
+        let id = e.node_id();
+        let t = self.tc_expr_inner(e, hint);
+        self.set_ty(id, t)
+    }
+
+    fn tc_expr_inner(&mut self, e: &'a Expression<'a>, hint: Option<&Ty>) -> Ty {
+        match e {
+            Expression::NullLiteral(_) => Ty::Null,
+            Expression::NumericLiteral(_) => Ty::Num,
+            Expression::BooleanLiteral(_) => Ty::Bool,
+            Expression::StringLiteral(_) => Ty::Str,
+            Expression::TemplateLiteral(t) => {
+                for x in &t.expressions {
+                    let ty = self.tc_expr(x, None);
+                    if matches!(ty, Ty::Array(_) | Ty::Class(_) | Ty::Void) {
+                        self.err(x.span(), format!("cannot interpolate a `{ty}`"));
+                    }
+                }
+                Ty::Str
+            }
+            Expression::ParenthesizedExpression(p) => self.tc_expr(&p.expression, hint),
+            Expression::TSNonNullExpression(p) => {
+                let t = self.tc_expr(&p.expression, None);
+                t.inner().clone()
+            }
+            Expression::TSAsExpression(a) => {
+                let want = self.resolve(&a.type_annotation);
+                let got = self.tc_expr(&a.expression, Some(&want));
+                if got != want && !(got.is_num() && want.is_num()) {
+                    self.err(a.span, format!("cannot reinterpret `{got}` as `{want}`"));
+                }
+                want
+            }
+            Expression::Identifier(id) => match self.sym_of(id) {
+                Some(s) => {
+                    if self.cur_fn.is_some() && self.a.is_global.contains(&s) {
+                        self.a.captured.insert(s);
+                    }
+                    if let Some(t) = self.narrowed.get(&format!("v{}", s.index())) {
+                        return t.clone();
+                    }
+                    if let Some((module, member)) = self.a.imports.get(&s).cloned() {
+                        if let Some(t) = builtins::module_property(&module, &member) {
+                            return t;
+                        }
+                    }
+                    match self.a.var_ty.get(&s) {
+                        Some(t) => t.clone(),
+                        None => match self.a.fns.get(id.name.as_str()) {
+                            Some(f) => Ty::Fn(Box::new(crate::ty::FnTy {
+                                params: f.params.clone(),
+                                ret: f.ret.clone(),
+                            })),
+                            None => Ty::Num,
+                        },
+                    }
+                }
+                None if id.name == "undefined" => Ty::Undef,
+                None if id.name == "NaN" => Ty::Num,
+                None if id.name == "Infinity" => Ty::Num,
+                None => {
+                    self.err(id.span, format!("`{}` is not defined", id.name));
+                    Ty::Num
+                }
+            },
+            Expression::ThisExpression(t) => match self.this_sym.last() {
+                Some(t) => t.clone(),
+                None => {
+                    self.err(t.span, "`this` outside a method");
+                    Ty::Num
+                }
+            },
+            // A chain is a wrapper; each link carries its own `optional`
+            // flag. The link's own node needs its type recorded too, because
+            // codegen looks the link up directly.
+            Expression::ChainExpression(ch) => match &ch.expression {
+                ChainElement::CallExpression(c) => {
+                    let t = self.tc_call(c);
+                    self.set_ty(c.node_id(), t)
+                }
+                ChainElement::TSNonNullExpression(t) => {
+                    let r = self.tc_expr(&t.expression, hint).inner().clone();
+                    self.set_ty(t.node_id(), r)
+                }
+                ChainElement::StaticMemberExpression(m) => {
+                    let t = self.tc_static_member(m);
+                    self.set_ty(m.node_id(), t)
+                }
+                ChainElement::ComputedMemberExpression(m) => {
+                    let t = self.tc_computed_member(m, m.node_id());
+                    self.set_ty(m.node_id(), t)
+                }
+                ChainElement::PrivateFieldExpression(p) => {
+                    self.err(p.span, "private fields are not supported");
+                    Ty::Num
+                }
+            },
+            Expression::AwaitExpression(a) => {
+                let t = self.tc_expr(&a.argument, None);
+                match t.inner() {
+                    Ty::Promise(inner) => (**inner).clone(),
+                    other => other.clone(),
+                }
+            }
+            Expression::UnaryExpression(u) => {
+                let a = self.tc_expr(&u.argument, None);
+                match u.operator {
+                    UnaryOperator::LogicalNot => Ty::Bool,
+                    UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus => {
+                        if !a.is_num() {
+                            self.err(u.span, format!("expected `number`, found `{a}`"));
+                        }
+                        Ty::Num
+                    }
+                    UnaryOperator::BitwiseNot => Ty::Num,
+                    op => {
+                        self.err(u.span, format!("unary `{}` is not supported", op.as_str()));
+                        Ty::Num
+                    }
+                }
+            }
+            Expression::BinaryExpression(b) => self.tc_binary(b),
+            // `a || b` evaluates to one of its operands, not to a boolean.
+            Expression::LogicalExpression(l) => {
+                let lt = self.tc_expr(&l.left, hint);
+                if !(matches!(lt, Ty::Bool | Ty::Num | Ty::Str) || lt.is_opt() || lt.is_ptr()) {
+                    self.err(l.left.span(), format!("`{lt}` is not usable as a condition"));
+                }
+                // The left operand of `??` and the true branch of `||` have
+                // already been tested, so the result cannot be nullish there.
+                let narrowed = match l.operator {
+                    LogicalOperator::And => lt.clone(),
+                    _ => lt.inner().clone(),
+                };
+                let rt = self.tc_expr(&l.right, Some(&narrowed));
+                match l.operator {
+                    LogicalOperator::And => {
+                        // `a && b` is `b` when `a` is truthy, else `a`.
+                        if matches!(lt, Ty::Null | Ty::Undef) {
+                            lt
+                        } else if self.compatible(&lt, &rt) {
+                            rt
+                        } else if self.compatible(&rt, &lt) {
+                            lt
+                        } else {
+                            self.err(
+                                l.span,
+                                format!("`&&` needs compatible operands, found `{lt}` and `{rt}`"),
+                            );
+                            rt
+                        }
+                    }
+                    _ => {
+                        // `null || x` and `undefined ?? x` are always `x`.
+                        if matches!(narrowed, Ty::Null | Ty::Undef) {
+                            rt
+                        } else if self.compatible(&rt, &narrowed) {
+                            narrowed
+                        } else if self.compatible(&narrowed, &rt) {
+                            rt
+                        } else {
+                            let op = if l.operator == LogicalOperator::Coalesce { "??" } else { "||" };
+                            self.err(
+                                l.span,
+                                format!("`{op}` needs compatible operands, found `{lt}` and `{rt}`"),
+                            );
+                            rt
+                        }
+                    }
+                }
+            }
+            Expression::ConditionalExpression(c) => {
+                self.tc_cond(&c.test);
+                let saved = self.narrow(&c.test, true);
+                let a = self.tc_expr(&c.consequent, hint);
+                self.unnarrow(saved);
+                let saved = self.narrow(&c.test, false);
+                let b = self.tc_expr(&c.alternate, Some(&a));
+                self.unnarrow(saved);
+                self.check(c.alternate.span(), &b, &a);
+                a
+            }
+            Expression::AssignmentExpression(a) => {
+                let target = self.tc_target(&a.left);
+                match a.operator {
+                    AssignmentOperator::Assign => {
+                        let got = self.tc_expr(&a.right, Some(&target));
+                        self.check(a.right.span(), &got, &target);
+                    }
+                    AssignmentOperator::Addition
+                    | AssignmentOperator::Subtraction
+                    | AssignmentOperator::Multiplication
+                    | AssignmentOperator::Division
+                    | AssignmentOperator::Remainder => {
+                        let got = self.tc_expr(&a.right, Some(&target));
+                        let ok = (target.is_num() && got.is_num())
+                            || (target == Ty::Str
+                                && a.operator == AssignmentOperator::Addition
+                                && !matches!(got, Ty::Array(_) | Ty::Class(_) | Ty::Void));
+                        if !ok {
+                            self.err(
+                                a.span,
+                                format!("`{}` is not defined for `{target}` and `{got}`",
+                                    a.operator.as_str()),
+                            );
+                        }
+                    }
+                    op => self.err(a.span, format!("`{}` is not supported", op.as_str())),
+                }
+                target
+            }
+            Expression::UpdateExpression(u) => {
+                let t = self.tc_simple_target(&u.argument);
+                if !t.is_num() {
+                    self.err(u.span, format!("`++`/`--` needs a number, found `{t}`"));
+                }
+                Ty::Num
+            }
+            Expression::CallExpression(c) => self.tc_call(c),
+            Expression::NewExpression(n) => self.tc_new(n),
+            Expression::StaticMemberExpression(m) => self.tc_static_member(m),
+            Expression::ComputedMemberExpression(m) => {
+                self.tc_computed_member(m, e.node_id())
+            }
+            Expression::ArrayExpression(a) => {
+                if let Some(Ty::Tuple(want)) = hint.map(|h| h.inner()) {
+                    let want = want.clone();
+                    if want.len() != a.elements.len() {
+                        self.err(
+                            a.span,
+                            format!("expected {} tuple element(s), got {}", want.len(), a.elements.len()),
+                        );
+                    }
+                    for (el, w) in a.elements.iter().zip(&want) {
+                        if let Some(x) = el.as_expression() {
+                            let got = self.tc_expr(x, Some(w));
+                            self.check_assign(x.span(), &got, w);
+                        }
+                    }
+                    return Ty::Tuple(want);
+                }
+                let elem = match hint {
+                    Some(Ty::Array(e)) => Some((**e).clone()),
+                    _ => None,
+                };
+                let mut inferred = elem.clone();
+                for el in &a.elements {
+                    if let ArrayExpressionElement::SpreadElement(sp) = el {
+                        let t = self.tc_expr(&sp.argument, None);
+                        let e = match t.inner() {
+                            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => (**x).clone(),
+                            Ty::Str => Ty::Str,
+                            Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
+                            other => {
+                                self.err(sp.span, format!("cannot spread a `{other}`"));
+                                Ty::Num
+                            }
+                        };
+                        match &inferred {
+                            Some(w) => self.check(sp.span, &e, w),
+                            None => inferred = Some(e),
+                        }
+                        continue;
+                    }
+                    let Some(x) = el.as_expression() else {
+                        self.err(a.span, "array holes are not supported");
+                        continue;
+                    };
+                    let t = self.tc_expr(x, inferred.as_ref());
+                    match &inferred {
+                        Some(w) => self.check(x.span(), &t, w),
+                        None => inferred = Some(t),
+                    }
+                }
+                match inferred {
+                    Some(t) => Ty::Array(Box::new(t)),
+                    None => {
+                        self.err(a.span, "empty array literal needs a type annotation");
+                        Ty::Array(Box::new(Ty::Num))
+                    }
+                }
+            }
+            Expression::ArrowFunctionExpression(f) => {
+                let body = match &f.body {
+                    ArrowFunctionBody::FunctionBody(b) => LamBody::Block(b),
+                    other => LamBody::Expr(other.as_expression().unwrap()),
+                };
+                self.tc_lambda(
+                    e.node_id(),
+                    &f.params,
+                    body,
+                    f.return_type.as_deref(),
+                    f.r#async,
+                    hint,
+                )
+            }
+            Expression::FunctionExpression(f) => {
+                let Some(b) = &f.body else {
+                    self.err(f.span, "function expression needs a body");
+                    return Ty::Num;
+                };
+                self.tc_lambda(
+                    e.node_id(),
+                    &f.params,
+                    LamBody::Block(b),
+                    f.return_type.as_deref(),
+                    f.r#async,
+                    hint,
+                )
+            }
+            Expression::ObjectExpression(o) => {
+                let want = match hint.map(|h| h.inner()) {
+                    Some(Ty::Shape(i)) => Some(self.a.shapes[*i as usize].clone()),
+                    _ => None,
+                };
+                let mut fields: Vec<Field> = Vec::new();
+                for prop in &o.properties {
+                    let ObjectPropertyKind::ObjectProperty(pr) = prop else {
+                        self.err(o.span, "spread in object literals is not supported");
+                        continue;
+                    };
+                    if pr.computed {
+                        self.err(pr.span, "computed keys are not supported");
+                        continue;
+                    }
+                    let Some(name) = prop_name(&pr.key) else {
+                        self.err(pr.span, "unsupported property key");
+                        continue;
+                    };
+                    let fhint = want.as_ref().and_then(|w| w.field(&name)).map(|(_, f)| f.ty.clone());
+                    let got = self.tc_expr(&pr.value, fhint.as_ref());
+                    let ty = match fhint {
+                        Some(w) => {
+                            self.check_assign(pr.value.span(), &got, &w);
+                            w
+                        }
+                        None => got,
+                    };
+                    fields.push(Field { name, ty, repr: Repr::Int });
+                }
+                fields.sort_by(|a, b| a.name.cmp(&b.name));
+                if let (Some(w), Some(i)) = (&want, hint.map(|h| h.inner())) {
+                    // Missing optional fields default to null, so the literal
+                    // still has the declared layout.
+                    let mut ok = true;
+                    for f in &w.fields {
+                        if !fields.iter().any(|g| g.name == f.name) && !f.ty.is_opt() {
+                            self.err(o.span, format!("missing property `{}`", f.name));
+                            ok = false;
+                        }
+                    }
+                    for g in &fields {
+                        if w.field(&g.name).is_none() {
+                            self.err(o.span, format!("`{}` is not a declared property here", g.name));
+                            ok = false;
+                        }
+                    }
+                    if ok {
+                        return i.clone();
+                    }
+                }
+                Ty::Shape(self.intern_shape(fields))
+            }
+            other => {
+                self.err(other.span(), "this expression is outside the supported subset");
+                Ty::Num
+            }
+        }
+    }
+
+    fn tc_binary(&mut self, b: &'a BinaryExpression<'a>) -> Ty {
+        use BinaryOperator as B;
+        let l = self.tc_expr(&b.left, None);
+        let r = self.tc_expr(&b.right, Some(&l));
+        let printable = |t: &Ty| !matches!(t, Ty::Array(_) | Ty::Class(_) | Ty::Void);
+        match b.operator {
+            // JS string coercion: `"n=" + 1` is a string. Kept because every
+            // benchmark and every console.log in the wild relies on it.
+            B::Addition if l == Ty::Str || r == Ty::Str => {
+                if !printable(&l) || !printable(&r) {
+                    self.err(b.span, format!("cannot concatenate `{l}` and `{r}`"));
+                }
+                Ty::Str
+            }
+            B::Addition | B::Subtraction | B::Multiplication | B::Division | B::Remainder
+            | B::Exponential => {
+                if !l.is_num() || !r.is_num() {
+                    self.err(
+                        b.span,
+                        format!("operator `{}` is not defined for `{l}` and `{r}`", b.operator.as_str()),
+                    );
+                }
+                Ty::Num
+            }
+            B::BitwiseAnd | B::BitwiseOR | B::BitwiseXOR | B::ShiftLeft | B::ShiftRight
+            | B::ShiftRightZeroFill => {
+                if !l.is_num() || !r.is_num() {
+                    self.err(b.span, format!("bitwise operators need numbers, found `{l}` and `{r}`"));
+                }
+                Ty::Num
+            }
+            B::LessThan | B::LessEqualThan | B::GreaterThan | B::GreaterEqualThan => {
+                if l != r || !(l.is_num() || l == Ty::Str) {
+                    self.err(b.span, format!("cannot compare `{l}` with `{r}`"));
+                }
+                Ty::Bool
+            }
+            B::Equality | B::StrictEquality | B::Inequality | B::StrictInequality => {
+                let nullish = |t: &Ty| matches!(t, Ty::Null | Ty::Undef);
+                let null_cmp = (nullish(&l) && (r.is_opt() || r.is_ptr()))
+                    || (nullish(&r) && (l.is_opt() || l.is_ptr()));
+                if !null_cmp && !self.compatible(&l, &r) && !self.compatible(&r, &l) {
+                    self.err(b.span, format!("cannot compare `{l}` with `{r}`"));
+                }
+                Ty::Bool
+            }
+            op => {
+                self.err(b.span, format!("operator `{}` is not supported", op.as_str()));
+                Ty::Num
+            }
+        }
+    }
+
+    fn tc_target(&mut self, t: &'a AssignmentTarget<'a>) -> Ty {
+        match t {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => match self.sym_of(id) {
+                Some(s) => {
+                    if self.a.var_mut.get(&s) == Some(&false) {
+                        self.err(id.span, format!("`{}` is a `const`", id.name));
+                    }
+                    if self.cur_fn.is_some() && self.a.is_global.contains(&s) {
+                        self.a.captured.insert(s);
+                    }
+                    self.narrowed.remove(&format!("v{}", s.index()));
+                    self.a.var_ty.get(&s).cloned().unwrap_or(Ty::Num)
+                }
+                None => {
+                    self.err(id.span, format!("`{}` is not defined", id.name));
+                    Ty::Num
+                }
+            },
+            AssignmentTarget::StaticMemberExpression(m) => {
+                if let Some(k) = self.member_key(m) {
+                    self.narrowed.remove(&k);
+                }
+                let obj = self.tc_expr(&m.object, None);
+                let prop = m.property.name.as_str();
+                if let Ty::Class(c) = obj.inner() {
+                    let ci = self.a.classes.get(c);
+                    if let Some(st) = ci.and_then(|ci| ci.setters.get(prop)) {
+                        return st.params.first().cloned().unwrap_or(Ty::Num);
+                    }
+                    if ci.is_some_and(|ci| ci.getters.contains_key(prop) && ci.field(prop).is_none())
+                    {
+                        self.err(m.span, format!("`{prop}` is read-only: it has no setter"));
+                        return Ty::Num;
+                    }
+                }
+                self.tc_member_of(obj.inner().clone(), prop, m.span)
+            }
+            AssignmentTarget::ComputedMemberExpression(m) => {
+                let obj = self.tc_expr(&m.object, None);
+                self.tc_expr(&m.expression, Some(&Ty::Num));
+                match obj {
+                    Ty::Array(e) => *e,
+                    other => {
+                        self.err(m.span, format!("cannot index into `{other}`"));
+                        Ty::Num
+                    }
+                }
+            }
+            other => {
+                self.err(other.span(), "unsupported assignment target");
+                Ty::Num
+            }
+        }
+    }
+
+    fn tc_simple_target(&mut self, t: &'a SimpleAssignmentTarget<'a>) -> Ty {
+        match t {
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => match self.sym_of(id) {
+                Some(s) => {
+                    if self.a.var_mut.get(&s) == Some(&false) {
+                        self.err(id.span, format!("`{}` is a `const`", id.name));
+                    }
+                    if self.cur_fn.is_some() && self.a.is_global.contains(&s) {
+                        self.a.captured.insert(s);
+                    }
+                    self.a.var_ty.get(&s).cloned().unwrap_or(Ty::Num)
+                }
+                None => {
+                    self.err(id.span, format!("`{}` is not defined", id.name));
+                    Ty::Num
+                }
+            },
+            SimpleAssignmentTarget::StaticMemberExpression(m) => self.tc_static_member(m),
+            SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+                let obj = self.tc_expr(&m.object, None);
+                self.tc_expr(&m.expression, Some(&Ty::Num));
+                match obj {
+                    Ty::Array(e) => *e,
+                    _ => Ty::Num,
+                }
+            }
+            other => {
+                self.err(other.span(), "unsupported assignment target");
+                Ty::Num
+            }
+        }
+    }
+
+    fn global_name(&self, e: &'a Expression<'a>) -> Option<String> {
+        let Expression::Identifier(id) = e else { return None };
+        if self.sym_of(id).is_some() {
+            return None;
+        }
+        Some(id.name.as_str().to_string())
+    }
+
+    fn tc_static_member(&mut self, m: &'a StaticMemberExpression<'a>) -> Ty {
+        let prop = m.property.name.as_str().to_string();
+        if let Some(k) = self.member_key(m) {
+            if let Some(t) = self.narrowed.get(&k) {
+                return t.clone();
+            }
+        }
+        if let Some(module) = self.module_of(&m.object) {
+            if let Some(t) = builtins::module_property(&module, &prop) {
+                return t;
+            }
+            self.err(m.span, format!("`{module}.{prop}` is not supported"));
+            return Ty::Num;
+        }
+        if let Some(g) = self.global_name(&m.object) {
+            if g == "Math" {
+                return match prop.as_str() {
+                    "PI" | "E" | "LN2" | "LN10" | "SQRT2" | "SQRT1_2" | "LOG2E" | "LOG10E" => {
+                        Ty::Num
+                    }
+                    _ => {
+                        self.err(m.span, format!("`Math.{prop}` is not supported"));
+                        Ty::Num
+                    }
+                };
+            }
+            if g == "Number" {
+                return match prop.as_str() {
+                    "MAX_SAFE_INTEGER" | "MIN_SAFE_INTEGER" | "MAX_VALUE" | "MIN_VALUE"
+                    | "EPSILON" | "POSITIVE_INFINITY" | "NEGATIVE_INFINITY" | "NaN" => Ty::Num,
+                    _ => {
+                        self.err(m.span, format!("`Number.{prop}` is not supported"));
+                        Ty::Num
+                    }
+                };
+            }
+        }
+        let obj = self.tc_expr(&m.object, None);
+        if obj.is_opt() && !m.optional {
+            self.err(
+                m.span,
+                format!("`{obj}` may be null; use `?.`, `!`, or narrow it"),
+            );
+        }
+        let chained = m.optional && obj.is_opt();
+        let base = self.tc_member_of(obj.inner().clone(), &prop, m.span);
+        return if chained { base.opt() } else { base };
+    }
+
+    fn tc_computed_member(
+        &mut self,
+        m: &'a ComputedMemberExpression<'a>,
+        node: NodeId,
+    ) -> Ty {
+        let obj = self.tc_expr(&m.object, None);
+        if obj.is_opt() && !m.optional {
+            self.err(m.span, format!("`{obj}` may be null; use `?.`, `!`, or narrow it"));
+        }
+        let idx = self.tc_expr(&m.expression, Some(&Ty::Num));
+        if !idx.is_num() {
+            self.err(
+                m.expression.span(),
+                format!("array index must be a number, found `{idx}`"),
+            );
+        }
+        let base = match obj.inner() {
+            // A tuple index is a compile-time constant, so the element type is
+            // exact and the read cannot be missing.
+            Ty::Tuple(ts) => {
+                let ts = ts.clone();
+                match &m.expression {
+                    Expression::NumericLiteral(n) if (n.value as usize) < ts.len() => {
+                        ts[n.value as usize].clone()
+                    }
+                    _ => {
+                        self.err(m.span, "a tuple index must be a literal in range");
+                        Ty::Num
+                    }
+                }
+            }
+            // Proven in range by the loop-shape analysis, so the read cannot
+            // be missing.
+            Ty::Array(e) => {
+                if self.unchecked_index || self.a.unchecked.contains(&node) {
+                    (**e).clone()
+                } else {
+                    (**e).clone().opt()
+                }
+            }
+            other => {
+                self.err(m.span, format!("cannot index into `{other}`"));
+                Ty::Num
+            }
+        };
+        if m.optional && obj.is_opt() { base.opt() } else { base }
+    }
+
+    fn tc_member_of(&mut self, obj: Ty, prop: &str, span: Span) -> Ty {
+        let m_span = span;
+        match (obj.inner(), prop) {
+            // A tuple's length is a compile-time constant.
+            (Ty::Tuple(_), "length") => Ty::Num,
+            (Ty::Shape(i), _) => {
+                let sh = &self.a.shapes[*i as usize];
+                match sh.field(prop) {
+                    Some((_, f)) => f.ty.clone(),
+                    None => {
+                        let n = sh.name.clone().unwrap_or_else(|| "object".into());
+                        self.err(m_span, format!("`{n}` has no property `{prop}`"));
+                        Ty::Num
+                    }
+                }
+            }
+            (Ty::Map(..), "size") | (Ty::Set(_), "size") => Ty::Num,
+            (Ty::Array(_), "length") | (Ty::Str, "length") => Ty::Num,
+            (Ty::Class(c), _) => {
+                if let Some(g) = self.a.classes.get(c).and_then(|ci| ci.getters.get(prop)) {
+                    return g.ret.clone();
+                }
+                match self.a.classes.get(c).and_then(|ci| ci.field(prop)) {
+                    Some((_, f)) => f.ty.clone(),
+                    None => {
+                        self.err(m_span, format!("`{c}` has no property `{prop}`"));
+                        Ty::Num
+                    }
+                }
+            }
+            (t, _) => {
+                self.err(m_span, format!("`{t}` has no property `{prop}`"));
+                Ty::Num
+            }
+        }
+    }
+
+    /// A canonical name for an access path, so `r.note` and `this.head.next`
+    /// can be narrowed the same way a plain variable is.
+    fn path_key(&self, e: &Expression<'_>) -> Option<String> {
+        match e {
+            Expression::Identifier(id) => self.sym_of(id).map(|s| format!("v{}", s.index())),
+            Expression::ThisExpression(_) => Some("this".into()),
+            Expression::StaticMemberExpression(m) => self.member_key(m),
+            Expression::ParenthesizedExpression(p) => self.path_key(&p.expression),
+            _ => None,
+        }
+    }
+
+    fn member_key(&self, m: &StaticMemberExpression<'_>) -> Option<String> {
+        let base = self.path_key(&m.object)?;
+        Some(format!("{base}.{}", m.property.name))
+    }
+
+    /// Flow narrowing for the shapes that actually appear in code:
+    /// `if (x)`, `if (x !== null)`, and their negations.
+    fn narrow(&mut self, test: &'a Expression<'a>, positive: bool) -> Vec<(String, Option<Ty>)> {
+        use BinaryOperator as B;
+        // `remove` is which nullish members the true branch rules out.
+        let (target, want_nonnull, remove) = match test {
+            Expression::Identifier(_) | Expression::StaticMemberExpression(_) => {
+                (test, true, Nullish::BOTH)
+            }
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
+                return self.narrow(&u.argument, !positive)
+            }
+            Expression::BinaryExpression(b) => {
+                let (nn, strict) = match b.operator {
+                    B::StrictInequality => (true, true),
+                    B::Inequality => (true, false),
+                    B::StrictEquality => (false, true),
+                    B::Equality => (false, false),
+                    _ => return Vec::new(),
+                };
+                // `x !== null` rules out only null; `x != null` is loose and
+                // rules out undefined as well, exactly as JavaScript does.
+                let kind = |e: &Expression<'_>| -> Option<Nullish> {
+                    if matches!(e, Expression::NullLiteral(_)) {
+                        Some(if strict { Nullish::NULL } else { Nullish::BOTH })
+                    } else if matches!(e, Expression::Identifier(i) if i.name == "undefined") {
+                        Some(if strict { Nullish::UNDEF } else { Nullish::BOTH })
+                    } else {
+                        None
+                    }
+                };
+                if let Some(k) = kind(&b.right) {
+                    (&b.left, nn, k)
+                } else if let Some(k) = kind(&b.left) {
+                    (&b.right, nn, k)
+                } else {
+                    return Vec::new();
+                }
+            }
+            _ => return Vec::new(),
+        };
+        let Some(key) = self.path_key(target) else { return Vec::new() };
+        let cur = match self.narrowed.get(&key) {
+            Some(t) => t.clone(),
+            None => self.path_ty(target),
+        };
+        if !cur.is_opt() || matches!(cur, Ty::Null | Ty::Undef) {
+            return Vec::new();
+        }
+        if want_nonnull != positive {
+            return Vec::new();
+        }
+        let Some(have) = cur.nullish() else { return Vec::new() };
+        let left = Nullish {
+            null: have.null && !remove.null,
+            undef: have.undef && !remove.undef,
+        };
+        let narrowed = if left.null || left.undef {
+            cur.inner().clone().opt_with(left)
+        } else {
+            cur.inner().clone()
+        };
+        if narrowed == cur {
+            return Vec::new();
+        }
+        let prev = self.narrowed.insert(key.clone(), narrowed);
+        vec![(key, prev)]
+    }
+
+    /// The declared type of an access path, ignoring any narrowing.
+    fn path_ty(&mut self, e: &Expression<'_>) -> Ty {
+        match e {
+            Expression::Identifier(id) => self
+                .sym_of(id)
+                .and_then(|s| self.a.var_ty.get(&s).cloned())
+                .unwrap_or(Ty::Num),
+            Expression::ThisExpression(_) => {
+                self.this_sym.last().cloned().unwrap_or(Ty::Num)
+            }
+            Expression::StaticMemberExpression(m) => {
+                let obj = self.path_ty(&m.object);
+                let prop = m.property.name.as_str();
+                match obj.inner() {
+                    Ty::Shape(i) => self.a.shapes[*i as usize]
+                        .field(prop)
+                        .map(|(_, f)| f.ty.clone())
+                        .unwrap_or(Ty::Num),
+                    Ty::Class(c) => self
+                        .a
+                        .classes
+                        .get(c)
+                        .and_then(|ci| ci.field(prop))
+                        .map(|(_, f)| f.ty.clone())
+                        .unwrap_or(Ty::Num),
+                    _ => Ty::Num,
+                }
+            }
+            Expression::ParenthesizedExpression(p) => self.path_ty(&p.expression),
+            _ => Ty::Num,
+        }
+    }
+
+    fn unnarrow(&mut self, saved: Vec<(String, Option<Ty>)>) {
+        for (k, t) in saved {
+            match t {
+                Some(t) => self.narrowed.insert(k, t),
+                None => self.narrowed.remove(&k),
+            };
+        }
+    }
+
+    fn tc_new(&mut self, n: &'a NewExpression<'a>) -> Ty {
+        let Expression::Identifier(id) = &n.callee else {
+            self.err(n.span, "`new` needs a class name");
+            return Ty::Num;
+        };
+        let cname = id.name.as_str().to_string();
+        if cname == "Promise" {
+            let t = match &n.type_arguments {
+                Some(a) => self.resolve(&a.params[0]),
+                None => Ty::Void,
+            };
+            let resolve = if t == Ty::Void {
+                Ty::Fn(Box::new(crate::ty::FnTy { params: vec![], ret: Ty::Void }))
+            } else {
+                Ty::Fn(Box::new(crate::ty::FnTy { params: vec![t.clone()], ret: Ty::Void }))
+            };
+            let exec = Ty::Fn(Box::new(crate::ty::FnTy { params: vec![resolve], ret: Ty::Void }));
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, Some(&exec));
+                    self.check_assign(e.span(), &got, &exec);
+                }
+                None => self.err(n.span, "`new Promise` needs an executor"),
+            }
+            return Ty::Promise(Box::new(t));
+        }
+        if cname == "Map" || cname == "Set" {
+            for arg in &n.arguments {
+                if let Some(e) = arg.as_expression() {
+                    self.tc_expr(e, None);
+                }
+            }
+            let args: Vec<Ty> = match &n.type_arguments {
+                Some(a) => a.params.iter().map(|p| self.resolve(p)).collect(),
+                None => Vec::new(),
+            };
+            if cname == "Set" {
+                let t = args.first().cloned().unwrap_or_else(|| {
+                    self.err(n.span, "`new Set` needs a type argument here");
+                    Ty::Num
+                });
+                return Ty::Set(Box::new(t));
+            }
+            if args.len() < 2 {
+                self.err(n.span, "`new Map` needs two type arguments here");
+                return Ty::Map(Box::new(Ty::Str), Box::new(Ty::Num));
+            }
+            return Ty::Map(Box::new(args[0].clone()), Box::new(args[1].clone()));
+        }
+        if cname == "Array" {
+            let elem = match &n.type_arguments {
+                Some(a) => self.resolve(&a.params[0]),
+                None => Ty::Num,
+            };
+            for arg in &n.arguments {
+                if let Some(e) = arg.as_expression() {
+                    self.tc_expr(e, Some(&Ty::Num));
+                }
+            }
+            return Ty::Array(Box::new(elem));
+        }
+        let Some(info) = self.a.classes.get(&cname) else {
+            self.err(n.span, format!("unknown class `{cname}`"));
+            return Ty::Num;
+        };
+        let params = info.ctor.clone().unwrap_or_default();
+        let min = info.ctor_min;
+        if n.arguments.len() < min || n.arguments.len() > params.len() {
+            self.err(
+                n.span,
+                format!(
+                    "`new {cname}` expects {}..{} argument(s), got {}",
+                    min,
+                    params.len(),
+                    n.arguments.len()
+                ),
+            );
+        }
+        for (arg, want) in n.arguments.iter().zip(&params) {
+            if let Some(e) = arg.as_expression() {
+                let got = self.tc_expr(e, Some(want));
+                self.check(e.span(), &got, want);
+            }
+        }
+        Ty::Class(cname)
+    }
+
+    fn tc_call(&mut self, c: &'a CallExpression<'a>) -> Ty {
+        if matches!(&c.callee, Expression::Super(_)) {
+            // `super(...)` runs the base constructor on the same object.
+            let Some(FnKey::Ctor(cls)) = self.cur_fn.clone() else {
+                self.err(c.span, "`super()` is only valid in a constructor");
+                return Ty::Void;
+            };
+            let base = self.a.classes.get(&cls).and_then(|ci| ci.base.clone());
+            let Some(base) = base else {
+                self.err(c.span, format!("`{cls}` has no base class"));
+                return Ty::Void;
+            };
+            let params = self.a.classes[&base].ctor.clone().unwrap_or_default();
+            for (arg, want) in c.arguments.iter().zip(&params) {
+                if let Some(e) = arg.as_expression() {
+                    let got = self.tc_expr(e, Some(want));
+                    self.check_assign(e.span(), &got, want);
+                }
+            }
+            return Ty::Void;
+        }
+        if let Expression::StaticMemberExpression(m) = &c.callee {
+            let prop = m.property.name.as_str().to_string();
+            if matches!(&m.object, Expression::Super(_)) {
+                // `super.m(...)` bypasses the vtable and calls the base body.
+                let cls = match self.cur_fn.clone() {
+                    Some(FnKey::Method(c, _)) | Some(FnKey::Ctor(c)) => c,
+                    _ => {
+                        self.err(m.span, "`super` is only valid inside a class");
+                        return Ty::Num;
+                    }
+                };
+                let base = self.a.classes.get(&cls).and_then(|ci| ci.base.clone());
+                let Some(base) = base else {
+                    self.err(m.span, format!("`{cls}` has no base class"));
+                    return Ty::Num;
+                };
+                let Some(sig) = self.a.classes[&base].methods.get(&prop).cloned() else {
+                    self.err(m.span, format!("`{base}` has no method `{prop}`"));
+                    return Ty::Num;
+                };
+                for (arg, want) in c.arguments.iter().zip(&sig.params) {
+                    if let Some(e) = arg.as_expression() {
+                        let got = self.tc_expr(e, Some(want));
+                        self.check_assign(e.span(), &got, want);
+                    }
+                }
+                return sig.ret;
+            }
+            if let Some(module) = self.module_of(&m.object) {
+                if let Some(sg) = builtins::module_member(&module, &prop) {
+                    let n = c.arguments.len();
+                    if n < sg.min || n > sg.params.len() {
+                        self.err(c.span, format!("`{module}.{prop}` takes {}..{} argument(s)", sg.min, sg.params.len()));
+                    }
+                    for (arg, want) in c.arguments.iter().zip(&sg.params) {
+                        if let Some(e) = arg.as_expression() {
+                            let got = self.tc_expr(e, Some(want));
+                            self.check_assign(e.span(), &got, want);
+                        }
+                    }
+                    return sg.ret;
+                }
+                self.err(m.span, format!("`{module}.{prop}` is not supported"));
+                return Ty::Num;
+            }
+            if let Some(g) = self.global_name(&m.object) {
+                match g.as_str() {
+                    "console" if prop == "log" || prop == "error" || prop == "warn" || prop == "info" => {
+                        for arg in &c.arguments {
+                            if let Some(e) = arg.as_expression() {
+                                let t = self.tc_expr(e, None);
+                                if matches!(t.inner(), Ty::Array(_) | Ty::Class(_) | Ty::Void | Ty::Shape(_))
+                                {
+                                    self.err(e.span(), format!("console.log cannot print a `{t}`"));
+                                }
+                            }
+                        }
+                        return Ty::Void;
+                    }
+                    "Array" if prop == "from" => {
+                        let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                            self.err(c.span, "`Array.from` needs an argument");
+                            return Ty::Num;
+                        };
+                        let t = self.tc_expr(e, None);
+                        return match t.inner() {
+                            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => Ty::Array(x.clone()),
+                            Ty::Str => Ty::Array(Box::new(Ty::Str)),
+                            other => {
+                                self.err(e.span(), format!("`Array.from` cannot take a `{other}`"));
+                                Ty::Num
+                            }
+                        };
+                    }
+                    "Number" => {
+                        for arg in &c.arguments {
+                            if let Some(e) = arg.as_expression() {
+                                self.tc_expr(e, Some(&Ty::Num));
+                            }
+                        }
+                        return match prop.as_str() {
+                            "isInteger" | "isFinite" | "isNaN" | "isSafeInteger" => Ty::Bool,
+                            "parseFloat" | "parseInt" => Ty::Num,
+                            _ => {
+                                self.err(m.span, format!("`Number.{prop}` is not supported"));
+                                Ty::Num
+                            }
+                        };
+                    }
+                    "Object" => {
+                        let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                            self.err(c.span, format!("`Object.{prop}` needs an argument"));
+                            return Ty::Num;
+                        };
+                        let t = self.tc_expr(e, None);
+                        let Ty::Shape(i) = t.inner() else {
+                            self.err(e.span(), format!("`Object.{prop}` needs an object, got `{t}`"));
+                            return Ty::Num;
+                        };
+                        let sh = self.a.shapes[*i as usize].clone();
+                        return match prop.as_str() {
+                            "keys" => Ty::Array(Box::new(Ty::Str)),
+                            "values" => {
+                                let first = sh.fields.first().map(|f| f.ty.clone());
+                                match first {
+                                    Some(ft) if sh.fields.iter().all(|f| f.ty == ft) => {
+                                        Ty::Array(Box::new(ft))
+                                    }
+                                    _ => {
+                                        self.err(
+                                            c.span,
+                                            "`Object.values` needs every property to have the same type",
+                                        );
+                                        Ty::Num
+                                    }
+                                }
+                            }
+                            "entries" => {
+                                let first = sh.fields.first().map(|f| f.ty.clone());
+                                match first {
+                                    Some(ft) if sh.fields.iter().all(|f| f.ty == ft) => {
+                                        Ty::Array(Box::new(Ty::Tuple(vec![Ty::Str, ft])))
+                                    }
+                                    _ => {
+                                        self.err(
+                                            c.span,
+                                            "`Object.entries` needs every property to have the same type",
+                                        );
+                                        Ty::Num
+                                    }
+                                }
+                            }
+                            _ => {
+                                self.err(m.span, format!("`Object.{prop}` is not supported"));
+                                Ty::Num
+                            }
+                        };
+                    }
+                    "Date" if prop == "now" => return Ty::Num,
+                    "Promise" => {
+                        let arg = c.arguments.first().and_then(|a| a.as_expression());
+                        return match prop.as_str() {
+                            "all" => {
+                                let t = arg.map(|e| self.tc_expr(e, None)).unwrap_or(Ty::Num);
+                                match t {
+                                    Ty::Array(inner) => match *inner {
+                                        Ty::Promise(v) => Ty::Promise(Box::new(Ty::Array(v))),
+                                        other => Ty::Promise(Box::new(Ty::Array(Box::new(other)))),
+                                    },
+                                    _ => {
+                                        self.err(c.span, "`Promise.all` needs an array of promises");
+                                        Ty::Num
+                                    }
+                                }
+                            }
+                            "resolve" => {
+                                let t = arg.map(|e| self.tc_expr(e, None)).unwrap_or(Ty::Void);
+                                Ty::Promise(Box::new(t))
+                            }
+                            _ => {
+                                self.err(m.span, format!("`Promise.{prop}` is not supported"));
+                                Ty::Num
+                            }
+                        };
+                    }
+                    "Math" => {
+                        let known = MATH_UNARY.iter().any(|(n, _)| *n == prop)
+                            || MATH_BINARY.iter().any(|(n, _)| *n == prop)
+                            || matches!(prop.as_str(), "round" | "imul" | "sign");
+                        let want = if MATH_BINARY.iter().any(|(n, _)| *n == prop) || prop == "imul"
+                        { 2 } else { 1 };
+                        if !known {
+                            self.err(m.span, format!("`Math.{prop}` is not supported"));
+                        } else if c.arguments.len() != want {
+                            self.err(c.span, format!("`Math.{prop}` takes {want} argument(s)"));
+                        }
+                        for arg in &c.arguments {
+                            if let Some(e) = arg.as_expression() {
+                                let t = self.tc_expr(e, Some(&Ty::Num));
+                                if !t.is_num() {
+                                    self.err(e.span(), format!("expected `number`, found `{t}`"));
+                                }
+                            }
+                        }
+                        return Ty::Num;
+                    }
+                    _ => {}
+                }
+            }
+            let obj = self.tc_expr(&m.object, None);
+            let opt_call = m.optional || c.optional;
+            if obj.is_opt() && !matches!(obj, Ty::Null | Ty::Undef) && !opt_call {
+                self.err(m.span, format!("`{obj}` may be null; use `?.` or narrow it"));
+            }
+            // `a?.m()` is `undefined` when `a` is nullish.
+            let make_opt = opt_call && obj.is_opt();
+            let recv = obj.inner().clone();
+
+            // Methods whose result type comes from a callback have to type the
+            // callback first, so they are not in the signature table.
+            if let Ty::Array(elem) = &recv {
+                let e = (**elem).clone();
+                match prop.as_str() {
+                    "map" => {
+                        let hint = Ty::Fn(Box::new(crate::ty::FnTy {
+                            params: vec![e, Ty::Num],
+                            ret: Ty::Never,
+                        }));
+                        let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                            self.err(c.span, "`map` needs a callback");
+                            return Ty::Num;
+                        };
+                        let got = self.tc_expr(cb, Some(&hint));
+                        let Ty::Fn(f) = got.inner() else {
+                            self.err(cb.span(), "`map` needs a function");
+                            return Ty::Num;
+                        };
+                        return Ty::Array(Box::new(f.ret.clone()));
+                    }
+                    "reduce" => {
+                        let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
+                            self.err(c.span, "`reduce` needs an initial value here");
+                            return Ty::Num;
+                        };
+                        let acc = self.tc_expr(init, None);
+                        let hint = Ty::Fn(Box::new(crate::ty::FnTy {
+                            params: vec![acc.clone(), e, Ty::Num],
+                            ret: acc.clone(),
+                        }));
+                        if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
+                            let got = self.tc_expr(cb, Some(&hint));
+                            self.check_assign(cb.span(), &got, &hint);
+                        }
+                        return acc;
+                    }
+                    "find" => {
+                        let hint = Ty::Fn(Box::new(crate::ty::FnTy {
+                            params: vec![e.clone(), Ty::Num],
+                            ret: Ty::Bool,
+                        }));
+                        if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
+                            let got = self.tc_expr(cb, Some(&hint));
+                            self.check_assign(cb.span(), &got, &hint);
+                        }
+                        return e.opt();
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Ty::Iter(t) = &recv {
+                if prop == "next" {
+                    // `{ done: boolean; value: T | undefined }`
+                    let fields = vec![
+                        Field { name: "done".into(), ty: Ty::Bool, repr: Repr::F64 },
+                        Field { name: "value".into(), ty: (**t).clone().opt(), repr: Repr::F64 },
+                    ];
+                    return Ty::Shape(self.intern_shape(fields));
+                }
+                self.err(m.span, format!("`{recv}` has no method `{prop}`"));
+                return Ty::Num;
+            }
+            let table = match &recv {
+                Ty::Str => builtins::string_method(&prop),
+                Ty::Num => builtins::number_method(&prop),
+                Ty::Array(e) => builtins::array_method(e, &prop),
+                Ty::Map(k, v) => builtins::map_method(k, v, &prop),
+                Ty::Set(t) => builtins::set_method(t, &prop),
+                _ => None,
+            };
+            if let Some(sg) = table {
+                let n = c.arguments.len();
+                if n < sg.min || n > sg.params.len() {
+                    self.err(
+                        c.span,
+                        format!("`{prop}` takes {}..{} argument(s), got {n}", sg.min, sg.params.len()),
+                    );
+                }
+                for (arg, want) in c.arguments.iter().zip(&sg.params) {
+                    if let Some(e) = arg.as_expression() {
+                        let got = self.tc_expr(e, Some(want));
+                        self.check_assign(e.span(), &got, want);
+                    }
+                }
+                return if make_opt { sg.ret.opt() } else { sg.ret };
+            }
+
+            let Ty::Class(cname) = &recv else {
+                self.err(m.span, format!("`{recv}` has no method `{prop}`"));
+                return Ty::Num;
+            };
+            let Some(sig) = self.a.classes.get(cname).and_then(|ci| ci.methods.get(&prop)).cloned()
+            else {
+                self.err(m.span, format!("`{cname}` has no method `{prop}`"));
+                return Ty::Num;
+            };
+            if c.arguments.len() < sig.min_args || c.arguments.len() > sig.params.len() {
+                self.err(
+                    c.span,
+                    format!(
+                        "`{cname}.{prop}` expects {}..{} argument(s), got {}",
+                        sig.min_args,
+                        sig.params.len(),
+                        c.arguments.len()
+                    ),
+                );
+            }
+            for (arg, want) in c.arguments.iter().zip(&sig.params) {
+                if let Some(e) = arg.as_expression() {
+                    let got = self.tc_expr(e, Some(want));
+                    self.check(e.span(), &got, want);
+                }
+            }
+            return sig.ret;
+        }
+
+        if let Expression::Identifier(id) = &c.callee {
+            let name = id.name.as_str().to_string();
+            if let Some(sym) = self.sym_of(id) {
+                if let Some((module, member)) = self.a.imports.get(&sym).cloned() {
+                    let Some(sg) = builtins::module_member(&module, &member) else {
+                        self.err(c.span, format!("`{module}.{member}` is not callable"));
+                        return Ty::Num;
+                    };
+                    let n = c.arguments.len();
+                    if n < sg.min || n > sg.params.len() {
+                        self.err(c.span, format!("`{member}` takes {}..{} argument(s)", sg.min, sg.params.len()));
+                    }
+                    for (arg, want) in c.arguments.iter().zip(&sg.params) {
+                        if let Some(e) = arg.as_expression() {
+                            let got = self.tc_expr(e, Some(want));
+                            self.check_assign(e.span(), &got, want);
+                        }
+                    }
+                    return sg.ret;
+                }
+            }
+            if self.sym_of(id).is_none() && name == "Array" {
+                self.err(c.span, "call `Array.from(...)` rather than `Array(...)`");
+                return Ty::Num;
+            }
+            if self.sym_of(id).is_none() {
+                if let Some(sg) = builtins::global_fn(&name) {
+                    let n = c.arguments.len();
+                    if n < sg.min || n > sg.params.len() {
+                        self.err(c.span, format!("`{name}` takes {}..{} argument(s)", sg.min, sg.params.len()));
+                    }
+                    for (arg, want) in c.arguments.iter().zip(&sg.params) {
+                        if let Some(e) = arg.as_expression() {
+                            // `String(x)` accepts anything printable.
+                            let hint = if name == "String" { None } else { Some(want) };
+                            let got = self.tc_expr(e, hint);
+                            if name != "String" {
+                                self.check_assign(e.span(), &got, want);
+                            }
+                        }
+                    }
+                    return sg.ret;
+                }
+            }
+            let shadowed = self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s));
+            if let Some(sig) = self.a.fns.get(&name).cloned().filter(|_| !shadowed) {
+                if sig.is_async {
+                    let inner = sig.ret.clone();
+                    let r = self.tc_call_args(c, &sig.params, inner, &format!("`{name}`"));
+                    return Ty::Promise(Box::new(r));
+                }
+                if c.arguments.len() < sig.min_args || c.arguments.len() > sig.params.len() {
+                    self.err(
+                        c.span,
+                        format!(
+                            "`{name}` expects {}..{} argument(s), got {}",
+                            sig.min_args,
+                            sig.params.len(),
+                            c.arguments.len()
+                        ),
+                    );
+                }
+                for (arg, want) in c.arguments.iter().zip(&sig.params) {
+                    if let Some(e) = arg.as_expression() {
+                        let got = self.tc_expr(e, Some(want));
+                        self.check_assign(e.span(), &got, want);
+                    } else {
+                        self.err(c.span, "spread arguments are not supported");
+                    }
+                }
+                return sig.ret;
+            }
+        }
+        // Anything else must evaluate to a function value.
+        let callee = self.tc_expr(&c.callee, None);
+        let Ty::Fn(ft) = callee.inner().clone() else {
+            self.err(c.span, format!("`{callee}` is not callable"));
+            return Ty::Num;
+        };
+        if callee.is_opt() {
+            self.err(c.span, "this value may be null; narrow it before calling");
+        }
+        return self.tc_call_args(c, &ft.params, ft.ret.clone(), "this function");
+    }
+
+    fn tc_call_args(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        params: &[Ty],
+        ret: Ty,
+        what: &str,
+    ) -> Ty {
+        if c.arguments.len() != params.len() {
+            self.err(
+                c.span,
+                format!("{what} expects {} argument(s), got {}", params.len(), c.arguments.len()),
+            );
+        }
+        for (arg, want) in c.arguments.iter().zip(params) {
+            if let Some(e) = arg.as_expression() {
+                let got = self.tc_expr(e, Some(want));
+                self.check_assign(e.span(), &got, want);
+            } else {
+                self.err(c.span, "spread arguments are not supported");
+            }
+        }
+        ret
+    }
+
+
+}
+
+
+// ------------------------------------------------ pass B: repr fixpoint
+
+/// `number[]` lowers to `double[]`, matching what a hand-written Rust
+/// `Vec<f64>` or a V8 PACKED_DOUBLE_ELEMENTS array would use. Only scalars
+/// get representation selection; element representation would need
+/// unification across aliasing arrays, which is future work.
+fn elem_repr(_t: &Ty) -> Repr {
+    Repr::F64
+}
+
+impl<'a> Infer<'a> {
+    fn repr_pass(&mut self, program: &'a Program<'a>) {
+        for stmt in &program.body {
+            match stmt {
+                Statement::FunctionDeclaration(f) => {
+                    let Some(id) = &f.id else { continue };
+                    let name = id.name.as_str().to_string();
+                    let sig = self.a.fns[&name].clone();
+                    self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
+                    let prev = self.cur_fn.replace(FnKey::Free(name));
+                    if let Some(b) = &f.body {
+                        for s in &b.statements {
+                            self.rp_stmt(s);
+                        }
+                    }
+                    self.cur_fn = prev;
+                }
+                Statement::ClassDeclaration(c) => self.rp_class(c),
+                other => self.rp_stmt(other),
+            }
+        }
+    }
+
+    fn bind_param_reprs(&mut self, params: &'a FormalParameters<'a>, tys: &[Ty], reprs: &[Repr]) {
+        for ((p, ty), r) in params.items.iter().zip(tys).zip(reprs) {
+            if let Some(init) = &p.initializer {
+                let ir = self.rp_expr(init);
+                if let BindingPattern::BindingIdentifier(id) = &p.pattern {
+                    if let Some(sym) = self.binding_sym(id) {
+                        if ir == Repr::F64 && ty.is_num() {
+                            self.demote_var(sym);
+                        }
+                    }
+                }
+            }
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
+            let Some(s) = self.binding_sym(id) else { continue };
+            if ty.is_num() && *r == Repr::F64 {
+                self.a.var_repr.insert(s, Repr::F64);
+            }
+        }
+    }
+
+    fn rp_class(&mut self, class: &'a Class<'a>) {
+        let Some(id) = &class.id else { return };
+        let cname = id.name.as_str().to_string();
+        for el in &class.body.body {
+            if let ClassElement::PropertyDefinition(p) = el {
+                if let (Some(v), Some(fname)) = (&p.value, prop_name(&p.key)) {
+                    let r = self.rp_expr(v);
+                    self.demote_field(&cname, &fname, r);
+                }
+            }
+        }
+        for el in &class.body.body {
+            let ClassElement::MethodDefinition(m) = el else { continue };
+            let f = &m.value;
+            self.this_sym.push(Ty::Class(cname.clone()));
+            self.cur_class = Some(cname.clone());
+            match m.kind {
+                MethodDefinitionKind::Constructor => {
+                    let ci = self.a.classes[&cname].clone();
+                    self.bind_param_reprs(
+                        &f.params,
+                        ci.ctor.as_deref().unwrap_or(&[]),
+                        &ci.ctor_repr,
+                    );
+                    let prev = self.cur_fn.replace(FnKey::Ctor(cname.clone()));
+                    if let Some(b) = &f.body {
+                        for s in &b.statements {
+                            self.rp_stmt(s);
+                        }
+                    }
+                    self.cur_fn = prev;
+                }
+                MethodDefinitionKind::Method => {
+                    let Some(mname) = prop_name(&m.key) else { continue };
+                    let sig = self.a.classes[&cname].methods[&mname].clone();
+                    self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
+                    let prev = self.cur_fn.replace(FnKey::Method(cname.clone(), mname.clone()));
+                    if let Some(b) = &f.body {
+                        for s in &b.statements {
+                            self.rp_stmt(s);
+                        }
+                    }
+                    self.cur_fn = prev;
+                }
+                MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
+                    let Some(pname) = prop_name(&m.key) else {
+                        self.cur_class = None;
+                        self.this_sym.pop();
+                        continue;
+                    };
+                    let table = if m.kind == MethodDefinitionKind::Get {
+                        self.a.classes[&cname].getters.get(&pname).cloned()
+                    } else {
+                        self.a.classes[&cname].setters.get(&pname).cloned()
+                    };
+                    let Some(sig) = table else {
+                        self.cur_class = None;
+                        self.this_sym.pop();
+                        continue;
+                    };
+                    self.bind_params(&f.params, &sig.params);
+                    let prev = self
+                        .cur_fn
+                        .replace(FnKey::Method(cname.clone(), format!("$acc.{pname}")));
+                    if let Some(b) = &f.body {
+                        for s in &b.statements {
+                            self.tc_stmt(s);
+                        }
+                    }
+                    self.cur_fn = prev;
+                }
+            }
+            self.cur_class = None;
+            self.this_sym.pop();
+        }
+    }
+
+    /// Joins the representation of each overridden method across a hierarchy.
+    /// Demotion is monotone, so repeating this to a fixed point terminates.
+    fn unify_virtual_reprs(&mut self) {
+        let names = self.a.class_order.clone();
+        for name in &names {
+            let c = self.a.classes[name].clone();
+            if !c.polymorphic {
+                continue;
+            }
+            for slot in &c.vslots {
+                // Collect the join over every class in the hierarchy that has
+                // an entry for this slot.
+                let mut ret = Repr::Int;
+                let mut params: Vec<Repr> = Vec::new();
+                let mut holders: Vec<String> = Vec::new();
+                for other in &names {
+                    let oc = &self.a.classes[other];
+                    if !Self::derives_from(&self.a, other, name)
+                        && !Self::derives_from(&self.a, name, other)
+                    {
+                        continue;
+                    }
+                    let Some(sig) = oc.methods.get(slot) else { continue };
+                    ret = ret.join(sig.ret_repr);
+                    if params.len() < sig.param_repr.len() {
+                        params.resize(sig.param_repr.len(), Repr::Int);
+                    }
+                    for (i, r) in sig.param_repr.iter().enumerate() {
+                        params[i] = params[i].join(*r);
+                    }
+                    holders.push(other.clone());
+                }
+                for h in holders {
+                    let Some(sig) = self.a.classes.get_mut(&h).and_then(|c| c.methods.get_mut(slot))
+                    else {
+                        continue;
+                    };
+                    if sig.ret_repr != ret {
+                        sig.ret_repr = ret;
+                        self.changed = true;
+                    }
+                    for (i, r) in sig.param_repr.iter_mut().enumerate() {
+                        if let Some(j) = params.get(i) {
+                            if *r != *j {
+                                *r = *j;
+                                self.changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn demote_field(&mut self, class: &str, field: &str, r: Repr) {
+        if r != Repr::F64 {
+            return;
+        }
+        let Some(ci) = self.a.classes.get_mut(class) else { return };
+        if let Some(i) = ci.fields.iter().position(|f| f.name == field) {
+            if ci.fields[i].ty.is_num() && ci.fields[i].repr != Repr::F64 {
+                ci.fields[i].repr = Repr::F64;
+                self.changed = true;
+            }
+        }
+    }
+
+    fn demote_ret(&mut self, r: Repr) {
+        if r != Repr::F64 {
+            return;
+        }
+        let (ret, repr): (&Ty, &mut Repr) = match self.cur_fn.clone() {
+            Some(FnKey::Free(n)) => match self.a.fns.get_mut(&n) {
+                Some(f) => (&f.ret, &mut f.ret_repr),
+                None => return,
+            },
+            Some(FnKey::Method(c, m)) => {
+                let key = m.strip_prefix("$acc.").map(str::to_string);
+                let found = match &key {
+                    Some(p) => self.a.classes.get_mut(&c).and_then(|ci| ci.getters.get_mut(p)),
+                    None => self.a.classes.get_mut(&c).and_then(|ci| ci.methods.get_mut(&m)),
+                };
+                match found {
+                    Some(f) => (&f.ret, &mut f.ret_repr),
+                    None => return,
+                }
+            }
+            Some(FnKey::Lambda(n)) => match self.a.lambdas.get_mut(&n) {
+                Some(l) => (&l.ret, &mut l.ret_repr),
+                None => return,
+            },
+            _ => return,
+        };
+        if ret.is_num() && *repr != Repr::F64 {
+            *repr = Repr::F64;
+            self.changed = true;
+        }
+    }
+
+    fn rp_stmt(&mut self, stmt: &'a Statement<'a>) {
+        match stmt {
+            Statement::VariableDeclaration(decl) => self.rp_var_decl(decl),
+            Statement::ExpressionStatement(e) => {
+                self.rp_expr(&e.expression);
+            }
+            Statement::ReturnStatement(r) => {
+                if let Some(e) = &r.argument {
+                    let rr = self.rp_expr(e);
+                    self.demote_ret(rr);
+                }
+            }
+            Statement::BlockStatement(b) => {
+                for s in &b.body {
+                    self.rp_stmt(s);
+                }
+            }
+            Statement::IfStatement(s) => {
+                self.rp_expr(&s.test);
+                self.rp_stmt(&s.consequent);
+                if let Some(a) = &s.alternate {
+                    self.rp_stmt(a);
+                }
+            }
+            Statement::WhileStatement(s) => {
+                self.rp_expr(&s.test);
+                self.rp_stmt(&s.body);
+            }
+            Statement::DoWhileStatement(s) => {
+                self.rp_stmt(&s.body);
+                self.rp_expr(&s.test);
+            }
+            Statement::ForStatement(s) => {
+                match &s.init {
+                    Some(ForStatementInit::VariableDeclaration(d)) => self.rp_var_decl(d),
+                    Some(other) => {
+                        if let Some(e) = other.as_expression() {
+                            self.rp_expr(e);
+                        }
+                    }
+                    None => {}
+                }
+                if let Some(t) = &s.test {
+                    self.rp_expr(t);
+                }
+                self.rp_stmt(&s.body);
+                if let Some(u) = &s.update {
+                    self.rp_expr(u);
+                }
+            }
+            Statement::SwitchStatement(s) => {
+                self.rp_expr(&s.discriminant);
+                for case in &s.cases {
+                    if let Some(t) = &case.test {
+                        self.rp_expr(t);
+                    }
+                    for st in &case.consequent {
+                        self.rp_stmt(st);
+                    }
+                }
+            }
+            Statement::LabeledStatement(l) => self.rp_stmt(&l.body),
+            Statement::ThrowStatement(t) => {
+                self.rp_expr(&t.argument);
+            }
+            Statement::TryStatement(t) => {
+                for s in &t.block.body {
+                    self.rp_stmt(s);
+                }
+                if let Some(h) = &t.handler {
+                    for s in &h.body.body {
+                        self.rp_stmt(s);
+                    }
+                }
+                if let Some(f) = &t.finalizer {
+                    for s in &f.body {
+                        self.rp_stmt(s);
+                    }
+                }
+            }
+            Statement::ForOfStatement(s) => {
+                let arr_ty = self.a.ty.get(&s.right.node_id()).cloned();
+                self.rp_expr(&s.right);
+                if let (ForStatementLeft::VariableDeclaration(d), Some(Ty::Array(e))) =
+                    (&s.left, arr_ty)
+                {
+                    if let BindingPattern::BindingIdentifier(id) = &d.declarations[0].id {
+                        if let Some(sym) = self.binding_sym(id) {
+                            if e.is_num() && elem_repr(&e) == Repr::F64 {
+                                self.demote_var(sym);
+                            }
+                        }
+                    }
+                }
+                self.rp_stmt(&s.body);
+            }
+            _ => {}
+        }
+    }
+
+    fn rp_var_decl(&mut self, decl: &'a VariableDeclaration<'a>) {
+        for d in &decl.declarations {
+            let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
+            let Some(init) = &d.init else { continue };
+            let r = self.rp_expr(init);
+            if let Some(s) = self.binding_sym(id) {
+                if self.a.var_ty.get(&s).is_some_and(|t| t.is_num()) && r == Repr::F64 {
+                    self.demote_var(s);
+                }
+            }
+        }
+    }
+
+    /// Representation of an expression under the current assumptions.
+    fn rp_expr(&mut self, e: &'a Expression<'a>) -> Repr {
+        let id = e.node_id();
+        let r = self.rp_expr_inner(e);
+        self.set_repr(id, r)
+    }
+
+    fn rp_expr_inner(&mut self, e: &'a Expression<'a>) -> Repr {
+        use BinaryOperator as B;
+        match e {
+            Expression::NumericLiteral(n) => {
+                if is_integral(n.value) { Repr::Int } else { Repr::F64 }
+            }
+            Expression::Identifier(id) => match self.sym_of(id) {
+                Some(s) => self.var_r(s),
+                None => Repr::F64,
+            },
+            Expression::ParenthesizedExpression(p) => self.rp_expr(&p.expression),
+            Expression::TSNonNullExpression(p) => self.rp_expr(&p.expression),
+            Expression::TSAsExpression(a) => self.rp_expr(&a.expression),
+            Expression::TemplateLiteral(t) => {
+                for x in &t.expressions {
+                    self.rp_expr(x);
+                }
+                Repr::F64
+            }
+            Expression::UnaryExpression(u) => {
+                let a = self.rp_expr(&u.argument);
+                match u.operator {
+                    // `-0` is a distinct double but not a distinct integer, so
+                    // negation stays in floating point to preserve the sign of
+                    // zero. Negation is rare in hot loops; addition and
+                    // multiplication, which are not, keep their integer form.
+                    UnaryOperator::UnaryNegation => Repr::F64,
+                    UnaryOperator::UnaryPlus => a,
+                    UnaryOperator::BitwiseNot => Repr::Int,
+                    _ => Repr::F64,
+                }
+            }
+            Expression::BinaryExpression(b) => {
+                let l = self.rp_expr(&b.left);
+                let r = self.rp_expr(&b.right);
+                match b.operator {
+                    B::Addition | B::Subtraction | B::Multiplication | B::Remainder => l.join(r),
+                    B::BitwiseAnd | B::BitwiseOR | B::BitwiseXOR | B::ShiftLeft
+                    | B::ShiftRight | B::ShiftRightZeroFill => Repr::Int,
+                    _ => Repr::F64,
+                }
+            }
+            Expression::LogicalExpression(l) => {
+                let a = self.rp_expr(&l.left);
+                let b = self.rp_expr(&l.right);
+                a.join(b)
+            }
+            Expression::ConditionalExpression(c) => {
+                self.rp_expr(&c.test);
+                let a = self.rp_expr(&c.consequent);
+                let b = self.rp_expr(&c.alternate);
+                a.join(b)
+            }
+            Expression::AssignmentExpression(a) => {
+                let rhs = self.rp_expr(&a.right);
+                let target_repr = self.target_repr(&a.left);
+                let effective = match a.operator {
+                    AssignmentOperator::Division => Repr::F64,
+                    _ => rhs,
+                };
+                self.demote_target(&a.left, effective);
+                target_repr.join(effective)
+            }
+            Expression::UpdateExpression(u) => self.simple_target_repr(&u.argument),
+            Expression::CallExpression(c) => self.rp_call(c),
+            Expression::NewExpression(n) => {
+                let cname = match &n.callee {
+                    Expression::Identifier(id) => id.name.as_str().to_string(),
+                    _ => String::new(),
+                };
+                let ctor_repr = self
+                    .a
+                    .classes
+                    .get(&cname)
+                    .map(|c| c.ctor_repr.clone())
+                    .unwrap_or_default();
+                for (i, arg) in n.arguments.iter().enumerate() {
+                    let Some(e) = arg.as_expression() else { continue };
+                    let r = self.rp_expr(e);
+                    if r == Repr::F64 && i < ctor_repr.len() && ctor_repr[i] != Repr::F64 {
+                        if let Some(c) = self.a.classes.get_mut(&cname) {
+                            c.ctor_repr[i] = Repr::F64;
+                            self.changed = true;
+                        }
+                    }
+                }
+                Repr::F64
+            }
+            Expression::StaticMemberExpression(m) => {
+                let prop = m.property.name.as_str().to_string();
+                if let Some(g) = self.global_name(&m.object) {
+                    if g == "Math" {
+                        return Repr::F64;
+                    }
+                }
+                let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+                self.rp_expr(&m.object);
+                if prop == "length" {
+                    return Repr::Int;
+                }
+                match obj_ty {
+                    Some(Ty::Class(c)) => self
+                        .a
+                        .classes
+                        .get(&c)
+                        .and_then(|ci| ci.field(&prop))
+                        .map(|(_, f)| f.repr)
+                        .unwrap_or(Repr::F64),
+                    _ => Repr::F64,
+                }
+            }
+            Expression::ComputedMemberExpression(m) => {
+                self.rp_expr(&m.object);
+                self.rp_expr(&m.expression);
+                let t = self.a.ty.get(&e.node_id()).cloned().unwrap_or(Ty::Num);
+                elem_repr(&t)
+            }
+            Expression::ChainExpression(ch) => {
+                match &ch.expression {
+                    ChainElement::CallExpression(c) => {
+                        self.rp_call(c);
+                    }
+                    ChainElement::TSNonNullExpression(t) => {
+                        self.rp_expr(&t.expression);
+                    }
+                    ChainElement::StaticMemberExpression(m) => {
+                        self.rp_expr(&m.object);
+                    }
+                    ChainElement::ComputedMemberExpression(m) => {
+                        self.rp_expr(&m.object);
+                        self.rp_expr(&m.expression);
+                    }
+                    ChainElement::PrivateFieldExpression(_) => {}
+                }
+                Repr::F64
+            }
+            Expression::AwaitExpression(a) => {
+                self.rp_expr(&a.argument);
+                Repr::F64
+            }
+            Expression::ArrayExpression(a) => {
+                for el in &a.elements {
+                    if let Some(x) = el.as_expression() {
+                        self.rp_expr(x);
+                    }
+                }
+                Repr::F64
+            }
+            Expression::ArrowFunctionExpression(f) => {
+                let node = e.node_id();
+                if let Some(l) = self.a.lambdas.get(&node).cloned() {
+                    self.bind_param_reprs(&f.params, &l.params, &l.param_repr);
+                    let prev = self.cur_fn.replace(FnKey::Lambda(node));
+                    match &f.body {
+                        ArrowFunctionBody::FunctionBody(b) => {
+                            for s in &b.statements {
+                                self.rp_stmt(s);
+                            }
+                        }
+                        other => {
+                            if let Some(x) = other.as_expression() {
+                                self.rp_expr(x);
+                            }
+                        }
+                    }
+                    self.cur_fn = prev;
+                }
+                Repr::F64
+            }
+            Expression::FunctionExpression(f) => {
+                let node = e.node_id();
+                if let Some(l) = self.a.lambdas.get(&node).cloned() {
+                    self.bind_param_reprs(&f.params, &l.params, &l.param_repr);
+                    let prev = self.cur_fn.replace(FnKey::Lambda(node));
+                    if let Some(b) = &f.body {
+                        for s in &b.statements {
+                            self.rp_stmt(s);
+                        }
+                    }
+                    self.cur_fn = prev;
+                }
+                Repr::F64
+            }
+            _ => Repr::F64,
+        }
+    }
+
+    fn rp_call(&mut self, c: &'a CallExpression<'a>) -> Repr {
+        if matches!(&c.callee, Expression::Super(_)) {
+            for arg in &c.arguments {
+                if let Some(e) = arg.as_expression() {
+                    self.rp_expr(e);
+                }
+            }
+            return Repr::F64;
+        }
+        if let Expression::StaticMemberExpression(m) = &c.callee {
+            let prop = m.property.name.as_str().to_string();
+            if matches!(&m.object, Expression::Super(_)) {
+                for arg in &c.arguments {
+                    if let Some(e) = arg.as_expression() {
+                        self.rp_expr(e);
+                    }
+                }
+                return Repr::F64;
+            }
+            if let Some(g) = self.global_name(&m.object) {
+                match g.as_str() {
+                    "console" => {
+                        for arg in &c.arguments {
+                            if let Some(e) = arg.as_expression() {
+                                self.rp_expr(e);
+                            }
+                        }
+                        return Repr::F64;
+                    }
+                    "Date" => return Repr::Int,
+                    "Math" => {
+                        let mut all_int = true;
+                        for arg in &c.arguments {
+                            if let Some(e) = arg.as_expression() {
+                                all_int &= self.rp_expr(e) == Repr::Int;
+                            }
+                        }
+                        if MATH_INTEGRAL.contains(&prop.as_str()) {
+                            return Repr::Int;
+                        }
+                        return match prop.as_str() {
+                            "abs" | "min" | "max" if all_int => Repr::Int,
+                            _ => Repr::F64,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+            self.rp_expr(&m.object);
+            if let Some(Ty::Array(el)) = &obj_ty {
+                for arg in &c.arguments {
+                    if let Some(e) = arg.as_expression() {
+                        self.rp_expr(e);
+                    }
+                }
+                return match prop.as_str() {
+                    "push" => Repr::Int,
+                    _ => elem_repr(el),
+                };
+            }
+            let Some(Ty::Class(cname)) = obj_ty else { return Repr::F64 };
+            let sig = self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned();
+            let Some(sig) = sig else { return Repr::F64 };
+            for (i, arg) in c.arguments.iter().enumerate() {
+                let Some(e) = arg.as_expression() else { continue };
+                let r = self.rp_expr(e);
+                if r == Repr::F64 && i < sig.param_repr.len() && sig.param_repr[i] != Repr::F64 {
+                    if let Some(s) =
+                        self.a.classes.get_mut(&cname).and_then(|ci| ci.methods.get_mut(&prop))
+                    {
+                        s.param_repr[i] = Repr::F64;
+                        self.changed = true;
+                    }
+                }
+            }
+            return sig.ret_repr;
+        }
+
+        let Expression::Identifier(id) = &c.callee else { return Repr::F64 };
+        let name = id.name.as_str().to_string();
+        let Some(sig) = self.a.fns.get(&name).cloned() else { return Repr::F64 };
+        for (i, arg) in c.arguments.iter().enumerate() {
+            let Some(e) = arg.as_expression() else { continue };
+            let r = self.rp_expr(e);
+            if r == Repr::F64 && i < sig.param_repr.len() && sig.param_repr[i] != Repr::F64 {
+                if let Some(f) = self.a.fns.get_mut(&name) {
+                    f.param_repr[i] = Repr::F64;
+                    self.changed = true;
+                }
+            }
+        }
+        sig.ret_repr
+    }
+
+    fn target_repr(&mut self, t: &'a AssignmentTarget<'a>) -> Repr {
+        match t {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => match self.sym_of(id) {
+                Some(s) => self.var_r(s),
+                None => Repr::F64,
+            },
+            AssignmentTarget::StaticMemberExpression(m) => {
+                let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+                match obj_ty {
+                    Some(Ty::Class(c)) => self
+                        .a
+                        .classes
+                        .get(&c)
+                        .and_then(|ci| ci.field(m.property.name.as_str()))
+                        .map(|(_, f)| f.repr)
+                        .unwrap_or(Repr::F64),
+                    _ => Repr::F64,
+                }
+            }
+            _ => Repr::F64,
+        }
+    }
+
+    fn simple_target_repr(&mut self, t: &'a SimpleAssignmentTarget<'a>) -> Repr {
+        match t {
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => match self.sym_of(id) {
+                Some(s) => self.var_r(s),
+                None => Repr::F64,
+            },
+            SimpleAssignmentTarget::StaticMemberExpression(m) => {
+                let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+                match obj_ty {
+                    Some(Ty::Class(c)) => self
+                        .a
+                        .classes
+                        .get(&c)
+                        .and_then(|ci| ci.field(m.property.name.as_str()))
+                        .map(|(_, f)| f.repr)
+                        .unwrap_or(Repr::F64),
+                    _ => Repr::F64,
+                }
+            }
+            _ => Repr::F64,
+        }
+    }
+
+    fn demote_target(&mut self, t: &'a AssignmentTarget<'a>, r: Repr) {
+        if r != Repr::F64 {
+            return;
+        }
+        match t {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                if let Some(s) = self.sym_of(id) {
+                    if self.a.var_ty.get(&s).is_some_and(|t| t.is_num()) {
+                        self.demote_var(s);
+                    }
+                }
+            }
+            AssignmentTarget::StaticMemberExpression(m) => {
+                let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+                if let Some(Ty::Class(c)) = obj_ty {
+                    let f = m.property.name.as_str().to_string();
+                    self.demote_field(&c, &f, Repr::F64);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ------------------------------------------ pass C: bounds-check removal
+
+impl<'a> Infer<'a> {
+    fn bce_pass(&mut self, program: &'a Program<'a>) {
+        for stmt in &program.body {
+            match stmt {
+                Statement::FunctionDeclaration(f) => {
+                    if let Some(b) = &f.body {
+                        for s in &b.statements {
+                            self.bce_stmt(s);
+                        }
+                    }
+                }
+                Statement::ClassDeclaration(c) => {
+                    for el in &c.body.body {
+                        if let ClassElement::MethodDefinition(m) = el {
+                            if let Some(b) = &m.value.body {
+                                for s in &b.statements {
+                                    self.bce_stmt(s);
+                                }
+                            }
+                        }
+                    }
+                }
+                other => self.bce_stmt(other),
+            }
+        }
+    }
+
+    /// Recognises `for (let i = <const >= 0>; i < a.length; i++)` where neither
+    /// `i` nor `a` is disturbed by the body. Inside such a loop `a[i]` cannot
+    /// be out of range, so the check is dropped entirely and the load becomes a
+    /// plain `getelementptr` that LLVM is free to vectorise.
+    fn loop_fact(&self, s: &'a ForStatement<'a>) -> Option<LoopFact> {
+        let Some(ForStatementInit::VariableDeclaration(d)) = &s.init else { return None };
+        if d.declarations.len() != 1 {
+            return None;
+        }
+        let decl = &d.declarations[0];
+        let BindingPattern::BindingIdentifier(id) = &decl.id else { return None };
+        let iv = self.binding_sym(id)?;
+        let start_ok = match &decl.init {
+            Some(Expression::NumericLiteral(n)) => n.value >= 0.0 && is_integral(n.value),
+            _ => false,
+        };
+        if !start_ok {
+            return None;
+        }
+
+        let Some(Expression::BinaryExpression(test)) = &s.test else { return None };
+        if test.operator != BinaryOperator::LessThan {
+            return None;
+        }
+        let Expression::Identifier(lhs) = &test.left else { return None };
+        if self.sym_of(lhs) != Some(iv) {
+            return None;
+        }
+        let Expression::StaticMemberExpression(len) = &test.right else { return None };
+        if len.property.name.as_str() != "length" {
+            return None;
+        }
+        let Expression::Identifier(arr_id) = &len.object else { return None };
+        let arr = self.sym_of(arr_id)?;
+
+        let Some(Expression::UpdateExpression(u)) = &s.update else { return None };
+        let SimpleAssignmentTarget::AssignmentTargetIdentifier(uid) = &u.argument else {
+            return None;
+        };
+        if self.sym_of(uid) != Some(iv) || u.operator != oxc_syntax::operator::UpdateOperator::Increment
+        {
+            return None;
+        }
+
+        // The body must not move the induction variable or resize the array.
+        let mut disturbed = HashSet::new();
+        let mut resized = HashSet::new();
+        self.collect_effects(&s.body, &mut disturbed, &mut resized);
+        if disturbed.contains(&iv) || disturbed.contains(&arr) || resized.contains(&arr) {
+            return None;
+        }
+        Some(LoopFact { iv, bound_array: Some(arr), nonneg: true })
+    }
+
+    fn collect_effects(
+        &self,
+        s: &'a Statement<'a>,
+        assigned: &mut HashSet<SymbolId>,
+        resized: &mut HashSet<SymbolId>,
+    ) {
+        match s {
+            Statement::ExpressionStatement(e) => self.effects_expr(&e.expression, assigned, resized),
+            Statement::BlockStatement(b) => {
+                for x in &b.body {
+                    self.collect_effects(x, assigned, resized);
+                }
+            }
+            Statement::IfStatement(i) => {
+                self.effects_expr(&i.test, assigned, resized);
+                self.collect_effects(&i.consequent, assigned, resized);
+                if let Some(a) = &i.alternate {
+                    self.collect_effects(a, assigned, resized);
+                }
+            }
+            Statement::WhileStatement(w) => {
+                self.effects_expr(&w.test, assigned, resized);
+                self.collect_effects(&w.body, assigned, resized);
+            }
+            Statement::ForStatement(f) => {
+                if let Some(ForStatementInit::VariableDeclaration(d)) = &f.init {
+                    for x in &d.declarations {
+                        if let Some(i) = &x.init {
+                            self.effects_expr(i, assigned, resized);
+                        }
+                    }
+                }
+                if let Some(t) = &f.test {
+                    self.effects_expr(t, assigned, resized);
+                }
+                if let Some(u) = &f.update {
+                    self.effects_expr(u, assigned, resized);
+                }
+                self.collect_effects(&f.body, assigned, resized);
+            }
+            Statement::ForOfStatement(f) => {
+                self.effects_expr(&f.right, assigned, resized);
+                self.collect_effects(&f.body, assigned, resized);
+            }
+            Statement::VariableDeclaration(d) => {
+                for x in &d.declarations {
+                    if let Some(i) = &x.init {
+                        self.effects_expr(i, assigned, resized);
+                    }
+                }
+            }
+            Statement::ReturnStatement(r) => {
+                if let Some(e) = &r.argument {
+                    self.effects_expr(e, assigned, resized);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn effects_expr(
+        &self,
+        e: &'a Expression<'a>,
+        assigned: &mut HashSet<SymbolId>,
+        resized: &mut HashSet<SymbolId>,
+    ) {
+        match e {
+            Expression::AssignmentExpression(a) => {
+                match &a.left {
+                    AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                        if let Some(s) = self.sym_of(id) {
+                            assigned.insert(s);
+                        }
+                    }
+                    AssignmentTarget::ComputedMemberExpression(m) => {
+                        // A store can extend the array, which changes `length`.
+                        if let Expression::Identifier(id) = &m.object {
+                            if let Some(s) = self.sym_of(id) {
+                                resized.insert(s);
+                            }
+                        }
+                        self.effects_expr(&m.expression, assigned, resized);
+                    }
+                    _ => {}
+                }
+                self.effects_expr(&a.right, assigned, resized);
+            }
+            Expression::UpdateExpression(u) => {
+                if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument {
+                    if let Some(s) = self.sym_of(id) {
+                        assigned.insert(s);
+                    }
+                }
+            }
+            Expression::CallExpression(c) => {
+                if let Expression::StaticMemberExpression(m) = &c.callee {
+                    let p = m.property.name.as_str();
+                    if p == "push" || p == "pop" {
+                        if let Expression::Identifier(id) = &m.object {
+                            if let Some(s) = self.sym_of(id) {
+                                resized.insert(s);
+                            }
+                        }
+                    }
+                    self.effects_expr(&m.object, assigned, resized);
+                }
+                for arg in &c.arguments {
+                    if let Some(x) = arg.as_expression() {
+                        self.effects_expr(x, assigned, resized);
+                    }
+                }
+            }
+            Expression::BinaryExpression(b) => {
+                self.effects_expr(&b.left, assigned, resized);
+                self.effects_expr(&b.right, assigned, resized);
+            }
+            Expression::LogicalExpression(b) => {
+                self.effects_expr(&b.left, assigned, resized);
+                self.effects_expr(&b.right, assigned, resized);
+            }
+            Expression::ConditionalExpression(c) => {
+                self.effects_expr(&c.test, assigned, resized);
+                self.effects_expr(&c.consequent, assigned, resized);
+                self.effects_expr(&c.alternate, assigned, resized);
+            }
+            Expression::UnaryExpression(u) => self.effects_expr(&u.argument, assigned, resized),
+            Expression::ParenthesizedExpression(p) => {
+                self.effects_expr(&p.expression, assigned, resized)
+            }
+            Expression::ComputedMemberExpression(m) => {
+                self.effects_expr(&m.object, assigned, resized);
+                self.effects_expr(&m.expression, assigned, resized);
+            }
+            Expression::StaticMemberExpression(m) => {
+                self.effects_expr(&m.object, assigned, resized)
+            }
+            Expression::TemplateLiteral(t) => {
+                for x in &t.expressions {
+                    self.effects_expr(x, assigned, resized);
+                }
+            }
+            Expression::NewExpression(n) => {
+                for arg in &n.arguments {
+                    if let Some(x) = arg.as_expression() {
+                        self.effects_expr(x, assigned, resized);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn bce_stmt(&mut self, s: &'a Statement<'a>) {
+        match s {
+            Statement::ForStatement(f) => {
+                let fact = self.loop_fact(f);
+                if let Some(t) = &f.test {
+                    self.bce_expr(t);
+                }
+                let pushed = fact.is_some();
+                if let Some(fact) = fact {
+                    self.loop_facts.push(fact);
+                }
+                self.bce_stmt(&f.body);
+                if pushed {
+                    self.loop_facts.pop();
+                }
+            }
+            Statement::BlockStatement(b) => {
+                for x in &b.body {
+                    self.bce_stmt(x);
+                }
+            }
+            Statement::IfStatement(i) => {
+                self.bce_expr(&i.test);
+                self.bce_stmt(&i.consequent);
+                if let Some(a) = &i.alternate {
+                    self.bce_stmt(a);
+                }
+            }
+            Statement::WhileStatement(w) => {
+                self.bce_expr(&w.test);
+                self.bce_stmt(&w.body);
+            }
+            Statement::DoWhileStatement(w) => {
+                self.bce_stmt(&w.body);
+                self.bce_expr(&w.test);
+            }
+            Statement::LabeledStatement(l) => self.bce_stmt(&l.body),
+            Statement::ForOfStatement(f) => self.bce_stmt(&f.body),
+            Statement::ExpressionStatement(e) => self.bce_expr(&e.expression),
+            Statement::VariableDeclaration(d) => {
+                for x in &d.declarations {
+                    if let Some(i) = &x.init {
+                        self.bce_expr(i);
+                    }
+                }
+            }
+            Statement::ReturnStatement(r) => {
+                if let Some(e) = &r.argument {
+                    self.bce_expr(e);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn in_bounds(&self, m: &'a ComputedMemberExpression<'a>) -> bool {
+        let Expression::Identifier(arr) = &m.object else { return false };
+        let Expression::Identifier(idx) = &m.expression else { return false };
+        let (Some(a), Some(i)) = (self.sym_of(arr), self.sym_of(idx)) else { return false };
+        self.loop_facts
+            .iter()
+            .any(|f| f.iv == i && f.nonneg && f.bound_array == Some(a))
+    }
+
+    fn bce_expr(&mut self, e: &'a Expression<'a>) {
+        match e {
+            Expression::ComputedMemberExpression(m) => {
+                if self.in_bounds(m) {
+                    self.a.unchecked.insert(e.node_id());
+                }
+                self.bce_expr(&m.object);
+                self.bce_expr(&m.expression);
+            }
+            Expression::AssignmentExpression(a) => {
+                if let AssignmentTarget::ComputedMemberExpression(m) = &a.left {
+                    if self.in_bounds(m) {
+                        self.a.unchecked.insert(a.left.node_id());
+                    }
+                    self.bce_expr(&m.expression);
+                }
+                self.bce_expr(&a.right);
+            }
+            Expression::BinaryExpression(b) => {
+                self.bce_expr(&b.left);
+                self.bce_expr(&b.right);
+            }
+            Expression::LogicalExpression(b) => {
+                self.bce_expr(&b.left);
+                self.bce_expr(&b.right);
+            }
+            Expression::ConditionalExpression(c) => {
+                self.bce_expr(&c.test);
+                self.bce_expr(&c.consequent);
+                self.bce_expr(&c.alternate);
+            }
+            Expression::UnaryExpression(u) => self.bce_expr(&u.argument),
+            Expression::ParenthesizedExpression(p) => self.bce_expr(&p.expression),
+            Expression::StaticMemberExpression(m) => self.bce_expr(&m.object),
+            Expression::CallExpression(c) => {
+                if let Expression::StaticMemberExpression(m) = &c.callee {
+                    self.bce_expr(&m.object);
+                }
+                for arg in &c.arguments {
+                    if let Some(x) = arg.as_expression() {
+                        self.bce_expr(x);
+                    }
+                }
+            }
+            Expression::TemplateLiteral(t) => {
+                for x in &t.expressions {
+                    self.bce_expr(x);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ------------------------------------------- pass D: escape analysis
+
+impl<'a> Infer<'a> {
+    /// A `const p = new C(...)` whose every use is a field access cannot outlive
+    /// its frame, so it becomes an `alloca` and SROA usually deletes it
+    /// outright. Nominal class types are what make this cheap: the set of
+    /// operations that can be applied to a `C` is closed and known, so
+    /// "every use is a field access" is decidable by inspection.
+    pub fn escape_pass(&mut self, program: &'a Program<'a>) {
+        let mut bodies: Vec<&[Statement<'a>]> = Vec::new();
+        let mut top: Vec<&Statement<'a>> = Vec::new();
+        for stmt in &program.body {
+            match stmt {
+                Statement::FunctionDeclaration(f) => {
+                    if let Some(b) = &f.body {
+                        bodies.push(&b.statements);
+                    }
+                }
+                Statement::ClassDeclaration(c) => {
+                    for el in &c.body.body {
+                        if let ClassElement::MethodDefinition(m) = el {
+                            if let Some(b) = &m.value.body {
+                                bodies.push(&b.statements);
+                            }
+                        }
+                    }
+                }
+                other => top.push(other),
+            }
+        }
+        for b in bodies {
+            self.escape_body(b);
+        }
+        let owned: Vec<&Statement<'a>> = top;
+        self.escape_slice(&owned);
+    }
+
+    fn escape_body(&mut self, stmts: &'a [Statement<'a>]) {
+        let refs: Vec<&Statement<'a>> = stmts.iter().collect();
+        self.escape_slice(&refs);
+    }
+
+    fn escape_slice(&mut self, stmts: &[&Statement<'a>]) {
+        let mut cands: HashMap<SymbolId, NodeId> = HashMap::new();
+        for s in stmts {
+            self.collect_candidates(s, &mut cands);
+        }
+        if cands.is_empty() {
+            return;
+        }
+        let mut escaped: HashSet<SymbolId> = HashSet::new();
+        for s in stmts {
+            self.scan_escapes(s, &cands, &mut escaped);
+        }
+        for (sym, node) in cands {
+            if !escaped.contains(&sym) {
+                self.a.stack_new.insert(node);
+            }
+        }
+    }
+
+    fn collect_candidates(&self, s: &'a Statement<'a>, out: &mut HashMap<SymbolId, NodeId>) {
+        match s {
+            Statement::VariableDeclaration(d) => {
+                if d.kind != VariableDeclarationKind::Const {
+                    return;
+                }
+                for x in &d.declarations {
+                    let BindingPattern::BindingIdentifier(id) = &x.id else { continue };
+                    let Some(Expression::NewExpression(n)) = &x.init else { continue };
+                    let Expression::Identifier(c) = &n.callee else { continue };
+                    if !self.a.classes.contains_key(c.name.as_str()) {
+                        continue;
+                    }
+                    if let Some(sym) = self.binding_sym(id) {
+                        out.insert(sym, x.init.as_ref().unwrap().node_id());
+                    }
+                }
+            }
+            Statement::BlockStatement(b) => {
+                for x in &b.body {
+                    self.collect_candidates(x, out);
+                }
+            }
+            Statement::IfStatement(i) => {
+                self.collect_candidates(&i.consequent, out);
+                if let Some(a) = &i.alternate {
+                    self.collect_candidates(a, out);
+                }
+            }
+            Statement::WhileStatement(w) => self.collect_candidates(&w.body, out),
+            Statement::ForStatement(f) => self.collect_candidates(&f.body, out),
+            Statement::ForOfStatement(f) => self.collect_candidates(&f.body, out),
+            _ => {}
+        }
+    }
+
+    fn scan_escapes(
+        &self,
+        s: &'a Statement<'a>,
+        cands: &HashMap<SymbolId, NodeId>,
+        out: &mut HashSet<SymbolId>,
+    ) {
+        match s {
+            Statement::VariableDeclaration(d) => {
+                for x in &d.declarations {
+                    let is_cand_init = matches!(&x.id, BindingPattern::BindingIdentifier(id)
+                        if self.binding_sym(id).is_some_and(|s| cands.contains_key(&s)));
+                    if let Some(i) = &x.init {
+                        if !is_cand_init {
+                            self.esc_expr(i, cands, out);
+                        } else if let Expression::NewExpression(n) = i {
+                            for a in &n.arguments {
+                                if let Some(e) = a.as_expression() {
+                                    self.esc_expr(e, cands, out);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Statement::ExpressionStatement(e) => self.esc_expr(&e.expression, cands, out),
+            Statement::ReturnStatement(r) => {
+                if let Some(e) = &r.argument {
+                    self.esc_expr(e, cands, out);
+                }
+            }
+            Statement::BlockStatement(b) => {
+                for x in &b.body {
+                    self.scan_escapes(x, cands, out);
+                }
+            }
+            Statement::IfStatement(i) => {
+                self.esc_expr(&i.test, cands, out);
+                self.scan_escapes(&i.consequent, cands, out);
+                if let Some(a) = &i.alternate {
+                    self.scan_escapes(a, cands, out);
+                }
+            }
+            Statement::WhileStatement(w) => {
+                self.esc_expr(&w.test, cands, out);
+                self.scan_escapes(&w.body, cands, out);
+            }
+            Statement::ForStatement(f) => {
+                if let Some(ForStatementInit::VariableDeclaration(d)) = &f.init {
+                    for x in &d.declarations {
+                        if let Some(i) = &x.init {
+                            self.esc_expr(i, cands, out);
+                        }
+                    }
+                }
+                if let Some(t) = &f.test {
+                    self.esc_expr(t, cands, out);
+                }
+                if let Some(u) = &f.update {
+                    self.esc_expr(u, cands, out);
+                }
+                self.scan_escapes(&f.body, cands, out);
+            }
+            Statement::ForOfStatement(f) => {
+                self.esc_expr(&f.right, cands, out);
+                self.scan_escapes(&f.body, cands, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn esc_expr(
+        &self,
+        e: &'a Expression<'a>,
+        cands: &HashMap<SymbolId, NodeId>,
+        out: &mut HashSet<SymbolId>,
+    ) {
+        match e {
+            // `p.x` consumes `p` safely: the value that flows on is the field,
+            // not the object.
+            Expression::StaticMemberExpression(m) => {
+                if let Expression::Identifier(id) = &m.object {
+                    if self.sym_of(id).is_some_and(|s| cands.contains_key(&s)) {
+                        return;
+                    }
+                }
+                self.esc_expr(&m.object, cands, out);
+            }
+            Expression::Identifier(id) => {
+                if let Some(s) = self.sym_of(id) {
+                    if cands.contains_key(&s) {
+                        out.insert(s);
+                    }
+                }
+            }
+            Expression::AssignmentExpression(a) => {
+                match &a.left {
+                    AssignmentTarget::StaticMemberExpression(m) => {
+                        if let Expression::Identifier(id) = &m.object {
+                            if self.sym_of(id).is_some_and(|s| cands.contains_key(&s)) {
+                                self.esc_expr(&a.right, cands, out);
+                                return;
+                            }
+                        }
+                        self.esc_expr(&m.object, cands, out);
+                    }
+                    AssignmentTarget::ComputedMemberExpression(m) => {
+                        self.esc_expr(&m.object, cands, out);
+                        self.esc_expr(&m.expression, cands, out);
+                    }
+                    _ => {}
+                }
+                self.esc_expr(&a.right, cands, out);
+            }
+            Expression::CallExpression(c) => {
+                // A method call receives `this`; treat the receiver as escaping
+                // unless the callee is known not to keep it.
+                if let Expression::StaticMemberExpression(m) = &c.callee {
+                    self.esc_expr(&m.object, cands, out);
+                }
+                for a in &c.arguments {
+                    if let Some(x) = a.as_expression() {
+                        self.esc_expr(x, cands, out);
+                    }
+                }
+            }
+            Expression::BinaryExpression(b) => {
+                self.esc_expr(&b.left, cands, out);
+                self.esc_expr(&b.right, cands, out);
+            }
+            Expression::LogicalExpression(b) => {
+                self.esc_expr(&b.left, cands, out);
+                self.esc_expr(&b.right, cands, out);
+            }
+            Expression::ConditionalExpression(c) => {
+                self.esc_expr(&c.test, cands, out);
+                self.esc_expr(&c.consequent, cands, out);
+                self.esc_expr(&c.alternate, cands, out);
+            }
+            Expression::UnaryExpression(u) => self.esc_expr(&u.argument, cands, out),
+            Expression::UpdateExpression(_) => {}
+            Expression::ParenthesizedExpression(p) => self.esc_expr(&p.expression, cands, out),
+            Expression::TSAsExpression(p) => self.esc_expr(&p.expression, cands, out),
+            Expression::TSNonNullExpression(p) => self.esc_expr(&p.expression, cands, out),
+            Expression::ComputedMemberExpression(m) => {
+                self.esc_expr(&m.object, cands, out);
+                self.esc_expr(&m.expression, cands, out);
+            }
+            Expression::TemplateLiteral(t) => {
+                for x in &t.expressions {
+                    self.esc_expr(x, cands, out);
+                }
+            }
+            Expression::NewExpression(n) => {
+                for a in &n.arguments {
+                    if let Some(x) = a.as_expression() {
+                        self.esc_expr(x, cands, out);
+                    }
+                }
+            }
+            Expression::ArrayExpression(a) => {
+                for x in &a.elements {
+                    if let Some(x) = x.as_expression() {
+                        self.esc_expr(x, cands, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ----------------------------------------------------------- closures
+
+use oxc_ast_visit::Visit;
+
+/// Collects the symbols a subtree declares and the symbols it references, so
+/// the difference is the subtree's free variables.
+struct FreeVars<'x, 'a> {
+    sem: &'x Semantic<'a>,
+    declared: HashSet<SymbolId>,
+    referenced: Vec<SymbolId>,
+}
+
+impl<'a> Visit<'a> for FreeVars<'_, 'a> {
+    fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
+        if let Some(s) = it.symbol_id.get() {
+            self.declared.insert(s);
+        }
+    }
+    fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+        if let Some(rid) = it.reference_id.get() {
+            if let Some(s) = self.sem.scoping().get_reference(rid).symbol_id() {
+                self.referenced.push(s);
+            }
+        }
+    }
+}
+
+pub enum LamBody<'a> {
+    Block(&'a FunctionBody<'a>),
+    Expr(&'a Expression<'a>),
+}
+
+impl<'a> Infer<'a> {
+    /// Free variables of a lambda, in first-reference order so the env layout
+    /// is deterministic. Top-level bindings are excluded: they are reachable as
+    /// module globals and need no capture.
+    fn free_vars(&self, params: &'a FormalParameters<'a>, body: &LamBody<'a>) -> Vec<SymbolId> {
+        let mut fv = FreeVars { sem: self.sem, declared: HashSet::new(), referenced: Vec::new() };
+        fv.visit_formal_parameters(params);
+        match body {
+            LamBody::Block(b) => fv.visit_function_body(b),
+            LamBody::Expr(e) => fv.visit_expression(e),
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for s in fv.referenced {
+            if fv.declared.contains(&s) || self.a.is_global.contains(&s) {
+                continue;
+            }
+            if !self.a.var_ty.contains_key(&s) {
+                continue; // a function or class name, reachable directly
+            }
+            if seen.insert(s) {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    fn first_return_ty(&mut self, stmts: &'a [Statement<'a>]) -> Option<Ty> {
+        for s in stmts {
+            match s {
+                Statement::ReturnStatement(r) => {
+                    return Some(match &r.argument {
+                        Some(e) => self.tc_expr(e, None),
+                        None => Ty::Void,
+                    })
+                }
+                Statement::BlockStatement(b) => {
+                    if let Some(t) = self.first_return_ty(&b.body) {
+                        return Some(t);
+                    }
+                }
+                Statement::IfStatement(i) => {
+                    if let Some(t) = self.first_return_ty(std::slice::from_ref(&i.consequent)) {
+                        return Some(t);
+                    }
+                    if let Some(a) = &i.alternate {
+                        if let Some(t) = self.first_return_ty(std::slice::from_ref(a)) {
+                            return Some(t);
+                        }
+                    }
+                }
+                Statement::ForStatement(f) => {
+                    if let Some(t) = self.first_return_ty(std::slice::from_ref(&f.body)) {
+                        return Some(t);
+                    }
+                }
+                Statement::ForOfStatement(f) => {
+                    if let Some(t) = self.first_return_ty(std::slice::from_ref(&f.body)) {
+                        return Some(t);
+                    }
+                }
+                Statement::WhileStatement(w) => {
+                    if let Some(t) = self.first_return_ty(std::slice::from_ref(&w.body)) {
+                        return Some(t);
+                    }
+                }
+                Statement::TryStatement(t) => {
+                    if let Some(x) = self.first_return_ty(&t.block.body) {
+                        return Some(x);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub fn tc_lambda(
+        &mut self,
+        node: NodeId,
+        params: &'a FormalParameters<'a>,
+        body: LamBody<'a>,
+        ret_ann: Option<&'a TSTypeAnnotation<'a>>,
+        is_async: bool,
+        hint: Option<&Ty>,
+    ) -> Ty {
+        // Contextual typing: `xs.map(x => x * 2)` gets `x: number` from the
+        // signature of `map`, so the annotation is optional in the common case.
+        let hint_fn = match hint.map(|h| h.inner()) {
+            Some(Ty::Fn(f)) => Some((**f).clone()),
+            _ => None,
+        };
+        let mut ptys: Vec<Ty> = Vec::new();
+        for (i, p) in params.items.iter().enumerate() {
+            let t = match &p.type_annotation {
+                Some(a) => self.resolve(&a.type_annotation),
+                None => match hint_fn.as_ref().and_then(|f| f.params.get(i)) {
+                    Some(t) => t.clone(),
+                    None => {
+                        self.err(p.span, "cannot infer this parameter's type; annotate it");
+                        Ty::Num
+                    }
+                },
+            };
+            ptys.push(t);
+        }
+        // JavaScript callbacks routinely ignore trailing parameters. The
+        // lifted function keeps the full arity so the indirect call site and
+        // the callee always agree; the extra parameters are simply unnamed.
+        if let Some(f) = &hint_fn {
+            for extra in f.params.iter().skip(ptys.len()) {
+                ptys.push(extra.clone());
+            }
+        }
+        self.bind_params(params, &ptys);
+
+        let declared_ret = match ret_ann {
+            Some(a) => Some(self.resolve(&a.type_annotation)),
+            // `Never` in a hint means the caller wants the return type
+            // inferred, which is how `map` gets its element type.
+            None => hint_fn.as_ref().map(|f| f.ret.clone()).filter(|t| *t != Ty::Never),
+        };
+        let ret = match declared_ret {
+            Some(t) => t,
+            None => match &body {
+                LamBody::Expr(e) => self.tc_expr(e, None),
+                LamBody::Block(b) => self.first_return_ty(&b.statements).unwrap_or(Ty::Void),
+            },
+        };
+        // An `async` function's declared return type is what it resolves to.
+        let outer_ret = if is_async {
+            match &ret {
+                Ty::Promise(_) => ret.clone(),
+                other => Ty::Promise(Box::new(other.clone())),
+            }
+        } else {
+            ret.clone()
+        };
+        let inner_ret = match (&ret, is_async) {
+            (Ty::Promise(t), true) => (**t).clone(),
+            _ => ret.clone(),
+        };
+
+        let n = self.lambda_n;
+        self.lambda_n += 1;
+        let np = ptys.len();
+        self.a.lambdas.insert(
+            node,
+            Lambda {
+                ll_name: format!("@lambda.{n}"),
+                params: ptys.clone(),
+                param_repr: vec![Repr::F64; np],
+                ret: inner_ret.clone(),
+                ret_repr: Repr::F64,
+                captures: Vec::new(),
+            },
+        );
+
+        let prev = self.cur_fn.replace(FnKey::Lambda(node));
+        let prev_async = std::mem::replace(&mut self.in_async, is_async);
+        match &body {
+            LamBody::Block(b) => {
+                for s in &b.statements {
+                    self.tc_stmt(s);
+                }
+            }
+            LamBody::Expr(e) => {
+                let got = self.tc_expr(e, Some(&inner_ret));
+                if inner_ret != Ty::Void {
+                    self.check(e.span(), &got, &inner_ret);
+                }
+            }
+        }
+        self.cur_fn = prev;
+        self.in_async = prev_async;
+
+        let caps = self.free_vars(params, &body);
+        // A captured variable that is also assigned must be shared, not copied,
+        // so it moves into a heap cell that both frames point at.
+        for c in &caps {
+            if self.a.var_mut.get(c) == Some(&true) {
+                self.a.boxed.insert(*c);
+            }
+        }
+        if let Some(l) = self.a.lambdas.get_mut(&node) {
+            l.captures = caps;
+        }
+        Ty::Fn(Box::new(crate::ty::FnTy { params: ptys, ret: outer_ret }))
+    }
+}

@@ -1,0 +1,10 @@
+const s = "héllo wörld";
+console.log(s.length, s.slice(0, 5), s.indexOf("wörld"), s.charCodeAt(1));
+const emoji = "a🎉b";
+console.log(emoji.length, emoji.charCodeAt(1), emoji.charCodeAt(2), emoji.slice(1, 3));
+console.log("naïve".toUpperCase(), "ÉCOLE".length);
+console.log("ab".padStart(5, "·"), "ab".padStart(5, "·").length);
+console.log([...s].length);
+console.log("special casing:", "straße".toUpperCase(), "ﬁx".toUpperCase());
+console.log("code units vs points:", "a🎉b".split("").length, [..."a🎉b"].length);
+console.log("lower:", "ÄÖÜ".toLowerCase(), "ΣΊΣΥΦΟΣ".toLowerCase().length);

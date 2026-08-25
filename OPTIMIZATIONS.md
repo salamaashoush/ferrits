@@ -1,0 +1,164 @@
+# What the type information buys
+
+Every optimization here is enabled by something TypeScript's type system says
+and JavaScript's semantics do not. They are listed roughly in order of how much
+they are worth on the benchmark suite.
+
+## 1. Representation selection: `number` is not always `double`
+
+TypeScript has one numeric type and it means IEEE-754 double. Most `number`s in
+real code are integers: loop counters, array indices, lengths, sizes, IDs.
+Holding those as `i64` removes a `sitofp`/`fptosi` pair from every array index,
+lets `getelementptr` fold the index arithmetic into the addressing mode, and
+lets LLVM's induction-variable machinery recognise the loop at all.
+
+`infer.rs` decides this with a demotion fixpoint. Every `number`-typed variable,
+parameter, return value and field starts optimistic at `Int`. Anything that can
+produce a non-integral value demotes its destination to `F64`:
+
+| construct | result |
+|---|---|
+| integral literal, `&` `\|` `^` `<<` `>>`, `.length`, `Date.now()` | `Int` |
+| `Math.floor/ceil/round/trunc/imul/sign` | `Int` |
+| `+` `-` `*` `%` | `Int` if both operands are, else `F64` |
+| `/`, `**`, non-integral literal, `Math.sqrt` and friends | `F64` |
+
+Demotion propagates through assignments, arguments and returns until nothing
+changes. Because demotion is monotone the fixpoint terminates; 64 rounds is the
+cap and no real program has come near it.
+
+The propagation is interprocedural, which is what makes recursion work:
+
+```
+$ tsllvm benchmarks/suite/05_fibonacci.ts --show-repr
+  let N                    i64
+  let result               i64
+  fn  fib                  (i64) -> i64
+```
+
+`fib` is compiled as `define i64 @fib(i64)`, the same signature a Rust or C
+programmer would have written by hand. That single fact is most of the gap
+between 253 ms and 600 ms on `fibonacci`.
+
+**The tradeoff, stated plainly.** Above 2^53 an `f64` cannot represent
+consecutive integers and an `i64` can, so the two disagree. `examples/divergent/
+int_edge.ts` is a program that exercises exactly this, and the test suite
+asserts that it *does* diverge by default and that `--strict-f64` reproduces
+Node's answer exactly. Every other program in the suite is bit-identical either
+way. This is the same tradeoff every AOT TypeScript compiler makes; the flag is
+there so it is yours to make.
+
+## 2. Bounds-check elimination
+
+Array element access was previously an opaque call into the runtime, which is
+about the worst thing you can do to a hot loop: the optimizer cannot hoist the
+length, cannot hoist the data pointer, cannot keep the accumulator in a
+register, and certainly cannot vectorise.
+
+Access is now inline IR. When the index cannot be proven in range, the check is
+a compare and a branch to a `cold noreturn` block. When it can, there is no
+check at all and the access is a bare `getelementptr`.
+
+The proof obligation is discharged by a loop-shape pattern in `infer.rs`:
+
+```ts
+for (let i = 0; i < a.length; i++) { ... a[i] ... }
+```
+
+with `i` an `Int`, starting at a non-negative constant, incremented by `i++`,
+never assigned in the body, and `a` neither reassigned nor resized in the body
+(no `push`, `pop`, or index store that could extend it). Nested loops each get
+their own fact, which is why `10_nested_loops` gets both `a[i]` and `a[j]`
+unchecked.
+
+## 3. Escape analysis: `new` without the heap
+
+```ts
+for (let i = 0; i < N; i++) {
+  const p = new Point(i, i + 1);
+  sum = sum + p.x + p.y;
+}
+```
+
+`p` never leaves the iteration. `infer.rs` marks a `const x = new C(...)` as
+non-escaping when every single use of `x` is the object of a field access, and
+`lower.rs` then gives it an `alloca` in the entry block rather than a heap
+allocation. LLVM's SROA promotes the fields to registers, the object disappears
+entirely, and on this benchmark the induction-variable pass then closes the
+whole loop into a formula.
+
+Nominal class types are what make this cheap. Because a `Point` is not
+structurally compatible with anything else and the set of operations that can
+apply to it is closed and known, "every use is a field access" is decidable by
+inspection rather than by whole-program pointer analysis.
+
+## 4. Type-based alias analysis from the class hierarchy
+
+Two accesses tagged with different TBAA nodes are promised never to alias. The
+TypeScript type system hands that promise over for free: a `number[]` payload
+buffer, an array header, a `%TsString`, and each `class` field are separate
+allocations of unrelated types, and no expression in the subset can produce a
+pointer that is two of those at once. So each gets its own node:
+
+```llvm
+!1 = !{!"ts.array.header", !0}
+!3 = !{!"ts.elem.double", !0}
+!5 = !{!"ts.field.Point.x", !0}
+```
+
+This is what lets LICM hoist an array's length and data pointer out of a loop
+that also writes elements. Without it, every store to `a[i]` might have clobbered
+`a`'s own header, so the header had to be reloaded every iteration.
+
+## 5. Top-level bindings are not module globals
+
+A top-level `let` that no function body ever mentions has no reason to be a
+module global; it becomes an `alloca` in `main`. This sounds cosmetic and is
+not. A global is visible to every call, so a loop containing any call the
+optimizer cannot see through, including the cold bounds-check failure path, had
+to spill the accumulator to memory on every iteration. `17_loop_data_dependent`
+went from 286 ms to 193 ms on this change alone.
+
+`infer.rs` records which top-level symbols are referenced from inside a function
+body; only those keep module scope.
+
+## 6. Rope strings
+
+`s = s + "x"` in a loop is quadratic with flat strings, because every step
+copies the whole prefix. A `TsString` is now either flat or an unflattened
+concatenation of two others, so a concatenation is O(1) and the copy is paid
+once, when the bytes are actually needed. `.length` never needs the bytes.
+Flattening is iterative, because a string built by repeated appending has
+unbounded depth.
+
+`08_string_concat` went from 347 ms to under 1 ms. This is what V8's ConsString
+and JSC's rope strings do, for the same reason.
+
+## 7. Bump allocation
+
+Nothing is freed, because there is no GC yet. Given that, object allocation has
+no business calling `malloc`: it is a pointer bump inside 1 MiB chunks. Arrays
+still use `malloc`/`realloc` because they are resized, which an arena cannot do.
+
+## 8. `--fast-math`, opt-in
+
+`reassoc nsz contract arcp` on floating point operations. This lets LLVM
+reassociate reduction chains (so `sum += a[i]` vectorises) and fuse
+multiply-adds into FMA. It changes results in the last ulp, so it is off by
+default and the default output stays bit-identical to Node.
+
+Perry documents the same flag and the same reasoning, including the observation
+that Apple Clang contracts to FMA by default while Rust and LLVM's own defaults
+do not. `tsllvm` sits in the no-contract cluster unless you ask otherwise.
+
+## What is still on the table
+
+- Element representation selection: `number[]` is always `double[]`. Choosing
+  `i64[]` per array needs unification across aliasing arrays, not just the
+  one-directional demotion used for scalars.
+- Bounds-check hoisting by loop versioning, for indices like `x[i & 63]` whose
+  range is known but whose bound is not the array's own length.
+- Devirtualisation: there is no `extends` yet, so there is nothing to
+  devirtualise, but class-hierarchy analysis is the natural next step.
+- Link-time optimization of the runtime, so `ts_array_ensure` and the string
+  helpers can inline into the caller.

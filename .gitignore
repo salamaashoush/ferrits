@@ -1,0 +1,11 @@
+target/
+*.ll
+
+# Compiled example and benchmark binaries carry no extension.
+examples/**
+benchmarks/**
+!examples/**/
+!benchmarks/**/
+!**/*.ts
+!**/*.sh
+!benchmarks/NOTICE

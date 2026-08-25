@@ -1,0 +1,4 @@
+The .ts files in suite/ are copied verbatim from the Perry project's benchmark
+suite (github.com/PerryTS/perry, benchmarks/suite), MIT licensed. They are
+vendored unchanged so that a comparison against Perry runs on Perry's own
+benchmark definitions rather than on a transcription of them.

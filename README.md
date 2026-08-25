@@ -1,0 +1,228 @@
+# tsllvm
+
+An optimizing ahead-of-time compiler from a statically-typed TypeScript subset
+to native machine code. oxc parses and resolves symbols, a two-pass analyser
+types the program and picks machine representations, and LLVM does codegen.
+No VM, no JIT, no bytecode: the output is an ordinary Mach-O/ELF binary.
+
+```
+ foo.ts
+   |  oxc_parser + oxc_semantic     arena AST, scopes, symbol ids
+   v
+ AST + Scoping
+   |  infer.rs                      type check, representation fixpoint,
+   |                                bounds-check removal, escape analysis
+   v
+ Analysis (NodeId -> Ty, Repr)
+   |  lower.rs                      LLVM IR, TBAA metadata, no type logic
+   v
+ LLVM IR  ->  clang -O3  ->  object + runtime.c  ->  binary
+```
+
+That is the same shape as rustc (`Rust -> HIR -> MIR -> LLVM IR -> object`).
+"IR" is an intermediate *representation*, not an intermediate *machine*:
+nothing in it survives to runtime. The only thing linked in beside your code is
+a ~260 line C runtime for strings, arrays and printing, which occupies the
+position libc does for a C program.
+
+## Using it
+
+```
+cargo build --release
+alias tsllvm=./target/release/tsllvm
+
+tsllvm build app.ts -o app     # compile to a native executable
+tsllvm run   app.ts a b c      # compile and run, forwarding arguments
+tsllvm check app.ts            # type check only
+tsllvm emit  app.ts            # print the LLVM IR
+
+tsllvm app.ts                  # same as `build`
+tsllvm run wc.ts -- -o out.txt # `--` separates the program's own flags
+```
+
+Options: `--fast-math`, `--strict-f64`, `--unchecked-index`, `--show-repr`,
+`-O0..-O3`.
+
+```
+./test.sh              # differential test against node, in both repr modes
+./conformance.sh       # every example vs bun AND node AND `tsc --strict`
+./benchmarks/verify.sh # every benchmark byte-identical to the reference
+RUNS=7 ./benchmarks/run.sh
+```
+
+## Conformance
+
+The contract is that a program behaves the same here as it does in a JavaScript
+engine. `conformance.sh` enforces it: every example must produce byte-identical
+output under tsllvm, **bun and node**, and must also pass
+`tsc --strict --noUncheckedIndexedAccess` with no errors. A program this
+compiler accepts that `tsc` rejects is a bug, and so is the reverse.
+
+Index reads follow `noUncheckedIndexedAccess`: `a[i]` is `T | undefined`, and
+an out-of-range read yields `undefined` rather than trapping. Where the
+compiler can prove the index in range, the type stays `T`, so the ordinary
+`for (let i = 0; i < a.length; i++) a[i]` needs no annotation. That prover is
+more precise than `tsc`, which flags that loop. `--unchecked-index` selects
+TypeScript's default typing instead, where `a[i]` is `T` and an out-of-range
+read traps; the vendored benchmarks are written for that mode.
+
+## What the types buy
+
+[OPTIMIZATIONS.md](OPTIMIZATIONS.md) is the detailed version. In short:
+
+1. **Representation selection.** A demotion fixpoint decides, for every
+   `number`-typed variable, parameter, return and field, whether it lives as
+   `i64` or `double`. `fib` compiles to `define i64 @fib(i64)`.
+2. **Bounds-check elimination.** `for (let i = 0; i < a.length; i++) a[i]`
+   emits no check, so the loop vectorises.
+3. **Escape analysis.** A `const p = new Point(...)` used only for field access
+   gets an `alloca`; SROA then deletes it.
+4. **TBAA from nominal class types.** Array headers, array payloads, strings and
+   each class field get distinct alias nodes, so LICM can hoist a length and a
+   data pointer out of a loop that writes elements.
+5. **Top-level bindings that no function references** become `main` locals
+   rather than module globals, so accumulators stay in registers.
+6. **Rope strings** and a **bump allocator** in the runtime.
+
+## Benchmarks
+
+Perry's own benchmark suite, vendored unchanged in `benchmarks/suite`
+(MIT, see `benchmarks/NOTICE`), so the comparison runs on their definitions
+rather than a transcription. Apple silicon, macOS 26.6, `perry 0.5.1220`,
+`scriptc 0.0.35`, node 22.23, bun 1.x. Each cell is the median of 7 runs of the
+millisecond figure the benchmark prints itself. Lower is better.
+
+| benchmark | tsllvm | tsllvm `--fast-math` | perry | scriptc | node | bun |
+|---|---:|---:|---:|---:|---:|---:|
+| loop_overhead | **0** | 0 | 68 | 68 | 53 | 33 |
+| array_write | **1** | 1 | 1 | 57 | 6 | 4 |
+| array_read | **7** | 2 | 68 | 49 | 8 | 8 |
+| fibonacci | **254** | 255 | 256 | 770 | 625 | 425 |
+| math_intensive | 40 | 11 | 39 | 37 | 30 | **29** |
+| object_create | **0** | 0 | 4 | 2 | 4 | 4 |
+| string_concat | **0** | 1 | 2 | 87 | 4 | 1 |
+| method_calls | **0** | 0 | 2042 | 19 | 9 | 7 |
+| nested_loops | **14** | 2 | 121 | 73 | 20 | 25 |
+| prime_sieve | **2** | 2 | 484 | 48 | 6 | 7 |
+| binary_trees | **0** | 0 | 7 | 6 | 10 | 7 |
+| factorial | **22** | 26 | 1318 | 1273 | 74 | 77 |
+| closure | **0** | 0 | 38 | 39 | 39 | 36 |
+| mandelbrot | **17** | 16 | 20 | 18 | 20 | 21 |
+| matrix_multiply | **13** | 17 | 1679 | 115 | 34 | 31 |
+| loop_data_dependent | **200** | 112 | 1326 | n/a | 199 | 199 |
+
+Counting the default column only (no `--fast-math`), against each engine over
+the 16 timed benchmarks:
+
+| versus | wins | ties | losses |
+|---|---:|---:|---:|
+| perry | 14 | 1 | 1 |
+| scriptc | 14 | 0 | 1 (plus 1 it cannot compile) |
+| node | 14 | 1 | 1 |
+| bun | 14 | 1 | 1 |
+
+The single loss in every column is `math_intensive`, and `--fast-math` turns it
+into a 3x win. `scriptc` rejects `17_loop_data_dependent`.
+
+Binary size for `05_fibonacci.ts`: tsllvm 36 KB, scriptc 398 KB, perry 7.9 MB.
+
+Every one of the 17 programs compiles, and `./benchmarks/verify.sh` checks that
+all 17 produce byte-identical output to node, floating point included.
+
+### Reading the table honestly
+
+- **Zeros are real but they are not throughput.** On `loop_overhead`,
+  `object_create`, `string_concat`, `method_calls`, `binary_trees` and
+  `closure`, the optimizer proves the loop computes a closed form and emits the
+  answer directly. `examples/timing/fold_check.ts` checks this: the same program with 100x
+  the iterations still runs in 0 ms and still prints the right total, while node
+  takes 155 ms. That is a genuine consequence of AOT plus integer typing, and it
+  is also a statement about how fragile these microbenchmarks are.
+- **`math_intensive` is the one default-mode loss, and it is a loss to
+  everybody.** 40 ms against node's 30 and perry's 39. For reference the same
+  kernel in C at `clang -O3` measures 46 ms on this machine, so tsllvm is
+  already past the C baseline; V8 is doing something specific with the
+  reciprocal that neither AOT compiler matches. `--fast-math` gets it to 11 ms.
+- **`--fast-math` is opt-in** and changes the last ulp. The default column is
+  bit-identical to node everywhere except the documented 2^53 case.
+- Different hardware from Perry's published table, so their numbers and these
+  are not directly comparable. Everything here was measured in one session on
+  one idle machine, which is the comparison that means something.
+
+## Known divergences from TypeScript
+
+- Integers beyond 2^53 are exact rather than rounded, because they are held in
+  `i64`. `--strict-f64` disables representation selection entirely and
+  reproduces JS semantics. `examples/divergent/int_edge.ts` pins this, and
+  `test.sh` asserts both directions.
+- Out-of-range array reads trap instead of returning `undefined`. There is no
+  `undefined` in this subset. Writing one past the end extends the array, as in
+  JS; a larger gap is zero-filled rather than left as holes.
+- `.length` on a string counts UTF-8 bytes, not UTF-16 code units.
+- `Math.min`/`max` on non-integers use `llvm.minnum`/`maxnum`, which return the
+  non-NaN operand where JS returns NaN.
+- No temporal dead zone.
+- `+` will not coerce a number to a string unless one side is already a string,
+  which is stricter than `tsc`.
+
+## Where the wall is
+
+TypeScript is not a statically typed language that happens to run on a VM. It is
+a type *annotation* layer over JavaScript, and four properties of that make the
+general case impossible rather than merely hard.
+
+**1. The types are erased and unsound by design.** `as`, `any`, non-null `!`,
+and every `.d.ts` in `node_modules` are unchecked assertions. A compiler that
+lays out memory according to a `.d.ts` will segfault the first time the
+declaration lies. That is why this compiler rejects `any` outright rather than
+boxing it: boxing `any` means every value carries a tag, every field access
+becomes a dynamic lookup, and you have rebuilt an interpreter.
+
+**2. Structural typing has no canonical layout.** `{ x: number, y: number }` and
+`{ y: number, x: number }` are the same type to `tsc`, so a monomorphic field
+offset is not well-defined without whole-program analysis. Hence object literals
+are rejected and `class` is required: a nominal declaration pins an order. This
+is also what makes the escape analysis above tractable.
+
+**3. The dynamic semantics are load-bearing in real code.** Prototype mutation,
+getters and setters, `Proxy`, `eval`, `with`, `arguments`, and adding a property
+after construction all defeat static layout. Each has to be banned or handled by
+falling back to a hash-map object model, and the fallback is where the
+performance goes.
+
+**4. Closures and objects need a GC.** The largest remaining gap. A closure
+outliving its frame needs its captured environment heap-allocated, which needs
+escape analysis to do well, and the resulting graph needs collecting. The answer
+here is a bump allocator that never frees, which is honest for a prototype and
+useless for a long-running program. A real implementation picks a tracing GC
+(AssemblyScript, Static Hermes, every JS engine), reference counting with cycle
+detection, or a Rust-style ownership discipline that is no longer TypeScript.
+
+`tsllvm` rejects arrow functions and function values with a specific diagnostic
+rather than pretending. That boundary is the honest answer to "can you run
+TypeScript natively": you can run a subset that looks like TypeScript, and the
+size of that subset is set by how much runtime you are willing to ship.
+
+## Prior art
+
+- **Perry** (`PerryTS/perry`): SWC plus LLVM, a very large Rust codebase, native
+  UI toolkits, iOS and Android targets, threads, a GC. Vastly broader than this.
+  Their `benchmarks/` directory and `METHODOLOGY.md` are unusually honest about
+  what each number means and are worth reading.
+- **scriptc** (`vercel-labs/scriptc`): uses the real TypeScript compiler for
+  parsing and checking, emits LLVM IR, embeds quickjs-ng behind `--dynamic` for
+  the parts that cannot compile statically, and reports static coverage as a
+  first-class number. The hybrid is the pragmatic answer to problem 3 above.
+- **AssemblyScript**, **Porffor**, **Static Hermes**, **StaticTS/ArkTS**: four
+  more points on the same tradeoff curve.
+
+## Layout
+
+```
+src/ty.rs      Ty (the TypeScript type) and Repr (i64 or double)
+src/infer.rs   type check, representation fixpoint, BCE, escape analysis
+src/lower.rs   LLVM IR emission; contains no type inference
+src/main.rs    driver
+runtime/       strings (ropes), arrays, bump allocator, printing
+benchmarks/    Perry's suite, vendored; run.sh and verify.sh
+```

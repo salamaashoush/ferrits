@@ -1,0 +1,1721 @@
+// `_XOPEN_SOURCE` must precede every system header: on macOS it selects
+// which `ucontext_t` layout the declarations use.
+#define _XOPEN_SOURCE 700
+// Minimal runtime for the tsllvm subset: strings, arrays, console.log.
+// Nothing here is freed. A real implementation needs a GC; see README.
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <setjmp.h>
+#include <ucontext.h>
+#include <ctype.h>
+#include <locale.h>
+#include <wchar.h>
+#include <wctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// A string is either flat (`data` set) or an unflattened concatenation of
+// `left` and `right`. Building a string with `s = s + x` in a loop is O(n^2)
+// with flat strings because every step copies the whole prefix; a rope makes
+// each concatenation O(1) and pays the copy once, when the bytes are actually
+// needed. This is what V8's ConsString and JSC's rope strings do.
+typedef struct TsString {
+  int64_t len;  // bytes
+  const char *data;
+  struct TsString *left;
+  struct TsString *right;
+  // JavaScript indexes strings by UTF-16 code unit, not by byte. For ASCII
+  // the two coincide and `u16len == len`, which is the fast path every
+  // indexing operation checks first.
+  int64_t u16len;
+} TsString;
+
+static int utf8_adv(unsigned char c) {
+  return c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
+}
+
+static int64_t u16_len_of(const char *d, int64_t n) {
+  int64_t u = 0;
+  for (int64_t i = 0; i < n;) {
+    int adv = utf8_adv((unsigned char)d[i]);
+    u += adv == 4 ? 2 : 1;
+    i += adv;
+  }
+  return u;
+}
+
+typedef struct {
+  int64_t len;
+  int64_t cap;
+  int64_t elem_size;
+  char *data;
+} TsArray;
+
+void ts_oob(int64_t index, int64_t len) {
+  fprintf(stderr, "tsllvm: array index %lld out of range (length %lld)\n",
+          (long long)index, (long long)len);
+  exit(1);
+}
+
+static void *xalloc(size_t n) {
+  void *p = calloc(1, n ? n : 1);
+  if (!p) {
+    fputs("tsllvm: out of memory\n", stderr);
+    exit(1);
+  }
+  return p;
+}
+
+// Nothing is ever freed (there is no GC yet), so object allocation is a
+// pointer bump inside 1 MiB chunks rather than a malloc call. Escaping objects
+// and rope nodes both come from here.
+#define TS_CHUNK (1u << 20)
+static char *bump_ptr = NULL;
+static size_t bump_left = 0;
+
+static void *bump(size_t n) {
+  n = (n + 15) & ~(size_t)15;
+  if (n > bump_left) {
+    size_t chunk = n > TS_CHUNK ? n : TS_CHUNK;
+    bump_ptr = malloc(chunk);
+    if (!bump_ptr) {
+      fputs("tsllvm: out of memory\n", stderr);
+      exit(1);
+    }
+    bump_left = chunk;
+  }
+  void *p = bump_ptr;
+  bump_ptr += n;
+  bump_left -= n;
+  return p;
+}
+
+static void trap(const char *msg) {
+  fprintf(stderr, "tsllvm: %s\n", msg);
+  exit(1);
+}
+
+const char *ts_str_flatten(TsString *s);
+
+void *ts_alloc(int64_t size) {
+  void *p = bump((size_t)size);
+  memset(p, 0, (size_t)size);
+  return p;
+}
+
+// ---------------------------------------------------------------- strings
+
+static TsString *str_alloc(char *data, int64_t len) {
+  TsString *s = bump(sizeof(TsString));
+  s->len = len;
+  s->data = data;
+  s->left = NULL;
+  s->right = NULL;
+  s->u16len = u16_len_of(data, len);
+  return s;
+}
+
+/// Byte offset of a UTF-16 index. Landing inside a surrogate pair yields the
+/// start of that code point.
+static int64_t byte_at(const TsString *s, int64_t idx) {
+  const char *d = s->data;
+  if (s->u16len == s->len) return idx < 0 ? 0 : (idx > s->len ? s->len : idx);
+  int64_t u = 0;
+  for (int64_t i = 0; i < s->len;) {
+    if (u >= idx) return i;
+    int adv = utf8_adv((unsigned char)d[i]);
+    u += adv == 4 ? 2 : 1;
+    i += adv;
+  }
+  return s->len;
+}
+
+static int64_t u16_at(const TsString *s, int64_t byte) {
+  if (s->u16len == s->len) return byte;
+  return u16_len_of(s->data, byte);
+}
+
+int64_t ts_str_u16_len(TsString *s) {
+  ts_str_flatten(s);
+  return s->u16len;
+}
+
+// Copy a rope into `out` without recursing. `s = s + x` in a loop builds a
+// left-leaning tree whose depth is the iteration count, so the stack has to
+// grow rather than being capped.
+static void rope_copy(TsString *s, char **out) {
+  TsString *small[64];
+  TsString **stack = small;
+  int sp = 0, cap = 64;
+  for (;;) {
+    while (s->data == NULL) {
+      if (sp == cap) {
+        cap *= 2;
+        TsString **grown = malloc(sizeof(TsString *) * (size_t)cap);
+        if (!grown) trap("out of memory flattening a string");
+        memcpy(grown, stack, sizeof(TsString *) * (size_t)sp);
+        if (stack != small) free(stack);
+        stack = grown;
+      }
+      stack[sp++] = s->right;
+      s = s->left;
+    }
+    memcpy(*out, s->data, (size_t)s->len);
+    *out += s->len;
+    if (sp == 0) break;
+    s = stack[--sp];
+  }
+  if (stack != small) free(stack);
+}
+
+const char *ts_str_flatten(TsString *s) {
+  if (s->data) return s->data;
+  char *buf = bump((size_t)s->len + 1);
+  char *out = buf;
+  rope_copy(s, &out);
+  *out = 0;
+  s->data = buf;
+  s->left = NULL;
+  s->right = NULL;
+  return buf;
+}
+
+// Short results are flattened eagerly: a rope node costs more than the copy.
+#define TS_ROPE_MIN 32
+
+TsString *ts_str_concat(TsString *a, TsString *b) {
+  int64_t n = a->len + b->len;
+  if (n == a->len) return a;
+  if (n == b->len) return b;
+  if (n < TS_ROPE_MIN) {
+    char *buf = bump((size_t)n + 1);
+    memcpy(buf, ts_str_flatten(a), (size_t)a->len);
+    memcpy(buf + a->len, ts_str_flatten(b), (size_t)b->len);
+    buf[n] = 0;
+    return str_alloc(buf, n);
+  }
+  TsString *s = bump(sizeof(TsString));
+  s->len = n;
+  s->data = NULL;
+  s->left = a;
+  s->right = b;
+  s->u16len = a->u16len + b->u16len;
+  return s;
+}
+
+int32_t ts_str_eq(TsString *a, TsString *b) {
+  if (a->len != b->len) return 0;
+  return memcmp(ts_str_flatten(a), ts_str_flatten(b), (size_t)a->len) == 0;
+}
+
+// ECMAScript Number::toString(10), spec section "Number::toString".
+// Step 1 finds the shortest decimal that round-trips; steps 2+ apply the
+// spec's fixed-vs-exponential formatting rules, which %g does not match.
+TsString *ts_num_to_str(double x) {
+  char buf[64], out[64];
+  if (isnan(x)) return str_alloc(strcpy(xalloc(4), "NaN"), 3);
+  if (isinf(x)) {
+    const char *s = x > 0 ? "Infinity" : "-Infinity";
+    int64_t n = (int64_t)strlen(s);
+    return str_alloc(memcpy(xalloc((size_t)n + 1), s, (size_t)n + 1), n);
+  }
+  if (x == 0) return str_alloc(strcpy(xalloc(2), "0"), 1);
+
+  for (int prec = 0; prec <= 17; prec++) {
+    snprintf(buf, sizeof buf, "%.*e", prec, x);
+    if (strtod(buf, NULL) == x) break;
+  }
+
+  const char *p = buf;
+  int neg = 0;
+  if (*p == '-') { neg = 1; p++; }
+  char digits[32];
+  int k = 0;
+  for (; *p && *p != 'e'; p++)
+    if (*p != '.') digits[k++] = *p;
+  int n = atoi(p + 1) + 1;  // value == 0.digits * 10^n
+  while (k > 1 && digits[k - 1] == '0') k--;
+  digits[k] = 0;
+
+  char *o = out;
+  if (neg) *o++ = '-';
+  if (k <= n && n <= 21) {
+    memcpy(o, digits, (size_t)k);
+    o += k;
+    for (int i = 0; i < n - k; i++) *o++ = '0';
+  } else if (0 < n && n <= 21) {
+    memcpy(o, digits, (size_t)n);
+    o += n;
+    *o++ = '.';
+    memcpy(o, digits + n, (size_t)(k - n));
+    o += k - n;
+  } else if (-6 < n && n <= 0) {
+    *o++ = '0';
+    *o++ = '.';
+    for (int i = 0; i < -n; i++) *o++ = '0';
+    memcpy(o, digits, (size_t)k);
+    o += k;
+  } else {
+    *o++ = digits[0];
+    if (k > 1) {
+      *o++ = '.';
+      memcpy(o, digits + 1, (size_t)(k - 1));
+      o += k - 1;
+    }
+    o += snprintf(o, 12, "e%c%d", n - 1 >= 0 ? '+' : '-', abs(n - 1));
+  }
+  *o = 0;
+  int64_t len = o - out;
+  return str_alloc(memcpy(xalloc((size_t)len + 1), out, (size_t)len + 1), len);
+}
+
+// Integers skip the shortest-round-trip search entirely.
+TsString *ts_int_to_str(int64_t v) {
+  char buf[24];
+  int n = snprintf(buf, sizeof buf, "%lld", (long long)v);
+  return str_alloc(memcpy(xalloc((size_t)n + 1), buf, (size_t)n + 1), n);
+}
+
+TsString *ts_bool_to_str(int32_t b) {
+  const char *s = b ? "true" : "false";
+  int64_t n = (int64_t)strlen(s);
+  return str_alloc(memcpy(xalloc((size_t)n + 1), s, (size_t)n + 1), n);
+}
+
+// ----------------------------------------------------------------- arrays
+
+TsArray *ts_array_new(int64_t elem_size, int64_t len) {
+  TsArray *a = xalloc(sizeof(TsArray));
+  a->len = len;
+  a->cap = len < 8 ? 8 : len;
+  a->elem_size = elem_size;
+  a->data = xalloc((size_t)(a->cap * elem_size));
+  return a;
+}
+
+static void grow_to(TsArray *a, int64_t cap) {
+  int64_t n = a->cap ? a->cap : 8;
+  while (n < cap) n *= 2;
+  char *d = realloc(a->data, (size_t)(n * a->elem_size));
+  if (!d) trap("out of memory");
+  memset(d + a->cap * a->elem_size, 0, (size_t)((n - a->cap) * a->elem_size));
+  a->data = d;
+  a->cap = n;
+}
+
+// Called only on the slow path of a store: `index` is at or past `len`.
+// Assigning past the end of a JS array extends it; the gap is zero-filled
+// rather than left as holes, since this subset has no `undefined`.
+char *ts_array_ensure(TsArray *a, int64_t index) {
+  if (index < 0) ts_oob(index, a->len);
+  if (index >= a->cap) grow_to(a, index + 1);
+  if (index >= a->len) {
+    memset(a->data + a->len * a->elem_size, 0,
+           (size_t)((index + 1 - a->len) * a->elem_size));
+    a->len = index + 1;
+  }
+  return a->data;
+}
+
+void *ts_array_push_slot(TsArray *a) {
+  if (a->len == a->cap) grow_to(a, a->cap + 1);
+  return a->data + a->len++ * a->elem_size;
+}
+
+// --------------------------------------------------------------- exceptions
+//
+// There is no unwinder and there are no destructors, so `throw` is a
+// `longjmp` to the innermost active handler and the thrown value is parked in
+// a global. This is exactly what a C program would do.
+
+typedef struct Handler {
+  jmp_buf buf;
+  struct Handler *prev;
+} Handler;
+
+static Handler *ts_handlers = NULL;
+static void *ts_exc = NULL;
+
+void *ts_handler_push(void) {
+  Handler *h = xalloc(sizeof(Handler));
+  h->prev = ts_handlers;
+  ts_handlers = h;
+  return h->buf;
+}
+
+void ts_handler_pop(void) {
+  if (ts_handlers) ts_handlers = ts_handlers->prev;
+}
+
+void *ts_handlers_get(void) { return ts_handlers; }
+void ts_handlers_set(void *h) { ts_handlers = h; }
+
+void *ts_current_exc(void) { return ts_exc; }
+
+void ts_throw(void *exc) {
+  ts_exc = exc;
+  Handler *h = ts_handlers;
+  if (!h) {
+    TsString **msg = exc;  // Error's first field is its message
+    fputs("Uncaught Error", stderr);
+    if (exc && *msg) {
+      fputs(": ", stderr);
+      fwrite(ts_str_flatten(*msg), 1, (size_t)(*msg)->len, stderr);
+    }
+    fputc('\n', stderr);
+    exit(1);
+  }
+  ts_handlers = h->prev;
+  _longjmp(h->buf, 1);
+}
+
+// -------------------------------------------------------------------- time
+
+int64_t ts_now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+// ------------------------------------------------------------- console.log
+
+static int log_first = 1;
+static FILE *log_out = NULL;
+
+void ts_log_begin(void) {
+  log_first = 1;
+  log_out = stdout;
+}
+void ts_err_begin(void) {
+  log_first = 1;
+  log_out = stderr;
+}
+void ts_log_end(void) { fputc('\n', log_out ? log_out : stdout); }
+void ts_err_end(void) { ts_log_end(); }
+
+static void sep(void) {
+  if (!log_out) log_out = stdout;
+  if (!log_first) fputc(' ', log_out);
+  log_first = 0;
+}
+
+void ts_log_str(TsString *s) {
+  sep();
+  fwrite(ts_str_flatten(s), 1, (size_t)s->len, log_out);
+}
+
+void ts_log_num(double x) {
+  sep();
+  // `console.log(-0)` shows the sign; `String(-0)` does not. Both are JS.
+  if (x == 0 && signbit(x)) {
+    fputs("-0", log_out);
+    return;
+  }
+  TsString *s = ts_num_to_str(x);
+  fwrite(ts_str_flatten(s), 1, (size_t)s->len, log_out);
+}
+
+void ts_log_int(int64_t v) {
+  char buf[24];
+  int n = snprintf(buf, sizeof buf, "%lld", (long long)v);
+  sep();
+  fwrite(buf, 1, (size_t)n, log_out);
+}
+
+void ts_log_bool(int32_t b) {
+  sep();
+  fputs(b ? "true" : "false", log_out);
+}
+
+// ------------------------------------------------------- string methods
+//
+// Indices are UTF-8 byte offsets, not UTF-16 code units. The two agree for
+// ASCII, which is what the supported subset targets; see README.
+
+static int64_t clamp_index(double v, int64_t len) {
+  if (isnan(v)) return 0;
+  double t = trunc(v);
+  if (t < 0) {
+    t += (double)len;
+    if (t < 0) return 0;
+  }
+  if (t > (double)len) return len;
+  return (int64_t)t;
+}
+
+/// A substring shares the parent's buffer. `data[len]` is always readable
+/// (it is either the parent's next byte or its terminator), which is what
+/// `cstr` below relies on to decide whether a copy is needed.
+static TsString *str_sub(TsString *s, int64_t from, int64_t to) {
+  if (to < from) to = from;
+  const char *base = ts_str_flatten(s);
+  int64_t n = to - from;
+  TsString *v = bump(sizeof(TsString));
+  v->len = n;
+  v->data = base + from;
+  v->left = NULL;
+  v->right = NULL;
+  // An all-ASCII parent has all-ASCII slices, so the scan is skipped.
+  v->u16len = (s->u16len == s->len) ? n : u16_len_of(base + from, n);
+  return v;
+}
+
+/// A NUL-terminated view of the bytes, for the C library. Slices usually
+/// already end at a terminator or at a byte that happens to be zero; only the
+/// remaining cases copy.
+static const char *cstr(TsString *s) {
+  const char *d = ts_str_flatten(s);
+  if (d[s->len] == 0) return d;
+  char *buf = bump((size_t)s->len + 1);
+  memcpy(buf, d, (size_t)s->len);
+  buf[s->len] = 0;
+  return buf;
+}
+
+TsString *ts_str_slice(TsString *s, double a, double b, int32_t has_b) {
+  ts_str_flatten(s);
+  int64_t from = clamp_index(a, s->u16len);
+  int64_t to = has_b ? clamp_index(b, s->u16len) : s->u16len;
+  return str_sub(s, byte_at(s, from), byte_at(s, to));
+}
+
+TsString *ts_str_substring(TsString *s, double a, double b, int32_t has_b) {
+  ts_str_flatten(s);
+  int64_t from = clamp_index(a < 0 ? 0 : a, s->u16len);
+  int64_t to = has_b ? clamp_index(b < 0 ? 0 : b, s->u16len) : s->u16len;
+  if (from > to) {
+    int64_t t = from;
+    from = to;
+    to = t;
+  }
+  return str_sub(s, byte_at(s, from), byte_at(s, to));
+}
+
+/// Searching byte by byte with `memcmp` costs a call per position. Anchoring
+/// on the needle's first byte with `memchr` lets the C library use its vector
+/// path, which is most of the difference on multi-megabyte inputs.
+static int64_t find_sub(const char *h, int64_t hn, const char *n, int64_t nn, int64_t from) {
+  if (nn == 0) return from <= hn ? from : hn;
+  if (from < 0) from = 0;
+  while (from + nn <= hn) {
+    const char *hit = memchr(h + from, n[0], (size_t)(hn - from - nn + 1));
+    if (!hit) return -1;
+    int64_t i = hit - h;
+    if (nn == 1 || memcmp(h + i + 1, n + 1, (size_t)(nn - 1)) == 0) return i;
+    from = i + 1;
+  }
+  return -1;
+}
+
+double ts_str_index_of(TsString *s, TsString *n, double from) {
+  ts_str_flatten(s);
+  int64_t f = byte_at(s, clamp_index(from < 0 ? 0 : from, s->u16len));
+  int64_t at = find_sub(s->data, s->len, ts_str_flatten(n), n->len, f);
+  return at < 0 ? -1 : (double)u16_at(s, at);
+}
+
+double ts_str_last_index_of(TsString *s, TsString *n) {
+  const char *h = ts_str_flatten(s);
+  const char *nd = ts_str_flatten(n);
+  for (int64_t i = s->len - n->len; i >= 0; i--)
+    if (memcmp(h + i, nd, (size_t)n->len) == 0) return (double)u16_at(s, i);
+  return -1;
+}
+
+int32_t ts_str_starts_with(TsString *s, TsString *p) {
+  return s->len >= p->len && memcmp(ts_str_flatten(s), ts_str_flatten(p), (size_t)p->len) == 0;
+}
+
+int32_t ts_str_ends_with(TsString *s, TsString *p) {
+  return s->len >= p->len &&
+         memcmp(ts_str_flatten(s) + s->len - p->len, ts_str_flatten(p), (size_t)p->len) == 0;
+}
+
+int32_t ts_str_includes(TsString *s, TsString *n) {
+  return find_sub(ts_str_flatten(s), s->len, ts_str_flatten(n), n->len, 0) >= 0;
+}
+
+static uint32_t utf8_decode(const char *d, int adv) {
+  switch (adv) {
+    case 1: return (unsigned char)d[0];
+    case 2: return ((unsigned char)d[0] & 0x1F) << 6 | ((unsigned char)d[1] & 0x3F);
+    case 3:
+      return ((unsigned char)d[0] & 0x0F) << 12 | ((unsigned char)d[1] & 0x3F) << 6 |
+             ((unsigned char)d[2] & 0x3F);
+    default:
+      return ((unsigned char)d[0] & 0x07) << 18 | ((unsigned char)d[1] & 0x3F) << 12 |
+             ((unsigned char)d[2] & 0x3F) << 6 | ((unsigned char)d[3] & 0x3F);
+  }
+}
+
+static int utf8_encode(uint32_t cp, char *out) {
+  if (cp < 0x80) { out[0] = (char)cp; return 1; }
+  if (cp < 0x800) {
+    out[0] = (char)(0xC0 | (cp >> 6));
+    out[1] = (char)(0x80 | (cp & 0x3F));
+    return 2;
+  }
+  if (cp < 0x10000) {
+    out[0] = (char)(0xE0 | (cp >> 12));
+    out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[2] = (char)(0x80 | (cp & 0x3F));
+    return 3;
+  }
+  out[0] = (char)(0xF0 | (cp >> 18));
+  out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+  out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+  out[3] = (char)(0x80 | (cp & 0x3F));
+  return 4;
+}
+
+// Unicode SpecialCasing: the code points whose uppercase form is more than
+// one code point. `towupper` cannot express these because it maps one wide
+// character to one wide character, so they are handled from a table first.
+// The polytonic Greek iota-subscript block (U+1F80..U+1FFC) is not included;
+// see README.
+static const struct {
+  uint32_t cp;
+  uint32_t up[3];
+} special_upper[] = {
+    {0x00DF, {0x0053, 0x0053, 0}},        // sharp s
+    {0x0149, {0x02BC, 0x004E, 0}},
+    {0x01F0, {0x004A, 0x030C, 0}},
+    {0x0390, {0x0399, 0x0308, 0x0301}},
+    {0x03B0, {0x03A5, 0x0308, 0x0301}},
+    {0x0587, {0x0535, 0x0552, 0}},
+    {0x1E96, {0x0048, 0x0331, 0}},
+    {0x1E97, {0x0054, 0x0308, 0}},
+    {0x1E98, {0x0057, 0x030A, 0}},
+    {0x1E99, {0x0059, 0x030A, 0}},
+    {0x1E9A, {0x0041, 0x02BE, 0}},
+    {0x1F50, {0x03A5, 0x0313, 0}},
+    {0x1F52, {0x03A5, 0x0313, 0x0300}},
+    {0x1F54, {0x03A5, 0x0313, 0x0301}},
+    {0x1F56, {0x03A5, 0x0313, 0x0342}},
+    {0xFB00, {0x0046, 0x0046, 0}},
+    {0xFB01, {0x0046, 0x0049, 0}},
+    {0xFB02, {0x0046, 0x004C, 0}},
+    {0xFB03, {0x0046, 0x0046, 0x0049}},
+    {0xFB04, {0x0046, 0x0046, 0x004C}},
+    {0xFB05, {0x0053, 0x0054, 0}},
+    {0xFB06, {0x0053, 0x0054, 0}},
+    {0xFB13, {0x0544, 0x0546, 0}},
+    {0xFB14, {0x0544, 0x0535, 0}},
+    {0xFB15, {0x0544, 0x053B, 0}},
+    {0xFB16, {0x054E, 0x0546, 0}},
+    {0xFB17, {0x0544, 0x053D, 0}},
+};
+
+static const uint32_t *special_upper_of(uint32_t cp) {
+  for (size_t i = 0; i < sizeof special_upper / sizeof special_upper[0]; i++)
+    if (special_upper[i].cp == cp) return special_upper[i].up;
+  return NULL;
+}
+
+/// Case mapping goes through the C library's wide-character tables, so
+/// accented Latin, Greek and Cyrillic map the way JavaScript maps them rather
+/// than being left alone by a byte-wise `toupper`.
+static TsString *map_case(TsString *s, int up) {
+  const char *d = ts_str_flatten(s);
+  if (s->u16len == s->len) {  // ASCII fast path
+    char *buf = bump((size_t)s->len + 1);
+    for (int64_t i = 0; i < s->len; i++) {
+      unsigned char c = (unsigned char)d[i];
+      buf[i] = (char)(up ? toupper(c) : tolower(c));
+    }
+    buf[s->len] = 0;
+    return str_alloc(buf, s->len);
+  }
+  char *buf = bump((size_t)s->len * 4 + 8);
+  int64_t n = 0;
+  for (int64_t i = 0; i < s->len;) {
+    int adv = utf8_adv((unsigned char)d[i]);
+    uint32_t cp = utf8_decode(d + i, adv);
+    const uint32_t *sp = up ? special_upper_of(cp) : NULL;
+    if (sp) {
+      for (int k = 0; k < 3 && sp[k]; k++) n += utf8_encode(sp[k], buf + n);
+    } else {
+      wint_t m = up ? towupper((wint_t)cp) : towlower((wint_t)cp);
+      n += utf8_encode((uint32_t)m, buf + n);
+    }
+    i += adv;
+  }
+  buf[n] = 0;
+  return str_alloc(buf, n);
+}
+
+TsString *ts_str_upper(TsString *s) { return map_case(s, 1); }
+TsString *ts_str_lower(TsString *s) { return map_case(s, 0); }
+
+static int is_ws(unsigned char c) { return c == ' ' || (c >= 9 && c <= 13); }
+
+TsString *ts_str_trim(TsString *s, int32_t start, int32_t end) {
+  const char *d = ts_str_flatten(s);
+  int64_t a = 0, b = s->len;
+  if (start)
+    while (a < b && is_ws((unsigned char)d[a])) a++;
+  if (end)
+    while (b > a && is_ws((unsigned char)d[b - 1])) b--;
+  return str_sub(s, a, b);
+}
+
+TsString *ts_str_repeat(TsString *s, double n) {
+  int64_t k = (int64_t)trunc(n);
+  if (k < 0) trap("repeat count must not be negative");
+  int64_t total = s->len * k;
+  char *buf = bump((size_t)total + 1);
+  const char *d = ts_str_flatten(s);
+  for (int64_t i = 0; i < k; i++) memcpy(buf + i * s->len, d, (size_t)s->len);
+  buf[total] = 0;
+  return str_alloc(buf, total);
+}
+
+/// Pads to a target measured in UTF-16 code units, repeating whole code
+/// points from the pad string rather than raw bytes.
+TsString *ts_str_pad(TsString *s, double target, TsString *pad, int32_t at_start) {
+  ts_str_flatten(s);
+  ts_str_flatten(pad);
+  int64_t want = (int64_t)trunc(target);
+  if (want <= s->u16len || pad->len == 0) return s;
+  int64_t fill = want - s->u16len;
+  char *fillbuf = bump((size_t)(fill + 2) * 4);
+  int64_t fn = 0, produced = 0, pi = 0;
+  while (produced < fill) {
+    int adv = utf8_adv((unsigned char)pad->data[pi]);
+    int64_t units = adv == 4 ? 2 : 1;
+    if (produced + units > fill) break;
+    memcpy(fillbuf + fn, pad->data + pi, (size_t)adv);
+    fn += adv;
+    produced += units;
+    pi += adv;
+    if (pi >= pad->len) pi = 0;
+  }
+  int64_t total = s->len + fn;
+  char *buf = bump((size_t)total + 1);
+  if (at_start) {
+    memcpy(buf, fillbuf, (size_t)fn);
+    memcpy(buf + fn, s->data, (size_t)s->len);
+  } else {
+    memcpy(buf, s->data, (size_t)s->len);
+    memcpy(buf + s->len, fillbuf, (size_t)fn);
+  }
+  buf[total] = 0;
+  return str_alloc(buf, total);
+}
+
+/// Two passes: count the matches to size the result exactly, then fill it.
+/// Growing byte by byte made this quadratic on large inputs.
+TsString *ts_str_replace(TsString *s, TsString *from, TsString *to, int32_t all) {
+  const char *h = ts_str_flatten(s);
+  const char *f = ts_str_flatten(from);
+  const char *t = ts_str_flatten(to);
+  if (from->len == 0 || from->len > s->len) return s;
+
+  int64_t hits = 0;
+  for (int64_t i = 0; i + from->len <= s->len;) {
+    int64_t at = find_sub(h, s->len, f, from->len, i);
+    if (at < 0) break;
+    hits++;
+    i = at + from->len;
+    if (!all) break;
+  }
+  if (hits == 0) return s;
+
+  int64_t total = s->len + hits * (to->len - from->len);
+  char *buf = bump((size_t)total + 1);
+  int64_t n = 0, i = 0, left = hits;
+  while (i < s->len) {
+    int64_t at = left > 0 ? find_sub(h, s->len, f, from->len, i) : -1;
+    if (at < 0) {
+      memcpy(buf + n, h + i, (size_t)(s->len - i));
+      n += s->len - i;
+      break;
+    }
+    memcpy(buf + n, h + i, (size_t)(at - i));
+    n += at - i;
+    memcpy(buf + n, t, (size_t)to->len);
+    n += to->len;
+    i = at + from->len;
+    left--;
+  }
+  buf[n] = 0;
+  return str_alloc(buf, n);
+}
+
+/// The UTF-16 code unit at `i`, including the surrogate halves of an
+/// astral code point.
+double ts_str_char_code_at(TsString *s, double i) {
+  ts_str_flatten(s);
+  int64_t k = (int64_t)trunc(i);
+  if (k < 0 || k >= s->u16len) return NAN;
+  if (s->u16len == s->len) return (double)(unsigned char)s->data[k];
+  const char *d = s->data;
+  int64_t u = 0;
+  for (int64_t b = 0; b < s->len;) {
+    int adv = utf8_adv((unsigned char)d[b]);
+    int64_t units = adv == 4 ? 2 : 1;
+    if (k < u + units) {
+      uint32_t cp = 0;
+      switch (adv) {
+        case 1: cp = (unsigned char)d[b]; break;
+        case 2: cp = ((unsigned char)d[b] & 0x1F) << 6 | ((unsigned char)d[b + 1] & 0x3F); break;
+        case 3:
+          cp = ((unsigned char)d[b] & 0x0F) << 12 | ((unsigned char)d[b + 1] & 0x3F) << 6 |
+               ((unsigned char)d[b + 2] & 0x3F);
+          break;
+        default:
+          cp = ((unsigned char)d[b] & 0x07) << 18 | ((unsigned char)d[b + 1] & 0x3F) << 12 |
+               ((unsigned char)d[b + 2] & 0x3F) << 6 | ((unsigned char)d[b + 3] & 0x3F);
+          break;
+      }
+      if (units == 2) {
+        cp -= 0x10000;
+        return (double)(k == u ? 0xD800 + (cp >> 10) : 0xDC00 + (cp & 0x3FF));
+      }
+      return (double)cp;
+    }
+    u += units;
+    b += adv;
+  }
+  return NAN;
+}
+
+TsString *ts_str_char_at(TsString *s, double i) {
+  ts_str_flatten(s);
+  int64_t k = (int64_t)trunc(i);
+  if (k < 0 || k >= s->u16len) return str_alloc(bump(1), 0);
+  return str_sub(s, byte_at(s, k), byte_at(s, k + 1));
+}
+
+TsString *ts_str_from_char_code(double c) {
+  char *b = bump(2);
+  b[0] = (char)(int)c;
+  b[1] = 0;
+  return str_alloc(b, 1);
+}
+
+int32_t ts_str_cmp(TsString *a, TsString *b) {
+  int64_t n = a->len < b->len ? a->len : b->len;
+  int r = memcmp(ts_str_flatten(a), ts_str_flatten(b), (size_t)n);
+  if (r) return r < 0 ? -1 : 1;
+  return a->len == b->len ? 0 : (a->len < b->len ? -1 : 1);
+}
+
+double ts_str_to_num(TsString *s) {
+  const char *d = cstr(s);
+  char *end = NULL;
+  while (*d && is_ws((unsigned char)*d)) d++;
+  if (!*d) return 0;
+  double v = strtod(d, &end);
+  if (end == d) return NAN;
+  while (*end && is_ws((unsigned char)*end)) end++;
+  return *end ? NAN : v;
+}
+
+/// `parseInt` per ECMAScript: leading whitespace, optional sign, `0x` only
+/// when the radix is 16 or unspecified, and never an octal interpretation of
+/// a leading zero.
+double ts_parse_int(TsString *s, double radix) {
+  const char *d = cstr(s);
+  while (*d && is_ws((unsigned char)*d)) d++;
+  int sign = 1;
+  if (*d == '+' || *d == '-') {
+    if (*d == '-') sign = -1;
+    d++;
+  }
+  int base = isnan(radix) ? 0 : (int)radix;
+  if (base == 0 || base == 16) {
+    if (d[0] == '0' && (d[1] == 'x' || d[1] == 'X')) {
+      d += 2;
+      base = 16;
+    } else if (base == 0) {
+      base = 10;
+    }
+  }
+  if (base < 2 || base > 36) return NAN;
+  double acc = 0;
+  int any = 0;
+  for (; *d; d++) {
+    int c = (unsigned char)*d;
+    int digit;
+    if (c >= '0' && c <= '9') digit = c - '0';
+    else if (c >= 'a' && c <= 'z') digit = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'Z') digit = c - 'A' + 10;
+    else break;
+    if (digit >= base) break;
+    acc = acc * base + digit;
+    any = 1;
+  }
+  return any ? sign * acc : NAN;
+}
+
+double ts_parse_float(TsString *s) {
+  const char *d = cstr(s);
+  char *end = NULL;
+  double v = strtod(d, &end);
+  return end == d ? NAN : v;
+}
+
+// -------------------------------------------------------- array methods
+//
+// `kind` describes the element so one C implementation can serve every
+// element type: 0 = double, 1 = string, 2 = pointer, 3 = bool, 4 = i64.
+enum { K_F64 = 0, K_STR = 1, K_PTR = 2, K_BOOL = 3, K_I64 = 4 };
+
+TsString *ts_str_new_lit(const char *lit);
+
+static TsString *elem_to_str(const char *p, int32_t kind) {
+  switch (kind) {
+    case K_F64: return ts_num_to_str(*(const double *)p);
+    case K_STR: return *(TsString *const *)p;
+    case K_BOOL: return ts_bool_to_str(*(const int8_t *)p);
+    case K_I64: return ts_int_to_str(*(const int64_t *)p);
+    default: return ts_str_new_lit("[object]");
+  }
+}
+
+TsString *ts_str_new_lit(const char *lit) {
+  int64_t n = (int64_t)strlen(lit);
+  char *b = bump((size_t)n + 1);
+  memcpy(b, lit, (size_t)n + 1);
+  return str_alloc(b, n);
+}
+
+TsString *ts_array_join(TsArray *a, TsString *sep, int32_t kind) {
+  if (a->len == 0) return ts_str_new_lit("");
+  TsString *acc = elem_to_str(a->data, kind);
+  for (int64_t i = 1; i < a->len; i++) {
+    acc = ts_str_concat(acc, sep);
+    acc = ts_str_concat(acc, elem_to_str(a->data + i * a->elem_size, kind));
+  }
+  return acc;
+}
+
+TsArray *ts_array_slice(TsArray *a, double from, double to, int32_t has_to) {
+  int64_t f = clamp_index(from, a->len);
+  int64_t t = has_to ? clamp_index(to, a->len) : a->len;
+  if (t < f) t = f;
+  TsArray *r = ts_array_new(a->elem_size, t - f);
+  memcpy(r->data, a->data + f * a->elem_size, (size_t)((t - f) * a->elem_size));
+  return r;
+}
+
+TsArray *ts_array_concat(TsArray *a, TsArray *b) {
+  TsArray *r = ts_array_new(a->elem_size, a->len + b->len);
+  memcpy(r->data, a->data, (size_t)(a->len * a->elem_size));
+  memcpy(r->data + a->len * a->elem_size, b->data, (size_t)(b->len * b->elem_size));
+  return r;
+}
+
+void ts_array_reverse(TsArray *a) {
+  char tmp[16];
+  int64_t es = a->elem_size;
+  for (int64_t i = 0, j = a->len - 1; i < j; i++, j--) {
+    memcpy(tmp, a->data + i * es, (size_t)es);
+    memcpy(a->data + i * es, a->data + j * es, (size_t)es);
+    memcpy(a->data + j * es, tmp, (size_t)es);
+  }
+}
+
+void *ts_array_pop_slot(TsArray *a) {
+  if (a->len == 0) return a->data;  // caller checks the length first
+  a->len--;
+  return a->data + a->len * a->elem_size;
+}
+
+void *ts_array_shift_slot(TsArray *a) {
+  if (a->len == 0) return a->data;
+  static char held[16];
+  memcpy(held, a->data, (size_t)a->elem_size);
+  memmove(a->data, a->data + a->elem_size, (size_t)((a->len - 1) * a->elem_size));
+  a->len--;
+  return held;
+}
+
+void *ts_array_unshift_slot(TsArray *a) {
+  ts_array_push_slot(a);  // grow by one
+  memmove(a->data + a->elem_size, a->data, (size_t)((a->len - 1) * a->elem_size));
+  return a->data;
+}
+
+typedef struct {
+  void *code;
+  void *env;
+} TsClosureRef;
+
+static int32_t sort_kind;
+static TsClosureRef sort_cmp;
+
+// `Array.prototype.sort` with no comparator compares the *string* forms of
+// the elements. That surprises people with numbers ([1,10,2]), but matching
+// it is the whole point.
+static int cmp_default(const void *x, const void *y) {
+  switch (sort_kind) {
+    case K_F64:
+      return ts_str_cmp(ts_num_to_str(*(const double *)x), ts_num_to_str(*(const double *)y));
+    case K_I64:
+      return ts_str_cmp(ts_int_to_str(*(const int64_t *)x), ts_int_to_str(*(const int64_t *)y));
+    case K_BOOL:
+      return ts_str_cmp(ts_bool_to_str(*(const int8_t *)x), ts_bool_to_str(*(const int8_t *)y));
+    case K_STR:
+      return ts_str_cmp(*(TsString *const *)x, *(TsString *const *)y);
+    default:
+      return 0;
+  }
+}
+
+static int cmp_closure(const void *x, const void *y) {
+  double r;
+  if (sort_kind == K_F64) {
+    double (*f)(void *, double, double) = (double (*)(void *, double, double))sort_cmp.code;
+    r = f(sort_cmp.env, *(const double *)x, *(const double *)y);
+  } else {
+    double (*f)(void *, void *, void *) = (double (*)(void *, void *, void *))sort_cmp.code;
+    r = f(sort_cmp.env, *(void *const *)x, *(void *const *)y);
+  }
+  return r < 0 ? -1 : (r > 0 ? 1 : 0);
+}
+
+void ts_array_sort(TsArray *a, void *closure, int32_t kind) {
+  sort_kind = kind;
+  if (closure) {
+    sort_cmp = *(TsClosureRef *)closure;
+    qsort(a->data, (size_t)a->len, (size_t)a->elem_size, cmp_closure);
+  } else {
+    qsort(a->data, (size_t)a->len, (size_t)a->elem_size, cmp_default);
+  }
+}
+
+// ------------------------------------------------------------ Map / Set
+//
+// Open addressing over an index table, with the entries themselves kept in a
+// dense insertion-ordered array. JavaScript guarantees iteration order, and a
+// dense entry array also makes `keys`/`values`/`for...of` a linear scan.
+
+typedef struct {
+  double kn;
+  TsString *ks;
+  uint64_t val;
+  uint32_t hash;
+  int32_t live;
+} MapEntry;
+
+typedef struct {
+  int32_t key_is_string;
+  int64_t len;       // live entries
+  int64_t used;      // entries array occupancy, including tombstones
+  int64_t cap;
+  MapEntry *entries;
+  int64_t *index;    // open-addressed: entry index + 1, or 0 for empty
+  int64_t index_cap;
+} TsMap;
+
+static uint32_t hash_bytes(const char *p, int64_t n) {
+  uint32_t h = 2166136261u;
+  for (int64_t i = 0; i < n; i++) {
+    h ^= (unsigned char)p[i];
+    h *= 16777619u;
+  }
+  return h ? h : 1;
+}
+
+static uint32_t map_hash(TsMap *m, double kn, TsString *ks) {
+  if (m->key_is_string) return hash_bytes(ts_str_flatten(ks), ks->len);
+  double d = kn == 0 ? 0 : kn;  // -0 and 0 are the same key
+  uint64_t bits;
+  memcpy(&bits, &d, 8);
+  uint32_t h = (uint32_t)(bits ^ (bits >> 32));
+  return h ? h : 1;
+}
+
+static int map_eq(TsMap *m, MapEntry *e, double kn, TsString *ks) {
+  if (m->key_is_string) return ts_str_eq(e->ks, ks);
+  return e->kn == kn || (isnan(e->kn) && isnan(kn));
+}
+
+TsMap *ts_map_new(int32_t key_is_string) {
+  TsMap *m = xalloc(sizeof(TsMap));
+  m->key_is_string = key_is_string;
+  m->cap = 8;
+  m->entries = xalloc(sizeof(MapEntry) * (size_t)m->cap);
+  m->index_cap = 16;
+  m->index = xalloc(sizeof(int64_t) * (size_t)m->index_cap);
+  return m;
+}
+
+static void map_reindex(TsMap *m, int64_t new_cap) {
+  free(m->index);
+  m->index_cap = new_cap;
+  m->index = xalloc(sizeof(int64_t) * (size_t)new_cap);
+  for (int64_t i = 0; i < m->used; i++) {
+    if (!m->entries[i].live) continue;
+    uint64_t slot = m->entries[i].hash & (uint64_t)(new_cap - 1);
+    while (m->index[slot]) slot = (slot + 1) & (uint64_t)(new_cap - 1);
+    m->index[slot] = i + 1;
+  }
+}
+
+static void map_compact(TsMap *m) {
+  int64_t w = 0;
+  for (int64_t i = 0; i < m->used; i++)
+    if (m->entries[i].live) m->entries[w++] = m->entries[i];
+  m->used = w;
+}
+
+uint64_t *ts_map_slot(TsMap *m, double kn, TsString *ks) {
+  uint32_t h = map_hash(m, kn, ks);
+  uint64_t slot = h & (uint64_t)(m->index_cap - 1);
+  while (m->index[slot]) {
+    MapEntry *e = &m->entries[m->index[slot] - 1];
+    if (e->live && e->hash == h && map_eq(m, e, kn, ks)) return &e->val;
+    slot = (slot + 1) & (uint64_t)(m->index_cap - 1);
+  }
+  return NULL;
+}
+
+uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
+  uint64_t *found = ts_map_slot(m, kn, ks);
+  if (found) return found;
+  if (m->used == m->cap) {
+    map_compact(m);
+    if (m->used * 2 > m->cap) {
+      m->cap *= 2;
+      m->entries = realloc(m->entries, sizeof(MapEntry) * (size_t)m->cap);
+      if (!m->entries) trap("out of memory");
+    }
+    map_reindex(m, m->index_cap);
+  }
+  if ((m->len + 1) * 4 > m->index_cap * 3) map_reindex(m, m->index_cap * 2);
+  uint32_t h = map_hash(m, kn, ks);
+  MapEntry *e = &m->entries[m->used];
+  e->kn = kn;
+  e->ks = ks;
+  e->val = 0;
+  e->hash = h;
+  e->live = 1;
+  uint64_t slot = h & (uint64_t)(m->index_cap - 1);
+  while (m->index[slot]) slot = (slot + 1) & (uint64_t)(m->index_cap - 1);
+  m->index[slot] = m->used + 1;
+  m->used++;
+  m->len++;
+  return &e->val;
+}
+
+int32_t ts_map_delete(TsMap *m, double kn, TsString *ks) {
+  uint32_t h = map_hash(m, kn, ks);
+  uint64_t slot = h & (uint64_t)(m->index_cap - 1);
+  while (m->index[slot]) {
+    MapEntry *e = &m->entries[m->index[slot] - 1];
+    if (e->live && e->hash == h && map_eq(m, e, kn, ks)) {
+      e->live = 0;
+      m->index[slot] = 0;
+      m->len--;
+      map_reindex(m, m->index_cap);
+      return 1;
+    }
+    slot = (slot + 1) & (uint64_t)(m->index_cap - 1);
+  }
+  return 0;
+}
+
+void ts_map_clear(TsMap *m) {
+  m->len = 0;
+  m->used = 0;
+  memset(m->index, 0, sizeof(int64_t) * (size_t)m->index_cap);
+}
+
+double ts_map_size(TsMap *m) { return (double)m->len; }
+
+/// Dense snapshot of the live entries, so iteration is a plain array walk.
+TsArray *ts_map_keys(TsMap *m) {
+  TsArray *a = ts_array_new(8, 0);
+  for (int64_t i = 0; i < m->used; i++) {
+    if (!m->entries[i].live) continue;
+    void *slot = ts_array_push_slot(a);
+    if (m->key_is_string) memcpy(slot, &m->entries[i].ks, 8);
+    else memcpy(slot, &m->entries[i].kn, 8);
+  }
+  return a;
+}
+
+TsArray *ts_map_values(TsMap *m) {
+  TsArray *a = ts_array_new(8, 0);
+  for (int64_t i = 0; i < m->used; i++) {
+    if (!m->entries[i].live) continue;
+    memcpy(ts_array_push_slot(a), &m->entries[i].val, 8);
+  }
+  return a;
+}
+
+TsArray *ts_str_chars(TsString *s);
+TsArray *ts_str_units(TsString *s);
+
+TsArray *ts_str_split(TsString *s, TsString *sep) {
+  TsArray *out = ts_array_new(8, 0);
+  const char *d = ts_str_flatten(s);
+  if (sep->len == 0) return ts_str_units(s);
+  const char *sd = ts_str_flatten(sep);
+  int64_t start = 0;
+  for (int64_t i = 0; i + sep->len <= s->len;) {
+    int64_t at = find_sub(d, s->len, sd, sep->len, i);
+    if (at < 0) break;
+    TsString *piece = str_sub(s, start, at);
+    memcpy(ts_array_push_slot(out), &piece, 8);
+    i = at + sep->len;
+    start = i;
+  }
+  TsString *last = str_sub(s, start, s->len);
+  memcpy(ts_array_push_slot(out), &last, 8);
+  return out;
+}
+
+TsString *ts_num_to_fixed(double v, double digits) {
+  char buf[64];
+  int d = (int)digits;
+  if (d < 0 || d > 100) trap("toFixed digits out of range");
+  if (isnan(v)) return ts_str_new_lit("NaN");
+  if (isinf(v)) return ts_str_new_lit(v > 0 ? "Infinity" : "-Infinity");
+  // ECMAScript rounds ties away from zero; printf rounds ties to even.
+  // Nudge the value onto the correct side of the tie when it sits exactly
+  // halfway at the requested precision.
+  double scale = pow(10, d);
+  double scaled = v * scale;
+  if (fabs(scaled) < 1e15 && fabs(scaled - trunc(scaled)) == 0.5) {
+    scaled = scaled > 0 ? trunc(scaled) + 1 : trunc(scaled) - 1;
+    v = scaled / scale;
+  }
+  int n = snprintf(buf, sizeof buf, "%.*f", d, v);
+  char *b = bump((size_t)n + 1);
+  memcpy(b, buf, (size_t)n + 1);
+  return str_alloc(b, n);
+}
+
+// ------------------------------------------------------------ node surface
+
+static TsArray *argv_cache = NULL;
+static TsMap *env_cache = NULL;
+extern char **environ;
+
+void ts_init_argv(int argc, char **argv) {
+  setlocale(LC_ALL, "");
+  argv_cache = ts_array_new(8, 0);
+  // process.argv[0] is the executable and [1] is the script; a compiled
+  // binary has no script, so the executable is repeated to keep the familiar
+  // "user arguments start at index 2" shape.
+  for (int i = 0; i < argc + 1; i++) {
+    TsString *s = ts_str_new_lit(i == 0 ? argv[0] : argv[i - 1]);
+    memcpy(ts_array_push_slot(argv_cache), &s, 8);
+  }
+}
+
+TsArray *ts_argv(void) {
+  if (!argv_cache) argv_cache = ts_array_new(8, 0);
+  return argv_cache;
+}
+
+TsMap *ts_env(void) {
+  if (env_cache) return env_cache;
+  env_cache = ts_map_new(1);
+  for (char **e = environ; e && *e; e++) {
+    const char *eq = strchr(*e, '=');
+    if (!eq) continue;
+    int64_t kn = eq - *e;
+    char *kb = bump((size_t)kn + 1);
+    memcpy(kb, *e, (size_t)kn);
+    kb[kn] = 0;
+    TsString *k = str_alloc(kb, kn);
+    TsString *v = ts_str_new_lit(eq + 1);
+    uint64_t *slot = ts_map_insert(env_cache, 0, k);
+    memcpy(slot, &v, 8);
+  }
+  return env_cache;
+}
+
+void ts_exit(double code) { exit((int)code); }
+
+TsString *ts_cwd(void) {
+  char buf[4096];
+  if (!getcwd(buf, sizeof buf)) return ts_str_new_lit("");
+  return ts_str_new_lit(buf);
+}
+
+// Errors surface as a thrown `Error`, so `try`/`catch` works on IO.
+static void throw_errno(const char *what, TsString *path) {
+  char buf[1024];
+  snprintf(buf, sizeof buf, "%s '%.*s': %s", what, (int)path->len,
+           ts_str_flatten(path), strerror(errno));
+  TsString **err = bump(sizeof(TsString *));
+  *err = ts_str_new_lit(buf);
+  ts_throw(err);
+}
+
+TsString *ts_read_file(TsString *path) {
+  FILE *f = fopen(cstr(path), "rb");
+  if (!f) throw_errno("ENOENT: cannot open", path);
+  fseek(f, 0, SEEK_END);
+  long n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  char *buf = bump((size_t)n + 1);
+  size_t got = fread(buf, 1, (size_t)n, f);
+  fclose(f);
+  buf[got] = 0;
+  return str_alloc(buf, (int64_t)got);
+}
+
+void ts_write_file(TsString *path, TsString *data, int32_t append) {
+  FILE *f = fopen(cstr(path), append ? "ab" : "wb");
+  if (!f) throw_errno("EACCES: cannot write", path);
+  fwrite(ts_str_flatten(data), 1, (size_t)data->len, f);
+  fclose(f);
+}
+
+int32_t ts_exists(TsString *path) { return access(cstr(path), F_OK) == 0; }
+
+TsArray *ts_readdir(TsString *path) {
+  DIR *d = opendir(cstr(path));
+  if (!d) throw_errno("ENOENT: cannot read directory", path);
+  TsArray *out = ts_array_new(8, 0);
+  struct dirent *e;
+  while ((e = readdir(d))) {
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    TsString *s = ts_str_new_lit(e->d_name);
+    memcpy(ts_array_push_slot(out), &s, 8);
+  }
+  closedir(d);
+  return out;
+}
+
+void ts_mkdir(TsString *path, int32_t recursive) {
+  const char *p = cstr(path);
+  if (!recursive) {
+    if (mkdir(p, 0777) && errno != EEXIST) throw_errno("EACCES: cannot mkdir", path);
+    return;
+  }
+  char buf[4096];
+  snprintf(buf, sizeof buf, "%s", p);
+  for (char *c = buf + 1; *c; c++) {
+    if (*c != '/') continue;
+    *c = 0;
+    mkdir(buf, 0777);
+    *c = '/';
+  }
+  if (mkdir(buf, 0777) && errno != EEXIST) throw_errno("EACCES: cannot mkdir", path);
+}
+
+void ts_unlink(TsString *path) {
+  if (remove(cstr(path))) throw_errno("ENOENT: cannot remove", path);
+}
+
+TsString *ts_path_join(TsArray *parts) {
+  char buf[4096];
+  size_t n = 0;
+  for (int64_t i = 0; i < parts->len; i++) {
+    TsString *p = *(TsString **)(parts->data + i * 8);
+    if (p->len == 0) continue;
+    const char *d = ts_str_flatten(p);
+    int64_t len = p->len;
+    if (n && d[0] == '/') { d++; len--; }
+    if (n && buf[n - 1] != '/') buf[n++] = '/';
+    while (len && d[len - 1] == '/') len--;
+    if (n + (size_t)len >= sizeof buf) trap("path too long");
+    memcpy(buf + n, d, (size_t)len);
+    n += (size_t)len;
+  }
+  buf[n] = 0;
+  char *out = bump(n + 1);
+  memcpy(out, buf, n + 1);
+  return str_alloc(out, (int64_t)n);
+}
+
+TsString *ts_basename(TsString *p) {
+  const char *d = cstr(p);
+  const char *slash = strrchr(d, '/');
+  return ts_str_new_lit(slash ? slash + 1 : d);
+}
+
+TsString *ts_dirname(TsString *p) {
+  const char *d = cstr(p);
+  const char *slash = strrchr(d, '/');
+  if (!slash) return ts_str_new_lit(".");
+  if (slash == d) return ts_str_new_lit("/");
+  char *b = bump((size_t)(slash - d) + 1);
+  memcpy(b, d, (size_t)(slash - d));
+  b[slash - d] = 0;
+  return str_alloc(b, slash - d);
+}
+
+TsString *ts_extname(TsString *p) {
+  TsString *base = ts_basename(p);
+  const char *d = cstr(base);
+  const char *dot = strrchr(d, '.');
+  if (!dot || dot == d) return ts_str_new_lit("");
+  return ts_str_new_lit(dot);
+}
+
+TsString *ts_platform(void) {
+#if defined(__APPLE__)
+  return ts_str_new_lit("darwin");
+#elif defined(_WIN32)
+  return ts_str_new_lit("win32");
+#else
+  return ts_str_new_lit("linux");
+#endif
+}
+
+
+// ---------------------------------------------------------- async runtime
+//
+// Async functions run as stackful coroutines. `await` parks the current task
+// on a promise and switches back to the scheduler, so ordinary control flow
+// (loops, try/catch, early return) works inside an async function with no
+// transformation of the source at all. The cost is one stack per suspended
+// task; stacks are pooled and returned when the task finishes.
+
+#define TS_STACK_SIZE (128 * 1024)
+
+typedef struct TsTask TsTask;
+
+typedef struct TsPromise {
+  int32_t state;  // 0 pending, 1 fulfilled, 2 rejected
+  uint64_t value;
+  void *error;
+  TsTask **waiters;
+  int32_t nwaiters, wcap;
+} TsPromise;
+
+struct TsTask {
+  ucontext_t ctx;
+  char *stack;
+  void (*entry)(void *);
+  void *arg;
+  TsPromise *promise;
+  void *handlers;  // this task's exception handler chain
+  int32_t done;
+  TsTask *next;
+};
+
+static ucontext_t sched_ctx;
+static TsTask *cur_task = NULL;
+static TsTask *ready_head = NULL, *ready_tail = NULL;
+static char *stack_pool[32];
+static int stack_pool_n = 0;
+static int64_t live_tasks = 0;
+
+typedef struct Timer {
+  double due_ms;
+  TsPromise *promise;
+  struct Timer *next;
+} Timer;
+
+static Timer *timers = NULL;
+
+static double now_ms_f(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
+
+TsPromise *ts_promise_new(void) {
+  TsPromise *p = xalloc(sizeof(TsPromise));
+  return p;
+}
+
+static void ready_push(TsTask *t) {
+  t->next = NULL;
+  if (ready_tail) ready_tail->next = t;
+  else ready_head = t;
+  ready_tail = t;
+}
+
+static void settle(TsPromise *p, int32_t state, uint64_t v, void *err) {
+  if (p->state) return;
+  p->state = state;
+  p->value = v;
+  p->error = err;
+  for (int32_t i = 0; i < p->nwaiters; i++) ready_push(p->waiters[i]);
+  p->nwaiters = 0;
+}
+
+void ts_promise_resolve(TsPromise *p, uint64_t v) { settle(p, 1, v, NULL); }
+void ts_promise_reject(TsPromise *p, void *err) { settle(p, 2, 0, err); }
+
+TsPromise *ts_promise_resolved(uint64_t v) {
+  TsPromise *p = ts_promise_new();
+  settle(p, 1, v, NULL);
+  return p;
+}
+
+// Every task runs under a root handler, so an uncaught `throw` inside an
+// async function becomes a rejected promise rather than killing the process.
+static void task_trampoline(void) {
+  TsTask *t = cur_task;
+  void *jb = ts_handler_push();
+  if (_setjmp(jb) == 0) {
+    t->entry(t->arg);
+    ts_handler_pop();
+    if (t->promise && !t->promise->state) ts_promise_resolve(t->promise, 0);
+  } else if (t->promise) {
+    ts_promise_reject(t->promise, ts_current_exc());
+  }
+  t->done = 1;
+  swapcontext(&t->ctx, &sched_ctx);
+}
+
+TsPromise *ts_spawn(void (*entry)(void *), void *arg) {
+  TsTask *t = xalloc(sizeof(TsTask));
+  t->stack = stack_pool_n ? stack_pool[--stack_pool_n] : malloc(TS_STACK_SIZE);
+  if (!t->stack) trap("out of memory for a task stack");
+  t->entry = entry;
+  t->arg = arg;
+  t->promise = ts_promise_new();
+  getcontext(&t->ctx);
+  t->ctx.uc_stack.ss_sp = t->stack;
+  t->ctx.uc_stack.ss_size = TS_STACK_SIZE;
+  t->ctx.uc_link = &sched_ctx;
+  makecontext(&t->ctx, task_trampoline, 0);
+  live_tasks++;
+  ready_push(t);
+  return t->promise;
+}
+
+TsPromise *ts_task_promise(void) { return cur_task ? cur_task->promise : NULL; }
+
+void ts_task_resolve(uint64_t v) {
+  if (cur_task && cur_task->promise) ts_promise_resolve(cur_task->promise, v);
+}
+
+static void resume(TsTask *t) {
+  TsTask *prev = cur_task;
+  void *saved = ts_handlers_get();
+  cur_task = t;
+  ts_handlers_set(t->handlers);
+  swapcontext(&sched_ctx, &t->ctx);
+  t->handlers = ts_handlers_get();
+  cur_task = prev;
+  ts_handlers_set(saved);
+  if (t->done && t->stack) {
+    if (stack_pool_n < 32) stack_pool[stack_pool_n++] = t->stack;
+    else free(t->stack);
+    t->stack = NULL;
+    live_tasks--;
+  }
+}
+
+static void wait_on(TsPromise *p, TsTask *t) {
+  if (p->nwaiters == p->wcap) {
+    p->wcap = p->wcap ? p->wcap * 2 : 2;
+    p->waiters = realloc(p->waiters, sizeof(TsTask *) * (size_t)p->wcap);
+    if (!p->waiters) trap("out of memory");
+  }
+  p->waiters[p->nwaiters++] = t;
+}
+
+static void pump_once(int block);
+
+uint64_t ts_await(TsPromise *p) {
+  if (!cur_task) {
+    // Top-level await: there is no coroutine to park, so drive the loop.
+    while (!p->state) pump_once(1);
+  } else {
+    while (!p->state) {
+      wait_on(p, cur_task);
+      cur_task->handlers = ts_handlers_get();
+      swapcontext(&cur_task->ctx, &sched_ctx);
+    }
+  }
+  if (p->state == 2) ts_throw(p->error);
+  return p->value;
+}
+
+static void fire_timers(void) {
+  double now = now_ms_f();
+  Timer **pp = &timers;
+  while (*pp) {
+    if ((*pp)->due_ms <= now) {
+      Timer *t = *pp;
+      *pp = t->next;
+      ts_promise_resolve(t->promise, 0);
+    } else {
+      pp = &(*pp)->next;
+    }
+  }
+}
+
+static void pump_once(int block) {
+  fire_timers();
+  if (ready_head) {
+    TsTask *t = ready_head;
+    ready_head = t->next;
+    if (!ready_head) ready_tail = NULL;
+    resume(t);
+    return;
+  }
+  if (!timers) return;
+  double earliest = timers->due_ms;
+  for (Timer *t = timers; t; t = t->next)
+    if (t->due_ms < earliest) earliest = t->due_ms;
+  double wait = earliest - now_ms_f();
+  if (block && wait > 0) {
+    struct timespec ts = {(time_t)(wait / 1000), (long)((wait - floor(wait / 1000) * 1000) * 1e6)};
+    ts.tv_sec = (time_t)(wait / 1000.0);
+    ts.tv_nsec = (long)((wait - (double)ts.tv_sec * 1000.0) * 1e6);
+    nanosleep(&ts, NULL);
+  }
+  fire_timers();
+}
+
+void ts_run_loop(void) {
+  while (ready_head || timers) pump_once(1);
+}
+
+TsPromise *ts_timer(double ms) {
+  Timer *t = xalloc(sizeof(Timer));
+  t->due_ms = now_ms_f() + (ms < 0 ? 0 : ms);
+  t->promise = ts_promise_new();
+  t->next = timers;
+  timers = t;
+  return t->promise;
+}
+
+/// `Promise.all`: resolves once every input has, preserving order.
+TsPromise *ts_promise_all(TsArray *ps) {
+  TsArray *out = ts_array_new(8, ps->len);
+  for (int64_t i = 0; i < ps->len; i++) {
+    TsPromise *p = *(TsPromise **)(ps->data + i * 8);
+    uint64_t v = ts_await(p);
+    memcpy(out->data + i * 8, &v, 8);
+  }
+  uint64_t bits;
+  memcpy(&bits, &out, 8);
+  return ts_promise_resolved(bits);
+}
+
+// Closures handed to a promise executor: the environment is the promise.
+void ts_resolve_f64(void *env, double v) {
+  uint64_t bits;
+  memcpy(&bits, &v, 8);
+  ts_promise_resolve((TsPromise *)env, bits);
+}
+void ts_resolve_ptr(void *env, void *v) {
+  uint64_t bits;
+  memcpy(&bits, &v, 8);
+  ts_promise_resolve((TsPromise *)env, bits);
+}
+void ts_resolve_void(void *env) { ts_promise_resolve((TsPromise *)env, 0); }
+
+typedef struct {
+  TsClosureRef cb;
+  double ms;
+} TimeoutArg;
+
+static void timeout_entry(void *arg) {
+  TimeoutArg *t = arg;
+  ts_await(ts_timer(t->ms));
+  void (*f)(void *) = (void (*)(void *))t->cb.code;
+  f(t->cb.env);
+}
+
+void ts_set_timeout(void *closure, double ms) {
+  TimeoutArg *a = bump(sizeof(TimeoutArg));
+  a->cb = *(TsClosureRef *)closure;
+  a->ms = ms;
+  ts_spawn(timeout_entry, a);
+}
+
+// ---------------------------------------------------------------- iterators
+//
+// Backed by the dense entry snapshot the collections already build. Iterators
+// are single-pass, so consuming one advances its cursor permanently.
+
+typedef struct {
+  TsArray *items;
+  int64_t pos;
+} TsIter;
+
+TsIter *ts_iter_new(TsArray *a) {
+  TsIter *it = bump(sizeof(TsIter));
+  it->items = a;
+  it->pos = 0;
+  return it;
+}
+
+/// The elements not yet consumed, as an array; the iterator is left exhausted.
+TsArray *ts_iter_rest(TsIter *it) {
+  TsArray *a = it->items;
+  int64_t n = a->len - it->pos;
+  if (n < 0) n = 0;
+  TsArray *out = ts_array_new(a->elem_size, n);
+  memcpy(out->data, a->data + it->pos * a->elem_size, (size_t)(n * a->elem_size));
+  it->pos = a->len;
+  return out;
+}
+
+void *ts_iter_next_slot(TsIter *it) {
+  if (it->pos >= it->items->len) return NULL;
+  return it->items->data + it->pos++ * it->items->elem_size;
+}
+
+/// Replaces `dst`'s contents with `src`'s, used when building an array
+/// literal that contains a spread.
+void ts_array_adopt(TsArray *dst, TsArray *src) {
+  dst->len = src->len;
+  dst->cap = src->cap;
+  dst->elem_size = src->elem_size;
+  dst->data = src->data;
+}
+
+/// One entry per UTF-16 code unit, which is what `split("")` yields. An
+/// astral character becomes its two surrogate halves; each half is encoded in
+/// WTF-8 so it round-trips through the runtime, and printing one emits
+/// U+FFFD, which is what Node does when writing a lone surrogate to a UTF-8
+/// stream.
+TsArray *ts_str_units(TsString *s) {
+  ts_str_flatten(s);
+  TsArray *out = ts_array_new(8, 0);
+  const char *d = s->data;
+  for (int64_t i = 0; i < s->len;) {
+    int adv = utf8_adv((unsigned char)d[i]);
+    if (i + adv > s->len) adv = 1;
+    if (adv == 4) {
+      uint32_t cp = utf8_decode(d + i, 4) - 0x10000;
+      uint32_t hi = 0xD800 + (cp >> 10), lo = 0xDC00 + (cp & 0x3FF);
+      for (uint32_t half = 0; half < 2; half++) {
+        char b[4];
+        int n = utf8_encode(half ? lo : hi, b);
+        char *buf = bump((size_t)n + 1);
+        memcpy(buf, b, (size_t)n);
+        buf[n] = 0;
+        TsString *c = str_alloc(buf, n);
+        c->u16len = 1;  // a surrogate half is one code unit
+        memcpy(ts_array_push_slot(out), &c, 8);
+      }
+    } else {
+      TsString *c = str_sub(s, i, i + adv);
+      memcpy(ts_array_push_slot(out), &c, 8);
+    }
+    i += adv;
+  }
+  return out;
+}
+
+/// One entry per Unicode code point, which is what spreading a string or
+/// `for...of` over it yields.
+TsArray *ts_str_chars(TsString *s) {
+  ts_str_flatten(s);
+  TsArray *out = ts_array_new(8, 0);
+  const char *d = s->data;
+  for (int64_t i = 0; i < s->len;) {
+    int adv = utf8_adv((unsigned char)d[i]);
+    if (i + adv > s->len) adv = 1;
+    TsString *c = str_sub(s, i, i + adv);
+    memcpy(ts_array_push_slot(out), &c, 8);
+    i += adv;
+  }
+  return out;
+}
