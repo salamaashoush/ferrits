@@ -55,6 +55,8 @@ pub struct Builder<'a> {
     pending_label: Option<String>,
     /// Source position for statements emitted right now.
     span: Span,
+    /// The receiver of the method being built, which is its first local.
+    this_local: Option<LocalId>,
     /// Innermost-last stack of blocks a throw unwinds to. Empty means the
     /// throw leaves the function.
     unwind: Vec<BlockId>,
@@ -77,6 +79,7 @@ impl<'a> Builder<'a> {
             labels: HashMap::new(),
             pending_label: None,
             span: Span::default(),
+            this_local: None,
             unwind: Vec::new(),
             strings: Vec::new(),
             string_index: HashMap::new(),
@@ -197,6 +200,178 @@ impl<'a> Builder<'a> {
         Ok(out)
     }
 
+    /// Constructors and methods, one body each. A method's receiver is its
+    /// first local, which is what makes `this` an ordinary place rather than
+    /// something the emitter has to special-case.
+    pub fn build_classes(&mut self, program: &'a Program<'a>) -> R<Vec<Body>> {
+        let mut out = Vec::new();
+        for stmt in &program.body {
+            let Statement::ClassDeclaration(class) = stmt else { continue };
+            let Some(id) = &class.id else { continue };
+            let cname = id.name.to_string();
+            let Some(info) = self.a.classes.get(&cname).cloned() else { continue };
+
+            let mut declared_ctor = None;
+            for el in &class.body.body {
+                let ClassElement::MethodDefinition(m) = el else { continue };
+                let Some(fbody) = &m.value.body else { continue };
+                match m.kind {
+                    MethodDefinitionKind::Constructor => declared_ctor = Some((&**m, &**fbody)),
+                    MethodDefinitionKind::Method => {
+                        let Some(mname) = crate::infer::prop_name(&m.key) else { continue };
+                        let Some(sig) = info.methods.get(&mname).cloned() else { continue };
+                        // An inherited method belongs to the class that declared
+                        // it; only that class emits a body.
+                        if sig.ll_name != format!("@ts.{cname}.{mname}") {
+                            continue;
+                        }
+                        out.push(self.build_method(
+                            &cname,
+                            &sig,
+                            &m.value.params,
+                            fbody,
+                            m.span,
+                        )?);
+                    }
+                    _ => {
+                        return err(
+                            m.span,
+                            "accessors are not supported yet in the MIR builder",
+                        )
+                    }
+                }
+            }
+
+            if info.ctor.is_some() || has_field_inits(class) {
+                out.push(self.build_ctor(&cname, class, declared_ctor)?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn build_ctor(
+        &mut self,
+        cname: &str,
+        class: &'a Class<'a>,
+        declared: Option<(&'a MethodDefinition<'a>, &'a FunctionBody<'a>)>,
+    ) -> R<Body> {
+        let info = self.a.classes[cname].clone();
+        self.body = Body::new(format!("ts.{cname}.ctor"), (Ty::Void, Repr::Int));
+        self.body.self_class = Some(cname.to_string());
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+
+        let this = self.body.new_local(
+            Ty::Class(cname.to_string()),
+            Repr::F64,
+            Some("this".into()),
+        );
+        self.body.params.push(this);
+        self.this_local = Some(this);
+
+        if let Some((m, _)) = declared {
+            let params = info.ctor.clone().unwrap_or_default();
+            for (i, p) in m.value.params.items.iter().enumerate() {
+                let BindingPattern::BindingIdentifier(id) = &p.pattern else {
+                    return err(p.span, "destructured parameters are not supported yet");
+                };
+                let ty = params.get(i).cloned().unwrap_or(Ty::Void);
+                let repr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
+                let l = self.body.new_local(ty, repr, Some(id.name.to_string()));
+                self.body.params.push(l);
+                if let Some(sym) = self.sym_of(id) {
+                    self.vars.insert(sym, l);
+                }
+            }
+        }
+
+        let entry = self.fresh();
+        self.start(entry);
+        // Field initialisers run before the constructor body, as they do in
+        // JavaScript.
+        for el in &class.body.body {
+            let ClassElement::PropertyDefinition(pd) = el else { continue };
+            let Some(init) = &pd.value else { continue };
+            let Some(fname) = crate::infer::prop_name(&pd.key) else { continue };
+            let Some(index) = info.fields.iter().position(|f| f.name == fname) else {
+                continue;
+            };
+            let f = &info.fields[index];
+            let (rv, _, _) = self.expr_as(init, &f.ty.clone(), f.repr)?;
+            self.emit(StmtKind::Assign(
+                Place::Field {
+                    base: this,
+                    index: index as u32,
+                    owner: FieldOwner::Class(cname.to_string()),
+                },
+                rv,
+            ));
+        }
+        if let Some((_, fbody)) = declared {
+            for st in &fbody.statements {
+                self.stmt(st)?;
+            }
+        }
+        self.terminate(Term::Return(None));
+        self.this_local = None;
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    fn build_method(
+        &mut self,
+        cname: &str,
+        sig: &FnSig,
+        params: &'a FormalParameters<'a>,
+        fbody: &'a FunctionBody<'a>,
+        span: Span,
+    ) -> R<Body> {
+        let name = sig.ll_name.trim_start_matches('@').to_string();
+        self.body = Body::new(name, (sig.ret.clone(), sig.ret_repr));
+        self.body.self_class = Some(cname.to_string());
+        self.body.is_async = sig.is_async;
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+
+        let this = self.body.new_local(
+            Ty::Class(cname.to_string()),
+            Repr::F64,
+            Some("this".into()),
+        );
+        self.body.params.push(this);
+        self.this_local = Some(this);
+
+        for (i, p) in params.items.iter().enumerate() {
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else {
+                return err(p.span, "destructured parameters are not supported yet");
+            };
+            let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            let l = self.body.new_local(ty, repr, Some(id.name.to_string()));
+            self.body.params.push(l);
+            if let Some(sym) = self.sym_of(id) {
+                self.vars.insert(sym, l);
+            }
+        }
+
+        let entry = self.fresh();
+        self.start(entry);
+        for st in &fbody.statements {
+            self.stmt(st)?;
+        }
+        if sig.ret == Ty::Void {
+            self.terminate(Term::Return(None));
+        } else {
+            self.terminate(Term::Unreachable);
+        }
+        self.this_local = None;
+        let _ = span;
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
     fn build_one(
         &mut self,
         sig: &FnSig,
@@ -277,7 +452,10 @@ impl<'a> Builder<'a> {
                 self.pending_label = Some(s.label.name.to_string());
                 self.stmt(&s.body)
             }
-            other => err(other.span(), "this statement is not supported yet in the MIR builder"),
+            other => err(
+                other.span(),
+                format!("{} is not supported yet in the MIR builder", stmt_kind(other)),
+            ),
         }
     }
 
@@ -502,7 +680,19 @@ impl<'a> Builder<'a> {
             Expression::ComputedMemberExpression(m) => self.computed_member(m),
             Expression::ArrayExpression(a) => self.array_lit(a),
             Expression::TemplateLiteral(t) => self.template(t),
-            other => err(other.span(), "this expression is not supported yet in the MIR builder"),
+            Expression::NewExpression(n) => self.new_expr(n),
+            Expression::ThisExpression(t) => match self.this_local {
+                Some(l) => {
+                    let ty = self.body.ty_of(l).clone();
+                    let repr = self.body.repr_of(l);
+                    Ok((RValue::Use(Operand::Copy(Place::Local(l))), ty, repr))
+                }
+                None => err(t.span, "`this` outside a method"),
+            },
+            other => err(
+                other.span(),
+                format!("{} is not supported yet in the MIR builder", expr_kind(other)),
+            ),
         }
     }
 
@@ -611,6 +801,37 @@ impl<'a> Builder<'a> {
         let r = self.materialise(rrv, rt.clone(), rr);
         let r = self.coerce(r, rt, rr, want_repr);
         Ok((RValue::Binary(op, l, r), ty, repr))
+    }
+
+    /// An index is an integer regardless of how the expression that produced
+    /// it was represented, but converting one that is already an integer would
+    /// emit an fptosi over an i64.
+    fn to_int(&mut self, o: Operand) -> Operand {
+        if self.operand_repr(&o) == Repr::Int {
+            return o;
+        }
+        self.into_temp(RValue::Cast { op: CastOp::F64ToInt, val: o }, Ty::Num, Repr::Int)
+    }
+
+    /// How an operand is actually held. A constant carries its own answer; a
+    /// place takes it from the local it names.
+    fn operand_repr(&self, o: &Operand) -> Repr {
+        match o {
+            Operand::Const(Const::Int(_)) | Operand::Const(Const::Bool(_)) => Repr::Int,
+            Operand::Const(_) => Repr::F64,
+            _ => match o.place() {
+                Some(Place::Local(l)) | Some(Place::Cell(l)) => self.body.repr_of(*l),
+                Some(Place::Index { .. }) => Repr::F64,
+                Some(Place::Field { owner: FieldOwner::Class(c), index, .. }) => self
+                    .a
+                    .classes
+                    .get(c)
+                    .and_then(|i| i.fields.get(*index as usize))
+                    .map(|f| f.repr)
+                    .unwrap_or(Repr::F64),
+                _ => Repr::F64,
+            },
+        }
     }
 
     fn coerce(&mut self, o: Operand, ty: Ty, from: Repr, to: Repr) -> Operand {
@@ -1127,10 +1348,102 @@ impl<'a> Builder<'a> {
         };
         match ot.inner() {
             Ty::Array(_) => {
-                Ok((RValue::Load(Place::Index { base: l, index: Box::new(idx) }), ty, repr))
+                let idx = self.to_int(idx);
+                self.bounds_check(o.clone(), idx.clone(), m.node_id());
+                let load = RValue::Load(Place::Index { base: l, index: Box::new(idx) });
+                // The payload holds doubles whatever the element type says, so
+                // an integer-typed read converts on the way out.
+                if ty.is_num() && repr == Repr::Int {
+                    let v = self.into_temp(load, Ty::Num, Repr::F64);
+                    return Ok((RValue::Cast { op: CastOp::F64ToInt, val: v }, ty, repr));
+                }
+                Ok((load, ty, Repr::F64))
             }
             other => err(m.span, format!("indexing {other} is not supported yet in the MIR builder")),
         }
+    }
+
+    /// Assigning at or past the end of an array extends it, so the payload has
+    /// to be grown before the store. The branch is built here rather than in
+    /// the emitter because it is control flow, and control flow belongs in the
+    /// graph: it is what lets a later pass remove the check when the index is
+    /// provably in range.
+    fn ensure_capacity(&mut self, arr: Operand, index: Operand) {
+        let len = self.into_temp(RValue::Len(arr.clone()), Ty::Num, Repr::Int);
+        let in_range =
+            self.into_temp(RValue::Binary(BinOp::Lt, index.clone(), len), Ty::Bool, Repr::Int);
+        let grow = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond: in_range, then: join, else_: grow });
+        self.start(grow);
+        let rv = self.rt_call("ts_array_ensure", vec![arr, index], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+    }
+
+    /// A read outside the array traps. `infer.rs` marks the accesses it proved
+    /// in range, and those skip the check entirely.
+    fn bounds_check(&mut self, arr: Operand, index: Operand, node: NodeId) {
+        if self.a.unchecked.contains(&node) {
+            return;
+        }
+        let len = self.into_temp(RValue::Len(arr), Ty::Num, Repr::Int);
+        let in_range = self.into_temp(
+            RValue::Binary(BinOp::Lt, index.clone(), len.clone()),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let nonneg = self.into_temp(
+            RValue::Binary(BinOp::Ge, index.clone(), Operand::Const(Const::Int(0))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let ok = self.fresh();
+        let oob = self.fresh();
+        let lower_ok = self.fresh();
+        self.terminate(Term::If { cond: nonneg, then: lower_ok, else_: oob });
+        self.start(lower_ok);
+        self.terminate(Term::If { cond: in_range, then: ok, else_: oob });
+        self.start(oob);
+        let rv = self.rt_call("ts_oob", vec![index, len], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        self.terminate(Term::Unreachable);
+        self.start(ok);
+    }
+
+    fn new_expr(&mut self, n: &'a NewExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let Expression::Identifier(id) = &n.callee else {
+            return err(n.span, "this `new` form is not supported yet in the MIR builder");
+        };
+        let cname = id.name.to_string();
+        let Some(info) = self.a.classes.get(&cname).cloned() else {
+            return err(n.span, format!("`new {cname}` is not supported yet in the MIR builder"));
+        };
+        let params = info.ctor.clone().unwrap_or_default();
+        let mut args = Vec::new();
+        for (i, arg) in n.arguments.iter().enumerate() {
+            let Some(e) = arg.as_expression() else {
+                return err(n.span, "spread arguments are not supported yet in the MIR builder");
+            };
+            let want = params.get(i).cloned().unwrap_or(Ty::Void);
+            let wr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
+            let (rv, t, r) = self.expr_as(e, &want, wr)?;
+            let o = self.materialise(rv, t, r);
+            args.push(o);
+        }
+        // A caller that left optional arguments off still has to pass slots for
+        // them, plus the count, so the constructor can apply its defaults.
+        if params.len() > info.ctor_min {
+            let given = n.arguments.len();
+            for (t, r) in params.iter().zip(&info.ctor_repr).skip(given) {
+                args.push(zero_of(t, *r));
+            }
+            args.push(Operand::Const(Const::Int(given as i64)));
+        }
+        let on_stack = self.a.stack_new.contains(&n.node_id());
+        let ty = Ty::Class(cname.clone());
+        Ok((RValue::New { class: cname, args, on_stack }, ty, Repr::F64))
     }
 
     fn array_lit(&mut self, a: &'a ArrayExpression<'a>) -> R<(RValue, Ty, Repr)> {
@@ -1139,10 +1452,7 @@ impl<'a> Builder<'a> {
         let Ty::Array(elem) = ty.inner().clone() else {
             return err(a.span, "an array literal of this type is not supported yet in the MIR builder");
         };
-        let elem_repr = match &*elem {
-            Ty::Num => self.node_repr(node),
-            _ => Repr::F64,
-        };
+        let elem_repr = Repr::F64;
         let mut items = Vec::new();
         for el in &a.elements {
             let Some(e) = el.as_expression() else {
@@ -1200,20 +1510,97 @@ impl<'a> Builder<'a> {
         self.into_temp(rv, Ty::Str, Repr::F64)
     }
 
+    /// Resolve an assignment target to the place it writes and the type that
+    /// place holds.
+    fn target_place(&mut self, t: &'a AssignmentTarget<'a>) -> R<(Place, Ty, Repr)> {
+        match t {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                let Some(sym) = self.sem.scoping().get_reference(id.reference_id()).symbol_id()
+                else {
+                    return err(id.span, format!("`{}` is not a value", id.name));
+                };
+                let Some(&l) = self.vars.get(&sym) else {
+                    return err(
+                        id.span,
+                        format!("`{}` is not supported yet in the MIR builder", id.name),
+                    );
+                };
+                let ty = self.body.ty_of(l).clone();
+                let repr = self.body.repr_of(l);
+                let place = if self.body.locals[l as usize].boxed {
+                    Place::Cell(l)
+                } else {
+                    Place::Local(l)
+                };
+                Ok((place, ty, repr))
+            }
+            AssignmentTarget::StaticMemberExpression(m) => {
+                let prop = m.property.name.as_str().to_string();
+                let (orv, ot, or_) = self.expr(&m.object)?;
+                let o = self.materialise(orv, ot.clone(), or_);
+                let Some(base_local) = o.local() else {
+                    return err(m.span, "this assignment target is not supported yet in the MIR builder");
+                };
+                match ot.inner() {
+                    Ty::Class(name) => {
+                        let Some(info) = self.a.classes.get(name) else {
+                            return err(m.span, format!("unknown class `{name}`"));
+                        };
+                        let Some(index) = info.fields.iter().position(|f| f.name == prop) else {
+                            return err(m.span, format!("`{name}` has no field `{prop}`"));
+                        };
+                        let f = info.fields[index].clone();
+                        Ok((
+                            Place::Field {
+                                base: base_local,
+                                index: index as u32,
+                                owner: FieldOwner::Class(name.clone()),
+                            },
+                            f.ty,
+                            f.repr,
+                        ))
+                    }
+                    other => err(
+                        m.span,
+                        format!("assigning to a field of {other} is not supported yet in the MIR builder"),
+                    ),
+                }
+            }
+            AssignmentTarget::ComputedMemberExpression(m) => {
+                let (orv, ot, or_) = self.expr(&m.object)?;
+                let o = self.materialise(orv, ot.clone(), or_);
+                let (irv, it, ir) = self.expr(&m.expression)?;
+                let idx = self.materialise(irv, it, ir);
+                let Some(base_local) = o.local() else {
+                    return err(m.span, "this assignment target is not supported yet in the MIR builder");
+                };
+                match ot.inner() {
+                    Ty::Array(elem) => {
+                        let e = (**elem).clone();
+                        let repr = Repr::F64;
+                        let idx = self.to_int(idx);
+                        self.ensure_capacity(o.clone(), idx.clone());
+                        Ok((
+                            Place::Index { base: base_local, index: Box::new(idx) },
+                            e,
+                            repr,
+                        ))
+                    }
+                    other => err(
+                        m.span,
+                        format!("assigning into {other} is not supported yet in the MIR builder"),
+                    ),
+                }
+            }
+            other => err(
+                other.span(),
+                "this assignment target is not supported yet in the MIR builder",
+            ),
+        }
+    }
+
     fn assign(&mut self, a: &'a AssignmentExpression<'a>) -> R<(RValue, Ty, Repr)> {
-        let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left else {
-            return err(a.span, "this assignment target is not supported yet in the MIR builder");
-        };
-        let Some(sym) = self.sem.scoping().get_reference(id.reference_id()).symbol_id() else {
-            return err(id.span, format!("`{}` is not a value", id.name));
-        };
-        let Some(&l) = self.vars.get(&sym) else {
-            return err(id.span, format!("`{}` is not in scope", id.name));
-        };
-        let ty = self.body.ty_of(l).clone();
-        let repr = self.body.repr_of(l);
-        let place =
-            if self.body.locals[l as usize].boxed { Place::Cell(l) } else { Place::Local(l) };
+        let (place, ty, repr) = self.target_place(&a.left)?;
 
         let rv = match a.operator {
             AssignmentOperator::Assign => self.expr_as(&a.right, &ty, repr)?.0,
@@ -1245,6 +1632,45 @@ impl<'a> Builder<'a> {
         };
         self.emit(StmtKind::Assign(place.clone(), rv));
         Ok((RValue::Use(Operand::Copy(place)), ty, repr))
+    }
+}
+
+/// Whether any field carries an initialiser, which means a constructor has to
+/// exist even where the class declared none.
+fn has_field_inits(class: &Class<'_>) -> bool {
+    class.body.body.iter().any(|el| {
+        matches!(el, ClassElement::PropertyDefinition(pd) if pd.value.is_some())
+    })
+}
+
+/// Names the construct in a diagnostic, so "not supported yet" says what.
+fn expr_kind(e: &Expression<'_>) -> &'static str {
+    match e {
+        Expression::ArrowFunctionExpression(_) => "an arrow function",
+        Expression::FunctionExpression(_) => "a function expression",
+        Expression::AwaitExpression(_) => "await",
+        Expression::NewExpression(_) => "new",
+        Expression::ObjectExpression(_) => "an object literal",
+        Expression::ThisExpression(_) => "this",
+        Expression::ChainExpression(_) => "optional chaining",
+        Expression::Super(_) => "super",
+        Expression::TaggedTemplateExpression(_) => "a tagged template",
+        Expression::SequenceExpression(_) => "a comma expression",
+        Expression::RegExpLiteral(_) => "a regular expression",
+        Expression::BigIntLiteral(_) => "a bigint literal",
+        _ => "this expression",
+    }
+}
+
+fn stmt_kind(s: &Statement<'_>) -> &'static str {
+    match s {
+        Statement::ForOfStatement(_) => "for-of",
+        Statement::ForInStatement(_) => "for-in",
+        Statement::SwitchStatement(_) => "switch",
+        Statement::TryStatement(_) => "try",
+        Statement::ClassDeclaration(_) => "a class declaration",
+        Statement::ImportDeclaration(_) => "an import",
+        _ => "this statement",
     }
 }
 

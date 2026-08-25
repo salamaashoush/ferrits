@@ -92,6 +92,47 @@ impl<'a> Emitter<'a> {
             );
         }
 
+        // Structural layouts, then nominal ones. A polymorphic class carries a
+        // vtable pointer in field zero, which is why every field index the MIR
+        // names is shifted by one for those classes and not for the rest.
+        for (i, sh) in self.a.shapes.iter().enumerate() {
+            let fields: Vec<&str> = sh.fields.iter().map(|f| f.ty.ll_repr(f.repr)).collect();
+            let _ = writeln!(m, "%S.{i} = type {{ {} }}", fields.join(", "));
+        }
+        for (layout, tys) in tuple_layouts(self.a) {
+            let _ = writeln!(m, "%T.{layout} = type {{ {} }}", tys.join(", "));
+        }
+        for name in &self.a.class_order {
+            let c = &self.a.classes[name];
+            let mut fields: Vec<&str> = Vec::new();
+            if c.polymorphic {
+                fields.push("ptr");
+            }
+            fields.extend(c.fields.iter().map(|f| f.ty.ll_repr(f.repr)));
+            let _ = writeln!(m, "%C.{} = type {{ {} }}", c.name, fields.join(", "));
+        }
+        for name in &self.a.class_order {
+            let c = &self.a.classes[name];
+            if !c.polymorphic || c.vslots.is_empty() {
+                continue;
+            }
+            let entries: Vec<String> = c
+                .vslots
+                .iter()
+                .map(|slot| match c.methods.get(slot) {
+                    Some(sig) => format!("ptr {}", sig.ll_name),
+                    None => "ptr null".to_string(),
+                })
+                .collect();
+            let _ = writeln!(
+                m,
+                "@vt.{} = internal unnamed_addr constant [{} x ptr] [{}]",
+                c.name,
+                entries.len(),
+                entries.join(", ")
+            );
+        }
+
         for b in bodies {
             let text = self.function(b);
             m.push_str(&text);
@@ -235,11 +276,23 @@ impl<'a> Emitter<'a> {
 
     fn field_ptr(&mut self, obj: &str, index: u32, owner: &FieldOwner) -> String {
         let ty = self.layout_name(owner);
+        let index = index + self.field_bias(owner);
         let p = self.t();
         self.line(format!(
             "{p} = getelementptr inbounds {ty}, ptr {obj}, i32 0, i32 {index}"
         ));
         p
+    }
+
+    /// A class in a hierarchy keeps its vtable pointer in field zero, so every
+    /// declared field sits one slot further along.
+    fn field_bias(&self, owner: &FieldOwner) -> u32 {
+        match owner {
+            FieldOwner::Class(c) => {
+                u32::from(self.a.classes.get(c).is_some_and(|i| i.polymorphic))
+            }
+            _ => 0,
+        }
     }
 
     fn layout_name(&mut self, owner: &FieldOwner) -> String {
@@ -301,6 +354,7 @@ impl<'a> Emitter<'a> {
             RValue::Array { elem, elem_repr, items } => {
                 self.array(b, elem, *elem_repr, items)
             }
+            RValue::New { class, args, on_stack } => self.new_object(b, class, args, *on_stack),
             other => {
                 // Everything reaching here is a form the builder does not yet
                 // produce; leaving it silent would emit wrong code.
@@ -336,7 +390,7 @@ impl<'a> Emitter<'a> {
                 let (idx, ill) = self.operand(b, index);
                 let idx = self.to_i64(&idx, &ill);
                 let ll = match b.locals[*base as usize].ty.inner() {
-                    Ty::Array(e) => e.ll_repr(elem_repr_of(b, *base)),
+                    Ty::Array(e) => e.ll_repr(Repr::F64),
                     _ => "ptr",
                 };
                 let ep = self.elem_ptr(&arr, &idx, ll);
@@ -492,6 +546,43 @@ impl<'a> Emitter<'a> {
         (arr, "ptr".into())
     }
 
+    fn new_object(
+        &mut self,
+        b: &Body,
+        class: &str,
+        args: &[Operand],
+        on_stack: bool,
+    ) -> (String, String) {
+        let info = self.a.classes.get(class).cloned();
+        let size = info.as_ref().map(|i| i.size).unwrap_or(8);
+        let obj = self.t();
+        if on_stack {
+            // Escape analysis proved the object does not outlive the frame, so
+            // there is nothing to allocate and nothing to release.
+            self.line(format!("{obj} = alloca %C.{class}"));
+            self.line(format!("store %C.{class} zeroinitializer, ptr {obj}"));
+        } else {
+            self.rt_used("ts_alloc");
+            self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
+        }
+        if info.as_ref().is_some_and(|i| i.polymorphic && !i.vslots.is_empty()) {
+            let vp = self.t();
+            self.line(format!(
+                "{vp} = getelementptr inbounds %C.{class}, ptr {obj}, i32 0, i32 0"
+            ));
+            self.line(format!("store ptr @vt.{class}, ptr {vp}"));
+        }
+        if info.as_ref().is_some_and(|i| i.ctor.is_some()) {
+            let mut parts = vec![format!("ptr {obj}")];
+            for a in args {
+                let (v, ll) = self.operand(b, a);
+                parts.push(format!("{ll} {v}"));
+            }
+            self.line(format!("call void @ts.{class}.ctor({})", parts.join(", ")));
+        }
+        (obj, "ptr".into())
+    }
+
     fn call(
         &mut self,
         b: &Body,
@@ -636,20 +727,23 @@ impl<'a> Emitter<'a> {
     }
 }
 
+/// Tuple layouts, in the index order `infer.rs` assigned them.
+fn tuple_layouts(a: &Analysis) -> Vec<(u32, Vec<&'static str>)> {
+    let mut out: Vec<(u32, Vec<&'static str>)> = a
+        .tuple_shape
+        .iter()
+        .map(|(tys, i)| (*i, tys.iter().map(|t| t.ll_repr(Repr::F64)).collect()))
+        .collect();
+    out.sort_by_key(|(i, _)| *i);
+    out
+}
+
 fn place_ty(b: &Body, p: &Place) -> Option<(Ty, Repr)> {
     match p {
         Place::Local(l) | Place::Cell(l) => {
             Some((b.locals[*l as usize].ty.clone(), b.repr_of(*l)))
         }
         _ => None,
-    }
-}
-
-fn elem_repr_of(b: &Body, base: LocalId) -> Repr {
-    // Arrays of numbers keep their element representation on the array type.
-    match b.locals[base as usize].ty.inner() {
-        Ty::Array(e) if e.is_num() => b.repr_of(base),
-        _ => Repr::F64,
     }
 }
 

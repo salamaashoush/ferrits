@@ -369,6 +369,7 @@ fn build_via_mir(
 ) -> Result<String, infer::Error> {
     let mut b = build::Builder::new(analysis, semantic);
     let mut bodies = b.build_functions(program)?;
+    bodies.extend(b.build_classes(program)?);
     bodies.push(b.build_main(program)?);
     for body in &bodies {
         if let Err(problems) = verify::verify(body) {
