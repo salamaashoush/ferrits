@@ -1,0 +1,537 @@
+//! A control flow graph with explicit ownership, between `infer` and `lower`.
+//!
+//! `lower.rs` used to walk the AST and emit LLVM IR directly. That works right
+//! up until something has to be inserted at a point the AST does not name: the
+//! unwind edge out of a call inside a `try`, the path a `break` takes through
+//! two enclosing scopes, the frame of a coroutine parked at an `await` that is
+//! never resumed. Reference counting has to place a release on every one of
+//! those, so the representation has to have them.
+//!
+//! The shape is rustc's MIR, because drop elaboration is the problem it was
+//! designed for. Locals rather than SSA, so an assignment is an assignment;
+//! LLVM's `mem2reg` rebuilds SSA afterwards, which is what `lower.rs` already
+//! relied on. Basic blocks end in a terminator that names its successors,
+//! including where control goes when a call unwinds.
+//!
+//! Ownership lives in `Operand`. A `Move` hands the value over and the source
+//! no longer holds it; a `Copy` borrows and leaves the source responsible.
+//! Building always produces the conservative choice, and `rc.rs` turns the
+//! copies it can prove into moves before emitting anything.
+
+// The consumers land in the commits that follow this one.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use crate::ty::{Repr, Ty};
+
+pub type BlockId = u32;
+pub type LocalId = u32;
+
+/// A function body. Methods, lambdas and the module's top level are all one of
+/// these; nothing about the CFG cares which it came from.
+#[derive(Debug)]
+pub struct Body {
+    /// The LLVM symbol this becomes.
+    pub name: String,
+    pub locals: Vec<LocalDecl>,
+    /// `locals[params[i]]` is the i-th parameter. Parameters are the first
+    /// locals declared, so a parameter's index is its position.
+    pub params: Vec<LocalId>,
+    pub blocks: Vec<Block>,
+    pub ret: (Ty, Repr),
+    /// The body runs as a coroutine, so a return resolves a promise instead of
+    /// returning, and every parked point is a place a value can be held.
+    pub is_async: bool,
+    /// Set for a method; `this` is then `locals[0]`.
+    pub self_class: Option<String>,
+}
+
+pub const ENTRY: BlockId = 0;
+
+impl Body {
+    pub fn new(name: String, ret: (Ty, Repr)) -> Body {
+        Body {
+            name,
+            locals: Vec::new(),
+            params: Vec::new(),
+            blocks: Vec::new(),
+            ret,
+            is_async: false,
+            self_class: None,
+        }
+    }
+
+    pub fn new_local(&mut self, ty: Ty, repr: Repr, name: Option<String>) -> LocalId {
+        let id = self.locals.len() as LocalId;
+        self.locals.push(LocalDecl { ty, repr, name, boxed: false, is_temp: false });
+        id
+    }
+
+    /// A local introduced by lowering rather than written by the programmer.
+    /// Temporaries are single-assignment by construction, which is what lets
+    /// the release pass treat their last read as the end of their life.
+    pub fn new_temp(&mut self, ty: Ty, repr: Repr) -> LocalId {
+        let id = self.locals.len() as LocalId;
+        self.locals.push(LocalDecl { ty, repr, name: None, boxed: false, is_temp: true });
+        id
+    }
+
+    pub fn new_block(&mut self) -> BlockId {
+        let id = self.blocks.len() as BlockId;
+        self.blocks.push(Block { stmts: Vec::new(), term: Term::Unreachable });
+        id
+    }
+
+    pub fn block(&mut self, b: BlockId) -> &mut Block {
+        &mut self.blocks[b as usize]
+    }
+
+    pub fn ty_of(&self, l: LocalId) -> &Ty {
+        &self.locals[l as usize].ty
+    }
+
+    pub fn repr_of(&self, l: LocalId) -> Repr {
+        self.locals[l as usize].repr
+    }
+
+    /// Successors of a block, unwind edges included. Every dataflow pass walks
+    /// the graph through this, so a terminator that forgets an edge here is a
+    /// release that never runs.
+    pub fn successors(&self, b: BlockId) -> Vec<BlockId> {
+        self.blocks[b as usize].term.successors()
+    }
+
+    pub fn predecessors(&self) -> HashMap<BlockId, Vec<BlockId>> {
+        let mut m: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+        for b in 0..self.blocks.len() as BlockId {
+            for s in self.successors(b) {
+                m.entry(s).or_default().push(b);
+            }
+        }
+        m
+    }
+
+    /// Reverse postorder over the reachable blocks, which is the visit order a
+    /// forward dataflow pass wants.
+    pub fn rpo(&self) -> Vec<BlockId> {
+        let mut seen = vec![false; self.blocks.len()];
+        let mut post = Vec::new();
+        let mut stack = vec![(ENTRY, 0usize)];
+        if self.blocks.is_empty() {
+            return post;
+        }
+        seen[ENTRY as usize] = true;
+        while let Some((b, i)) = stack.pop() {
+            let succ = self.successors(b);
+            if i < succ.len() {
+                stack.push((b, i + 1));
+                let s = succ[i];
+                if !seen[s as usize] {
+                    seen[s as usize] = true;
+                    stack.push((s, 0));
+                }
+            } else {
+                post.push(b);
+            }
+        }
+        post.reverse();
+        post
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalDecl {
+    pub ty: Ty,
+    pub repr: Repr,
+    /// The source name, when there was one. Only for readable IR and errors.
+    pub name: Option<String>,
+    /// The variable is captured and assigned, so it lives in a heap cell and
+    /// every access goes through a load of the cell pointer.
+    pub boxed: bool,
+    pub is_temp: bool,
+}
+
+#[derive(Debug)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub term: Term,
+}
+
+#[derive(Debug, Clone)]
+pub enum Stmt {
+    Assign(Place, RValue),
+    /// Increment a reference count. Inserted by `rc.rs`, never by the builder.
+    Dup(Operand),
+    /// Release a reference. Inserted by `rc.rs`, never by the builder.
+    Drop(Operand),
+    /// Evaluate for effect and discard the result.
+    Eval(RValue),
+    /// Marks where a variable's storage begins, so a release inserted for an
+    /// earlier path does not run before the variable exists.
+    StorageLive(LocalId),
+    StorageDead(LocalId),
+}
+
+/// Somewhere a value can be written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    Local(LocalId),
+    /// `base.field`, resolved to an index into the class or shape layout.
+    Field { base: LocalId, index: u32, owner: FieldOwner },
+    /// `base[index]`.
+    Index { base: LocalId, index: Box<Operand> },
+    /// The contents of a boxed local's cell.
+    Cell(LocalId),
+    /// A module-level binding.
+    Global(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldOwner {
+    Class(String),
+    Shape(u32),
+    Tuple(u32),
+}
+
+/// A value read, and whether reading it transferred ownership.
+///
+/// `Copy` leaves the source owning the value, so anything that keeps the
+/// result has to increment. `Move` hands ownership over and the source must
+/// not be read again. The builder emits `Copy` everywhere and `rc.rs` promotes
+/// the ones it can prove are the last read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Operand {
+    Copy(Place),
+    Move(Place),
+    Const(Const),
+}
+
+impl Operand {
+    pub fn place(&self) -> Option<&Place> {
+        match self {
+            Operand::Copy(p) | Operand::Move(p) => Some(p),
+            Operand::Const(_) => None,
+        }
+    }
+    pub fn local(&self) -> Option<LocalId> {
+        match self.place() {
+            Some(Place::Local(l)) | Some(Place::Cell(l)) => Some(*l),
+            _ => None,
+        }
+    }
+    pub fn is_move(&self) -> bool {
+        matches!(self, Operand::Move(_))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Const {
+    Int(i64),
+    /// Held as bits so the type stays `Eq`, and so the emitted hex is exactly
+    /// the bit pattern the source asked for.
+    F64(u64),
+    Bool(bool),
+    /// Index into the module's interned string table.
+    Str(u32),
+    Null,
+    Undef,
+    /// A function referenced as a value, which becomes a closure with no
+    /// captures.
+    FnRef(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum RValue {
+    Use(Operand),
+    Binary(BinOp, Operand, Operand),
+    Unary(UnOp, Operand),
+    /// A cast between machine representations of `number`.
+    Cast { op: CastOp, val: Operand },
+    /// `new C(args)`. `on_stack` is set when escape analysis proved the object
+    /// does not outlive the frame, in which case there is nothing to release.
+    New { class: String, args: Vec<Operand>, on_stack: bool },
+    /// An array literal or a `new Array`-shaped construction.
+    Array { elem: Ty, elem_repr: Repr, items: Vec<Operand> },
+    Object { shape: u32, fields: Vec<Operand> },
+    Tuple { shape: u32, items: Vec<Operand> },
+    /// Reading a field, an index, or a length.
+    Load(Place),
+    Len(Operand),
+    /// Allocating a closure: the environment plus the code pointer.
+    Closure { func: String, env: Vec<Operand>, env_shape: u32 },
+    /// A cell for a captured, assigned variable.
+    NewCell(Operand),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+    /// String concatenation, which allocates and so is not `Add`.
+    Concat,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    UShr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+    BitNot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CastOp {
+    IntToF64,
+    F64ToInt,
+}
+
+/// What a call is calling.
+#[derive(Debug, Clone)]
+pub enum Callee {
+    /// A direct call to a known function.
+    Static(String),
+    /// A virtual call through a vtable slot.
+    Virtual { recv: Operand, class: String, slot: u32 },
+    /// A call through a closure value.
+    Closure(Operand),
+    /// A runtime helper. These never unwind unless marked, and never take
+    /// ownership of their arguments.
+    Runtime(&'static str),
+}
+
+#[derive(Debug)]
+pub enum Term {
+    Goto(BlockId),
+    If {
+        cond: Operand,
+        then: BlockId,
+        else_: BlockId,
+    },
+    /// A dense or sparse switch, used for `switch` statements.
+    Switch {
+        scrutinee: Operand,
+        arms: Vec<(Const, BlockId)>,
+        default: BlockId,
+    },
+    /// A call is a terminator because it can unwind. `unwind` is the block that
+    /// runs when it throws, which is where the releases for everything live at
+    /// the call site have to go.
+    Call {
+        func: Callee,
+        args: Vec<Operand>,
+        dest: Option<Place>,
+        ret: BlockId,
+        unwind: Option<BlockId>,
+    },
+    /// Parking a coroutine. Like a call, it can resume or unwind, and anything
+    /// live across it stays live.
+    Await {
+        promise: Operand,
+        dest: Option<Place>,
+        ret: BlockId,
+        unwind: Option<BlockId>,
+    },
+    Return(Option<Operand>),
+    Throw(Operand),
+    /// Rethrow on an unwind path once the local releases have run.
+    Resume,
+    Unreachable,
+}
+
+impl Term {
+    pub fn successors(&self) -> Vec<BlockId> {
+        match self {
+            Term::Goto(b) => vec![*b],
+            Term::If { then, else_, .. } => vec![*then, *else_],
+            Term::Switch { arms, default, .. } => {
+                let mut v: Vec<BlockId> = arms.iter().map(|(_, b)| *b).collect();
+                v.push(*default);
+                v
+            }
+            Term::Call { ret, unwind, .. } | Term::Await { ret, unwind, .. } => match unwind {
+                Some(u) => vec![*ret, *u],
+                None => vec![*ret],
+            },
+            Term::Return(_) | Term::Throw(_) | Term::Resume | Term::Unreachable => Vec::new(),
+        }
+    }
+}
+
+/// Whether values of this type are managed by reference counting.
+///
+/// Numbers and booleans are not pointers. `null` and `undefined` are a
+/// singleton address and the null pointer, neither of which is allocated. What
+/// is left is everything the allocator hands out.
+pub fn rc_managed(ty: &Ty) -> bool {
+    match ty {
+        Ty::Str
+        | Ty::Array(_)
+        | Ty::Class(_)
+        | Ty::Shape(_)
+        | Ty::Fn(_)
+        | Ty::Map(..)
+        | Ty::Set(_)
+        | Ty::Promise(_)
+        | Ty::Iter(_)
+        | Ty::Tuple(_) => true,
+        Ty::Opt(inner, _) => rc_managed(inner),
+        Ty::Num | Ty::Bool | Ty::Void | Ty::Never | Ty::Null | Ty::Undef => false,
+    }
+}
+
+// ------------------------------------------------------------ printing
+//
+// `tsllvm emit --mir` prints this. Reading the release placement is the only
+// practical way to tell a correct insertion from a plausible one.
+
+impl std::fmt::Display for Body {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "fn {}() -> {} {{", self.name, self.ret.0)?;
+        for (i, l) in self.locals.iter().enumerate() {
+            let n = l.name.clone().unwrap_or_else(|| format!("_{i}"));
+            let role = if self.params.contains(&(i as LocalId)) { "arg" } else { "let" };
+            let cell = if l.boxed { " cell" } else { "" };
+            writeln!(f, "  {role} _{i}: {}{cell}   // {n}", l.ty)?;
+        }
+        for (i, b) in self.blocks.iter().enumerate() {
+            writeln!(f, "\nbb{i}:")?;
+            for s in &b.stmts {
+                writeln!(f, "    {s}")?;
+            }
+            writeln!(f, "    {}", b.term)?;
+        }
+        writeln!(f, "}}")
+    }
+}
+
+impl std::fmt::Display for Stmt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Stmt::Assign(p, r) => write!(f, "{p} = {r}"),
+            Stmt::Dup(o) => write!(f, "dup {o}"),
+            Stmt::Drop(o) => write!(f, "drop {o}"),
+            Stmt::Eval(r) => write!(f, "{r}"),
+            Stmt::StorageLive(l) => write!(f, "live _{l}"),
+            Stmt::StorageDead(l) => write!(f, "dead _{l}"),
+        }
+    }
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Place::Local(l) => write!(f, "_{l}"),
+            Place::Field { base, index, .. } => write!(f, "_{base}.{index}"),
+            Place::Index { base, index } => write!(f, "_{base}[{index}]"),
+            Place::Cell(l) => write!(f, "*_{l}"),
+            Place::Global(g) => write!(f, "@{g}"),
+        }
+    }
+}
+
+impl std::fmt::Display for Operand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Operand::Copy(p) => write!(f, "{p}"),
+            Operand::Move(p) => write!(f, "move {p}"),
+            Operand::Const(c) => write!(f, "{c}"),
+        }
+    }
+}
+
+impl std::fmt::Display for Const {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Const::Int(i) => write!(f, "{i}"),
+            Const::F64(b) => write!(f, "{}", f64::from_bits(*b)),
+            Const::Bool(b) => write!(f, "{b}"),
+            Const::Str(i) => write!(f, "str#{i}"),
+            Const::Null => write!(f, "null"),
+            Const::Undef => write!(f, "undefined"),
+            Const::FnRef(n) => write!(f, "fn {n}"),
+        }
+    }
+}
+
+impl std::fmt::Display for RValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RValue::Use(o) => write!(f, "{o}"),
+            RValue::Binary(op, a, b) => write!(f, "{a} {op:?} {b}"),
+            RValue::Unary(op, a) => write!(f, "{op:?} {a}"),
+            RValue::Cast { op, val } => write!(f, "{op:?}({val})"),
+            RValue::New { class, args, on_stack } => {
+                let where_ = if *on_stack { "stack " } else { "" };
+                write!(f, "{where_}new {class}({})", join(args))
+            }
+            RValue::Array { items, .. } => write!(f, "[{}]", join(items)),
+            RValue::Object { shape, fields } => write!(f, "shape#{shape} {{{}}}", join(fields)),
+            RValue::Tuple { items, .. } => write!(f, "({})", join(items)),
+            RValue::Load(p) => write!(f, "{p}"),
+            RValue::Len(o) => write!(f, "len {o}"),
+            RValue::Closure { func, env, .. } => write!(f, "closure {func}[{}]", join(env)),
+            RValue::NewCell(o) => write!(f, "cell {o}"),
+        }
+    }
+}
+
+impl std::fmt::Display for Term {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Term::Goto(b) => write!(f, "goto bb{b}"),
+            Term::If { cond, then, else_ } => write!(f, "if {cond} -> bb{then} else bb{else_}"),
+            Term::Switch { scrutinee, arms, default } => {
+                let a: Vec<String> = arms.iter().map(|(c, b)| format!("{c} -> bb{b}")).collect();
+                write!(f, "switch {scrutinee} [{}] else bb{default}", a.join(", "))
+            }
+            Term::Call { func, args, dest, ret, unwind } => {
+                let d = dest.as_ref().map(|p| format!("{p} = ")).unwrap_or_default();
+                write!(f, "{d}call {func:?}({}) -> bb{ret}", join(args))?;
+                if let Some(u) = unwind {
+                    write!(f, " unwind bb{u}")?;
+                }
+                Ok(())
+            }
+            Term::Await { promise, dest, ret, unwind } => {
+                let d = dest.as_ref().map(|p| format!("{p} = ")).unwrap_or_default();
+                write!(f, "{d}await {promise} -> bb{ret}")?;
+                if let Some(u) = unwind {
+                    write!(f, " unwind bb{u}")?;
+                }
+                Ok(())
+            }
+            Term::Return(Some(o)) => write!(f, "return {o}"),
+            Term::Return(None) => write!(f, "return"),
+            Term::Throw(o) => write!(f, "throw {o}"),
+            Term::Resume => write!(f, "resume"),
+            Term::Unreachable => write!(f, "unreachable"),
+        }
+    }
+}
+
+fn join<T: std::fmt::Display>(xs: &[T]) -> String {
+    let mut s = String::new();
+    for (i, x) in xs.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        let _ = write!(s, "{x}");
+    }
+    s
+}

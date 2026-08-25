@@ -1,4 +1,5 @@
 mod builtins;
+mod mir;
 mod infer;
 mod lower;
 mod ty;
