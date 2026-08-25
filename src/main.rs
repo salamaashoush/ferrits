@@ -62,6 +62,7 @@ fn main() {
     let mut strict_f64 = false;
     let mut unchecked_index = false;
     let mut show_repr = false;
+    let mut stats = false;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -72,6 +73,7 @@ fn main() {
             "--strict-f64" => strict_f64 = true,
             "--unchecked-index" => unchecked_index = true,
             "--show-repr" => show_repr = true,
+            "--stats" => stats = true,
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = a.clone(),
             "-o" => output = it.next().map(PathBuf::from),
             "-h" | "--help" => return usage(),
@@ -167,11 +169,15 @@ fn main() {
     }
 
     let runtime = locate_runtime();
-    let status = Command::new(clang())
-        .arg(&opt)
+    let mut cc = Command::new(clang());
+    cc.arg(&opt)
         .arg("-Wno-override-module")
         .arg("-fno-math-errno")
-        .arg("-Wno-deprecated-declarations")
+        .arg("-Wno-deprecated-declarations");
+    if stats {
+        cc.arg("-DTS_STATS");
+    }
+    let status = cc
         .arg(&ll)
         .arg(&runtime)
         .arg("-lm")
@@ -280,6 +286,9 @@ OPTIONS
                   TypeScript's default rather than noUncheckedIndexedAccess;
                   out-of-range reads then trap
     --show-repr   print what representation selection decided
+    --stats       count allocations in the runtime and print the totals to
+                  stderr on exit; off by default, so an ordinary build's
+                  allocation path is unchanged
     --emit-llvm   same as the `emit` command
     --run         same as the `run` command"
     );

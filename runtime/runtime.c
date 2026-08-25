@@ -63,12 +63,59 @@ void ts_oob(int64_t index, int64_t len) {
   exit(1);
 }
 
+// ------------------------------------------------------------- statistics
+//
+// `bytes` is what the program asked for and `reserved` is what was taken from
+// the OS; bump chunks make the second much larger than the first for small
+// objects, which is the number a peak-RSS comparison actually reflects.
+// `live` and `peak` only diverge from `bytes` once something is released, so
+// today they are a baseline to measure the memory system against rather than
+// a measurement of it.
+//
+// Everything here is behind `-DTS_STATS`, which the driver passes only for
+// `--stats`, so an ordinary build allocates exactly as it did before.
+#ifdef TS_STATS
+static struct {
+  uint64_t allocs;
+  uint64_t bytes;
+  uint64_t reserved;
+  uint64_t live;
+  uint64_t peak;
+} ts_stats;
+
+static void stat_req(size_t n) {
+  ts_stats.allocs++;
+  ts_stats.bytes += n;
+  ts_stats.live += n;
+  if (ts_stats.live > ts_stats.peak) ts_stats.peak = ts_stats.live;
+}
+static void stat_reserve(size_t n) { ts_stats.reserved += n; }
+static void stat_release(size_t n) { ts_stats.live -= n; }
+
+static void ts_stats_dump(void) {
+  fprintf(stderr,
+          "tsllvm-stats allocs=%llu bytes=%llu reserved=%llu peak=%llu live=%llu\n",
+          (unsigned long long)ts_stats.allocs, (unsigned long long)ts_stats.bytes,
+          (unsigned long long)ts_stats.reserved, (unsigned long long)ts_stats.peak,
+          (unsigned long long)ts_stats.live);
+}
+__attribute__((constructor)) static void ts_stats_install(void) {
+  atexit(ts_stats_dump);
+}
+#else
+#define stat_req(n)     ((void)0)
+#define stat_reserve(n) ((void)0)
+#define stat_release(n) ((void)0)
+#endif
+
 static void *xalloc(size_t n) {
   void *p = calloc(1, n ? n : 1);
   if (!p) {
     fputs("tsllvm: out of memory\n", stderr);
     exit(1);
   }
+  stat_req(n ? n : 1);
+  stat_reserve(n ? n : 1);
   return p;
 }
 
@@ -88,11 +135,16 @@ static void *bump(size_t n) {
       fputs("tsllvm: out of memory\n", stderr);
       exit(1);
     }
+    // The tail of the old chunk is stranded, so it is reserved and never
+    // returns; counting the whole new chunk is what makes `reserved` line up
+    // with RSS instead of understating it.
     bump_left = chunk;
+    stat_reserve(chunk);
   }
   void *p = bump_ptr;
   bump_ptr += n;
   bump_left -= n;
+  stat_req(n);
   return p;
 }
 
@@ -304,6 +356,8 @@ static void grow_to(TsArray *a, int64_t cap) {
   while (n < cap) n *= 2;
   char *d = realloc(a->data, (size_t)(n * a->elem_size));
   if (!d) trap("out of memory");
+  stat_req((size_t)((n - a->cap) * a->elem_size));
+  stat_reserve((size_t)((n - a->cap) * a->elem_size));
   memset(d + a->cap * a->elem_size, 0, (size_t)((n - a->cap) * a->elem_size));
   a->data = d;
   a->cap = n;
@@ -1088,6 +1142,8 @@ uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
       m->cap *= 2;
       m->entries = realloc(m->entries, sizeof(MapEntry) * (size_t)m->cap);
       if (!m->entries) trap("out of memory");
+      stat_req(sizeof(MapEntry) * (size_t)m->cap / 2);
+      stat_reserve(sizeof(MapEntry) * (size_t)m->cap / 2);
     }
     map_reindex(m, m->index_cap);
   }
@@ -1469,8 +1525,11 @@ static void task_trampoline(void) {
 
 TsPromise *ts_spawn(void (*entry)(void *), void *arg) {
   TsTask *t = xalloc(sizeof(TsTask));
+  // A pooled stack was already counted when it was first taken from the OS.
+  int fresh_stack = !stack_pool_n;
   t->stack = stack_pool_n ? stack_pool[--stack_pool_n] : malloc(TS_STACK_SIZE);
   if (!t->stack) trap("out of memory for a task stack");
+  if (fresh_stack) { stat_req(TS_STACK_SIZE); stat_reserve(TS_STACK_SIZE); }
   t->entry = entry;
   t->arg = arg;
   t->promise = ts_promise_new();
