@@ -199,6 +199,14 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Prob
                 check_operand(body, x, n, at, p);
             }
         }
+        RValue::Call { args, func } => {
+            for a in args {
+                check_operand(body, a, n, at, p);
+            }
+            if let Callee::Virtual { recv, .. } | Callee::Closure(recv) = func {
+                check_operand(body, recv, n, at, p);
+            }
+        }
         RValue::Load(place) => check_place(body, place, n, at, p),
     }
 }
@@ -320,6 +328,11 @@ fn reads_of_rvalue(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::Closure { env: xs, .. } => {
             for x in xs {
                 op(x);
+            }
+        }
+        RValue::Call { args, .. } => {
+            for a in args {
+                op(a);
             }
         }
         RValue::Load(_) => {}

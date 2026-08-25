@@ -290,6 +290,11 @@ pub enum RValue {
     Closure { func: String, env: Vec<Operand>, env_shape: u32 },
     /// A cell for a captured, assigned variable.
     NewCell(Operand),
+    /// A call that cannot throw, so it does not need to end its block. Most
+    /// runtime helpers are in this class; anything that can unwind is a
+    /// `Term::Call` instead, because a release has to be able to run on the
+    /// path where it does.
+    Call { func: Callee, args: Vec<Operand> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -520,6 +525,7 @@ impl std::fmt::Display for RValue {
             RValue::Len(o) => write!(f, "len {o}"),
             RValue::Closure { func, env, .. } => write!(f, "closure {func}[{}]", join(env)),
             RValue::NewCell(o) => write!(f, "cell {o}"),
+            RValue::Call { func, args } => write!(f, "call {func:?}({})", join(args)),
         }
     }
 }
