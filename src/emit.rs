@@ -454,6 +454,11 @@ impl<'a> Emitter<'a> {
                     UnOp::Neg => self.line(format!("{t} = sub i64 0, {v}")),
                     UnOp::Not => self.line(format!("{t} = xor i1 {v}, true")),
                     UnOp::BitNot => self.line(format!("{t} = xor i64 {v}, -1")),
+                    UnOp::Trunc32 => {
+                        let n = self.t();
+                        self.line(format!("{n} = trunc i64 {v} to i32"));
+                        self.line(format!("{t} = sext i32 {n} to i64"));
+                    }
                 }
                 let out = if matches!(op, UnOp::Not) { "i1".into() } else { ll };
                 (t, out)
@@ -506,6 +511,14 @@ impl<'a> Emitter<'a> {
                     self.line(format!("store {want} {v}, ptr {p}"));
                 }
                 (obj, "ptr".into())
+            }
+            RValue::NewCell(o) => {
+                let (v, ll) = self.operand(b, o);
+                self.rt_used("ts_alloc");
+                let p = self.t();
+                self.line(format!("{p} = call ptr @ts_alloc(i64 8)"));
+                self.line(format!("store {ll} {v}, ptr {p}"));
+                (p, "ptr".into())
             }
             RValue::Box(o) => {
                 let (v, ll) = self.operand(b, o);

@@ -344,6 +344,9 @@ pub enum UnOp {
     Neg,
     Not,
     BitNot,
+    /// Wrap to 32 bits and sign-extend back, which is what the bitwise
+    /// operators and Math.imul do in JavaScript.
+    Trunc32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

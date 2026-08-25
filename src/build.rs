@@ -81,6 +81,9 @@ pub struct Builder<'a> {
     pub envs: Vec<Vec<&'static str>>,
     /// Bodies lifted out of expressions, emitted alongside the rest.
     pub extra: Vec<Body>,
+    /// Parameters that have to be moved into a cell once the entry block
+    /// exists, because a closure captures and assigns them.
+    param_cells: Vec<(LocalId, LocalId)>,
     /// Innermost-last stack of blocks a throw unwinds to. Empty means the
     /// throw leaves the function.
     unwind: Vec<BlockId>,
@@ -111,6 +114,7 @@ impl<'a> Builder<'a> {
             globals: HashMap::new(),
             envs: Vec::new(),
             extra: Vec::new(),
+            param_cells: Vec::new(),
         }
     }
 
@@ -166,6 +170,23 @@ impl<'a> Builder<'a> {
         self.a.ty.get(&id).cloned().unwrap_or(Ty::Void)
     }
 
+    /// How a variable is held. One place decides, because a caller defaulting
+    /// to an integer while a lambda defaults to a double stores i64 into a
+    /// slot the other reads as a double.
+    ///
+    /// The default is Int, which is where the demotion fixpoint starts: a
+    /// symbol with no entry was never forced to a double. Defaulting the other
+    /// way is not just slower, it stops an integer loop folding to its closed
+    /// form and turns a benchmark that finished instantly into a hundred
+    /// million float iterations.
+    fn var_repr(&self, sym: SymbolId) -> Repr {
+        self.a.var_repr.get(&sym).copied().unwrap_or(Repr::Int)
+    }
+
+    fn var_ty(&self, sym: SymbolId) -> Ty {
+        self.a.var_ty.get(&sym).cloned().unwrap_or(Ty::Void)
+    }
+
     fn node_repr(&self, id: NodeId) -> Repr {
         self.a.repr.get(&id).copied().unwrap_or(Repr::Int)
     }
@@ -201,8 +222,8 @@ impl<'a> Builder<'a> {
                 if !self.a.captured.contains(&sym) {
                     continue;
                 }
-                let ty = self.a.var_ty.get(&sym).cloned().unwrap_or(Ty::Void);
-                let repr = self.a.var_repr.get(&sym).copied().unwrap_or(Repr::Int);
+                let ty = self.var_ty(sym);
+                let repr = self.var_repr(sym);
                 let name = format!("g.{}", sanitise(id.name.as_str()));
                 self.globals.insert(sym, (name, ty, repr));
             }
@@ -413,15 +434,24 @@ impl<'a> Builder<'a> {
             };
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            let l = self.body.new_local(ty, repr, Some(id.name.to_string()));
+            let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
             self.body.params.push(l);
             if let Some(sym) = self.sym_of(id) {
                 self.vars.insert(sym, l);
+                if self.a.boxed.contains(&sym) {
+                    // A captured parameter moves into a cell on entry so the
+                    // closure and the frame share one location.
+                    let cell = self.body.new_local(ty.clone(), repr, None);
+                    self.body.locals[cell as usize].boxed = true;
+                    self.param_cells.push((l, cell));
+                    self.vars.insert(sym, cell);
+                }
             }
         }
 
         let entry = self.fresh();
         self.start(entry);
+        self.flush_param_cells();
         self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
         for st in &fbody.statements {
             self.stmt(st)?;
@@ -509,15 +539,24 @@ impl<'a> Builder<'a> {
             };
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            let l = self.body.new_local(ty, repr, Some(id.name.to_string()));
+            let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
             self.body.params.push(l);
             if let Some(sym) = self.sym_of(id) {
                 self.vars.insert(sym, l);
+                if self.a.boxed.contains(&sym) {
+                    // A captured parameter moves into a cell on entry so the
+                    // closure and the frame share one location.
+                    let cell = self.body.new_local(ty.clone(), repr, None);
+                    self.body.locals[cell as usize].boxed = true;
+                    self.param_cells.push((l, cell));
+                    self.vars.insert(sym, cell);
+                }
             }
         }
 
         let entry = self.fresh();
         self.start(entry);
+        self.flush_param_cells();
         self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
         for st in &fbody.statements {
             self.stmt(st)?;
@@ -579,6 +618,13 @@ impl<'a> Builder<'a> {
     }
 
     fn var_decl(&mut self, decl: &'a VariableDeclaration<'a>) -> R<()> {
+        self.var_decl_boxed(decl)?;
+        Ok(())
+    }
+
+    /// Declares, and reports which of the new bindings live in a heap cell.
+    fn var_decl_boxed(&mut self, decl: &'a VariableDeclaration<'a>) -> R<Vec<LocalId>> {
+        let mut boxed_locals = Vec::new();
         for d in &decl.declarations {
             let BindingPattern::BindingIdentifier(id) = &d.id else {
                 return err(d.span, "destructuring is not supported yet in the MIR builder");
@@ -591,17 +637,50 @@ impl<'a> Builder<'a> {
                 }
                 continue;
             }
-            let ty = self.a.var_ty.get(&sym).cloned().unwrap_or(Ty::Void);
-            let repr = self.a.var_repr.get(&sym).copied().unwrap_or(Repr::Int);
+            let ty = self.var_ty(sym);
+            let repr = self.var_repr(sym);
             let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
+            let boxed = self.a.boxed.contains(&sym);
+            self.body.locals[l as usize].boxed = boxed;
             self.vars.insert(sym, l);
             self.emit(StmtKind::StorageLive(l));
-            if let Some(init) = &d.init {
-                let (rv, _, _) = self.expr_as(init, &ty, repr)?;
-                self.emit(StmtKind::Assign(Place::Local(l), rv));
+            let init_val = match &d.init {
+                Some(init) => {
+                    let (rv, t, r) = self.expr_as(init, &ty, repr)?;
+                    Some(self.materialise(rv, t, r))
+                }
+                None => None,
+            };
+            if boxed {
+                // The cell exists whether or not there was an initialiser, so
+                // a closure taking the variable before it is assigned still
+                // shares the same storage.
+                let seed = init_val.clone().unwrap_or_else(|| zero_of(&ty, repr));
+                self.emit(StmtKind::Assign(Place::Local(l), RValue::NewCell(seed)));
+            } else if let Some(v) = init_val {
+                self.emit(StmtKind::Assign(Place::Local(l), RValue::Use(v)));
+            }
+            if boxed {
+                boxed_locals.push(l);
             }
         }
-        Ok(())
+        Ok(boxed_locals)
+    }
+
+    /// `for (let i = ...)` gives every iteration its own `i`, so a closure made
+    /// in one turn keeps the value it saw rather than following the counter.
+    ///
+    /// The copy goes after the body and before the update, which is the order
+    /// the specification uses. Copying at the top of the body instead would
+    /// hand the closure a cell the update then walks on, and three closures
+    /// over `i` would read 1, 2, 3 rather than 0, 1, 2.
+    fn fresh_iteration_cells(&mut self, cells: &[LocalId]) {
+        for &l in cells {
+            let ty = self.body.ty_of(l).clone();
+            let repr = self.body.repr_of(l);
+            let cur = self.into_temp(RValue::Load(Place::Cell(l)), ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(l), RValue::NewCell(cur)));
+        }
     }
 
     fn if_stmt(&mut self, s: &'a IfStatement<'a>) -> R<()> {
@@ -669,8 +748,16 @@ impl<'a> Builder<'a> {
     }
 
     fn for_stmt(&mut self, s: &'a ForStatement<'a>) -> R<()> {
+        let mut per_iter: Vec<LocalId> = Vec::new();
         match &s.init {
-            Some(ForStatementInit::VariableDeclaration(d)) => self.var_decl(d)?,
+            Some(ForStatementInit::VariableDeclaration(d)) => {
+                let boxed = self.var_decl_boxed(d)?;
+                // Only `let` and `const` are re-bound each turn; `var` has one
+                // binding for the whole function.
+                if d.kind != VariableDeclarationKind::Var {
+                    per_iter = boxed;
+                }
+            }
             Some(e) => {
                 let ex = e.as_expression().expect("for-init is an expression");
                 let (rv, _, _) = self.expr(ex)?;
@@ -678,6 +765,8 @@ impl<'a> Builder<'a> {
             }
             None => {}
         }
+        // The first iteration gets its own binding too, before the first test.
+        self.fresh_iteration_cells(&per_iter);
         let head = self.fresh();
         let body_b = self.fresh();
         let step_b = self.fresh();
@@ -701,6 +790,7 @@ impl<'a> Builder<'a> {
         self.pop_loop();
 
         self.start(step_b);
+        self.fresh_iteration_cells(&per_iter);
         if let Some(u) = &s.update {
             let (rv, _, _) = self.expr(u)?;
             self.emit(StmtKind::Eval(rv));
@@ -737,7 +827,7 @@ impl<'a> Builder<'a> {
 
         let Some(sym) = self.sym_of(id) else { return Ok(()) };
         let var_ty = self.a.var_ty.get(&sym).cloned().unwrap_or(elem.clone());
-        let var_repr = self.a.var_repr.get(&sym).copied().unwrap_or(Repr::F64);
+        let var_repr = self.var_repr(sym);
         let item = self.body.new_local(var_ty.clone(), var_repr, Some(id.name.to_string()));
         self.vars.insert(sym, item);
 
@@ -1502,6 +1592,10 @@ impl<'a> Builder<'a> {
                             return Ok((rv, Ty::Num, Repr::Int));
                         }
                         "Math" => return self.math_call(c, &prop, ty, repr),
+                        "Number" => return self.number_static(c, &prop, ty, repr),
+                        "Object" if prop == "keys" => {
+                            return self.object_keys(c, ty, repr)
+                        }
                         other => {
                             return err(
                                 m.span,
@@ -1761,6 +1855,49 @@ impl<'a> Builder<'a> {
             ));
         }
         match prop {
+            "min" | "max" if args.len() >= 2 => {
+                let op = if prop == "min" { BinOp::Lt } else { BinOp::Gt };
+                let mut acc = args[0].clone();
+                for next in &args[1..] {
+                    let better = self.into_temp(
+                        RValue::Binary(op, next.clone(), acc.clone()),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let out = self.temp(Ty::Num, Repr::F64);
+                    let take = self.fresh();
+                    let keep = self.fresh();
+                    let join = self.fresh();
+                    self.terminate(Term::If { cond: better, then: take, else_: keep });
+                    self.start(take);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(next.clone())));
+                    self.terminate(Term::Goto(join));
+                    self.start(keep);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(acc.clone())));
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                    acc = Operand::Copy(Place::Local(out));
+                }
+                let out = self.coerce(acc, Ty::Num, Repr::F64, repr);
+                Ok((RValue::Use(out), ty, repr))
+            }
+            // Math.imul is a 32-bit multiply, which is a truncate, a multiply
+            // and a sign extension rather than anything floating point.
+            "imul" => {
+                if args.len() != 2 {
+                    return err(c.span, "`Math.imul` takes two arguments");
+                }
+                let a = self.coerce(args[0].clone(), Ty::Num, Repr::F64, Repr::Int);
+                let b = self.coerce(args[1].clone(), Ty::Num, Repr::F64, Repr::Int);
+                let prod =
+                    self.into_temp(RValue::Binary(BinOp::Mul, a, b), Ty::Num, Repr::Int);
+                let wrapped = self.into_temp(
+                    RValue::Unary(UnOp::Trunc32, prod),
+                    Ty::Num,
+                    Repr::Int,
+                );
+                Ok(self.convert(RValue::Use(wrapped), Ty::Num, Repr::Int, &ty, repr))
+            }
             "round" => {
                 if args.len() != 1 {
                     return err(c.span, "`Math.round` takes one argument");
@@ -2172,6 +2309,107 @@ impl<'a> Builder<'a> {
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
     }
 
+    /// `Object.keys` over a structural object is settled at compile time: the
+    /// layout is fixed, so the answer is the field names in layout order. Over
+    /// a Map it is the runtime's key list.
+    fn object_keys(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        ty: Ty,
+        repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) else {
+            return err(c.span, "`Object.keys` takes one argument");
+        };
+        let (rv, at, ar) = self.expr(arg)?;
+        let o = self.materialise(rv, at.clone(), ar);
+        match at.inner() {
+            Ty::Shape(idx) => {
+                let Some(shape) = self.a.shapes.get(*idx as usize).cloned() else {
+                    return err(c.span, "unknown object layout");
+                };
+                let mut items = Vec::new();
+                for f in &shape.fields {
+                    let i = self.intern(&f.name);
+                    items.push(Operand::Const(Const::Str(i)));
+                }
+                Ok((
+                    RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
+                    ty,
+                    Repr::F64,
+                ))
+            }
+            Ty::Map(..) => {
+                let rv = self.rt_call("ts_map_keys", vec![o], ty.clone(), repr);
+                Ok((rv, ty, repr))
+            }
+            other => err(
+                c.span,
+                format!("`Object.keys` over {other} is not supported yet in the MIR builder"),
+            ),
+        }
+    }
+
+    /// `Number.isInteger` and friends, which are tests rather than calls into
+    /// the runtime.
+    fn number_static(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        prop: &str,
+        ty: Ty,
+        repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        let args = self.args_as(c, &[Ty::Num], &[Repr::F64])?;
+        let Some(v) = args.first().cloned() else {
+            return err(c.span, format!("`Number.{prop}` takes one argument"));
+        };
+        match prop {
+            // x is an integer when truncating it changes nothing, and NaN and
+            // the infinities fail that test on their own.
+            "isInteger" | "isSafeInteger" => {
+                let t = self.into_temp(
+                    RValue::Call {
+                        func: Callee::Intrinsic("llvm.trunc.f64".into(), "double"),
+                        args: vec![v.clone()],
+                    },
+                    Ty::Num,
+                    Repr::F64,
+                );
+                Ok((RValue::Binary(BinOp::Eq, v, t), Ty::Bool, Repr::Int))
+            }
+            // NaN is the only value that differs from itself.
+            "isNaN" => Ok((RValue::Binary(BinOp::Ne, v.clone(), v), Ty::Bool, Repr::Int)),
+            "isFinite" => {
+                let abs = self.into_temp(
+                    RValue::Call {
+                        func: Callee::Intrinsic("llvm.fabs.f64".into(), "double"),
+                        args: vec![v],
+                    },
+                    Ty::Num,
+                    Repr::F64,
+                );
+                let inf = Operand::Const(Const::F64(f64::INFINITY.to_bits()));
+                Ok((RValue::Binary(BinOp::Lt, abs, inf), Ty::Bool, Repr::Int))
+            }
+            "parseFloat" => {
+                let rv = self.rt_call("ts_parse_float", vec![v], ty.clone(), repr);
+                Ok((rv, ty, repr))
+            }
+            "parseInt" => {
+                let radix = args
+                    .get(1)
+                    .cloned()
+                    .unwrap_or(Operand::Const(Const::F64(10f64.to_bits())));
+                let rv = self.rt_call("ts_parse_int", vec![v, radix], ty.clone(), repr);
+                Ok((rv, ty, repr))
+            }
+            other => err(
+                c.span,
+                format!("`Number.{other}` is not supported yet in the MIR builder"),
+            ),
+        }
+    }
+
     fn method_call(
         &mut self,
         c: &'a CallExpression<'a>,
@@ -2558,7 +2796,7 @@ impl<'a> Builder<'a> {
             lam.captures
                 .iter()
                 .map(|sym| {
-                    let ty = self.a.var_ty.get(sym).cloned().unwrap_or(Ty::Void);
+                    let ty = self.var_ty(*sym);
                     if self.a.boxed.contains(sym) {
                         "ptr"
                     } else if ty.is_num() {
@@ -2638,21 +2876,30 @@ impl<'a> Builder<'a> {
             };
             let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            let l = self.body.new_local(ty, repr, Some(id.name.to_string()));
+            let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
             self.body.params.push(l);
             if let Some(sym) = self.sym_of(id) {
                 self.vars.insert(sym, l);
+                if self.a.boxed.contains(&sym) {
+                    // A captured parameter moves into a cell on entry so the
+                    // closure and the frame share one location.
+                    let cell = self.body.new_local(ty.clone(), repr, None);
+                    self.body.locals[cell as usize].boxed = true;
+                    self.param_cells.push((l, cell));
+                    self.vars.insert(sym, cell);
+                }
             }
         }
 
         let entry = self.fresh();
         self.start(entry);
+        self.flush_param_cells();
 
         // Captures are read out of the environment into ordinary locals, so
         // the rest of the body does not have to know where they came from.
         for (i, sym) in lam.captures.iter().enumerate() {
-            let ty = self.a.var_ty.get(sym).cloned().unwrap_or(Ty::Void);
-            let repr = self.a.var_repr.get(sym).copied().unwrap_or(Repr::F64);
+            let ty = self.var_ty(*sym);
+            let repr = self.var_repr(*sym);
             let boxed = self.a.boxed.contains(sym);
             let l = self.body.new_local(ty.clone(), repr, None);
             self.body.locals[l as usize].boxed = boxed;
@@ -2709,6 +2956,15 @@ impl<'a> Builder<'a> {
             },
         }
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    fn flush_param_cells(&mut self) {
+        for (from, cell) in std::mem::take(&mut self.param_cells) {
+            self.emit(StmtKind::Assign(
+                Place::Local(cell),
+                RValue::NewCell(Operand::Copy(Place::Local(from))),
+            ));
+        }
     }
 
     fn swap_out(&mut self) -> SavedState {
@@ -2870,6 +3126,25 @@ impl<'a> Builder<'a> {
                     return err(m.span, "this assignment target is not supported yet in the MIR builder");
                 };
                 match ot.inner() {
+                    Ty::Shape(idx) => {
+                        let Some(shape) = self.a.shapes.get(*idx as usize).cloned() else {
+                            return err(m.span, "unknown object layout");
+                        };
+                        let Some(index) = shape.fields.iter().position(|f| f.name == prop)
+                        else {
+                            return err(m.span, format!("this object has no field `{prop}`"));
+                        };
+                        let f = shape.fields[index].clone();
+                        Ok((
+                            Place::Field {
+                                base: base_local,
+                                index: index as u32,
+                                owner: FieldOwner::Shape(*idx),
+                            },
+                            f.ty,
+                            f.repr,
+                        ))
+                    }
                     Ty::Class(name) => {
                         let Some(info) = self.a.classes.get(name) else {
                             return err(m.span, format!("unknown class `{name}`"));
