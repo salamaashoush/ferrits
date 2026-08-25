@@ -46,7 +46,7 @@ run() {
   wait $pid
 }
 
-for f in examples/*.ts examples/conformance/*.ts examples/cli/*.ts benchmarks/suite/*.ts; do
+for f in examples/*.ts examples/conformance/*.ts examples/cli/*.ts examples/async/*.ts examples/timing/*.ts examples/divergent/*.ts benchmarks/suite/*.ts; do
   [ -f "$f" ] || continue
   b=$(basename "$f" .ts)
   # The vendored benchmarks are written for TypeScript's default index typing;

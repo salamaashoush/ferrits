@@ -51,6 +51,11 @@ pub struct Body {
     /// Set for a lifted lambda: the environment is `locals[0]` and holds the
     /// captured variables in the layout named here.
     pub env_shape: Option<u32>,
+    /// Set for the body of an async function. The body runs on a coroutine's
+    /// own stack, so `await` inside a loop or a `try` needs no rewriting; what
+    /// it does need is a frame to read its arguments out of, and a resolve
+    /// rather than a return.
+    pub coroutine: Option<Coroutine>,
     /// The module's top level. It becomes C's `main`, so it takes argc and
     /// argv, hands them to the runtime, drains the event loop before it
     /// returns, and returns a status rather than nothing.
@@ -70,6 +75,7 @@ impl Body {
             is_async: false,
             self_class: None,
             env_shape: None,
+            coroutine: None,
             is_entry: false,
         }
     }
@@ -156,6 +162,15 @@ impl Body {
     }
 }
 
+/// The spawner and body pair an async function becomes.
+#[derive(Debug, Clone)]
+pub struct Coroutine {
+    /// Layout index of the heap frame the spawner packs its arguments into.
+    pub frame: u32,
+    /// Types held in that frame, in parameter order.
+    pub param_lls: Vec<&'static str>,
+}
+
 #[derive(Debug, Clone)]
 pub struct LocalDecl {
     pub ty: Ty,
@@ -231,6 +246,8 @@ pub enum FieldOwner {
     Tuple(u32),
     /// A closure's captured environment, by layout index.
     Env(u32),
+    /// An async function's argument frame, by layout index.
+    Frame(u32),
 }
 
 /// A value read, and whether reading it transferred ownership.

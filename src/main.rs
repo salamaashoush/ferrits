@@ -372,6 +372,7 @@ fn build_via_mir(
     b.declare_globals(program);
     let mut bodies = b.build_functions(program)?;
     bodies.extend(b.build_classes(program)?);
+    bodies.extend(b.build_spawners(program)?);
     bodies.push(b.build_main(program)?);
     // Lambdas are lifted out of the expressions that made them.
     bodies.extend(std::mem::take(&mut b.extra));
@@ -386,6 +387,7 @@ fn build_via_mir(
     let strings = b.strings.clone();
     let mut e = emit::Emitter::new(analysis, &strings);
     e.envs = std::mem::take(&mut b.envs);
+    e.frames = std::mem::take(&mut b.frames);
     e.globals_of(&b.global_defs());
     Ok(e.module(&bodies, module_name))
 }

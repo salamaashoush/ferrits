@@ -30,6 +30,8 @@ pub struct Emitter<'a> {
     intrinsics: BTreeSet<String>,
     /// Captured-environment layouts, in the order the builder assigned them.
     pub envs: Vec<Vec<&'static str>>,
+    /// Coroutine frame layouts, in the order the builder assigned them.
+    pub frames: Vec<Vec<&'static str>>,
     /// The LLVM type held in each module global.
     global_ll: std::collections::HashMap<String, &'static str>,
 }
@@ -55,6 +57,7 @@ impl<'a> Emitter<'a> {
             globals: String::new(),
             intrinsics: BTreeSet::new(),
             envs: Vec::new(),
+            frames: Vec::new(),
             global_ll: std::collections::HashMap::new(),
         }
     }
@@ -121,6 +124,10 @@ impl<'a> Emitter<'a> {
         for (i, fields) in self.envs.iter().enumerate() {
             let f = if fields.is_empty() { "i8".to_string() } else { fields.join(", ") };
             let _ = writeln!(m, "%Env.{i} = type {{ {f} }}");
+        }
+        for (i, fields) in self.frames.iter().enumerate() {
+            let f = if fields.is_empty() { "i8".to_string() } else { fields.join(", ") };
+            let _ = writeln!(m, "%AFrame.{i} = type {{ {f} }}");
         }
         for name in &self.a.class_order {
             let c = &self.a.classes[name];
@@ -209,6 +216,8 @@ impl<'a> Emitter<'a> {
         };
         let ret_ll = if b.is_entry {
             "i32"
+        } else if b.coroutine.is_some() {
+            "void"
         } else if b.env_shape.is_some() && b.ret.0.is_num() {
             "double"
         } else {
@@ -418,6 +427,7 @@ impl<'a> Emitter<'a> {
             FieldOwner::Shape(i) => format!("%S.{i}"),
             FieldOwner::Tuple(i) => format!("%T.{i}"),
             FieldOwner::Env(i) => format!("%Env.{i}"),
+            FieldOwner::Frame(i) => format!("%AFrame.{i}"),
         }
     }
 
@@ -509,6 +519,21 @@ impl<'a> Emitter<'a> {
                 self.line(format!("store ptr {envp}, ptr {pe}"));
                 (clo, "ptr".into())
             }
+            RValue::Tuple { shape, items } => {
+                let size = (items.len().max(1) * 8) as u64;
+                self.rt_used("ts_alloc");
+                let obj = self.t();
+                self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
+                for (i, f) in items.iter().enumerate() {
+                    let (v, ll) = self.operand(b, f);
+                    let p = self.t();
+                    self.line(format!(
+                        "{p} = getelementptr inbounds %T.{shape}, ptr {obj}, i32 0, i32 {i}"
+                    ));
+                    self.line(format!("store {ll} {v}, ptr {p}"));
+                }
+                (obj, "ptr".into())
+            }
             RValue::Object { shape, fields } => {
                 let size = self.a.shapes.get(*shape as usize).map(|s| s.size).unwrap_or(8);
                 self.rt_used("ts_alloc");
@@ -571,11 +596,6 @@ impl<'a> Emitter<'a> {
                 let t = self.t();
                 self.line(format!("{t} = load double, ptr {v}"));
                 (t, "double".into())
-            }
-            other => {
-                // Everything reaching here is a form the builder does not yet
-                // produce; leaving it silent would emit wrong code.
-                unimplemented!("emit: {other}")
             }
         }
     }
@@ -646,6 +666,13 @@ impl<'a> Emitter<'a> {
             // view of a capture does not depend on how the frame held it.
             FieldOwner::Env(i) => self
                 .envs
+                .get(*i as usize)
+                .and_then(|fs: &Vec<&'static str>| fs.get(index as usize))
+                .copied()
+                .unwrap_or("ptr")
+                .into(),
+            FieldOwner::Frame(i) => self
+                .frames
                 .get(*i as usize)
                 .and_then(|fs: &Vec<&'static str>| fs.get(index as usize))
                 .copied()
@@ -961,6 +988,25 @@ impl<'a> Emitter<'a> {
                     label(*then),
                     label(*else_)
                 ));
+            }
+            Term::Return(None) if b.coroutine.is_some() => {
+                self.rt_used("ts_task_resolve");
+                self.line("call void @ts_task_resolve(i64 0)");
+                self.line("ret void");
+            }
+            Term::Return(Some(o)) if b.coroutine.is_some() => {
+                let (v, ll) = self.operand(b, o);
+                self.rt_used("ts_task_resolve");
+                // The promise carries the value as raw bits, whatever it is.
+                let bits = self.t();
+                match ll.as_str() {
+                    "double" => self.line(format!("{bits} = bitcast double {v} to i64")),
+                    "ptr" => self.line(format!("{bits} = ptrtoint ptr {v} to i64")),
+                    "i1" => self.line(format!("{bits} = zext i1 {v} to i64")),
+                    _ => self.line(format!("{bits} = add i64 {v}, 0")),
+                }
+                self.line(format!("call void @ts_task_resolve(i64 {bits})"));
+                self.line("ret void");
             }
             Term::Return(None) => {
                 if b.is_entry {

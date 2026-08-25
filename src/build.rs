@@ -99,6 +99,10 @@ pub struct Builder<'a> {
     globals: HashMap<SymbolId, (String, Ty, Repr)>,
     /// Captured-environment layouts, one per lambda, in assignment order.
     pub envs: Vec<Vec<&'static str>>,
+    /// Coroutine frame layouts, one per async function.
+    pub frames: Vec<Vec<&'static str>>,
+    /// Which frame belongs to which async function.
+    pub frame_of: HashMap<String, u32>,
     /// Bodies lifted out of expressions, emitted alongside the rest.
     pub extra: Vec<Body>,
     /// Parameters that have to be moved into a cell once the entry block
@@ -140,6 +144,8 @@ impl<'a> Builder<'a> {
             used_rt: std::collections::BTreeSet::new(),
             globals: HashMap::new(),
             envs: Vec::new(),
+            frames: Vec::new(),
+            frame_of: HashMap::new(),
             extra: Vec::new(),
             param_cells: Vec::new(),
             param_patterns: Vec::new(),
@@ -559,6 +565,9 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<Body> {
         let name = sig.ll_name.trim_start_matches('@').to_string();
+        if sig.is_async {
+            return self.build_coroutine(sig, &name, params, fbody, span);
+        }
         self.body = Body::new(name, (sig.ret.clone(), sig.ret_repr));
         self.body.is_async = sig.is_async;
         self.vars.clear();
@@ -1151,6 +1160,24 @@ impl<'a> Builder<'a> {
 
         let (rv, subject_ty, sr) = self.expr(&s.right)?;
         let subject = self.materialise(rv, subject_ty.clone(), sr);
+        // An iterator is drained into an array once, rather than resumed per
+        // turn: the runtime already builds the backing array, and walking it by
+        // index keeps the loop the same shape as any other for-of.
+        let (subject, subject_ty) = match subject_ty.inner().clone() {
+            Ty::Iter(e) => {
+                let arr_ty = Ty::Array(e);
+                let rv = self.rt_call("ts_iter_rest", vec![subject], arr_ty.clone(), Repr::F64);
+                let v = self.materialise(rv, arr_ty.clone(), Repr::F64);
+                (v, arr_ty)
+            }
+            Ty::Str => {
+                let arr_ty = Ty::Array(Box::new(Ty::Str));
+                let rv = self.rt_call("ts_str_chars", vec![subject], arr_ty.clone(), Repr::F64);
+                let v = self.materialise(rv, arr_ty.clone(), Repr::F64);
+                (v, arr_ty)
+            }
+            _ => (subject, subject_ty),
+        };
         let Ty::Array(elem) = subject_ty.inner().clone() else {
             return err(
                 s.span,
@@ -1408,6 +1435,27 @@ impl<'a> Builder<'a> {
             Expression::NewExpression(n) => self.new_expr(n),
             Expression::ObjectExpression(o) => self.object_lit(o),
             Expression::ChainExpression(c) => self.chain(c),
+            Expression::AwaitExpression(aw) => {
+                // The body has a real stack, so awaiting is a call that parks
+                // it and resumes where it left off. The promise carries its
+                // value as raw bits.
+                let node = aw.node_id();
+                let ty = self.node_ty(node);
+                let repr = self.node_repr(node);
+                let (rv, pt, pr) = self.expr(&aw.argument)?;
+                let p = self.materialise(rv, pt.clone(), pr);
+                let bits = self.into_temp(
+                    self.rt_call_args("ts_await", vec![p]),
+                    Ty::Num,
+                    Repr::Int,
+                );
+                self.used_rt.insert("ts_await");
+                if ty == Ty::Void {
+                    return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, repr));
+                }
+                let v = self.into_temp(RValue::FromBits(bits, ty.clone()), ty.clone(), Repr::F64);
+                Ok(self.convert(RValue::Use(v), ty.clone(), Repr::F64, &ty, repr))
+            }
             Expression::ArrowFunctionExpression(f) => {
                 self.lambda(f.node_id(), &f.params, LamBody::Arrow(f), f.span)
             }
@@ -4256,6 +4304,131 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// The body of an async function. It is an ordinary body whose parameters
+    /// arrive in a heap frame instead of registers, and whose return resolves
+    /// the promise the spawner already handed the caller.
+    fn build_coroutine(
+        &mut self,
+        sig: &FnSig,
+        name: &str,
+        params: &'a FormalParameters<'a>,
+        fbody: &'a FunctionBody<'a>,
+        span: Span,
+    ) -> R<Body> {
+        let frame = self.frames.len() as u32;
+        let param_lls: Vec<&'static str> = sig
+            .params
+            .iter()
+            .zip(&sig.param_repr)
+            .map(|(t, r)| t.ll_repr(*r))
+            .collect();
+        self.frames.push(param_lls.clone());
+        self.frame_of.insert(name.to_string(), frame);
+
+        self.body = Body::new(format!("{name}.body"), (sig.ret.clone(), sig.ret_repr));
+        self.body.is_async = true;
+        self.body.coroutine = Some(Coroutine { frame, param_lls });
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.cleanups.clear();
+
+        let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
+        self.body.params.push(fr);
+
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+
+        for (i, p) in params.items.iter().enumerate() {
+            let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            let read = RValue::Load(Place::Field {
+                base: fr,
+                index: i as u32,
+                owner: FieldOwner::Frame(frame),
+            });
+            let v = self.into_temp(read, ty.clone(), repr);
+            self.bind_pattern(&p.pattern, v, &ty, repr)?;
+        }
+
+        for st in &fbody.statements {
+            self.stmt(st)?;
+        }
+        self.terminate(Term::Return(None));
+        let _ = span;
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// The spawner half: pack the arguments into a frame, start the coroutine,
+    /// and hand back the promise it will settle.
+    pub fn build_spawners(&mut self, program: &'a Program<'a>) -> R<Vec<Body>> {
+        let mut out = Vec::new();
+        for stmt in &program.body {
+            let Statement::FunctionDeclaration(f) = stmt else { continue };
+            let Some(id) = &f.id else { continue };
+            let Some(sig) = self.a.fns.get(id.name.as_str()).cloned() else { continue };
+            if !sig.is_async {
+                continue;
+            }
+            let name = sig.ll_name.trim_start_matches('@').to_string();
+            let Some(&frame) = self.frame_of.get(&name) else { continue };
+
+            self.body = Body::new(
+                name.clone(),
+                (Ty::Promise(Box::new(sig.ret.clone())), Repr::F64),
+            );
+            self.vars.clear();
+            let mut args = Vec::new();
+            for (i, t) in sig.params.iter().enumerate() {
+                let r = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+                let l = self.body.new_local(t.clone(), r, None);
+                self.body.params.push(l);
+                args.push(l);
+            }
+            let entry = self.fresh();
+            self.reachable.clear();
+            self.start_entry(entry);
+
+            let size = (sig.params.len().max(1) * 8) as i64;
+            let fr = self.into_temp(
+                RValue::Call {
+                    func: Callee::Runtime("ts_alloc"),
+                    args: vec![Operand::Const(Const::Int(size))],
+                },
+                Ty::Undef,
+                Repr::F64,
+            );
+            self.used_rt.insert("ts_alloc");
+            let Some(frl) = fr.local() else { continue };
+            for (i, &a) in args.iter().enumerate() {
+                self.emit(StmtKind::Assign(
+                    Place::Field { base: frl, index: i as u32, owner: FieldOwner::Frame(frame) },
+                    RValue::Use(Operand::Copy(Place::Local(a))),
+                ));
+            }
+            let promise = self.into_temp(
+                RValue::Call {
+                    func: Callee::Runtime("ts_spawn"),
+                    args: vec![
+                        Operand::Const(Const::FnRef(format!("{name}.body"))),
+                        fr,
+                    ],
+                },
+                Ty::Promise(Box::new(sig.ret.clone())),
+                Repr::F64,
+            );
+            self.used_rt.insert("ts_spawn");
+            self.terminate(Term::Return(Some(promise)));
+            out.push(std::mem::replace(
+                &mut self.body,
+                Body::new(String::new(), (Ty::Void, Repr::Int)),
+            ));
+        }
+        Ok(out)
+    }
+
     fn flush_param_cells(&mut self) {
         for (from, cell) in std::mem::take(&mut self.param_cells) {
             self.emit(StmtKind::Assign(
@@ -4334,6 +4507,21 @@ impl<'a> Builder<'a> {
     fn array_lit(&mut self, a: &'a ArrayExpression<'a>) -> R<(RValue, Ty, Repr)> {
         let node = a.node_id();
         let ty = self.node_ty(node);
+        if let Ty::Tuple(items) = ty.inner().clone() {
+            let Some(&shape) = self.a.tuple_shape.get(&items) else {
+                return err(a.span, "unknown tuple layout");
+            };
+            let mut fields = Vec::new();
+            for (i, el) in a.elements.iter().enumerate() {
+                let Some(e) = el.as_expression() else {
+                    return err(a.span, "a hole in a tuple is not supported yet in the MIR builder");
+                };
+                let want = items.get(i).cloned().unwrap_or(Ty::Void);
+                let (rv, t, r) = self.expr_as(e, &want, Repr::F64)?;
+                fields.push(self.materialise(rv, t, r));
+            }
+            return Ok((RValue::Tuple { shape, items: fields }, ty, Repr::F64));
+        }
         let Ty::Array(elem) = ty.inner().clone() else {
             return err(a.span, "an array literal of this type is not supported yet in the MIR builder");
         };
