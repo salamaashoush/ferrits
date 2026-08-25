@@ -41,7 +41,7 @@ enum { TS_STR_FLAT = 0, TS_STR_VIEW = 1, TS_STR_ROPE = 2 };
 
 typedef struct TsString {
   int32_t rc;
-  int32_t kind;
+  int32_t kind;  // TS_STR_FLAT, TS_STR_VIEW or TS_STR_ROPE
   int64_t len;  // bytes
   const char *data;
   struct TsString *left;   // ROPE: left child.  VIEW: the string owning `data`.
@@ -137,7 +137,9 @@ static void ts_stats_dump(void) {
 __attribute__((constructor)) static void ts_stats_install(void) {
   atexit(ts_stats_dump);
 }
+uint64_t ts_stats_live(void) { return ts_stats.live; }
 #else
+uint64_t ts_stats_live(void) { return 0; }
 #define stat_req_k(n, k) ((void)0)
 #define stat_reserve(n)  ((void)0)
 #define stat_release(n)  ((void)0)
@@ -162,28 +164,90 @@ static void *xalloc_k(size_t n, enum TsAllocKind k) {
 static char *bump_ptr = NULL;
 static size_t bump_left = 0;
 
-static void *bump_k(size_t n, enum TsAllocKind k) {
-  n = (n + 15) & ~(size_t)15;
+// Segregated free lists over the bump chunks.
+//
+// A pointer bump cannot hand anything back, which is the whole reason nothing
+// was ever freed. Recycling through a per-size-class list keeps allocation at
+// a load and a store on the hot path, which is what Perceus's reuse analysis
+// needs: freeing a value and immediately allocating one the same size has to
+// hit the same address rather than walking a general-purpose allocator.
+//
+// Sizes above the small limit go straight to malloc so a large buffer can be
+// returned to the OS instead of pinning a chunk forever.
+#define TS_SMALL_MAX 1024
+#define TS_NCLASS    (TS_SMALL_MAX / 16 + 1)
+static void *ts_free_list[TS_NCLASS];
+
+// The tail of a retired chunk would otherwise be stranded. Cutting it into
+// the free list for its own size class costs one push and reclaims what a
+// large allocation arriving at an awkward moment used to waste.
+static void bump_retire_tail(void) {
+  size_t left = bump_left & ~(size_t)15;
+  if (left < 16 || left >= TS_SMALL_MAX) return;
+  size_t c = left >> 4;
+  *(void **)bump_ptr = ts_free_list[c];
+  ts_free_list[c] = bump_ptr;
+}
+
+static void *raw_alloc(size_t n) {  // `n` is already a multiple of 16
+  size_t c = n >> 4;
+  if (c < TS_NCLASS) {
+    void *p = ts_free_list[c];
+    if (p) {
+      ts_free_list[c] = *(void **)p;
+      return p;
+    }
+  } else {
+    void *p = malloc(n);
+    if (!p) {
+      fputs("tsllvm: out of memory\n", stderr);
+      exit(1);
+    }
+    stat_reserve(n);
+    return p;
+  }
   if (n > bump_left) {
+    bump_retire_tail();
     size_t chunk = n > TS_CHUNK ? n : TS_CHUNK;
     bump_ptr = malloc(chunk);
     if (!bump_ptr) {
       fputs("tsllvm: out of memory\n", stderr);
       exit(1);
     }
-    // The tail of the old chunk is stranded, so it is reserved and never
-    // returns; counting the whole new chunk is what makes `reserved` line up
-    // with RSS instead of understating it.
     bump_left = chunk;
     stat_reserve(chunk);
   }
   void *p = bump_ptr;
   bump_ptr += n;
   bump_left -= n;
+  return p;
+}
+
+static void raw_free(void *p, size_t n) {
+  n = (n + 15) & ~(size_t)15;
+  size_t c = n >> 4;
+  if (c < TS_NCLASS) {
+    *(void **)p = ts_free_list[c];
+    ts_free_list[c] = p;
+    return;
+  }
+  free(p);
+}
+
+static void *bump_k(size_t n, enum TsAllocKind k) {
+  n = (n + 15) & ~(size_t)15;
+  void *p = raw_alloc(n);
   stat_req_k(n, k);
   return p;
 }
 #define bump(n) bump_k((n), TS_K_MISC)
+
+// Paired with bump_k: releases an allocation back to its size class.
+static void bump_free(void *p, size_t n) {
+  n = (n + 15) & ~(size_t)15;
+  stat_release(n);
+  raw_free(p, n);
+}
 
 static void trap(const char *msg) {
   fprintf(stderr, "tsllvm: %s\n", msg);
@@ -191,6 +255,8 @@ static void trap(const char *msg) {
 }
 
 const char *ts_str_flatten(TsString *s);
+void ts_str_drop(TsString *s);
+void ts_str_dup(TsString *s);
 
 void *ts_alloc(int64_t size) {
   void *p = bump_k((size_t)size, TS_K_OBJECT);
@@ -230,6 +296,39 @@ static int64_t byte_at(const TsString *s, int64_t idx) {
 static int64_t u16_at(const TsString *s, int64_t byte) {
   if (s->u16len == s->len) return byte;
   return u16_len_of(s->data, byte);
+}
+
+// Releasing a string releases whatever it borrows: a view holds its owner
+// alive, a rope holds both children, and a flat string owns its bytes.
+//
+// The walk is iterative along the left spine. `s = s + x` in a loop builds a
+// rope whose depth is the iteration count and split() chains views, so
+// recursing on those would overflow the stack on exactly the inputs this is
+// meant to handle. Right children of a rope are shallow, so they recurse.
+void ts_str_drop(TsString *s) {
+  while (s) {
+    if (s->rc == TS_RC_PERSISTENT) return;
+    if (--s->rc > 0) return;
+    TsString *next = NULL;
+    switch (s->kind) {
+      case TS_STR_VIEW:
+        next = s->left;
+        break;
+      case TS_STR_ROPE:
+        ts_str_drop(s->right);
+        next = s->left;
+        break;
+      default:  // TS_STR_FLAT owns its buffer
+        if (s->data) bump_free((void *)s->data, (size_t)s->len + 1);
+        break;
+    }
+    bump_free(s, sizeof(TsString));
+    s = next;
+  }
+}
+
+void ts_str_dup(TsString *s) {
+  if (s && s->rc != TS_RC_PERSISTENT) s->rc++;
 }
 
 int64_t ts_str_u16_len(TsString *s) {
@@ -272,32 +371,51 @@ const char *ts_str_flatten(TsString *s) {
   rope_copy(s, &out);
   *out = 0;
   s->data = buf;
+  // The children have been copied out and the node now owns its bytes, so the
+  // references it held have to go. Clearing the fields without releasing them
+  // is what would strand the whole left spine of a concatenation loop.
+  TsString *l = s->left, *r = s->right;
   s->kind = TS_STR_FLAT;
   s->left = NULL;
   s->right = NULL;
+  ts_str_drop(l);
+  ts_str_drop(r);
   return buf;
 }
 
 // Short results are flattened eagerly: a rope node costs more than the copy.
 #define TS_ROPE_MIN 32
 
+// The convention every string helper follows: arguments are borrowed, the
+// returned string is owned by the caller, and anything kept past the call is
+// dup'd. Getting this wrong is silent, so it is stated once here rather than
+// rediscovered at each site.
 TsString *ts_str_concat(TsString *a, TsString *b) {
   int64_t n = a->len + b->len;
-  if (n == a->len) return a;
-  if (n == b->len) return b;
+  if (n == a->len) {
+    ts_str_dup(a);
+    return a;
+  }
+  if (n == b->len) {
+    ts_str_dup(b);
+    return b;
+  }
   if (n < TS_ROPE_MIN) {
-    char *buf = bump((size_t)n + 1);
+    char *buf = bump_k((size_t)n + 1, TS_K_STR_DATA);
     memcpy(buf, ts_str_flatten(a), (size_t)a->len);
     memcpy(buf + a->len, ts_str_flatten(b), (size_t)b->len);
     buf[n] = 0;
     return str_alloc(buf, n);
   }
-  TsString *s = bump(sizeof(TsString));
+  TsString *s = bump_k(sizeof(TsString), TS_K_STR_HDR);
+  s->rc = 1;
   s->len = n;
   s->data = NULL;
   s->kind = TS_STR_ROPE;
   s->left = a;
   s->right = b;
+  ts_str_dup(a);
+  ts_str_dup(b);
   s->u16len = a->u16len + b->u16len;
   return s;
 }
@@ -312,13 +430,13 @@ int32_t ts_str_eq(TsString *a, TsString *b) {
 // spec's fixed-vs-exponential formatting rules, which %g does not match.
 TsString *ts_num_to_str(double x) {
   char buf[64], out[64];
-  if (isnan(x)) return str_alloc(strcpy(xalloc_k(4, TS_K_STR_DATA), "NaN"), 3);
+  if (isnan(x)) return str_alloc(strcpy(bump_k(4, TS_K_STR_DATA), "NaN"), 3);
   if (isinf(x)) {
     const char *s = x > 0 ? "Infinity" : "-Infinity";
     int64_t n = (int64_t)strlen(s);
-    return str_alloc(memcpy(xalloc_k((size_t)n + 1, TS_K_STR_DATA), s, (size_t)n + 1), n);
+    return str_alloc(memcpy(bump_k((size_t)n + 1, TS_K_STR_DATA), s, (size_t)n + 1), n);
   }
-  if (x == 0) return str_alloc(strcpy(xalloc_k(2, TS_K_STR_DATA), "0"), 1);
+  if (x == 0) return str_alloc(strcpy(bump_k(2, TS_K_STR_DATA), "0"), 1);
 
   for (int prec = 0; prec <= 17; prec++) {
     snprintf(buf, sizeof buf, "%.*e", prec, x);
@@ -365,20 +483,20 @@ TsString *ts_num_to_str(double x) {
   }
   *o = 0;
   int64_t len = o - out;
-  return str_alloc(memcpy(xalloc_k((size_t)len + 1, TS_K_STR_DATA), out, (size_t)len + 1), len);
+  return str_alloc(memcpy(bump_k((size_t)len + 1, TS_K_STR_DATA), out, (size_t)len + 1), len);
 }
 
 // Integers skip the shortest-round-trip search entirely.
 TsString *ts_int_to_str(int64_t v) {
   char buf[24];
   int n = snprintf(buf, sizeof buf, "%lld", (long long)v);
-  return str_alloc(memcpy(xalloc_k((size_t)n + 1, TS_K_STR_DATA), buf, (size_t)n + 1), n);
+  return str_alloc(memcpy(bump_k((size_t)n + 1, TS_K_STR_DATA), buf, (size_t)n + 1), n);
 }
 
 TsString *ts_bool_to_str(int32_t b) {
   const char *s = b ? "true" : "false";
   int64_t n = (int64_t)strlen(s);
-  return str_alloc(memcpy(xalloc_k((size_t)n + 1, TS_K_STR_DATA), s, (size_t)n + 1), n);
+  return str_alloc(memcpy(bump_k((size_t)n + 1, TS_K_STR_DATA), s, (size_t)n + 1), n);
 }
 
 // ----------------------------------------------------------------- arrays
@@ -560,6 +678,7 @@ static TsString *str_sub(TsString *s, int64_t from, int64_t to) {
   v->len = n;
   v->data = base + from;
   v->left = s;  // the owner of `data`, kept alive for as long as the view is
+  ts_str_dup(s);
   v->right = NULL;
   // An all-ASCII parent has all-ASCII slices, so the scan is skipped.
   v->u16len = (s->u16len == s->len) ? n : u16_len_of(base + from, n);
