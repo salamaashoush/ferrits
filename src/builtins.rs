@@ -155,46 +155,26 @@ pub fn elem_kind(t: &Ty, int_repr: bool) -> i32 {
 
 /// Members of the supported `node:` modules. The module name is normalised
 /// (`node:fs` and `fs` are the same) before lookup.
+/// The `node:` surface lives in `modules.rs`, where each member's type and its
+/// lowering are declared on the same line. These forward so callers that only
+/// want the type do not have to know that.
 pub fn module_member(module: &str, name: &str) -> Option<Sig> {
-    use Ty::*;
-    match (module, name) {
-        // Node returns a Buffer when no encoding is given and there is no
-        // Buffer type here, so the encoding is required rather than silently
-        // returning something different.
-        ("fs", "readFileSync") => sig(vec![Str, Str], Str),
-        ("fs", "writeFileSync") | ("fs", "appendFileSync") => sig(vec![Str, Str], Void),
-        ("fs", "existsSync") => sig(vec![Str], Bool),
-        ("fs", "readdirSync") => sig(vec![Str], Array(Box::new(Str))),
-        ("fs", "mkdirSync") => sig(vec![Str], Void),
-        ("fs", "unlinkSync") | ("fs", "rmSync") => sig(vec![Str], Void),
-        ("path", "join") => sig_opt(vec![Str, Str, Str, Str], Str, 1),
-        ("path", "resolve") => sig_opt(vec![Str, Str, Str, Str], Str, 1),
-        ("path", "basename") => sig_opt(vec![Str, Str], Str, 1),
-        ("path", "dirname") | ("path", "extname") => sig(vec![Str], Str),
-        ("os", "platform") => sig(vec![], Str),
-        ("process", "exit") => sig_opt(vec![Num], Never, 0),
-        ("process", "cwd") => sig(vec![], Str),
-        _ => None,
+    let m = crate::modules::find(module, name)?;
+    if m.is_property {
+        return None;
     }
+    Some(m.sig())
 }
 
 /// Non-callable members, i.e. properties.
 pub fn module_property(module: &str, name: &str) -> Option<Ty> {
-    use Ty::*;
-    match (module, name) {
-        ("process", "argv") => Some(Array(Box::new(Str))),
-        ("process", "env") => Some(Map(Box::new(Str), Box::new(Str))),
-        ("process", "platform") => Some(Str),
-        _ => None,
+    let m = crate::modules::find(module, name)?;
+    if !m.is_property {
+        return None;
     }
+    Some((m.ret)())
 }
 
 pub fn normalise_module(spec: &str) -> Option<&'static str> {
-    match spec.trim_start_matches("node:") {
-        "fs" => Some("fs"),
-        "path" => Some("path"),
-        "os" => Some("os"),
-        "process" => Some("process"),
-        _ => None,
-    }
+    crate::modules::normalise(spec)
 }

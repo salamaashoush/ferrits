@@ -4,6 +4,7 @@ mod mir;
 mod emit;
 mod infer;
 mod lower;
+mod modules;
 mod rt;
 mod ty;
 mod verify;

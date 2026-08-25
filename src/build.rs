@@ -176,6 +176,7 @@ impl<'a> Builder<'a> {
                     | Statement::ImportDeclaration(_)
                     | Statement::TSTypeAliasDeclaration(_)
                     | Statement::TSInterfaceDeclaration(_)
+                    | Statement::TSEnumDeclaration(_)
             ) {
                 continue;
             }
@@ -1261,6 +1262,9 @@ impl<'a> Builder<'a> {
 
         if let Expression::StaticMemberExpression(m) = &c.callee {
             let prop = m.property.name.as_str().to_string();
+            if let Some(module) = self.module_of(&m.object) {
+                return self.module_call(&module, &prop, c);
+            }
             if let Expression::Identifier(obj) = &m.object {
                 if self.sem.scoping().get_reference(obj.reference_id()).symbol_id().is_none() {
                     match obj.name.as_str() {
@@ -1286,6 +1290,9 @@ impl<'a> Builder<'a> {
 
         if let Expression::Identifier(id) = &c.callee {
             let sym = self.sem.scoping().get_reference(id.reference_id()).symbol_id();
+            if let Some((module, member)) = sym.and_then(|s| self.a.imports.get(&s)).cloned() {
+                return self.module_call(&module, &member, c);
+            }
             // A local of function type shadows a declaration of the same name,
             // and is called through its closure rather than directly.
             let shadowed = sym.is_some_and(|s| self.vars.contains_key(&s));
@@ -1318,6 +1325,148 @@ impl<'a> Builder<'a> {
 
     /// `console.log(a, b)` becomes a begin, one call per argument typed by what
     /// it is, and an end. The runtime owns the separator and the newline.
+    /// A call into one of the `node:` modules. The table in `modules.rs` says
+    /// which helper it becomes and how the arguments line up, so nothing about
+    /// the shape of a built-in is written down twice.
+    fn module_call(
+        &mut self,
+        module: &str,
+        member: &str,
+        c: &'a CallExpression<'a>,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(m) = crate::modules::find(module, member) else {
+            return err(
+                c.span,
+                format!("`{module}.{member}` is not supported yet in the MIR builder"),
+            );
+        };
+        let sig = m.sig();
+        let ret = sig.ret.clone();
+        let ret_repr = if ret.is_num() { Repr::F64 } else { Repr::F64 };
+        let given = c.arguments.len();
+        let supplied = self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
+
+        match m.lower {
+            crate::modules::Lower::Rt(name, spec) => {
+                let Some(rt) = crate::rt::find(name) else {
+                    return err(c.span, format!("the runtime has no `{name}`"));
+                };
+                let mut args = Vec::new();
+                for a in spec {
+                    args.push(match a {
+                        crate::modules::Arg::At(i) => match supplied.get(*i) {
+                            Some(o) => o.clone(),
+                            None => {
+                                return err(
+                                    c.span,
+                                    format!("`{module}.{member}` needs {} arguments", i + 1),
+                                )
+                            }
+                        },
+                        crate::modules::Arg::AtOr(i, lit) => match supplied.get(*i) {
+                            Some(o) => o.clone(),
+                            None => Operand::Const(self.lit(*lit)),
+                        },
+                        crate::modules::Arg::Const(lit) => Operand::Const(self.lit(*lit)),
+                        crate::modules::Arg::Given => {
+                            Operand::Const(Const::Int(given as i64))
+                        }
+                    });
+                }
+                let rv = self.rt_call(rt.name, args, ret.clone(), ret_repr);
+                Ok((rv, ret, ret_repr))
+            }
+            crate::modules::Lower::Value(name) => {
+                let Some(rt) = crate::rt::find(name) else {
+                    return err(c.span, format!("the runtime has no `{name}`"));
+                };
+                let rv = self.rt_call(rt.name, vec![], ret.clone(), ret_repr);
+                Ok((rv, ret, ret_repr))
+            }
+            crate::modules::Lower::Custom => {
+                self.module_custom(module, member, supplied, ret, ret_repr, c.span)
+            }
+        }
+    }
+
+    /// The few members whose lowering is not a call with rearranged arguments.
+    fn module_custom(
+        &mut self,
+        module: &str,
+        member: &str,
+        args: Vec<Operand>,
+        ret: Ty,
+        ret_repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        match (module, member) {
+            // path.join takes any number of segments, so they are packed into
+            // an array the runtime walks.
+            ("path", "join") | ("path", "resolve") => {
+                let arr = self.into_temp(
+                    RValue::Array {
+                        elem: Ty::Str,
+                        elem_repr: Repr::F64,
+                        items: args,
+                    },
+                    Ty::Array(Box::new(Ty::Str)),
+                    Repr::F64,
+                );
+                let rv = self.rt_call("ts_path_join", vec![arr], ret.clone(), ret_repr);
+                Ok((rv, ret, ret_repr))
+            }
+            _ => err(
+                span,
+                format!("`{module}.{member}` is not supported yet in the MIR builder"),
+            ),
+        }
+    }
+
+    fn lit(&mut self, l: crate::modules::Lit) -> Const {
+        match l {
+            crate::modules::Lit::Int(i) => Const::Int(i),
+            crate::modules::Lit::F64(f) => Const::F64(f.to_bits()),
+            crate::modules::Lit::Bool(b) => Const::Bool(b),
+            crate::modules::Lit::Str(s) => {
+                let i = self.intern(s);
+                Const::Str(i)
+            }
+            crate::modules::Lit::Undef => Const::Undef,
+        }
+    }
+
+    /// Reading a property off a module, such as `process.argv`.
+    fn module_property(
+        &mut self,
+        module: &str,
+        name: &str,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(m) = crate::modules::find(module, name) else {
+            return err(span, format!("`{module}.{name}` is not supported yet in the MIR builder"));
+        };
+        let ret = (m.ret)();
+        match m.lower {
+            crate::modules::Lower::Value(helper) | crate::modules::Lower::Rt(helper, _) => {
+                let rv = self.rt_call(helper, vec![], ret.clone(), Repr::F64);
+                Ok((rv, ret, Repr::F64))
+            }
+            crate::modules::Lower::Custom => {
+                err(span, format!("`{module}.{name}` is not supported yet in the MIR builder"))
+            }
+        }
+    }
+
+    /// The module an expression names, whether through a namespace import or
+    /// the bare global.
+    fn module_of(&self, e: &'a Expression<'a>) -> Option<String> {
+        let Expression::Identifier(id) = e else { return None };
+        match self.sem.scoping().get_reference(id.reference_id()).symbol_id() {
+            Some(sym) => self.a.namespaces.get(&sym).cloned(),
+            None => crate::modules::normalise(id.name.as_str()).map(str::to_string),
+        }
+    }
+
     fn console_log(&mut self, c: &'a CallExpression<'a>, to_err: bool) -> R<(RValue, Ty, Repr)> {
         let begin = if to_err { "ts_err_begin" } else { "ts_log_begin" };
         let end = if to_err { "ts_err_end" } else { "ts_log_end" };
@@ -1710,6 +1859,9 @@ impl<'a> Builder<'a> {
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
         let prop = m.property.name.as_str();
+        if let Some(module) = self.module_of(&m.object) {
+            return self.module_property(&module, prop, m.span);
+        }
         let (orv, ot, or_) = self.expr(&m.object)?;
         let base = ot.inner().clone();
 
