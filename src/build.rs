@@ -104,6 +104,8 @@ pub struct Builder<'a> {
     /// Parameters that have to be moved into a cell once the entry block
     /// exists, because a closure captures and assigns them.
     param_cells: Vec<(LocalId, LocalId)>,
+    /// Destructured parameters, unpacked once the entry block exists.
+    param_patterns: Vec<(&'a BindingPattern<'a>, LocalId, Ty, Repr)>,
     /// Innermost-last stack of blocks a throw unwinds to. Empty means the
     /// throw leaves the function.
     unwind: Vec<BlockId>,
@@ -140,6 +142,7 @@ impl<'a> Builder<'a> {
             envs: Vec::new(),
             extra: Vec::new(),
             param_cells: Vec::new(),
+            param_patterns: Vec::new(),
         }
     }
 
@@ -402,22 +405,16 @@ impl<'a> Builder<'a> {
         if let Some((m, _)) = declared {
             let params = info.ctor.clone().unwrap_or_default();
             for (i, p) in m.value.params.items.iter().enumerate() {
-                let BindingPattern::BindingIdentifier(id) = &p.pattern else {
-                    return err(p.span, "destructured parameters are not supported yet");
-                };
                 let ty = params.get(i).cloned().unwrap_or(Ty::Void);
                 let repr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
-                let l = self.body.new_local(ty, repr, Some(id.name.to_string()));
-                self.body.params.push(l);
-                if let Some(sym) = self.sym_of(id) {
-                    self.vars.insert(sym, l);
-                }
+                self.bind_param(&p.pattern, ty, repr);
             }
         }
 
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
+        self.unpack_params()?;
         if let Some((m, _)) = declared {
             let params = info.ctor.clone().unwrap_or_default();
             self.bind_defaults(&m.value.params, &params, &info.ctor_repr, info.ctor_min)?;
@@ -478,30 +475,16 @@ impl<'a> Builder<'a> {
         self.this_local = Some(this);
 
         for (i, p) in params.items.iter().enumerate() {
-            let BindingPattern::BindingIdentifier(id) = &p.pattern else {
-                return err(p.span, "destructured parameters are not supported yet");
-            };
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
-            self.body.params.push(l);
-            if let Some(sym) = self.sym_of(id) {
-                self.vars.insert(sym, l);
-                if self.a.boxed.contains(&sym) {
-                    // A captured parameter moves into a cell on entry so the
-                    // closure and the frame share one location.
-                    let cell = self.body.new_local(ty.clone(), repr, None);
-                    self.body.locals[cell as usize].boxed = true;
-                    self.param_cells.push((l, cell));
-                    self.vars.insert(sym, cell);
-                }
-            }
+            self.bind_param(&p.pattern, ty, repr);
         }
 
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
         self.flush_param_cells();
+        self.unpack_params()?;
         self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
         for st in &fbody.statements {
             self.stmt(st)?;
@@ -584,30 +567,16 @@ impl<'a> Builder<'a> {
         self.unwind.clear();
 
         for (i, p) in params.items.iter().enumerate() {
-            let BindingPattern::BindingIdentifier(id) = &p.pattern else {
-                return err(p.span, "destructured parameters are not supported yet");
-            };
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
-            self.body.params.push(l);
-            if let Some(sym) = self.sym_of(id) {
-                self.vars.insert(sym, l);
-                if self.a.boxed.contains(&sym) {
-                    // A captured parameter moves into a cell on entry so the
-                    // closure and the frame share one location.
-                    let cell = self.body.new_local(ty.clone(), repr, None);
-                    self.body.locals[cell as usize].boxed = true;
-                    self.param_cells.push((l, cell));
-                    self.vars.insert(sym, cell);
-                }
-            }
+            self.bind_param(&p.pattern, ty, repr);
         }
 
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
         self.flush_param_cells();
+        self.unpack_params()?;
         self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
         for st in &fbody.statements {
             self.stmt(st)?;
@@ -679,7 +648,15 @@ impl<'a> Builder<'a> {
         let mut boxed_locals = Vec::new();
         for d in &decl.declarations {
             let BindingPattern::BindingIdentifier(id) = &d.id else {
-                return err(d.span, "destructuring is not supported yet in the MIR builder");
+                // A destructuring binding evaluates its source once and then
+                // pulls each name out of it.
+                let Some(init) = &d.init else {
+                    return err(d.span, "a destructuring binding needs an initialiser");
+                };
+                let (rv, t, r) = self.expr(init)?;
+                let src = self.materialise(rv, t.clone(), r);
+                self.bind_pattern(&d.id, src, &t, r)?;
+                continue;
             };
             let Some(sym) = self.sym_of(id) else { continue };
             if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
@@ -732,6 +709,215 @@ impl<'a> Builder<'a> {
             let repr = self.body.repr_of(l);
             let cur = self.into_temp(RValue::Load(Place::Cell(l)), ty, repr);
             self.emit(StmtKind::Assign(Place::Local(l), RValue::NewCell(cur)));
+        }
+    }
+
+    /// Bind every name in a pattern to the matching part of `src`.
+    ///
+    /// The source is read once and each name is a field or an index into it,
+    /// so `const { x, y } = p` costs two loads rather than two evaluations of
+    /// p. Nested patterns recurse, which is what makes `[{ a }, b]` work.
+    fn bind_pattern(
+        &mut self,
+        pattern: &'a BindingPattern<'a>,
+        src: Operand,
+        src_ty: &Ty,
+        src_repr: Repr,
+    ) -> R<()> {
+        match pattern {
+            BindingPattern::BindingIdentifier(id) => {
+                let Some(sym) = self.sym_of(id) else { return Ok(()) };
+                let ty = self.var_ty(sym);
+                let repr = self.var_repr(sym);
+                let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
+                let boxed = self.a.boxed.contains(&sym);
+                self.body.locals[l as usize].boxed = boxed;
+                self.vars.insert(sym, l);
+                let (conv, _, _) =
+                    self.convert(RValue::Use(src), src_ty.clone(), src_repr, &ty, repr);
+                let rv = if boxed {
+                    let v = self.materialise(conv, ty.clone(), repr);
+                    RValue::NewCell(v)
+                } else {
+                    conv
+                };
+                self.emit(StmtKind::Assign(Place::Local(l), rv));
+                Ok(())
+            }
+            BindingPattern::ObjectPattern(o) => {
+                for prop in &o.properties {
+                    let Some(name) = crate::infer::prop_name(&prop.key) else {
+                        return err(o.span, "a computed key is not supported yet in the MIR builder");
+                    };
+                    let (rv, fty, fr) =
+                        self.member_of(src.clone(), src_ty, &name, o.span)?;
+                    let v = self.materialise(rv, fty.clone(), fr);
+                    self.bind_pattern(&prop.value, v, &fty, fr)?;
+                }
+                if o.rest.is_some() {
+                    return err(o.span, "a rest binding is not supported yet in the MIR builder");
+                }
+                Ok(())
+            }
+            BindingPattern::ArrayPattern(a) => {
+                for (i, el) in a.elements.iter().enumerate() {
+                    let Some(el) = el else { continue };
+                    let (rv, ety, er) = self.element_of(src.clone(), src_ty, i, a.span)?;
+                    let v = self.materialise(rv, ety.clone(), er);
+                    self.bind_pattern(el, v, &ety, er)?;
+                }
+                if a.rest.is_some() {
+                    return err(a.span, "a rest binding is not supported yet in the MIR builder");
+                }
+                Ok(())
+            }
+            BindingPattern::AssignmentPattern(p) => {
+                // `{ x = 1 }` takes the default when the field is undefined.
+                let is_missing = self.is_nullish(src.clone(), src_ty);
+                let out = self.temp(src_ty.clone(), src_repr);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(src)));
+                let use_default = self.fresh();
+                let done = self.fresh();
+                self.terminate(Term::If { cond: is_missing, then: use_default, else_: done });
+                self.start(use_default);
+                let (rv, _, _) = self.expr_as(&p.right, src_ty, src_repr)?;
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(done));
+                self.start(done);
+                self.bind_pattern(
+                    &p.left,
+                    Operand::Copy(Place::Local(out)),
+                    src_ty,
+                    src_repr,
+                )
+            }
+        }
+    }
+
+    /// One named field of a value, for a destructuring binding.
+    fn member_of(
+        &mut self,
+        src: Operand,
+        src_ty: &Ty,
+        name: &str,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(base) = src.local() else {
+            return err(span, "this destructuring source is not supported yet in the MIR builder");
+        };
+        match src_ty.inner() {
+            Ty::Shape(idx) => {
+                let Some(shape) = self.a.shapes.get(*idx as usize).cloned() else {
+                    return err(span, "unknown object layout");
+                };
+                let Some(at) = shape.fields.iter().position(|f| f.name == name) else {
+                    return err(span, format!("this object has no field `{name}`"));
+                };
+                let f = shape.fields[at].clone();
+                Ok((
+                    RValue::Load(Place::Field {
+                        base,
+                        index: at as u32,
+                        owner: FieldOwner::Shape(*idx),
+                    }),
+                    f.ty,
+                    f.repr,
+                ))
+            }
+            Ty::Class(cname) => {
+                let Some(info) = self.a.classes.get(cname).cloned() else {
+                    return err(span, format!("unknown class `{cname}`"));
+                };
+                let Some(at) = info.fields.iter().position(|f| f.name == name) else {
+                    return err(span, format!("`{cname}` has no field `{name}`"));
+                };
+                let f = info.fields[at].clone();
+                Ok((
+                    RValue::Load(Place::Field {
+                        base,
+                        index: at as u32,
+                        owner: FieldOwner::Class(cname.clone()),
+                    }),
+                    f.ty,
+                    f.repr,
+                ))
+            }
+            other => err(
+                span,
+                format!("destructuring {other} is not supported yet in the MIR builder"),
+            ),
+        }
+    }
+
+    /// One positional element, for an array or tuple destructuring binding.
+    fn element_of(
+        &mut self,
+        src: Operand,
+        src_ty: &Ty,
+        at: usize,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(base) = src.local() else {
+            return err(span, "this destructuring source is not supported yet in the MIR builder");
+        };
+        match src_ty.inner() {
+            // A tuple has a fixed layout, so each position is a field.
+            Ty::Tuple(items) => {
+                let Some(ety) = items.get(at).cloned() else {
+                    return err(span, format!("this tuple has no element {at}"));
+                };
+                let Some(&shape) = self.a.tuple_shape.get(items) else {
+                    return err(span, "unknown tuple layout");
+                };
+                Ok((
+                    RValue::Load(Place::Field {
+                        base,
+                        index: at as u32,
+                        owner: FieldOwner::Tuple(shape),
+                    }),
+                    ety,
+                    Repr::F64,
+                ))
+            }
+            Ty::Array(elem) => {
+                // Reading past the end gives undefined, as an ordinary index
+                // read does.
+                let e = (**elem).clone();
+                let elem_ty = if e.is_num() { Ty::Num } else { e };
+                let want = elem_ty.clone().opt();
+                let out = self.temp(want.clone(), Repr::F64);
+                let len = self.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
+                let in_range = self.into_temp(
+                    RValue::Binary(BinOp::Lt, Operand::Const(Const::Int(at as i64)), len),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let have = self.fresh();
+                let miss = self.fresh();
+                let join = self.fresh();
+                self.terminate(Term::If { cond: in_range, then: have, else_: miss });
+                self.start(have);
+                let load = RValue::Load(Place::Index {
+                    base,
+                    index: Box::new(Operand::Const(Const::Int(at as i64))),
+                });
+                let (conv, _, _) =
+                    self.convert(load, elem_ty, Repr::F64, &want, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), conv));
+                self.terminate(Term::Goto(join));
+                self.start(miss);
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(Operand::Const(Const::Undef)),
+                ));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                Ok((RValue::Use(Operand::Copy(Place::Local(out))), want, Repr::F64))
+            }
+            other => err(
+                span,
+                format!("destructuring {other} is not supported yet in the MIR builder"),
+            ),
         }
     }
 
@@ -3952,30 +4138,16 @@ impl<'a> Builder<'a> {
         self.body.params.push(env);
 
         for (i, p) in params.items.iter().enumerate() {
-            let BindingPattern::BindingIdentifier(id) = &p.pattern else {
-                return err(p.span, "destructured parameters are not supported yet");
-            };
             let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
-            self.body.params.push(l);
-            if let Some(sym) = self.sym_of(id) {
-                self.vars.insert(sym, l);
-                if self.a.boxed.contains(&sym) {
-                    // A captured parameter moves into a cell on entry so the
-                    // closure and the frame share one location.
-                    let cell = self.body.new_local(ty.clone(), repr, None);
-                    self.body.locals[cell as usize].boxed = true;
-                    self.param_cells.push((l, cell));
-                    self.vars.insert(sym, cell);
-                }
-            }
+            self.bind_param(&p.pattern, ty, repr);
         }
 
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
         self.flush_param_cells();
+        self.unpack_params()?;
 
         // Captures are read out of the environment into ordinary locals, so
         // the rest of the body does not have to know where they came from.
@@ -4038,6 +4210,50 @@ impl<'a> Builder<'a> {
             },
         }
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// Declare one parameter. A destructured parameter still occupies one slot
+    /// in the signature; the names inside it are pulled out of that slot once
+    /// the entry block exists.
+    fn bind_param(
+        &mut self,
+        pattern: &'a BindingPattern<'a>,
+        ty: Ty,
+        repr: Repr,
+    ) -> LocalId {
+        match pattern {
+            BindingPattern::BindingIdentifier(id) => {
+                let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
+                self.body.params.push(l);
+                if let Some(sym) = self.sym_of(id) {
+                    self.vars.insert(sym, l);
+                    if self.a.boxed.contains(&sym) {
+                        // A captured parameter moves into a cell on entry so
+                        // the closure and the frame share one location.
+                        let cell = self.body.new_local(ty, repr, None);
+                        self.body.locals[cell as usize].boxed = true;
+                        self.param_cells.push((l, cell));
+                        self.vars.insert(sym, cell);
+                    }
+                }
+                l
+            }
+            other => {
+                let l = self.body.new_local(ty.clone(), repr, None);
+                self.body.params.push(l);
+                self.param_patterns.push((other, l, ty, repr));
+                l
+            }
+        }
+    }
+
+    /// Pull the names out of every destructured parameter, once the entry
+    /// block exists to hold the loads.
+    fn unpack_params(&mut self) -> R<()> {
+        for (pattern, l, ty, repr) in std::mem::take(&mut self.param_patterns) {
+            self.bind_pattern(pattern, Operand::Copy(Place::Local(l)), &ty, repr)?;
+        }
+        Ok(())
     }
 
     fn flush_param_cells(&mut self) {
