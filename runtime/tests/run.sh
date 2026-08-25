@@ -8,7 +8,7 @@ out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 fail=0
 for t in runtime/tests/*_test.c; do
   n=$(basename "$t" .c)
-  if ! $CC -O2 -DTS_STATS -Wno-deprecated-declarations \
+  if ! $CC -O2 -DTS_STATS -DTS_RC_CHECK -Wno-deprecated-declarations \
         "$t" runtime/runtime.c -lm -o "$out/$n" 2>"$out/err"; then
     echo "FAIL  $n (compile)"; sed -n 1,3p "$out/err"; fail=1; continue
   fi

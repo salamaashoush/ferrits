@@ -223,8 +223,25 @@ static void *raw_alloc(size_t n) {  // `n` is already a multiple of 16
   return p;
 }
 
+// Under -DTS_RC_CHECK a freed block is filled with a pattern before it goes
+// back on the list, so a read through a stale pointer returns something that
+// cannot be mistaken for a live value, and the count is checked for going
+// negative. Emitting dup and drop from the compiler is the part most likely to
+// be wrong, and without this a mistake is silent corruption rather than a
+// failing test.
+#ifdef TS_RC_CHECK
+#define TS_POISON 0xDD
+static void rc_fail(const char *what, const void *p) {
+  fprintf(stderr, "tsllvm: reference counting bug: %s (%p)\n", what, p);
+  abort();
+}
+#endif
+
 static void raw_free(void *p, size_t n) {
   n = (n + 15) & ~(size_t)15;
+#ifdef TS_RC_CHECK
+  memset(p, TS_POISON, n);
+#endif
   size_t c = n >> 4;
   if (c < TS_NCLASS) {
     *(void **)p = ts_free_list[c];
@@ -308,6 +325,11 @@ static int64_t u16_at(const TsString *s, int64_t byte) {
 void ts_str_drop(TsString *s) {
   while (s) {
     if (s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+    if (s->rc < 0) rc_fail("drop of a string whose count is already negative", s);
+    if (s->kind < TS_STR_FLAT || s->kind > TS_STR_ROPE)
+      rc_fail("drop of a string with a corrupt kind, probably already freed", s);
+#endif
     if (--s->rc > 0) return;
     TsString *next = NULL;
     switch (s->kind) {
@@ -328,7 +350,13 @@ void ts_str_drop(TsString *s) {
 }
 
 void ts_str_dup(TsString *s) {
-  if (s && s->rc != TS_RC_PERSISTENT) s->rc++;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("dup of a string whose count is already negative", s);
+  if (s->kind < TS_STR_FLAT || s->kind > TS_STR_ROPE)
+    rc_fail("dup of a string with a corrupt kind, probably already freed", s);
+#endif
+  s->rc++;
 }
 
 int64_t ts_str_u16_len(TsString *s) {
