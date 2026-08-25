@@ -309,6 +309,11 @@ pub enum RValue {
     /// Reading a boxed option back. Only valid where the null case has already
     /// been excluded.
     Unbox(Operand),
+    /// A value as raw bits. Map slots are one machine word whatever they hold,
+    /// so a value goes in as its bit pattern and comes back out by the type the
+    /// map was declared with.
+    ToBits(Operand),
+    FromBits(Operand, Ty),
     /// A call that cannot throw, so it does not need to end its block. Most
     /// runtime helpers are in this class; anything that can unwind is a
     /// `Term::Call` instead, because a release has to be able to run on the
@@ -552,6 +557,8 @@ impl std::fmt::Display for RValue {
             RValue::NewCell(o) => write!(f, "cell {o}"),
             RValue::Box(o) => write!(f, "box {o}"),
             RValue::Unbox(o) => write!(f, "unbox {o}"),
+            RValue::ToBits(o) => write!(f, "bits {o}"),
+            RValue::FromBits(o, t) => write!(f, "{t}::from_bits({o})"),
             RValue::Call { func, args } => write!(f, "call {func:?}({})", join(args)),
         }
     }

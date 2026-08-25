@@ -1205,6 +1205,7 @@ impl<'a> Builder<'a> {
             Expression::TemplateLiteral(t) => self.template(t),
             Expression::NewExpression(n) => self.new_expr(n),
             Expression::ObjectExpression(o) => self.object_lit(o),
+            Expression::ChainExpression(c) => self.chain(c),
             Expression::ArrowFunctionExpression(f) => {
                 self.lambda(f.node_id(), &f.params, LamBody::Arrow(f), f.span)
             }
@@ -1356,6 +1357,35 @@ impl<'a> Builder<'a> {
             let r = self.materialise(rrv, rt.clone(), rr);
             let r = self.to_string_op(r, &rt, rr);
             return Ok((RValue::Binary(BinOp::Concat, l, r), Ty::Str, Repr::F64));
+        }
+
+        // `x == null` is a nullish test, not an identity test: it is true for
+        // undefined as well. `===` stays strict and keeps the two apart.
+        let loose = matches!(
+            b.operator,
+            BinaryOperator::Equality | BinaryOperator::Inequality
+        );
+        if loose {
+            let against_nullish = |e: &Expression<'_>| {
+                matches!(e, Expression::NullLiteral(_))
+                    || matches!(e, Expression::Identifier(id) if id.name == "undefined")
+            };
+            let other = if against_nullish(&b.right) {
+                Some(&b.left)
+            } else if against_nullish(&b.left) {
+                Some(&b.right)
+            } else {
+                None
+            };
+            if let Some(e) = other {
+                let (rv, t, r) = self.expr(e)?;
+                let o = self.materialise(rv, t.clone(), r);
+                let test = self.is_nullish(o, &t);
+                return Ok(match b.operator {
+                    BinaryOperator::Equality => (RValue::Use(test), Ty::Bool, Repr::Int),
+                    _ => (RValue::Unary(UnOp::Not, test), Ty::Bool, Repr::Int),
+                });
+            }
         }
 
         let op = match b.operator {
@@ -2194,8 +2224,10 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
         let elem_repr = Repr::F64;
-        if matches!(prop, "map" | "filter" | "reduce" | "forEach" | "some" | "every" | "findIndex")
-        {
+        if matches!(
+            prop,
+            "map" | "filter" | "reduce" | "forEach" | "some" | "every" | "findIndex" | "find"
+        ) {
             return self.array_iter(prop, recv, elem, c, ty, repr, span);
         }
         match prop {
@@ -2220,13 +2252,42 @@ impl<'a> Builder<'a> {
                 Ok((RValue::Len(recv), Ty::Num, Repr::Int))
             }
             "pop" | "shift" => {
+                // The runtime hands back the payload pointer for an empty
+                // array rather than null, and expects the length to have been
+                // checked first. That check is what makes the result
+                // `T | undefined`, so it happens before the call and not after.
                 let helper: &'static str =
                     if prop == "pop" { "ts_array_pop_slot" } else { "ts_array_shift_slot" };
+                let out = self.temp(ty.clone(), repr);
+                let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+                let have = self.into_temp(
+                    RValue::Binary(BinOp::Gt, len, Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let hit = self.fresh();
+                let miss = self.fresh();
+                let join = self.fresh();
+                self.terminate(Term::If { cond: have, then: hit, else_: miss });
+
+                self.start(hit);
                 let slot = self.boxed_temp(elem.clone(), elem_repr);
                 let call = self.rt_call(helper, vec![recv], elem.clone(), elem_repr);
                 self.emit(StmtKind::Assign(Place::Local(slot), call));
                 let got = RValue::Load(Place::Cell(slot));
-                Ok(self.convert(got, elem.clone(), elem_repr, &ty, repr))
+                let (conv, _, _) = self.convert(got, elem.clone(), elem_repr, &ty, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), conv));
+                self.terminate(Term::Goto(join));
+
+                self.start(miss);
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(Operand::Const(Const::Undef)),
+                ));
+                self.terminate(Term::Goto(join));
+
+                self.start(join);
+                Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
             }
             "join" => {
                 let sep = match c.arguments.first().and_then(|a| a.as_expression()) {
@@ -2283,6 +2344,166 @@ impl<'a> Builder<'a> {
                 format!("`Array.{other}` is not supported yet in the MIR builder"),
             ),
         }
+    }
+
+    /// Map and Set share one hash table in the runtime; a Set is a Map whose
+    /// values are never read. A key arrives as a number and a string, only one
+    /// of which is live, because the table hashes whichever the map was made
+    /// for.
+    fn collection_method(
+        &mut self,
+        prop: &str,
+        recv: Operand,
+        base: &Ty,
+        c: &'a CallExpression<'a>,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (kty, vty) = match base {
+            Ty::Map(k, v) => ((**k).clone(), (**v).clone()),
+            Ty::Set(t) => ((**t).clone(), (**t).clone()),
+            _ => return err(span, "not a collection"),
+        };
+        let is_set = matches!(base, Ty::Set(_));
+
+        let key = match c.arguments.first().and_then(|a| a.as_expression()) {
+            Some(e) => {
+                let (rv, t, r) = self.expr_as(e, &kty, Repr::F64)?;
+                let o = self.materialise(rv, t, r);
+                Some(self.map_key(o, &kty))
+            }
+            None => None,
+        };
+
+        match prop {
+            "set" | "add" => {
+                let Some((kn, ks)) = key else {
+                    return err(span, format!("`{prop}` needs a key"));
+                };
+                let slot = self.boxed_temp(Ty::Num, Repr::Int);
+                let call = self.rt_call(
+                    "ts_map_insert",
+                    vec![recv.clone(), kn, ks],
+                    Ty::Num,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Assign(Place::Local(slot), call));
+                let bits = if is_set {
+                    Operand::Const(Const::Int(0))
+                } else {
+                    let Some(e) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
+                        return err(span, "`set` needs a value");
+                    };
+                    let (rv, t, r) = self.expr_as(e, &vty, Repr::F64)?;
+                    let v = self.materialise(rv, t, r);
+                    self.into_temp(RValue::ToBits(v), Ty::Num, Repr::Int)
+                };
+                self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(bits)));
+                Ok((RValue::Use(recv), ty, repr))
+            }
+            "has" => {
+                let Some((kn, ks)) = key else {
+                    return err(span, "`has` needs a key");
+                };
+                let slot = self.into_temp(
+                    self.rt_call_args("ts_map_slot", vec![recv, kn, ks]),
+                    Ty::Undef,
+                    Repr::F64,
+                );
+                self.used_rt.insert("ts_map_slot");
+                Ok((
+                    RValue::Binary(BinOp::Ne, slot, Operand::Const(Const::Undef)),
+                    Ty::Bool,
+                    Repr::Int,
+                ))
+            }
+            "get" => {
+                let Some((kn, ks)) = key else {
+                    return err(span, "`get` needs a key");
+                };
+                let slot = self.boxed_temp(Ty::Num, Repr::Int);
+                let call =
+                    self.rt_call("ts_map_slot", vec![recv, kn, ks], Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(Place::Local(slot), call));
+                // A missing key gives a null slot, which reads as undefined.
+                let out = self.temp(ty.clone(), repr);
+                let found = self.into_temp(
+                    RValue::Binary(
+                        BinOp::Ne,
+                        Operand::Copy(Place::Local(slot)),
+                        Operand::Const(Const::Undef),
+                    ),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let hit = self.fresh();
+                let miss = self.fresh();
+                let join = self.fresh();
+                self.terminate(Term::If { cond: found, then: hit, else_: miss });
+                self.start(hit);
+                let bits = self.into_temp(RValue::Load(Place::Cell(slot)), Ty::Num, Repr::Int);
+                let v = self.into_temp(RValue::FromBits(bits, vty.clone()), vty.clone(), Repr::F64);
+                let (conv, _, _) = self.convert(RValue::Use(v), vty, Repr::F64, &ty, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), conv));
+                self.terminate(Term::Goto(join));
+                self.start(miss);
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(Operand::Const(Const::Undef)),
+                ));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+            }
+            "delete" => {
+                let Some((kn, ks)) = key else {
+                    return err(span, "`delete` needs a key");
+                };
+                let rv = self.rt_call("ts_map_delete", vec![recv, kn, ks], Ty::Bool, Repr::Int);
+                Ok((rv, Ty::Bool, Repr::Int))
+            }
+            "clear" => {
+                let rv = self.rt_call("ts_map_clear", vec![recv], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+            }
+            "keys" | "values" => {
+                let helper: &'static str = if prop == "keys" || is_set {
+                    "ts_map_keys"
+                } else {
+                    "ts_map_values"
+                };
+                let arr = self.into_temp(
+                    self.rt_call_args(helper, vec![recv]),
+                    Ty::Array(Box::new(kty)),
+                    Repr::F64,
+                );
+                self.used_rt.insert(helper);
+                let rv = self.rt_call("ts_iter_new", vec![arr], ty.clone(), repr);
+                Ok((rv, ty, repr))
+            }
+            other => err(
+                span,
+                format!("`{other}` on a collection is not supported yet in the MIR builder"),
+            ),
+        }
+    }
+
+    /// A key travels as a number and a string; the table reads whichever it was
+    /// made for and ignores the other.
+    fn map_key(&mut self, o: Operand, kty: &Ty) -> (Operand, Operand) {
+        if *kty == Ty::Str {
+            (Operand::Const(Const::F64(0)), o)
+        } else {
+            let held = self.operand_repr(&o);
+            let n = self.coerce(o, Ty::Num, held, Repr::F64);
+            (n, Operand::Const(Const::Undef))
+        }
+    }
+
+    fn rt_call_args(&self, name: &'static str, args: Vec<Operand>) -> RValue {
+        RValue::Call { func: Callee::Runtime(name), args }
     }
 
     /// The callback-taking array methods are inlined loops rather than runtime
@@ -2359,6 +2580,12 @@ impl<'a> Builder<'a> {
                     RValue::Use(Operand::Const(Const::Int(-1))),
                 ));
             }
+            "find" => {
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(Operand::Const(Const::Undef)),
+                ));
+            }
             "forEach" => {}
             other => {
                 return err(
@@ -2408,6 +2635,7 @@ impl<'a> Builder<'a> {
             "forEach" => Ty::Void,
             _ => Ty::Bool,
         };
+        let _ = &cb_ret;
         let callee = Callee::Closure(cb.clone());
         let rv = self.indirect_call(callee, call_args, cb_ret.clone(), Repr::F64);
 
@@ -2455,6 +2683,18 @@ impl<'a> Builder<'a> {
                             Place::Local(out),
                             RValue::Use(Operand::Const(Const::Bool(prop == "some"))),
                         ));
+                        self.terminate(Term::Goto(exit));
+                    }
+                    "find" => {
+                        // find stops at the first hit and yields the element.
+                        let (widened, _, _) = self.convert(
+                            RValue::Use(item.clone()),
+                            elem_ty.clone(),
+                            Repr::F64,
+                            &ty,
+                            repr,
+                        );
+                        self.emit(StmtKind::Assign(Place::Local(out), widened));
                         self.terminate(Term::Goto(exit));
                     }
                     _ => {
@@ -2597,19 +2837,38 @@ impl<'a> Builder<'a> {
         let prop = m.property.name.as_str().to_string();
         let (orv, ot, or_) = self.expr(&m.object)?;
         let recv = self.materialise(orv, ot.clone(), or_);
+        self.method_on((recv, ot, or_), &prop, c, ty, repr, m.span)
+    }
+
+    /// Call a method on a receiver that has already been evaluated.
+    fn method_on(
+        &mut self,
+        receiver: (Operand, Ty, Repr),
+        prop: &str,
+        c: &'a CallExpression<'a>,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (recv, ot, or_) = receiver;
+        let prop = prop.to_string();
         let base = ot.inner().clone();
+        let m_span = span;
 
         match &base {
             Ty::Str => {
                 let Some(sg) = crate::builtins::string_method(&prop) else {
-                    return err(m.span, format!("`String.{prop}` is not supported yet in the MIR builder"));
+                    return err(m_span, format!("`String.{prop}` is not supported yet in the MIR builder"));
                 };
                 let args = self.args_as(c, &sg.params, &vec![Repr::F64; sg.params.len()])?;
-                return self.string_method(&prop, recv, args, ty, repr, m.span);
+                return self.string_method(&prop, recv, args, ty, repr, m_span);
             }
             Ty::Array(elem) => {
                 let e = (**elem).clone();
-                return self.array_method(&prop, recv, &e, c, ty, repr, m.span);
+                return self.array_method(&prop, recv, &e, c, ty, repr, m_span);
+            }
+            Ty::Map(..) | Ty::Set(_) => {
+                return self.collection_method(&prop, recv, &base, c, ty, repr, m_span)
             }
             Ty::Num => {
                 let args = self.args_as(c, &[Ty::Num], &[Repr::F64])?;
@@ -2628,7 +2887,7 @@ impl<'a> Builder<'a> {
                     }
                     other => {
                         return err(
-                            m.span,
+                            m_span,
                             format!("`Number.{other}` is not supported yet in the MIR builder"),
                         )
                     }
@@ -2638,7 +2897,7 @@ impl<'a> Builder<'a> {
             Ty::Class(name) => {
                 let Some(sig) = self.a.classes.get(name).and_then(|c| c.methods.get(&prop)).cloned()
                 else {
-                    return err(m.span, format!("`{name}` has no method `{prop}`"));
+                    return err(m_span, format!("`{name}` has no method `{prop}`"));
                 };
                 let mut args = vec![recv];
                 args.extend(self.args_as(c, &sig.params, &sig.param_repr)?);
@@ -2647,7 +2906,7 @@ impl<'a> Builder<'a> {
             }
             _ => {}
         }
-        err(m.span, format!("calling `{prop}` on {base} is not supported yet in the MIR builder"))
+        err(m_span, format!("calling `{prop}` on {base} is not supported yet in the MIR builder"))
     }
 
     /// Each string method names the helper it becomes and how its arguments
@@ -2735,84 +2994,214 @@ impl<'a> Builder<'a> {
 
     // ------------------------------------------------ member access
 
-    fn static_member(&mut self, m: &'a StaticMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
-        let node = m.node_id();
+    /// `a?.b.c` stops at the first nullish link and yields undefined for the
+    /// whole chain, rather than for that one step. The bail block is shared by
+    /// every link, so a chain of any length is one branch per link and one
+    /// join at the end.
+    fn chain(&mut self, c: &'a ChainExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let node = c.node_id();
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
+        let out = self.temp(ty.clone(), repr);
+        let bail = self.fresh();
+        let join = self.fresh();
+
+        let inner = self.chain_element(&c.expression, bail)?;
+        let (irv, ity, ir) = inner;
+        let (conv, _, _) = self.convert(irv, ity, ir, &ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), conv));
+        self.terminate(Term::Goto(join));
+
+        self.start(bail);
+        self.emit(StmtKind::Assign(
+            Place::Local(out),
+            RValue::Use(Operand::Const(Const::Undef)),
+        ));
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+    }
+
+    fn chain_element(
+        &mut self,
+        e: &'a ChainElement<'a>,
+        bail: BlockId,
+    ) -> R<(RValue, Ty, Repr)> {
+        match e {
+            ChainElement::StaticMemberExpression(m) => {
+                let base = self.chain_base(&m.object, m.optional, bail)?;
+                self.member_on(base, m.property.name.as_str(), m.node_id(), m.span)
+            }
+            ChainElement::ComputedMemberExpression(m) => {
+                let base = self.chain_base(&m.object, m.optional, bail)?;
+                self.index_on(base, &m.expression, m.node_id(), m.span)
+            }
+            ChainElement::CallExpression(call) => {
+                if let Expression::StaticMemberExpression(m) = &call.callee {
+                    let base = self.chain_base(&m.object, m.optional, bail)?;
+                    let node = call.node_id();
+                    let ty = self.node_ty(node);
+                    let repr = self.node_repr(node);
+                    return self.method_on(base, m.property.name.as_str(), call, ty, repr, m.span);
+                }
+                self.call(call)
+            }
+            other => err(other.span(), "this optional chain is not supported yet in the MIR builder"),
+        }
+    }
+
+    /// Evaluate the object a link is applied to, jumping to `bail` when the
+    /// link is optional and the object is nullish.
+    fn chain_base(
+        &mut self,
+        object: &'a Expression<'a>,
+        optional: bool,
+        bail: BlockId,
+    ) -> R<(Operand, Ty, Repr)> {
+        let (rv, ty, repr) = match object {
+            Expression::ChainExpression(c) => self.chain_element(&c.expression, bail)?,
+            other => self.expr(other)?,
+        };
+        let o = self.materialise(rv, ty.clone(), repr);
+        if !optional {
+            return Ok((o, ty, repr));
+        }
+        let nullish = self.is_nullish(o.clone(), &ty);
+        let present = self.fresh();
+        self.terminate(Term::If { cond: nullish, then: bail, else_: present });
+        self.start(present);
+        // Past the test the value cannot be nullish, so the rest of the chain
+        // sees the narrowed type.
+        Ok((o, ty.inner().clone(), repr))
+    }
+
+    fn static_member(&mut self, m: &'a StaticMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let node = m.node_id();
+        let _ty = self.node_ty(node);
+        let _repr = self.node_repr(node);
         let prop = m.property.name.as_str();
         if let Some(module) = self.module_of(&m.object) {
             return self.module_property(&module, prop, m.span);
         }
+        // Math.PI and friends are constants read as properties, not calls.
+        if let Expression::Identifier(obj) = &m.object {
+            if self.sem.scoping().get_reference(obj.reference_id()).symbol_id().is_none() {
+                if let Some(k) = numeric_constant(obj.name.as_str(), prop) {
+                    let node = m.node_id();
+                    let repr = self.node_repr(node);
+                    let c = if repr == Repr::Int && k.fract() == 0.0 {
+                        Const::Int(k as i64)
+                    } else {
+                        Const::F64(k.to_bits())
+                    };
+                    return Ok((RValue::Use(Operand::Const(c)), Ty::Num, repr));
+                }
+            }
+        }
         let (orv, ot, or_) = self.expr(&m.object)?;
+        let o = self.materialise(orv, ot.clone(), or_);
+        self.member_on((o, ot, or_), prop, node, m.span)
+    }
+
+    /// Read a property off a receiver that has already been evaluated. Shared
+    /// with the optional-chain lowering, which has to evaluate the object
+    /// itself so it can test it first.
+    fn member_on(
+        &mut self,
+        recv: (Operand, Ty, Repr),
+        prop: &str,
+        node: NodeId,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (o, ot, _or) = recv;
+        let ty = self.node_ty(node);
+        let repr = self.node_repr(node);
         let base = ot.inner().clone();
 
         if prop == "length" {
-            let o = self.materialise(orv, ot, or_);
-            return match base {
+            // A length is a plain integer whatever the surrounding expression
+            // wants it as, so it is produced as one and widened after. Claiming
+            // the wanted type here would hand a raw i64 to something expecting
+            // a pointer.
+            let rv = match base {
                 // A string's length is in UTF-16 code units, which is only the
                 // byte count when it is all ASCII, so the runtime decides.
-                Ty::Str => {
-                    let rv = self.rt_call("ts_str_u16_len", vec![o], ty.clone(), repr);
-                    Ok((rv, ty, repr))
+                Ty::Str => self.rt_call("ts_str_u16_len", vec![o], Ty::Num, Repr::Int),
+                Ty::Array(_) => RValue::Len(o),
+                other => {
+                    return err(
+                        span,
+                        format!("`{other}.length` is not supported yet in the MIR builder"),
+                    )
                 }
-                Ty::Array(_) => Ok((RValue::Len(o), ty, repr)),
-                other => err(m.span, format!("`{other}.length` is not supported yet in the MIR builder")),
             };
+            return Ok(self.convert(rv, Ty::Num, Repr::Int, &ty, repr));
         }
 
         if let Ty::Shape(idx) = &base {
             let Some(shape) = self.a.shapes.get(*idx as usize).cloned() else {
-                return err(m.span, "unknown object layout");
+                return err(span, "unknown object layout");
             };
             let Some(index) = shape.fields.iter().position(|f| f.name == prop) else {
-                return err(m.span, format!("this object has no field `{prop}`"));
+                return err(span, format!("this object has no field `{prop}`"));
             };
-            let o = self.materialise(orv, ot, or_);
             let Some(l) = o.local() else {
-                return err(m.span, "this field access is not supported yet in the MIR builder");
+                return err(span, "this field access is not supported yet in the MIR builder");
             };
             let place =
                 Place::Field { base: l, index: index as u32, owner: FieldOwner::Shape(*idx) };
-            return Ok((RValue::Load(place), ty, repr));
+            let f = shape.fields[index].clone();
+            return Ok(self.convert(RValue::Load(place), f.ty, f.repr, &ty, repr));
         }
         if let Ty::Class(name) = &base {
             let Some(info) = self.a.classes.get(name) else {
-                return err(m.span, format!("unknown class `{name}`"));
+                return err(span, format!("unknown class `{name}`"));
             };
             let Some(index) = info.fields.iter().position(|f| f.name == prop) else {
-                return err(m.span, format!("`{name}` has no field `{prop}`"));
+                return err(span, format!("`{name}` has no field `{prop}`"));
             };
-            let o = self.materialise(orv, ot, or_);
             let Some(l) = o.local() else {
-                return err(m.span, "this field access is not supported yet in the MIR builder");
+                return err(span, "this field access is not supported yet in the MIR builder");
             };
             let place = Place::Field {
                 base: l,
                 index: index as u32,
                 owner: FieldOwner::Class(name.clone()),
             };
-            return Ok((RValue::Load(place), ty, repr));
+            let f = info.fields[index].clone();
+            return Ok(self.convert(RValue::Load(place), f.ty, f.repr, &ty, repr));
         }
-        err(m.span, format!("reading `{prop}` off {base} is not supported yet in the MIR builder"))
+        err(span, format!("reading `{prop}` off {base} is not supported yet in the MIR builder"))
     }
 
     fn computed_member(&mut self, m: &'a ComputedMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
-        let node = m.node_id();
-        let ty = self.node_ty(node);
-        let repr = self.node_repr(node);
         let (orv, ot, or_) = self.expr(&m.object)?;
         let o = self.materialise(orv, ot.clone(), or_);
-        let (irv, it, ir) = self.expr(&m.expression)?;
+        self.index_on((o, ot, or_), &m.expression, m.node_id(), m.span)
+    }
+
+    fn index_on(
+        &mut self,
+        recv: (Operand, Ty, Repr),
+        index: &'a Expression<'a>,
+        node: NodeId,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (o, ot, _or) = recv;
+        let ty = self.node_ty(node);
+        let repr = self.node_repr(node);
+        let (irv, it, ir) = self.expr(index)?;
         let idx = self.materialise(irv, it, ir);
         let Some(l) = o.local() else {
-            return err(m.span, "this index expression is not supported yet in the MIR builder");
+            return err(span, "this index expression is not supported yet in the MIR builder");
         };
+        let m_span = span;
         match ot.inner() {
             Ty::Array(elem) => {
                 let e = (**elem).clone();
                 let elem_ty = if e.is_num() { Ty::Num } else { e };
                 let idx = self.to_int(idx);
-                let node = m.node_id();
 
                 // Two different readings of the same syntax. Where the index
                 // was proved in range, or where the program asked for
@@ -2861,7 +3250,7 @@ impl<'a> Builder<'a> {
                 self.start(join);
                 Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
             }
-            other => err(m.span, format!("indexing {other} is not supported yet in the MIR builder")),
+            other => err(m_span, format!("indexing {other} is not supported yet in the MIR builder")),
         }
     }
 
@@ -2919,6 +3308,23 @@ impl<'a> Builder<'a> {
             return err(n.span, "this `new` form is not supported yet in the MIR builder");
         };
         let cname = id.name.to_string();
+        if cname == "Map" || cname == "Set" {
+            let node = n.node_id();
+            let ty = self.node_ty(node);
+            // The runtime keeps string keys and numeric keys apart, because
+            // hashing and comparing them are different operations.
+            let key_is_string = matches!(
+                ty.inner(),
+                Ty::Map(k, _) if **k == Ty::Str
+            ) || matches!(ty.inner(), Ty::Set(t) if **t == Ty::Str);
+            let rv = self.rt_call(
+                "ts_map_new",
+                vec![Operand::Const(Const::Bool(key_is_string))],
+                ty.clone(),
+                Repr::F64,
+            );
+            return Ok((rv, ty, Repr::F64));
+        }
         let Some(info) = self.a.classes.get(&cname).cloned() else {
             return err(n.span, format!("`new {cname}` is not supported yet in the MIR builder"));
         };
@@ -3421,6 +3827,31 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Assign(place.clone(), rv));
         Ok((RValue::Use(Operand::Copy(place)), ty, repr))
     }
+}
+
+/// The numeric constants `Math` and `Number` expose. These are values, not
+/// calls, so they fold into the instruction that uses them.
+fn numeric_constant(object: &str, name: &str) -> Option<f64> {
+    Some(match (object, name) {
+        ("Math", "PI") => std::f64::consts::PI,
+        ("Math", "E") => std::f64::consts::E,
+        ("Math", "LN2") => std::f64::consts::LN_2,
+        ("Math", "LN10") => std::f64::consts::LN_10,
+        ("Math", "LOG2E") => std::f64::consts::LOG2_E,
+        ("Math", "LOG10E") => std::f64::consts::LOG10_E,
+        ("Math", "SQRT2") => std::f64::consts::SQRT_2,
+        ("Math", "SQRT1_2") => std::f64::consts::FRAC_1_SQRT_2,
+        // 2^53 - 1: the largest integer a double represents exactly.
+        ("Number", "MAX_SAFE_INTEGER") => 9007199254740991.0,
+        ("Number", "MIN_SAFE_INTEGER") => -9007199254740991.0,
+        ("Number", "MAX_VALUE") => f64::MAX,
+        ("Number", "MIN_VALUE") => 5e-324,
+        ("Number", "EPSILON") => f64::EPSILON,
+        ("Number", "POSITIVE_INFINITY") => f64::INFINITY,
+        ("Number", "NEGATIVE_INFINITY") => f64::NEG_INFINITY,
+        ("Number", "NaN") => f64::NAN,
+        _ => return None,
+    })
 }
 
 /// A source name, made safe for an LLVM symbol.

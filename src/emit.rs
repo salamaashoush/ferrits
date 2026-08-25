@@ -538,6 +538,29 @@ impl<'a> Emitter<'a> {
                 self.line(format!("store double {v}, ptr {p}"));
                 (p, "ptr".into())
             }
+            RValue::ToBits(o) => {
+                let (v, ll) = self.operand(b, o);
+                let t = self.t();
+                match ll.as_str() {
+                    "double" => self.line(format!("{t} = bitcast double {v} to i64")),
+                    "ptr" => self.line(format!("{t} = ptrtoint ptr {v} to i64")),
+                    "i1" => self.line(format!("{t} = zext i1 {v} to i64")),
+                    _ => return (v, "i64".into()),
+                }
+                (t, "i64".into())
+            }
+            RValue::FromBits(o, want) => {
+                let (v, _) = self.operand(b, o);
+                let ll = want.ll_repr(Repr::F64);
+                let t = self.t();
+                match ll {
+                    "double" => self.line(format!("{t} = bitcast i64 {v} to double")),
+                    "ptr" => self.line(format!("{t} = inttoptr i64 {v} to ptr")),
+                    "i1" => self.line(format!("{t} = icmp ne i64 {v}, 0")),
+                    _ => return (v, "i64".into()),
+                }
+                (t, ll.into())
+            }
             RValue::Unbox(o) => {
                 let (v, _) = self.operand(b, o);
                 let t = self.t();
