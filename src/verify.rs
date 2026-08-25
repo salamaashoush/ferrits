@@ -1,0 +1,327 @@
+//! Invariants the MIR has to satisfy, checked between passes.
+//!
+//! Once the representation is a graph, the way a bug shows up changes. A pass
+//! that inserts a release on the wrong edge, or leaves a block without a
+//! terminator, or names a local that no longer exists, produces something that
+//! still emits and then misbehaves at runtime. That is the most expensive kind
+//! of bug to chase, so every pass is checked against these on the way out
+//! under `--verify-mir`, and in the test suites always.
+//!
+//! This is deliberately cheap and structural. It does not typecheck: `infer.rs`
+//! already did that. It checks that the graph is a graph.
+
+#![allow(dead_code)]
+
+use std::collections::HashSet;
+
+use crate::mir::*;
+
+pub struct Problem {
+    pub body: String,
+    pub where_: String,
+    pub msg: String,
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}: {}", self.body, self.where_, self.msg)
+    }
+}
+
+pub fn verify(body: &Body) -> Result<(), Vec<Problem>> {
+    let mut p = Vec::new();
+    let nlocals = body.locals.len() as LocalId;
+    let nblocks = body.blocks.len() as BlockId;
+
+    if body.blocks.is_empty() {
+        p.push(problem(body, "body", "has no blocks"));
+        return Err(p);
+    }
+
+    for (i, b) in body.blocks.iter().enumerate() {
+        let bid = i as BlockId;
+        let at = format!("bb{i}");
+
+        // A block reached by control flow must say where control goes next.
+        // `Unreachable` is legal only where the builder proved it.
+        for s in body.successors(bid) {
+            if s >= nblocks {
+                p.push(problem(body, &at, &format!("jumps to bb{s}, which does not exist")));
+            }
+        }
+
+        for (j, st) in b.stmts.iter().enumerate() {
+            let at = format!("bb{i}[{j}]");
+            match &st.kind {
+                StmtKind::Assign(place, rv) => {
+                    check_place(body, place, nlocals, &at, &mut p);
+                    check_rvalue(body, rv, nlocals, &at, &mut p);
+                }
+                StmtKind::Eval(rv) => check_rvalue(body, rv, nlocals, &at, &mut p),
+                StmtKind::Dup(o) | StmtKind::Drop(o) => {
+                    check_operand(body, o, nlocals, &at, &mut p);
+                    // Counting a value that is not counted is always a bug: it
+                    // means the pass decided a number or a boolean was a heap
+                    // reference.
+                    if let Some(l) = o.local() {
+                        if l < nlocals && !rc_managed(body.ty_of(l)) {
+                            p.push(problem(
+                                body,
+                                &at,
+                                &format!(
+                                    "reference counts _{l}, which is {} and not counted",
+                                    body.ty_of(l)
+                                ),
+                            ));
+                        }
+                    }
+                }
+                StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
+                    if *l >= nlocals {
+                        p.push(problem(body, &at, &format!("names _{l}, which does not exist")));
+                    }
+                }
+            }
+        }
+
+        let at = format!("bb{i}.term");
+        match &b.term {
+            Term::If { cond, .. } => check_operand(body, cond, nlocals, &at, &mut p),
+            Term::Switch { scrutinee, arms, .. } => {
+                check_operand(body, scrutinee, nlocals, &at, &mut p);
+                let mut seen = HashSet::new();
+                for (c, _) in arms {
+                    if !seen.insert(format!("{c}")) {
+                        p.push(problem(body, &at, &format!("switches on {c} twice")));
+                    }
+                }
+            }
+            Term::Call { args, dest, .. } => {
+                for a in args {
+                    check_operand(body, a, nlocals, &at, &mut p);
+                }
+                if let Some(d) = dest {
+                    check_place(body, d, nlocals, &at, &mut p);
+                }
+            }
+            Term::Await { promise, dest, .. } => {
+                check_operand(body, promise, nlocals, &at, &mut p);
+                if let Some(d) = dest {
+                    check_place(body, d, nlocals, &at, &mut p);
+                }
+            }
+            Term::Return(Some(o)) | Term::Throw(o) => {
+                check_operand(body, o, nlocals, &at, &mut p)
+            }
+            Term::Goto(_) | Term::Return(None) | Term::Resume | Term::Unreachable => {}
+        }
+    }
+
+    // A block nothing reaches is dead weight the emitter would still have to
+    // write out, and usually means a pass forgot to rewire an edge.
+    let reachable: HashSet<BlockId> = body.rpo().into_iter().collect();
+    for i in 0..nblocks {
+        if !reachable.contains(&i) && !body.blocks[i as usize].stmts.is_empty() {
+            p.push(problem(body, &format!("bb{i}"), "is unreachable but has statements"));
+        }
+    }
+
+    // Every parameter has to be a local, and the first ones, since the emitter
+    // reads them positionally.
+    for (i, &param) in body.params.iter().enumerate() {
+        if param != i as LocalId {
+            p.push(problem(
+                body,
+                "params",
+                &format!("parameter {i} is _{param}; parameters must be the first locals"),
+            ));
+        }
+    }
+
+    if p.is_empty() {
+        Ok(())
+    } else {
+        Err(p)
+    }
+}
+
+fn problem(body: &Body, where_: &str, msg: &str) -> Problem {
+    Problem { body: body.name.clone(), where_: where_.into(), msg: msg.into() }
+}
+
+fn check_place(body: &Body, place: &Place, n: LocalId, at: &str, p: &mut Vec<Problem>) {
+    let bad = |l: LocalId, p: &mut Vec<Problem>| {
+        p.push(problem(body, at, &format!("names _{l}, which does not exist")));
+    };
+    match place {
+        Place::Local(l) | Place::Cell(l) => {
+            if *l >= n {
+                bad(*l, p);
+            }
+        }
+        Place::Field { base, .. } => {
+            if *base >= n {
+                bad(*base, p);
+            }
+        }
+        Place::Index { base, index } => {
+            if *base >= n {
+                bad(*base, p);
+            }
+            check_operand(body, index, n, at, p);
+        }
+        Place::Global(_) => {}
+    }
+}
+
+fn check_operand(body: &Body, o: &Operand, n: LocalId, at: &str, p: &mut Vec<Problem>) {
+    if let Some(place) = o.place() {
+        check_place(body, place, n, at, p);
+    }
+}
+
+fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Problem>) {
+    match rv {
+        RValue::Use(o) | RValue::Unary(_, o) | RValue::Len(o) | RValue::NewCell(o) => {
+            check_operand(body, o, n, at, p)
+        }
+        RValue::Cast { val, .. } => check_operand(body, val, n, at, p),
+        RValue::Binary(_, a, b) => {
+            check_operand(body, a, n, at, p);
+            check_operand(body, b, n, at, p);
+        }
+        RValue::New { args: xs, .. }
+        | RValue::Array { items: xs, .. }
+        | RValue::Object { fields: xs, .. }
+        | RValue::Tuple { items: xs, .. }
+        | RValue::Closure { env: xs, .. } => {
+            for x in xs {
+                check_operand(body, x, n, at, p);
+            }
+        }
+        RValue::Load(place) => check_place(body, place, n, at, p),
+    }
+}
+
+/// Every value read after the last write to it must have been written, on
+/// every path that reaches the read. This catches a pass that deleted an
+/// assignment it should have kept, which is the shape of bug a release
+/// inserter produces when it moves a value it should have copied.
+pub fn check_initialised(body: &Body) -> Result<(), Vec<Problem>> {
+    let mut p = Vec::new();
+    let n = body.locals.len();
+    let preds = body.predecessors();
+
+    // Forward dataflow: a local is definitely-written at a point when it was
+    // written on every path reaching it. Parameters start written.
+    let mut entry_state: Vec<Vec<bool>> = vec![vec![false; n]; body.blocks.len()];
+    for &param in &body.params {
+        entry_state[ENTRY as usize][param as usize] = true;
+    }
+
+    let order = body.rpo();
+    let mut changed = true;
+    let mut rounds = 0;
+    while changed && rounds < 100 {
+        changed = false;
+        rounds += 1;
+        for &b in &order {
+            let mut st = if b == ENTRY {
+                entry_state[ENTRY as usize].clone()
+            } else {
+                match preds.get(&b) {
+                    Some(ps) if !ps.is_empty() => {
+                        let mut acc = vec![true; n];
+                        for &pb in ps {
+                            let out = block_out(body, pb, &entry_state[pb as usize]);
+                            for i in 0..n {
+                                acc[i] &= out[i];
+                            }
+                        }
+                        acc
+                    }
+                    _ => vec![false; n],
+                }
+            };
+            if b == ENTRY {
+                for &param in &body.params {
+                    st[param as usize] = true;
+                }
+            }
+            if st != entry_state[b as usize] {
+                entry_state[b as usize] = st;
+                changed = true;
+            }
+        }
+    }
+
+    for (i, blk) in body.blocks.iter().enumerate() {
+        let mut st = entry_state[i].clone();
+        for (j, s) in blk.stmts.iter().enumerate() {
+            let at = format!("bb{i}[{j}]");
+            reads_of_stmt(&s.kind, &mut |l| {
+                if (l as usize) < n && !st[l as usize] {
+                    p.push(problem(body, &at, &format!("reads _{l} before it is written")));
+                }
+            });
+            if let StmtKind::Assign(Place::Local(l), _) = &s.kind {
+                st[*l as usize] = true;
+            }
+        }
+    }
+
+    if p.is_empty() {
+        Ok(())
+    } else {
+        Err(p)
+    }
+}
+
+fn block_out(body: &Body, b: BlockId, entry: &[bool]) -> Vec<bool> {
+    let mut st = entry.to_vec();
+    for s in &body.blocks[b as usize].stmts {
+        if let StmtKind::Assign(Place::Local(l), _) = &s.kind {
+            st[*l as usize] = true;
+        }
+    }
+    if let Term::Call { dest: Some(Place::Local(l)), .. }
+    | Term::Await { dest: Some(Place::Local(l)), .. } = &body.blocks[b as usize].term
+    {
+        st[*l as usize] = true;
+    }
+    st
+}
+
+fn reads_of_stmt(k: &StmtKind, f: &mut impl FnMut(LocalId)) {
+    let mut op = |o: &Operand| {
+        if let Some(l) = o.local() {
+            f(l);
+        }
+    };
+    match k {
+        StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => reads_of_rvalue(rv, &mut op),
+        StmtKind::Dup(o) | StmtKind::Drop(o) => op(o),
+        StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+    }
+}
+
+fn reads_of_rvalue(rv: &RValue, op: &mut impl FnMut(&Operand)) {
+    match rv {
+        RValue::Use(o) | RValue::Unary(_, o) | RValue::Len(o) | RValue::NewCell(o) => op(o),
+        RValue::Cast { val, .. } => op(val),
+        RValue::Binary(_, a, b) => {
+            op(a);
+            op(b);
+        }
+        RValue::New { args: xs, .. }
+        | RValue::Array { items: xs, .. }
+        | RValue::Object { fields: xs, .. }
+        | RValue::Tuple { items: xs, .. }
+        | RValue::Closure { env: xs, .. } => {
+            for x in xs {
+                op(x);
+            }
+        }
+        RValue::Load(_) => {}
+    }
+}

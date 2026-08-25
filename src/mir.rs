@@ -24,6 +24,8 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use oxc_span::Span;
+
 use crate::ty::{Repr, Ty};
 
 pub type BlockId = u32;
@@ -80,7 +82,11 @@ impl Body {
 
     pub fn new_block(&mut self) -> BlockId {
         let id = self.blocks.len() as BlockId;
-        self.blocks.push(Block { stmts: Vec::new(), term: Term::Unreachable });
+        self.blocks.push(Block {
+            stmts: Vec::new(),
+            term: Term::Unreachable,
+            span: Span::default(),
+        });
         id
     }
 
@@ -157,10 +163,31 @@ pub struct LocalDecl {
 pub struct Block {
     pub stmts: Vec<Stmt>,
     pub term: Term,
+    /// Where the terminator came from.
+    pub span: Span,
+}
+
+/// A statement and the source it came from.
+///
+/// Every pass after the builder reports against source: the release inserter
+/// names the value it could not place a drop for, the cycle check names the
+/// field that closes the loop, the thread check names the value that crossed.
+/// None of that works if the graph has forgotten where it came from, and
+/// retrofitting spans once the builder is large means touching every site.
+#[derive(Debug, Clone)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+impl Stmt {
+    pub fn new(kind: StmtKind, span: Span) -> Stmt {
+        Stmt { kind, span }
+    }
 }
 
 #[derive(Debug, Clone)]
-pub enum Stmt {
+pub enum StmtKind {
     Assign(Place, RValue),
     /// Increment a reference count. Inserted by `rc.rs`, never by the builder.
     Dup(Operand),
@@ -422,13 +449,19 @@ impl std::fmt::Display for Body {
 
 impl std::fmt::Display for Stmt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.kind)
+    }
+}
+
+impl std::fmt::Display for StmtKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Stmt::Assign(p, r) => write!(f, "{p} = {r}"),
-            Stmt::Dup(o) => write!(f, "dup {o}"),
-            Stmt::Drop(o) => write!(f, "drop {o}"),
-            Stmt::Eval(r) => write!(f, "{r}"),
-            Stmt::StorageLive(l) => write!(f, "live _{l}"),
-            Stmt::StorageDead(l) => write!(f, "dead _{l}"),
+            StmtKind::Assign(p, r) => write!(f, "{p} = {r}"),
+            StmtKind::Dup(o) => write!(f, "dup {o}"),
+            StmtKind::Drop(o) => write!(f, "drop {o}"),
+            StmtKind::Eval(r) => write!(f, "{r}"),
+            StmtKind::StorageLive(l) => write!(f, "live _{l}"),
+            StmtKind::StorageDead(l) => write!(f, "dead _{l}"),
         }
     }
 }

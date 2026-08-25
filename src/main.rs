@@ -5,6 +5,7 @@ mod infer;
 mod lower;
 mod rt;
 mod ty;
+mod verify;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -140,6 +141,18 @@ fn main() {
         let mut b = build::Builder::new(&analysis, &semantic);
         match b.build_main(&parsed.program) {
             Ok(body) => {
+                if let Err(problems) = verify::verify(&body) {
+                    for p in &problems {
+                        eprintln!("tsllvm: malformed MIR: {p}");
+                    }
+                    std::process::exit(1);
+                }
+                if let Err(problems) = verify::check_initialised(&body) {
+                    for p in &problems {
+                        eprintln!("tsllvm: malformed MIR: {p}");
+                    }
+                    std::process::exit(1);
+                }
                 for (i, s) in b.strings.iter().enumerate() {
                     println!("str#{i} = {s:?}");
                 }

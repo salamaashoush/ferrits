@@ -53,6 +53,8 @@ pub struct Builder<'a> {
     loops: Vec<LoopTargets>,
     labels: HashMap<String, LoopTargets>,
     pending_label: Option<String>,
+    /// Source position for statements emitted right now.
+    span: Span,
     /// Innermost-last stack of blocks a throw unwinds to. Empty means the
     /// throw leaves the function.
     unwind: Vec<BlockId>,
@@ -72,6 +74,7 @@ impl<'a> Builder<'a> {
             loops: Vec::new(),
             labels: HashMap::new(),
             pending_label: None,
+            span: Span::default(),
             unwind: Vec::new(),
             strings: Vec::new(),
             string_index: HashMap::new(),
@@ -80,16 +83,28 @@ impl<'a> Builder<'a> {
 
     // ----------------------------------------------------------- plumbing
 
-    fn emit(&mut self, s: Stmt) {
+    fn emit(&mut self, k: StmtKind) {
         let b = self.cur;
-        self.body.block(b).stmts.push(s);
+        let span = self.span;
+        self.body.block(b).stmts.push(Stmt::new(k, span));
     }
 
     fn terminate(&mut self, t: Term) {
         let b = self.cur;
+        let span = self.span;
         if matches!(self.body.blocks[b as usize].term, Term::Unreachable) {
-            self.body.block(b).term = t;
+            let blk = self.body.block(b);
+            blk.term = t;
+            blk.span = span;
         }
+    }
+
+    /// Lower `f` with `span` as the source position for everything it emits.
+    fn at<T>(&mut self, span: Span, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let saved = std::mem::replace(&mut self.span, span);
+        let r = f(self);
+        self.span = saved;
+        r
     }
 
     fn start(&mut self, b: BlockId) {
@@ -129,7 +144,7 @@ impl<'a> Builder<'a> {
     /// Assign an rvalue into a fresh temporary and return it as an operand.
     fn into_temp(&mut self, rv: RValue, ty: Ty, repr: Repr) -> Operand {
         let t = self.temp(ty, repr);
-        self.emit(Stmt::Assign(Place::Local(t), rv));
+        self.emit(StmtKind::Assign(Place::Local(t), rv));
         Operand::Copy(Place::Local(t))
     }
 
@@ -166,11 +181,12 @@ impl<'a> Builder<'a> {
     // -------------------------------------------------------- statements
 
     fn stmt(&mut self, stmt: &'a Statement<'a>) -> R<()> {
+        self.span = stmt.span();
         match stmt {
             Statement::VariableDeclaration(d) => self.var_decl(d),
             Statement::ExpressionStatement(e) => {
                 let rv = self.expr(&e.expression)?;
-                self.emit(Stmt::Eval(rv.0));
+                self.emit(StmtKind::Eval(rv.0));
                 Ok(())
             }
             Statement::BlockStatement(b) => {
@@ -213,10 +229,10 @@ impl<'a> Builder<'a> {
             let repr = self.a.var_repr.get(&sym).copied().unwrap_or(Repr::Int);
             let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
             self.vars.insert(sym, l);
-            self.emit(Stmt::StorageLive(l));
+            self.emit(StmtKind::StorageLive(l));
             if let Some(init) = &d.init {
                 let (rv, _, _) = self.expr_as(init, &ty, repr)?;
-                self.emit(Stmt::Assign(Place::Local(l), rv));
+                self.emit(StmtKind::Assign(Place::Local(l), rv));
             }
         }
         Ok(())
@@ -292,7 +308,7 @@ impl<'a> Builder<'a> {
             Some(e) => {
                 let ex = e.as_expression().expect("for-init is an expression");
                 let (rv, _, _) = self.expr(ex)?;
-                self.emit(Stmt::Eval(rv));
+                self.emit(StmtKind::Eval(rv));
             }
             None => {}
         }
@@ -321,7 +337,7 @@ impl<'a> Builder<'a> {
         self.start(step_b);
         if let Some(u) = &s.update {
             let (rv, _, _) = self.expr(u)?;
-            self.emit(Stmt::Eval(rv));
+            self.emit(StmtKind::Eval(rv));
         }
         self.terminate(Term::Goto(head));
 
@@ -388,8 +404,7 @@ impl<'a> Builder<'a> {
 
     /// Lower an expression, returning its rvalue and the type it produced.
     fn expr(&mut self, e: &'a Expression<'a>) -> R<(RValue, Ty, Repr)> {
-        let id = e.span();
-        let _ = id;
+        self.span = e.span();
         match e {
             Expression::NumericLiteral(n) => {
                 let ty = Ty::Num;
@@ -554,7 +569,7 @@ impl<'a> Builder<'a> {
 
         let (lrv, lt, lr) = self.expr_as(&l.left, &ty, repr)?;
         let lv = self.materialise(lrv, lt, lr);
-        self.emit(Stmt::Assign(Place::Local(out), RValue::Use(lv.clone())));
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(lv.clone())));
 
         let rhs = self.fresh();
         let join = self.fresh();
@@ -569,7 +584,7 @@ impl<'a> Builder<'a> {
 
         self.start(rhs);
         let (rrv, _, _) = self.expr_as(&l.right, &ty, repr)?;
-        self.emit(Stmt::Assign(Place::Local(out), rrv));
+        self.emit(StmtKind::Assign(Place::Local(out), rrv));
         self.terminate(Term::Goto(join));
 
         self.start(join);
@@ -606,12 +621,12 @@ impl<'a> Builder<'a> {
 
         self.start(a);
         let (arv, _, _) = self.expr_as(&c.consequent, &ty, repr)?;
-        self.emit(Stmt::Assign(Place::Local(out), arv));
+        self.emit(StmtKind::Assign(Place::Local(out), arv));
         self.terminate(Term::Goto(join));
 
         self.start(b);
         let (brv, _, _) = self.expr_as(&c.alternate, &ty, repr)?;
-        self.emit(Stmt::Assign(Place::Local(out), brv));
+        self.emit(StmtKind::Assign(Place::Local(out), brv));
         self.terminate(Term::Goto(join));
 
         self.start(join);
@@ -649,7 +664,7 @@ impl<'a> Builder<'a> {
         } else {
             BinOp::Sub
         };
-        self.emit(Stmt::Assign(
+        self.emit(StmtKind::Assign(
             place.clone(),
             RValue::Binary(op, Operand::Copy(place.clone()), Operand::Const(one)),
         ));
@@ -694,7 +709,7 @@ impl<'a> Builder<'a> {
                 RValue::Binary(bin, Operand::Copy(place.clone()), r)
             }
         };
-        self.emit(Stmt::Assign(place.clone(), rv));
+        self.emit(StmtKind::Assign(place.clone(), rv));
         Ok((RValue::Use(Operand::Copy(place)), ty, repr))
     }
 }
