@@ -3,6 +3,7 @@ mod builtins;
 mod mir;
 mod infer;
 mod lower;
+mod rt;
 mod ty;
 
 use std::path::{Path, PathBuf};
