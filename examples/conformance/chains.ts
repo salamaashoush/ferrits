@@ -24,3 +24,11 @@ console.log(out.join(","), log);
 const words = ["alpha", "be", "gamma", "hi"];
 console.log(words.filter((w) => w.length > 2).map((w) => w.toUpperCase()).join("-"));
 console.log(words.map((w) => w.length).reduce((p, q) => p + q, 0));
+
+// A fused callback is built where the call would have gone, so these are the
+// shapes that build has to handle: a function expression rather than an arrow,
+// a body that captures a variable from the frame around it, and a conditional.
+const k = 3;
+console.log(a.map(function (x) { return x * k; }).filter((x) => x > 10).join(","));
+console.log(a.map((x) => (x > 4 ? x : -x)).reduce((p, q) => p + q, 0));
+console.log(a.filter((x) => x !== k).map((x) => x + k).join(","));

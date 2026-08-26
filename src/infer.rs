@@ -381,6 +381,15 @@ pub struct Infer<'a> {
     recording: bool,
     this_sym: Vec<Ty>,
     loop_facts: Vec<LoopFact>,
+    /// Lambdas written inline as an array method's callback.
+    ///
+    /// Every closure takes and returns a `number` as a double, because a
+    /// function value carries no representation in its type. A callback
+    /// written at the call site has exactly one caller, though, and that
+    /// caller is a loop the compiler wrote: what it feeds in is the payload,
+    /// so the body may hold the parameter as an integer and narrow once on
+    /// entry. Any other lambda keeps the ABI's doubles throughout.
+    elem_cb: HashSet<NodeId>,
 }
 
 /// A loop whose induction variable is known to stay inside an array's bounds.
@@ -424,6 +433,7 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         recording: false,
         this_sym: Vec::new(),
         loop_facts: Vec::new(),
+        elem_cb: HashSet::new(),
     };
     inf.a.fn_scope = vec![HashMap::new(); n];
     inf.a.class_scope = vec![HashMap::new(); n];
@@ -4400,12 +4410,10 @@ impl<'a> Infer<'a> {
                 }
                 match self.a.ty.get(&m.object.node_id()).map(|t| t.inner()) {
                     // `filter`, `slice` and friends copy a payload the
-                    // compiler laid out; `map` builds a new one, which
-                    // `rp_call` proves separately.
-                    Some(Ty::Array(_)) => {
-                        !matches!(m.property.name.as_str(), "map" | "flatMap")
-                    }
-                    Some(Ty::Class(_)) => true,
+                    // compiler laid out. `map` fills a fresh one, and whether
+                    // that is safe depends on the callback, which `rp_call`
+                    // asks about in its own right.
+                    Some(Ty::Array(_)) | Some(Ty::Class(_)) => true,
                     _ => false,
                 }
             }
@@ -4428,6 +4436,39 @@ impl<'a> Infer<'a> {
         };
         if holds_num {
             self.demote_elem();
+        }
+    }
+
+    /// Mark an inline callback and say what the loop feeds each parameter.
+    ///
+    /// The narrowing happens in the callee's prologue, so the only thing that
+    /// has to hold is that every value arriving really is integral: a `fptosi`
+    /// of anything else rounds. That is why the feed is the payload's own
+    /// representation rather than a guess.
+    fn feed_callback(&mut self, arg: Option<&'a Expression<'a>>, feeds: &[Repr]) {
+        let Some(arg) = arg else { return };
+        let params = match arg {
+            Expression::ArrowFunctionExpression(f) => &f.params,
+            Expression::FunctionExpression(f) => &f.params,
+            // A callback named rather than written here has other callers,
+            // and they hand it whatever they like.
+            _ => return,
+        };
+        let node = arg.node_id();
+        if !self.a.lambdas.contains_key(&node) {
+            return;
+        }
+        self.elem_cb.insert(node);
+        for (p, feed) in params.items.iter().zip(feeds) {
+            if *feed != Repr::F64 {
+                continue;
+            }
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
+            if let Some(s) = self.binding_sym(id) {
+                if self.a.var_ty.get(&s).is_some_and(|t| t.is_num()) {
+                    self.demote_var(s);
+                }
+            }
         }
     }
 
@@ -4468,6 +4509,18 @@ impl<'a> Infer<'a> {
     }
 
     fn bind_param_reprs(&mut self, params: &'a FormalParameters<'a>, tys: &[Ty], reprs: &[Repr]) {
+        self.bind_param_reprs_at(params, tys, reprs, false)
+    }
+
+    /// `abi_free` says the parameters are not pinned to the representation the
+    /// signature declares, because the one caller narrows on entry instead.
+    fn bind_param_reprs_at(
+        &mut self,
+        params: &'a FormalParameters<'a>,
+        tys: &[Ty],
+        reprs: &[Repr],
+        abi_free: bool,
+    ) {
         for ((p, ty), r) in params.items.iter().zip(tys).zip(reprs) {
             if let Some(init) = &p.initializer {
                 let ir = self.rp_expr(init);
@@ -4481,7 +4534,7 @@ impl<'a> Infer<'a> {
             }
             let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
             let Some(s) = self.binding_sym(id) else { continue };
-            if ty.is_num() && *r == Repr::F64 {
+            if ty.is_num() && *r == Repr::F64 && !abi_free {
                 self.a.var_repr.insert(s, Repr::F64);
             }
         }
@@ -5130,7 +5183,8 @@ impl<'a> Infer<'a> {
             Expression::ArrowFunctionExpression(f) => {
                 let node = e.node_id();
                 if let Some(l) = self.a.lambdas.get(&node).cloned() {
-                    self.bind_param_reprs(&f.params, &l.params, &l.param_repr);
+                    let free = self.elem_cb.contains(&node);
+                    self.bind_param_reprs_at(&f.params, &l.params, &l.param_repr, free);
                     let prev = self.cur_fn.replace(FnKey::Lambda(node));
                     match &f.body {
                         ArrowFunctionBody::FunctionBody(b) => {
@@ -5152,7 +5206,8 @@ impl<'a> Infer<'a> {
             Expression::FunctionExpression(f) => {
                 let node = e.node_id();
                 if let Some(l) = self.a.lambdas.get(&node).cloned() {
-                    self.bind_param_reprs(&f.params, &l.params, &l.param_repr);
+                    let free = self.elem_cb.contains(&node);
+                    self.bind_param_reprs_at(&f.params, &l.params, &l.param_repr, free);
                     let prev = self.cur_fn.replace(FnKey::Lambda(node));
                     if let Some(b) = &f.body {
                         for s in &b.statements {
@@ -5240,6 +5295,30 @@ impl<'a> Infer<'a> {
             self.rp_expr(&m.object);
             if let Some(Ty::Array(el)) = &obj_ty {
                 let el = el.clone();
+                // The loop that runs a callback is one the compiler wrote, and
+                // it feeds the element and a counter. Marking happens before
+                // the arguments are walked, because walking the lambda is what
+                // binds its parameters.
+                let er = self.elem_r(&el);
+                let first = c.arguments.first().and_then(|a| a.as_expression());
+                let mut acc = Repr::F64;
+                match prop.as_str() {
+                    "map" | "filter" | "forEach" | "some" | "every" | "find"
+                    | "findIndex" => self.feed_callback(first, &[er, Repr::Int]),
+                    "reduce" | "reduceRight" => {
+                        // The accumulator arrives as the seed on the first
+                        // turn and as the callback's own result on every one
+                        // after, so it is the join of the two. Both start at
+                        // `Int` and only demote, so the knot ties.
+                        let seed = match c.arguments.get(1).and_then(|a| a.as_expression()) {
+                            Some(e) => self.rp_expr(e),
+                            None => Repr::F64,
+                        };
+                        acc = seed.join(self.callback_nat_ret(first));
+                        self.feed_callback(first, &[acc, er]);
+                    }
+                    _ => {}
+                }
                 let mut args_repr = Vec::new();
                 for arg in &c.arguments {
                     if let Some(e) = arg.as_expression() {
@@ -5282,6 +5361,7 @@ impl<'a> Infer<'a> {
                     // The methods that hand an element back are the only place
                     // the element representation escapes the payload.
                     "pop" | "shift" | "at" | "find" => self.elem_r(el),
+                    "reduce" | "reduceRight" => acc,
                     _ => Repr::F64,
                 };
             }

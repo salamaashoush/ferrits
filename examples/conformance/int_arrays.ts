@@ -61,3 +61,14 @@ console.log(grid[0]!.join(","), grid[1]!.join(","));
 // Spreading one array into another copies a payload of the same shape.
 const spread = [...st, ...rw];
 console.log(spread.join(","));
+
+// A callback that is not fusable still runs through the closure, whose ABI
+// hands it a double: the body narrows once on entry, so the parameter is the
+// same integer either way.
+a.forEach((x, i) => { if (i === 3) console.log("at", i, x % 4); });
+console.log(a.some((x) => x % 7 === 0), a.every((x) => x % 1 === 0));
+console.log(a.find((x) => x > 0), a.findIndex((x) => x > 0));
+
+// An accumulator that is not the element type, and one that is.
+console.log(a.reduce((p, q) => p + q % 3, 0));
+console.log(a.map((x) => x + 1).reduce((p, q) => p > q ? p : q, -999));

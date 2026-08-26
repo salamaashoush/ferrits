@@ -4914,17 +4914,15 @@ impl<'a> Builder<'a> {
         };
         let src_repr = self.elem_r(&src_elem);
 
-        // Callbacks are evaluated once, before the loop, in source order.
-        let mut cbs: Vec<Operand> = Vec::new();
+        // Callbacks are evaluated once, before the loop, in source order. One
+        // that is built in place has no closure to evaluate, and an arrow
+        // expression has nothing observable about evaluating it anyway.
+        let mut cbs: Vec<Option<Operand>> = Vec::new();
         for a in &adapters {
-            let (rv, t, r) = self.expr(a.cb())?;
-            cbs.push(self.materialise(rv, t, r));
+            cbs.push(self.callback_value(a.cb())?);
         }
         let sink_cb = match &sink {
-            Sink::Reduce { cb, .. } | Sink::ForEach { cb } => {
-                let (rv, t, r) = self.expr(cb)?;
-                Some(self.materialise(rv, t, r))
-            }
+            Sink::Reduce { cb, .. } | Sink::ForEach { cb } => self.callback_value(cb)?,
             Sink::Collect => None,
         };
 
@@ -5030,27 +5028,50 @@ impl<'a> Builder<'a> {
                     cur
                 }
             };
-            let at = self.coerce(at, Ty::Num, Repr::Int, Repr::F64);
-            let arg = self.coerce(val.clone(), vty.clone(), vr, Repr::F64);
+            let feed = [
+                (val.clone(), vty.clone(), vr),
+                (at.clone(), Ty::Num, Repr::Int),
+            ];
             match a {
                 Adapter::Map { out: o, .. } => {
-                    let rv = self.indirect_call(
-                        Callee::Closure(cbs[k].clone()),
-                        vec![arg, at],
-                        o.clone(),
-                        Repr::F64,
-                    );
-                    val = self.materialise(rv, o.clone(), Repr::F64);
+                    let (rv, rt, rr) = match cbs[k].clone() {
+                        None => self
+                            .inline_callback(a.cb(), &feed, o, None)?
+                            .expect("a callback with no closure is built in place"),
+                        Some(cb) => {
+                            let arg = self.coerce(val.clone(), vty.clone(), vr, Repr::F64);
+                            let at = self.coerce(at, Ty::Num, Repr::Int, Repr::F64);
+                            let rv = self.indirect_call(
+                                Callee::Closure(cb),
+                                vec![arg, at],
+                                o.clone(),
+                                Repr::F64,
+                            );
+                            (rv, o.clone(), Repr::F64)
+                        }
+                    };
+                    val = self.materialise(rv, rt, rr);
                     vty = o.clone();
-                    vr = Repr::F64;
+                    vr = rr;
                 }
                 Adapter::Filter { .. } => {
-                    let rv = self.indirect_call(
-                        Callee::Closure(cbs[k].clone()),
-                        vec![arg, at],
-                        Ty::Bool,
-                        Repr::Int,
-                    );
+                    let rv = match cbs[k].clone() {
+                        None => {
+                            self.inline_callback(a.cb(), &feed, &Ty::Bool, Some(Repr::Int))?
+                                .expect("a callback with no closure is built in place")
+                                .0
+                        }
+                        Some(cb) => {
+                            let arg = self.coerce(val.clone(), vty.clone(), vr, Repr::F64);
+                            let at = self.coerce(at, Ty::Num, Repr::Int, Repr::F64);
+                            self.indirect_call(
+                                Callee::Closure(cb),
+                                vec![arg, at],
+                                Ty::Bool,
+                                Repr::Int,
+                            )
+                        }
+                    };
                     let keep = self.materialise(rv, Ty::Bool, Repr::Int);
                     let go = self.fresh();
                     self.terminate(Term::If { cond: keep, then: go, else_: step });
@@ -5074,17 +5095,28 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Assign(Place::Local(slot), call));
                 self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
             }
-            (Sink::Reduce { .. }, Some(cb)) => {
-                let arg = self.coerce(val, vty.clone(), vr, Repr::F64);
-                let rv = self.indirect_call(
-                    Callee::Closure(cb),
-                    vec![Operand::Copy(Place::Local(out)), arg],
-                    ty.clone(),
-                    repr,
-                );
+            (Sink::Reduce { cb, .. }, closure) => {
+                let acc = (Operand::Copy(Place::Local(out)), ty.clone(), repr);
+                let rv = match closure {
+                    None => {
+                        let feed = [acc, (val, vty.clone(), vr)];
+                        self.inline_callback(cb, &feed, &ty, Some(repr))?
+                            .expect("a callback with no closure is built in place")
+                            .0
+                    }
+                    Some(f) => {
+                        let arg = self.coerce(val, vty.clone(), vr, Repr::F64);
+                        self.indirect_call(
+                            Callee::Closure(f),
+                            vec![acc.0, arg],
+                            ty.clone(),
+                            repr,
+                        )
+                    }
+                };
                 self.emit(StmtKind::Assign(Place::Local(out), rv));
             }
-            (Sink::ForEach { .. }, Some(cb)) => {
+            (Sink::ForEach { cb }, closure) => {
                 let c = sink_counter.expect("forEach counts");
                 let cur =
                     self.into_temp(RValue::Use(Operand::Copy(Place::Local(c))), Ty::Num, Repr::Int);
@@ -5096,13 +5128,26 @@ impl<'a> Builder<'a> {
                         Operand::Const(Const::Int(1)),
                     ),
                 ));
-                let cur = self.coerce(cur, Ty::Num, Repr::Int, Repr::F64);
-                let arg = self.coerce(val, vty.clone(), vr, Repr::F64);
-                let rv =
-                    self.indirect_call(Callee::Closure(cb), vec![arg, cur], Ty::Void, Repr::Int);
+                let rv = match closure {
+                    None => {
+                        let feed = [(val, vty.clone(), vr), (cur, Ty::Num, Repr::Int)];
+                        self.inline_callback(cb, &feed, &Ty::Void, Some(Repr::Int))?
+                            .expect("a callback with no closure is built in place")
+                            .0
+                    }
+                    Some(f) => {
+                        let cur = self.coerce(cur, Ty::Num, Repr::Int, Repr::F64);
+                        let arg = self.coerce(val, vty.clone(), vr, Repr::F64);
+                        self.indirect_call(
+                            Callee::Closure(f),
+                            vec![arg, cur],
+                            Ty::Void,
+                            Repr::Int,
+                        )
+                    }
+                };
                 self.emit(StmtKind::Eval(rv));
             }
-            _ => return err(self.file, span, "this fused chain is not supported yet"),
         }
         self.terminate(Term::Goto(step));
 
@@ -5122,6 +5167,89 @@ impl<'a> Builder<'a> {
             return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, repr));
         }
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+    }
+
+    /// The closure a fused chain has to build for a callback, or `None` where
+    /// the body is built in place instead and there is nothing to allocate.
+    fn callback_value(&mut self, cb: &'a Expression<'a>) -> R<Option<Operand>> {
+        if self.inlinable_callback(cb) {
+            return Ok(None);
+        }
+        let (rv, t, r) = self.expr(cb)?;
+        Ok(Some(self.materialise(rv, t, r)))
+    }
+
+    /// Build a fusable callback's body where the call would have gone.
+    ///
+    /// `pure_lambda` has already restricted these to an inline arrow or
+    /// function whose body contains no call and no assignment, so the body is
+    /// an expression over its parameters and whatever the enclosing frame
+    /// already holds. Binding the parameters to the loop's own locals and
+    /// building that expression removes the closure, the call, and the
+    /// widening the closure ABI would otherwise impose on every element: a
+    /// number crosses that boundary as a double, so an integer payload would
+    /// pay a conversion each way per element per link.
+    ///
+    /// `None` means the callback is not one of the shapes this handles and the
+    /// caller should fall back to calling it.
+    fn inline_callback(
+        &mut self,
+        cb: &'a Expression<'a>,
+        args: &[(Operand, Ty, Repr)],
+        want: &Ty,
+        wr: Option<Repr>,
+    ) -> R<Option<(RValue, Ty, Repr)>> {
+        let Some((params, body)) = self.inlinable_shape(cb) else { return Ok(None) };
+        for (p, (val, ty, repr)) in params.items.iter().zip(args) {
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else { unreachable!() };
+            let Some(sym) = self.sym_of(id) else { unreachable!() };
+            let pty = self.var_ty(sym);
+            let prepr = self.var_repr(sym);
+            let l = self.body.new_local(pty.clone(), prepr, Some(id.name.to_string()));
+            let (rv, _, _) =
+                self.convert(RValue::Use(val.clone()), ty.clone(), *repr, &pty, prepr);
+            self.emit(StmtKind::Assign(Place::Local(l), rv));
+            self.vars.insert(sym, l);
+        }
+        let (rv, t, r) = self.expr(body)?;
+        let wr = wr.unwrap_or(r);
+        Ok(Some(self.convert(rv, t, r, want, wr)))
+    }
+
+    fn inlinable_callback(&self, cb: &'a Expression<'a>) -> bool {
+        self.inlinable_shape(cb).is_some()
+    }
+
+    /// The parameters and single body expression of a callback that can be
+    /// built in place, or `None` where one of the shapes rules it out.
+    fn inlinable_shape(
+        &self,
+        cb: &'a Expression<'a>,
+    ) -> Option<(&'a FormalParameters<'a>, &'a Expression<'a>)> {
+        let (params, body) = match cb.without_parentheses() {
+            Expression::ArrowFunctionExpression(f) if !f.r#async => {
+                let body = match &f.body {
+                    ArrowFunctionBody::FunctionBody(b) => single_return(&b.statements),
+                    other => other.as_expression(),
+                };
+                (&f.params, body?)
+            }
+            Expression::FunctionExpression(f) if !f.r#async && !f.generator => {
+                let body = f.body.as_ref().and_then(|b| single_return(&b.statements))?;
+                (&f.params, body)
+            }
+            _ => return None,
+        };
+        // A parameter the callback shares with a closure of its own lives in a
+        // cell, and there is no cell here to share.
+        for p in params.items.iter() {
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else { return None };
+            match self.sym_of(id) {
+                Some(s) if !self.a.boxed.contains(&s) => {}
+                _ => return None,
+            }
+        }
+        Some((params, body))
     }
 
     /// Whether this call is the end of a chain of array adapters worth fusing,
@@ -6155,6 +6283,32 @@ impl<'a> Builder<'a> {
         self.flush_param_cells();
         self.unpack_params()?;
 
+        // A closure's ABI passes every number as a double. Where the fixpoint
+        // settled on holding one of them as an integer, the narrowing happens
+        // once here rather than at every use, and the parameter's own slot
+        // keeps the shape the ABI gave it.
+        for (i, p) in params.items.iter().enumerate() {
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
+            let Some(sym) = self.sym_of(id) else { continue };
+            let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
+            let abi = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            let want = self.var_repr(sym);
+            if !ty.is_num() || want == abi || self.a.boxed.contains(&sym) {
+                continue;
+            }
+            let from = self.vars[&sym];
+            let held = self.body.new_local(Ty::Num, want, Some(format!("{}.n", id.name)));
+            let (rv, _, _) = self.convert(
+                RValue::Use(Operand::Copy(Place::Local(from))),
+                Ty::Num,
+                abi,
+                &Ty::Num,
+                want,
+            );
+            self.emit(StmtKind::Assign(Place::Local(held), rv));
+            self.vars.insert(sym, held);
+        }
+
         // Captures are read out of the environment into ordinary locals, so
         // the rest of the body does not have to know where they came from.
         for (i, sym) in lam.captures.iter().enumerate() {
@@ -7046,6 +7200,15 @@ struct Chain<'a> {
     source: &'a Expression<'a>,
     adapters: Vec<Adapter<'a>>,
     sink: Sink<'a>,
+}
+
+/// A body that is nothing but `return e`, which is the one block shape a
+/// fused callback is built from rather than called.
+fn single_return<'a>(stmts: &'a [Statement<'a>]) -> Option<&'a Expression<'a>> {
+    match stmts {
+        [Statement::ReturnStatement(r)] => r.argument.as_ref(),
+        _ => None,
+    }
 }
 
 /// The element operations an array of this type walks its payload with, as the

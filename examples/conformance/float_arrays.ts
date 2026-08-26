@@ -57,3 +57,8 @@ console.log([3, 1, 2].sort((x, y) => x - y).join(","));
 // answer has to be the one a double gives, not the one an i64 would.
 const big = [9007199254740993, -9007199254740993];
 console.log(big[0]!, big[0]! - big[1]!);
+
+// A callback named rather than written at the call site has other callers, so
+// nothing here can prove what it returns: the array it fills is doubles.
+const named = (x: number): number => x * 2;
+console.log([1, 2, 3].map(named).join(","));
