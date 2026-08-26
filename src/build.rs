@@ -4923,7 +4923,9 @@ impl<'a> Builder<'a> {
             cbs.push(self.callback_value(a.cb())?);
         }
         let sink_cb = match &sink {
-            Sink::Reduce { cb, .. } | Sink::ForEach { cb } => self.callback_value(cb)?,
+            Sink::Reduce { cb, .. } | Sink::ForEach { cb } | Sink::Search { cb, .. } => {
+                self.callback_value(cb)?
+            }
             Sink::Collect => None,
         };
 
@@ -4950,6 +4952,14 @@ impl<'a> Builder<'a> {
                 let v = self.materialise(rv, t, r);
                 self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
             }
+            // A search starts at the answer it gives when nothing matched, so
+            // running off the end needs no separate arm.
+            Sink::Search { kind, .. } => {
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(Operand::Const(kind.miss())),
+                ));
+            }
             Sink::ForEach { .. } => {}
         }
 
@@ -4970,7 +4980,7 @@ impl<'a> Builder<'a> {
             counters.push(c);
         }
         let sink_counter = match &sink {
-            Sink::ForEach { .. } => {
+            Sink::ForEach { .. } | Sink::Search { .. } => {
                 let c = self.body.new_temp(Ty::Num, Repr::Int);
                 self.emit(StmtKind::Assign(
                     Place::Local(c),
@@ -5116,6 +5126,58 @@ impl<'a> Builder<'a> {
                     }
                 };
                 self.emit(StmtKind::Assign(Place::Local(out), rv));
+            }
+            (Sink::Search { cb, kind }, closure) => {
+                let c = sink_counter.expect("a search counts");
+                let at =
+                    self.into_temp(RValue::Use(Operand::Copy(Place::Local(c))), Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(
+                    Place::Local(c),
+                    RValue::Binary(
+                        BinOp::Add,
+                        Operand::Copy(Place::Local(c)),
+                        Operand::Const(Const::Int(1)),
+                    ),
+                ));
+                let rv = match closure {
+                    None => {
+                        let feed = [(val.clone(), vty.clone(), vr), (at.clone(), Ty::Num, Repr::Int)];
+                        self.inline_callback(cb, &feed, &Ty::Bool, Some(Repr::Int))?
+                            .expect("a callback with no closure is built in place")
+                            .0
+                    }
+                    Some(f) => {
+                        let idx = self.coerce(at.clone(), Ty::Num, Repr::Int, Repr::F64);
+                        let arg = self.coerce(val.clone(), vty.clone(), vr, Repr::F64);
+                        self.indirect_call(
+                            Callee::Closure(f),
+                            vec![arg, idx],
+                            Ty::Bool,
+                            Repr::Int,
+                        )
+                    }
+                };
+                let answer = self.materialise(rv, Ty::Bool, Repr::Int);
+                let hit = self.fresh();
+                let miss = self.fresh();
+                // `every` stops on the callback that says no, so its two arms
+                // are the other way round.
+                if kind.stops_on() {
+                    self.terminate(Term::If { cond: answer, then: hit, else_: miss });
+                } else {
+                    self.terminate(Term::If { cond: answer, then: miss, else_: hit });
+                }
+                self.start(hit);
+                let found = match kind {
+                    Search::Some => (RValue::Use(Operand::Const(Const::Bool(true))), Ty::Bool, Repr::Int),
+                    Search::Every => (RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int),
+                    Search::FindIndex => (RValue::Use(at), Ty::Num, Repr::Int),
+                    Search::Find => (RValue::Use(val), vty.clone(), vr),
+                };
+                let (conv, _, _) = self.convert(found.0, found.1, found.2, &ty, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), conv));
+                self.terminate(Term::Goto(exit));
+                self.start(miss);
             }
             (Sink::ForEach { cb }, closure) => {
                 let c = sink_counter.expect("forEach counts");
@@ -5272,6 +5334,15 @@ impl<'a> Builder<'a> {
                 seed: c.arguments.get(1)?.as_expression()?,
             },
             "forEach" => Sink::ForEach { cb: c.arguments.first()?.as_expression()? },
+            prop @ ("some" | "every" | "find" | "findIndex") => Sink::Search {
+                cb: c.arguments.first()?.as_expression()?,
+                kind: match prop {
+                    "some" => Search::Some,
+                    "every" => Search::Every,
+                    "find" => Search::Find,
+                    _ => Search::FindIndex,
+                },
+            },
             _ => return None,
         };
         // For `map` and `filter` the outermost call is itself an adapter.
@@ -5300,7 +5371,9 @@ impl<'a> Builder<'a> {
         let ok = adapters.iter().all(|a| self.pure_lambda(a.cb()))
             && match &sink {
                 Sink::Collect => true,
-                Sink::Reduce { cb, .. } | Sink::ForEach { cb } => self.pure_lambda(cb),
+                Sink::Reduce { cb, .. } | Sink::ForEach { cb } | Sink::Search { cb, .. } => {
+                    self.pure_lambda(cb)
+                }
             };
         if !ok {
             return None;
@@ -5335,7 +5408,62 @@ impl<'a> Builder<'a> {
     /// could be seen by the next adapter, so both rule it out. That still
     /// covers what a chain is normally written with.
     fn pure_lambda(&self, e: &Expression<'a>) -> bool {
-        fn pure_expr(e: &Expression<'_>) -> bool {
+        let pure_expr = |e: &Expression<'a>| self.pure_expr(e);
+        fn pure_stmt_of<'x>(
+            pure_expr: &impl Fn(&Expression<'x>) -> bool,
+            s: &Statement<'x>,
+        ) -> bool {
+            match s {
+                Statement::ReturnStatement(r) => {
+                    r.argument.as_ref().map(|e| pure_expr(e)).unwrap_or(true)
+                }
+                Statement::IfStatement(i) => {
+                    pure_expr(&i.test)
+                        && pure_stmt_of(pure_expr, &i.consequent)
+                        && i.alternate.as_ref().map(|a| pure_stmt_of(pure_expr, a)).unwrap_or(true)
+                }
+                Statement::BlockStatement(b) => {
+                    b.body.iter().all(|x| pure_stmt_of(pure_expr, x))
+                }
+                Statement::EmptyStatement(_) => true,
+                _ => false,
+            }
+        }
+        match e.without_parentheses() {
+            Expression::ArrowFunctionExpression(f) => {
+                if f.r#async {
+                    return false;
+                }
+                match &f.body {
+                    ArrowFunctionBody::FunctionBody(b) => {
+                        b.statements.iter().all(|s| pure_stmt_of(&pure_expr, s))
+                    }
+                    other => other.as_expression().map(&pure_expr).unwrap_or(false),
+                }
+            }
+            Expression::FunctionExpression(f) => match &f.body {
+                Some(b) if !f.r#async && !f.generator => {
+                    b.statements.iter().all(|s| pure_stmt_of(&pure_expr, s))
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// An expression a fused callback may contain: one that computes a value
+    /// and leaves nothing behind for another callback to notice.
+    ///
+    /// Allocating is not an effect here, because no callback can observe
+    /// another's allocation. Reading the clock or the random source is, since
+    /// interleaving changes which value each callback is handed.
+    fn pure_expr(&self, e: &Expression<'a>) -> bool {
+        self.pure_expr_inner(e)
+    }
+
+    fn pure_expr_inner(&self, e: &Expression<'a>) -> bool {
+        {
+            let pure_expr = |x: &Expression<'a>| self.pure_expr_inner(x);
             match e.without_parentheses() {
                 Expression::NumericLiteral(_)
                 | Expression::StringLiteral(_)
@@ -5358,38 +5486,44 @@ impl<'a> Builder<'a> {
                 }
                 Expression::TSAsExpression(a) => pure_expr(&a.expression),
                 Expression::TSNonNullExpression(a) => pure_expr(&a.expression),
+                Expression::CallExpression(c) => {
+                    self.pure_call(c) && c.arguments.iter().all(|a| {
+                        a.as_expression().map(|x| pure_expr(x)).unwrap_or(false)
+                    })
+                }
                 _ => false,
             }
         }
-        fn pure_stmt(s: &Statement<'_>) -> bool {
-            match s {
-                Statement::ReturnStatement(r) => {
-                    r.argument.as_ref().map(pure_expr).unwrap_or(true)
-                }
-                Statement::IfStatement(i) => {
-                    pure_expr(&i.test)
-                        && pure_stmt(&i.consequent)
-                        && i.alternate.as_ref().map(pure_stmt).unwrap_or(true)
-                }
-                Statement::BlockStatement(b) => b.body.iter().all(pure_stmt),
-                Statement::EmptyStatement(_) => true,
-                _ => false,
+    }
+
+    /// A call that computes its answer from its arguments and does nothing
+    /// else. The receiver's type is what decides it, because the name alone
+    /// says nothing: `push` on an array mutates and `padStart` on a string
+    /// does not.
+    fn pure_call(&self, c: &CallExpression<'a>) -> bool {
+        let Expression::StaticMemberExpression(m) = &c.callee else { return false };
+        let prop = m.property.name.as_str();
+        // `Math` and `Number` are names nothing in the program bound.
+        if let Expression::Identifier(obj) = &m.object {
+            if self.sym_of_ref(obj).is_none() {
+                return match obj.name.as_str() {
+                    // Every other `Math` entry is a function of its arguments.
+                    // `random` is the one that is not, and interleaving would
+                    // change which value each callback is handed.
+                    "Math" => prop != "random",
+                    "Number" => true,
+                    _ => false,
+                };
             }
         }
-        match e.without_parentheses() {
-            Expression::ArrowFunctionExpression(f) => {
-                if f.r#async {
-                    return false;
-                }
-                match &f.body {
-                    ArrowFunctionBody::FunctionBody(b) => b.statements.iter().all(pure_stmt),
-                    other => other.as_expression().map(pure_expr).unwrap_or(false),
-                }
-            }
-            Expression::FunctionExpression(f) => match &f.body {
-                Some(b) if !f.r#async && !f.generator => b.statements.iter().all(pure_stmt),
-                _ => false,
-            },
+        if !self.pure_expr_inner(&m.object) {
+            return false;
+        }
+        match self.node_ty(m.object.node_id()).inner() {
+            // Every entry in these two tables answers from its arguments and
+            // leaves the receiver alone.
+            Ty::Str => crate::builtins::string_method(prop).is_some(),
+            Ty::Num => crate::builtins::number_method(prop).is_some(),
             _ => false,
         }
     }
@@ -7201,6 +7335,38 @@ enum Sink<'a> {
     Collect,
     Reduce { cb: &'a Expression<'a>, seed: &'a Expression<'a> },
     ForEach { cb: &'a Expression<'a> },
+    /// Stops at the first element the callback answers for, so the loop needs
+    /// a way out rather than running to the end.
+    Search { cb: &'a Expression<'a>, kind: Search },
+}
+
+/// The four searching sinks, which differ only in what a hit and a miss
+/// answer with.
+#[derive(Clone, Copy, PartialEq)]
+enum Search {
+    Some,
+    Every,
+    Find,
+    FindIndex,
+}
+
+impl Search {
+    /// What the sink answers when nothing matched, which is also what the
+    /// accumulator starts at.
+    fn miss(self) -> Const {
+        match self {
+            Search::Some => Const::Bool(false),
+            Search::Every => Const::Bool(true),
+            Search::Find => Const::Undef,
+            Search::FindIndex => Const::Int(-1),
+        }
+    }
+
+    /// `every` stops on the first callback that says no; the rest stop on the
+    /// first that says yes.
+    fn stops_on(self) -> bool {
+        self != Search::Every
+    }
 }
 
 struct Chain<'a> {
