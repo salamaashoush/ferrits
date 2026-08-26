@@ -56,32 +56,60 @@ tier is stage 5 and it is the last thing, not the first.
 
 ## Where this stands
 
-One path: `build.rs` to `mir.rs` to `rc.rs` to `emit.rs`, with `infer.rs` doing
-the type check, the `Int`/`F64` representation fixpoint, bounds-check removal
-and escape analysis. `runtime/runtime.c` is 2,347 lines and holds strings as
-ropes, arrays, maps, iterators, promises over `ucontext`, exceptions over
-`setjmp`, and a bump allocator with segregated free lists.
+Stages 1 and 2 are done, in commits `f512516` and `c8bf75b`. What follows
+records where that leaves things; the stages themselves are left as written, so
+that what was asked for and what arrived can be compared.
+
+One path: `loader.rs` to `build.rs` to `mir.rs` to `rc.rs` to `emit.rs`, with
+`infer.rs` doing the type check, the `Int`/`F64` representation fixpoint,
+bounds-check removal and escape analysis. `runtime/runtime.c` is 2,347 lines
+and holds strings as ropes, arrays, maps, iterators, promises over `ucontext`,
+exceptions over `setjmp`, and a bump allocator with segregated free lists.
 
 Measured against ECMAScript 2026:
 
 ```
-statements       15 of 18      no for-in, with, debugger
-expressions      26 of 36      no regexp or bigint literal, yield, tagged
-                               template, class expression, new.target,
-                               import(), import.meta, #private
-modules          1 of 8        import from node: builtins only, no export
+statements       16 of 18      no with, debugger
+expressions      31 of 36      no regexp or bigint literal, yield, new.target
+modules          8 of 8        every import and export form, node_modules and
+                               package.json, require and await import() of a
+                               literal, import.meta
 globals          ~10 of ~48    partial inside every one of those
 String.prototype 24 of 36
 Array.prototype  21 of 36
 node surface     4 modules, 17 members
 ```
 
-Operators missing: `typeof`, `instanceof`, `delete`, `void`, `in`, `&&=`,
-`||=`, `??=`, comma. Type system missing: `any`, generics, unions other than
-`T | null | undefined`, index signatures, rest parameters, spread arguments,
-static and private class members, namespaces, enums.
+Operators missing: `delete`, which cannot remove a property a fixed layout
+gave an offset to. Type system missing: `any`, generics, unions other than
+`T | null | undefined`, index signatures, namespaces.
+
+Three things are compile errors on purpose rather than gaps to fill. `delete`
+removes nothing when every property has an offset, and storing `undefined`
+instead would leave the property in `Object.keys` where JavaScript dropped it.
+Spreading an array into a call has no length known ahead of time, and a
+variadic ABI would cost every call something; spreading a tuple compiles to the
+fixed-arity call it was. `new.target` is the class as a value, and a class is
+not a value here.
+
+One silent divergence was found and closed on the way: `Object.keys` answered
+in layout order, which is alphabetical, where JavaScript answers in the order
+the keys were written. A shape carries both orders now. One crash went with it,
+described in `NEXT.md`.
+
+The references are 35 programs under `conformance.sh` against bun, node and
+`tsc --strict`, and 55 under `rc-test.sh` both ways. `node` runs them with
+`--experimental-transform-types`, because an enum needs code generated for it
+and strip-only refuses the file outright.
 
 ## Stage 1: the primitives that need no new machinery
+
+**Done**, except the three named above. `for-in` follows the property order
+JavaScript uses rather than layout order, and a layout with no single such
+order is an error naming the property. `instanceof` folds where the hierarchy
+settles it and is an identity test against the vtables of the class and its
+descendants where it does not, which is cheaper than the chain walk this asked
+for and exact because the whole program is in hand.
 
 All of these are `infer.rs` and `build.rs` only. None needs a runtime change,
 none costs anything at run time, and together they remove most of the "outside
@@ -129,6 +157,11 @@ passes a frozen strings array that is a compile-time constant, so the call is
 ordinary. `enum` is a set of constants plus a reverse-lookup array.
 
 ## Stage 2: modules, because nothing real is one file
+
+**Done.** Node ids are renumbered into one space at load and symbol ids are
+offset at the two accessors that read them, which is what lets one `Analysis`
+key everything across files. A `.d.ts` gives types only: importing a value from
+one is an error naming it, there being no code behind the declaration to call.
 
 Without `export` this compiler cannot run a program someone wrote. This is the
 highest-value stage and it has a constraint the others do not.
@@ -298,14 +331,18 @@ that a helper handing back its argument is handing back a reference, and that
 
 ## What to do first
 
-1. Stage 2. Nothing real is one file, and every later stage is easier to test
-   once a program can be more than one.
-2. Stage 1, which is a day each and turns most "outside the supported subset"
-   errors into working code.
+1. ~~Stage 2.~~ Done in `f512516`.
+2. ~~Stage 1.~~ Done in `f512516` and `c8bf75b`.
 3. The stage 4 mechanism, before any of the surface it carries: get one method
    moved out of `runtime.c` into `runtime/std/array.ts`, prove it inlines and
    that `04_array_read` does not move, and everything after it is cheap.
+   `loader.rs` already parses more than one file into one MIR module, so the
+   prelude is a synthetic import rather than new machinery.
 4. Stage 3, because generics and unions are what a real `.ts` file is made of.
 5. `RegExp`, `JSON`, `Date`. Between them they appear in almost every program.
 6. Stage 5, last, and behind `--strict-static` so the typed path never learns
    about it.
+
+`--strict-static` is not implemented. With no dynamic tier there is nothing for
+it to forbid, so it would be vacuously true everywhere; it belongs with stage 5,
+which is what gives it something to catch.
