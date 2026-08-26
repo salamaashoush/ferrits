@@ -37,8 +37,8 @@ nomod            2      61     269      13     map/filter/reduce, no modulo
 heavy            3       9     124       3     map then reduce
 rw               6      29      45      14     read and write one array
 fields           9      28      35      54     read and write a field in a loop
-push            54      82     154      71     twenty million pushes
-twoarr          30      17      17      30     b[i] = a[i] * 2
+push            52      71     138      71     twenty million pushes
+twoarr          22      17      17      30     b[i] = a[i] * 2
 ```
 
 `twoarr` is the only one still behind, and section 2 is why.
@@ -61,9 +61,11 @@ What landed, in the order it mattered:
 - **Searching sinks and a wider purity gate.** `some`, `every`, `find` and
   `findIndex` fuse with an early exit, and a callback may call anything that
   answers from its arguments and leaves nothing behind.
-- **Two bounds facts.** A store at the index a loop already bounds cannot grow
-  the array, so it skips `ts_array_ensure`; and a call in a loop body can shrink
-  the array that bounds it, so the fact refuses a body with one.
+- **Three bounds facts.** A store at the index a loop already bounds cannot
+  grow that array, so it skips `ts_array_ensure`. A store at that index into
+  some other array cannot grow it either, once a test outside the loop says the
+  array is long enough. And a call in a loop body can shrink the array that
+  bounds it, so the fact refuses a body with one.
 
 ## 1. The calling convention costs a tail call
 
@@ -93,24 +95,41 @@ and how a function called both ways is compiled. The same change removes a
 release from every call site whose argument dies there, not only the recursive
 ones.
 
-## 2. `twoarr`, and the array we still grow
+## 2. `twoarr`, and the vectoriser
 
-`b[i] = a[i] * 2` over twenty million elements: 30 ms against node's 17. The
-inner loop still calls `ts_array_ensure`, correctly: the loop is bounded by
-`a.length`, the store is into `b`, and nothing proves `b` is as long as `a`.
-The call is opaque and it moves the payload, so both data pointers are reloaded
-every turn and the loop cannot vectorise.
+`b[i] = a[i] * 2` over twenty million elements: 22 ms against node's 17, down
+from 30. `for_stmt` splits the loop on `b.length >= a.length` and the copy
+behind that test has no growth check in it, so both payload pointers hoist. The
+body is now four instructions:
 
-This is not the alias metadata, which is doing its job; the length and both
-payload pointers are tagged `ts.array.header` and the elements `ts.elem.i64`,
-and LLVM hoists the length fine. It is the call.
+```
+LBB1_9:
+  ldr  x12, [x9, x11, lsl #3]
+  lsl  x12, x12, #1
+  str  x12, [x10, x11, lsl #3]
+  add  x11, x11, #1
+  cmp  x11, x8
+  b.lo LBB1_9
+```
 
-The tempting fix is to grow `b` once in the preheader and drop the per-element
-check. **Do not take it without solving the observable difference**: a loop
-that breaks early, or throws, would leave `b` longer than JavaScript would, and
-one that runs zero times would leave it non-empty. Either the growth is undone
-on those paths, or the fact comes from somewhere else, such as proving
-`b.length >= a.length` on entry and re-checking nothing.
+There is nothing left to remove, so the remaining gap is width. LLVM declines
+to vectorise it and does not say why in its remarks: the loop is countable,
+single-exit, and has no calls. `noalias` on `ts_array_new` changes nothing,
+which rules out the obvious answer that it cannot tell the two arrays apart.
+320 MB of traffic in 22 ms is 14.5 GB/s where node gets 18.8, so there is
+perhaps a third to be had and it is all in the cost model.
+
+Two things to try before concluding the cost model is right. Emit the fast copy
+with `llvm.loop.vectorize.enable` metadata and measure whether forcing it
+actually helps, since a copy loop that already issues a load and a store per
+cycle may not care. And check whether the elements being 8 bytes is what makes
+it not worth it: a 32-bit element type doubles the lane count, which is what
+stage 4 of `NEXT-ES2026.md` would give.
+
+**Do not go back to growing `b` in the preheader.** It is the obvious shortcut
+and it is observably wrong: a loop that breaks, throws, or never runs would
+leave `b` longer than JavaScript leaves it. The test costs one comparison
+outside the loop and the slow copy is the program as it was.
 
 ## 3. Fusion covers two adapters and seven sinks
 
@@ -179,6 +198,14 @@ the object there. A call or a store through an index in the borrow's live range
 takes that away, and so does storing, passing or returning the borrow itself.
 `examples/conformance/element_borrows.ts` is six ways of taking the element
 away, compiled with the poison on.
+
+**A split loop is two lowerings of one body.** `for_stmt` emits the body twice
+when `Analysis::loop_guards` names an array, and the two copies must stay the
+same program: the only difference is `Builder::no_grow`, which is what the
+store consults. Anything that makes a lowering depend on state carried between
+statements has to be reset the same way for both copies.
+`examples/conformance/loop_guards.ts` is thirteen shapes, including the ones
+that must not be guarded at all, and it is checked in both index modes.
 
 **The closure ABI is doubles and cannot change.** A function value carries no
 representation in its type, so two closures reaching one indirect call have to
