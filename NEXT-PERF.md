@@ -1,7 +1,8 @@
-# Prompt: stop doing integer arithmetic in floating point, and fuse the rest of the chain
+# Prompt: reference counting is what is left in the hot loop
 
-Paste this as the next task. It is two independent pieces of work; the first is
-worth far more than the second.
+Paste this as the next task. The previous round's first piece is done and the
+second is half done; what follows says which half, and what the numbers now
+say is worth an afternoon.
 
 ---
 
@@ -13,212 +14,242 @@ Work in `/Users/sashoush/Workspace/tsllvm`.
    `./runtime/tests/run.sh` and `./rc-test.sh` stay green, and anything new gets
    an example that matches bun, node and `tsc --strict`.
 2. A construct that is not handled is a compile error naming it, never a silent
-   divergence. That matters more here than usual: both pieces of work change
-   what a number *is* and when a callback *runs*, and both can be wrong in ways
-   that produce a plausible answer.
-3. `--rc-check` and `rc-test.sh` both ways.
+   divergence.
+3. `--rc-check` and `rc-test.sh` both ways. This round's work is inside the
+   reference counting pass, where a mistake is a use-after-free rather than a
+   wrong number, so that gate is the whole safety story.
 4. Measure against bun and node, not only against the previous commit.
-   `benchmarks/run.sh` has the columns.
+   `benchmarks/micro/run.sh` and `benchmarks/run.sh` have the columns, and both
+   are worthless on a loaded machine: check `uptime` first.
 
 ## Where this stands
 
-Three things landed recently and the numbers below assume them:
-
-- **Alias metadata** (`emit.rs::tbaa`, `elem_tbaa`, `field_tbaa`). A loop that
-  reads and writes the same array went from 260 ms to 16 ms, because LLVM can
-  now hoist the array's length and payload pointer instead of reloading them.
-- **Direct calls to known closures** (`src/devirt.rs`, `Callee::Lambda`). A
-  callback whose lambda the pass can trace is called directly and inlines. A
-  four-million element `map` then `reduce` went from 9 ms to 6 ms.
-- **Chain fusion** (`build.rs::fusable`, `adapter_of`, `pure_lambda`,
-  `fused_chain`). `a.map(f).filter(g).reduce(h, 0)` is one loop with no
-  intermediate arrays: 215 ms and 247 MB became 193 ms and 134 MB, which is
-  exactly what the same loop written by hand costs.
-
-## 1. Array elements are always doubles, and that is most of the gap to bun
-
-`infer.rs` line 4315:
-
-```rust
-fn elem_repr(_t: &Ty) -> Repr {
-    Repr::F64
-}
-```
-
-Every element of every `number[]` is stored as a double, whatever the
-representation fixpoint proved about the values going into it. Scalars get
-`Repr::Int` when they are provably integral; array elements never do.
-
-What that costs, same chain over ten million elements, changing only the filter:
+`benchmarks/micro/`, inner-loop milliseconds, lower is better, taken at a load
+average under five:
 
 ```
-filter                tsllvm     bun
-x % 3 === 0            193 ms    38 ms
-x > 5                   14 ms    70 ms
+case        tsllvm     bun    node     was
+chain            3      31     176     178     map/filter/reduce with `x % 3`
+manual           3       9      32     180     the same loop written by hand
+nomod            2      45     249      13     map/filter/reduce, no modulo
+heavy            3       9     128       3     map then reduce
+rw               6      28      41      14     read and write one array
+push            52      75     141      71     twenty million pushes
+fields          55      27      34      54     read and write a field in a loop
+twoarr          29      15      17      30     b[i] = a[i] * 2
 ```
 
-Without a modulo we are five times faster than bun. With one we are five times
-slower, and the whole difference is a single instruction: `%` on doubles is
-`frem`, which on arm64 is a call into libm's `fmod`. Ten million calls. The same
-loop written by hand costs the same 193 ms, so this is nothing to do with
-fusion. JavaScriptCore stores those elements as int32 and uses an integer
-remainder.
+`fields` and `twoarr` are the two that did not move, and the two sections below
+are why.
 
-**The work.** Extend the demotion fixpoint over array element types, exactly as
-it already runs over variables. An array whose elements are provably integral
-holds `i64`, and then `%` is `srem`, `+` and `*` are integer with `nsw`, and the
-loop is a candidate for vectorisation it can never be in floating point.
+Three things landed and the numbers above assume them.
 
-Most of the machinery exists:
+- **Integer array elements.** `Analysis::num_elem` is a whole-program choice
+  between `i64` and `double` for a `number` in an array's payload, demoted by
+  the fixpoint that already demotes scalars. `number[]` is one type, so two
+  arrays cannot disagree and the choice cannot belong to an allocation site.
+  `%` on an element is `srem` rather than a call into `fmod`, which is what
+  took `manual` from 180 ms to 3.
+- **Fused callbacks built in place.** Fusion already refuses any callback that
+  is not an inline arrow with no call and no assignment in it, so a fused chain
+  now builds the body where the call would have gone. That removes the closure,
+  the call, and the widening the closure ABI imposes: every number crosses that
+  boundary as a double, so an integer payload was paying a conversion each way
+  per element per link. `chain` went from 178 ms to 3.
+- **A store at an index the loop already bounds.** `a[i] = v` called
+  `ts_array_ensure` every turn, which is opaque and moves the payload, so LLVM
+  reloaded the length and the data pointer after it. `bce_pass` had already
+  proved which of these are in range.
 
-- `RValue::Array { elem, elem_repr, items }` already carries the representation
-  and `emit.rs` already lays the payload out with `Ty::layout(repr)`.
-- `builtins::elem_kind(t, int_repr)` already returns `K_I64 = 4` when told to,
-  and the runtime already honours it: see `elem_to_str` and `cmp_default` in
-  `runtime.c`, which have the `K_I64` case.
-- `infer.rs` has `demote_var`, `var_r` and the `changed` flag the fixpoint runs
-  on. An element representation is the same shape of problem: start at `Int`,
-  demote to `F64` on the first write that cannot be proved integral.
+Three pre-existing wrong answers were fixed on the way, because they sat in the
+same code: an object literal's number fields were seeded `Int` and never
+demoted, so `{ y: 2.5 }.y` was 2; `x!` forwarded its operand without reading
+the box back, so `a[i]! * 2` did not compile at all; and `new Set([1, 2])`
+dropped its argument and built an empty set, which is now the error it always
+was.
 
-**Every write site has to demote, and missing one is a wrong answer rather than
-a slow one.** The sites to walk: an array literal's elements, `push`, `unshift`,
-the slot `pop` and `shift` hand back, `fill`, a store through `Place::Index`.
-Then `ts_array_ensure`'s zero fill, `map`'s output when the callback returns a
-non-integral number, `concat` and `slice` inheriting from a source, and
-`ts_map_values` handing back a numeric map's values. `a[i] = 0.5` into an array
-the fixpoint called integral has to be caught at compile time rather than
-truncated at run time.
+## 1. `fields`, and it is reference counting
 
-**Two arrays of the same type must agree.** `Ty::Array(Num)` is one type, so a
-function taking `number[]` sees both. Either the representation is part of the
-type, which means `Ty` changes and so does every place that compares types, or
-it is a whole-program property of each *allocation site* and a value crossing
-between two sites with different representations is a compile error. The loader
-now compiles every file into one module, so whole-program is available. Decide
-this before writing anything, because it decides everything else.
+An array of objects, reading and writing one field per turn: 55 ms against
+bun's 27. The loop body is three instructions of real work wrapped in four
+function calls.
 
-**Do not lose `-0` and `NaN`.** `infer.rs` already keeps negation in floating
-point for exactly this reason, and the same care applies to a division that
-happens to have an integral result. `2 / 4` is `0.5`; `4 / 2` is integral but
-`/` in JavaScript is never integer division.
+```
+ldr  x22, [x8, x22, lsl #3]   ; ps[i & 63]
+bl   _ts_obj_dup
+bl   _ts_obj_dup
+bl   _ts_obj_release
+cbz  w0, ...                  ; and a conditional ts_free
+ldp  x8, x25, [x22]           ; p.x, p.y
+add  x8, x8, #1
+str  x8, [x22]                ; p.x = p.x + 1
+bl   _ts_obj_release
+cbz  w0, ...                  ; and another
+```
 
-Related and worth doing in the same pass, because they share the machinery:
-typed arrays from stage 4 of `NEXT-ES2026.md`. `Int32Array` and `Float32Array`
-give the programmer an explicit narrow element type, which is the only way to
-get 32-bit lanes and therefore twice the vector width. The representation
-fixpoint gets integers; typed arrays get the widths.
+There are two separate things wrong here, and the first is much easier.
 
-## 2. Fusion covers two adapters and three sinks
+**The second increment is a copy that should have been a move.** Look at the
+unoptimised IR for `const p = ps[i & 63]!`:
 
-`build.rs::fusable` fuses:
+```
+%t85 = load ptr ...        ; the element
+store ptr %t85, ptr %l40
+call void @ts_obj_dup(ptr %l40)
+store %l40 -> %l21         ; the indexed read's temporary
+store %l21 -> %l39         ; a second temporary
+call void @ts_obj_dup(ptr %l39)
+store %l39 -> %l13         ; p
+call void @ts.drop.C.P(%l21)
+```
+
+`%l21` is dead the instant it is copied into `%l39`, so Perceus should have
+made that read a move and needed no increment for it. It did not, and the
+increment it emitted is paid back immediately by the release two lines later.
+Find out why the pass does not see the last read: `rc.rs::produces_owned`
+answers `RValue::Use(o) => o.is_move()`, so the question is which pass decides
+`Copy` against `Move` and why the chain of temporaries defeats it. Halving the
+traffic is worth about twenty milliseconds here and helps every loop that
+touches an object.
+
+**The first increment should not be there at all.** `p` borrows an element of
+`ps`, and `ps` is alive for the whole loop, so nothing needs to hold a second
+reference. `rc.rs` already has the vocabulary: `LocalDecl::borrowed` takes a
+local out of the pass and `borrows` names what it points into, which is how a
+slot from `push` or `Map.get` already keeps its container alive.
+
+What makes that unsound in general is the container losing the element while
+the borrow is live: `ps[j] = other` releases the old element, and `p` is then a
+dangling pointer. So the elision needs the borrow's live range to contain no
+store through the container, no `pop` or `shift` or `length` change, and no
+call that could reach it. A first version that demands *no call at all* in the
+live range is enough for this loop and for most of the shape, and it is the
+version whose proof fits in a paragraph. **`--rc-check` and `rc-test.sh` are
+what say it is right; run them both ways on every step.**
+
+## 2. `twoarr`, and why it is not the same problem
+
+`b[i] = a[i] * 2` over twenty million elements: 29 ms against node's 17. The
+inner loop still calls `ts_array_ensure`, correctly: the loop is bounded by
+`a.length` and the store is into `b`, and nothing proves `b` is as long as `a`.
+The call is opaque and it moves the payload, so both data pointers are reloaded
+every turn and the loop cannot vectorise.
+
+This is not the alias metadata, which is correct and doing its job; the length
+and both payload pointers are tagged `ts.array.header` and the elements
+`ts.elem.i64`, and LLVM hoists the length fine. It is the call.
+
+The tempting fix is to grow `b` once in the preheader and drop the per-element
+check. **Do not take it without solving the observable difference**: a loop
+that breaks early, or throws, would leave `b` longer than JavaScript would, and
+a loop that runs zero times would leave it non-empty. Either the growth has to
+be undone on those paths or the fact has to come from somewhere else, such as
+proving `b.length >= a.length` at the loop's entry and re-checking nothing.
+
+## 3. Fusion still covers two adapters and three sinks
+
+Unchanged from the last round, and now worth more than it was, because a fused
+callback costs nothing at all:
 
 ```
 adapters   map, filter
 sinks      reduce, forEach, and collecting into an array
 ```
 
-and only when every callback passes `pure_lambda`, which today means an inline
-arrow or function whose body contains **no calls at all** and no assignments.
-The gate exists because unfused runs every `f` before any `g` while fused
-interleaves them, so a callback with an effect would see a different order.
-`examples/conformance/chains.ts` pins both behaviours, including a chain that is
-deliberately impure and must not fuse.
-
-Three directions, in value order:
-
-**Widen the purity gate.** Refusing every call is what keeps
-`s => s.toUpperCase()` and `p => p.x + p.y` out of the fast path, and those are
-ordinary. A runtime helper that is `NOUNWIND` and does no I/O is pure; there are
-about a hundred entries in `rt.rs` and a `Flag::PURE` on the right ones is a
-mechanical change. A call to a user function is pure when its body is, which the
-whole-program view makes answerable and which wants a summary computed to a
-fixed point over the call graph, the same one that borrowed parameters and the
-cycle checker both want.
+In value order:
 
 **More adapters and sinks.** `some`, `every`, `find`, `findIndex` are sinks that
 exit early, so the fused loop needs a break rather than running to the end.
 `join`, `includes` and `indexOf` are sinks too. `slice`, `flat`, `flatMap`,
 `concat`, `entries`, `keys`, `values` and the ES2023 `toSorted`, `toReversed`,
-`toSpliced` and `with` are adapters. `sort` is not an adapter and never fuses,
-but its comparator is now devirtualised and could be specialised into
-`ts_array_sort` instead of passed as a pointer.
+`toSpliced` and `with` are adapters.
+
+**Widen the purity gate.** Refusing every call is what keeps
+`s => s.toUpperCase()` and `p => p.x + p.y` out of the fast path. A runtime
+helper that is `NOUNWIND` and does no I/O is pure, and a `Flag::PURE` on the
+right entries in `rt.rs` is mechanical. A call to a user function is pure when
+its body is, which the whole-program view makes answerable and which wants a
+summary computed to a fixed point over the call graph.
+
+Note that widening the gate widens `inline_callback` too, and that one only
+handles a callback whose body is a single expression or a single `return`. A
+callback with real statements in it would have to go back to being called, or
+the builder would have to grow a way to graft a block.
 
 **Iterator helpers, which are lazy by specification.** The ES2025 helpers on
-`Iterator.prototype` (`map`, `filter`, `take`, `drop`, `flatMap`, `reduce`,
-`toArray`, `forEach`, `some`, `every`, `find`) are lazy, so implementing them as
-one fused loop is not an optimisation, it is the *semantics*, and it needs no
-purity gate at all: interleaving is what the specification says happens. They
-also compose with `Map.keys()` and `Set.values()`, which today produce a dense
-snapshot array and then walk it. Implementing them properly would make
-`m.values().map(f).filter(g).reduce(h)` allocate nothing, where the array
-version has to allocate the source. `Ty::Iter` already exists. This is the piece
-that makes the functional style genuinely free rather than free-when-fused.
+`Iterator.prototype` are lazy, so implementing them as one fused loop is not an
+optimisation, it is the semantics, and it needs no purity gate at all. They
+also compose with `Map.keys()` and `Set.values()`, which today build a dense
+snapshot array and then walk it. `Ty::Iter` already exists.
 
-## 3. Two more gaps, with numbers but no diagnosis
+## 4. Two divergences worth deciding about
 
-`benchmarks/micro/run.sh`, inner-loop milliseconds, lower is better:
+Neither is new, and both are the silent kind rather than the loud kind.
 
-```
-case        tsllvm     bun    node
-heavy            3      14     195     map then reduce, arithmetic callback
-nomod           14      68     389     map/filter/reduce, no modulo
-rw              15      75     122     read and write one array
-push            75     112     226     twenty million pushes
-twoarr          34      25      18     b[i] = a[i] * 2
-fields          57      33      36     read and write a field in a loop
-chain          195      48     227     the nomod chain, with `x % 3 === 0`
-manual         193      13      53     the same loop written by hand
-```
+**A hole in an array reads back as zero.** `const h: number[] = []; h[3] = 9;`
+gives `h[0] === 0` here and `undefined` in every engine. The payload is dense
+and JavaScript's arrays are sparse. Either this belongs in
+`examples/divergent/` alongside `int_edge.ts` with the reasoning written down,
+or an indexed store past the end has to be a compile error naming it. Leaving
+it undocumented is the one thing that is not an option.
 
-Four of those we win outright, two by five times. `chain` and `manual` are piece
-one above: both are `fmod` and nothing else, and `manual` at fifteen times bun is
-the clearest statement of how much that one instruction costs.
+**Bounds-check elimination does not see through a call.**
+`infer.rs::effects_expr` marks an array resized for a direct `a.pop()`, and a
+call to anything else marks nothing. A closure that pops, called from a loop
+bounded by `a.length`, therefore leaves the reads unchecked. It may not be
+reachable: the loop test re-reads `length` every turn, and that makes the
+obvious attempts terminate before they go out of range. Work out whether it is.
+If it is, either widen `effects_expr` to treat an opaque call as resizing every
+array in scope, or narrow the fact to loops with no calls in them.
 
-The last two are unexplained and worth someone's afternoon:
+## Where the representation fixpoint gives up
 
-- **`fields`, 57 against 33.** An array of objects, reading and writing a field
-  per turn. The alias metadata should have made this hoistable and it improved
-  it from 104, but a gap remains.
-- **`twoarr`, 34 against node's 18.** Copying one array into another, which is
-  pure memory bandwidth: 480 MB of traffic in 34 ms is about 14 GB/s where node
-  gets 26 GB/s. That smells like node vectorising a loop we do not. Check
-  whether `-O3` produces vector instructions for it, and if not, why: the
-  element type being a double halves the lane count before anything else does.
+`num_elem` is one bit for the whole program, so any one of these costs every
+array its integer payload. That is the price of never having to ask whether two
+arrays of the same type agree. When a benchmark is unexpectedly slow, count the
+remainders first: `tsllvm emit --unchecked-index f.ts | grep -c frem`. Then
+look for one of these.
 
-## How to measure
+- a fractional literal in an array, or `a[i] = 0.5`, or `a[i] /= 2`
+- `map` whose callback is not provably integral, including any callback named
+  rather than written at the call site, since nothing can see its body
+- a literal past 2^53, where a double no longer names every integer
+- `sort` with a comparator, which reads the payload through the closure ABI
+- snapshotting a `Map`, a `Set` or an iterator that holds numbers, because the
+  runtime fills those arrays from raw eight-byte slots
+- `Object.values` over a layout with a number field
 
-`benchmarks/micro/` holds all eight, each printing its own inner-loop
-milliseconds on the first line so process start-up is not in the number, and its
-checksum on the second so a faster wrong answer is caught. `run.sh` runs them
-against bun and node and checks the checksum against node.
-
-Judge a change on that plus `RUNS=7 ./benchmarks/run.sh`. The vendored suite
-missed all three of the wins listed above, because none of its loops has the
-shape that exercises them, so treat it as a regression check rather than a
-measurement.
+`examples/conformance/int_arrays.ts` is the file that must keep its integer
+payload, and `float_arrays.ts` is where each of the above is pinned against a
+real engine. If a change makes `int_arrays.ts` emit an `frem`, something
+started demoting that should not.
 
 ## Traps
 
+**A missed demotion is a wrong answer, not a slow one.** Two guards make it a
+compile error instead: `build.rs::elem_convert` refuses to round a double into
+an integer element, and `runtime_array` refuses to hand back an array the
+runtime filled with doubles while the program holds them as integers. Anything
+new that writes a payload or snapshots one goes through those.
+
+**The closure ABI is doubles and cannot change.** A function value carries no
+representation in its type, so two closures reaching one indirect call have to
+agree. `emit.rs` widens every `i64` argument at the call. What makes an integer
+callback parameter sound is `feed_callback`: the one caller is a loop the
+compiler wrote, and it proves the double arriving is integral before
+`build_lambda_body` narrows it on entry.
+
 **A chain's `filter` changes the index the next callback sees.** After a filter
-has dropped something, the index is the position in the *filtered* sequence, not
-the source. `fused_chain` carries a counter per link past the first for this
-reason, and the first link uses the source index because every element reaches
-it. `examples/conformance/chains.ts` has the case.
+has dropped something the index is the position in the filtered sequence.
+`fused_chain` carries a counter per link past the first for this reason.
+`examples/conformance/chains.ts` has the case, and also the impure chain that
+must not fuse at all.
 
-**`frem` is a libcall and `srem` is an instruction.** Any benchmark using `%` on
-`number` is measuring `fmod` and nothing else until piece one lands.
-
-**The representation fixpoint starts at `Int` and demotes.** `build.rs::var_repr`
-defaults to `Int`, which is where it starts. Defaulting the other way is not
-merely slower: it turns `02_loop_overhead` from 0 ms into a hundred million
-float iterations.
-
-**A pointer that is two alias sets is a miscompile, not a slowdown.** The class
-field sets are named by the *root* of the hierarchy, because a derived instance
-is a base instance and `this.name` inside `Circle` is the same address as
-`s.name` through `Shape`. Anything new that adds a set has to answer the same
-question. `emit.rs::field_tbaa` is the one place.
+**`inlinable_shape` and `inlinable_callback` are the same question asked
+twice.** `fused_chain` skips building a closure for a callback it means to
+build in place, and then expects that build to succeed. They share one function
+so they cannot disagree; keep it that way.
 
 **Everything in `NEXT.md`'s trap list still applies**, in particular that an
-interior pointer keeps its container alive, that `boxed` does not mean "a cell",
-and that `emit.rs::coerce` asserts rather than falling through.
+interior pointer keeps its container alive, that `boxed` does not mean "a
+cell", and that `emit.rs::coerce` asserts rather than falling through.
