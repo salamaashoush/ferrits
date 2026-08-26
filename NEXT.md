@@ -31,10 +31,17 @@ compile error.
 
 ## Where this stands
 
-There is one path: `build.rs` to `mir.rs` to `rc.rs` to `emit.rs`. Reference
-counting is always on and there is no flag for it. `lower.rs`, the direct
-walk from the AST to LLVM, is deleted; it was 5,800 lines and the whole
-compiler is now 14,400.
+There is one path: `loader.rs` to `build.rs` to `mir.rs` to `rc.rs` to
+`emit.rs`, with `infer.rs` doing the type check and the representation
+fixpoint. Reference counting is always on and there is no flag for it.
+`lower.rs`, the direct walk from the AST to LLVM, is deleted; it was 5,800
+lines and the whole compiler is now 19,000.
+
+A program is no longer one file. `loader.rs` walks the import graph, parses
+every file it reaches, and renumbers node and symbol ids into one space, so all
+of them compile into one MIR module and every pass still sees every call site.
+Everything below still holds: nothing about counting changed, and the two leaks
+in section 1 are still there.
 
 `rc.rs` implements three rules. A counted local owns what it holds and starts
 holding nothing. Storing releases what was there and takes what arrives, and a
@@ -70,6 +77,44 @@ what keeps `Map.keys()`, which hands back the map's own keys, from being
 released by an array that never took a reference to them. A closure carries the
 same thing for its environment, because a function type says nothing about what
 a lambda captured.
+
+## What has landed since this was written
+
+Two rounds of work against `NEXT-ES2026.md`, neither of which touched counting.
+Both are recorded here because they moved what the rest of this file describes.
+
+Modules, in commit `f512516`. `import` and `export` in every form, relative
+paths, `node_modules` with `package.json` `exports`/`module`/`main`, `require`
+and `await import()` of a literal, `import.meta`. Module bodies run depth first
+in specifier order; an import cycle is an error naming the files in it, and so
+is importing a value declared only in a `.d.ts`. Two files may each declare a
+`parse` and each gets its own key, so a program of one file emits the IR it
+always did.
+
+The operators and declarations a real file uses, in `f512516` and `c8bf75b`:
+`typeof`, `void`, `in`, the comma operator, `&&=`, `||=`, `??=`, `for...in`,
+`enum`, static class members, `#private` fields, rest parameters, `instanceof`
+with the narrowing that makes a downcast reachable, tagged templates, tuple
+spread, and class expressions. `delete`, spreading an array into a call, and
+`new.target` are compile errors that say why.
+
+One silent divergence went with them: `Object.keys` answered in layout order,
+which is alphabetical, where JavaScript answers in the order the keys were
+written. A shape carries both orders now, and a layout written two ways is an
+error naming the property.
+
+One crash went too, and it was in this file's territory. A polymorphic class is
+released through its vtable, and `null` is a singleton shaped like a string, so
+field zero of it is a header word and the call went to address zero. A
+`Shape | null` holding null was enough to segfault. Nothing in the suite had a
+polymorphic class in a nullable slot, and `--rc-check` does not catch it either:
+no count was ever wrong, so there was nothing for the poison to find. The
+release itself jumped to nothing.
+
+The references are now 35 programs under `conformance.sh` against bun, node and
+`tsc --strict`, and 55 under `rc-test.sh` both ways. `node` runs them with
+`--experimental-transform-types` rather than strip-only, because an enum needs
+code generated for it and strip-only refuses the file.
 
 ## 1. Two things still leak
 
