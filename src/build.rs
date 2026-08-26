@@ -415,9 +415,8 @@ impl<'a> Builder<'a> {
 
     /// A static field's initialiser runs where the class declaration sits,
     /// which is when JavaScript evaluates the class body.
-    fn static_inits(&mut self, class: &'a Class<'a>) -> R<()> {
-        let Some(id) = &class.id else { return Ok(()) };
-        let Some(cname) = self.class_key(id.name.as_str()).cloned() else { return Ok(()) };
+    fn static_inits(&mut self, class: &'a Class<'a>, name: &str) -> R<()> {
+        let Some(cname) = self.class_key(name).cloned() else { return Ok(()) };
         for el in &class.body.body {
             let ClassElement::PropertyDefinition(p) = el else { continue };
             if !p.r#static {
@@ -494,8 +493,8 @@ impl<'a> Builder<'a> {
             for top in crate::loader::top_level(body) {
                 // A class body is evaluated where it is written, and what that
                 // runs is its static initialisers.
-                if let Some(class) = top.as_class() {
-                    self.static_inits(class)?;
+                if let Some((class, name)) = top.as_class() {
+                    self.static_inits(class, name)?;
                     continue;
                 }
                 // Declarations are emitted as their own bodies elsewhere.
@@ -545,9 +544,8 @@ impl<'a> Builder<'a> {
 
     fn classes_of(&mut self, body: &'a [Statement<'a>]) -> R<Vec<Body>> {
         let mut out = Vec::new();
-        for class in crate::loader::top_level(body).iter().filter_map(|t| t.as_class()) {
-            let Some(id) = &class.id else { continue };
-            let Some(cname) = self.class_key(id.name.as_str()).cloned() else { continue };
+        for (class, name) in crate::loader::top_level(body).iter().filter_map(|t| t.as_class()) {
+            let Some(cname) = self.class_key(name).cloned() else { continue };
             let Some(info) = self.a.classes.get(&cname).cloned() else { continue };
 
             let mut declared_ctor = None;
@@ -1885,6 +1883,10 @@ impl<'a> Builder<'a> {
                 let name = format!("#{}", p.field.name);
                 self.member_on((o, ot, or_), &name, p.node_id(), p.span)
             }
+            // A tagged template is a call whose first argument is a constant:
+            // the cooked strings are known here, so nothing builds them at run
+            // time.
+            Expression::TaggedTemplateExpression(t) => self.tagged(t),
             // A comma expression evaluates each operand and is the last one.
             // The rest land in temporaries nothing reads, which is where the
             // release pass lets them go.
@@ -1988,6 +1990,9 @@ impl<'a> Builder<'a> {
             _ => {}
         }
         match (want, &ty) {
+            // Fields are laid out base first, so a `Derived*` is a valid
+            // `Base*` and, once a test has proved which it is, back again.
+            (Ty::Class(_), Ty::Class(_)) => (rv, want.clone(), wr),
             (Ty::Opt(inner, _), got) if !got.is_opt() => {
                 if inner.is_ptr() {
                     (rv, want.clone(), wr)
@@ -2090,6 +2095,66 @@ impl<'a> Builder<'a> {
             let r = self.materialise(rrv, rt.clone(), rr);
             let r = self.to_string_op(r, &rt, rr);
             return Ok((RValue::Binary(BinOp::Concat, l, r), Ty::Str, Repr::F64));
+        }
+
+        // `x instanceof C`. The hierarchy answers most of these outright: a
+        // value already typed as a `C` is one, and a value of an unrelated
+        // class can never become one.
+        if b.operator == BinaryOperator::Instanceof {
+            let Some(target) = self.class_value(&b.right) else {
+                return err(self.file, b.span, "`instanceof` needs a class name on the right");
+            };
+            let (lrv, lt, lr) = self.expr(&b.left)?;
+            let v = self.materialise(lrv, lt.clone(), lr);
+            let Ty::Class(base) = lt.inner().clone() else {
+                return Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int));
+            };
+            let settled = if crate::infer::Infer::derives_from(self.a, &base, &target) {
+                Some(true)
+            } else if !crate::infer::Infer::derives_from(self.a, &target, &base) {
+                Some(false)
+            } else {
+                None
+            };
+            // Null is not an instance of anything, so a type that admits it
+            // keeps a test even where the hierarchy settled the rest.
+            let nullish = self.is_nullish(v.clone(), &lt);
+            if let Some(answer) = settled {
+                if !answer || !lt.is_opt() {
+                    return Ok((
+                        RValue::Use(Operand::Const(Const::Bool(answer))),
+                        Ty::Bool,
+                        Repr::Int,
+                    ));
+                }
+                return Ok((RValue::Unary(UnOp::Not, nullish), Ty::Bool, Repr::Int));
+            }
+            let test = RValue::IsInstance { value: v, base, class: target };
+            if !lt.is_opt() {
+                return Ok((test, Ty::Bool, Repr::Int));
+            }
+            // A null pointer has no vtable to read, so the test only runs on
+            // the branch where there is an object.
+            let out = self.temp(Ty::Bool, Repr::Int);
+            let empty = self.fresh();
+            let probe = self.fresh();
+            let join = self.fresh();
+            self.terminate(Term::If { cond: nullish, then: empty, else_: probe });
+            self.start(empty);
+            self.emit(StmtKind::Assign(
+                Place::Local(out),
+                RValue::Use(Operand::Const(Const::Bool(false))),
+            ));
+            self.terminate(Term::Goto(join));
+            self.start(probe);
+            self.emit(StmtKind::Assign(Place::Local(out), test));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok((
+                RValue::Use(Operand::Copy(Place::Local(out))),
+                Ty::Bool,
+                Repr::Int,
+            ));
         }
 
         // `k in m` is a slot lookup on a map and a constant on a layout, where
@@ -2687,31 +2752,24 @@ impl<'a> Builder<'a> {
     /// packed into the rest array, which is the same array JavaScript builds
     /// for a rest parameter.
     fn args_for(&mut self, c: &'a CallExpression<'a>, sig: &FnSig) -> R<Vec<Operand>> {
-        if !sig.rest {
-            return self.args_as(c, &sig.params, &sig.param_repr);
+        let flat = self.flat_args(c)?;
+        let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
+        let mut out = Vec::new();
+        for (i, src) in flat.iter().enumerate().take(fixed) {
+            let want = sig.params[i].clone();
+            let wr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            out.push(self.arg_value(src, &want, wr)?);
         }
-        let fixed = sig.params.len() - 1;
+        if !sig.rest {
+            return Ok(out);
+        }
         let Some(Ty::Array(elem)) = sig.params.last().cloned() else {
             return err(self.file, c.span, "a rest parameter should be an array");
         };
         let elem = (*elem).clone();
-        let mut out = Vec::new();
-        for (i, arg) in c.arguments.iter().enumerate().take(fixed) {
-            let Some(e) = arg.as_expression() else {
-                return err(self.file, c.span, "spread arguments are not supported yet in the MIR builder");
-            };
-            let want = sig.params[i].clone();
-            let wr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            let (rv, t, r) = self.expr_as(e, &want, wr)?;
-            out.push(self.materialise(rv, t, r));
-        }
         let mut items = Vec::new();
-        for arg in c.arguments.iter().skip(fixed) {
-            let Some(e) = arg.as_expression() else {
-                return err(self.file, c.span, "spread arguments are not supported yet in the MIR builder");
-            };
-            let (rv, t, r) = self.expr_as(e, &elem, Repr::F64)?;
-            items.push(self.materialise(rv, t, r));
+        for src in flat.iter().skip(fixed) {
+            items.push(self.arg_value(src, &elem, Repr::F64)?);
         }
         let arr_ty = Ty::Array(Box::new(elem.clone()));
         let arr = self.into_temp(
@@ -2721,6 +2779,58 @@ impl<'a> Builder<'a> {
         );
         out.push(arr);
         Ok(out)
+    }
+
+    /// The arguments a call passes, with a tuple spread written out. The tuple
+    /// is evaluated once and each element read from it, which is what keeps a
+    /// spread the same fixed-arity call as writing the arguments out.
+    fn flat_args(&mut self, c: &'a CallExpression<'a>) -> R<Vec<ArgSrc<'a>>> {
+        let mut out = Vec::new();
+        for arg in &c.arguments {
+            match arg {
+                Argument::SpreadElement(sp) => {
+                    let (rv, t, r) = self.expr(&sp.argument)?;
+                    let o = self.materialise(rv, t.clone(), r);
+                    let Ty::Tuple(parts) = t.inner().clone() else {
+                        return err(self.file, sp.span, format!("a spread of `{t}` is not supported yet in the MIR builder"));
+                    };
+                    let Some(&shape) = self.a.tuple_shape.get(&parts) else {
+                        return err(self.file, sp.span, "this tuple type has no layout");
+                    };
+                    let Some(base) = o.local() else {
+                        return err(self.file, sp.span, "this spread is not supported yet in the MIR builder");
+                    };
+                    for (i, p) in parts.iter().enumerate() {
+                        out.push(ArgSrc::Field(base, i as u32, shape, p.clone()));
+                    }
+                }
+                other => match other.as_expression() {
+                    Some(e) => out.push(ArgSrc::Expr(e)),
+                    None => {
+                        return err(self.file, c.span, "this argument form is not supported yet in the MIR builder")
+                    }
+                },
+            }
+        }
+        Ok(out)
+    }
+
+    fn arg_value(&mut self, src: &ArgSrc<'a>, want: &Ty, wr: Repr) -> R<Operand> {
+        match src {
+            ArgSrc::Expr(e) => {
+                let (rv, t, r) = self.expr_as(e, want, wr)?;
+                Ok(self.materialise(rv, t, r))
+            }
+            ArgSrc::Field(base, index, shape, ty) => {
+                let load = RValue::Load(Place::Field {
+                    base: *base,
+                    index: *index,
+                    owner: FieldOwner::Tuple(*shape),
+                });
+                let (rv, t, r) = self.convert(load, ty.clone(), Repr::F64, want, wr);
+                Ok(self.materialise(rv, t, r))
+            }
+        }
     }
 
     fn args_as(
@@ -3036,6 +3146,69 @@ impl<'a> Builder<'a> {
     /// A call into one of the `node:` modules. The table in `modules.rs` says
     /// which helper it becomes and how the arguments line up, so nothing about
     /// the shape of a built-in is written down twice.
+    fn tagged(&mut self, t: &'a TaggedTemplateExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let Expression::Identifier(id) = &t.tag else {
+            return err(self.file, t.span, "a template tag has to be a named function");
+        };
+        let Some(sig) = self.fn_sig(id.name.as_str()).cloned() else {
+            return err(self.file, t.span, format!("`{}` is not a function", id.name));
+        };
+        let mut items = Vec::new();
+        for q in &t.quasi.quasis {
+            let text = match &q.value.cooked {
+                Some(c) => c.as_str().to_string(),
+                None => {
+                    return err(self.file, t.span, "this template has an escape with no cooked form")
+                }
+            };
+            let i = self.intern(&text);
+            items.push(Operand::Const(Const::Str(i)));
+        }
+        let arr_ty = Ty::Array(Box::new(Ty::Str));
+        let strings = self.into_temp(
+            RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
+            arr_ty,
+            Repr::F64,
+        );
+        let mut args = vec![strings];
+
+        let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
+        let rest_elem = match sig.params.last() {
+            Some(Ty::Array(e)) if sig.rest => Some((**e).clone()),
+            _ => None,
+        };
+        let mut packed = Vec::new();
+        for (i, e) in t.quasi.expressions.iter().enumerate() {
+            let slot = i + 1;
+            if slot < fixed {
+                let want = sig.params[slot].clone();
+                let wr = sig.param_repr.get(slot).copied().unwrap_or(Repr::F64);
+                let (rv, ty, r) = self.expr_as(e, &want, wr)?;
+                args.push(self.materialise(rv, ty, r));
+            } else {
+                let Some(want) = rest_elem.clone() else {
+                    return err(self.file, t.span, "this template has more values than the tag takes");
+                };
+                let (rv, ty, r) = self.expr_as(e, &want, Repr::F64)?;
+                packed.push(self.materialise(rv, ty, r));
+            }
+        }
+        if let Some(elem) = rest_elem {
+            let arr_ty = Ty::Array(Box::new(elem.clone()));
+            let rest = self.into_temp(
+                RValue::Array { elem, elem_repr: Repr::F64, items: packed },
+                arr_ty,
+                Repr::F64,
+            );
+            args.push(rest);
+        }
+        let node = t.node_id();
+        let ty = self.node_ty(node);
+        let repr = self.node_repr(node);
+        let rv = self.user_call(sig.ll_name.clone(), args, ty.clone(), repr);
+        Ok((rv, ty, repr))
+    }
+
     /// A call to a top-level function: arguments coerced to the
     /// representation it was compiled with, and the count appended when it has
     /// defaults for the callee to fill in.
@@ -4580,9 +4753,387 @@ impl<'a> Builder<'a> {
         repr: Repr,
     ) -> R<(RValue, Ty, Repr)> {
         let prop = m.property.name.as_str().to_string();
+        // A chain of adapters is one loop, not one per link, when nothing can
+        // observe the arrays in between. This has to be decided before the
+        // receiver is lowered, because lowering it is what emits the first
+        // loop.
+        if let Some(plan) = self.fusable(c, m) {
+            return self.fused_chain(plan, ty, repr, m.span);
+        }
         let (orv, ot, or_) = self.expr(&m.object)?;
         let recv = self.materialise(orv, ot.clone(), or_);
         self.method_on((recv, ot, or_), &prop, c, ty, repr, m.span)
+    }
+
+    /// One loop for the whole chain.
+    ///
+    /// Each adapter is a step inside the body rather than a loop of its own,
+    /// and a `filter` that rejects jumps to the increment. No intermediate
+    /// array is built, so a chain over ten million elements allocates once
+    /// instead of three times.
+    ///
+    /// Each adapter's callback is handed the index within *its own* input,
+    /// which is not the source index once a `filter` has dropped something, so
+    /// every link past the first carries its own counter.
+    fn fused_chain(
+        &mut self,
+        chain: Chain<'a>,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Chain { source, adapters, sink } = chain;
+        let (srv, sty, sr) = self.expr(source)?;
+        let recv = self.materialise(srv, sty.clone(), sr);
+        let Some(base) = recv.local() else {
+            return err(self.file, span, "fusing over this expression is not supported yet");
+        };
+        let Some(src_elem) = sty.inner().clone().into_elem() else {
+            return err(self.file, span, "fusing needs an array");
+        };
+
+        // Callbacks are evaluated once, before the loop, in source order.
+        let mut cbs: Vec<Operand> = Vec::new();
+        for a in &adapters {
+            let (rv, t, r) = self.expr(a.cb())?;
+            cbs.push(self.materialise(rv, t, r));
+        }
+        let sink_cb = match &sink {
+            Sink::Reduce { cb, .. } | Sink::ForEach { cb } => {
+                let (rv, t, r) = self.expr(cb)?;
+                Some(self.materialise(rv, t, r))
+            }
+            Sink::Collect => None,
+        };
+
+        // The state the sink accumulates into.
+        let out = self.temp(ty.clone(), repr);
+        match &sink {
+            Sink::Collect => {
+                let out_elem = ty.inner().clone().into_elem().unwrap_or(Ty::Num);
+                let (size, _) = out_elem.layout(Repr::F64);
+                let rv = self.rt_call(
+                    "ts_array_new",
+                    vec![
+                        Operand::Const(Const::Int(size as i64)),
+                        Operand::Const(Const::Int(0)),
+                        elem_ops_operand(&out_elem),
+                    ],
+                    ty.clone(),
+                    repr,
+                );
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+            }
+            Sink::Reduce { seed, .. } => {
+                let (rv, t, r) = self.expr_as(seed, &ty, repr)?;
+                let v = self.materialise(rv, t, r);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
+            }
+            Sink::ForEach { .. } => {}
+        }
+
+        // The source index doubles as the first adapter's, because every
+        // element reaches it. The rest count for themselves.
+        let idx = self.body.new_temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Use(Operand::Const(Const::Int(0))),
+        ));
+        let mut counters: Vec<LocalId> = Vec::new();
+        for _ in 1..adapters.len() {
+            let c = self.body.new_temp(Ty::Num, Repr::Int);
+            self.emit(StmtKind::Assign(
+                Place::Local(c),
+                RValue::Use(Operand::Const(Const::Int(0))),
+            ));
+            counters.push(c);
+        }
+        let sink_counter = match &sink {
+            Sink::ForEach { .. } => {
+                let c = self.body.new_temp(Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(
+                    Place::Local(c),
+                    RValue::Use(Operand::Const(Const::Int(0))),
+                ));
+                Some(c)
+            }
+            _ => None,
+        };
+
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let step = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+
+        self.start(body_b);
+        let mut val = self.into_temp(
+            RValue::Load(Place::Index {
+                base,
+                index: Box::new(Operand::Copy(Place::Local(idx))),
+            }),
+            src_elem.clone(),
+            Repr::F64,
+        );
+        let mut vty = if src_elem.is_num() { Ty::Num } else { src_elem };
+
+        for (k, a) in adapters.iter().enumerate() {
+            let at = match k {
+                0 => Operand::Copy(Place::Local(idx)),
+                _ => {
+                    let c = counters[k - 1];
+                    let cur = self.into_temp(
+                        RValue::Use(Operand::Copy(Place::Local(c))),
+                        Ty::Num,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Assign(
+                        Place::Local(c),
+                        RValue::Binary(
+                            BinOp::Add,
+                            Operand::Copy(Place::Local(c)),
+                            Operand::Const(Const::Int(1)),
+                        ),
+                    ));
+                    cur
+                }
+            };
+            let at = self.coerce(at, Ty::Num, Repr::Int, Repr::F64);
+            match a {
+                Adapter::Map { out: o, .. } => {
+                    let rv = self.indirect_call(
+                        Callee::Closure(cbs[k].clone()),
+                        vec![val.clone(), at],
+                        o.clone(),
+                        Repr::F64,
+                    );
+                    val = self.materialise(rv, o.clone(), Repr::F64);
+                    vty = o.clone();
+                }
+                Adapter::Filter { .. } => {
+                    let rv = self.indirect_call(
+                        Callee::Closure(cbs[k].clone()),
+                        vec![val.clone(), at],
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let keep = self.materialise(rv, Ty::Bool, Repr::Int);
+                    let go = self.fresh();
+                    self.terminate(Term::If { cond: keep, then: go, else_: step });
+                    self.start(go);
+                }
+            }
+        }
+
+        match (&sink, sink_cb) {
+            (Sink::Collect, _) => {
+                let slot = self.slot_temp(vty.clone(), Repr::F64, &Operand::Copy(Place::Local(out)));
+                let call = self.rt_call(
+                    "ts_array_push_slot",
+                    vec![Operand::Copy(Place::Local(out))],
+                    vty.clone(),
+                    Repr::F64,
+                );
+                self.emit(StmtKind::Assign(Place::Local(slot), call));
+                self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(val)));
+            }
+            (Sink::Reduce { .. }, Some(cb)) => {
+                let rv = self.indirect_call(
+                    Callee::Closure(cb),
+                    vec![Operand::Copy(Place::Local(out)), val],
+                    ty.clone(),
+                    repr,
+                );
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+            }
+            (Sink::ForEach { .. }, Some(cb)) => {
+                let c = sink_counter.expect("forEach counts");
+                let cur =
+                    self.into_temp(RValue::Use(Operand::Copy(Place::Local(c))), Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(
+                    Place::Local(c),
+                    RValue::Binary(
+                        BinOp::Add,
+                        Operand::Copy(Place::Local(c)),
+                        Operand::Const(Const::Int(1)),
+                    ),
+                ));
+                let cur = self.coerce(cur, Ty::Num, Repr::Int, Repr::F64);
+                let rv =
+                    self.indirect_call(Callee::Closure(cb), vec![val, cur], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+            }
+            _ => return err(self.file, span, "this fused chain is not supported yet"),
+        }
+        self.terminate(Term::Goto(step));
+
+        self.start(step);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(idx)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+
+        self.start(exit);
+        if matches!(sink, Sink::ForEach { .. }) {
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, repr));
+        }
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+    }
+
+    /// Whether this call is the end of a chain of array adapters worth fusing,
+    /// and if so what the chain is.
+    ///
+    /// `a.map(f).filter(g).reduce(h, 0)` is three loops and two arrays nobody
+    /// ever sees. Fusing them is only sound if the callbacks cannot observe one
+    /// another, because unfused runs every `f` before any `g` and fused
+    /// interleaves them. `pure_lambda` is what decides that, conservatively.
+    fn fusable(
+        &self,
+        c: &'a CallExpression<'a>,
+        m: &'a StaticMemberExpression<'a>,
+    ) -> Option<Chain<'a>> {
+        let sink = match m.property.name.as_str() {
+            "map" | "filter" => Sink::Collect,
+            "reduce" => Sink::Reduce {
+                cb: c.arguments.first()?.as_expression()?,
+                seed: c.arguments.get(1)?.as_expression()?,
+            },
+            "forEach" => Sink::ForEach { cb: c.arguments.first()?.as_expression()? },
+            _ => return None,
+        };
+        // For `map` and `filter` the outermost call is itself an adapter.
+        let mut adapters: Vec<Adapter<'a>> = Vec::new();
+        let mut cur: &'a Expression<'a> = &m.object;
+        if matches!(sink, Sink::Collect) {
+            adapters.push(self.adapter_of(c, m)?);
+        }
+        loop {
+            let Expression::CallExpression(inner) = cur.without_parentheses() else { break };
+            let Expression::StaticMemberExpression(im) = &inner.callee else { break };
+            if !matches!(im.property.name.as_str(), "map" | "filter") {
+                break;
+            }
+            let Some(a) = self.adapter_of(inner, im) else { break };
+            adapters.push(a);
+            cur = &im.object;
+        }
+        // One adapter and a collecting sink is already one loop.
+        let loops = adapters.len() + usize::from(!matches!(sink, Sink::Collect));
+        if loops < 2 {
+            return None;
+        }
+        if !matches!(self.node_ty(cur.node_id()).inner(), Ty::Array(_)) {
+            return None;
+        }
+        let ok = adapters.iter().all(|a| self.pure_lambda(a.cb()))
+            && match &sink {
+                Sink::Collect => true,
+                Sink::Reduce { cb, .. } | Sink::ForEach { cb } => self.pure_lambda(cb),
+            };
+        if !ok {
+            return None;
+        }
+        adapters.reverse();
+        Some(Chain { source: cur, adapters, sink })
+    }
+
+    fn adapter_of(
+        &self,
+        c: &'a CallExpression<'a>,
+        m: &'a StaticMemberExpression<'a>,
+    ) -> Option<Adapter<'a>> {
+        let cb = c.arguments.first()?.as_expression()?;
+        if !matches!(self.node_ty(m.object.node_id()).inner(), Ty::Array(_)) {
+            return None;
+        }
+        match m.property.name.as_str() {
+            "map" => {
+                let out = self.node_ty(c.node_id()).inner().clone().into_elem()?;
+                Some(Adapter::Map { cb, out })
+            }
+            "filter" => Some(Adapter::Filter { cb }),
+            _ => None,
+        }
+    }
+
+    /// A callback nothing else can notice running.
+    ///
+    /// Deliberately narrow: an inline arrow or function whose body only reads
+    /// and computes. A call inside it could do anything, and an assignment
+    /// could be seen by the next adapter, so both rule it out. That still
+    /// covers what a chain is normally written with.
+    fn pure_lambda(&self, e: &Expression<'a>) -> bool {
+        fn pure_expr(e: &Expression<'_>) -> bool {
+            match e.without_parentheses() {
+                Expression::NumericLiteral(_)
+                | Expression::StringLiteral(_)
+                | Expression::BooleanLiteral(_)
+                | Expression::NullLiteral(_)
+                | Expression::Identifier(_)
+                | Expression::ThisExpression(_) => true,
+                Expression::TemplateLiteral(t) => t.expressions.iter().all(pure_expr),
+                Expression::BinaryExpression(b) => pure_expr(&b.left) && pure_expr(&b.right),
+                Expression::LogicalExpression(l) => pure_expr(&l.left) && pure_expr(&l.right),
+                Expression::UnaryExpression(u) => {
+                    u.operator != UnaryOperator::Delete && pure_expr(&u.argument)
+                }
+                Expression::ConditionalExpression(c) => {
+                    pure_expr(&c.test) && pure_expr(&c.consequent) && pure_expr(&c.alternate)
+                }
+                Expression::StaticMemberExpression(m) => pure_expr(&m.object),
+                Expression::ComputedMemberExpression(m) => {
+                    pure_expr(&m.object) && pure_expr(&m.expression)
+                }
+                Expression::TSAsExpression(a) => pure_expr(&a.expression),
+                Expression::TSNonNullExpression(a) => pure_expr(&a.expression),
+                _ => false,
+            }
+        }
+        fn pure_stmt(s: &Statement<'_>) -> bool {
+            match s {
+                Statement::ReturnStatement(r) => {
+                    r.argument.as_ref().map(pure_expr).unwrap_or(true)
+                }
+                Statement::IfStatement(i) => {
+                    pure_expr(&i.test)
+                        && pure_stmt(&i.consequent)
+                        && i.alternate.as_ref().map(pure_stmt).unwrap_or(true)
+                }
+                Statement::BlockStatement(b) => b.body.iter().all(pure_stmt),
+                Statement::EmptyStatement(_) => true,
+                _ => false,
+            }
+        }
+        match e.without_parentheses() {
+            Expression::ArrowFunctionExpression(f) => {
+                if f.r#async {
+                    return false;
+                }
+                match &f.body {
+                    ArrowFunctionBody::FunctionBody(b) => b.statements.iter().all(pure_stmt),
+                    other => other.as_expression().map(pure_expr).unwrap_or(false),
+                }
+            }
+            Expression::FunctionExpression(f) => match &f.body {
+                Some(b) if !f.r#async && !f.generator => b.statements.iter().all(pure_stmt),
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     /// Call a method on a receiver that has already been evaluated.
@@ -6282,6 +6833,13 @@ fn zero_of(t: &Ty, r: Repr) -> Operand {
 
 // oxc exposes node ids through the AST nodes rather than the enum, so these
 // pull the id out of whichever variant is in hand.
+/// One argument of a call after a tuple spread has been written out.
+enum ArgSrc<'a> {
+    Expr(&'a Expression<'a>),
+    /// An element of a tuple that was evaluated into `base`.
+    Field(LocalId, u32, u32, Ty),
+}
+
 /// What `typeof` answers for a type that cannot be nullish.
 fn type_of_name(t: &Ty) -> &'static str {
     match t {
@@ -6308,6 +6866,35 @@ fn node_id_of_logical(l: &LogicalExpression<'_>) -> NodeId {
 }
 fn node_id_of_cond(c: &ConditionalExpression<'_>) -> NodeId {
     c.node_id()
+}
+
+
+/// One link of a fused adapter chain.
+enum Adapter<'a> {
+    Map { cb: &'a Expression<'a>, out: Ty },
+    Filter { cb: &'a Expression<'a> },
+}
+
+impl<'a> Adapter<'a> {
+    fn cb(&self) -> &'a Expression<'a> {
+        match self {
+            Adapter::Map { cb, .. } | Adapter::Filter { cb } => cb,
+        }
+    }
+}
+
+/// What a fused chain ends in.
+enum Sink<'a> {
+    /// The chain produces an array, so the elements that survive are collected.
+    Collect,
+    Reduce { cb: &'a Expression<'a>, seed: &'a Expression<'a> },
+    ForEach { cb: &'a Expression<'a> },
+}
+
+struct Chain<'a> {
+    source: &'a Expression<'a>,
+    adapters: Vec<Adapter<'a>>,
+    sink: Sink<'a>,
 }
 
 /// The element operations an array of this type walks its payload with, as the

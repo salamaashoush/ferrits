@@ -275,7 +275,9 @@ fn builtin(spec: &str) -> Option<&'static str> {
 pub enum Top<'a> {
     Stmt(&'a Statement<'a>),
     Fn(&'a Function<'a>),
-    Class(&'a Class<'a>),
+    /// A class, and the name it is known by. `const C = class {}` has no name
+    /// of its own, so the binding it was assigned to is the one.
+    Class(&'a Class<'a>, &'a str),
 }
 
 impl<'a> Top<'a> {
@@ -285,9 +287,9 @@ impl<'a> Top<'a> {
             _ => None,
         }
     }
-    pub fn as_class(self) -> Option<&'a Class<'a>> {
+    pub fn as_class(self) -> Option<(&'a Class<'a>, &'a str)> {
         match self {
-            Top::Class(c) => Some(c),
+            Top::Class(c, name) => Some((c, name)),
             _ => None,
         }
     }
@@ -343,21 +345,53 @@ pub fn module_specifier<'a>(e: &'a Expression<'a>) -> Option<&'a str> {
     }
 }
 
+/// A declaration whose one binding is a class expression, as the class it is.
+fn class_binding<'a>(v: &'a VariableDeclaration<'a>) -> Option<Top<'a>> {
+    if v.declarations.len() != 1 {
+        return None;
+    }
+    let d = &v.declarations[0];
+    let BindingPattern::BindingIdentifier(id) = &d.id else { return None };
+    let Some(Expression::ClassExpression(c)) = &d.init else { return None };
+    Some(Top::Class(c, id.name.as_str()))
+}
+
+/// A class declaration always has a name. `export default class {}` is the one
+/// that need not, and it has no name to hang a layout on, so it keeps the empty
+/// one and the collector reports it.
+fn named_class<'a>(c: &'a Class<'a>) -> Top<'a> {
+    Top::Class(c, c.id.as_ref().map_or("", |id| id.name.as_str()))
+}
+
 pub fn top_level<'a>(body: &'a [Statement<'a>]) -> Vec<Top<'a>> {
     let mut out = Vec::with_capacity(body.len());
     for s in body {
         match s {
             Statement::FunctionDeclaration(f) => out.push(Top::Fn(f)),
-            Statement::ClassDeclaration(c) => out.push(Top::Class(c)),
+            Statement::ClassDeclaration(c) => out.push(named_class(c)),
             Statement::ExportDeclaration(d) => match &d.declaration {
                 Declaration::FunctionDeclaration(f) => out.push(Top::Fn(f)),
-                Declaration::ClassDeclaration(c) => out.push(Top::Class(c)),
+                Declaration::ClassDeclaration(c) => {
+                    out.push(named_class(c))
+                }
+                Declaration::VariableDeclaration(v) => match class_binding(v) {
+                    Some(top) => out.push(top),
+                    None => out.push(Top::Stmt(d.declaration.as_statement())),
+                },
                 decl => out.push(Top::Stmt(decl.as_statement())),
             },
             Statement::ExportDefaultDeclaration(d) => match &d.declaration {
                 ExportDefaultDeclarationKind::FunctionDeclaration(f) => out.push(Top::Fn(f)),
-                ExportDefaultDeclarationKind::ClassDeclaration(c) => out.push(Top::Class(c)),
+                ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    out.push(named_class(c))
+                }
                 _ => out.push(Top::Stmt(s)),
+            },
+            // `const C = class { ... }` names the class after the binding,
+            // which is the only name a layout can be hung on.
+            Statement::VariableDeclaration(v) => match class_binding(v) {
+                Some(top) => out.push(top),
+                None => out.push(Top::Stmt(s)),
             },
             other => out.push(Top::Stmt(other)),
         }

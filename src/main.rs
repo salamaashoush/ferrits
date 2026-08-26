@@ -1,4 +1,5 @@
 mod build;
+mod devirt;
 mod builtins;
 mod loader;
 mod mir;
@@ -368,11 +369,14 @@ fn build_via_mir(
             }
             std::process::exit(1);
         }
+        // Before counting, so a call that turns out to be direct is one the
+        // release pass sees as direct too.
+        let direct = devirt::run(body);
         let r = rc::insert(body);
         if std::env::var_os("TSLLVM_RC_STATS").is_some() {
             eprintln!(
-                "rc {}: {} dup, {} drop, {} cancelled",
-                body.name, r.dups, r.drops, r.cancelled
+                "rc {}: {} dup, {} drop, {} cancelled, {} devirtualised",
+                body.name, r.dups, r.drops, r.cancelled, direct
             );
         }
         // A pass that produces a malformed graph is caught here rather than at

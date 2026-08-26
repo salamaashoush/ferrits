@@ -115,6 +115,7 @@ fn produces_owned(rv: &RValue) -> bool {
         RValue::Binary(op, ..) => *op == BinOp::Concat,
         RValue::Use(o) => o.is_move(),
         RValue::Load(_) | RValue::Len(_) | RValue::Unary(..) | RValue::Cast { .. }
+        | RValue::IsInstance { .. }
         | RValue::Unbox(_) | RValue::ToBits(_) | RValue::FromBits(..) => false,
     }
 }
@@ -190,6 +191,7 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         RValue::Use(o)
         | RValue::Unary(_, o)
         | RValue::Len(o)
+        | RValue::IsInstance { value: o, .. }
         | RValue::NewCell(o)
         | RValue::Box(o)
         | RValue::Unbox(o)
@@ -213,7 +215,10 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
             for a in args {
                 op(a);
             }
-            if let Callee::Virtual { recv, .. } | Callee::Closure(recv) = func {
+            if let Callee::Virtual { recv, .. }
+            | Callee::Closure(recv)
+            | Callee::Lambda { closure: recv, .. } = func
+        {
                 op(recv);
             }
         }
@@ -245,7 +250,10 @@ fn terminator_reads(t: &Term) -> Vec<LocalId> {
             for a in args {
                 op(a);
             }
-            if let Callee::Virtual { recv, .. } | Callee::Closure(recv) = func {
+            if let Callee::Virtual { recv, .. }
+            | Callee::Closure(recv)
+            | Callee::Lambda { closure: recv, .. } = func
+        {
                 op(recv);
             }
         }

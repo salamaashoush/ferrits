@@ -50,6 +50,25 @@ class Timed extends Registry {
 const t = new Timed("third", 99);
 console.log(Registry.made, t.name(), t.at);
 
+// A class expression takes its name from the binding, which is the only name
+// a layout can be hung on.
+const Slot = class {
+  held: number;
+
+  constructor(held: number) {
+    this.held = held;
+  }
+
+  take(): number {
+    const was = this.held;
+    this.held = 0;
+    return was;
+  }
+};
+
+const slot = new Slot(12);
+console.log(slot.take(), slot.take());
+
 function total(start: number, ...rest: number[]): number {
   let sum = start;
   for (const n of rest) {

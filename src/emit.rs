@@ -16,6 +16,12 @@ use crate::infer::Analysis;
 use crate::mir::*;
 use crate::rt;
 use crate::ty::{Repr, Ty};
+/// What the `null` literal is: the singleton's `TsString` part, eight bytes in,
+/// so that the count a compiler-laid-out value keeps before its pointer exists
+/// and reads as zero.
+const NULL_VALUE: &str =
+    "getelementptr inbounds ({ [8 x i8], %TsString }, ptr @ts.null.blk, i32 0, i32 1)";
+
 
 pub struct Emitter<'a> {
     a: &'a Analysis,
@@ -532,6 +538,26 @@ impl<'a> Emitter<'a> {
         b
     }
 
+    /// A class and everything that derives from it, in declaration order so the
+    /// emitted test does not depend on hash iteration.
+    fn descendants(&self, class: &str) -> Vec<String> {
+        self.a
+            .class_order
+            .iter()
+            .filter(|name| {
+                let mut cur = Some((*name).clone());
+                while let Some(k) = cur {
+                    if k == class {
+                        return true;
+                    }
+                    cur = self.a.classes.get(&k).and_then(|c| c.base.clone());
+                }
+                false
+            })
+            .cloned()
+            .collect()
+    }
+
     /// The alias set for a kind of location, as a `!tbaa` suffix.
     ///
     /// One set per distinct thing a pointer can point at: an array header, an
@@ -767,6 +793,18 @@ impl<'a> Emitter<'a> {
             if self.a.classes.get(c).is_some_and(|i| i.polymorphic) {
                 let notnull = self.t();
                 self.line(format!("{notnull} = icmp ne ptr {v}, null"));
+                // `null` is a singleton shaped like a string, not an instance,
+                // so field zero of it is a header word rather than a vtable.
+                // Reading it and calling through it is a jump to address zero.
+                let notnull = if ty.nullish().is_some_and(|n| n.null) {
+                    let notsingleton = self.t();
+                    self.line(format!("{notsingleton} = icmp ne ptr {v}, {NULL_VALUE}"));
+                    let both = self.t();
+                    self.line(format!("{both} = and i1 {notnull}, {notsingleton}"));
+                    both
+                } else {
+                    notnull
+                };
                 let live = format!("vd{}", self.tmp);
                 let after = format!("vda{}", self.tmp);
                 self.line(format!("br i1 {notnull}, label %{live}, label %{after}"));
@@ -911,6 +949,32 @@ impl<'a> Emitter<'a> {
         match rv {
             RValue::Use(o) => self.operand(b, o),
             RValue::Load(p) => self.load_place(b, p),
+            RValue::IsInstance { value, base, class } => {
+                let (obj, _) = self.operand(b, value);
+                let vp = self.t();
+                self.line(format!(
+                    "{vp} = getelementptr inbounds %C.{base}, ptr {obj}, i32 0, i32 0"
+                ));
+                let tag = self.tbaa(&format!("ts.vtable.{base}"));
+                let vt = self.t();
+                self.line(format!("{vt} = load ptr, ptr {vp}{tag}"));
+                // Every class that answers yes is known here, so this is an
+                // identity test against their vtables rather than a walk.
+                let mut acc: Option<String> = None;
+                for c in self.descendants(class) {
+                    let eq = self.t();
+                    self.line(format!("{eq} = icmp eq ptr {vt}, @vt.{c}"));
+                    acc = Some(match acc {
+                        None => eq,
+                        Some(prev) => {
+                            let o = self.t();
+                            self.line(format!("{o} = or i1 {prev}, {eq}"));
+                            o
+                        }
+                    });
+                }
+                (acc.unwrap_or_else(|| "false".to_string()), "i1".into())
+            }
             RValue::Len(o) => {
                 let (v, _) = self.operand(b, o);
                 let p = self.t();
@@ -1196,10 +1260,7 @@ impl<'a> Emitter<'a> {
             Const::F64(bits) => format!("0x{:016X}", bits),
             Const::Bool(v) => v.to_string(),
             Const::Str(i) => format!("@.str.{i}"),
-            Const::Null => {
-                "getelementptr inbounds ({ [8 x i8], %TsString }, ptr @ts.null.blk, i32 0, i32 1)"
-                    .into()
-            }
+            Const::Null => NULL_VALUE.into(),
             Const::Undef => "null".into(),
             Const::FnRef(n) => format!("@{n}"),
             Const::Global(n) => {
@@ -1473,10 +1534,21 @@ impl<'a> Emitter<'a> {
                 self.line(format!("{t} = call {ret} @{name}({})", parts.join(", ")));
                 (t, (*ret).into())
             }
-            Callee::Closure(f) => {
+            Callee::Closure(_) | Callee::Lambda { .. } => {
+                let (f, known) = match func {
+                    Callee::Closure(f) => (f, None),
+                    Callee::Lambda { func, closure } => (closure, Some(func)),
+                    _ => unreachable!(),
+                };
                 let (clo, _) = self.operand(b, f);
-                let code = self.t();
-                self.line(format!("{code} = load ptr, ptr {clo}"));
+                let code = match known {
+                    Some(name) => format!("@{}", name.trim_start_matches('@')),
+                    None => {
+                        let c = self.t();
+                        self.line(format!("{c} = load ptr, ptr {clo}"));
+                        c
+                    }
+                };
                 let pe = self.t();
                 self.line(format!(
                     "{pe} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 1"

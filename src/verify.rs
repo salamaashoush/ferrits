@@ -200,6 +200,7 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Prob
         RValue::Use(o)
         | RValue::Unary(_, o)
         | RValue::Len(o)
+        | RValue::IsInstance { value: o, .. }
         | RValue::NewCell(o)
         | RValue::Box(o)
         | RValue::Unbox(o)
@@ -223,7 +224,10 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Prob
             for a in args {
                 check_operand(body, a, n, at, p);
             }
-            if let Callee::Virtual { recv, .. } | Callee::Closure(recv) = func {
+            if let Callee::Virtual { recv, .. }
+            | Callee::Closure(recv)
+            | Callee::Lambda { closure: recv, .. } = func
+        {
                 check_operand(body, recv, n, at, p);
             }
         }
@@ -341,6 +345,7 @@ fn reads_of_rvalue(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         RValue::Use(o)
         | RValue::Unary(_, o)
         | RValue::Len(o)
+        | RValue::IsInstance { value: o, .. }
         | RValue::NewCell(o)
         | RValue::Box(o)
         | RValue::Unbox(o)

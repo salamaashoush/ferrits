@@ -401,6 +401,11 @@ pub enum RValue {
     /// map was declared with.
     ToBits(Operand),
     FromBits(Operand, Ty),
+    /// `x instanceof C` where the static type does not settle it. The object's
+    /// vtable names its class exactly and every class is compiled at once, so
+    /// this is an identity test against the vtables of `C` and everything
+    /// deriving from it, not a walk up a chain.
+    IsInstance { value: Operand, base: String, class: String },
     /// A call that cannot throw, so it does not need to end its block. Most
     /// runtime helpers are in this class; anything that can unwind is a
     /// `Term::Call` instead, because a release has to be able to run on the
@@ -459,6 +464,11 @@ pub enum Callee {
     Virtual { recv: Operand, class: String, slot: u32 },
     /// A call through a closure value.
     Closure(Operand),
+    /// A call through a closure whose function turned out to be known. The
+    /// environment still comes out of the object, because the closure may have
+    /// travelled through a local since it was built, but the call is direct and
+    /// so the body can inline into the caller.
+    Lambda { func: String, closure: Operand },
     /// A runtime helper. These never unwind unless marked, and never take
     /// ownership of their arguments.
     Runtime(&'static str),
@@ -647,6 +657,7 @@ impl std::fmt::Display for RValue {
             RValue::Tuple { items, .. } => write!(f, "({})", join(items)),
             RValue::Load(p) => write!(f, "{p}"),
             RValue::Len(o) => write!(f, "len {o}"),
+            RValue::IsInstance { value, class, .. } => write!(f, "{value} instanceof {class}"),
             RValue::Closure { func, env, .. } => write!(f, "closure {func}[{}]", join(env)),
             RValue::NewCell(o) => write!(f, "cell {o}"),
             RValue::Box(o) => write!(f, "box {o}"),

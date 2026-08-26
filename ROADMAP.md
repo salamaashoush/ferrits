@@ -20,6 +20,8 @@ on; the direct-from-AST path is gone.
 - [x] L. `typeof`, `void`, `in`, the comma operator, `&&=`, `||=`, `??=`,
       `for...in`, and the property order those and `Object.keys` agree on
 - [x] M. `enum`, static class members, `#private` fields, rest parameters
+- [x] N. `instanceof` and the narrowing it buys, tagged templates, tuple
+      spread, class expressions
 
 ## Not implemented
 
@@ -30,8 +32,9 @@ These are compile errors with a specific message, never silent divergence:
 - `JSON.parse` / `JSON.stringify`
 - import cycles, which have no evaluation order that runs each module once
 - importing a value declared only in a `.d.ts`, there being no code behind it
-- `instanceof`, which wants a base pointer in the vtable header
-- `delete`, spread arguments, tagged templates, class expressions, `new.target`
+- `delete`, there being no property a fixed layout could remove
+- spreading an array into a call, whose length is not known ahead of time
+- `new.target`, which is the class as a value, and a class is not a value here
 - decorators, `abstract`
 - builtins as first-class values (`arr.map(String)`)
 - cycle detection, which will be a compile error rather than a collector

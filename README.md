@@ -113,6 +113,19 @@ compile error naming it, because there is no code behind the declaration to
 call, and laying out memory according to an assertion is how this segfaults on
 someone else's package.
 
+## instanceof
+
+The hierarchy settles most of these where they are written. A value already
+typed as a `Circle` is one, and a value of an unrelated class can never become
+one, so both fold to a constant. What is left is a value typed as a base that
+might be a subclass, and there the whole program is in hand: every class that
+answers yes is known, so the test is an identity comparison against their
+vtables rather than a walk up a chain or a name lookup.
+
+Taking that branch narrows the value, which is what makes a subclass's own
+members reachable from a base-typed one. `null` is not an instance of anything,
+so a type that admits it keeps a test where a type that does not pays nothing.
+
 ## Property order
 
 `for...in`, `Object.keys`, `Object.values` and `Object.entries` have to agree
@@ -229,6 +242,10 @@ all 17 produce byte-identical output to node, floating point included.
 - `delete` removes nothing, because every property here has a fixed offset. It
   is a compile error rather than a store of `undefined`, which would leave the
   property in `Object.keys` where JavaScript had dropped it.
+- A spread of an array into a call is a compile error: its length is not known
+  here, and a variadic ABI would cost every call something. A spread of a tuple
+  has a known length and compiles to the fixed-arity call it was.
+- `new.target` is the class as a value, and a class is not a value here.
 
 ## Where the wall is
 

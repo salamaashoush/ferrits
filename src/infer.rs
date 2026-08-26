@@ -1326,6 +1326,9 @@ impl<'a> Infer<'a> {
                 };
                 match n.as_str() {
                     "Array" | "ReadonlyArray" => return Ty::Array(Box::new(arg(self, 0))),
+                    // What a template tag is handed. `raw` is not carried, so
+                    // reaching for it is an error rather than a wrong answer.
+                    "TemplateStringsArray" => return Ty::Array(Box::new(Ty::Str)),
                     "Promise" => return Ty::Promise(Box::new(arg(self, 0))),
                     "Set" | "ReadonlySet" => return Ty::Set(Box::new(arg(self, 0))),
                     "Map" | "ReadonlyMap" => {
@@ -1364,6 +1367,12 @@ impl<'a> Infer<'a> {
                 }
                 self.err(r.span, format!("unknown type `{n}`"));
                 Ty::Num
+            }
+            // `readonly` says who may write, not how it is laid out.
+            TSType::TSTypeOperatorType(o)
+                if o.operator == TSTypeOperatorOperator::Readonly =>
+            {
+                self.resolve(&o.type_annotation)
             }
             TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_) => {
                 self.err(
@@ -1428,7 +1437,7 @@ impl<'a> Infer<'a> {
             crate::loader::top_level(&u.program.body)
                 .iter()
                 .filter_map(|t| t.as_class())
-                .any(|c| c.id.as_ref().is_some_and(|i| i.name == "Error"))
+                .any(|(_, name)| name == "Error")
         });
         if declared {
             return;
@@ -1523,14 +1532,14 @@ impl<'a> Infer<'a> {
     /// interface, and neither has to be written first.
     fn declare_classes(&mut self, body: &'a [Statement<'a>]) {
         let file = self.file as usize;
-        let classes: Vec<&'a Class<'a>> =
+        let classes: Vec<(&'a Class<'a>, &'a str)> =
             crate::loader::top_level(body).iter().filter_map(|t| t.as_class()).collect();
-        for class in &classes {
-            let Some(id) = &class.id else {
+        for (class, local) in &classes {
+            if local.is_empty() {
                 self.err(class.span, "anonymous classes are not supported");
                 continue;
-            };
-            let local = id.name.as_str().to_string();
+            }
+            let local = (*local).to_string();
             let name = self.unique(&local);
             self.a.class_scope[file].insert(local, name.clone());
             self.a.class_order.push(name.clone());
@@ -1558,14 +1567,13 @@ impl<'a> Infer<'a> {
     }
 
     fn define_classes(&mut self, body: &'a [Statement<'a>]) {
-        let classes: Vec<&'a Class<'a>> =
+        let classes: Vec<(&'a Class<'a>, &'a str)> =
             crate::loader::top_level(body).iter().filter_map(|t| t.as_class()).collect();
         // Bases are recorded before members so a subclass may be declared
         // before the class it extends.
-        for class in &classes {
-            let Some(id) = &class.id else { continue };
+        for (class, local) in &classes {
             let Some(h) = &class.heritage else { continue };
-            let Some(name) = self.class_key(id.name.as_str()).cloned() else { continue };
+            let Some(name) = self.class_key(local).cloned() else { continue };
             let Expression::Identifier(sup) = &h.expression else {
                 self.err(class.span, "a base class must be named directly");
                 continue;
@@ -1582,9 +1590,8 @@ impl<'a> Infer<'a> {
                 b.polymorphic = true;
             }
         }
-        for class in &classes {
-            let Some(id) = &class.id else { continue };
-            let Some(name) = self.class_key(id.name.as_str()).cloned() else { continue };
+        for (class, local) in &classes {
+            let Some(name) = self.class_key(local).cloned() else { continue };
             let mut fields: Vec<Field> = Vec::new();
             let mut methods = HashMap::new();
             let mut getters = HashMap::new();
@@ -1970,6 +1977,13 @@ fn is_import_meta(e: &Expression<'_>) -> bool {
     matches!(e, Expression::ImportMeta(_))
 }
 
+/// One argument of a call after a tuple spread has been written out.
+enum Flat<'a> {
+    Expr(&'a Expression<'a>),
+    /// An element of a spread tuple, which has no expression of its own.
+    Spread(Span, Ty),
+}
+
 fn export_name(n: &ModuleExportName<'_>) -> String {
     match n {
         ModuleExportName::IdentifierName(i) => i.name.as_str().to_string(),
@@ -2052,7 +2066,7 @@ impl<'a> Infer<'a> {
         for top in &tops {
             match top {
                 crate::loader::Top::Fn(f) => self.tc_function(f),
-                crate::loader::Top::Class(c) => self.tc_class(c),
+                crate::loader::Top::Class(c, name) => self.tc_class(c, name),
                 crate::loader::Top::Stmt(other) => self.tc_stmt(other),
             }
         }
@@ -2077,9 +2091,8 @@ impl<'a> Infer<'a> {
         self.cur_fn = prev;
     }
 
-    fn tc_class(&mut self, class: &'a Class<'a>) {
-        let Some(id) = &class.id else { return };
-        let Some(cname) = self.class_key(id.name.as_str()).cloned() else { return };
+    fn tc_class(&mut self, class: &'a Class<'a>, name: &str) {
+        let Some(cname) = self.class_key(name).cloned() else { return };
         for el in &class.body.body {
             if let ClassElement::PropertyDefinition(p) = el {
                 if let Some(v) = &p.value {
@@ -2746,6 +2759,10 @@ impl<'a> Infer<'a> {
                 let name = format!("#{}", p.field.name);
                 self.tc_member_of(obj.inner().clone(), &name, p.span)
             }
+            // A tagged template is an ordinary call: the strings are a constant
+            // this compiler knows, so the only arguments that survive to run
+            // time are the interpolated values.
+            Expression::TaggedTemplateExpression(t) => self.tc_tagged(t),
             Expression::SequenceExpression(sq) => {
                 let last = sq.expressions.len().saturating_sub(1);
                 let mut t = Ty::Undef;
@@ -3056,7 +3073,31 @@ impl<'a> Infer<'a> {
                 Ty::Shape(self.intern_shape(fields))
             }
             other => {
-                self.err(other.span(), "this expression is outside the supported subset");
+                let what = match other {
+                    Expression::ClassExpression(_) => Some(
+                        "a class expression needs a name to hang a layout on; assign it to a `const` or declare the class",
+                    ),
+                    // `new.target` is the class as a value, and a class is not
+                    // a value here: it is a layout and a set of functions, with
+                    // nothing at run time to name it by.
+                    Expression::NewTarget(_) => {
+                        Some("`new.target` is the class as a value, and a class is not a value here")
+                    }
+                    Expression::RegExpLiteral(_) => {
+                        Some("regular expressions are not supported")
+                    }
+                    Expression::BigIntLiteral(_) => Some("`bigint` is not supported"),
+                    Expression::YieldExpression(_) => {
+                        Some("generators are not supported")
+                    }
+                    _ => None,
+                };
+                match what {
+                    Some(msg) => self.err(other.span(), msg),
+                    None => {
+                        self.err(other.span(), "this expression is outside the supported subset")
+                    }
+                }
                 Ty::Num
             }
         }
@@ -3064,6 +3105,24 @@ impl<'a> Infer<'a> {
 
     fn tc_binary(&mut self, b: &'a BinaryExpression<'a>) -> Ty {
         use BinaryOperator as B;
+        // The right of `instanceof` names a class, which is not a value here,
+        // so it is read before either side is typed as one.
+        if b.operator == B::Instanceof {
+            let l = self.tc_expr(&b.left, None);
+            let Some(target) = self.class_value(&b.right) else {
+                self.err(b.span, "`instanceof` needs a class name on the right");
+                return Ty::Bool;
+            };
+            match l.inner() {
+                Ty::Class(_) => {}
+                other => self.err(
+                    b.span,
+                    format!("`instanceof` needs an object on the left, found `{other}`"),
+                ),
+            }
+            let _ = target;
+            return Ty::Bool;
+        }
         let l = self.tc_expr(&b.left, None);
         let r = self.tc_expr(&b.right, Some(&l));
         let printable = |t: &Ty| !matches!(t, Ty::Array(_) | Ty::Class(_) | Ty::Void);
@@ -3249,6 +3308,56 @@ impl<'a> Infer<'a> {
                 Ty::Num
             }
         }
+    }
+
+    fn tc_tagged(&mut self, t: &'a TaggedTemplateExpression<'a>) -> Ty {
+        let Expression::Identifier(id) = &t.tag else {
+            self.err(t.span, "a template tag has to be a named function");
+            return Ty::Str;
+        };
+        let Some(sig) = self.fn_sig(id.name.as_str()).cloned() else {
+            self.err(t.span, format!("`{}` is not a function", id.name));
+            return Ty::Str;
+        };
+        let Some(first) = sig.params.first() else {
+            self.err(t.span, format!("`{}` takes no arguments, so it cannot tag a template", id.name));
+            return sig.ret;
+        };
+        if *first != Ty::Array(Box::new(Ty::Str)) {
+            self.err(
+                t.span,
+                format!("a template tag takes `TemplateStringsArray` first, not `{first}`"),
+            );
+        }
+        let rest_elem = match sig.params.last() {
+            Some(Ty::Array(e)) if sig.rest => Some((**e).clone()),
+            _ => None,
+        };
+        let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
+        let n = t.quasi.expressions.len();
+        if !sig.rest && n + 1 != sig.params.len() {
+            self.err(
+                t.span,
+                format!(
+                    "`{}` takes {} value(s), and this template has {n}",
+                    id.name,
+                    sig.params.len() - 1
+                ),
+            );
+        }
+        for (i, e) in t.quasi.expressions.iter().enumerate() {
+            let want = if i + 1 < fixed { sig.params.get(i + 1).cloned() } else { rest_elem.clone() };
+            match want {
+                Some(w) => {
+                    let got = self.tc_expr(e, Some(&w));
+                    self.check_assign(e.span(), &got, &w);
+                }
+                None => {
+                    self.tc_expr(e, None);
+                }
+            }
+        }
+        sig.ret
     }
 
     /// The enum an expression names.
@@ -3485,6 +3594,29 @@ impl<'a> Infer<'a> {
     fn narrow(&mut self, test: &'a Expression<'a>, positive: bool) -> Vec<(String, Option<Ty>)> {
         use BinaryOperator as B;
         // `remove` is which nullish members the true branch rules out.
+        // `x instanceof C` proves `x` is a `C` on the branch that took it, which
+        // is the only way to reach a subclass's own members from a base-typed
+        // value.
+        if let Expression::BinaryExpression(b) = test {
+            if b.operator == B::Instanceof {
+                if !positive {
+                    return Vec::new();
+                }
+                let Some(to) = self.class_value(&b.right) else { return Vec::new() };
+                let Some(key) = self.path_key(&b.left) else { return Vec::new() };
+                let cur = match self.narrowed.get(&key) {
+                    Some(t) => t.clone(),
+                    None => self.path_ty(&b.left),
+                };
+                let Ty::Class(from) = cur.inner().clone() else { return Vec::new() };
+                // Only a downcast tells us anything the declared type did not.
+                if from == to || !Self::derives_from(&self.a, &to, &from) {
+                    return Vec::new();
+                }
+                let prev = self.narrowed.insert(key.clone(), Ty::Class(to));
+                return vec![(key, prev)];
+            }
+        }
         let (target, want_nonnull, remove) = match test {
             Expression::Identifier(_) | Expression::StaticMemberExpression(_) => {
                 (test, true, Nullish::BOTH)
@@ -4066,7 +4198,8 @@ impl<'a> Infer<'a> {
     /// and `c` against the element type rather than against nothing.
     fn tc_sig_call(&mut self, c: &'a CallExpression<'a>, sig: &FnSig, what: &str) -> Ty {
         let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
-        let n = c.arguments.len();
+        let Some(flat) = self.flat_args(c) else { return sig.ret.clone() };
+        let n = flat.len();
         if n < sig.min_args {
             self.err(
                 c.span,
@@ -4086,23 +4219,63 @@ impl<'a> Infer<'a> {
             Some(Ty::Array(e)) if sig.rest => Some((**e).clone()),
             _ => None,
         };
-        for (i, arg) in c.arguments.iter().enumerate() {
-            let Some(e) = arg.as_expression() else {
-                self.err(c.span, "spread arguments are not supported");
-                continue;
-            };
+        for (i, arg) in flat.iter().enumerate() {
             let want = if i < fixed { sig.params.get(i).cloned() } else { rest_elem.clone() };
-            match want {
-                Some(w) => {
-                    let got = self.tc_expr(e, Some(&w));
-                    self.check_assign(e.span(), &got, &w);
-                }
-                None => {
-                    self.tc_expr(e, None);
+            match arg {
+                Flat::Expr(e) => match want {
+                    Some(w) => {
+                        let got = self.tc_expr(e, Some(&w));
+                        self.check_assign(e.span(), &got, &w);
+                    }
+                    None => {
+                        self.tc_expr(e, None);
+                    }
+                },
+                Flat::Spread(span, t) => {
+                    if let Some(w) = want {
+                        self.check_assign(*span, t, &w);
+                    }
                 }
             }
         }
         sig.ret.clone()
+    }
+
+    /// The arguments a call passes once a tuple spread is written out. A tuple
+    /// has a length this compiler knows, so spreading one keeps the call the
+    /// fixed-arity call it was; an array does not, and names itself instead of
+    /// becoming a variadic ABI.
+    fn flat_args(&mut self, c: &'a CallExpression<'a>) -> Option<Vec<Flat<'a>>> {
+        let mut out = Vec::new();
+        for arg in &c.arguments {
+            match arg {
+                Argument::SpreadElement(sp) => {
+                    let t = self.tc_expr(&sp.argument, None);
+                    match t.inner() {
+                        Ty::Tuple(es) => {
+                            for e in es {
+                                out.push(Flat::Spread(sp.span, e.clone()));
+                            }
+                        }
+                        other => {
+                            self.err(
+                                sp.span,
+                                format!("a spread of `{other}` has no length this compiler knows; spread a tuple or pass the arguments"),
+                            );
+                            return None;
+                        }
+                    }
+                }
+                other => match other.as_expression() {
+                    Some(e) => out.push(Flat::Expr(e)),
+                    None => {
+                        self.err(c.span, "this argument form is outside the supported subset");
+                        return None;
+                    }
+                },
+            }
+        }
+        Some(out)
     }
 
     fn tc_call_args(
@@ -4160,7 +4333,7 @@ impl<'a> Infer<'a> {
                     }
                     self.cur_fn = prev;
                 }
-                crate::loader::Top::Class(c) => self.rp_class(c),
+                crate::loader::Top::Class(c, name) => self.rp_class(c, name),
                 crate::loader::Top::Stmt(other) => self.rp_stmt(other),
             }
         }
@@ -4186,9 +4359,8 @@ impl<'a> Infer<'a> {
         }
     }
 
-    fn rp_class(&mut self, class: &'a Class<'a>) {
-        let Some(id) = &class.id else { return };
-        let Some(cname) = self.class_key(id.name.as_str()).cloned() else { return };
+    fn rp_class(&mut self, class: &'a Class<'a>, name: &str) {
+        let Some(cname) = self.class_key(name).cloned() else { return };
         for el in &class.body.body {
             if let ClassElement::PropertyDefinition(p) = el {
                 if let (Some(v), Some(fname)) = (&p.value, field_name(&p.key)) {
@@ -4542,6 +4714,33 @@ impl<'a> Infer<'a> {
                     r = self.rp_expr(e);
                 }
                 r
+            }
+            Expression::TaggedTemplateExpression(t) => {
+                let key = match &t.tag {
+                    Expression::Identifier(id) => self.fn_key(id.name.as_str()).cloned(),
+                    _ => None,
+                };
+                let sig = key.map(|k| self.a.fns[&k].clone());
+                let fixed = match &sig {
+                    Some(s) if s.rest => s.params.len() - 1,
+                    Some(s) => s.params.len(),
+                    None => 0,
+                };
+                for (i, e) in t.quasi.expressions.iter().enumerate() {
+                    let r = self.rp_expr(e);
+                    // The strings are argument zero, so value `i` is
+                    // parameter `i + 1`.
+                    if let Some(s) = &sig {
+                        if r == Repr::F64 && i + 1 < fixed && s.param_repr[i + 1] != Repr::F64 {
+                            let k = s.ll_name.trim_start_matches("@ts.").to_string();
+                            if let Some(f) = self.a.fns.get_mut(&k) {
+                                f.param_repr[i + 1] = Repr::F64;
+                                self.changed = true;
+                            }
+                        }
+                    }
+                }
+                sig.map(|s| s.ret_repr).unwrap_or(Repr::F64)
             }
             Expression::PrivateFieldExpression(p) => {
                 let obj_ty = self.a.ty.get(&p.object.node_id()).cloned();
@@ -4995,7 +5194,7 @@ impl<'a> Infer<'a> {
                         }
                     }
                 }
-                crate::loader::Top::Class(c) => {
+                crate::loader::Top::Class(c, _) => {
                     for el in &c.body.body {
                         if let ClassElement::MethodDefinition(m) = el {
                             if let Some(b) = &m.value.body {
@@ -5358,7 +5557,7 @@ impl<'a> Infer<'a> {
                         bodies.push(&b.statements);
                     }
                 }
-                crate::loader::Top::Class(c) => {
+                crate::loader::Top::Class(c, _) => {
                     for el in &c.body.body {
                         if let ClassElement::MethodDefinition(m) = el {
                             if let Some(b) = &m.value.body {
