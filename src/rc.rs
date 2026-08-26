@@ -434,6 +434,7 @@ pub struct Report {
 pub fn insert(body: &mut Body) -> Report {
     mark_frame_locals(body);
     mark_borrowed_params(body);
+    mark_element_borrows(body);
     let mut report = Report { dups: 0, drops: 0, cancelled: 0 };
     if !(0..body.locals.len() as LocalId).any(|l| counted(body, l)) {
         return report;
@@ -461,6 +462,162 @@ pub fn insert(body: &mut Body) -> Report {
     insert_edge_drops(body, &live_out, &live_in, &mut report);
     seed_locals(body, &mut report);
     report
+}
+
+/// A local that names an element of a container without keeping it alive.
+///
+/// `const p = ps[i]` reads a pointer the array already holds. Counting it costs
+/// an increment and a release per turn of the loop around it, and buys nothing
+/// while the array itself is alive and still holds that element: the array's
+/// own reference is what keeps the object there.
+///
+/// What makes that false is the array losing the element while the borrow is
+/// live, which is a store through an index, or any call, since a call may pop
+/// or splice or reassign. So the elision asks for a straight run of statements
+/// in one block with neither in it. That is a narrow rule and deliberately so:
+/// it is the shape a hot loop has, and it is the shape whose proof is one
+/// sentence. `--rc-check` poisons a freed block, so a borrow that outlived its
+/// element traps rather than reading rubbish.
+fn mark_element_borrows(body: &mut Body) {
+    for b in 0..body.blocks.len() as BlockId {
+        for seed in element_borrow_seeds(body, b) {
+            let Some(group) = borrow_group(body, b, seed) else { continue };
+            for l in group {
+                body.locals[l as usize].borrowed = true;
+                body.locals[l as usize].borrows = Some(seed.1);
+            }
+        }
+    }
+}
+
+/// Statements in this block that read an element out of a container, as
+/// `(statement index, container)`.
+fn element_borrow_seeds(body: &Body, b: BlockId) -> Vec<(usize, LocalId)> {
+    let mut out = Vec::new();
+    for (i, st) in body.blocks[b as usize].stmts.iter().enumerate() {
+        let StmtKind::Assign(Place::Local(p), RValue::Load(Place::Index { base, .. })) = &st.kind
+        else {
+            continue;
+        };
+        if counted(body, *p) && !body.locals[*p as usize].boxed {
+            out.push((i, *base));
+        }
+    }
+    out
+}
+
+/// Every local the seeded value flows into by a bare copy, or `None` where any
+/// of them is used in a way the elision cannot account for.
+fn borrow_group(body: &Body, b: BlockId, seed: (usize, LocalId)) -> Option<Vec<LocalId>> {
+    let (at, container) = seed;
+    let stmts = &body.blocks[b as usize].stmts;
+    let StmtKind::Assign(Place::Local(root), _) = &stmts[at].kind else { return None };
+    let mut group = vec![*root];
+
+    // The value may pass through temporaries on its way to the name the
+    // program gave it, and each of those is the same borrow.
+    let mut last = at;
+    for (i, st) in stmts.iter().enumerate().skip(at + 1) {
+        // A call may pop, splice or reassign the container, and a store
+        // through an index may replace the very element being borrowed.
+        if statement_calls(&st.kind) || stores_through_index(&st.kind) {
+            break;
+        }
+        match &st.kind {
+            StmtKind::Assign(Place::Local(q), RValue::Use(o))
+                if o.local().is_some_and(|l| group.contains(&l)) =>
+            {
+                if !counted(body, *q) || body.locals[*q as usize].boxed {
+                    return None;
+                }
+                group.push(*q);
+                last = i;
+            }
+            _ => {
+                if reads_any(&st.kind, &group) {
+                    if !borrow_use_is_safe(&st.kind, &group) {
+                        return None;
+                    }
+                    last = i;
+                }
+            }
+        }
+        // Reassigning the container releases the array the borrow points into.
+        if let StmtKind::Assign(Place::Local(w), _) = &st.kind {
+            if *w == container {
+                break;
+            }
+        }
+    }
+
+    // Every read has to be inside the run just walked. One outside it is past
+    // a call, in another block, or after the container changed.
+    if !reads_confined(body, b, last, &group) {
+        return None;
+    }
+    Some(group)
+}
+
+/// Whether a statement can run arbitrary code.
+fn statement_calls(k: &StmtKind) -> bool {
+    let rv = match k {
+        StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rv,
+        _ => return false,
+    };
+    matches!(rv, RValue::Call { .. } | RValue::New { .. })
+}
+
+fn stores_through_index(k: &StmtKind) -> bool {
+    matches!(k, StmtKind::Assign(Place::Index { .. }, _))
+}
+
+fn reads_any(k: &StmtKind, group: &[LocalId]) -> bool {
+    let (reads, _) = statement_effects(k);
+    reads.iter().any(|l| group.contains(l))
+}
+
+/// The uses a borrow may be put to: reading one of its fields, and writing one.
+/// Anything else either keeps the value somewhere the borrow does not cover or
+/// hands it to something that might.
+fn borrow_use_is_safe(k: &StmtKind, group: &[LocalId]) -> bool {
+    match k {
+        StmtKind::Assign(Place::Local(_), RValue::Load(Place::Field { base, .. })) => {
+            group.contains(base)
+        }
+        StmtKind::Assign(Place::Field { base, .. }, rv) => {
+            group.contains(base) && !rvalue_touches(rv, group)
+        }
+        _ => false,
+    }
+}
+
+fn rvalue_touches(rv: &RValue, group: &[LocalId]) -> bool {
+    let mut hit = false;
+    rvalue_reads(rv, &mut |o: &Operand| {
+        if o.local().is_some_and(|l| group.contains(&l)) {
+            hit = true;
+        }
+    });
+    hit
+}
+
+/// Whether every read of the group in the whole body falls inside this block,
+/// at or before `last`.
+fn reads_confined(body: &Body, b: BlockId, last: usize, group: &[LocalId]) -> bool {
+    for (bi, blk) in body.blocks.iter().enumerate() {
+        for (i, st) in blk.stmts.iter().enumerate() {
+            if !reads_any(&st.kind, group) {
+                continue;
+            }
+            if bi as BlockId != b || i > last {
+                return false;
+            }
+        }
+        if terminator_reads(&blk.term).iter().any(|l| group.contains(l)) {
+            return false;
+        }
+    }
+    true
 }
 
 /// A parameter the function only reads.
