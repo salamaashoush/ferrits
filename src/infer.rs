@@ -189,6 +189,17 @@ pub struct Analysis {
     /// Per file, what each exported name names once types are gone, which is
     /// what a namespace member access resolves against.
     pub exports: Vec<HashMap<String, ExportVal>>,
+    /// How a `number` living in an array's payload is held.
+    ///
+    /// `number[]` is one type, so a function taking one sees every array in
+    /// the program and two of them cannot disagree. That rules out making the
+    /// representation a property of the allocation site, which would turn an
+    /// ordinary assignment between two sites into a type error. It is a
+    /// whole-program property instead: `Int` until the first store the
+    /// fixpoint cannot prove integral, and `F64` for the rest of the
+    /// compilation. One fractional array therefore slows every array, which is
+    /// the price of never having to ask whether two of them agree.
+    pub num_elem: Repr,
 }
 
 /// One `enum`. Every member's value is known at compile time, so a read of one
@@ -283,11 +294,24 @@ pub struct Lambda {
     pub param_repr: Vec<Repr>,
     pub ret: Ty,
     pub ret_repr: Repr,
+    /// What the body actually computes, before the closure ABI widens it.
+    ///
+    /// Every closure passes and returns a `number` as a double, because a
+    /// function value carries no representation in its type and two closures
+    /// reaching one indirect call have to agree. `Int` here says the double
+    /// coming back is integral anyway, which is what licenses `map` narrowing
+    /// it into an integer array.
+    pub nat_ret: Repr,
     /// Free variables, in env-slot order.
     pub captures: Vec<SymbolId>,
 }
 
 impl Analysis {
+    /// How an element of `T[]` is held. Only `number` has a choice; every
+    /// other element type has one shape, and `Repr` says nothing about it.
+    pub fn elem_repr(&self, elem: &Ty) -> Repr {
+        if elem.is_num() { self.num_elem } else { Repr::F64 }
+    }
 }
 
 /// What one exported name gives the file that imports it. A name can be more
@@ -587,6 +611,7 @@ impl<'a> Infer<'a> {
     }
 
     fn demote_everything(&mut self) {
+        self.a.num_elem = Repr::F64;
         // `var_repr` only holds entries for variables that were demoted, and
         // an absent entry reads back as `Int`, so every numeric symbol needs an
         // explicit entry here rather than just rewriting the ones present.
@@ -603,6 +628,9 @@ impl<'a> Infer<'a> {
         for f in self.a.fns.values_mut() {
             f.ret_repr = Repr::F64;
             f.param_repr.iter_mut().for_each(|p| *p = Repr::F64);
+        }
+        for sh in self.a.shapes.iter_mut() {
+            sh.fields.iter_mut().for_each(|f| f.repr = Repr::F64);
         }
         let names: Vec<String> = self.a.class_order.clone();
         for n in names {
@@ -4308,15 +4336,115 @@ impl<'a> Infer<'a> {
 
 // ------------------------------------------------ pass B: repr fixpoint
 
-/// `number[]` lowers to `double[]`, matching what a hand-written Rust
-/// `Vec<f64>` or a V8 PACKED_DOUBLE_ELEMENTS array would use. Only scalars
-/// get representation selection; element representation would need
-/// unification across aliasing arrays, which is future work.
-fn elem_repr(_t: &Ty) -> Repr {
-    Repr::F64
-}
-
 impl<'a> Infer<'a> {
+    /// How an element of `T[]` is held under the current assumptions.
+    fn elem_r(&self, elem: &Ty) -> Repr {
+        if self.force_f64 { Repr::F64 } else { self.a.elem_repr(elem) }
+    }
+
+    /// Give up on holding array elements as integers, for the whole program.
+    ///
+    /// Called from every site that can put a `number` into an array payload
+    /// without proving it integral, and from every site that hands back an
+    /// array the compiler did not fill itself. Missing one is a wrong answer
+    /// rather than a slow one, which is why `build.rs::elem_convert` refuses
+    /// to truncate: a site missed here surfaces as a compile error naming the
+    /// expression instead of a silently rounded element.
+    fn demote_elem(&mut self) {
+        if self.a.num_elem != Repr::F64 {
+            self.a.num_elem = Repr::F64;
+            self.changed = true;
+        }
+    }
+
+    /// The element type of `e`'s array type, when it has one.
+    fn arr_elem(&self, e: &'a Expression<'a>) -> Option<Ty> {
+        match self.a.ty.get(&e.node_id()).map(|t| t.inner()) {
+            Some(Ty::Array(el)) => Some((**el).clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether a value of this type is, or resolves to, an array of numbers.
+    fn num_array(t: &Ty) -> bool {
+        match t.inner() {
+            Ty::Array(e) => e.is_num(),
+            Ty::Promise(p) => Self::num_array(p),
+            _ => false,
+        }
+    }
+
+    /// Whether this expression hands back an array whose payload some other
+    /// site in the program wrote.
+    ///
+    /// A reference to an existing array is always safe: whichever site built
+    /// it is checked in its own right. What is not safe is a fresh array the
+    /// runtime filled, because the runtime writes numbers as doubles and knows
+    /// nothing of the representation the fixpoint chose.
+    fn borrows_payload(&self, e: &'a Expression<'a>) -> bool {
+        let c = match e {
+            Expression::CallExpression(c) => c,
+            // Anything that is not a call is naming an array rather than
+            // making one, apart from a literal and a `new`, which their own
+            // arms handle.
+            Expression::NewExpression(_) => return false,
+            _ => return true,
+        };
+        match &c.callee {
+            // A user function, a method, or a value of function type: the
+            // array is built inside a body this pass also walks.
+            Expression::Identifier(_) => true,
+            Expression::StaticMemberExpression(m) => {
+                if self.module_of(&m.object).is_some() {
+                    return true;
+                }
+                match self.a.ty.get(&m.object.node_id()).map(|t| t.inner()) {
+                    // `filter`, `slice` and friends copy a payload the
+                    // compiler laid out; `map` builds a new one, which
+                    // `rp_call` proves separately.
+                    Some(Ty::Array(_)) => {
+                        !matches!(m.property.name.as_str(), "map" | "flatMap")
+                    }
+                    Some(Ty::Class(_)) => true,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Give up on integer elements because a Map, a Set or an iterator is
+    /// about to be snapshotted into an array.
+    ///
+    /// The runtime holds a map value in a raw eight-byte slot and a set member
+    /// as a key, and `ts_map_keys` and `ts_map_values` copy those slots
+    /// verbatim. A number in one of them is a double, so the array that comes
+    /// back holds doubles whatever the fixpoint decided.
+    fn demote_for_snapshot(&mut self, t: &Ty) {
+        let holds_num = match t.inner() {
+            Ty::Set(e) | Ty::Iter(e) => e.is_num(),
+            Ty::Map(k, v) => k.is_num() || v.is_num(),
+            _ => false,
+        };
+        if holds_num {
+            self.demote_elem();
+        }
+    }
+
+    /// The representation a callback's returned value actually has, ignoring
+    /// the closure ABI that widens every number to a double on the way out.
+    fn callback_nat_ret(&self, arg: Option<&'a Expression<'a>>) -> Repr {
+        let Some(arg) = arg else { return Repr::F64 };
+        let node = match arg {
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+                arg.node_id()
+            }
+            // A callback the pass cannot see the body of proves nothing.
+            _ => return Repr::F64,
+        };
+        self.a.lambdas.get(&node).map(|l| l.nat_ret).unwrap_or(Repr::F64)
+    }
+
     fn repr_pass(&mut self, program: &'a Program<'a>) {
         for top in crate::loader::top_level(&program.body) {
             match top {
@@ -4533,9 +4661,42 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Two object literals written in different places share one layout when
+    /// their fields agree, so `{ n: 1 }` and `{ n: 0.5 }` are one set of
+    /// offsets and one field representation: the join over every writer.
+    fn demote_shape_field(&mut self, shape: u32, field: &str, r: Repr) {
+        if r != Repr::F64 {
+            return;
+        }
+        let Some(sh) = self.a.shapes.get_mut(shape as usize) else { return };
+        if let Some(f) = sh.fields.iter_mut().find(|f| f.name == field) {
+            if f.ty.is_num() && f.repr != Repr::F64 {
+                f.repr = Repr::F64;
+                self.changed = true;
+            }
+        }
+    }
+
+    fn shape_field_repr(&self, shape: u32, field: &str) -> Repr {
+        self.a
+            .shapes
+            .get(shape as usize)
+            .and_then(|sh| sh.field(field))
+            .map(|(_, f)| f.repr)
+            .unwrap_or(Repr::F64)
+    }
+
     fn demote_ret(&mut self, r: Repr) {
         if r != Repr::F64 {
             return;
+        }
+        if let Some(FnKey::Lambda(n)) = self.cur_fn.clone() {
+            if let Some(l) = self.a.lambdas.get_mut(&n) {
+                if l.ret.is_num() && l.nat_ret != Repr::F64 {
+                    l.nat_ret = Repr::F64;
+                    self.changed = true;
+                }
+            }
         }
         let (ret, repr): (&Ty, &mut Repr) = match self.cur_fn.clone() {
             Some(FnKey::Free(n)) => match self.a.fns.get_mut(&n) {
@@ -4648,12 +4809,18 @@ impl<'a> Infer<'a> {
             Statement::ForOfStatement(s) => {
                 let arr_ty = self.a.ty.get(&s.right.node_id()).cloned();
                 self.rp_expr(&s.right);
+                // Iterating a Set, a Map or an iterator walks the dense
+                // snapshot the runtime builds, and the runtime writes numbers
+                // as doubles.
+                if let Some(t) = arr_ty.clone() {
+                    self.demote_for_snapshot(&t);
+                }
                 if let (ForStatementLeft::VariableDeclaration(d), Some(Ty::Array(e))) =
                     (&s.left, arr_ty)
                 {
                     if let BindingPattern::BindingIdentifier(id) = &d.declarations[0].id {
                         if let Some(sym) = self.binding_sym(id) {
-                            if e.is_num() && elem_repr(&e) == Repr::F64 {
+                            if e.is_num() && self.elem_r(&e) == Repr::F64 {
                                 self.demote_var(sym);
                             }
                         }
@@ -4764,7 +4931,20 @@ impl<'a> Infer<'a> {
                     // negation stays in floating point to preserve the sign of
                     // zero. Negation is rare in hot loops; addition and
                     // multiplication, which are not, keep their integer form.
-                    UnaryOperator::UnaryNegation => Repr::F64,
+                    //
+                    // A written-out negative integer is the exception, because
+                    // there is nothing to preserve: `-2` is an integer and
+                    // `-0` is the only literal this excludes. It earns the
+                    // exception because `a.indexOf(-2)` otherwise demotes
+                    // every array element in the program.
+                    UnaryOperator::UnaryNegation => match &u.argument {
+                        Expression::NumericLiteral(n)
+                            if n.value != 0.0 && is_integral(n.value) =>
+                        {
+                            Repr::Int
+                        }
+                        _ => Repr::F64,
+                    },
                     UnaryOperator::UnaryPlus => a,
                     UnaryOperator::BitwiseNot => Repr::Int,
                     _ => Repr::F64,
@@ -4802,7 +4982,14 @@ impl<'a> Infer<'a> {
                 target_repr.join(effective)
             }
             Expression::UpdateExpression(u) => self.simple_target_repr(&u.argument),
-            Expression::CallExpression(c) => self.rp_call(c),
+            Expression::CallExpression(c) => {
+                let r = self.rp_call(c);
+                let t = self.a.ty.get(&e.node_id()).cloned();
+                if t.is_some_and(|t| Self::num_array(&t)) && !self.borrows_payload(e) {
+                    self.demote_elem();
+                }
+                r
+            }
             Expression::NewExpression(n) => {
                 let cname = match &n.callee {
                     Expression::Identifier(id) => {
@@ -4864,6 +5051,7 @@ impl<'a> Infer<'a> {
                         .and_then(|ci| ci.field(&prop))
                         .map(|(_, f)| f.repr)
                         .unwrap_or(Repr::F64),
+                    Some(Ty::Shape(i)) => self.shape_field_repr(i, &prop),
                     _ => Repr::F64,
                 }
             }
@@ -4871,7 +5059,7 @@ impl<'a> Infer<'a> {
                 self.rp_expr(&m.object);
                 self.rp_expr(&m.expression);
                 let t = self.a.ty.get(&e.node_id()).cloned().unwrap_or(Ty::Num);
-                elem_repr(&t)
+                self.elem_r(&t)
             }
             Expression::ChainExpression(ch) => {
                 match &ch.expression {
@@ -4896,10 +5084,45 @@ impl<'a> Infer<'a> {
                 self.rp_expr(&a.argument);
                 Repr::F64
             }
+            Expression::ObjectExpression(o) => {
+                let shape = match self.a.ty.get(&e.node_id()).map(|t| t.inner()) {
+                    Some(Ty::Shape(i)) => Some(*i),
+                    _ => None,
+                };
+                for prop in &o.properties {
+                    let ObjectPropertyKind::ObjectProperty(pr) = prop else { continue };
+                    let r = self.rp_expr(&pr.value);
+                    let (Some(shape), Some(name)) = (shape, prop_name(&pr.key)) else {
+                        continue;
+                    };
+                    self.demote_shape_field(shape, &name, r);
+                }
+                Repr::F64
+            }
             Expression::ArrayExpression(a) => {
+                let num_elems = self.arr_elem(e).is_some_and(|el| el.is_num());
                 for el in &a.elements {
+                    if let ArrayExpressionElement::SpreadElement(sp) = el {
+                        let r = self.rp_expr(&sp.argument);
+                        let _ = r;
+                        // Spreading an array copies its payload, so the two
+                        // agree by construction. Everything else is a dense
+                        // snapshot the runtime built out of doubles.
+                        let src = self.a.ty.get(&sp.argument.node_id()).cloned();
+                        let from_array = matches!(src.as_ref().map(|t| t.inner()), Some(Ty::Array(_)));
+                        if num_elems && !from_array {
+                            self.demote_elem();
+                        }
+                        if let Some(t) = src {
+                            self.demote_for_snapshot(&t);
+                        }
+                        continue;
+                    }
                     if let Some(x) = el.as_expression() {
-                        self.rp_expr(x);
+                        let r = self.rp_expr(x);
+                        if num_elems && r == Repr::F64 {
+                            self.demote_elem();
+                        }
                     }
                 }
                 Repr::F64
@@ -4917,7 +5140,8 @@ impl<'a> Infer<'a> {
                         }
                         other => {
                             if let Some(x) = other.as_expression() {
-                                self.rp_expr(x);
+                                let r = self.rp_expr(x);
+                                self.demote_ret(r);
                             }
                         }
                     }
@@ -5015,15 +5239,60 @@ impl<'a> Infer<'a> {
             let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
             self.rp_expr(&m.object);
             if let Some(Ty::Array(el)) = &obj_ty {
+                let el = el.clone();
+                let mut args_repr = Vec::new();
                 for arg in &c.arguments {
                     if let Some(e) = arg.as_expression() {
-                        self.rp_expr(e);
+                        args_repr.push(self.rp_expr(e));
                     }
                 }
+                if el.is_num() {
+                    match prop.as_str() {
+                        // Every one of these puts its argument into the
+                        // payload, or compares it against one.
+                        "push" | "unshift" | "fill" | "includes" | "indexOf"
+                        | "lastIndexOf" => {
+                            if args_repr.iter().any(|r| *r == Repr::F64) {
+                                self.demote_elem();
+                            }
+                        }
+                        // A comparator reads two elements through a closure
+                        // whose ABI is doubles, and `ts_array_sort` hands it
+                        // the raw payload rather than a widened copy.
+                        "sort" if !c.arguments.is_empty() => self.demote_elem(),
+                        _ => {}
+                    }
+                }
+                // `map` fills a fresh payload with whatever the callback
+                // returns. The closure ABI hands that back as a double, so the
+                // element representation survives only where the body is
+                // integral anyway.
+                if matches!(prop.as_str(), "map" | "flatMap") {
+                    let out = self.a.ty.get(&c.node_id()).cloned();
+                    if out.is_some_and(|t| Self::num_array(&t)) {
+                        let arg = c.arguments.first().and_then(|a| a.as_expression());
+                        if self.callback_nat_ret(arg) == Repr::F64 {
+                            self.demote_elem();
+                        }
+                    }
+                }
+                let el = &el;
                 return match prop.as_str() {
                     "push" => Repr::Int,
-                    _ => elem_repr(el),
+                    // The methods that hand an element back are the only place
+                    // the element representation escapes the payload.
+                    "pop" | "shift" | "at" | "find" => self.elem_r(el),
+                    _ => Repr::F64,
                 };
+            }
+            if matches!(
+                obj_ty.as_ref().map(|t| t.inner()),
+                Some(Ty::Map(..)) | Some(Ty::Set(_)) | Some(Ty::Iter(_))
+            ) && matches!(prop.as_str(), "entries" | "keys" | "values" | "forEach")
+            {
+                if let Some(t) = obj_ty.clone() {
+                    self.demote_for_snapshot(&t);
+                }
             }
             let Some(Ty::Class(cname)) = obj_ty else { return self.rp_args(c) };
             let sig = self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned();
@@ -5106,6 +5375,9 @@ impl<'a> Infer<'a> {
                         .and_then(|ci| ci.field(m.property.name.as_str()))
                         .map(|(_, f)| f.repr)
                         .unwrap_or(Repr::F64),
+                    Some(Ty::Shape(i)) => {
+                        self.shape_field_repr(i, m.property.name.as_str())
+                    }
                     _ => Repr::F64,
                 }
             }
@@ -5129,6 +5401,9 @@ impl<'a> Infer<'a> {
                         .and_then(|ci| ci.field(m.property.name.as_str()))
                         .map(|(_, f)| f.repr)
                         .unwrap_or(Repr::F64),
+                    Some(Ty::Shape(i)) => {
+                        self.shape_field_repr(i, m.property.name.as_str())
+                    }
                     _ => Repr::F64,
                 }
             }
@@ -5171,9 +5446,24 @@ impl<'a> Infer<'a> {
                     return;
                 }
                 let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
-                if let Some(Ty::Class(c)) = obj_ty {
-                    let f = m.property.name.as_str().to_string();
-                    self.demote_field(&c, &f, Repr::F64);
+                match obj_ty {
+                    Some(Ty::Class(c)) => {
+                        let f = m.property.name.as_str().to_string();
+                        self.demote_field(&c, &f, Repr::F64);
+                    }
+                    Some(Ty::Shape(i)) => {
+                        let f = m.property.name.as_str().to_string();
+                        self.demote_shape_field(i, &f, Repr::F64);
+                    }
+                    _ => {}
+                }
+            }
+            AssignmentTarget::ComputedMemberExpression(m) => {
+                let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+                if let Some(Ty::Array(el)) = obj_ty.as_ref().map(|t| t.inner()) {
+                    if el.is_num() {
+                        self.demote_elem();
+                    }
                 }
             }
             _ => {}
@@ -6003,6 +6293,7 @@ impl<'a> Infer<'a> {
                 param_repr: vec![Repr::F64; np],
                 ret: inner_ret.clone(),
                 ret_repr: Repr::F64,
+                nat_ret: Repr::Int,
                 captures: Vec::new(),
             },
         );

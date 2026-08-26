@@ -420,6 +420,14 @@ impl<'a> Emitter<'a> {
                     // the conversion belongs here rather than at each of the
                     // places that could produce a mismatch.
                     let want = self.place_ll(b, place);
+                    // Rounding on the way into an array's payload is a wrong
+                    // answer rather than a slow one, and the builder is what
+                    // is supposed to have refused it. Reaching here means the
+                    // element representation fixpoint missed a write site.
+                    assert!(
+                        !(matches!(place, Place::Index { .. }) && ll == "double" && want == "i64"),
+                        "a double is being truncated into an integer array element"
+                    );
                     let v = self.coerce(&v, &ll, &want);
                     self.store(b, place, &v, &want);
                 }
@@ -847,12 +855,12 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// What one element of an array occupies. A number is always held as a
-    /// double so that boxing and indexing agree, and every other element type
-    /// keeps its own shape.
+    /// What one element of an array occupies. A `number` element is whichever
+    /// of `i64` and `double` the whole program settled on; every other element
+    /// type keeps its own shape.
     fn elem_ll(&self, b: &Body, base: LocalId) -> &'static str {
         match b.locals[base as usize].ty.inner() {
-            Ty::Array(e) => e.ll_repr(Repr::F64),
+            Ty::Array(e) => e.ll_repr(self.a.elem_repr(e)),
             _ => "ptr",
         }
     }

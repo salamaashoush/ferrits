@@ -75,6 +75,14 @@ pub enum Repr {
     F64,
 }
 
+/// The fixpoint starts at `Int` and only ever demotes, so an unvisited slot
+/// begins there.
+impl Default for Repr {
+    fn default() -> Repr {
+        Repr::Int
+    }
+}
+
 impl Repr {
     pub fn join(self, other: Repr) -> Repr {
         if self == Repr::Int && other == Repr::Int { Repr::Int } else { Repr::F64 }

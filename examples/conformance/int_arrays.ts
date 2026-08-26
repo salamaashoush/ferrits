@@ -1,0 +1,63 @@
+// Array elements the representation fixpoint proved integral, so the payload
+// is i64 and `%` is an instruction rather than a call into fmod. Nothing here
+// may put a fractional number into an array, and nothing may reach one of the
+// constructs that gives up on the whole program: those live in
+// `float_arrays.ts`, and one of them here would silently make this file test
+// the same path twice.
+
+const a: number[] = [];
+for (let i = 0; i < 12; i++) a.push(i * 7 - 30);
+console.log(a.join(","));
+
+let s = 0;
+for (let i = 0; i < a.length; i++) s += a[i]! % 5;
+console.log("mod:", s);
+
+for (const x of a) s += x;
+console.log("sum:", s);
+
+console.log(a.indexOf(-2), a.lastIndexOf(-2), a.includes(19), a.includes(20));
+console.log(a.slice(2, 5).join("|"), a.concat([100, 200]).length);
+
+const st: number[] = [1, 2, 3];
+st.push(4);
+console.log(st.pop(), st.shift(), st.length);
+const filled = [0, 0, 0, 0];
+filled.fill(6);
+console.log(filled.join(","));
+
+// A store through an index, and a read-modify-write of one.
+const rw = [10, 20, 30];
+rw[1] = 25;
+rw[2] += 5;
+rw[0] *= 3;
+console.log(rw.join(","));
+
+// A computed zero keeps the sign a double gives it, which an integer payload
+// has no room for: the subtraction that produces it stays in floating point.
+const z = a[4]! - a[4]!;
+console.log(z, 1 / z);
+
+console.log([3, 1, 2].sort().join(","));
+console.log([1, 2, 3].reverse().join(","));
+
+// The payload seen through a `T | undefined` read and back.
+const maybe: number | undefined = a[0];
+console.log(maybe, a[99]);
+
+// A rest parameter's payload is an array like any other.
+function total(...xs: number[]): number {
+  let t = 0;
+  for (const x of xs) t += x;
+  return t;
+}
+console.log(total(1, 2, 3), total());
+
+// Nested arrays: the inner payload is integral, the outer holds pointers.
+const grid: number[][] = [[1, 2], [3, 4]];
+grid[0]![1] = 20;
+console.log(grid[0]!.join(","), grid[1]!.join(","));
+
+// Spreading one array into another copies a payload of the same shape.
+const spread = [...st, ...rw];
+console.log(spread.join(","));

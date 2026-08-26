@@ -1176,8 +1176,8 @@ impl<'a> Builder<'a> {
                     base,
                     index: Box::new(Operand::Const(Const::Int(at as i64))),
                 });
-                let (conv, _, _) =
-                    self.convert(load, elem_ty, Repr::F64, &want, Repr::F64);
+                let er = self.elem_r(&elem_ty);
+                let (conv, _, _) = self.convert(load, elem_ty, er, &want, Repr::F64);
                 self.emit(StmtKind::Assign(Place::Local(out), conv));
                 self.terminate(Term::Goto(join));
                 self.start(miss);
@@ -1430,6 +1430,7 @@ impl<'a> Builder<'a> {
         // index keeps the loop the same shape as any other for-of.
         let (subject, subject_ty) = match subject_ty.inner().clone() {
             Ty::Iter(e) => {
+                self.runtime_array(&e, "iterating", s.span)?;
                 let arr_ty = Ty::Array(e);
                 let rv = self.rt_call("ts_iter_rest", vec![subject], arr_ty.clone(), Repr::F64);
                 let v = self.materialise(rv, arr_ty.clone(), Repr::F64);
@@ -1444,6 +1445,7 @@ impl<'a> Builder<'a> {
             // Iterating a Set yields its elements and a Map its entries, which
             // is the same dense snapshot `values()` and `entries()` build.
             Ty::Set(e) => {
+                self.runtime_array(&e, "iterating", s.span)?;
                 let arr_ty = Ty::Array(e);
                 let rv = self.rt_call("ts_map_keys", vec![subject], arr_ty.clone(), Repr::F64);
                 let v = self.materialise(rv, arr_ty.clone(), Repr::F64);
@@ -1669,14 +1671,15 @@ impl<'a> Builder<'a> {
             index: Box::new(Operand::Copy(Place::Local(idx))),
         });
         let got = if elem.is_num() { Ty::Num } else { elem.clone() };
+        let er = self.elem_r(&got);
         match &bound {
             Some((item, var_ty, var_repr)) => {
-                let (conv, _, _) = self.convert(load, got, Repr::F64, var_ty, *var_repr);
+                let (conv, _, _) = self.convert(load, got, er, var_ty, *var_repr);
                 self.emit(StmtKind::Assign(Place::Local(*item), conv));
             }
             None => {
-                let v = self.into_temp(load, got.clone(), Repr::F64);
-                self.bind_pattern(binding, v, &got, Repr::F64)?;
+                let v = self.into_temp(load, got.clone(), er);
+                self.bind_pattern(binding, v, &got, er)?;
             }
         }
         self.stmt(loop_body)?;
@@ -1846,7 +1849,17 @@ impl<'a> Builder<'a> {
             }
             Expression::ParenthesizedExpression(p) => self.expr(&p.expression),
             Expression::TSAsExpression(t) => self.expr(&t.expression),
-            Expression::TSNonNullExpression(t) => self.expr(&t.expression),
+            // `x!` strips the nullish part, which for a payload that is not a
+            // pointer means reading the value back out of its box. Forwarding
+            // the inner expression unchanged left the box in hand and used it
+            // as the number.
+            Expression::TSNonNullExpression(t) => {
+                let node = e.node_id();
+                let want = self.node_ty(node);
+                let wr = self.node_repr(node);
+                let (rv, ty, repr) = self.expr(&t.expression)?;
+                Ok(self.convert(rv, ty, repr, &want, wr))
+            }
             Expression::Identifier(id)
                 if matches!(id.name.as_str(), "NaN" | "Infinity")
                     && self
@@ -2022,6 +2035,71 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+    }
+
+    /// How an element of `T[]` is held. Only `number` has a choice, and it is
+    /// a whole-program one: see `Analysis::num_elem`.
+    fn elem_r(&self, elem: &Ty) -> Repr {
+        self.a.elem_repr(elem)
+    }
+
+    /// `convert` for a value on its way into an array's payload.
+    ///
+    /// The element representation is what `infer.rs` demotes on the first
+    /// store it cannot prove integral, so a double arriving at an `i64`
+    /// element means that fixpoint missed this site. Truncating it here would
+    /// answer `a[0] = 0.5; a[0]` with `0`, so it names the expression instead.
+    fn elem_convert(
+        &mut self,
+        rv: RValue,
+        ty: Ty,
+        repr: Repr,
+        elem: &Ty,
+        elem_repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        if elem_repr == Repr::Int && ty.is_num() && repr == Repr::F64 {
+            return err(
+                self.file,
+                span,
+                "this value is a double, but the array holds its numbers as \
+                 integers: the element representation fixpoint missed this write",
+            );
+        }
+        Ok(self.convert(rv, ty, repr, elem, elem_repr))
+    }
+
+    /// An array the runtime built rather than the compiler.
+    ///
+    /// `ts_map_values` and friends copy raw eight-byte slots, and a number in
+    /// one of those slots is a double: the runtime knows nothing of the
+    /// representation the fixpoint chose. Reading such a payload back as
+    /// `i64` would print the bit pattern, so `infer.rs` has to have demoted
+    /// the element representation before any of them is reached.
+    fn runtime_array(&self, elem: &Ty, what: &str, span: Span) -> R<()> {
+        if elem.is_num() && self.a.elem_repr(elem) == Repr::Int {
+            return err(
+                self.file,
+                span,
+                format!(
+                    "`{what}` hands back an array of doubles, but the program \
+                     holds array numbers as integers: the element representation \
+                     fixpoint missed this snapshot"
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// `expr_as` for a value on its way into an array's payload.
+    fn elem_as(
+        &mut self,
+        e: &'a Expression<'a>,
+        elem: &Ty,
+        elem_repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (rv, ty, repr) = self.expr(e)?;
+        self.elem_convert(rv, ty, repr, elem, elem_repr, e.span())
     }
 
     /// Force an rvalue into an operand, introducing a temporary when it is not
@@ -2343,7 +2421,12 @@ impl<'a> Builder<'a> {
             Operand::Const(_) => Repr::F64,
             _ => match o.place() {
                 Some(Place::Local(l)) | Some(Place::Cell(l)) => self.body.repr_of(*l),
-                Some(Place::Index { .. }) => Repr::F64,
+                Some(Place::Index { base, .. }) => {
+                    match self.body.locals[*base as usize].ty.inner() {
+                        Ty::Array(e) => self.a.elem_repr(e),
+                        _ => Repr::F64,
+                    }
+                }
                 Some(Place::Field { owner: FieldOwner::Class(c), index, .. }) => self
                     .a
                     .classes
@@ -2767,13 +2850,14 @@ impl<'a> Builder<'a> {
             return err(self.file, c.span, "a rest parameter should be an array");
         };
         let elem = (*elem).clone();
+        let elem_repr = self.elem_r(&elem);
         let mut items = Vec::new();
         for src in flat.iter().skip(fixed) {
-            items.push(self.arg_value(src, &elem, Repr::F64)?);
+            items.push(self.arg_value(src, &elem, elem_repr)?);
         }
         let arr_ty = Ty::Array(Box::new(elem.clone()));
         let arr = self.into_temp(
-            RValue::Array { elem, elem_repr: Repr::F64, items },
+            RValue::Array { elem, elem_repr, items },
             arr_ty,
             Repr::F64,
         );
@@ -2853,6 +2937,25 @@ impl<'a> Builder<'a> {
         Ok(out)
     }
 
+    /// `args_as` for arguments that are compared against, or written into, an
+    /// array's payload.
+    fn elem_args(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        elem: &Ty,
+        elem_repr: Repr,
+    ) -> R<Vec<Operand>> {
+        let mut out = Vec::new();
+        for arg in &c.arguments {
+            let Some(e) = arg.as_expression() else {
+                return err(self.file, c.span, "spread arguments are not supported yet in the MIR builder");
+            };
+            let (rv, t, r) = self.elem_as(e, elem, elem_repr)?;
+            out.push(self.materialise(rv, t, r));
+        }
+        Ok(out)
+    }
+
     fn call(&mut self, c: &'a CallExpression<'a>) -> R<(RValue, Ty, Repr)> {
         let node = c.node_id();
         let ty = self.node_ty(node);
@@ -2911,7 +3014,8 @@ impl<'a> Builder<'a> {
                             let rv = match at.inner() {
                                 Ty::Str => self.rt_call("ts_str_chars", vec![o], ty.clone(), repr),
                                 Ty::Array(_) => RValue::Use(o),
-                                Ty::Iter(_) => {
+                                Ty::Iter(el) => {
+                                    self.runtime_array(el, "Array.from", m.span)?;
                                     self.rt_call("ts_iter_rest", vec![o], ty.clone(), repr)
                                 }
                                 other => {
@@ -2934,6 +3038,11 @@ impl<'a> Builder<'a> {
                                     };
                                     let (arv, at, ar) = self.expr(e)?;
                                     let arr = self.materialise(arv, at, ar);
+                                    if let Ty::Promise(inner) = ty.inner() {
+                                        if let Ty::Array(el) = inner.inner() {
+                                            self.runtime_array(el, "Promise.all", m.span)?;
+                                        }
+                                    }
                                     self.rt_call("ts_promise_all", vec![arr], ty.clone(), repr)
                                 }
                                 "resolve" => {
@@ -3189,14 +3298,16 @@ impl<'a> Builder<'a> {
                 let Some(want) = rest_elem.clone() else {
                     return err(self.file, t.span, "this template has more values than the tag takes");
                 };
-                let (rv, ty, r) = self.expr_as(e, &want, Repr::F64)?;
+                let er = self.elem_r(&want);
+                let (rv, ty, r) = self.elem_as(e, &want, er)?;
                 packed.push(self.materialise(rv, ty, r));
             }
         }
         if let Some(elem) = rest_elem {
+            let elem_repr = self.elem_r(&elem);
             let arr_ty = Ty::Array(Box::new(elem.clone()));
             let rest = self.into_temp(
-                RValue::Array { elem, elem_repr: Repr::F64, items: packed },
+                RValue::Array { elem, elem_repr, items: packed },
                 arr_ty,
                 Repr::F64,
             );
@@ -3681,6 +3792,8 @@ impl<'a> Builder<'a> {
         let vt = Ty::Array(Box::new(v.clone()));
         let arr_ty = Ty::Array(Box::new(pair.clone()));
 
+        self.runtime_array(k, "iterating a Map", span)?;
+        self.runtime_array(v, "iterating a Map", span)?;
         let krv = self.rt_call("ts_map_keys", vec![map.clone()], kt.clone(), Repr::F64);
         let keys = self.materialise(krv, kt, Repr::F64);
         let vrv = self.rt_call("ts_map_values", vec![map], vt.clone(), Repr::F64);
@@ -3847,7 +3960,7 @@ impl<'a> Builder<'a> {
         repr: Repr,
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
-        let elem_repr = Repr::F64;
+        let elem_repr = self.elem_r(elem);
         if matches!(
             prop,
             "map" | "filter" | "reduce" | "forEach" | "some" | "every" | "findIndex" | "find"
@@ -3863,7 +3976,7 @@ impl<'a> Builder<'a> {
                     let Some(e) = arg.as_expression() else {
                         return err(self.file, span, "spread arguments are not supported yet in the MIR builder");
                     };
-                    let (rv, t, r) = self.expr_as(e, elem, elem_repr)?;
+                    let (rv, t, r) = self.elem_as(e, elem, elem_repr)?;
                     let v = self.materialise(rv, t, r);
                     let slot = self.slot_temp(elem.clone(), elem_repr, &recv);
                     let call =
@@ -3924,7 +4037,7 @@ impl<'a> Builder<'a> {
                         Operand::Const(Const::Str(i))
                     }
                 };
-                let kind = crate::builtins::elem_kind(elem, false);
+                let kind = crate::builtins::elem_kind(elem, elem_repr == Repr::Int);
                 let rv = self.rt_call(
                     "ts_array_join",
                     vec![recv, sep, Operand::Const(Const::Int(kind as i64))],
@@ -3956,7 +4069,7 @@ impl<'a> Builder<'a> {
             "indexOf" | "lastIndexOf" | "includes" => {
                 // A linear scan, inlined: the comparison depends on the element
                 // type, which a generic runtime helper would have to branch on.
-                let args = self.args_as(c, &[elem.clone()], &[elem_repr])?;
+                let args = self.elem_args(c, elem, elem_repr)?;
                 let Some(needle) = args.first().cloned() else {
                     return err(self.file, span, format!("`{prop}` needs a value"));
                 };
@@ -4057,7 +4170,7 @@ impl<'a> Builder<'a> {
                     }
                     None => Operand::Const(Const::Undef),
                 };
-                let kind = crate::builtins::elem_kind(elem, false);
+                let kind = crate::builtins::elem_kind(elem, elem_repr == Repr::Int);
                 let rv = self.rt_call(
                     "ts_array_sort",
                     vec![recv.clone(), cmp, Operand::Const(Const::Int(kind as i64))],
@@ -4068,7 +4181,7 @@ impl<'a> Builder<'a> {
                 Ok((RValue::Use(recv), ty, repr))
             }
             "fill" => {
-                let args = self.args_as(c, &[elem.clone()], &[elem_repr])?;
+                let args = self.elem_args(c, elem, elem_repr)?;
                 let Some(v) = args.first().cloned() else {
                     return err(self.file, span, "`fill` needs a value");
                 };
@@ -4285,6 +4398,7 @@ impl<'a> Builder<'a> {
                 } else {
                     "ts_map_values"
                 };
+                self.runtime_array(&kty, prop, span)?;
                 let arr = self.into_temp(
                     self.rt_call_args(helper, vec![recv]),
                     Ty::Array(Box::new(kty)),
@@ -4349,6 +4463,9 @@ impl<'a> Builder<'a> {
         let cb = self.materialise(frv, fty, fr);
 
         let elem_ty = if elem.is_num() { Ty::Num } else { elem.clone() };
+        let elem_repr = self.elem_r(&elem_ty);
+        let out_elem = ty.inner().clone().into_elem().unwrap_or(Ty::Num);
+        let out_repr = self.elem_r(&out_elem);
         let Some(base) = recv.local() else {
             return err(self.file, span, format!("`Array.{prop}` on this expression is not supported yet"));
         };
@@ -4359,13 +4476,7 @@ impl<'a> Builder<'a> {
             "map" | "filter" => {
                 let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
                 let cap = if prop == "map" { len } else { Operand::Const(Const::Int(0)) };
-                let (size, _) = ty
-                    .inner()
-                    .clone()
-                    .into_elem()
-                    .unwrap_or(Ty::Num)
-                    .layout(Repr::F64);
-                let out_elem = ty.inner().clone().into_elem().unwrap_or(Ty::Num);
+                let (size, _) = out_elem.layout(out_repr);
                 let rv = self.rt_call(
                     "ts_array_new",
                     vec![
@@ -4433,7 +4544,8 @@ impl<'a> Builder<'a> {
             base,
             index: Box::new(Operand::Copy(Place::Local(idx))),
         });
-        let item = self.into_temp(load, elem_ty.clone(), Repr::F64);
+        let item = self.into_temp(load, elem_ty.clone(), elem_repr);
+        let arg_item = self.coerce(item.clone(), elem_ty.clone(), elem_repr, Repr::F64);
         let index_arg = self.coerce(
             Operand::Copy(Place::Local(idx)),
             Ty::Num,
@@ -4442,8 +4554,8 @@ impl<'a> Builder<'a> {
         );
 
         let call_args = match prop {
-            "reduce" => vec![Operand::Copy(Place::Local(out)), item.clone()],
-            _ => vec![item.clone(), index_arg],
+            "reduce" => vec![Operand::Copy(Place::Local(out)), arg_item.clone()],
+            _ => vec![arg_item.clone(), index_arg],
         };
         let cb_ret = match prop {
             "map" => ty.inner().clone().into_elem().unwrap_or(Ty::Num),
@@ -4457,7 +4569,8 @@ impl<'a> Builder<'a> {
 
         match prop {
             "map" => {
-                let v = self.materialise(rv, cb_ret, Repr::F64);
+                let (conv, ct, cr) = self.convert(rv, cb_ret, Repr::F64, &out_elem, out_repr);
+                let v = self.materialise(conv, ct, cr);
                 self.emit(StmtKind::Assign(
                     Place::Index {
                         base: out,
@@ -4485,14 +4598,14 @@ impl<'a> Builder<'a> {
                     "filter" => {
                         let slot = self.slot_temp(
                             elem_ty.clone(),
-                            Repr::F64,
+                            elem_repr,
                             &Operand::Copy(Place::Local(out)),
                         );
                         let call = self.rt_call(
                             "ts_array_push_slot",
                             vec![Operand::Copy(Place::Local(out))],
                             elem_ty.clone(),
-                            Repr::F64,
+                            elem_repr,
                         );
                         self.emit(StmtKind::Assign(Place::Local(slot), call));
                         self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(item)));
@@ -4510,7 +4623,7 @@ impl<'a> Builder<'a> {
                         let (widened, _, _) = self.convert(
                             RValue::Use(item.clone()),
                             elem_ty.clone(),
-                            Repr::F64,
+                            elem_repr,
                             &ty,
                             repr,
                         );
@@ -4570,8 +4683,16 @@ impl<'a> Builder<'a> {
         let o = self.materialise(rv, at.clone(), ar);
         if let Ty::Map(k, v) = at.inner() {
             let rv = match prop {
-                "keys" => self.rt_call("ts_map_keys", vec![o], ty.clone(), repr),
-                "values" => self.rt_call("ts_map_values", vec![o], ty.clone(), repr),
+                "keys" | "values" => {
+                    let e = match ty.inner() {
+                        Ty::Iter(e) | Ty::Array(e) => (**e).clone(),
+                        _ => Ty::Void,
+                    };
+                    self.runtime_array(&e, prop, c.span)?;
+                    let helper =
+                        if prop == "keys" { "ts_map_keys" } else { "ts_map_values" };
+                    self.rt_call(helper, vec![o], ty.clone(), repr)
+                }
                 "entries" => {
                     let (k, v) = ((**k).clone(), (**v).clone());
                     self.map_entries(o, &k, &v, c.span)?
@@ -4791,6 +4912,7 @@ impl<'a> Builder<'a> {
         let Some(src_elem) = sty.inner().clone().into_elem() else {
             return err(self.file, span, "fusing needs an array");
         };
+        let src_repr = self.elem_r(&src_elem);
 
         // Callbacks are evaluated once, before the loop, in source order.
         let mut cbs: Vec<Operand> = Vec::new();
@@ -4811,7 +4933,7 @@ impl<'a> Builder<'a> {
         match &sink {
             Sink::Collect => {
                 let out_elem = ty.inner().clone().into_elem().unwrap_or(Ty::Num);
-                let (size, _) = out_elem.layout(Repr::F64);
+                let (size, _) = out_elem.layout(self.elem_r(&out_elem));
                 let rv = self.rt_call(
                     "ts_array_new",
                     vec![
@@ -4882,9 +5004,10 @@ impl<'a> Builder<'a> {
                 index: Box::new(Operand::Copy(Place::Local(idx))),
             }),
             src_elem.clone(),
-            Repr::F64,
+            src_repr,
         );
         let mut vty = if src_elem.is_num() { Ty::Num } else { src_elem };
+        let mut vr = src_repr;
 
         for (k, a) in adapters.iter().enumerate() {
             let at = match k {
@@ -4908,21 +5031,23 @@ impl<'a> Builder<'a> {
                 }
             };
             let at = self.coerce(at, Ty::Num, Repr::Int, Repr::F64);
+            let arg = self.coerce(val.clone(), vty.clone(), vr, Repr::F64);
             match a {
                 Adapter::Map { out: o, .. } => {
                     let rv = self.indirect_call(
                         Callee::Closure(cbs[k].clone()),
-                        vec![val.clone(), at],
+                        vec![arg, at],
                         o.clone(),
                         Repr::F64,
                     );
                     val = self.materialise(rv, o.clone(), Repr::F64);
                     vty = o.clone();
+                    vr = Repr::F64;
                 }
                 Adapter::Filter { .. } => {
                     let rv = self.indirect_call(
                         Callee::Closure(cbs[k].clone()),
-                        vec![val.clone(), at],
+                        vec![arg, at],
                         Ty::Bool,
                         Repr::Int,
                     );
@@ -4936,20 +5061,24 @@ impl<'a> Builder<'a> {
 
         match (&sink, sink_cb) {
             (Sink::Collect, _) => {
-                let slot = self.slot_temp(vty.clone(), Repr::F64, &Operand::Copy(Place::Local(out)));
+                let er = self.elem_r(&vty);
+                let (conv, ct, cr) = self.convert(RValue::Use(val), vty.clone(), vr, &vty, er);
+                let v = self.materialise(conv, ct, cr);
+                let slot = self.slot_temp(vty.clone(), er, &Operand::Copy(Place::Local(out)));
                 let call = self.rt_call(
                     "ts_array_push_slot",
                     vec![Operand::Copy(Place::Local(out))],
                     vty.clone(),
-                    Repr::F64,
+                    er,
                 );
                 self.emit(StmtKind::Assign(Place::Local(slot), call));
-                self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(val)));
+                self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
             }
             (Sink::Reduce { .. }, Some(cb)) => {
+                let arg = self.coerce(val, vty.clone(), vr, Repr::F64);
                 let rv = self.indirect_call(
                     Callee::Closure(cb),
-                    vec![Operand::Copy(Place::Local(out)), val],
+                    vec![Operand::Copy(Place::Local(out)), arg],
                     ty.clone(),
                     repr,
                 );
@@ -4968,8 +5097,9 @@ impl<'a> Builder<'a> {
                     ),
                 ));
                 let cur = self.coerce(cur, Ty::Num, Repr::Int, Repr::F64);
+                let arg = self.coerce(val, vty.clone(), vr, Repr::F64);
                 let rv =
-                    self.indirect_call(Callee::Closure(cb), vec![val, cur], Ty::Void, Repr::Int);
+                    self.indirect_call(Callee::Closure(cb), vec![arg, cur], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(rv));
             }
             _ => return err(self.file, span, "this fused chain is not supported yet"),
@@ -5652,10 +5782,11 @@ impl<'a> Builder<'a> {
                 // going outside traps. Under noUncheckedIndexedAccess it is
                 // `T | undefined` and going outside yields undefined, which
                 // means the read itself is a branch.
+                let er = self.elem_r(&elem_ty);
                 if !ty.is_opt() || self.a.unchecked.contains(&node) {
                     self.bounds_check(o.clone(), idx.clone(), node);
                     let load = RValue::Load(Place::Index { base: l, index: Box::new(idx) });
-                    return Ok(self.convert(load, elem_ty, Repr::F64, &ty, repr));
+                    return Ok(self.convert(load, elem_ty, er, &ty, repr));
                 }
 
                 let out = self.temp(ty.clone(), repr);
@@ -5679,7 +5810,7 @@ impl<'a> Builder<'a> {
 
                 self.start(have);
                 let load = RValue::Load(Place::Index { base: l, index: Box::new(idx) });
-                let (widened, _, _) = self.convert(load, elem_ty, Repr::F64, &ty, repr);
+                let (widened, _, _) = self.convert(load, elem_ty, er, &ty, repr);
                 self.emit(StmtKind::Assign(Place::Local(out), widened));
                 self.terminate(Term::Goto(join));
 
@@ -5848,6 +5979,19 @@ impl<'a> Builder<'a> {
         if cname == "Map" || cname == "Set" {
             let node = n.node_id();
             let ty = self.node_ty(node);
+            // An initialiser argument was accepted and then dropped, so
+            // `new Set([1, 2])` built an empty set and every later question
+            // about it answered as if the program had never written it.
+            if !n.arguments.is_empty() {
+                return err(
+                    self.file,
+                    n.span,
+                    format!(
+                        "`new {cname}` with an initial collection is not supported yet in the \
+                         MIR builder; build it empty and add the entries"
+                    ),
+                );
+            }
             // The runtime keeps string keys and numeric keys apart, because
             // hashing and comparing them are different operations.
             let key_is_string = matches!(
@@ -6345,7 +6489,7 @@ impl<'a> Builder<'a> {
         let Ty::Array(elem) = ty.inner().clone() else {
             return err(self.file, a.span, "an array literal of this type is not supported yet in the MIR builder");
         };
-        let elem_repr = Repr::F64;
+        let elem_repr = self.elem_r(&elem);
         // A literal with no spread is built in one go, which is the common case
         // and lets the elements be stored straight into the payload.
         if !a.elements.iter().any(|e| matches!(e, ArrayExpressionElement::SpreadElement(_))) {
@@ -6357,7 +6501,7 @@ impl<'a> Builder<'a> {
                         "holes in array literals are not supported yet in the MIR builder",
                     );
                 };
-                let (rv, t, r) = self.expr_as(e, &elem, elem_repr)?;
+                let (rv, t, r) = self.elem_as(e, &elem, elem_repr)?;
                 let o = self.materialise(rv, t, r);
                 items.push(o);
             }
@@ -6398,6 +6542,7 @@ impl<'a> Builder<'a> {
                     } else if matches!(st.inner(), Ty::Array(_)) {
                         src
                     } else if matches!(st.inner(), Ty::Iter(_)) {
+                        self.runtime_array(&elem, "spreading", sp.span)?;
                         let arr = self.rt_call(
                             "ts_iter_rest",
                             vec![src],
@@ -6414,6 +6559,7 @@ impl<'a> Builder<'a> {
                         } else {
                             "ts_map_values"
                         };
+                        self.runtime_array(&elem, "spreading", sp.span)?;
                         let arr = self.rt_call(
                             helper,
                             vec![src],
@@ -6436,7 +6582,7 @@ impl<'a> Builder<'a> {
                             "holes in array literals are not supported yet in the MIR builder",
                         );
                     };
-                    let (rv, t, r) = self.expr_as(e, &elem, elem_repr)?;
+                    let (rv, t, r) = self.elem_as(e, &elem, elem_repr)?;
                     let v = self.materialise(rv, t, r);
                     let slot = self.slot_temp(
                         (*elem).clone(),
@@ -6625,8 +6771,7 @@ impl<'a> Builder<'a> {
                 match ot.inner() {
                     Ty::Array(elem) => {
                         let e = (**elem).clone();
-                        let repr = Repr::F64;
-                        let _ = &e;
+                        let repr = self.elem_r(&e);
                         let idx = self.to_int(idx);
                         self.ensure_capacity(o.clone(), idx.clone());
                         Ok((
@@ -6683,7 +6828,11 @@ impl<'a> Builder<'a> {
         }
         let (place, ty, repr) = self.target_place(&a.left)?;
 
+        let elem_store = matches!(place, Place::Index { .. });
         let rv = match a.operator {
+            AssignmentOperator::Assign if elem_store => {
+                self.elem_as(&a.right, &ty, repr)?.0
+            }
             AssignmentOperator::Assign => self.expr_as(&a.right, &ty, repr)?.0,
             // The target is read once, and the right hand side is evaluated
             // only on the branch that stores, so `a[f()] ??= g()` calls `f`
@@ -6734,6 +6883,8 @@ impl<'a> Builder<'a> {
                 let old = self.into_temp(RValue::Load(place.clone()), ty.clone(), repr);
                 let (rrv, rt, rr) = if bin == BinOp::Concat {
                     self.expr(&a.right)?
+                } else if elem_store {
+                    self.elem_as(&a.right, &ty, repr)?
                 } else {
                     self.expr_as(&a.right, &ty, repr)?
                 };
