@@ -145,6 +145,51 @@ fn through_borrows(body: &Body, reads: Vec<LocalId>) -> Vec<LocalId> {
     out
 }
 
+/// The local a statement takes ownership of rather than borrowing.
+///
+/// Perceus's rule, and the reason most counting disappears: a read that
+/// nothing wants afterwards is the last one, so the value is handed over
+/// instead of shared. The increment the copy would have needed cancels against
+/// the release its death would have emitted, and neither is written.
+///
+/// Only a bare `x = y` qualifies. Anything computed from `y` reads it through
+/// an rvalue that may read it more than once, and one value is one release.
+fn last_read_move(body: &Body, k: &StmtKind, live: &HashSet<LocalId>) -> Option<LocalId> {
+    let StmtKind::Assign(place, RValue::Use(Operand::Copy(Place::Local(src)))) = k else {
+        return None;
+    };
+    let src = *src;
+    if !counted(body, src) || live.contains(&src) {
+        return None;
+    }
+    // Moving an interior pointer would leave nothing naming the container it
+    // points into, and the container has to outlive every load through it.
+    if body.locals[src as usize].borrows.is_some() {
+        return None;
+    }
+    // Whatever this stores into has to keep the value. A reference handed to
+    // something that does not hold it belongs to nobody and never comes back.
+    match place {
+        Place::Local(w) => {
+            if *w == src || !counted(body, *w) {
+                return None;
+            }
+        }
+        Place::Field { base, .. } | Place::Cell(base) => {
+            if *base == src {
+                return None;
+            }
+        }
+        Place::Index { base, index } => {
+            if *base == src || index.local() == Some(src) {
+                return None;
+            }
+        }
+        Place::Global(_) => {}
+    }
+    Some(src)
+}
+
 /// Locals read by a statement, and the local it writes.
 fn statement_effects(k: &StmtKind) -> (Vec<LocalId>, Option<LocalId>) {
     let mut reads = Vec::new();
@@ -608,6 +653,15 @@ fn rewrite_block(
 
     for st in stmts.into_iter().rev() {
         let span = st.span;
+        let mut st = st;
+        // Rule 0: hand the value over where this is its last read, so the pair
+        // rules 1 and 3 would have emitted around it is never written at all.
+        let moved = last_read_move(body, &st.kind, &live);
+        if let Some(src) = moved {
+            if let StmtKind::Assign(_, RValue::Use(o)) = &mut st.kind {
+                *o = Operand::Move(Place::Local(src));
+            }
+        }
         let (reads, writes) = statement_effects(&st.kind);
         let reads = through_borrows(body, reads);
 
@@ -624,6 +678,7 @@ fn rewrite_block(
             if counted(body, l)
                 && !live.contains(&l)
                 && Some(l) != writes
+                && Some(l) != moved
                 && released.insert(l)
             {
                 after.push(Stmt::new(StmtKind::Drop(Operand::Copy(Place::Local(l))), span));
