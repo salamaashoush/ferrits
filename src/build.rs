@@ -86,6 +86,10 @@ pub struct Builder<'a> {
     /// Block currently being appended to.
     cur: BlockId,
     vars: HashMap<SymbolId, LocalId>,
+    /// Arrays a store in the loop being lowered may index without checking
+    /// whether it grows them, because the loop was split on a test that says
+    /// they are already long enough. See `for_stmt`.
+    no_grow: std::collections::HashSet<SymbolId>,
     loops: Vec<LoopTargets>,
     labels: HashMap<String, LoopTargets>,
     pending_label: Option<String>,
@@ -144,6 +148,7 @@ impl<'a> Builder<'a> {
             body: Body::new(String::new(), (Ty::Void, Repr::Int)),
             cur: 0,
             vars: HashMap::new(),
+            no_grow: std::collections::HashSet::new(),
             loops: Vec::new(),
             labels: HashMap::new(),
             pending_label: None,
@@ -1260,7 +1265,87 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// A `for` loop whose stores can be freed from growing their arrays is
+    /// emitted twice, once behind a length test and once as it always was.
+    ///
+    /// `a[i] = v` calls `ts_array_ensure` on every turn. The call is opaque and
+    /// it moves the payload, so LLVM reloads the length and the data pointer
+    /// after it and can hoist neither out of the loop. Where the index is the
+    /// loop's own variable, the store cannot grow an array that is already as
+    /// long as the loop's bound, and that is a question one test outside the
+    /// loop answers.
+    ///
+    /// Splitting rather than growing up front is what keeps this exact. Growing
+    /// `b` in the preheader would leave it longer than JavaScript would on any
+    /// path that breaks, throws, or never runs; the test does not touch it, and
+    /// the slow copy is the program as it was.
     fn for_stmt(&mut self, s: &'a ForStatement<'a>) -> R<()> {
+        let guard = self.a.loop_guards.get(&s.node_id()).cloned();
+        let Some(guard) = guard else { return self.for_loop(s, &[]) };
+        let Some(cond) = self.long_enough(&guard)? else { return self.for_loop(s, &[]) };
+
+        let fast = self.fresh();
+        let slow = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond, then: fast, else_: slow });
+
+        self.start(fast);
+        self.for_loop(s, &guard.guarded)?;
+        self.terminate(Term::Goto(join));
+
+        self.start(slow);
+        self.for_loop(s, &[])?;
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        Ok(())
+    }
+
+    /// `every guarded array is at least as long as the loop's bound`, or
+    /// `None` where one of them is not a local this frame can name.
+    fn long_enough(&mut self, guard: &crate::infer::LoopGuard) -> R<Option<Operand>> {
+        let Some(bound) = self.array_by_symbol(guard.bound) else { return Ok(None) };
+        let bound_len = self.into_temp(RValue::Len(bound), Ty::Num, Repr::Int);
+        let mut cond: Option<Operand> = None;
+        for g in &guard.guarded {
+            let Some(arr) = self.array_by_symbol(*g) else { return Ok(None) };
+            let len = self.into_temp(RValue::Len(arr), Ty::Num, Repr::Int);
+            let ok = self.into_temp(
+                RValue::Binary(BinOp::Ge, len, bound_len.clone()),
+                Ty::Bool,
+                Repr::Int,
+            );
+            cond = Some(match cond {
+                None => ok,
+                Some(prev) => {
+                    self.into_temp(RValue::Binary(BinOp::BitAnd, prev, ok), Ty::Bool, Repr::Int)
+                }
+            });
+        }
+        Ok(cond)
+    }
+
+    /// The value of an array-typed variable, named by its symbol rather than
+    /// by an expression, because the loop guard is not written in the program.
+    fn array_by_symbol(&mut self, sym: SymbolId) -> Option<Operand> {
+        if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
+            return Some(self.into_temp(RValue::Load(Place::Global(name)), ty, repr));
+        }
+        let l = *self.vars.get(&sym)?;
+        if self.body.locals[l as usize].boxed {
+            return None;
+        }
+        Some(Operand::Copy(Place::Local(l)))
+    }
+
+    fn for_loop(&mut self, s: &'a ForStatement<'a>, no_grow: &[SymbolId]) -> R<()> {
+        let saved = std::mem::replace(&mut self.no_grow, no_grow.iter().copied().collect());
+        let r = self.for_loop_inner(s);
+        self.no_grow = saved;
+        r
+    }
+
+    fn for_loop_inner(&mut self, s: &'a ForStatement<'a>) -> R<()> {
         let mut per_iter: Vec<LocalId> = Vec::new();
         match &s.init {
             Some(ForStatementInit::VariableDeclaration(d)) => {
@@ -7065,8 +7150,15 @@ impl<'a> Builder<'a> {
                         // moves the payload, so the call has to stay inside the
                         // loop and every element pointer has to be reloaded
                         // after it. Where `infer.rs` already proved the index
-                        // inside the array there is nothing to grow.
-                        if !self.a.unchecked.contains(&t.node_id()) {
+                        // inside the array, or the loop was split on a test
+                        // that says this array is long enough, there is nothing
+                        // to grow.
+                        let named = match &m.object {
+                            Expression::Identifier(id) => self.sym_of_ref(id),
+                            _ => None,
+                        };
+                        let guarded = named.is_some_and(|sy| self.no_grow.contains(&sy));
+                        if !guarded && !self.a.unchecked.contains(&t.node_id()) {
                             self.ensure_capacity(o.clone(), idx.clone());
                         }
                         Ok((

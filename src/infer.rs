@@ -189,6 +189,11 @@ pub struct Analysis {
     /// Per file, what each exported name names once types are gone, which is
     /// what a namespace member access resolves against.
     pub exports: Vec<HashMap<String, ExportVal>>,
+    /// For each `for` statement whose induction variable this pass bounded,
+    /// the arrays a length test outside the loop would let the stores inside
+    /// it stop growing. Keyed by the statement so the builder can split the
+    /// loop in two, one copy with the growth check and one without.
+    pub loop_guards: HashMap<NodeId, LoopGuard>,
     /// How a `number` living in an array's payload is held.
     ///
     /// `number[]` is one type, so a function taking one sees every array in
@@ -200,6 +205,18 @@ pub struct Analysis {
     /// compilation. One fractional array therefore slows every array, which is
     /// the price of never having to ask whether two of them agree.
     pub num_elem: Repr,
+}
+
+/// What a loop has to prove outside itself before the stores inside it can
+/// stop checking whether they grow an array.
+#[derive(Clone)]
+pub struct LoopGuard {
+    /// The array whose length bounds the loop, so `bound.length` is how far
+    /// the induction variable goes.
+    pub bound: SymbolId,
+    /// The other arrays a store in the body indexes at that variable. Each one
+    /// long enough is what the guard tests.
+    pub guarded: Vec<SymbolId>,
 }
 
 /// One `enum`. Every member's value is known at compile time, so a read of one
@@ -395,6 +412,8 @@ pub struct Infer<'a> {
 /// A loop whose induction variable is known to stay inside an array's bounds.
 #[derive(Clone)]
 struct LoopFact {
+    /// The arrays a length guard outside the loop would free from growing.
+    guarded: Vec<SymbolId>,
     iv: SymbolId,
     /// Array whose `.length` bounds the induction variable, if any.
     bound_array: Option<SymbolId>,
@@ -420,6 +439,15 @@ struct Effects {
     /// fact currently under test. A store through that exact pair is the one
     /// store that cannot resize.
     exempt: Option<(SymbolId, SymbolId)>,
+    /// Arrays a store in the body indexes at that induction variable. Such a
+    /// store cannot grow its array once the array is as long as the loop's
+    /// bound, which is a condition the loop can be split on.
+    at_iv: HashSet<SymbolId>,
+    /// Arrays the body may lengthen by some *other* means than a store at the
+    /// induction variable. A guard on the length only survives the loop if
+    /// nothing in here touches the array, and `resized` cannot answer that:
+    /// the very store the guard is for puts its array in `resized`.
+    resized_elsewhere: HashSet<SymbolId>,
 }
 
 impl Effects {
@@ -429,10 +457,12 @@ impl Effects {
         target: SymbolId,
         index: &Expression<'_>,
     ) -> bool {
-        let Some((iv, arr)) = self.exempt else { return false };
-        if target != arr {
-            return false;
-        }
+        let Some((_, arr)) = self.exempt else { return false };
+        target == arr && self.indexed_at_iv(inf, index)
+    }
+
+    fn indexed_at_iv(&self, inf: &Infer<'_>, index: &Expression<'_>) -> bool {
+        let Some((iv, _)) = self.exempt else { return false };
         let Expression::Identifier(id) = index else { return false };
         inf.sym_of(id) == Some(iv)
     }
@@ -5685,7 +5715,18 @@ impl<'a> Infer<'a> {
         {
             return None;
         }
-        Some(LoopFact { iv, bound_array: Some(arr), nonneg: true })
+        // A store at the induction variable into some *other* array cannot
+        // grow that array once it is as long as this loop's bound. The array
+        // has to be one nothing else in the body resizes, or the guard would
+        // stop holding partway through.
+        let mut guarded: Vec<SymbolId> = eff
+            .at_iv
+            .iter()
+            .copied()
+            .filter(|b| *b != arr && !eff.resized_elsewhere.contains(b) && !eff.assigned.contains(b))
+            .collect();
+        guarded.sort();
+        Some(LoopFact { guarded, iv, bound_array: Some(arr), nonneg: true })
     }
 
     fn collect_effects(&self, s: &'a Statement<'a>, eff: &mut Effects) {
@@ -5764,6 +5805,11 @@ impl<'a> Infer<'a> {
                         // length alone and the fact holds on the next turn too.
                         if let Expression::Identifier(id) = &m.object {
                             if let Some(s) = self.sym_of(id) {
+                                if eff.indexed_at_iv(self, &m.expression) {
+                                    eff.at_iv.insert(s);
+                                } else {
+                                    eff.resized_elsewhere.insert(s);
+                                }
                                 if !eff.bounded_store(self, s, &m.expression) {
                                     eff.resized.insert(s);
                                 }
@@ -5792,6 +5838,7 @@ impl<'a> Infer<'a> {
                         if let Expression::Identifier(id) = &m.object {
                             if let Some(s) = self.sym_of(id) {
                                 eff.resized.insert(s);
+                                eff.resized_elsewhere.insert(s);
                             }
                         }
                     }
@@ -5852,6 +5899,13 @@ impl<'a> Infer<'a> {
                 }
                 let pushed = fact.is_some();
                 if let Some(fact) = fact {
+                    if !fact.guarded.is_empty() {
+                        let bound = fact.bound_array.expect("a fact names its bound");
+                        self.a.loop_guards.insert(
+                            f.node_id(),
+                            LoopGuard { bound, guarded: fact.guarded.clone() },
+                        );
+                    }
                     self.loop_facts.push(fact);
                 }
                 self.bce_stmt(&f.body);
@@ -5941,6 +5995,17 @@ impl<'a> Infer<'a> {
             }
             Expression::UnaryExpression(u) => self.bce_expr(&u.argument),
             Expression::ParenthesizedExpression(p) => self.bce_expr(&p.expression),
+            // `a[i]!` and `a[i] as T` are the index read with a wrapper on it,
+            // and not walking through them left the read checked. That costs
+            // the loop a second exit, which is enough on its own to stop the
+            // vectoriser.
+            Expression::TSNonNullExpression(t) => self.bce_expr(&t.expression),
+            Expression::TSAsExpression(t) => self.bce_expr(&t.expression),
+            Expression::SequenceExpression(sq) => {
+                for x in &sq.expressions {
+                    self.bce_expr(x);
+                }
+            }
             Expression::StaticMemberExpression(m) => self.bce_expr(&m.object),
             Expression::CallExpression(c) => {
                 if let Expression::StaticMemberExpression(m) = &c.callee {
