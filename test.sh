@@ -30,6 +30,11 @@ with_timeout() {
 tmp=$(mktemp -d)
 fail=0
 
+# The runtime's C surface and the table the emitter writes `declare` lines from
+# describe the same ABI, and neither reads the other. So do the struct layouts.
+# A disagreement is IR that verifies and then miscompiles, so this runs first.
+if ! $BIN abi-check; then fail=1; fi
+
 check() { # <file> <mode-args...>
   local f=$1; shift
   if ! $BIN "$@" "$f" -o "$tmp/exe" 2>"$tmp/err"; then

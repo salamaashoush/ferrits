@@ -813,8 +813,8 @@ void ts_handler_pop(void) {
   handler_retire(h);
 }
 
-void *ts_handlers_get(void) { return ts_handlers; }
-void ts_handlers_set(void *h) { ts_handlers = h; }
+static void *ts_handlers_get(void) { return ts_handlers; }
+static void ts_handlers_set(void *h) { ts_handlers = h; }
 
 void *ts_current_exc(void) { return ts_exc; }
 
@@ -1270,7 +1270,10 @@ TsString *ts_str_char_at(TsString *s, double i) {
   return str_sub(s, byte_at(s, k), byte_at(s, k + 1));
 }
 
-TsString *ts_str_from_char_code(double c) {
+// `String.fromCharCode`, finished but not yet reachable: nothing in
+// `builtins.rs` exposes it, so no emitted call names it. Kept rather than
+// deleted because the code is complete and the missing half is one line.
+[[maybe_unused]] static TsString *ts_str_from_char_code(double c) {
   char *b = bump(2);
   b[0] = (char)(int)c;
   b[1] = 0;
@@ -1777,7 +1780,7 @@ TsArray *ts_map_values(TsMap *m) {
 }
 
 TsArray *ts_str_chars(TsString *s);
-TsArray *ts_str_units(TsString *s);
+static TsArray *ts_str_units(TsString *s);
 
 TsArray *ts_str_split(TsString *s, TsString *sep) {
   const char *d = ts_str_flatten(s);
@@ -2072,7 +2075,7 @@ static void settle(TsPromise *p, int32_t state, uint64_t v, void *err) {
 }
 
 void ts_promise_resolve(TsPromise *p, uint64_t v) { settle(p, 1, v, NULL); }
-void ts_promise_reject(TsPromise *p, void *err) { settle(p, 2, 0, err); }
+static void ts_promise_reject(TsPromise *p, void *err) { settle(p, 2, 0, err); }
 
 TsPromise *ts_promise_resolved(uint64_t v) {
   TsPromise *p = ts_promise_new();
@@ -2116,7 +2119,9 @@ TsPromise *ts_spawn(void (*entry)(void *), void *arg) {
   return t->promise;
 }
 
-TsPromise *ts_task_promise(void) { return cur_task ? cur_task->promise : NULL; }
+// The running task's promise. Nothing reaches it yet; it is what a
+// `Promise.withResolvers` or an unhandled-rejection hook would need.
+[[maybe_unused]] static TsPromise *ts_task_promise(void) { return cur_task ? cur_task->promise : NULL; }
 
 void ts_task_resolve(uint64_t v) {
   if (cur_task && cur_task->promise) ts_promise_resolve(cur_task->promise, v);

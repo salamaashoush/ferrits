@@ -18,6 +18,9 @@ impl Flag {
     pub const NORETURN: Flag = Flag(2);
     pub const RETURNS_TWICE: Flag = Flag(4);
     pub const COLD: Flag = Flag(8);
+    /// Provided by libc rather than by `runtime.c`, so the ABI check has
+    /// nothing of ours to compare it against.
+    pub const LIBC: Flag = Flag(16);
 
     pub fn has(self, f: Flag) -> bool {
         self.0 & f.0 != 0
@@ -87,7 +90,7 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_handler_pop", "void", &[], Flag::NOUNWIND),
     rt("ts_current_exc", "ptr", &[], Flag::NOUNWIND),
     rt("ts_throw", "void", &["ptr"], f(Flag::NORETURN, Flag::NOUNWIND)),
-    rt("_setjmp", "i32", &["ptr"], Flag::RETURNS_TWICE),
+    rt("_setjmp", "i32", &["ptr"], f(Flag::RETURNS_TWICE, Flag::LIBC)),
     rt("ts_str_slice", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
     rt("ts_str_substring", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
     rt("ts_str_index_of", "double", &["ptr", "ptr", "double"], Flag::NOUNWIND),
@@ -171,6 +174,130 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_log_int", "void", &["i64"], Flag::NOUNWIND),
     rt("ts_log_bool", "void", &["i32"], Flag::NOUNWIND),
 ];
+
+/// The two the C tests in `runtime/tests` link against. Neither is compiler
+/// surface, so neither belongs in the table, and neither can be `static`.
+const TEST_ONLY: &[&str] = &["ts_stats_live", "ts_str_flatten"];
+
+/// Checks this table against what the runtime actually compiles to.
+///
+/// The table is where the emitter's `declare` lines and the builder's call
+/// types both come from; the C is what runs. An arity or a slot that disagrees
+/// produces IR that verifies and then miscompiles, and until this existed
+/// nothing looked at both halves. Comparing against compiled IR rather than
+/// against a C header is deliberate: a header would be a third description of
+/// the same ABI, and three descriptions drift faster than two.
+pub fn check_abi(ir: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut defined: BTreeSet<String> = BTreeSet::new();
+
+    for line in ir.lines() {
+        let Some(rest) = line.strip_prefix("define ") else { continue };
+        let Some(at) = rest.find(" @") else { continue };
+        let head = &rest[..at];
+        // A `static` function is not surface, whatever it is called.
+        if head.split_whitespace().any(|t| t == "internal") {
+            continue;
+        }
+        let Some(ret) = head.split_whitespace().next_back() else { continue };
+        let after = &rest[at + 2..];
+        let Some(open) = after.find('(') else { continue };
+        let name = &after[..open];
+        if !name.starts_with("ts_") {
+            continue;
+        }
+        let Some(close) = matching_paren(after, open) else { continue };
+        let params: Vec<&str> = after[open + 1..close]
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|p| p.split_whitespace().next().unwrap_or(""))
+            .collect();
+
+        defined.insert(name.to_string());
+        let Some(want) = find(name) else {
+            if !TEST_ONLY.contains(&name) {
+                problems.push(format!(
+                    "{name} is exported by the runtime but not in the table; declare it or make it `static`"
+                ));
+            }
+            continue;
+        };
+        if want.ret != ret {
+            problems.push(format!("{name} returns {ret}, and the table says {}", want.ret));
+        }
+        if want.params != params.as_slice() {
+            problems.push(format!(
+                "{name} takes ({}), and the table says ({})",
+                params.join(", "),
+                want.params.join(", ")
+            ));
+        }
+    }
+
+    for r in RUNTIME {
+        if !r.flags.has(Flag::LIBC) && !defined.contains(r.name) {
+            problems.push(format!("{} is in the table but the runtime does not define it", r.name));
+        }
+    }
+    problems
+}
+
+/// The layouts the emitter writes into every module and the runtime declares
+/// in C. Both describe the same bytes and neither reads the other, so a field
+/// added on one side and not the other is silent memory corruption rather than
+/// a build failure. The pairs differ in name where the two halves call the
+/// same bytes different things.
+const SHARED_LAYOUTS: &[(&str, &str)] = &[
+    ("TsString", "TsString"),
+    ("TsArray", "TsArray"),
+    ("TsElemOps", "TsElemOps"),
+    ("TsClosure", "TsClosureRef"),
+];
+
+pub fn shared_layouts() -> usize {
+    SHARED_LAYOUTS.len()
+}
+
+pub fn check_layouts(runtime_ir: &str, prelude: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (ll, c) in SHARED_LAYOUTS {
+        let ours = layout_of(prelude, &format!("%{ll} = type "));
+        let theirs = layout_of(runtime_ir, &format!("%struct.{c} = type "));
+        match (ours, theirs) {
+            (None, _) => problems.push(format!("the emitter no longer declares %{ll}")),
+            (_, None) => problems.push(format!("the runtime no longer defines struct {c}")),
+            (Some(a), Some(b)) if a != b => {
+                problems.push(format!("%{ll} is {a} in the emitter and {b} in the runtime"));
+            }
+            _ => {}
+        }
+    }
+    problems
+}
+
+fn layout_of(text: &str, prefix: &str) -> Option<String> {
+    text.lines().find_map(|l| l.trim().strip_prefix(prefix)).map(|t| t.trim().to_string())
+}
+
+/// The index of the `)` closing the `(` at `open`.
+fn matching_paren(s: &str, open: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut depth = 0i32;
+    for (i, c) in b.iter().enumerate().skip(open) {
+        match c {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
 
 pub fn find(name: &str) -> Option<&'static Rt> {
     RUNTIME.iter().find(|r| r.name == name)

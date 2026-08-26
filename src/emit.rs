@@ -1811,7 +1811,9 @@ fn escape(bytes: &[u8]) -> String {
     s
 }
 
-const PRELUDE: &str = r#"
+/// The layouts every module carries. `rt::check_layouts` compares these
+/// against the C the runtime compiles to, because both describe the same bytes.
+pub const PRELUDE: &str = r#"
 %TsString = type { i32, i32, i64, ptr, ptr, ptr, i64 }
 %TsClosure = type { ptr, ptr, ptr }
 %TsArray = type { i32, i32, i64, i64, i64, ptr, ptr }

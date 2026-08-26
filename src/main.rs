@@ -24,6 +24,23 @@ enum Cmd {
     Emit,
 }
 
+/// What the runtime is held to. `-Wcast-align` and `-Wcast-qual` are the two
+/// that matter most here: the count living in the eight bytes before a pointer
+/// is the load-bearing pun in the whole layout, and both of them watch it.
+const C_WARNINGS: &[&str] = &[
+    "-Wall",
+    "-Wextra",
+    "-Wpedantic",
+    "-Wcast-align",
+    "-Wcast-qual",
+    "-Wdouble-promotion",
+    "-Wsign-conversion",
+    "-Wshadow",
+    "-Wstrict-prototypes",
+    "-Wvla",
+    "-Wformat=2",
+];
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -45,6 +62,7 @@ fn main() {
             args.remove(0);
             Cmd::Emit
         }
+        Some("abi-check") => return abi_check(),
         _ => Cmd::Build,
     };
 
@@ -286,22 +304,40 @@ fn dump_repr(a: &infer::Analysis, graph: &loader::Graph<'_>) {
     eprintln!("  bounds checks removed: {}", a.unchecked.len());
 }
 
-/// What the runtime is held to. `-Wcast-align` and `-Wcast-qual` are the two
-/// that matter most: the count living in the eight bytes before a pointer is
-/// the load-bearing pun in the whole layout, and both of them watch it.
-const C_WARNINGS: &[&str] = &[
-    "-Wall",
-    "-Wextra",
-    "-Wpedantic",
-    "-Wcast-align",
-    "-Wcast-qual",
-    "-Wdouble-promotion",
-    "-Wsign-conversion",
-    "-Wshadow",
-    "-Wstrict-prototypes",
-    "-Wvla",
-    "-Wformat=2",
-];
+/// Compiles the runtime and checks every helper it exports against the table
+/// the emitter writes its `declare` lines from. A signature that disagrees is
+/// IR that verifies and then miscompiles, so this is the one place both halves
+/// are looked at together.
+fn abi_check() {
+    let runtime = locate_runtime();
+    let out = Command::new(clang())
+        .args(["-std=c23", "-S", "-emit-llvm", "-O0", "-Wno-deprecated-declarations", "-o", "-"])
+        .arg(&runtime)
+        .output();
+    let out = match out {
+        Ok(o) if o.status.success() => o,
+        Ok(o) => fail(&format!(
+            "could not compile the runtime:\n{}",
+            String::from_utf8_lossy(&o.stderr)
+        )),
+        Err(e) => fail(&format!("could not run clang: {e}")),
+    };
+    let ir = String::from_utf8_lossy(&out.stdout);
+    let mut problems = rt::check_abi(&ir);
+    problems.extend(rt::check_layouts(&ir, emit::PRELUDE));
+    if problems.is_empty() {
+        eprintln!(
+            "runtime ABI: {} helpers and {} layouts agree with the table",
+            rt::RUNTIME.len(),
+            rt::shared_layouts()
+        );
+        return;
+    }
+    for p in &problems {
+        eprintln!("tsllvm: {p}");
+    }
+    std::process::exit(1);
+}
 
 fn clang() -> String {
     std::env::var("TSLLVM_CLANG").unwrap_or_else(|_| "clang".into())
@@ -341,6 +377,8 @@ USAGE
     tsllvm run   <file.ts> [args...]    compile and run, forwarding args
     tsllvm check <file.ts>              type check only, emit nothing
     tsllvm emit  <file.ts>              print LLVM IR to stdout
+    tsllvm abi-check                    check the runtime's C surface against
+                                        the table the emitter declares from
 
     tsllvm <file.ts>                    same as `build`
 
