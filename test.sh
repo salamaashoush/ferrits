@@ -77,9 +77,11 @@ for f in examples/timing/*.ts; do
   else echo "FAIL  $f"; diff "$tmp/native" "$tmp/js" | head -4; fail=1; fi
 done
 
-# Programs that are *expected* to differ under integer representation
-# selection: they exceed 2^53, where an i64 is exact and an f64 is not.
-# They must still reproduce the JS answer under --strict-f64.
+# Programs that are *expected* to differ, each with the reason written at the
+# top of the file. Most are integer representation selection above 2^53, where
+# an i64 is exact and an f64 is not, and those must still reproduce the JS
+# answer under --strict-f64. One is the dense array payload, which no flag
+# reconciles; it says so on its first line.
 for f in examples/divergent/*.ts; do
   $BIN "$f" -o "$tmp/exe" 2>/dev/null && "$tmp/exe" > "$tmp/native" 2>&1
   $ENGINE "$f" > "$tmp/js" 2>&1
@@ -87,6 +89,9 @@ for f in examples/divergent/*.ts; do
     echo "FAIL  $f (expected to diverge in default mode, but matched)"; fail=1
   else
     echo "ok    $f (diverges as documented)"
+  fi
+  if head -1 "$f" | grep -q '^// irreconcilable'; then
+    continue
   fi
   check "$f" --strict-f64
 done
