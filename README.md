@@ -6,10 +6,11 @@ types the program and picks machine representations, and LLVM does codegen.
 No VM, no JIT, no bytecode: the output is an ordinary Mach-O/ELF binary.
 
 ```
- foo.ts
-   |  oxc_parser + oxc_semantic     arena AST, scopes, symbol ids
+ app.ts and every file it imports
+   |  loader.rs                     resolve specifiers, parse each file,
+   |  oxc_parser + oxc_semantic     one node and symbol space, dependency order
    v
- AST + Scoping
+ the module graph
    |  infer.rs                      type check, representation fixpoint,
    |                                bounds-check removal, escape analysis
    v
@@ -78,6 +79,54 @@ compiler can prove the index in range, the type stays `T`, so the ordinary
 more precise than `tsc`, which flags that loop. `--unchecked-index` selects
 TypeScript's default typing instead, where `a[i]` is `T` and an out-of-range
 read traps; the vendored benchmarks are written for that mode.
+
+## Modules
+
+A program is as many files as its imports reach, and all of them are compiled
+into one MIR module. That is not a convenience: the escape analysis, the
+representation fixpoint and the devirtualisation each need to see every call
+site, so a second file has to be another set of statements rather than another
+object to link.
+
+What resolves: relative paths, `node_modules` including scoped packages and
+subpaths, a package's `exports`, `module` or `main`, and the `node:` builtins
+in `src/modules.rs`. A specifier written `./m.js` finds `./m.ts`, which is what
+`moduleResolution: nodenext` does. `export` in every form, including
+`export default`, `export { a as b } from`, and `export *`. `import * as m`
+resolves at compile time, so `m.parse(s)` is the direct call `parse(s)` is.
+`require("./m")` and `await import("./m")` are binding forms rather than loads,
+because the module they name is already linked; a computed argument to either
+is a compile error naming it. `import.meta.url`, `.filename` and `.dirname` are
+constants.
+
+Module bodies run in dependency order, depth first in the order the specifiers
+are written, which is the order a JavaScript engine uses and is observable
+through a side effect at the top level of a module. An import cycle has no such
+order, so it is a compile error naming the files in it.
+
+Two files may each declare a `parse` or a `Point`. They are two things, and
+each gets its own key; the first one to claim a name keeps it, so a program of
+one file emits exactly the IR it did before there was more than one.
+
+A `.d.ts` contributes types and nothing else. Importing a value from one is a
+compile error naming it, because there is no code behind the declaration to
+call, and laying out memory according to an assertion is how this segfaults on
+someone else's package.
+
+## Property order
+
+`for...in`, `Object.keys`, `Object.values` and `Object.entries` have to agree
+on an order, and JavaScript's is not the order a static layout wants. An
+object's properties enumerate integer-like keys first and ascending, then the
+rest in the order they were written, while a layout sorts them so that
+`{x, y}` and `{y, x}` share one set of field offsets. Both orders are kept: the
+layout decides where a field lives and the written order decides what these
+four answer.
+
+One layout can only carry one such order, so two spellings of the same
+properties, or an optional property that may never have been assigned, leave a
+question with two right answers. Each is a compile error naming the property
+rather than a plausible wrong list.
 
 ## What the types buy
 
@@ -177,6 +226,9 @@ all 17 produce byte-identical output to node, floating point included.
 - No temporal dead zone.
 - `+` will not coerce a number to a string unless one side is already a string,
   which is stricter than `tsc`.
+- `delete` removes nothing, because every property here has a fixed offset. It
+  is a compile error rather than a store of `undefined`, which would leave the
+  property in `Object.keys` where JavaScript had dropped it.
 
 ## Where the wall is
 
@@ -187,8 +239,9 @@ general case impossible rather than merely hard.
 **1. The types are erased and unsound by design.** `as`, `any`, non-null `!`,
 and every `.d.ts` in `node_modules` are unchecked assertions. A compiler that
 lays out memory according to a `.d.ts` will segfault the first time the
-declaration lies. That is why this compiler rejects `any` outright rather than
-boxing it: boxing `any` means every value carries a tag, every field access
+declaration lies, which is why importing a value from one is an error here
+rather than a call into whatever the declaration claimed. That is also why this
+compiler rejects `any` outright rather than boxing it: boxing `any` means every value carries a tag, every field access
 becomes a dynamic lookup, and you have rebuilt an interpreter.
 
 **2. Structural typing has no canonical layout.** `{ x: number, y: number }` and
@@ -265,6 +318,7 @@ size of that subset is set by how much runtime you are willing to ship.
 
 ```
 src/ty.rs      Ty (the TypeScript type) and Repr (i64 or double)
+src/loader.rs  module resolution, parsing, one id space, dependency order
 src/infer.rs   type check, representation fixpoint, BCE, escape analysis
 src/mir.rs     the mid-level representation
 src/build.rs   AST to MIR; the only place that knows about syntax

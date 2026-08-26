@@ -24,13 +24,14 @@ use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, LogicalOperator, 
 use oxc_syntax::symbol::SymbolId;
 
 use crate::infer::{Analysis, Error, FnSig};
+use crate::loader::{Dep, FileId, Graph};
 use crate::mir::*;
 use crate::ty::{Repr, Ty};
 
 type R<T> = Result<T, Error>;
 
-fn err<T>(span: Span, msg: impl Into<String>) -> R<T> {
-    Err(Error { span, msg: msg.into() })
+fn err<T>(file: FileId, span: Span, msg: impl Into<String>) -> R<T> {
+    Err(Error { file, span, msg: msg.into() })
 }
 
 /// What a lambda's body is written as.
@@ -77,7 +78,10 @@ struct LoopTargets {
 
 pub struct Builder<'a> {
     a: &'a Analysis,
-    sem: &'a Semantic<'a>,
+    graph: &'a Graph<'a>,
+    /// The file whose statements are being lowered. Symbol resolution and the
+    /// name-keyed scopes both read it.
+    file: FileId,
     body: Body,
     /// Block currently being appended to.
     cur: BlockId,
@@ -126,13 +130,17 @@ pub struct Builder<'a> {
     string_index: HashMap<String, u32>,
     /// Runtime helpers this module calls, so only those are declared.
     pub used_rt: std::collections::BTreeSet<&'static str>,
+    taken_globals: std::collections::HashSet<String>,
+    /// Globals a static field lives in, named by the class that declared it.
+    static_globals: std::collections::BTreeMap<String, &'static str>,
 }
 
 impl<'a> Builder<'a> {
-    pub fn new(a: &'a Analysis, sem: &'a Semantic<'a>) -> Builder<'a> {
+    pub fn new(a: &'a Analysis, graph: &'a Graph<'a>) -> Builder<'a> {
         Builder {
             a,
-            sem,
+            graph,
+            file: 0,
             body: Body::new(String::new(), (Ty::Void, Repr::Int)),
             cur: 0,
             vars: HashMap::new(),
@@ -157,6 +165,8 @@ impl<'a> Builder<'a> {
             extra: Vec::new(),
             param_cells: Vec::new(),
             param_patterns: Vec::new(),
+            taken_globals: std::collections::HashSet::new(),
+            static_globals: std::collections::BTreeMap::new(),
         }
     }
 
@@ -255,8 +265,113 @@ impl<'a> Builder<'a> {
         self.a.repr.get(&id).copied().unwrap_or(Repr::Int)
     }
 
+    fn sem(&self) -> &'a Semantic<'a> {
+        &self.graph.units[self.file as usize].semantic
+    }
+
+    fn global_sym(&self, s: SymbolId) -> SymbolId {
+        SymbolId::from_usize(s.index() + self.graph.unit(self.file).sym_base)
+    }
+
     fn sym_of(&self, id: &BindingIdentifier) -> Option<SymbolId> {
-        id.symbol_id.get()
+        Some(self.global_sym(id.symbol_id.get()?))
+    }
+
+    /// The binding a reference names, with an imported one resolved to the
+    /// binding it was exported from.
+    fn sym_of_ref(&self, id: &IdentifierReference) -> Option<SymbolId> {
+        let s = self.sem().scoping().get_reference(id.reference_id()).symbol_id()?;
+        let g = self.global_sym(s);
+        Some(self.a.alias.get(&g).copied().unwrap_or(g))
+    }
+
+    fn fn_key(&self, name: &str) -> Option<&String> {
+        self.a.fn_scope[self.file as usize].get(name)
+    }
+
+    fn fn_sig(&self, name: &str) -> Option<&FnSig> {
+        self.a.fns.get(self.fn_key(name)?)
+    }
+
+    fn class_key(&self, name: &str) -> Option<&String> {
+        self.a.class_scope[self.file as usize].get(name)
+    }
+
+    /// The enum an expression names.
+    fn enum_value(&self, e: &Expression<'_>) -> Option<String> {
+        let Expression::Identifier(id) = e else { return None };
+        if self.sym_of_ref(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) {
+            return None;
+        }
+        self.a.enum_scope[self.file as usize].get(id.name.as_str()).cloned()
+    }
+
+    /// A member's value as a constant, which is all an enum ever becomes.
+    fn enum_const(&mut self, val: &crate::infer::EnumVal) -> (RValue, Ty, Repr) {
+        match val {
+            crate::infer::EnumVal::Num(x) => {
+                if crate::infer::is_integral(*x) {
+                    (
+                        RValue::Use(Operand::Const(Const::Int(*x as i64))),
+                        Ty::Num,
+                        Repr::Int,
+                    )
+                } else {
+                    (
+                        RValue::Use(Operand::Const(Const::F64(x.to_bits()))),
+                        Ty::Num,
+                        Repr::F64,
+                    )
+                }
+            }
+            crate::infer::EnumVal::Str(t) => {
+                let i = self.intern(t);
+                (RValue::Use(Operand::Const(Const::Str(i))), Ty::Str, Repr::F64)
+            }
+        }
+    }
+
+    /// The class an expression names, when it is the class itself rather than
+    /// an instance of one.
+    fn class_value(&self, e: &Expression<'_>) -> Option<String> {
+        let Expression::Identifier(id) = e else { return None };
+        if self.sym_of_ref(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) {
+            return None;
+        }
+        self.class_key(id.name.as_str()).cloned()
+    }
+
+    fn module_binding(&self, d: &VariableDeclarator<'_>) -> bool {
+        d.init
+            .as_ref()
+            .and_then(crate::loader::module_specifier)
+            .is_some_and(|s| self.graph.unit(self.file).dep(s).is_some())
+    }
+
+    /// The files with code in them, in the order their bodies run. A `.d.ts`
+    /// has no code, only signatures, so nothing here visits one.
+    fn code_files(&self) -> Vec<FileId> {
+        self.graph
+            .order
+            .iter()
+            .copied()
+            .filter(|f| !self.graph.unit(*f).declaration)
+            .collect()
+    }
+
+    /// Runs over every file with code in it, in dependency order, with `file`
+    /// set.
+    fn each_file<T>(
+        &mut self,
+        mut pass: impl FnMut(&mut Self, &'a [Statement<'a>]) -> R<Vec<T>>,
+    ) -> R<Vec<T>> {
+        let mut out = Vec::new();
+        for f in self.code_files() {
+            self.file = f;
+            let body = &self.graph.unit(f).program.body;
+            out.extend(pass(self, body)?);
+        }
+        Ok(out)
     }
 
     /// Assign an rvalue into a fresh temporary and return it as an operand.
@@ -277,20 +392,76 @@ impl<'a> Builder<'a> {
     /// A top-level binding that no function reads can live in main's frame,
     /// where it stays in a register. One that a function does read has to be a
     /// module global, because the function has no other way to reach it.
-    pub fn declare_globals(&mut self, program: &'a Program<'a>) {
-        for stmt in &program.body {
-            let Statement::VariableDeclaration(decl) = stmt else { continue };
-            for d in &decl.declarations {
-                let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
-                let Some(sym) = self.sym_of(id) else { continue };
-                if !self.a.captured.contains(&sym) {
-                    continue;
+    pub fn declare_globals(&mut self) {
+        for f in self.code_files() {
+            self.file = f;
+            let body = &self.graph.unit(f).program.body;
+            for stmt in crate::loader::top_level(body) {
+                let Some(Statement::VariableDeclaration(decl)) = stmt.as_stmt() else { continue };
+                for d in &decl.declarations {
+                    let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
+                    let Some(sym) = self.sym_of(id) else { continue };
+                    if !self.a.captured.contains(&sym) || self.globals.contains_key(&sym) {
+                        continue;
+                    }
+                    let ty = self.var_ty(sym);
+                    let repr = self.var_repr(sym);
+                    let name = self.unique_global(id.name.as_str());
+                    self.globals.insert(sym, (name, ty, repr));
                 }
-                let ty = self.var_ty(sym);
-                let repr = self.var_repr(sym);
-                let name = format!("g.{}", sanitise(id.name.as_str()));
-                self.globals.insert(sym, (name, ty, repr));
             }
+        }
+    }
+
+    /// A static field's initialiser runs where the class declaration sits,
+    /// which is when JavaScript evaluates the class body.
+    fn static_inits(&mut self, class: &'a Class<'a>) -> R<()> {
+        let Some(id) = &class.id else { return Ok(()) };
+        let Some(cname) = self.class_key(id.name.as_str()).cloned() else { return Ok(()) };
+        for el in &class.body.body {
+            let ClassElement::PropertyDefinition(p) = el else { continue };
+            if !p.r#static {
+                continue;
+            }
+            let Some(name) = crate::infer::field_name(&p.key) else { continue };
+            let Some((owner, f)) = self.a.static_field(&cname, &name) else { continue };
+            let g = Analysis::static_global(&owner, &name);
+            let rv = match &p.value {
+                Some(e) => self.expr_as(e, &f.ty, f.repr)?.0,
+                None => RValue::Use(zero_of(&f.ty, f.repr)),
+            };
+            self.emit(StmtKind::Assign(Place::Global(g), rv));
+        }
+        Ok(())
+    }
+
+    /// Every static field, as a module global. A static is one variable the
+    /// class owns, so a subclass reading it reads the same one.
+    pub fn declare_statics(&mut self) {
+        for name in &self.a.class_order {
+            let Some(ci) = self.a.classes.get(name) else { continue };
+            for f in &ci.statics {
+                let g = Analysis::static_global(name, &f.name);
+                self.static_globals.insert(g.clone(), f.ty.ll_repr(f.repr));
+            }
+        }
+    }
+
+    /// Two files may each have a top-level `count`, and they are two
+    /// variables. The first keeps the plain name so a program of one file
+    /// names its globals exactly as it always did.
+    fn unique_global(&mut self, name: &str) -> String {
+        let base = format!("g.{}", sanitise(name));
+        if self.taken_globals.insert(base.clone()) {
+            return base;
+        }
+        let mut n = 2;
+        loop {
+            let k = format!("{base}.{n}");
+            if self.taken_globals.insert(k.clone()) {
+                return k;
+            }
+            n += 1;
         }
     }
 
@@ -301,30 +472,49 @@ impl<'a> Builder<'a> {
             .values()
             .map(|(n, t, r)| (n.clone(), t.ll_repr(*r)))
             .collect();
+        out.extend(self.static_globals.iter().map(|(n, t)| (n.clone(), *t)));
         out.sort();
+        out.dedup();
         out
     }
 
-    pub fn build_main(&mut self, program: &'a Program<'a>) -> R<Body> {
+    /// Every module's top level, in dependency order, as one body. A module
+    /// that another one imports has to have run before the statement that
+    /// reads what it produced, and that order is the only thing that makes a
+    /// top-level binding readable across the boundary without a global.
+    pub fn build_main(&mut self) -> R<Body> {
         self.body = Body::new("main".into(), (Ty::Void, Repr::Int));
         self.body.is_entry = true;
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
-        for stmt in &program.body {
-            // Declarations are emitted as their own bodies elsewhere.
-            if matches!(
-                stmt,
-                Statement::FunctionDeclaration(_)
-                    | Statement::ClassDeclaration(_)
-                    | Statement::ImportDeclaration(_)
-                    | Statement::TSTypeAliasDeclaration(_)
-                    | Statement::TSInterfaceDeclaration(_)
-                    | Statement::TSEnumDeclaration(_)
-            ) {
-                continue;
+        for f in self.code_files() {
+            self.file = f;
+            let body = &self.graph.unit(f).program.body;
+            for top in crate::loader::top_level(body) {
+                // A class body is evaluated where it is written, and what that
+                // runs is its static initialisers.
+                if let Some(class) = top.as_class() {
+                    self.static_inits(class)?;
+                    continue;
+                }
+                // Declarations are emitted as their own bodies elsewhere.
+                let Some(stmt) = top.as_stmt() else { continue };
+                if matches!(
+                    stmt,
+                    Statement::ImportDeclaration(_)
+                        | Statement::ExportNamedDeclaration(_)
+                        | Statement::ExportFromDeclaration(_)
+                        | Statement::ExportAllDeclaration(_)
+                        | Statement::ExportDefaultDeclaration(_)
+                        | Statement::TSTypeAliasDeclaration(_)
+                        | Statement::TSInterfaceDeclaration(_)
+                        | Statement::TSEnumDeclaration(_)
+                ) {
+                    continue;
+                }
+                self.stmt(stmt)?;
             }
-            self.stmt(stmt)?;
         }
         self.terminate(Term::Return(None));
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
@@ -333,32 +523,39 @@ impl<'a> Builder<'a> {
     /// Every function declaration in the module, as its own body. Nested
     /// declarations are reached the same way, since a function body is just
     /// more statements.
-    pub fn build_functions(&mut self, program: &'a Program<'a>) -> R<Vec<Body>> {
-        let mut out = Vec::new();
-        for stmt in &program.body {
-            let Statement::FunctionDeclaration(f) = stmt else { continue };
-            let Some(id) = &f.id else { continue };
-            let Some(sig) = self.a.fns.get(id.name.as_str()).cloned() else { continue };
-            let Some(fbody) = &f.body else { continue };
-            out.push(self.build_one(&sig, &f.params, fbody, f.span)?);
-        }
-        Ok(out)
+    pub fn build_functions(&mut self) -> R<Vec<Body>> {
+        self.each_file(|me, body| {
+            let mut out = Vec::new();
+            for f in crate::loader::top_level(body).iter().filter_map(|t| t.as_fn()) {
+                let Some(id) = &f.id else { continue };
+                let Some(sig) = me.fn_sig(id.name.as_str()).cloned() else { continue };
+                let Some(fbody) = &f.body else { continue };
+                out.push(me.build_one(&sig, &f.params, fbody, f.span)?);
+            }
+            Ok(out)
+        })
     }
 
     /// Constructors and methods, one body each. A method's receiver is its
     /// first local, which is what makes `this` an ordinary place rather than
     /// something the emitter has to special-case.
-    pub fn build_classes(&mut self, program: &'a Program<'a>) -> R<Vec<Body>> {
+    pub fn build_classes(&mut self) -> R<Vec<Body>> {
+        self.each_file(Self::classes_of)
+    }
+
+    fn classes_of(&mut self, body: &'a [Statement<'a>]) -> R<Vec<Body>> {
         let mut out = Vec::new();
-        for stmt in &program.body {
-            let Statement::ClassDeclaration(class) = stmt else { continue };
+        for class in crate::loader::top_level(body).iter().filter_map(|t| t.as_class()) {
             let Some(id) = &class.id else { continue };
-            let cname = id.name.to_string();
+            let Some(cname) = self.class_key(id.name.as_str()).cloned() else { continue };
             let Some(info) = self.a.classes.get(&cname).cloned() else { continue };
 
             let mut declared_ctor = None;
             for el in &class.body.body {
                 let ClassElement::MethodDefinition(m) = el else { continue };
+                if m.r#static {
+                    continue;
+                }
                 let Some(fbody) = &m.value.body else { continue };
                 match m.kind {
                     MethodDefinitionKind::Constructor => declared_ctor = Some((&**m, &**fbody)),
@@ -405,6 +602,19 @@ impl<'a> Builder<'a> {
                         )?);
                     }
                 }
+            }
+
+            for el in &class.body.body {
+                let ClassElement::MethodDefinition(m) = el else { continue };
+                if !m.r#static {
+                    continue;
+                }
+                let Some(fbody) = &m.value.body else { continue };
+                let Some(mname) = crate::infer::prop_name(&m.key) else { continue };
+                let Some(sig) = self.a.static_method(&cname, &mname) else { continue };
+                // A static method has no receiver, so it is an ordinary
+                // function under a name only the class can reach.
+                out.push(self.build_one(&sig, &m.value.params, fbody, m.span)?);
             }
 
             if info.ctor.is_some() || has_field_inits(class) {
@@ -515,6 +725,12 @@ impl<'a> Builder<'a> {
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
             self.bind_param(&p.pattern, ty, repr);
         }
+        if let Some(rest) = &params.rest {
+            let i = params.items.len();
+            let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            self.bind_param(&rest.rest.argument, ty, repr);
+        }
 
         let entry = self.fresh();
         self.reachable.clear();
@@ -611,6 +827,13 @@ impl<'a> Builder<'a> {
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
             self.bind_param(&p.pattern, ty, repr);
         }
+        // The rest is the last parameter, and the call site already packed it.
+        if let Some(rest) = &params.rest {
+            let i = params.items.len();
+            let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            self.bind_param(&rest.rest.argument, ty, repr);
+        }
 
         let entry = self.fresh();
         self.reachable.clear();
@@ -671,12 +894,13 @@ impl<'a> Builder<'a> {
             }
             Statement::TryStatement(s) => self.try_stmt(s),
             Statement::ForOfStatement(s) => self.for_of(s),
+            Statement::ForInStatement(s) => self.for_in(s),
             Statement::SwitchStatement(s) => self.switch_stmt(s),
             Statement::LabeledStatement(s) => {
                 self.pending_label = Some(s.label.name.to_string());
                 self.stmt(&s.body)
             }
-            other => err(
+            other => err(self.file, 
                 other.span(),
                 format!("{} is not supported yet in the MIR builder", stmt_kind(other)),
             ),
@@ -692,11 +916,16 @@ impl<'a> Builder<'a> {
     fn var_decl_boxed(&mut self, decl: &'a VariableDeclaration<'a>) -> R<Vec<LocalId>> {
         let mut boxed_locals = Vec::new();
         for d in &decl.declarations {
+            // A declarator that names a module was resolved at compile time
+            // and has nothing to store.
+            if self.module_binding(d) {
+                continue;
+            }
             let BindingPattern::BindingIdentifier(id) = &d.id else {
                 // A destructuring binding evaluates its source once and then
                 // pulls each name out of it.
                 let Some(init) = &d.init else {
-                    return err(d.span, "a destructuring binding needs an initialiser");
+                    return err(self.file, d.span, "a destructuring binding needs an initialiser");
                 };
                 let (rv, t, r) = self.expr(init)?;
                 let src = self.materialise(rv, t.clone(), r);
@@ -795,7 +1024,7 @@ impl<'a> Builder<'a> {
             BindingPattern::ObjectPattern(o) => {
                 for prop in &o.properties {
                     let Some(name) = crate::infer::prop_name(&prop.key) else {
-                        return err(o.span, "a computed key is not supported yet in the MIR builder");
+                        return err(self.file, o.span, "a computed key is not supported yet in the MIR builder");
                     };
                     let (rv, fty, fr) =
                         self.member_of(src.clone(), src_ty, &name, o.span)?;
@@ -803,7 +1032,7 @@ impl<'a> Builder<'a> {
                     self.bind_pattern(&prop.value, v, &fty, fr)?;
                 }
                 if o.rest.is_some() {
-                    return err(o.span, "a rest binding is not supported yet in the MIR builder");
+                    return err(self.file, o.span, "a rest binding is not supported yet in the MIR builder");
                 }
                 Ok(())
             }
@@ -815,7 +1044,7 @@ impl<'a> Builder<'a> {
                     self.bind_pattern(el, v, &ety, er)?;
                 }
                 if a.rest.is_some() {
-                    return err(a.span, "a rest binding is not supported yet in the MIR builder");
+                    return err(self.file, a.span, "a rest binding is not supported yet in the MIR builder");
                 }
                 Ok(())
             }
@@ -851,15 +1080,15 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
         let Some(base) = src.local() else {
-            return err(span, "this destructuring source is not supported yet in the MIR builder");
+            return err(self.file, span, "this destructuring source is not supported yet in the MIR builder");
         };
         match src_ty.inner() {
             Ty::Shape(idx) => {
                 let Some(shape) = self.a.shapes.get(*idx as usize).cloned() else {
-                    return err(span, "unknown object layout");
+                    return err(self.file, span, "unknown object layout");
                 };
                 let Some(at) = shape.fields.iter().position(|f| f.name == name) else {
-                    return err(span, format!("this object has no field `{name}`"));
+                    return err(self.file, span, format!("this object has no field `{name}`"));
                 };
                 let f = shape.fields[at].clone();
                 Ok((
@@ -874,10 +1103,10 @@ impl<'a> Builder<'a> {
             }
             Ty::Class(cname) => {
                 let Some(info) = self.a.classes.get(cname).cloned() else {
-                    return err(span, format!("unknown class `{cname}`"));
+                    return err(self.file, span, format!("unknown class `{cname}`"));
                 };
                 let Some(at) = info.fields.iter().position(|f| f.name == name) else {
-                    return err(span, format!("`{cname}` has no field `{name}`"));
+                    return err(self.file, span, format!("`{cname}` has no field `{name}`"));
                 };
                 let f = info.fields[at].clone();
                 Ok((
@@ -890,7 +1119,7 @@ impl<'a> Builder<'a> {
                     f.repr,
                 ))
             }
-            other => err(
+            other => err(self.file, 
                 span,
                 format!("destructuring {other} is not supported yet in the MIR builder"),
             ),
@@ -906,16 +1135,16 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
         let Some(base) = src.local() else {
-            return err(span, "this destructuring source is not supported yet in the MIR builder");
+            return err(self.file, span, "this destructuring source is not supported yet in the MIR builder");
         };
         match src_ty.inner() {
             // A tuple has a fixed layout, so each position is a field.
             Ty::Tuple(items) => {
                 let Some(ety) = items.get(at).cloned() else {
-                    return err(span, format!("this tuple has no element {at}"));
+                    return err(self.file, span, format!("this tuple has no element {at}"));
                 };
                 let Some(&shape) = self.a.tuple_shape.get(items) else {
-                    return err(span, "unknown tuple layout");
+                    return err(self.file, span, "unknown tuple layout");
                 };
                 Ok((
                     RValue::Load(Place::Field {
@@ -962,7 +1191,7 @@ impl<'a> Builder<'a> {
                 self.start(join);
                 Ok((RValue::Use(Operand::Copy(Place::Local(out))), want, Repr::F64))
             }
-            other => err(
+            other => err(self.file, 
                 span,
                 format!("destructuring {other} is not supported yet in the MIR builder"),
             ),
@@ -1152,7 +1381,7 @@ impl<'a> Builder<'a> {
         if let Some(handler) = &t.handler {
             if let Some(param) = &handler.param {
                 let BindingPattern::BindingIdentifier(id) = &param.pattern else {
-                    return err(t.span, "a destructured catch binding is not supported yet");
+                    return err(self.file, t.span, "a destructured catch binding is not supported yet");
                 };
                 if let Some(sym) = self.sym_of(id) {
                     let ty = self.var_ty(sym);
@@ -1191,10 +1420,10 @@ impl<'a> Builder<'a> {
     /// directly, which is what lets the bounds check fall away.
     fn for_of(&mut self, s: &'a ForOfStatement<'a>) -> R<()> {
         let ForStatementLeft::VariableDeclaration(decl) = &s.left else {
-            return err(s.span, "this for-of binding is not supported yet in the MIR builder");
+            return err(self.file, s.span, "this for-of binding is not supported yet in the MIR builder");
         };
         let Some(d) = decl.declarations.first() else {
-            return err(s.span, "for-of without a binding");
+            return err(self.file, s.span, "for-of without a binding");
         };
         let (rv, subject_ty, sr) = self.expr(&s.right)?;
         let subject = self.materialise(rv, subject_ty.clone(), sr);
@@ -1232,17 +1461,174 @@ impl<'a> Builder<'a> {
             _ => (subject, subject_ty),
         };
         let Ty::Array(elem) = subject_ty.inner().clone() else {
-            return err(
+            return err(self.file, 
                 s.span,
                 format!("iterating {subject_ty} is not supported yet in the MIR builder"),
             );
         };
         let elem = (*elem).clone();
+        self.iterate_array(subject, elem, &d.id, &s.body, s.span)
+    }
 
+    /// `for...in` enumerates property names. A layout's are known at compile
+    /// time, so the loop walks a constant array of strings; an array's are its
+    /// indices, which JavaScript hands out as strings rather than numbers.
+    fn for_in(&mut self, s: &'a ForInStatement<'a>) -> R<()> {
+        let ForStatementLeft::VariableDeclaration(decl) = &s.left else {
+            return err(self.file, s.span, "this for-in binding is not supported yet in the MIR builder");
+        };
+        let Some(d) = decl.declarations.first() else {
+            return err(self.file, s.span, "for-in without a binding");
+        };
+        let (rv, ot, or_) = self.expr(&s.right)?;
+        let subject = self.materialise(rv, ot.clone(), or_);
+
+        if let Ty::Array(_) = ot.inner() {
+            return self.for_in_array(subject, &d.id, &s.body, s.span);
+        }
+        let names = self.enum_names(ot.inner(), s.span)?;
+        let _ = subject;
+        let items: Vec<Operand> = names
+            .iter()
+            .map(|n| {
+                let i = self.intern(n);
+                Operand::Const(Const::Str(i))
+            })
+            .collect();
+        let arr_ty = Ty::Array(Box::new(Ty::Str));
+        let keys = self.into_temp(
+            RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
+            arr_ty,
+            Repr::F64,
+        );
+        self.iterate_array(keys, Ty::Str, &d.id, &s.body, s.span)
+    }
+
+    /// The property names of a layout, in the order JavaScript enumerates
+    /// them, or why that order is not something the layout decides.
+    fn enum_names(&self, ty: &Ty, span: Span) -> R<Vec<String>> {
+        let (fields, keys, conflict) = match ty {
+            Ty::Shape(i) => {
+                let Some(sh) = self.a.shapes.get(*i as usize) else {
+                    return err(self.file, span, "unknown object layout");
+                };
+                (&sh.fields, sh.keys.clone(), sh.key_conflict)
+            }
+            // A class declares its properties once and in one order, and a
+            // base class's come first because that is the order the
+            // constructors assign them in.
+            Ty::Class(c) => {
+                let Some(ci) = self.a.classes.get(c) else {
+                    return err(self.file, span, format!("unknown class `{c}`"));
+                };
+                // A `#private` field is not a property, so nothing enumerates
+                // it. The mangled name is what keeps the two apart.
+                let keys: Vec<String> = ci
+                    .fields
+                    .iter()
+                    .map(|f| f.name.clone())
+                    .filter(|n| !n.starts_with('#'))
+                    .collect();
+                (&ci.fields, keys, false)
+            }
+            other => {
+                return err(self.file, span, format!("`{other}` has no property names to enumerate"))
+            }
+        };
+        if conflict {
+            return err(
+                self.file,
+                span,
+                "this layout was written with more than one property order, so it has no single one to enumerate",
+            );
+        }
+        // An optional property is in the layout whether or not it was ever
+        // written, and JavaScript only lists the ones that were.
+        if let Some(f) = fields.iter().find(|f| f.ty.nullish().is_some_and(|n| n.undef)) {
+            return err(
+                self.file,
+                span,
+                format!(
+                    "`{}` is optional, so whether it is a property is not something the layout records",
+                    f.name
+                ),
+            );
+        }
+        Ok(keys)
+    }
+
+    /// `for (const k in a)` over an array hands out `"0"`, `"1"`, and so on.
+    fn for_in_array(
+        &mut self,
+        subject: Operand,
+        binding: &'a BindingPattern<'a>,
+        body: &'a Statement<'a>,
+        span: Span,
+    ) -> R<()> {
+        let BindingPattern::BindingIdentifier(id) = binding else {
+            return err(self.file, span, "this for-in binding is not supported yet in the MIR builder");
+        };
+        let Some(sym) = self.sym_of(id) else { return Ok(()) };
+        let item = self.body.new_local(Ty::Str, Repr::F64, Some(id.name.to_string()));
+        self.vars.insert(sym, item);
+
+        let idx = self.body.new_temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Use(Operand::Const(Const::Int(0))),
+        ));
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let step_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let len = self.into_temp(RValue::Len(subject.clone()), Ty::Num, Repr::Int);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+
+        self.push_loop(step_b, exit);
+        self.start(body_b);
+        let text = self.to_string_op(Operand::Copy(Place::Local(idx)), &Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(item), RValue::Use(text)));
+        self.stmt(body)?;
+        self.terminate(Term::Goto(step_b));
+        self.pop_loop();
+
+        self.start(step_b);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(idx)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+        self.start(exit);
+        Ok(())
+    }
+
+    /// The loop both `for...of` and `for...in` reduce to: walk a dense array
+    /// by index, binding one element per turn.
+    fn iterate_array(
+        &mut self,
+        subject: Operand,
+        elem: Ty,
+        binding: &'a BindingPattern<'a>,
+        loop_body: &'a Statement<'a>,
+        span: Span,
+    ) -> R<()> {
+        let s_span = span;
         // A plain name is bound once and reassigned each turn; a pattern is
         // taken apart inside the body, where the element it destructures has
         // already been read.
-        let bound = match &d.id {
+        let bound = match binding {
             BindingPattern::BindingIdentifier(id) => {
                 let Some(sym) = self.sym_of(id) else { return Ok(()) };
                 let var_ty = self.a.var_ty.get(&sym).cloned().unwrap_or(elem.clone());
@@ -1278,7 +1664,7 @@ impl<'a> Builder<'a> {
         self.push_loop(step_b, exit);
         self.start(body_b);
         let Some(base) = subject.local() else {
-            return err(s.span, "iterating this expression is not supported yet in the MIR builder");
+            return err(self.file, s_span, "iterating this expression is not supported yet in the MIR builder");
         };
         let load = RValue::Load(Place::Index {
             base,
@@ -1292,10 +1678,10 @@ impl<'a> Builder<'a> {
             }
             None => {
                 let v = self.into_temp(load, got.clone(), Repr::F64);
-                self.bind_pattern(&d.id, v, &got, Repr::F64)?;
+                self.bind_pattern(binding, v, &got, Repr::F64)?;
             }
         }
-        self.stmt(&s.body)?;
+        self.stmt(loop_body)?;
         self.terminate(Term::Goto(step_b));
         self.pop_loop();
 
@@ -1383,7 +1769,7 @@ impl<'a> Builder<'a> {
             None => self.loops.last().cloned(),
         };
         let Some(t) = target else {
-            return err(s.span, "break outside a loop or switch");
+            return err(self.file, s.span, "break outside a loop or switch");
         };
         self.run_cleanups(t.finally_depth)?;
         self.terminate(Term::Goto(t.brk));
@@ -1397,7 +1783,7 @@ impl<'a> Builder<'a> {
             None => self.loops.last().cloned(),
         };
         let Some(t) = target.and_then(|t| t.cont.map(|c| (c, t.finally_depth))) else {
-            return err(s.span, "continue outside a loop");
+            return err(self.file, s.span, "continue outside a loop");
         };
         self.run_cleanups(t.1)?;
         self.terminate(Term::Goto(t.0));
@@ -1466,7 +1852,7 @@ impl<'a> Builder<'a> {
             Expression::Identifier(id)
                 if matches!(id.name.as_str(), "NaN" | "Infinity")
                     && self
-                        .sem
+                        .sem()
                         .scoping()
                         .get_reference(id.reference_id())
                         .symbol_id()
@@ -1482,7 +1868,7 @@ impl<'a> Builder<'a> {
             Expression::Identifier(id)
                 if id.name == "undefined"
                     && self
-                        .sem
+                        .sem()
                         .scoping()
                         .get_reference(id.reference_id())
                         .symbol_id()
@@ -1493,6 +1879,25 @@ impl<'a> Builder<'a> {
             Expression::Identifier(id) => self.ident(id),
             Expression::BinaryExpression(b) => self.binary(b),
             Expression::LogicalExpression(l) => self.logical(l),
+            Expression::PrivateFieldExpression(p) => {
+                let (orv, ot, or_) = self.expr(&p.object)?;
+                let o = self.materialise(orv, ot.clone(), or_);
+                let name = format!("#{}", p.field.name);
+                self.member_on((o, ot, or_), &name, p.node_id(), p.span)
+            }
+            // A comma expression evaluates each operand and is the last one.
+            // The rest land in temporaries nothing reads, which is where the
+            // release pass lets them go.
+            Expression::SequenceExpression(sq) => {
+                let Some((last, rest)) = sq.expressions.split_last() else {
+                    return err(self.file, sq.span, "an empty comma expression has no value");
+                };
+                for e in rest {
+                    let (rv, t, r) = self.expr(e)?;
+                    let _ = self.materialise(rv, t, r);
+                }
+                self.expr(last)
+            }
             Expression::UnaryExpression(u) => self.unary(u),
             Expression::AssignmentExpression(a) => self.assign(a),
             Expression::ConditionalExpression(c) => self.conditional(c),
@@ -1531,7 +1936,7 @@ impl<'a> Builder<'a> {
             }
             Expression::FunctionExpression(f) => match &f.body {
                 Some(fb) => self.lambda(f.node_id(), &f.params, LamBody::Block(fb), f.span),
-                None => err(f.span, "a function expression needs a body"),
+                None => err(self.file, f.span, "a function expression needs a body"),
             },
             Expression::ThisExpression(t) => match self.this_local {
                 Some(l) => {
@@ -1539,9 +1944,9 @@ impl<'a> Builder<'a> {
                     let repr = self.body.repr_of(l);
                     Ok((RValue::Use(Operand::Copy(Place::Local(l))), ty, repr))
                 }
-                None => err(t.span, "`this` outside a method"),
+                None => err(self.file, t.span, "`this` outside a method"),
             },
-            other => err(
+            other => err(self.file, 
                 other.span(),
                 format!("{} is not supported yet in the MIR builder", expr_kind(other)),
             ),
@@ -1624,8 +2029,8 @@ impl<'a> Builder<'a> {
     }
 
     fn ident(&mut self, id: &'a IdentifierReference<'a>) -> R<(RValue, Ty, Repr)> {
-        let Some(sym) = self.sem.scoping().get_reference(id.reference_id()).symbol_id() else {
-            return err(
+        let Some(sym) = self.sym_of_ref(id) else {
+            return err(self.file, 
                 id.span,
                 format!("`{}` is not supported yet in the MIR builder", id.name),
             );
@@ -1638,24 +2043,11 @@ impl<'a> Builder<'a> {
             // environment pointer and passes every number as a double, which a
             // function with integer parameters does not, so it is reached
             // through a thunk rather than directly.
-            let name = id.name.as_str().to_string();
-            if let Some(sig) = self.a.fns.get(&name).cloned() {
-                self.fn_thunks.insert(name.clone());
-                let ty = Ty::Fn(Box::new(crate::ty::FnTy {
-                    params: sig.params.clone(),
-                    ret: sig.ret.clone(),
-                }));
-                return Ok((
-                    RValue::Closure {
-                        func: format!("ts.{name}.thunk"),
-                        env: Vec::new(),
-                        env_shape: 0,
-                    },
-                    ty,
-                    Repr::F64,
-                ));
+            if let Some(sig) = self.fn_sig(id.name.as_str()).cloned() {
+                let name = self.fn_key(id.name.as_str()).cloned().unwrap_or_default();
+                return Ok(self.fn_as_value(&name, &sig));
             }
-            return err(
+            return err(self.file, 
                 id.span,
                 format!("`{}` is not supported yet in the MIR builder", id.name),
             );
@@ -1698,6 +2090,33 @@ impl<'a> Builder<'a> {
             let r = self.materialise(rrv, rt.clone(), rr);
             let r = self.to_string_op(r, &rt, rr);
             return Ok((RValue::Binary(BinOp::Concat, l, r), Ty::Str, Repr::F64));
+        }
+
+        // `k in m` is a slot lookup on a map and a constant on a layout, where
+        // the property either has an offset or does not exist at all.
+        if b.operator == BinaryOperator::In {
+            let (orv, ot, or_) = self.expr(&b.right)?;
+            let _ = self.materialise(orv, ot.clone(), or_);
+            let name = match &b.left {
+                Expression::StringLiteral(s) => s.value.as_str().to_string(),
+                _ => return err(self.file, b.span, "`in` over an object needs a literal property name"),
+            };
+            let present = match ot.inner() {
+                Ty::Shape(i) => self
+                    .a
+                    .shapes
+                    .get(*i as usize)
+                    .is_some_and(|sh| sh.field(&name).is_some()),
+                Ty::Class(c) => {
+                    self.a.classes.get(c).is_some_and(|ci| ci.field(&name).is_some())
+                }
+                _ => return err(self.file, b.span, format!("`in` is not defined for `{ot}`")),
+            };
+            return Ok((
+                RValue::Use(Operand::Const(Const::Bool(present))),
+                Ty::Bool,
+                Repr::Int,
+            ));
         }
 
         // `x == null` is a nullish test, not an identity test: it is true for
@@ -1762,7 +2181,7 @@ impl<'a> Builder<'a> {
             BinaryOperator::ShiftRight => BinOp::Shr,
             BinaryOperator::ShiftRightZeroFill => BinOp::UShr,
             other => {
-                return err(b.span, format!("`{}` is not supported yet in the MIR builder", other.as_str()));
+                return err(self.file, b.span, format!("`{}` is not supported yet in the MIR builder", other.as_str()));
             }
         };
 
@@ -1889,7 +2308,21 @@ impl<'a> Builder<'a> {
             UnaryOperator::LogicalNot => UnOp::Not,
             UnaryOperator::BitwiseNot => UnOp::BitNot,
             UnaryOperator::UnaryPlus => return self.expr(&u.argument),
-            other => return err(u.span, format!("`{}` is not supported yet in the MIR builder", other.as_str())),
+            UnaryOperator::Typeof => {
+                let (rv, t, r) = self.expr(&u.argument)?;
+                return self.type_of(rv, t, r);
+            }
+            // `void e` evaluates `e` for its effects and is `undefined`. The
+            // value lands in a temporary nothing reads, which is what tells the
+            // release pass to let it go here.
+            UnaryOperator::Void => {
+                let (rv, t, r) = self.expr(&u.argument)?;
+                let _ = self.materialise(rv, t, r);
+                return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64));
+            }
+            UnaryOperator::Delete => {
+                return err(self.file, u.span, "`delete` is not supported yet in the MIR builder")
+            }
         };
         let (rv, t, r) = self.expr(&u.argument)?;
         let v = self.materialise(rv, t.clone(), r);
@@ -1910,6 +2343,60 @@ impl<'a> Builder<'a> {
         // brought to the one the result is held in first.
         let v = if matches!(op, UnOp::Neg) { self.coerce(v, t, r, repr) } else { v };
         Ok((RValue::Unary(op, v), ty, repr))
+    }
+
+    /// What `typeof` answers.
+    ///
+    /// The static type decides it, so the usual case is a constant and the
+    /// operand is evaluated only for its effects. A nullish type is the one
+    /// case with two answers: `undefined` is its own word, and `null` reports
+    /// `object` as it does in JavaScript.
+    fn type_of(&mut self, rv: RValue, t: Ty, r: Repr) -> R<(RValue, Ty, Repr)> {
+        let base = type_of_name(t.inner());
+        let n = t.nullish();
+        let test_undef = n.is_some_and(|n| n.undef) && base != "undefined";
+        let test_null = n.is_some_and(|n| n.null) && base != "object";
+
+        let v = self.materialise(rv, t.clone(), r);
+        if !test_undef && !test_null {
+            let i = self.intern(base);
+            return Ok((RValue::Use(Operand::Const(Const::Str(i))), Ty::Str, Repr::F64));
+        }
+        let out = self.temp(Ty::Str, Repr::F64);
+        let join = self.fresh();
+        for (probe, answer) in [(Const::Undef, "undefined"), (Const::Null, "object")] {
+            let wanted = match probe {
+                Const::Undef => test_undef,
+                _ => test_null,
+            };
+            if !wanted {
+                continue;
+            }
+            let cond = self.into_temp(
+                RValue::Binary(BinOp::Eq, v.clone(), Operand::Const(probe)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let yes = self.fresh();
+            let no = self.fresh();
+            self.terminate(Term::If { cond, then: yes, else_: no });
+            self.start(yes);
+            let i = self.intern(answer);
+            self.emit(StmtKind::Assign(
+                Place::Local(out),
+                RValue::Use(Operand::Const(Const::Str(i))),
+            ));
+            self.terminate(Term::Goto(join));
+            self.start(no);
+        }
+        let i = self.intern(base);
+        self.emit(StmtKind::Assign(
+            Place::Local(out),
+            RValue::Use(Operand::Const(Const::Str(i))),
+        ));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Str, Repr::F64))
     }
 
     /// `&&`, `||` and `??` short-circuit, so each side lands in its own block
@@ -2064,13 +2551,13 @@ impl<'a> Builder<'a> {
     /// form the old, so the old one is kept in a temporary when it is wanted.
     fn update(&mut self, u: &'a UpdateExpression<'a>) -> R<(RValue, Ty, Repr)> {
         let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument else {
-            return err(u.span, "this update target is not supported yet in the MIR builder");
+            return err(self.file, u.span, "this update target is not supported yet in the MIR builder");
         };
-        let Some(sym) = self.sem.scoping().get_reference(id.reference_id()).symbol_id() else {
-            return err(id.span, format!("`{}` is not a value", id.name));
+        let Some(sym) = self.sym_of_ref(id) else {
+            return err(self.file, id.span, format!("`{}` is not a value", id.name));
         };
         let Some(&l) = self.vars.get(&sym) else {
-            return err(id.span, format!("`{}` is not in scope", id.name));
+            return err(self.file, id.span, format!("`{}` is not in scope", id.name));
         };
         let ty = self.body.ty_of(l).clone();
         let repr = self.body.repr_of(l);
@@ -2196,6 +2683,46 @@ impl<'a> Builder<'a> {
     }
 
     /// Lower each argument to the parameter type the callee declared.
+    /// The operands a call passes. Everything past the fixed parameters is
+    /// packed into the rest array, which is the same array JavaScript builds
+    /// for a rest parameter.
+    fn args_for(&mut self, c: &'a CallExpression<'a>, sig: &FnSig) -> R<Vec<Operand>> {
+        if !sig.rest {
+            return self.args_as(c, &sig.params, &sig.param_repr);
+        }
+        let fixed = sig.params.len() - 1;
+        let Some(Ty::Array(elem)) = sig.params.last().cloned() else {
+            return err(self.file, c.span, "a rest parameter should be an array");
+        };
+        let elem = (*elem).clone();
+        let mut out = Vec::new();
+        for (i, arg) in c.arguments.iter().enumerate().take(fixed) {
+            let Some(e) = arg.as_expression() else {
+                return err(self.file, c.span, "spread arguments are not supported yet in the MIR builder");
+            };
+            let want = sig.params[i].clone();
+            let wr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            let (rv, t, r) = self.expr_as(e, &want, wr)?;
+            out.push(self.materialise(rv, t, r));
+        }
+        let mut items = Vec::new();
+        for arg in c.arguments.iter().skip(fixed) {
+            let Some(e) = arg.as_expression() else {
+                return err(self.file, c.span, "spread arguments are not supported yet in the MIR builder");
+            };
+            let (rv, t, r) = self.expr_as(e, &elem, Repr::F64)?;
+            items.push(self.materialise(rv, t, r));
+        }
+        let arr_ty = Ty::Array(Box::new(elem.clone()));
+        let arr = self.into_temp(
+            RValue::Array { elem, elem_repr: Repr::F64, items },
+            arr_ty,
+            Repr::F64,
+        );
+        out.push(arr);
+        Ok(out)
+    }
+
     fn args_as(
         &mut self,
         c: &'a CallExpression<'a>,
@@ -2205,7 +2732,7 @@ impl<'a> Builder<'a> {
         let mut out = Vec::new();
         for (i, arg) in c.arguments.iter().enumerate() {
             let Some(e) = arg.as_expression() else {
-                return err(c.span, "spread arguments are not supported yet in the MIR builder");
+                return err(self.file, c.span, "spread arguments are not supported yet in the MIR builder");
             };
             let want = params.get(i).cloned().unwrap_or(Ty::Void);
             let wr = reprs.get(i).copied().unwrap_or(Repr::F64);
@@ -2227,27 +2754,33 @@ impl<'a> Builder<'a> {
                 // Calling through `super` names the implementation directly, so
                 // it never goes through the vtable.
                 let Some(cls) = self.body.self_class.clone() else {
-                    return err(m.span, "`super` outside a class");
+                    return err(self.file, m.span, "`super` outside a class");
                 };
                 let Some(base) = self.a.classes.get(&cls).and_then(|i| i.base.clone()) else {
-                    return err(m.span, format!("`{cls}` has no base class"));
+                    return err(self.file, m.span, format!("`{cls}` has no base class"));
                 };
                 let Some(sig) = self.a.classes[&base].methods.get(&prop).cloned() else {
-                    return err(m.span, format!("`{base}` has no method `{prop}`"));
+                    return err(self.file, m.span, format!("`{base}` has no method `{prop}`"));
                 };
                 let Some(this) = self.this_local else {
-                    return err(m.span, "`super` outside a method");
+                    return err(self.file, m.span, "`super` outside a method");
                 };
                 let mut args = vec![Operand::Copy(Place::Local(this))];
-                args.extend(self.args_as(c, &sig.params, &sig.param_repr)?);
+                args.extend(self.args_for(c, &sig)?);
                 let rv = self.user_call(sig.ll_name.clone(), args, ty.clone(), repr);
                 return Ok((rv, ty, repr));
             }
             if let Some(module) = self.module_of(&m.object) {
-                return self.module_call(&module, &prop, c);
+                return self.module_call(module, &prop, c, ty.clone(), repr);
+            }
+            if let Some(cls) = self.class_value(&m.object) {
+                let Some(sig) = self.a.static_method(&cls, &prop) else {
+                    return err(self.file, m.span, format!("`{cls}` has no static `{prop}`"));
+                };
+                return self.call_free(&sig, c, ty.clone(), repr);
             }
             if let Expression::Identifier(obj) = &m.object {
-                if self.sem.scoping().get_reference(obj.reference_id()).symbol_id().is_none() {
+                if self.sym_of_ref(obj).is_none() {
                     match obj.name.as_str() {
                         "console" if matches!(prop.as_str(), "log" | "error" | "warn" | "info") => {
                             return self.console_log(c, prop != "log" && prop != "info");
@@ -2261,7 +2794,7 @@ impl<'a> Builder<'a> {
                         "Array" if prop == "from" => {
                             let Some(e) = c.arguments.first().and_then(|a| a.as_expression())
                             else {
-                                return err(m.span, "`Array.from` takes one argument");
+                                return err(self.file, m.span, "`Array.from` takes one argument");
                             };
                             let (rv, at, ar) = self.expr(e)?;
                             let o = self.materialise(rv, at.clone(), ar);
@@ -2272,7 +2805,7 @@ impl<'a> Builder<'a> {
                                     self.rt_call("ts_iter_rest", vec![o], ty.clone(), repr)
                                 }
                                 other => {
-                                    return err(
+                                    return err(self.file, 
                                         m.span,
                                         format!("`Array.from` over {other} is not supported yet in the MIR builder"),
                                     )
@@ -2287,7 +2820,7 @@ impl<'a> Builder<'a> {
                                     let Some(e) =
                                         c.arguments.first().and_then(|a| a.as_expression())
                                     else {
-                                        return err(m.span, "`Promise.all` takes an array");
+                                        return err(self.file, m.span, "`Promise.all` takes an array");
                                     };
                                     let (arv, at, ar) = self.expr(e)?;
                                     let arr = self.materialise(arv, at, ar);
@@ -2316,7 +2849,7 @@ impl<'a> Builder<'a> {
                                     )
                                 }
                                 other => {
-                                    return err(
+                                    return err(self.file, 
                                         m.span,
                                         format!("`Promise.{other}` is not supported yet in the MIR builder"),
                                     )
@@ -2325,7 +2858,7 @@ impl<'a> Builder<'a> {
                             return Ok((rv, ty, repr));
                         }
                         other => {
-                            return err(
+                            return err(self.file, 
                                 m.span,
                                 format!("`{other}.{prop}` is not supported yet in the MIR builder"),
                             )
@@ -2341,14 +2874,16 @@ impl<'a> Builder<'a> {
         }
 
         if let Expression::Identifier(id) = &c.callee {
-            let sym = self.sem.scoping().get_reference(id.reference_id()).symbol_id();
+            let sym = self.sym_of_ref(id);
             if sym.is_none() {
                 if let Some(v) = self.global_fn(id.name.as_str(), c, ty.clone(), repr)? {
                     return Ok(v);
                 }
             }
             if let Some((module, member)) = sym.and_then(|s| self.a.imports.get(&s)).cloned() {
-                return self.module_call(&module, &member, c);
+                if let Some(m) = crate::modules::normalise(&module) {
+                    return self.module_call(Dep::Builtin(m), &member, c, ty.clone(), repr);
+                }
             }
             // A local of function type shadows a declaration of the same name,
             // and is called through its closure rather than directly.
@@ -2365,30 +2900,12 @@ impl<'a> Builder<'a> {
                 }
             }
             if !shadowed {
-                if let Some(sig) = self.a.fns.get(id.name.as_str()).cloned() {
-                    let mut args = self.args_as(c, &sig.params, &sig.param_repr)?;
-                    // Defaults are evaluated in the callee, which needs to know
-                    // how many arguments actually arrived.
-                    if sig.params.len() > sig.min_args {
-                        let given = c.arguments.len();
-                        for (t, r) in
-                            sig.params.iter().zip(&sig.param_repr).skip(given)
-                        {
-                            args.push(zero_of(t, *r));
-                        }
-                        args.push(Operand::Const(Const::Int(given as i64)));
-                    }
-                    let ret = if sig.is_async {
-                        Ty::Promise(Box::new(sig.ret.clone()))
-                    } else {
-                        ty.clone()
-                    };
-                    let rv = self.user_call(sig.ll_name.clone(), args, ret.clone(), repr);
-                    return Ok((rv, ret, repr));
+                if let Some(sig) = self.fn_sig(id.name.as_str()).cloned() {
+                    return self.call_free(&sig, c, ty.clone(), repr);
                 }
             }
         }
-        err(c.span, "this call form is not supported yet in the MIR builder")
+        err(self.file, c.span, "this call form is not supported yet in the MIR builder")
     }
 
     /// `console.log(a, b)` becomes a begin, one call per argument typed by what
@@ -2397,13 +2914,13 @@ impl<'a> Builder<'a> {
     /// not a call through a vtable: the class is known at the call site.
     fn super_ctor(&mut self, c: &'a CallExpression<'a>) -> R<(RValue, Ty, Repr)> {
         let Some(cls) = self.body.self_class.clone() else {
-            return err(c.span, "`super()` outside a constructor");
+            return err(self.file, c.span, "`super()` outside a constructor");
         };
         let Some(base) = self.a.classes.get(&cls).and_then(|i| i.base.clone()) else {
-            return err(c.span, format!("`{cls}` has no base class"));
+            return err(self.file, c.span, format!("`{cls}` has no base class"));
         };
         let Some(this) = self.this_local else {
-            return err(c.span, "`super()` outside a constructor");
+            return err(self.file, c.span, "`super()` outside a constructor");
         };
         let info = self.a.classes[&base].clone();
         let params = info.ctor.clone().unwrap_or_default();
@@ -2436,7 +2953,7 @@ impl<'a> Builder<'a> {
         match name {
             "String" => {
                 let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
-                    return err(c.span, "`String` takes one argument");
+                    return err(self.file, c.span, "`String` takes one argument");
                 };
                 let (rv, t, r) = self.expr(e)?;
                 let o = self.materialise(rv, t.clone(), r);
@@ -2472,7 +2989,7 @@ impl<'a> Builder<'a> {
             }
             "setTimeout" | "queueMicrotask" => {
                 let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
-                    return err(c.span, format!("`{name}` needs a callback"));
+                    return err(self.file, c.span, format!("`{name}` needs a callback"));
                 };
                 let (crv, ct, cr) = self.expr(e)?;
                 let cb = self.materialise(crv, ct, cr);
@@ -2519,14 +3036,73 @@ impl<'a> Builder<'a> {
     /// A call into one of the `node:` modules. The table in `modules.rs` says
     /// which helper it becomes and how the arguments line up, so nothing about
     /// the shape of a built-in is written down twice.
+    /// A call to a top-level function: arguments coerced to the
+    /// representation it was compiled with, and the count appended when it has
+    /// defaults for the callee to fill in.
+    fn call_free(
+        &mut self,
+        sig: &FnSig,
+        c: &'a CallExpression<'a>,
+        ty: Ty,
+        repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        let mut args = self.args_for(c, sig)?;
+        if !sig.rest && sig.params.len() > sig.min_args {
+            let given = c.arguments.len();
+            for (t, r) in sig.params.iter().zip(&sig.param_repr).skip(given) {
+                args.push(zero_of(t, *r));
+            }
+            args.push(Operand::Const(Const::Int(given as i64)));
+        }
+        let ret = if sig.is_async { Ty::Promise(Box::new(sig.ret.clone())) } else { ty };
+        let rv = self.user_call(sig.ll_name.clone(), args, ret.clone(), repr);
+        Ok((rv, ret, repr))
+    }
+
+    /// A named function used as a value. A closure's ABI takes an environment
+    /// pointer and passes every number as a double, which a function with
+    /// integer parameters does not, so it is reached through a thunk rather
+    /// than directly.
+    fn fn_as_value(&mut self, key: &str, sig: &FnSig) -> (RValue, Ty, Repr) {
+        self.fn_thunks.insert(key.to_string());
+        let ty = Ty::Fn(Box::new(crate::ty::FnTy {
+            params: sig.params.clone(),
+            ret: sig.ret.clone(),
+        }));
+        (
+            RValue::Closure { func: format!("ts.{key}.thunk"), env: Vec::new(), env_shape: 0 },
+            ty,
+            Repr::F64,
+        )
+    }
+
     fn module_call(
         &mut self,
-        module: &str,
+        dep: Dep,
         member: &str,
         c: &'a CallExpression<'a>,
+        ty: Ty,
+        repr: Repr,
     ) -> R<(RValue, Ty, Repr)> {
+        let module = match dep {
+            Dep::Builtin(m) => m,
+            // A namespace import of a source file is resolved at compile time,
+            // so `m.parse(s)` is the same direct call `parse(s)` would be.
+            Dep::File(f) => {
+                let e = self.a.exports[f as usize].get(member).cloned().unwrap_or_default();
+                let Some(k) = e.func else {
+                    return err(
+                        self.file,
+                        c.span,
+                        format!("`{member}` is not a function exported by that module"),
+                    );
+                };
+                let sig = self.a.fns[&k].clone();
+                return self.call_free(&sig, c, ty, repr);
+            }
+        };
         let Some(m) = crate::modules::find(module, member) else {
-            return err(
+            return err(self.file, 
                 c.span,
                 format!("`{module}.{member}` is not supported yet in the MIR builder"),
             );
@@ -2540,7 +3116,7 @@ impl<'a> Builder<'a> {
         match m.lower {
             crate::modules::Lower::Rt(name, spec) => {
                 let Some(rt) = crate::rt::find(name) else {
-                    return err(c.span, format!("the runtime has no `{name}`"));
+                    return err(self.file, c.span, format!("the runtime has no `{name}`"));
                 };
                 let mut args = Vec::new();
                 for a in spec {
@@ -2548,7 +3124,7 @@ impl<'a> Builder<'a> {
                         crate::modules::Arg::At(i) => match supplied.get(*i) {
                             Some(o) => o.clone(),
                             None => {
-                                return err(
+                                return err(self.file, 
                                     c.span,
                                     format!("`{module}.{member}` needs {} arguments", i + 1),
                                 )
@@ -2569,7 +3145,7 @@ impl<'a> Builder<'a> {
             }
             crate::modules::Lower::Value(name) => {
                 let Some(rt) = crate::rt::find(name) else {
-                    return err(c.span, format!("the runtime has no `{name}`"));
+                    return err(self.file, c.span, format!("the runtime has no `{name}`"));
                 };
                 let rv = self.rt_call(rt.name, vec![], ret.clone(), ret_repr);
                 Ok((rv, ret, ret_repr))
@@ -2606,7 +3182,7 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call("ts_path_join", vec![arr], ret.clone(), ret_repr);
                 Ok((rv, ret, ret_repr))
             }
-            _ => err(
+            _ => err(self.file, 
                 span,
                 format!("`{module}.{member}` is not supported yet in the MIR builder"),
             ),
@@ -2629,12 +3205,42 @@ impl<'a> Builder<'a> {
     /// Reading a property off a module, such as `process.argv`.
     fn module_property(
         &mut self,
-        module: &str,
+        dep: Dep,
         name: &str,
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
+        let module = match dep {
+            Dep::Builtin(m) => m,
+            Dep::File(f) => {
+                let e = self.a.exports[f as usize].get(name).cloned().unwrap_or_default();
+                if let Some(sym) = e.var {
+                    if let Some((g, ty, repr)) = self.globals.get(&sym).cloned() {
+                        return Ok((RValue::Load(Place::Global(g)), ty, repr));
+                    }
+                    if let Some(&l) = self.vars.get(&sym) {
+                        let ty = self.body.ty_of(l).clone();
+                        let repr = self.body.repr_of(l);
+                        let place = if self.body.locals[l as usize].boxed {
+                            Place::Cell(l)
+                        } else {
+                            Place::Local(l)
+                        };
+                        return Ok((RValue::Use(Operand::Copy(place)), ty, repr));
+                    }
+                }
+                if let Some(k) = e.func {
+                    let sig = self.a.fns[&k].clone();
+                    return Ok(self.fn_as_value(&k, &sig));
+                }
+                return err(
+                    self.file,
+                    span,
+                    format!("`{name}` has to be imported by name to be used here"),
+                );
+            }
+        };
         let Some(m) = crate::modules::find(module, name) else {
-            return err(span, format!("`{module}.{name}` is not supported yet in the MIR builder"));
+            return err(self.file, span, format!("`{module}.{name}` is not supported yet in the MIR builder"));
         };
         let ret = (m.ret)();
         match m.lower {
@@ -2643,18 +3249,18 @@ impl<'a> Builder<'a> {
                 Ok((rv, ret, Repr::F64))
             }
             crate::modules::Lower::Custom => {
-                err(span, format!("`{module}.{name}` is not supported yet in the MIR builder"))
+                err(self.file, span, format!("`{module}.{name}` is not supported yet in the MIR builder"))
             }
         }
     }
 
     /// The module an expression names, whether through a namespace import or
     /// the bare global.
-    fn module_of(&self, e: &'a Expression<'a>) -> Option<String> {
+    fn module_of(&self, e: &'a Expression<'a>) -> Option<Dep> {
         let Expression::Identifier(id) = e else { return None };
-        match self.sem.scoping().get_reference(id.reference_id()).symbol_id() {
-            Some(sym) => self.a.namespaces.get(&sym).cloned(),
-            None => crate::modules::normalise(id.name.as_str()).map(str::to_string),
+        match self.sym_of_ref(id) {
+            Some(sym) => self.a.namespaces.get(&sym).copied(),
+            None => crate::modules::normalise(id.name.as_str()).map(Dep::Builtin),
         }
     }
 
@@ -2668,7 +3274,7 @@ impl<'a> Builder<'a> {
         let mut values = Vec::new();
         for arg in &c.arguments {
             let Some(e) = arg.as_expression() else {
-                return err(c.span, "spread arguments are not supported yet in the MIR builder");
+                return err(self.file, c.span, "spread arguments are not supported yet in the MIR builder");
             };
             let (rv, t, r) = self.expr(e)?;
             let o = self.materialise(rv, t.clone(), r);
@@ -2699,7 +3305,7 @@ impl<'a> Builder<'a> {
         let args = self.args_as(c, &params, &reprs)?;
         if let Some((_, intr)) = crate::infer::MATH_UNARY.iter().find(|(n, _)| *n == prop) {
             if args.len() != 1 {
-                return err(c.span, format!("`Math.{prop}` takes one argument"));
+                return err(self.file, c.span, format!("`Math.{prop}` takes one argument"));
             }
             return Ok((
                 RValue::Call {
@@ -2719,7 +3325,7 @@ impl<'a> Builder<'a> {
             .find(|(n, _)| *n == prop)
         {
             if args.len() != 2 {
-                return err(c.span, format!("`Math.{prop}` takes two arguments"));
+                return err(self.file, c.span, format!("`Math.{prop}` takes two arguments"));
             }
             return Ok((
                 RValue::Call {
@@ -2777,7 +3383,7 @@ impl<'a> Builder<'a> {
             // and a sign extension rather than anything floating point.
             "imul" => {
                 if args.len() != 2 {
-                    return err(c.span, "`Math.imul` takes two arguments");
+                    return err(self.file, c.span, "`Math.imul` takes two arguments");
                 }
                 let a = self.coerce(args[0].clone(), Ty::Num, Repr::F64, Repr::Int);
                 let b = self.coerce(args[1].clone(), Ty::Num, Repr::F64, Repr::Int);
@@ -2792,7 +3398,7 @@ impl<'a> Builder<'a> {
             }
             "round" => {
                 if args.len() != 1 {
-                    return err(c.span, "`Math.round` takes one argument");
+                    return err(self.file, c.span, "`Math.round` takes one argument");
                 }
                 // JavaScript rounds halves up, towards positive infinity, which
                 // llvm.round does not: it rounds away from zero.
@@ -2811,7 +3417,7 @@ impl<'a> Builder<'a> {
                     repr,
                 ))
             }
-            _ => err(c.span, format!("`Math.{prop}` is not supported yet in the MIR builder")),
+            _ => err(self.file, c.span, format!("`Math.{prop}` is not supported yet in the MIR builder")),
         }
     }
 
@@ -2895,7 +3501,7 @@ impl<'a> Builder<'a> {
     fn map_entries(&mut self, map: Operand, k: &Ty, v: &Ty, span: Span) -> R<RValue> {
         let items = vec![k.clone(), v.clone()];
         let Some(&shape) = self.a.tuple_shape.get(&items) else {
-            return err(span, "this tuple type has no layout");
+            return err(self.file, span, "this tuple type has no layout");
         };
         let pair = Ty::Tuple(items.clone());
         let kt = Ty::Array(Box::new(k.clone()));
@@ -2907,7 +3513,7 @@ impl<'a> Builder<'a> {
         let vrv = self.rt_call("ts_map_values", vec![map], vt.clone(), Repr::F64);
         let vals = self.materialise(vrv, vt, Repr::F64);
         let (Some(kbase), Some(vbase)) = (keys.local(), vals.local()) else {
-            return err(span, "this map is not supported yet in the MIR builder");
+            return err(self.file, span, "this map is not supported yet in the MIR builder");
         };
 
         let len = self.into_temp(RValue::Len(keys.clone()), Ty::Num, Repr::Int);
@@ -2987,7 +3593,7 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<()> {
         let Some(base) = src.local() else {
-            return err(span, "spreading this expression is not supported yet in the MIR builder");
+            return err(self.file, span, "spreading this expression is not supported yet in the MIR builder");
         };
         let idx = self.body.new_temp(Ty::Num, Repr::Int);
         self.emit(StmtKind::Assign(
@@ -3082,7 +3688,7 @@ impl<'a> Builder<'a> {
                 let mut last = None;
                 for arg in &c.arguments {
                     let Some(e) = arg.as_expression() else {
-                        return err(span, "spread arguments are not supported yet in the MIR builder");
+                        return err(self.file, span, "spread arguments are not supported yet in the MIR builder");
                     };
                     let (rv, t, r) = self.expr_as(e, elem, elem_repr)?;
                     let v = self.materialise(rv, t, r);
@@ -3179,7 +3785,7 @@ impl<'a> Builder<'a> {
                 // type, which a generic runtime helper would have to branch on.
                 let args = self.args_as(c, &[elem.clone()], &[elem_repr])?;
                 let Some(needle) = args.first().cloned() else {
-                    return err(span, format!("`{prop}` needs a value"));
+                    return err(self.file, span, format!("`{prop}` needs a value"));
                 };
                 let want_index = prop != "includes";
                 let out = self.temp(ty.clone(), repr);
@@ -3212,7 +3818,7 @@ impl<'a> Builder<'a> {
 
                 self.start(body_b);
                 let Some(base) = recv.local() else {
-                    return err(span, format!("`{prop}` on this expression is not supported yet"));
+                    return err(self.file, span, format!("`{prop}` on this expression is not supported yet"));
                 };
                 let item = self.into_temp(
                     RValue::Load(Place::Index {
@@ -3291,7 +3897,7 @@ impl<'a> Builder<'a> {
             "fill" => {
                 let args = self.args_as(c, &[elem.clone()], &[elem_repr])?;
                 let Some(v) = args.first().cloned() else {
-                    return err(span, "`fill` needs a value");
+                    return err(self.file, span, "`fill` needs a value");
                 };
                 let idx = self.body.new_temp(Ty::Num, Repr::Int);
                 self.emit(StmtKind::Assign(
@@ -3312,7 +3918,7 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::If { cond: more, then: body_b, else_: exit });
                 self.start(body_b);
                 let Some(base) = recv.local() else {
-                    return err(span, "`fill` on this expression is not supported yet");
+                    return err(self.file, span, "`fill` on this expression is not supported yet");
                 };
                 self.emit(StmtKind::Assign(
                     Place::Index {
@@ -3343,7 +3949,7 @@ impl<'a> Builder<'a> {
                 );
                 Ok((rv, ty, repr))
             }
-            other => err(
+            other => err(self.file, 
                 span,
                 format!("`Array.{other}` is not supported yet in the MIR builder"),
             ),
@@ -3367,7 +3973,7 @@ impl<'a> Builder<'a> {
         let (kty, vty) = match base {
             Ty::Map(k, v) => ((**k).clone(), (**v).clone()),
             Ty::Set(t) => ((**t).clone(), (**t).clone()),
-            _ => return err(span, "not a collection"),
+            _ => return err(self.file, span, "not a collection"),
         };
         let is_set = matches!(base, Ty::Set(_));
 
@@ -3383,7 +3989,7 @@ impl<'a> Builder<'a> {
         match prop {
             "set" | "add" => {
                 let Some((kn, ks)) = key else {
-                    return err(span, format!("`{prop}` needs a key"));
+                    return err(self.file, span, format!("`{prop}` needs a key"));
                 };
                 let held = !is_set && crate::rc::runtime_counts(&vty);
                 let (slot_ty, slot_repr) =
@@ -3400,7 +4006,7 @@ impl<'a> Builder<'a> {
                     Operand::Const(Const::Int(0))
                 } else {
                     let Some(e) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
-                        return err(span, "`set` needs a value");
+                        return err(self.file, span, "`set` needs a value");
                     };
                     let (rv, t, r) = self.expr_as(e, &vty, Repr::F64)?;
                     let v = self.materialise(rv, t, r);
@@ -3415,7 +4021,7 @@ impl<'a> Builder<'a> {
             }
             "has" => {
                 let Some((kn, ks)) = key else {
-                    return err(span, "`has` needs a key");
+                    return err(self.file, span, "`has` needs a key");
                 };
                 let slot = self.into_temp(
                     self.rt_call_args("ts_map_slot", vec![recv, kn, ks]),
@@ -3431,7 +4037,7 @@ impl<'a> Builder<'a> {
             }
             "get" => {
                 let Some((kn, ks)) = key else {
-                    return err(span, "`get` needs a key");
+                    return err(self.file, span, "`get` needs a key");
                 };
                 let held = crate::rc::runtime_counts(&vty);
                 let (slot_ty, slot_repr) =
@@ -3477,7 +4083,7 @@ impl<'a> Builder<'a> {
             }
             "delete" => {
                 let Some((kn, ks)) = key else {
-                    return err(span, "`delete` needs a key");
+                    return err(self.file, span, "`delete` needs a key");
                 };
                 let rv = self.rt_call("ts_map_delete", vec![recv, kn, ks], Ty::Bool, Repr::Int);
                 Ok((rv, Ty::Bool, Repr::Int))
@@ -3491,7 +4097,7 @@ impl<'a> Builder<'a> {
                 let (kt, vt) = match base.inner() {
                     Ty::Map(k, v) => ((**k).clone(), (**v).clone()),
                     Ty::Set(t) => ((**t).clone(), (**t).clone()),
-                    _ => return err(span, "`entries` needs a collection"),
+                    _ => return err(self.file, span, "`entries` needs a collection"),
                 };
                 let pair = Ty::Tuple(vec![kt.clone(), vt.clone()]);
                 let arr_ty = Ty::Array(Box::new(pair));
@@ -3515,7 +4121,7 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call("ts_iter_new", vec![arr], ty.clone(), repr);
                 Ok((rv, ty, repr))
             }
-            other => err(
+            other => err(self.file, 
                 span,
                 format!("`{other}` on a collection is not supported yet in the MIR builder"),
             ),
@@ -3553,7 +4159,7 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
         let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) else {
-            return err(span, format!("`Array.{prop}` needs a callback"));
+            return err(self.file, span, format!("`Array.{prop}` needs a callback"));
         };
         // reduce takes its seed second, and it is evaluated before the loop.
         let seed = match prop {
@@ -3562,7 +4168,7 @@ impl<'a> Builder<'a> {
                     let (rv, t, r) = self.expr_as(e, &ty, repr)?;
                     Some(self.materialise(rv, t, r))
                 }
-                None => return err(span, "`Array.reduce` without a seed is not supported yet"),
+                None => return err(self.file, span, "`Array.reduce` without a seed is not supported yet"),
             },
             _ => None,
         };
@@ -3571,7 +4177,7 @@ impl<'a> Builder<'a> {
 
         let elem_ty = if elem.is_num() { Ty::Num } else { elem.clone() };
         let Some(base) = recv.local() else {
-            return err(span, format!("`Array.{prop}` on this expression is not supported yet"));
+            return err(self.file, span, format!("`Array.{prop}` on this expression is not supported yet"));
         };
 
         // The result, seeded by what the method produces.
@@ -3625,7 +4231,7 @@ impl<'a> Builder<'a> {
             }
             "forEach" => {}
             other => {
-                return err(
+                return err(self.file, 
                     span,
                     format!("`Array.{other}` is not supported yet in the MIR builder"),
                 )
@@ -3785,7 +4391,7 @@ impl<'a> Builder<'a> {
         repr: Repr,
     ) -> R<(RValue, Ty, Repr)> {
         let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) else {
-            return err(c.span, format!("`Object.{prop}` takes one argument"));
+            return err(self.file, c.span, format!("`Object.{prop}` takes one argument"));
         };
         let (rv, at, ar) = self.expr(arg)?;
         let o = self.materialise(rv, at.clone(), ar);
@@ -3798,7 +4404,7 @@ impl<'a> Builder<'a> {
                     self.map_entries(o, &k, &v, c.span)?
                 }
                 other => {
-                    return err(
+                    return err(self.file, 
                         c.span,
                         format!("`Object.{other}` is not supported yet in the MIR builder"),
                     )
@@ -3807,19 +4413,37 @@ impl<'a> Builder<'a> {
             return Ok((rv, ty, repr));
         }
         let Ty::Shape(idx) = at.inner().clone() else {
-            return err(
+            return err(self.file, 
                 c.span,
                 format!("`Object.{prop}` over {at} is not supported yet in the MIR builder"),
             );
         };
         let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
-            return err(c.span, "unknown object layout");
+            return err(self.file, c.span, "unknown object layout");
         };
+        // `Object.keys` answers in JavaScript's enumeration order, not in the
+        // order the fields are laid out. One layout can only carry one such
+        // order, so a program that wrote this object's keys two ways has no
+        // single right answer here.
+        if shape.key_conflict {
+            return err(
+                self.file,
+                c.span,
+                format!(
+                    "`Object.{prop}` needs one property order, and this layout was written with more than one"
+                ),
+            );
+        }
+        let order: Vec<usize> = shape
+            .keys
+            .iter()
+            .filter_map(|k| shape.fields.iter().position(|f| &f.name == k))
+            .collect();
         if prop == "keys" {
             let mut items = Vec::new();
-            for f in &shape.fields {
-                let i = self.intern(&f.name);
-                items.push(Operand::Const(Const::Str(i)));
+            for &i in &order {
+                let s = self.intern(&shape.fields[i].name);
+                items.push(Operand::Const(Const::Str(s)));
             }
             return Ok((
                 RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
@@ -3828,16 +4452,17 @@ impl<'a> Builder<'a> {
             ));
         }
         let Some(base) = o.local() else {
-            return err(c.span, "this object is not supported yet in the MIR builder");
+            return err(self.file, c.span, "this object is not supported yet in the MIR builder");
         };
         let Ty::Array(elem) = ty.inner().clone() else {
-            return err(c.span, format!("`Object.{prop}` should produce an array"));
+            return err(self.file, c.span, format!("`Object.{prop}` should produce an array"));
         };
         let elem = (*elem).clone();
         match prop {
             "values" => {
                 let mut items = Vec::new();
-                for (i, f) in shape.fields.iter().enumerate() {
+                for &i in &order {
+                    let f = &shape.fields[i].clone();
                     let load = RValue::Load(Place::Field {
                         base,
                         index: i as u32,
@@ -3851,14 +4476,15 @@ impl<'a> Builder<'a> {
             }
             "entries" => {
                 let Ty::Tuple(parts) = elem.inner().clone() else {
-                    return err(c.span, "`Object.entries` should produce pairs");
+                    return err(self.file, c.span, "`Object.entries` should produce pairs");
                 };
                 let Some(&tshape) = self.a.tuple_shape.get(&parts) else {
-                    return err(c.span, "this tuple type has no layout");
+                    return err(self.file, c.span, "this tuple type has no layout");
                 };
                 let vty = parts.get(1).cloned().unwrap_or(Ty::Num);
                 let mut items = Vec::new();
-                for (i, f) in shape.fields.iter().enumerate() {
+                for &i in &order {
+                    let f = &shape.fields[i].clone();
                     let name = self.intern(&f.name);
                     let load = RValue::Load(Place::Field {
                         base,
@@ -3879,7 +4505,7 @@ impl<'a> Builder<'a> {
                 }
                 Ok((RValue::Array { elem, elem_repr: Repr::F64, items }, ty, Repr::F64))
             }
-            other => err(
+            other => err(self.file, 
                 c.span,
                 format!("`Object.{other}` is not supported yet in the MIR builder"),
             ),
@@ -3897,7 +4523,7 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         let args = self.args_as(c, &[Ty::Num], &[Repr::F64])?;
         let Some(v) = args.first().cloned() else {
-            return err(c.span, format!("`Number.{prop}` takes one argument"));
+            return err(self.file, c.span, format!("`Number.{prop}` takes one argument"));
         };
         match prop {
             // x is an integer when truncating it changes nothing, and NaN and
@@ -3939,7 +4565,7 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call("ts_parse_int", vec![v, radix], ty.clone(), repr);
                 Ok((rv, ty, repr))
             }
-            other => err(
+            other => err(self.file, 
                 c.span,
                 format!("`Number.{other}` is not supported yet in the MIR builder"),
             ),
@@ -3977,7 +4603,7 @@ impl<'a> Builder<'a> {
         match &base {
             Ty::Str => {
                 let Some(sg) = crate::builtins::string_method(&prop) else {
-                    return err(m_span, format!("`String.{prop}` is not supported yet in the MIR builder"));
+                    return err(self.file, m_span, format!("`String.{prop}` is not supported yet in the MIR builder"));
                 };
                 let args = self.args_as(c, &sg.params, &vec![Repr::F64; sg.params.len()])?;
                 return self.string_method(&prop, recv, args, ty, repr, m_span);
@@ -3991,7 +4617,7 @@ impl<'a> Builder<'a> {
             }
             Ty::Iter(elem) => {
                 if prop != "next" {
-                    return err(m_span, format!("`{base}` has no method `{prop}`"));
+                    return err(self.file, m_span, format!("`{base}` has no method `{prop}`"));
                 }
                 let e = (**elem).clone();
                 return self.iter_next(recv, e, ty, m_span);
@@ -4012,7 +4638,7 @@ impl<'a> Builder<'a> {
                         self.rt_call("ts_num_to_str", vec![recv], ty.clone(), repr)
                     }
                     other => {
-                        return err(
+                        return err(self.file, 
                             m_span,
                             format!("`Number.{other}` is not supported yet in the MIR builder"),
                         )
@@ -4023,10 +4649,10 @@ impl<'a> Builder<'a> {
             Ty::Class(name) => {
                 let Some(sig) = self.a.classes.get(name).and_then(|c| c.methods.get(&prop)).cloned()
                 else {
-                    return err(m_span, format!("`{name}` has no method `{prop}`"));
+                    return err(self.file, m_span, format!("`{name}` has no method `{prop}`"));
                 };
                 let mut args = vec![recv.clone()];
-                args.extend(self.args_as(c, &sig.params, &sig.param_repr)?);
+                args.extend(self.args_for(c, &sig)?);
                 let func = match self.virtual_slot(name, &prop) {
                     Some(slot) => {
                         Callee::Virtual { recv, class: name.clone(), slot }
@@ -4038,7 +4664,7 @@ impl<'a> Builder<'a> {
             }
             _ => {}
         }
-        err(m_span, format!("calling `{prop}` on {base} is not supported yet in the MIR builder"))
+        err(self.file, m_span, format!("calling `{prop}` on {base} is not supported yet in the MIR builder"))
     }
 
     /// `it.next()` yields `{ done, value }`. The runtime hands back the slot
@@ -4046,10 +4672,10 @@ impl<'a> Builder<'a> {
     /// is decides both fields.
     fn iter_next(&mut self, recv: Operand, elem: Ty, ty: Ty, span: Span) -> R<(RValue, Ty, Repr)> {
         let Ty::Shape(idx) = ty.inner().clone() else {
-            return err(span, "an iterator result needs an object type");
+            return err(self.file, span, "an iterator result needs an object type");
         };
         let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
-            return err(span, "unknown object layout");
+            return err(self.file, span, "unknown object layout");
         };
         // The payload is one eight-byte slot whatever it holds, which is what
         // lets one helper serve every element type.
@@ -4179,7 +4805,7 @@ impl<'a> Builder<'a> {
             "localeCompare" => {
                 self.rt_call("ts_str_cmp", vec![recv, args.remove(0)], ty.clone(), repr)
             }
-            other => return err(span, format!("`String.{other}` is not supported yet in the MIR builder")),
+            other => return err(self.file, span, format!("`String.{other}` is not supported yet in the MIR builder")),
         };
         Ok((rv, ty, repr))
     }
@@ -4239,7 +4865,7 @@ impl<'a> Builder<'a> {
                 }
                 self.call(call)
             }
-            other => err(other.span(), "this optional chain is not supported yet in the MIR builder"),
+            other => err(self.file, other.span(), "this optional chain is not supported yet in the MIR builder"),
         }
     }
 
@@ -4273,12 +4899,40 @@ impl<'a> Builder<'a> {
         let _ty = self.node_ty(node);
         let _repr = self.node_repr(node);
         let prop = m.property.name.as_str();
+        if let Some(e) = self.enum_value(&m.object) {
+            let Some(v) = self.a.enums[&e].value(prop).cloned() else {
+                return err(self.file, m.span, format!("`{e}` has no member `{prop}`"));
+            };
+            let (rv, t, r) = self.enum_const(&v);
+            let node = m.node_id();
+            let want = self.node_ty(node);
+            let wr = self.node_repr(node);
+            return Ok(self.convert(rv, t, r, &want, wr));
+        }
+        if let Some(c) = self.class_value(&m.object) {
+            if let Some((owner, f)) = self.a.static_field(&c, prop) {
+                let g = Analysis::static_global(&owner, prop);
+                return Ok((RValue::Load(Place::Global(g)), f.ty, f.repr));
+            }
+            if let Some(sig) = self.a.static_method(&c, prop) {
+                let key = sig.ll_name.trim_start_matches('@').to_string();
+                return Ok(self.fn_as_value(&key, &sig));
+            }
+            return err(self.file, m.span, format!("`{c}` has no static `{prop}`"));
+        }
+        if matches!(&m.object, Expression::ImportMeta(_)) {
+            let Some(text) = self.graph.unit(self.file).meta(prop) else {
+                return err(self.file, m.span, format!("`import.meta.{prop}` is not supported"));
+            };
+            let i = self.intern(&text);
+            return Ok((RValue::Use(Operand::Const(Const::Str(i))), Ty::Str, Repr::F64));
+        }
         if let Some(module) = self.module_of(&m.object) {
-            return self.module_property(&module, prop, m.span);
+            return self.module_property(module, prop, m.span);
         }
         // Math.PI and friends are constants read as properties, not calls.
         if let Expression::Identifier(obj) = &m.object {
-            if self.sem.scoping().get_reference(obj.reference_id()).symbol_id().is_none() {
+            if self.sym_of_ref(obj).is_none() {
                 if let Some(k) = numeric_constant(obj.name.as_str(), prop) {
                     let node = m.node_id();
                     let repr = self.node_repr(node);
@@ -4331,7 +4985,7 @@ impl<'a> Builder<'a> {
                     RValue::Use(Operand::Const(Const::Int(items.len() as i64)))
                 }
                 other => {
-                    return err(
+                    return err(self.file, 
                         span,
                         format!("`{other}.length` is not supported yet in the MIR builder"),
                     )
@@ -4342,13 +4996,13 @@ impl<'a> Builder<'a> {
 
         if let Ty::Shape(idx) = &base {
             let Some(shape) = self.a.shapes.get(*idx as usize).cloned() else {
-                return err(span, "unknown object layout");
+                return err(self.file, span, "unknown object layout");
             };
             let Some(index) = shape.fields.iter().position(|f| f.name == prop) else {
-                return err(span, format!("this object has no field `{prop}`"));
+                return err(self.file, span, format!("this object has no field `{prop}`"));
             };
             let Some(l) = o.local() else {
-                return err(span, "this field access is not supported yet in the MIR builder");
+                return err(self.file, span, "this field access is not supported yet in the MIR builder");
             };
             let place =
                 Place::Field { base: l, index: index as u32, owner: FieldOwner::Shape(*idx) };
@@ -4357,17 +5011,17 @@ impl<'a> Builder<'a> {
         }
         if let Ty::Class(name) = &base {
             let Some(info) = self.a.classes.get(name) else {
-                return err(span, format!("unknown class `{name}`"));
+                return err(self.file, span, format!("unknown class `{name}`"));
             };
             if let Some(g) = info.getters.get(prop).cloned() {
                 let rv = self.user_call(g.ll_name.clone(), vec![o], g.ret.clone(), g.ret_repr);
                 return Ok(self.convert(rv, g.ret, g.ret_repr, &ty, repr));
             }
             let Some(index) = info.fields.iter().position(|f| f.name == prop) else {
-                return err(span, format!("`{name}` has no field `{prop}`"));
+                return err(self.file, span, format!("`{name}` has no field `{prop}`"));
             };
             let Some(l) = o.local() else {
-                return err(span, "this field access is not supported yet in the MIR builder");
+                return err(self.file, span, "this field access is not supported yet in the MIR builder");
             };
             let place = Place::Field {
                 base: l,
@@ -4377,10 +5031,43 @@ impl<'a> Builder<'a> {
             let f = info.fields[index].clone();
             return Ok(self.convert(RValue::Load(place), f.ty, f.repr, &ty, repr));
         }
-        err(span, format!("reading `{prop}` off {base} is not supported yet in the MIR builder"))
+        err(self.file, span, format!("reading `{prop}` off {base} is not supported yet in the MIR builder"))
     }
 
     fn computed_member(&mut self, m: &'a ComputedMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        if let Some(e) = self.enum_value(&m.object) {
+            let info = self.a.enums[&e].clone();
+            if let Expression::StringLiteral(name) = &m.expression {
+                let Some(v) = info.value(name.value.as_str()).cloned() else {
+                    return err(self.file, m.span, format!("`{e}` has no member `{}`", name.value));
+                };
+                return Ok(self.enum_const(&v));
+            }
+            // `E[n]` is the reverse lookup, which is a constant array of the
+            // member names indexed by their values.
+            let Some(names) = info.dense_names() else {
+                return err(self.file, m.span, format!("`{e}` has no reverse lookup"));
+            };
+            let items: Vec<Operand> = names
+                .iter()
+                .map(|n| {
+                    let i = self.intern(n);
+                    Operand::Const(Const::Str(i))
+                })
+                .collect();
+            let arr_ty = Ty::Array(Box::new(Ty::Str));
+            let table = self.into_temp(
+                RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
+                arr_ty.clone(),
+                Repr::F64,
+            );
+            return self.index_on(
+                (table, arr_ty, Repr::F64),
+                &m.expression,
+                m.node_id(),
+                m.span,
+            );
+        }
         let (orv, ot, or_) = self.expr(&m.object)?;
         let o = self.materialise(orv, ot.clone(), or_);
         self.index_on((o, ot, or_), &m.expression, m.node_id(), m.span)
@@ -4399,7 +5086,7 @@ impl<'a> Builder<'a> {
         let (irv, it, ir) = self.expr(index)?;
         let idx = self.materialise(irv, it, ir);
         let Some(l) = o.local() else {
-            return err(span, "this index expression is not supported yet in the MIR builder");
+            return err(self.file, span, "this index expression is not supported yet in the MIR builder");
         };
         let m_span = span;
         match ot.inner() {
@@ -4460,20 +5147,20 @@ impl<'a> Builder<'a> {
             // is not a tuple element read.
             Ty::Tuple(items) => {
                 let Expression::NumericLiteral(n) = index else {
-                    return err(
+                    return err(self.file, 
                         m_span,
                         "a tuple index has to be a literal in the MIR builder",
                     );
                 };
                 let at = n.value as usize;
                 let Some(ety) = items.get(at).cloned() else {
-                    return err(m_span, format!("this tuple has no element {at}"));
+                    return err(self.file, m_span, format!("this tuple has no element {at}"));
                 };
                 let Some(&shape) = self.a.tuple_shape.get(items) else {
-                    return err(m_span, "this tuple type has no layout");
+                    return err(self.file, m_span, "this tuple type has no layout");
                 };
                 let Some(l) = o.local() else {
-                    return err(m_span, "this tuple is not supported yet in the MIR builder");
+                    return err(self.file, m_span, "this tuple is not supported yet in the MIR builder");
                 };
                 let load = RValue::Load(Place::Field {
                     base: l,
@@ -4482,7 +5169,7 @@ impl<'a> Builder<'a> {
                 });
                 Ok(self.convert(load, ety, Repr::F64, &ty, repr))
             }
-            other => err(m_span, format!("indexing {other} is not supported yet in the MIR builder")),
+            other => err(self.file, m_span, format!("indexing {other} is not supported yet in the MIR builder")),
         }
     }
 
@@ -4536,10 +5223,37 @@ impl<'a> Builder<'a> {
     }
 
     fn new_expr(&mut self, n: &'a NewExpression<'a>) -> R<(RValue, Ty, Repr)> {
-        let Expression::Identifier(id) = &n.callee else {
-            return err(n.span, "this `new` form is not supported yet in the MIR builder");
+        let cname = match &n.callee {
+            Expression::Identifier(id) => {
+                let local = id.name.as_str();
+                self.class_key(local).cloned().unwrap_or_else(|| local.to_string())
+            }
+            Expression::StaticMemberExpression(m) => {
+                let key = match self.module_of(&m.object) {
+                    Some(Dep::File(f)) => self.a.exports[f as usize]
+                        .get(m.property.name.as_str())
+                        .and_then(|e| e.class.clone()),
+                    _ => None,
+                };
+                match key {
+                    Some(k) => k,
+                    None => {
+                        return err(
+                            self.file,
+                            n.span,
+                            "this `new` form is not supported yet in the MIR builder",
+                        )
+                    }
+                }
+            }
+            _ => {
+                return err(
+                    self.file,
+                    n.span,
+                    "this `new` form is not supported yet in the MIR builder",
+                )
+            }
         };
-        let cname = id.name.to_string();
         if cname == "Promise" {
             let node = n.node_id();
             let ty = self.node_ty(node);
@@ -4571,7 +5285,7 @@ impl<'a> Builder<'a> {
             );
             let resolve = self.materialise(rv, fnty, Repr::F64);
             let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
-                return err(n.span, "`new Promise` takes an executor");
+                return err(self.file, n.span, "`new Promise` takes an executor");
             };
             let (erv, et, er) = self.expr(e)?;
             let exec = self.materialise(erv, et, er);
@@ -4605,13 +5319,13 @@ impl<'a> Builder<'a> {
             return Ok((rv, ty, Repr::F64));
         }
         let Some(info) = self.a.classes.get(&cname).cloned() else {
-            return err(n.span, format!("`new {cname}` is not supported yet in the MIR builder"));
+            return err(self.file, n.span, format!("`new {cname}` is not supported yet in the MIR builder"));
         };
         let params = info.ctor.clone().unwrap_or_default();
         let mut args = Vec::new();
         for (i, arg) in n.arguments.iter().enumerate() {
             let Some(e) = arg.as_expression() else {
-                return err(n.span, "spread arguments are not supported yet in the MIR builder");
+                return err(self.file, n.span, "spread arguments are not supported yet in the MIR builder");
             };
             let want = params.get(i).cloned().unwrap_or(Ty::Void);
             let wr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
@@ -4648,7 +5362,7 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
         let Some(lam) = self.a.lambdas.get(&node).cloned() else {
-            return err(span, "this function value is not supported yet in the MIR builder");
+            return err(self.file, span, "this function value is not supported yet in the MIR builder");
         };
 
         // The environment layout is one slot per capture, each held in the
@@ -4682,7 +5396,7 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let Some(&l) = self.vars.get(sym) else {
-                return err(span, "a capture from an enclosing scope is not supported yet in the MIR builder");
+                return err(self.file, span, "a capture from an enclosing scope is not supported yet in the MIR builder");
             };
             let ty = self.body.ty_of(l).clone();
             let repr = self.body.repr_of(l);
@@ -4915,12 +5629,15 @@ impl<'a> Builder<'a> {
 
     /// The spawner half: pack the arguments into a frame, start the coroutine,
     /// and hand back the promise it will settle.
-    pub fn build_spawners(&mut self, program: &'a Program<'a>) -> R<Vec<Body>> {
+    pub fn build_spawners(&mut self) -> R<Vec<Body>> {
+        self.each_file(Self::spawners_of)
+    }
+
+    fn spawners_of(&mut self, body: &'a [Statement<'a>]) -> R<Vec<Body>> {
         let mut out = Vec::new();
-        for stmt in &program.body {
-            let Statement::FunctionDeclaration(f) = stmt else { continue };
+        for f in crate::loader::top_level(body).iter().filter_map(|t| t.as_fn()) {
             let Some(id) = &f.id else { continue };
-            let Some(sig) = self.a.fns.get(id.name.as_str()).cloned() else { continue };
+            let Some(sig) = self.fn_sig(id.name.as_str()).cloned() else { continue };
             if !sig.is_async {
                 continue;
             }
@@ -5022,10 +5739,10 @@ impl<'a> Builder<'a> {
         let node = o.node_id();
         let ty = self.node_ty(node);
         let Ty::Shape(idx) = ty.inner().clone() else {
-            return err(o.span, "an object literal of this type is not supported yet in the MIR builder");
+            return err(self.file, o.span, "an object literal of this type is not supported yet in the MIR builder");
         };
         let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
-            return err(o.span, "unknown object layout");
+            return err(self.file, o.span, "unknown object layout");
         };
 
         // Fields are written in layout order, not source order, so a literal
@@ -5033,13 +5750,13 @@ impl<'a> Builder<'a> {
         let mut values: Vec<Option<Operand>> = vec![None; shape.fields.len()];
         for prop in &o.properties {
             let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                return err(o.span, "spread in an object literal is not supported yet in the MIR builder");
+                return err(self.file, o.span, "spread in an object literal is not supported yet in the MIR builder");
             };
             let Some(name) = crate::infer::prop_name(&p.key) else {
-                return err(o.span, "a computed key is not supported yet in the MIR builder");
+                return err(self.file, o.span, "a computed key is not supported yet in the MIR builder");
             };
             let Some(at) = shape.fields.iter().position(|f| f.name == name) else {
-                return err(o.span, format!("this layout has no field `{name}`"));
+                return err(self.file, o.span, format!("this layout has no field `{name}`"));
             };
             let f = shape.fields[at].clone();
             let (rv, t, r) = self.expr_as(&p.value, &f.ty, f.repr)?;
@@ -5061,12 +5778,12 @@ impl<'a> Builder<'a> {
         let ty = self.node_ty(node);
         if let Ty::Tuple(items) = ty.inner().clone() {
             let Some(&shape) = self.a.tuple_shape.get(&items) else {
-                return err(a.span, "unknown tuple layout");
+                return err(self.file, a.span, "unknown tuple layout");
             };
             let mut fields = Vec::new();
             for (i, el) in a.elements.iter().enumerate() {
                 let Some(e) = el.as_expression() else {
-                    return err(a.span, "a hole in a tuple is not supported yet in the MIR builder");
+                    return err(self.file, a.span, "a hole in a tuple is not supported yet in the MIR builder");
                 };
                 let want = items.get(i).cloned().unwrap_or(Ty::Void);
                 let (rv, t, r) = self.expr_as(e, &want, Repr::F64)?;
@@ -5075,7 +5792,7 @@ impl<'a> Builder<'a> {
             return Ok((RValue::Tuple { shape, items: fields }, ty, Repr::F64));
         }
         let Ty::Array(elem) = ty.inner().clone() else {
-            return err(a.span, "an array literal of this type is not supported yet in the MIR builder");
+            return err(self.file, a.span, "an array literal of this type is not supported yet in the MIR builder");
         };
         let elem_repr = Repr::F64;
         // A literal with no spread is built in one go, which is the common case
@@ -5084,7 +5801,7 @@ impl<'a> Builder<'a> {
             let mut items = Vec::new();
             for el in &a.elements {
                 let Some(e) = el.as_expression() else {
-                    return err(
+                    return err(self.file, 
                         a.span,
                         "holes in array literals are not supported yet in the MIR builder",
                     );
@@ -5154,7 +5871,7 @@ impl<'a> Builder<'a> {
                         );
                         self.materialise(arr, Ty::Array(elem.clone()), Repr::F64)
                     } else {
-                        return err(
+                        return err(self.file, 
                             sp.span,
                             format!("spreading {st} is not supported yet in the MIR builder"),
                         );
@@ -5163,7 +5880,7 @@ impl<'a> Builder<'a> {
                 }
                 other => {
                     let Some(e) = other.as_expression() else {
-                        return err(
+                        return err(self.file, 
                             a.span,
                             "holes in array literals are not supported yet in the MIR builder",
                         );
@@ -5239,15 +5956,15 @@ impl<'a> Builder<'a> {
     fn target_place(&mut self, t: &'a AssignmentTarget<'a>) -> R<(Place, Ty, Repr)> {
         match t {
             AssignmentTarget::AssignmentTargetIdentifier(id) => {
-                let Some(sym) = self.sem.scoping().get_reference(id.reference_id()).symbol_id()
+                let Some(sym) = self.sym_of_ref(id)
                 else {
-                    return err(id.span, format!("`{}` is not a value", id.name));
+                    return err(self.file, id.span, format!("`{}` is not a value", id.name));
                 };
                 if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
                     return Ok((Place::Global(name), ty, repr));
                 }
                 let Some(&l) = self.vars.get(&sym) else {
-                    return err(
+                    return err(self.file, 
                         id.span,
                         format!("`{}` is not supported yet in the MIR builder", id.name),
                     );
@@ -5261,21 +5978,55 @@ impl<'a> Builder<'a> {
                 };
                 Ok((place, ty, repr))
             }
+            AssignmentTarget::PrivateFieldExpression(p) => {
+                let prop = format!("#{}", p.field.name);
+                let (orv, ot, or_) = self.expr(&p.object)?;
+                let o = self.materialise(orv, ot.clone(), or_);
+                let Some(base_local) = o.local() else {
+                    return err(self.file, p.span, "this assignment target is not supported yet in the MIR builder");
+                };
+                let Ty::Class(cname) = ot.inner().clone() else {
+                    return err(self.file, p.span, format!("`{ot}` has no field `{prop}`"));
+                };
+                let Some(ci) = self.a.classes.get(&cname) else {
+                    return err(self.file, p.span, format!("unknown class `{cname}`"));
+                };
+                let Some((index, f)) = ci.field(&prop) else {
+                    return err(self.file, p.span, format!("`{cname}` has no field `{prop}`"));
+                };
+                let (fty, frepr) = (f.ty.clone(), f.repr);
+                return Ok((
+                    Place::Field {
+                        base: base_local,
+                        index: index as u32,
+                        owner: FieldOwner::Class(cname),
+                    },
+                    fty,
+                    frepr,
+                ));
+            }
             AssignmentTarget::StaticMemberExpression(m) => {
                 let prop = m.property.name.as_str().to_string();
+                if let Some(c) = self.class_value(&m.object) {
+                    let Some((owner, f)) = self.a.static_field(&c, &prop) else {
+                        return err(self.file, m.span, format!("`{c}` has no static `{prop}`"));
+                    };
+                    let g = Analysis::static_global(&owner, &prop);
+                    return Ok((Place::Global(g), f.ty, f.repr));
+                }
                 let (orv, ot, or_) = self.expr(&m.object)?;
                 let o = self.materialise(orv, ot.clone(), or_);
                 let Some(base_local) = o.local() else {
-                    return err(m.span, "this assignment target is not supported yet in the MIR builder");
+                    return err(self.file, m.span, "this assignment target is not supported yet in the MIR builder");
                 };
                 match ot.inner() {
                     Ty::Shape(idx) => {
                         let Some(shape) = self.a.shapes.get(*idx as usize).cloned() else {
-                            return err(m.span, "unknown object layout");
+                            return err(self.file, m.span, "unknown object layout");
                         };
                         let Some(index) = shape.fields.iter().position(|f| f.name == prop)
                         else {
-                            return err(m.span, format!("this object has no field `{prop}`"));
+                            return err(self.file, m.span, format!("this object has no field `{prop}`"));
                         };
                         let f = shape.fields[index].clone();
                         Ok((
@@ -5290,10 +6041,10 @@ impl<'a> Builder<'a> {
                     }
                     Ty::Class(name) => {
                         let Some(info) = self.a.classes.get(name) else {
-                            return err(m.span, format!("unknown class `{name}`"));
+                            return err(self.file, m.span, format!("unknown class `{name}`"));
                         };
                         let Some(index) = info.fields.iter().position(|f| f.name == prop) else {
-                            return err(m.span, format!("`{name}` has no field `{prop}`"));
+                            return err(self.file, m.span, format!("`{name}` has no field `{prop}`"));
                         };
                         let f = info.fields[index].clone();
                         Ok((
@@ -5306,7 +6057,7 @@ impl<'a> Builder<'a> {
                             f.repr,
                         ))
                     }
-                    other => err(
+                    other => err(self.file, 
                         m.span,
                         format!("assigning to a field of {other} is not supported yet in the MIR builder"),
                     ),
@@ -5318,7 +6069,7 @@ impl<'a> Builder<'a> {
                 let (irv, it, ir) = self.expr(&m.expression)?;
                 let idx = self.materialise(irv, it, ir);
                 let Some(base_local) = o.local() else {
-                    return err(m.span, "this assignment target is not supported yet in the MIR builder");
+                    return err(self.file, m.span, "this assignment target is not supported yet in the MIR builder");
                 };
                 match ot.inner() {
                     Ty::Array(elem) => {
@@ -5333,13 +6084,13 @@ impl<'a> Builder<'a> {
                             repr,
                         ))
                     }
-                    other => err(
+                    other => err(self.file, 
                         m.span,
                         format!("assigning into {other} is not supported yet in the MIR builder"),
                     ),
                 }
             }
-            other => err(
+            other => err(self.file, 
                 other.span(),
                 "this assignment target is not supported yet in the MIR builder",
             ),
@@ -5357,7 +6108,7 @@ impl<'a> Builder<'a> {
                     self.a.classes.get(&cname).and_then(|c| c.setters.get(prop)).cloned()
                 {
                     if a.operator != AssignmentOperator::Assign {
-                        return err(
+                        return err(self.file, 
                             a.span,
                             "compound assignment through a setter is not supported yet in the MIR builder",
                         );
@@ -5383,6 +6134,36 @@ impl<'a> Builder<'a> {
 
         let rv = match a.operator {
             AssignmentOperator::Assign => self.expr_as(&a.right, &ty, repr)?.0,
+            // The target is read once, and the right hand side is evaluated
+            // only on the branch that stores, so `a[f()] ??= g()` calls `f`
+            // once and `g` only when it stores.
+            AssignmentOperator::LogicalAnd
+            | AssignmentOperator::LogicalOr
+            | AssignmentOperator::LogicalNullish => {
+                let old = self.into_temp(RValue::Load(place.clone()), ty.clone(), repr);
+                let store_when_true = a.operator != AssignmentOperator::LogicalOr;
+                let cond = if a.operator == AssignmentOperator::LogicalNullish {
+                    self.is_nullish(old, &ty)
+                } else {
+                    self.truthy(old, &ty)
+                };
+                let store = self.fresh();
+                let join = self.fresh();
+                if store_when_true {
+                    self.terminate(Term::If { cond, then: store, else_: join });
+                } else {
+                    self.terminate(Term::If { cond, then: join, else_: store });
+                }
+                self.start(store);
+                let (rrv, _, _) = self.expr_as(&a.right, &ty, repr)?;
+                self.emit(StmtKind::Assign(place.clone(), rrv));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                let node = a.node_id();
+                let want = self.node_ty(node);
+                let wr = self.node_repr(node);
+                return Ok(self.convert(RValue::Load(place), ty, repr, &want, wr));
+            }
             op => {
                 let bin = match op {
                     AssignmentOperator::Addition if ty == Ty::Str => BinOp::Concat,
@@ -5392,7 +6173,7 @@ impl<'a> Builder<'a> {
                     AssignmentOperator::Division => BinOp::Div,
                     AssignmentOperator::Remainder => BinOp::Rem,
                     other => {
-                        return err(a.span, format!("`{}` is not supported yet in the MIR builder", other.as_str()))
+                        return err(self.file, a.span, format!("`{}` is not supported yet in the MIR builder", other.as_str()))
                     }
                 };
                 // JavaScript reads the target before it evaluates the right
@@ -5501,6 +6282,18 @@ fn zero_of(t: &Ty, r: Repr) -> Operand {
 
 // oxc exposes node ids through the AST nodes rather than the enum, so these
 // pull the id out of whichever variant is in hand.
+/// What `typeof` answers for a type that cannot be nullish.
+fn type_of_name(t: &Ty) -> &'static str {
+    match t {
+        Ty::Num => "number",
+        Ty::Str => "string",
+        Ty::Bool => "boolean",
+        Ty::Undef | Ty::Void | Ty::Never => "undefined",
+        Ty::Fn(_) => "function",
+        _ => "object",
+    }
+}
+
 fn node_id_of(e: &Expression<'_>) -> NodeId {
     e.node_id()
 }

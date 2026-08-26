@@ -5,7 +5,9 @@ set -u
 cd "$(dirname "$0")"
 cargo build --release --quiet || exit 1
 BIN=./target/release/tsllvm
-ENGINE=${ENGINE:-"node --experimental-strip-types"}
+# `--experimental-transform-types` rather than strip-only, because an enum
+# needs code generated for it and strip-only refuses the file outright.
+ENGINE=${ENGINE:-"node --no-warnings --experimental-transform-types"}
 OPT=$(command -v opt || echo /opt/homebrew/opt/llvm/bin/opt)
 
 # Runs a command with a wall-clock limit; a hang is a failure, not a hang.
@@ -49,6 +51,14 @@ for f in examples/*.ts; do
   check "$f" --strict-f64
 done
 
+# A program of more than one file, entered through its main. The other files
+# are reached by resolving its imports, not by naming them here.
+for f in examples/modules/*/main.ts; do
+  [ -e "$f" ] || continue
+  check "$f"
+  check "$f" --strict-f64
+done
+
 # Programs that print a timing on the first line: everything after it must
 # still match, but the timing itself differs by construction (that is the
 # point of the fixture).
@@ -84,7 +94,7 @@ done
 
 # The IR must survive the LLVM verifier at every optimisation level.
 if [ -x "$OPT" ]; then
-  for f in examples/*.ts; do
+  for f in examples/*.ts examples/modules/*/main.ts; do
     $BIN "$f" --emit-llvm > "$tmp/m.ll" 2>/dev/null || { fail=1; continue; }
     for o in -O0 -O2 -O3; do
       "$OPT" $o -S "$tmp/m.ll" -o /dev/null 2>"$tmp/err" || {

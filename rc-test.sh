@@ -29,9 +29,13 @@ run() {
 }
 
 for f in examples/*.ts examples/conformance/*.ts examples/cli/*.ts examples/async/*.ts \
-         examples/timing/*.ts examples/divergent/*.ts benchmarks/suite/*.ts; do
+         examples/timing/*.ts examples/divergent/*.ts examples/modules/*/main.ts \
+         benchmarks/suite/*.ts; do
   [ -f "$f" ] || continue
   b=$(basename "$f" .ts)
+  # Every multi-file program is entered through a `main.ts`, so the directory
+  # is what names it.
+  case "$f" in examples/modules/*) b="modules/$(basename "$(dirname "$f")")" ;; esac
   # The vendored benchmarks are written for TypeScript's default index typing;
   # everything under examples/ is written for noUncheckedIndexedAccess.
   case "$f" in benchmarks/suite/*) IDX=--unchecked-index ;; *) IDX= ;; esac

@@ -25,9 +25,11 @@ use oxc_syntax::operator::{
 use oxc_syntax::symbol::SymbolId;
 
 use crate::builtins;
+use crate::loader::{Dep, FileId, Graph};
 use crate::ty::{Nullish, Repr, Ty};
 
 pub struct Error {
+    pub file: FileId,
     pub span: Span,
     pub msg: String,
 }
@@ -37,6 +39,11 @@ pub struct FnSig {
     pub ll_name: String,
     /// Parameters before the first one with a default.
     pub min_args: usize,
+    /// The last parameter is `...rest: T[]`, so every argument past the fixed
+    /// ones is packed into an array at the call site. That array is what
+    /// JavaScript builds too, so it is the cost of writing a rest parameter
+    /// rather than a cost this compiler adds.
+    pub rest: bool,
     /// The body runs as a coroutine and the callable returns a promise.
     pub is_async: bool,
     pub params: Vec<Ty>,
@@ -66,6 +73,13 @@ pub struct ClassInfo {
     pub polymorphic: bool,
     pub getters: HashMap<String, FnSig>,
     pub setters: HashMap<String, FnSig>,
+    /// Static fields, in declaration order. A static is one variable the class
+    /// owns, so it is a module global rather than a slot in an instance, and a
+    /// subclass reaches the same one by walking up to whoever declared it.
+    pub statics: Vec<Field>,
+    /// Method name to the key `fns` holds its signature under, so the
+    /// representation fixpoint sees a static call like any other call.
+    pub static_methods: HashMap<String, String>,
     pub ctor: Option<Vec<Ty>>,
     pub ctor_repr: Vec<Repr>,
     pub ctor_min: usize,
@@ -76,6 +90,52 @@ impl ClassInfo {
     pub fn field(&self, name: &str) -> Option<(usize, &Field)> {
         self.fields.iter().position(|f| f.name == name).map(|i| (i, &self.fields[i]))
     }
+
+    pub fn r#static(&self, name: &str) -> Option<&Field> {
+        self.statics.iter().find(|f| f.name == name)
+    }
+}
+
+impl Analysis {
+    /// The class that declared a static, walking up the chain, because a
+    /// subclass reads and writes the one variable its base owns.
+    pub fn static_field(&self, class: &str, name: &str) -> Option<(String, Field)> {
+        let mut cur = Some(class.to_string());
+        while let Some(k) = cur {
+            let ci = self.classes.get(&k)?;
+            if let Some(f) = ci.r#static(name) {
+                return Some((k, f.clone()));
+            }
+            cur = ci.base.clone();
+        }
+        None
+    }
+
+    pub fn static_method(&self, class: &str, name: &str) -> Option<FnSig> {
+        Some(self.fns.get(&self.static_key(class, name)?)?.clone())
+    }
+
+    pub fn static_key(&self, class: &str, name: &str) -> Option<String> {
+        let mut cur = Some(class.to_string());
+        while let Some(k) = cur {
+            let ci = self.classes.get(&k)?;
+            if let Some(key) = ci.static_methods.get(name) {
+                return Some(key.clone());
+            }
+            cur = ci.base.clone();
+        }
+        None
+    }
+
+    /// The global a static field lives in.
+    pub fn static_global(owner: &str, name: &str) -> String {
+        format!("g.{}.{}", sanitise_name(owner), sanitise_name(name))
+    }
+}
+
+/// Keeps a name to what an LLVM identifier accepts.
+pub fn sanitise_name(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '.' { c } else { '_' }).collect()
 }
 
 #[derive(Default)]
@@ -111,8 +171,76 @@ pub struct Analysis {
     pub builtin_error: bool,
     /// `import { readFileSync } from "node:fs"` binds a symbol to a builtin.
     pub imports: HashMap<SymbolId, (String, String)>,
-    /// `import * as fs from "node:fs"` binds a symbol to a whole module.
-    pub namespaces: HashMap<SymbolId, String>,
+    /// `import * as fs from "node:fs"` and `import * as m from "./m"` bind a
+    /// symbol to a whole module.
+    pub namespaces: HashMap<SymbolId, Dep>,
+    /// An imported binding names the exporting file's binding. Resolving a
+    /// reference through this is what makes the two one variable, so an
+    /// exported `let` is not copied at the module boundary.
+    pub alias: HashMap<SymbolId, SymbolId>,
+    /// Enum layouts, by their global key.
+    pub enums: HashMap<String, EnumInfo>,
+    pub enum_scope: Vec<HashMap<String, String>>,
+    /// Per file, the global key of every top-level function name in scope,
+    /// including the ones an `import` brought in. Two files may each declare a
+    /// `parse`, so the name a call site writes is not the key `fns` holds.
+    pub fn_scope: Vec<HashMap<String, String>>,
+    pub class_scope: Vec<HashMap<String, String>>,
+    /// Per file, what each exported name names once types are gone, which is
+    /// what a namespace member access resolves against.
+    pub exports: Vec<HashMap<String, ExportVal>>,
+}
+
+/// One `enum`. Every member's value is known at compile time, so a read of one
+/// is a constant and the declaration itself emits nothing.
+#[derive(Clone)]
+pub struct EnumInfo {
+    /// Members in declaration order.
+    pub members: Vec<(String, EnumVal)>,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum EnumVal {
+    Num(f64),
+    Str(String),
+}
+
+impl EnumInfo {
+    /// True when every member is a number, which is what makes `E[0]` mean
+    /// anything.
+    pub fn numeric(&self) -> bool {
+        self.members.iter().all(|(_, v)| matches!(v, EnumVal::Num(_)))
+    }
+
+    pub fn ty(&self) -> Ty {
+        if self.numeric() { Ty::Num } else { Ty::Str }
+    }
+
+    pub fn value(&self, name: &str) -> Option<&EnumVal> {
+        self.members.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+
+    /// The names indexed by value, when the values are exactly `0..n`. That is
+    /// what makes the reverse lookup an array rather than a table.
+    pub fn dense_names(&self) -> Option<Vec<String>> {
+        let mut out = vec![String::new(); self.members.len()];
+        for (i, (n, v)) in self.members.iter().enumerate() {
+            let EnumVal::Num(x) = v else { return None };
+            if *x != i as f64 {
+                return None;
+            }
+            out[i] = n.clone();
+        }
+        Some(out)
+    }
+}
+
+/// The runnable half of an export.
+#[derive(Clone, Default)]
+pub struct ExportVal {
+    pub func: Option<String>,
+    pub class: Option<String>,
+    pub var: Option<SymbolId>,
 }
 
 /// A structural object type. Fields are held in name order so that two object
@@ -123,6 +251,15 @@ pub struct Shape {
     pub name: Option<String>,
     pub fields: Vec<Field>,
     pub size: u64,
+    /// The order JavaScript enumerates these properties in: integer-like keys
+    /// ascending, then the rest in the order they were written. Layout order
+    /// is alphabetical, so that two literals written with their keys in
+    /// different orders share one set of offsets, and that is not this order.
+    pub keys: Vec<String>,
+    /// Two definitions of this layout disagreed about that order. One layout
+    /// can only have one, so a program that asks for it here is asking a
+    /// question with two right answers.
+    pub key_conflict: bool,
 }
 
 impl Shape {
@@ -153,11 +290,55 @@ pub struct Lambda {
 impl Analysis {
 }
 
+/// What one exported name gives the file that imports it. A name can be more
+/// than one of these at once: a class is a value and a type, and an interface
+/// may share a name with a function.
+#[derive(Clone, Default)]
+pub struct Export<'a> {
+    func: Option<String>,
+    class: Option<String>,
+    shape: Option<u32>,
+    alias: Option<(FileId, &'a TSType<'a>)>,
+    var: Option<SymbolId>,
+    enumeration: Option<String>,
+    /// `export * as ns from "./m"`.
+    module: Option<Dep>,
+}
+
+impl Export<'_> {
+    fn is_empty(&self) -> bool {
+        self.func.is_none()
+            && self.class.is_none()
+            && self.shape.is_none()
+            && self.alias.is_none()
+            && self.var.is_none()
+            && self.enumeration.is_none()
+            && self.module.is_none()
+    }
+
+    /// True when importing this name brings code across, not just a type.
+    fn is_value(&self) -> bool {
+        self.func.is_some() || self.class.is_some() || self.var.is_some()
+    }
+}
+
 pub struct Infer<'a> {
-    sem: &'a Semantic<'a>,
+    graph: &'a Graph<'a>,
+    /// The file whose statements are being walked. Every name-keyed scope and
+    /// every error reads it, so it is set once per file by each pass rather
+    /// than threaded through the walk.
+    file: FileId,
+    /// The files with code in them, which is every file but the declarations.
+    code: Vec<FileId>,
     /// `type X = ...` bodies, resolved on demand so aliases may be recursive.
-    aliases: HashMap<String, &'a TSType<'a>>,
-    shape_by_name: HashMap<String, u32>,
+    /// A body is resolved in the file that wrote it, which is why the file it
+    /// came from travels with it.
+    aliases: Vec<HashMap<String, (FileId, &'a TSType<'a>)>>,
+    shape_by_name: Vec<HashMap<String, u32>>,
+    exports: Vec<HashMap<String, Export<'a>>>,
+    /// Every global key handed out, so a second `Point` gets a second key
+    /// rather than overwriting the first.
+    taken: HashSet<String>,
     shape_intern: HashMap<Vec<(String, Ty)>, u32>,
     lambda_n: u32,
     pub a: Analysis,
@@ -194,16 +375,17 @@ pub struct Options {
     pub unchecked_index: bool,
 }
 
-pub fn analyze<'a>(
-    program: &'a Program<'a>,
-    sem: &'a Semantic<'a>,
-    opts: Options,
-) -> Result<Analysis, Vec<Error>> {
+pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<Error>> {
     let strict_f64 = opts.strict_f64;
+    let n = graph.units.len();
     let mut inf = Infer {
-        sem,
-        aliases: HashMap::new(),
-        shape_by_name: HashMap::new(),
+        graph,
+        file: 0,
+        code: Vec::new(),
+        aliases: vec![HashMap::new(); n],
+        shape_by_name: vec![HashMap::new(); n],
+        exports: vec![HashMap::new(); n],
+        taken: HashSet::new(),
         shape_intern: HashMap::new(),
         lambda_n: 0,
         a: Analysis::default(),
@@ -219,12 +401,45 @@ pub fn analyze<'a>(
         this_sym: Vec::new(),
         loop_facts: Vec::new(),
     };
-    inf.collect_imports(&program.body);
-    inf.builtin_error(&program.body);
-    inf.collect_types(&program.body);
-    inf.collect_classes(&program.body);
+    inf.a.fn_scope = vec![HashMap::new(); n];
+    inf.a.class_scope = vec![HashMap::new(); n];
+    inf.a.enum_scope = vec![HashMap::new(); n];
+
+    inf.builtin_error();
+    // Dependency-first, so that by the time a file's imports are bound the
+    // file they name has had its declarations collected.
+    for f in graph.order.clone() {
+        inf.file = f;
+        let body = &graph.unit(f).program.body;
+        inf.collect_imports(body);
+        inf.collect_enums(body);
+        inf.declare_types(body);
+        inf.declare_classes(body);
+        inf.define_types(body);
+        inf.define_classes(body);
+        inf.collect_fns(body);
+        inf.collect_exports(body);
+    }
+    // A `.d.ts` has no bodies to check and nothing to run. Its types are
+    // collected above; its values are an error at whichever import reaches
+    // for one, which `bind_import` reports against the import rather than
+    // here, where there is nothing to point at.
+    inf.code = graph.order.iter().copied().filter(|f| !graph.unit(*f).declaration).collect();
     inf.resolve_hierarchy();
-    inf.collect_fns(&program.body);
+    inf.a.exports = inf
+        .exports
+        .iter()
+        .map(|m| {
+            m.iter()
+                .map(|(k, e)| {
+                    (
+                        k.clone(),
+                        ExportVal { func: e.func.clone(), class: e.class.clone(), var: e.var },
+                    )
+                })
+                .collect()
+        })
+        .collect();
     if !inf.errors.is_empty() {
         return Err(inf.errors);
     }
@@ -233,10 +448,10 @@ pub fn analyze<'a>(
     // syntactic, and it has to run first because whether `a[i]` has type `T`
     // or `T | undefined` depends on it.
     inf.a.unchecked_index = opts.unchecked_index;
-    inf.bce_pass(program);
+    inf.each_file(|inf, p| inf.bce_pass(p));
 
     // Pass A: type every expression, bind variable types, report type errors.
-    inf.typecheck(program);
+    inf.each_file(|inf, p| inf.typecheck(p));
     if !inf.errors.is_empty() {
         return Err(inf.errors);
     }
@@ -248,7 +463,7 @@ pub fn analyze<'a>(
     } else {
         for _ in 0..64 {
             inf.changed = false;
-            inf.repr_pass(program);
+            inf.each_file(|inf, p| inf.repr_pass(p));
             // Every implementation of a virtual slot is reached through one
             // function pointer, so they must agree on how a `number` is
             // passed and returned.
@@ -260,14 +475,14 @@ pub fn analyze<'a>(
     }
     // Final pass records the settled representation of every expression.
     inf.recording = true;
-    inf.repr_pass(program);
+    inf.each_file(|inf, p| inf.repr_pass(p));
 
     // Tuples borrow the structural-layout machinery, so every tuple type that
     // survived type checking needs a layout allocated before codegen.
     inf.intern_all_tuples();
 
     // Pass D: escape analysis.
-    inf.escape_pass(program);
+    inf.each_file(|inf, p| inf.escape_pass(p));
 
     Ok(inf.a)
 }
@@ -277,17 +492,71 @@ pub fn analyze<'a>(
 impl<'a> Infer<'a> {
     fn err(&mut self, span: Span, msg: impl Into<String>) {
         if self.errors.len() < 20 {
-            self.errors.push(Error { span, msg: msg.into() });
+            let file = self.file;
+            self.errors.push(Error { file, span, msg: msg.into() });
         }
+    }
+
+    /// Runs a pass over every file in dependency order. `file` is what the
+    /// name-keyed scopes and the error reporting read, so it is set here once
+    /// per file rather than threaded through the walk.
+    fn each_file(&mut self, mut pass: impl FnMut(&mut Self, &'a Program<'a>)) {
+        for f in self.code.clone() {
+            self.file = f;
+            let p = self.graph.unit(f).program;
+            pass(self, p);
+        }
+    }
+
+    fn sem(&self) -> &'a Semantic<'a> {
+        &self.graph.units[self.file as usize].semantic
+    }
+
+    /// A file's own symbol numbering shifted into the program's, which is what
+    /// every table in `Analysis` is keyed on.
+    fn global_sym(&self, s: SymbolId) -> SymbolId {
+        SymbolId::from_usize(s.index() + self.graph.unit(self.file).sym_base)
     }
 
     fn sym_of(&self, id: &IdentifierReference<'a>) -> Option<SymbolId> {
         let rid = id.reference_id.get()?;
-        self.sem.scoping().get_reference(rid).symbol_id()
+        let s = self.sem().scoping().get_reference(rid).symbol_id()?;
+        let g = self.global_sym(s);
+        // An imported binding and the binding it was exported from are one
+        // variable, so a read here reaches the same slot the other file wrote.
+        Some(self.a.alias.get(&g).copied().unwrap_or(g))
     }
 
     fn binding_sym(&self, id: &BindingIdentifier<'a>) -> Option<SymbolId> {
-        id.symbol_id.get()
+        Some(self.global_sym(id.symbol_id.get()?))
+    }
+
+    /// A global key for a top-level name. The first file to declare a name
+    /// keeps it, so a program of one file names everything as it always did.
+    fn unique(&mut self, name: &str) -> String {
+        if self.taken.insert(name.to_string()) {
+            return name.to_string();
+        }
+        let mut n = 2;
+        loop {
+            let k = format!("{name}${n}");
+            if self.taken.insert(k.clone()) {
+                return k;
+            }
+            n += 1;
+        }
+    }
+
+    fn fn_key(&self, name: &str) -> Option<&String> {
+        self.a.fn_scope[self.file as usize].get(name)
+    }
+
+    fn fn_sig(&self, name: &str) -> Option<&FnSig> {
+        self.a.fns.get(self.fn_key(name)?)
+    }
+
+    fn class_key(&self, name: &str) -> Option<&String> {
+        self.a.class_scope[self.file as usize].get(name)
     }
 
     fn set_ty(&mut self, node: NodeId, t: Ty) -> Ty {
@@ -339,6 +608,7 @@ impl<'a> Infer<'a> {
         for n in names {
             let c = self.a.classes.get_mut(&n).unwrap();
             c.fields.iter_mut().for_each(|f| f.repr = Repr::F64);
+            c.statics.iter_mut().for_each(|f| f.repr = Repr::F64);
             c.ctor_repr.iter_mut().for_each(|p| *p = Repr::F64);
             for m in c.methods.values_mut() {
                 m.ret_repr = Repr::F64;
@@ -351,85 +621,474 @@ impl<'a> Infer<'a> {
 // ------------------------------------------------------------ declarations
 
 impl<'a> Infer<'a> {
-    /// Registers every `interface` and `type` name before any body is
-    /// resolved, so a type may refer to itself or to one declared later.
+    /// What a specifier in the file being walked names. The loader already
+    /// resolved and reported it, so a miss here is a specifier that failed to
+    /// resolve and has an error against it already.
+    fn dep_of(&self, spec: &str) -> Option<Dep> {
+        self.graph.unit(self.file).dep(spec)
+    }
+
+    /// Binds every name an `import` brings into this file. A name that comes
+    /// from another source file is bound to the exporting file's declaration,
+    /// so the two are one thing rather than two that have to agree.
     fn collect_imports(&mut self, body: &'a [Statement<'a>]) {
-        for stmt in body {
+        for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
+            if let Statement::VariableDeclaration(v) = stmt {
+                for d in &v.declarations {
+                    let Some(init) = &d.init else { continue };
+                    let Some(spec) = crate::loader::module_specifier(init) else { continue };
+                    let Some(dep) = self.dep_of(spec) else { continue };
+                    self.bind_module_pattern(&d.id, dep);
+                }
+                continue;
+            }
             let Statement::ImportDeclaration(d) = stmt else { continue };
             let spec = d.source.value.as_str();
-            let Some(module) = builtins::normalise_module(spec) else {
-                self.err(d.span, format!("cannot import `{spec}`; only node: builtins are supported"));
-                continue;
-            };
+            let Some(dep) = self.dep_of(spec) else { continue };
             let Some(specs) = &d.specifiers else { continue };
             for sp in specs {
                 match sp {
                     ImportDeclarationSpecifier::ImportSpecifier(is) => {
-                        let name = match &is.imported {
-                            ModuleExportName::IdentifierName(i) => i.name.as_str().to_string(),
-                            ModuleExportName::IdentifierReference(i) => i.name.as_str().to_string(),
-                            ModuleExportName::StringLiteral(l) => l.value.as_str().to_string(),
-                        };
-                        if builtins::module_member(module, &name).is_none()
-                            && builtins::module_property(module, &name).is_none()
-                        {
-                            self.err(is.span, format!("`{module}.{name}` is not supported"));
-                        }
-                        if let Some(sym) = self.binding_sym(&is.local) {
-                            self.a.imports.insert(sym, (module.to_string(), name));
-                        }
+                        let name = export_name(&is.imported);
+                        let local = is.local.name.as_str().to_string();
+                        self.bind_import(dep, &name, &local, &is.local, is.span);
                     }
                     ImportDeclarationSpecifier::ImportDefaultSpecifier(ds) => {
-                        if let Some(sym) = self.binding_sym(&ds.local) {
-                            self.a.namespaces.insert(sym, module.to_string());
+                        let local = ds.local.name.as_str().to_string();
+                        match dep {
+                            // A node builtin has no default export; `import fs
+                            // from "node:fs"` is what CommonJS interop means
+                            // and it names the module itself.
+                            Dep::Builtin(_) => {
+                                if let Some(sym) = self.binding_sym(&ds.local) {
+                                    self.a.namespaces.insert(sym, dep);
+                                }
+                            }
+                            Dep::File(_) => {
+                                self.bind_import(dep, "default", &local, &ds.local, ds.span)
+                            }
                         }
                     }
                     ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
                         if let Some(sym) = self.binding_sym(&ns.local) {
-                            self.a.namespaces.insert(sym, module.to_string());
+                            self.a.namespaces.insert(sym, dep);
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// `const m = require("./m")` names the module; `const { a } = require(...)`
+    /// names what it exports. Either way the binding is resolved here rather
+    /// than being a value at run time.
+    fn bind_module_pattern(&mut self, pat: &'a BindingPattern<'a>, dep: Dep) {
+        match pat {
+            BindingPattern::BindingIdentifier(id) => {
+                if let Some(sym) = self.binding_sym(id) {
+                    self.a.namespaces.insert(sym, dep);
+                }
+            }
+            BindingPattern::ObjectPattern(o) => {
+                if o.rest.is_some() {
+                    self.err(o.span, "a rest element cannot name part of a module");
+                }
+                for p in &o.properties {
+                    let Some(name) = prop_name(&p.key) else {
+                        self.err(p.span, "a computed key cannot name an export");
+                        continue;
+                    };
+                    let BindingPattern::BindingIdentifier(local) = &p.value else {
+                        self.err(p.span, "only a plain name can bind an export here");
+                        continue;
+                    };
+                    let l = local.name.as_str().to_string();
+                    self.bind_import(dep, &name, &l, local, p.span);
+                }
+            }
+            other => self.err(other.span(), "this form cannot name a module"),
+        }
+    }
+
+    /// Binds one imported name into the importing file's scopes.
+    fn bind_import(
+        &mut self,
+        dep: Dep,
+        name: &str,
+        local: &str,
+        binding: &BindingIdentifier<'a>,
+        span: Span,
+    ) {
+        let from = match dep {
+            Dep::Builtin(module) => {
+                if builtins::module_member(module, name).is_none()
+                    && builtins::module_property(module, name).is_none()
+                {
+                    self.err(span, format!("`{module}.{name}` is not supported"));
+                }
+                if let Some(sym) = self.binding_sym(binding) {
+                    self.a.imports.insert(sym, (module.to_string(), name.to_string()));
+                }
+                return;
+            }
+            Dep::File(f) => f,
+        };
+        let Some(e) = self.exports[from as usize].get(name).cloned() else {
+            let what = self.graph.unit(from).display();
+            self.err(span, format!("`{name}` is not exported by {what}"));
+            return;
+        };
+        // A declaration file asserts that something exists; it does not carry
+        // the code. Trusting it for layout is how this segfaults on someone
+        // else's package, so a value that crosses that boundary is an error
+        // naming it rather than a call into nothing.
+        if e.is_value() && self.graph.unit(from).declaration {
+            let what = self.graph.unit(from).display();
+            self.err(
+                span,
+                format!("`{name}` is declared in {what} but its implementation is not compiled"),
+            );
+            return;
+        }
+        let file = self.file as usize;
+        if let Some(k) = &e.func {
+            self.a.fn_scope[file].insert(local.to_string(), k.clone());
+        }
+        if let Some(k) = &e.class {
+            self.a.class_scope[file].insert(local.to_string(), k.clone());
+        }
+        if let Some(i) = e.shape {
+            self.shape_by_name[file].insert(local.to_string(), i);
+        }
+        if let Some(t) = e.alias {
+            self.aliases[file].insert(local.to_string(), t);
+        }
+        if let Some(k) = &e.enumeration {
+            self.a.enum_scope[file].insert(local.to_string(), k.clone());
+        }
+        if let Some(m) = e.module {
+            if let Some(sym) = self.binding_sym(binding) {
+                self.a.namespaces.insert(sym, m);
+            }
+        }
+        if let Some(v) = e.var {
+            if let Some(sym) = self.binding_sym(binding) {
+                self.a.alias.insert(sym, v);
+            }
+        }
+    }
+
+    /// Records what this file exports, for the files that import it. Runs
+    /// after its own declarations are collected, and after the files it
+    /// re-exports from, which dependency-first order guarantees.
+    fn collect_exports(&mut self, body: &'a [Statement<'a>]) {
+        let file = self.file as usize;
+        for stmt in body {
+            match stmt {
+                Statement::ExportDeclaration(d) => {
+                    for name in declared_names(&d.declaration) {
+                        let e = self.local_export(&name);
+                        self.record_export(&name, e, d.span, None);
+                    }
+                }
+                Statement::ExportNamedDeclaration(d) => {
+                    for sp in &d.specifiers {
+                        let local = export_name(&sp.local);
+                        let exported = export_name(&sp.exported);
+                        let e = self.local_export(&local);
+                        self.record_export(&exported, e, sp.span, None);
+                    }
+                }
+                // `export { a } from "./m"` never binds `a` here.
+                Statement::ExportFromDeclaration(d) => {
+                    let from = match self.dep_of(d.source.value.as_str()) {
+                        Some(Dep::File(f)) => f,
+                        Some(Dep::Builtin(_)) => {
+                            self.err(d.span, "re-exporting a node builtin is not supported");
+                            continue;
+                        }
+                        None => continue,
+                    };
+                    for sp in &d.specifiers {
+                        let local = export_name(&sp.local);
+                        let exported = export_name(&sp.exported);
+                        let e =
+                            self.exports[from as usize].get(&local).cloned().unwrap_or_default();
+                        self.record_export(&exported, e, sp.span, Some(from));
+                    }
+                }
+                Statement::ExportAllDeclaration(d) => {
+                    let Some(Dep::File(f)) = self.dep_of(d.source.value.as_str()) else {
+                        self.err(d.span, "`export *` from a node builtin is not supported");
+                        continue;
+                    };
+                    match &d.exported {
+                        Some(n) => {
+                            let name = export_name(n);
+                            let e = Export { module: Some(Dep::File(f)), ..Default::default() };
+                            self.record_export(&name, e, d.span, None);
+                        }
+                        None => {
+                            let all = self.exports[f as usize].clone();
+                            for (k, v) in all {
+                                // `export *` deliberately does not re-export a
+                                // default, which is what the specification says.
+                                if k != "default" {
+                                    self.exports[file].entry(k).or_insert(v);
+                                }
+                            }
+                        }
+                    }
+                }
+                Statement::ExportDefaultDeclaration(d) => {
+                    let name = match &d.declaration {
+                        ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                            f.id.as_ref().map(|i| i.name.as_str().to_string())
+                        }
+                        ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                            c.id.as_ref().map(|i| i.name.as_str().to_string())
+                        }
+                        ExportDefaultDeclarationKind::Identifier(i) => {
+                            Some(i.name.as_str().to_string())
+                        }
+                        _ => None,
+                    };
+                    let Some(name) = name else {
+                        self.err(
+                            d.span,
+                            "`export default` needs a name here: declare it and export the name",
+                        );
+                        continue;
+                    };
+                    let e = self.local_export(&name);
+                    self.record_export("default", e, d.span, None);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn record_export(&mut self, name: &str, e: Export<'a>, span: Span, from: Option<FileId>) {
+        if e.is_empty() {
+            match from {
+                Some(f) => {
+                    let what = self.graph.unit(f).display();
+                    self.err(span, format!("`{name}` is not exported by {what}"));
+                }
+                None => self.err(span, format!("`{name}` is not declared in this file")),
+            }
+            return;
+        }
+        self.exports[self.file as usize].insert(name.to_string(), e);
+    }
+
+    /// True when a declarator is `const m = require(...)` or
+    /// `const m = await import(...)`, which binds a module rather than a value.
+    pub fn module_binding(&self, d: &VariableDeclarator<'_>) -> bool {
+        d.init
+            .as_ref()
+            .and_then(crate::loader::module_specifier)
+            .is_some_and(|s| self.dep_of(s).is_some())
+    }
+
+    /// What a name in this file names, gathered from every scope it could be
+    /// in. A class is both a value and a type, so this is not a first match.
+    fn local_export(&mut self, name: &str) -> Export<'a> {
+        let file = self.file as usize;
+        let mut e = Export {
+            func: self.a.fn_scope[file].get(name).cloned(),
+            class: self.a.class_scope[file].get(name).cloned(),
+            shape: self.shape_by_name[file].get(name).copied(),
+            alias: self.aliases[file].get(name).copied(),
+            enumeration: self.a.enum_scope[file].get(name).cloned(),
+            var: None,
+            module: None,
+        };
+        if let Some(sym) = self.top_binding(name) {
+            e.var = Some(sym);
+            // A binding another file reads has to be a module global; nothing
+            // else gives that file a way to reach it.
+            self.a.captured.insert(sym);
+            self.a.is_global.insert(sym);
+        }
+        e
+    }
+
+    /// The top-level binding a name has in the file being walked.
+    fn top_binding(&self, name: &str) -> Option<SymbolId> {
+        let unit = self.graph.unit(self.file);
+        for stmt in crate::loader::top_level(&unit.program.body) {
+            let Some(Statement::VariableDeclaration(d)) = stmt.as_stmt() else { continue };
+            for decl in &d.declarations {
+                if let BindingPattern::BindingIdentifier(id) = &decl.id {
+                    if id.name == name {
+                        return self.binding_sym(id);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The class a `new` names, whether written directly or reached through a
+    /// namespace import, which resolves at compile time to the same class.
+    fn new_target(&mut self, callee: &'a Expression<'a>, span: Span) -> Option<String> {
+        match callee {
+            Expression::Identifier(id) => {
+                let local = id.name.as_str();
+                Some(self.class_key(local).cloned().unwrap_or_else(|| local.to_string()))
+            }
+            Expression::StaticMemberExpression(m) => {
+                let dep = self.module_of(&m.object)?;
+                let prop = m.property.name.as_str().to_string();
+                let Dep::File(f) = dep else {
+                    self.err(span, format!("`{prop}` is not a class"));
+                    return None;
+                };
+                let e = self.exported(f, &prop, span)?;
+                match e.class {
+                    Some(k) => Some(k),
+                    None => {
+                        self.err(span, format!("`{prop}` is not a class"));
+                        None
+                    }
+                }
+            }
+            _ => {
+                self.err(span, "`new` needs a class name");
+                None
+            }
+        }
+    }
+
+    /// The type of `ns.prop` where `ns` names a whole module. A node builtin
+    /// answers from its table; a source file answers from its export list, so
+    /// reaching through a namespace costs no more than importing by name.
+    fn module_member_ty(&mut self, dep: Dep, prop: &str, span: Span) -> Ty {
+        match dep {
+            Dep::Builtin(m) => match builtins::module_property(m, prop) {
+                Some(t) => t,
+                None => {
+                    self.err(span, format!("`{m}.{prop}` is not supported"));
+                    Ty::Num
+                }
+            },
+            Dep::File(f) => {
+                let Some(e) = self.exported(f, prop, span) else { return Ty::Num };
+                if let Some(v) = e.var {
+                    return self.a.var_ty.get(&v).cloned().unwrap_or(Ty::Num);
+                }
+                if let Some(k) = &e.func {
+                    let sig = self.a.fns[k].clone();
+                    return Ty::Fn(Box::new(crate::ty::FnTy {
+                        params: sig.params,
+                        ret: sig.ret,
+                    }));
+                }
+                self.err(span, format!("`{prop}` has to be imported by name to be used here"));
+                Ty::Num
+            }
+        }
+    }
+
+    fn tc_module_call(
+        &mut self,
+        dep: Dep,
+        prop: &str,
+        c: &'a CallExpression<'a>,
+        span: Span,
+    ) -> Ty {
+        let (params, ret, min) = match dep {
+            Dep::Builtin(m) => match builtins::module_member(m, prop) {
+                Some(sg) => (sg.params, sg.ret, sg.min),
+                None => {
+                    self.err(span, format!("`{m}.{prop}` is not supported"));
+                    return Ty::Num;
+                }
+            },
+            Dep::File(f) => {
+                let Some(e) = self.exported(f, prop, span) else { return Ty::Num };
+                let Some(k) = &e.func else {
+                    self.err(span, format!("`{prop}` is not a function"));
+                    return Ty::Num;
+                };
+                let sig = self.a.fns[k].clone();
+                let ret = if sig.is_async { Ty::Promise(Box::new(sig.ret)) } else { sig.ret };
+                (sig.params, ret, sig.min_args)
+            }
+        };
+        let n = c.arguments.len();
+        if n < min || n > params.len() {
+            self.err(c.span, format!("`{prop}` takes {min}..{} argument(s)", params.len()));
+        }
+        for (arg, want) in c.arguments.iter().zip(&params) {
+            if let Some(e) = arg.as_expression() {
+                let got = self.tc_expr(e, Some(want));
+                self.check_assign(e.span(), &got, want);
+            }
+        }
+        ret
+    }
+
+    fn exported(&mut self, f: FileId, name: &str, span: Span) -> Option<Export<'a>> {
+        match self.exports[f as usize].get(name).cloned() {
+            Some(e) => Some(e),
+            None => {
+                let what = self.graph.unit(f).display();
+                self.err(span, format!("`{name}` is not exported by {what}"));
+                None
             }
         }
     }
 
     /// The module a member expression is reaching into, if any: either an
     /// imported namespace or the ambient `process` global.
-    pub fn module_of(&self, e: &Expression<'_>) -> Option<String> {
+    pub fn module_of(&self, e: &Expression<'_>) -> Option<Dep> {
         let Expression::Identifier(id) = e else { return None };
         match self.sym_of(id) {
-            Some(s) => self.a.namespaces.get(&s).cloned(),
+            Some(s) => self.a.namespaces.get(&s).copied(),
             None => match id.name.as_str() {
-                "process" => Some("process".into()),
+                "process" => Some(Dep::Builtin("process")),
                 _ => None,
             },
         }
     }
 
-    fn collect_types(&mut self, body: &'a [Statement<'a>]) {
-        for stmt in body {
+    /// Registers every `interface` and `type` name before any body is
+    /// resolved, so a type may refer to itself or to one declared later.
+    fn declare_types(&mut self, body: &'a [Statement<'a>]) {
+        let file = self.file as usize;
+        for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
             match stmt {
                 Statement::TSInterfaceDeclaration(d) => {
                     let name = d.id.name.as_str().to_string();
                     let idx = self.a.shapes.len() as u32;
                     self.a.shapes.push(Shape { name: Some(name.clone()), ..Default::default() });
-                    self.shape_by_name.insert(name, idx);
+                    self.shape_by_name[file].insert(name, idx);
                 }
                 Statement::TSTypeAliasDeclaration(d) => {
-                    self.aliases.insert(d.id.name.as_str().to_string(), &d.type_annotation);
+                    self.aliases[file]
+                        .insert(d.id.name.as_str().to_string(), (self.file, &d.type_annotation));
                 }
                 _ => {}
             }
         }
-        for stmt in body {
+    }
+
+    fn define_types(&mut self, body: &'a [Statement<'a>]) {
+        let file = self.file as usize;
+        for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
             let Statement::TSInterfaceDeclaration(d) = stmt else { continue };
             if !d.extends.is_empty() {
                 self.err(d.span, "interface `extends` is not supported");
             }
-            let idx = self.shape_by_name[d.id.name.as_str()];
-            let fields = self.signature_fields(&d.body.body);
-            self.a.shapes[idx as usize].fields = fields;
+            let idx = self.shape_by_name[file][d.id.name.as_str()];
+            let mut fields = self.signature_fields(&d.body.body);
+            let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
+            fields.sort_by(layout_cmp);
+            let sh = &mut self.a.shapes[idx as usize];
+            sh.fields = fields;
+            sh.keys = keys;
         }
     }
 
@@ -468,22 +1127,43 @@ impl<'a> Infer<'a> {
                 other => self.err(other.span(), "this member is outside the supported subset"),
             }
         }
-        fields.sort_by(|a, b| a.name.cmp(&b.name));
         fields
     }
 
     /// Interns an anonymous object layout, so `{x, y}` and `{y, x}` written in
     /// two places are one type with one field order.
-    fn intern_shape(&mut self, fields: Vec<Field>) -> u32 {
+    ///
+    /// The fields arrive in the order they were written, which is the order
+    /// `Object.keys` has to answer in, and are laid out sorted, which is what
+    /// makes a field offset well defined for both spellings.
+    fn intern_shape(&mut self, mut fields: Vec<Field>) -> u32 {
+        let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
+        fields.sort_by(layout_cmp);
         let key: Vec<(String, Ty)> =
             fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
         if let Some(i) = self.shape_intern.get(&key) {
+            let sh = &mut self.a.shapes[*i as usize];
+            if sh.keys != keys {
+                sh.key_conflict = true;
+            }
             return *i;
         }
         let idx = self.a.shapes.len() as u32;
-        self.a.shapes.push(Shape { name: None, fields, size: 0 });
+        self.a.shapes.push(Shape { name: None, fields, size: 0, keys, key_conflict: false });
         self.shape_intern.insert(key, idx);
         idx
+    }
+
+    /// Records that a literal spelled this layout's keys in a given order, so
+    /// that a second spelling is caught rather than answered wrongly.
+    fn note_key_order(&mut self, shape: u32, names: Vec<String>) {
+        let keys = js_key_order(names);
+        let sh = &mut self.a.shapes[shape as usize];
+        if sh.keys.is_empty() {
+            sh.keys = keys;
+        } else if sh.keys != keys {
+            sh.key_conflict = true;
+        }
     }
 
     /// Walks every type the program mentions and gives each tuple a layout.
@@ -663,14 +1343,24 @@ impl<'a> Infer<'a> {
                     }
                     _ => {}
                 }
-                if let Some(i) = self.shape_by_name.get(&n) {
+                let file = self.file as usize;
+                if let Some(k) = self.a.enum_scope[file].get(&n) {
+                    return self.a.enums[k].ty();
+                }
+                if let Some(i) = self.shape_by_name[file].get(&n) {
                     return Ty::Shape(*i);
                 }
-                if self.a.classes.contains_key(&n) {
-                    return Ty::Class(n);
+                if let Some(k) = self.class_key(&n) {
+                    return Ty::Class(k.clone());
                 }
-                if let Some(body) = self.aliases.get(&n).copied() {
-                    return self.resolve(body);
+                // An alias written in another file names types in that file's
+                // scope, so it is resolved there rather than here.
+                if let Some((from, body)) = self.aliases[file].get(&n).copied() {
+                    let save = self.file;
+                    self.file = from;
+                    let t = self.resolve(body);
+                    self.file = save;
+                    return t;
                 }
                 self.err(r.span, format!("unknown type `{n}`"));
                 Ty::Num
@@ -690,10 +1380,7 @@ impl<'a> Infer<'a> {
     }
 
     fn param_types(&mut self, params: &'a FormalParameters<'a>) -> Vec<Ty> {
-        if params.rest.is_some() {
-            self.err(params.span, "rest parameters are not supported");
-        }
-        params
+        let mut out: Vec<Ty> = params
             .items
             .iter()
             .map(|p| {
@@ -711,18 +1398,44 @@ impl<'a> Infer<'a> {
                 // `x?: T` is `T | undefined`, as it is in TypeScript.
                 if p.optional { t.opt() } else { t }
             })
-            .collect()
+            .collect();
+        if let Some(rest) = &params.rest {
+            // A rest parameter is filled at the call site, so a default among
+            // the fixed ones would leave two variable-length things to agree
+            // about how many arguments arrived.
+            if out.len() != required_args(params) {
+                self.err(params.span, "a rest parameter cannot follow an optional one");
+            }
+            let t = match &rest.type_annotation {
+                Some(a) => self.resolve(&a.type_annotation),
+                None => {
+                    self.err(rest.span, "a rest parameter needs a type annotation");
+                    Ty::Array(Box::new(Ty::Num))
+                }
+            };
+            if !matches!(t, Ty::Array(_)) {
+                self.err(rest.span, format!("a rest parameter is an array, not `{t}`"));
+            }
+            out.push(t);
+        }
+        out
     }
 
     /// `Error` exists unless the program declares one, so `throw new
     /// Error("...")` and `e.message` work without a prelude file.
-    fn builtin_error(&mut self, body: &[Statement<'a>]) {
-        let declared = body.iter().any(|s| {
-            matches!(s, Statement::ClassDeclaration(c)
-                if c.id.as_ref().is_some_and(|i| i.name == "Error"))
+    fn builtin_error(&mut self) {
+        let declared = self.graph.units.iter().any(|u| {
+            crate::loader::top_level(&u.program.body)
+                .iter()
+                .filter_map(|t| t.as_class())
+                .any(|c| c.id.as_ref().is_some_and(|i| i.name == "Error"))
         });
         if declared {
             return;
+        }
+        self.taken.insert("Error".into());
+        for s in &mut self.a.class_scope {
+            s.insert("Error".into(), "Error".into());
         }
         self.a.class_order.push("Error".into());
         self.a.classes.insert(
@@ -734,6 +1447,8 @@ impl<'a> Infer<'a> {
                 polymorphic: false,
                 getters: HashMap::new(),
                 setters: HashMap::new(),
+                statics: vec![],
+                static_methods: HashMap::new(),
                 fields: vec![Field { name: "message".into(), ty: Ty::Str, repr: Repr::F64 }],
                 methods: HashMap::new(),
                 ctor: Some(vec![Ty::Str]),
@@ -745,14 +1460,79 @@ impl<'a> Infer<'a> {
         self.a.builtin_error = true;
     }
 
-    fn collect_classes(&mut self, body: &'a [Statement<'a>]) {
-        for stmt in body {
-            let Statement::ClassDeclaration(class) = stmt else { continue };
+    /// Every `enum`, with each member's value worked out. Nothing about an
+    /// enum survives to run time: a member read is a constant, and the reverse
+    /// lookup is a constant array.
+    fn collect_enums(&mut self, body: &'a [Statement<'a>]) {
+        let file = self.file as usize;
+        for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
+            let Statement::TSEnumDeclaration(d) = stmt else { continue };
+            let local = d.id.name.as_str().to_string();
+            let key = self.unique(&local);
+            self.a.enum_scope[file].insert(local, key.clone());
+
+            let mut members: Vec<(String, EnumVal)> = Vec::new();
+            let mut next = 0f64;
+            for m in &d.body.members {
+                let name = match &m.id {
+                    TSEnumMemberName::Identifier(i) => i.name.as_str().to_string(),
+                    TSEnumMemberName::String(sl) | TSEnumMemberName::ComputedString(sl) => {
+                        sl.value.as_str().to_string()
+                    }
+                    TSEnumMemberName::ComputedTemplateString(t) => {
+                        self.err(m.span, "a computed enum member name is not supported");
+                        let _ = t;
+                        continue;
+                    }
+                };
+                let val = match &m.initializer {
+                    None => {
+                        let v = EnumVal::Num(next);
+                        next += 1.0;
+                        v
+                    }
+                    Some(e) => match enum_literal(e) {
+                        Some(EnumVal::Num(x)) => {
+                            next = x + 1.0;
+                            EnumVal::Num(x)
+                        }
+                        Some(other) => other,
+                        None => {
+                            self.err(
+                                m.span,
+                                "an enum member needs a literal value; a computed one is not known at compile time",
+                            );
+                            continue;
+                        }
+                    },
+                };
+                members.push((name, val));
+            }
+            let info = EnumInfo { members };
+            if !info.members.is_empty() && !info.numeric() {
+                if info.members.iter().any(|(_, v)| matches!(v, EnumVal::Num(_))) {
+                    self.err(d.span, "an enum here is all numbers or all strings, not both");
+                }
+            }
+            self.a.enums.insert(key, info);
+        }
+    }
+
+    /// Registers every class name. Names come before members everywhere,
+    /// because an interface may hold a class and a class may hold an
+    /// interface, and neither has to be written first.
+    fn declare_classes(&mut self, body: &'a [Statement<'a>]) {
+        let file = self.file as usize;
+        let classes: Vec<&'a Class<'a>> =
+            crate::loader::top_level(body).iter().filter_map(|t| t.as_class()).collect();
+        for class in &classes {
             let Some(id) = &class.id else {
                 self.err(class.span, "anonymous classes are not supported");
                 continue;
             };
-            let name = id.name.as_str().to_string();
+            let local = id.name.as_str().to_string();
+            let name = self.unique(&local);
+            self.a.class_scope[file].insert(local, name.clone());
             self.a.class_order.push(name.clone());
             self.a.classes.insert(
                 name.clone(),
@@ -763,6 +1543,8 @@ impl<'a> Infer<'a> {
                     polymorphic: false,
                     getters: HashMap::new(),
                     setters: HashMap::new(),
+                    statics: vec![],
+                    static_methods: HashMap::new(),
                     fields: vec![],
                     methods: HashMap::new(),
                     ctor: None,
@@ -773,22 +1555,25 @@ impl<'a> Infer<'a> {
             );
         }
 
+    }
+
+    fn define_classes(&mut self, body: &'a [Statement<'a>]) {
+        let classes: Vec<&'a Class<'a>> =
+            crate::loader::top_level(body).iter().filter_map(|t| t.as_class()).collect();
         // Bases are recorded before members so a subclass may be declared
         // before the class it extends.
-        for stmt in body {
-            let Statement::ClassDeclaration(class) = stmt else { continue };
+        for class in &classes {
             let Some(id) = &class.id else { continue };
             let Some(h) = &class.heritage else { continue };
-            let name = id.name.as_str().to_string();
+            let Some(name) = self.class_key(id.name.as_str()).cloned() else { continue };
             let Expression::Identifier(sup) = &h.expression else {
                 self.err(class.span, "a base class must be named directly");
                 continue;
             };
-            let base = sup.name.as_str().to_string();
-            if !self.a.classes.contains_key(&base) {
-                self.err(class.span, format!("unknown base class `{base}`"));
+            let Some(base) = self.class_key(sup.name.as_str()).cloned() else {
+                self.err(class.span, format!("unknown base class `{}`", sup.name));
                 continue;
-            }
+            };
             if let Some(c) = self.a.classes.get_mut(&name) {
                 c.base = Some(base.clone());
                 c.polymorphic = true;
@@ -797,10 +1582,9 @@ impl<'a> Infer<'a> {
                 b.polymorphic = true;
             }
         }
-        for stmt in body {
-            let Statement::ClassDeclaration(class) = stmt else { continue };
+        for class in &classes {
             let Some(id) = &class.id else { continue };
-            let name = id.name.as_str().to_string();
+            let Some(name) = self.class_key(id.name.as_str()).cloned() else { continue };
             let mut fields: Vec<Field> = Vec::new();
             let mut methods = HashMap::new();
             let mut getters = HashMap::new();
@@ -808,13 +1592,12 @@ impl<'a> Infer<'a> {
             let mut ctor = None;
             let mut ctor_repr = vec![];
             let mut ctor_min = 0usize;
+            let mut statics: Vec<Field> = Vec::new();
+            let mut static_methods: HashMap<String, String> = HashMap::new();
             for el in &class.body.body {
                 match el {
                     ClassElement::PropertyDefinition(p) => {
-                        if p.r#static {
-                            self.err(p.span, "static fields are not supported");
-                        }
-                        let Some(fname) = prop_name(&p.key) else {
+                        let Some(fname) = field_name(&p.key) else {
                             self.err(p.span, "computed field names are not supported");
                             continue;
                         };
@@ -825,13 +1608,59 @@ impl<'a> Infer<'a> {
                                 Ty::Num
                             }
                         };
-                        fields.push(Field { name: fname, ty, repr: Repr::Int });
+                        if p.r#static {
+                            statics.push(Field { name: fname, ty, repr: Repr::Int });
+                        } else {
+                            fields.push(Field { name: fname, ty, repr: Repr::Int });
+                        }
+                    }
+                    ClassElement::MethodDefinition(m) if m.r#static => {
+                        let f = &m.value;
+                        if m.kind != MethodDefinitionKind::Method {
+                            self.err(m.span, "only static methods are supported, not static accessors");
+                            continue;
+                        }
+                        let Some(mname) = prop_name(&m.key) else {
+                            self.err(m.span, "computed method names are not supported");
+                            continue;
+                        };
+                        let params = self.param_types(&f.params);
+                        let ret = match &f.return_type {
+                            Some(a) => self.resolve(&a.type_annotation),
+                            None => Ty::Void,
+                        };
+                        let n = params.len();
+                        // A static and an instance method may share a name, so
+                        // the two cannot share a symbol. The signature lives in
+                        // `fns` like any other function's, which is what makes
+                        // the representation fixpoint reach it.
+                        let key = format!("{name}.static.{mname}");
+                        static_methods.insert(mname.clone(), key.clone());
+                        self.a.fns.insert(
+                            key.clone(),
+                            FnSig {
+                                min_args: required_args(&f.params),
+                                rest: f.params.rest.is_some(),
+                                is_async: false,
+                                ll_name: format!("@ts.{key}"),
+                                params,
+                                ret,
+                                param_repr: vec![Repr::Int; n],
+                                ret_repr: Repr::Int,
+                            },
+                        );
                     }
                     ClassElement::MethodDefinition(m) => {
                         let f = &m.value;
                         let params = self.param_types(&f.params);
                         match m.kind {
                             MethodDefinitionKind::Constructor => {
+                                if f.params.rest.is_some() {
+                                    self.err(
+                                        m.span,
+                                        "a constructor cannot take a rest parameter yet",
+                                    );
+                                }
                                 ctor_repr = vec![Repr::Int; params.len()];
                                 ctor_min = required_args(&f.params);
                                 ctor = Some(params);
@@ -850,6 +1679,7 @@ impl<'a> Infer<'a> {
                                     mname.clone(),
                                     FnSig {
                                         min_args: required_args(&f.params),
+                                        rest: f.params.rest.is_some(),
                                         is_async: false,
                                         ll_name: format!("@ts.{name}.{mname}"),
                                         params,
@@ -873,6 +1703,7 @@ impl<'a> Infer<'a> {
                                 let n = params.len();
                                 let sig = FnSig {
                                     min_args: n,
+                                    rest: false,
                                     is_async: false,
                                     ll_name: format!(
                                         "@ts.{name}.{}{pname}",
@@ -895,6 +1726,8 @@ impl<'a> Infer<'a> {
                 }
             }
             let c = self.a.classes.get_mut(&name).unwrap();
+            c.statics = statics;
+            c.static_methods = static_methods;
             c.fields = fields;
             c.methods = methods;
             c.getters = getters;
@@ -1029,8 +1862,10 @@ impl<'a> Infer<'a> {
     }
 
     fn collect_fns(&mut self, body: &'a [Statement<'a>]) {
-        for stmt in body {
-            let Statement::FunctionDeclaration(f) = stmt else { continue };
+        let file = self.file as usize;
+        let fns: Vec<&'a Function<'a>> =
+            crate::loader::top_level(body).iter().filter_map(|t| t.as_fn()).collect();
+        for f in fns {
             let Some(id) = &f.id else {
                 self.err(f.span, "function needs a name");
                 continue;
@@ -1038,7 +1873,9 @@ impl<'a> Infer<'a> {
             if f.generator {
                 self.err(f.span, "generator functions are not supported");
             }
-            let name = id.name.as_str().to_string();
+            let local = id.name.as_str().to_string();
+            let name = self.unique(&local);
+            self.a.fn_scope[file].insert(local, name.clone());
             let params = self.param_types(&f.params);
             let declared = match &f.return_type {
                 Some(a) => self.resolve(&a.type_annotation),
@@ -1058,6 +1895,7 @@ impl<'a> Infer<'a> {
                 name.clone(),
                 FnSig {
                     min_args: required_args(&f.params),
+                    rest: f.params.rest.is_some(),
                     is_async: f.r#async,
                     ll_name: format!("@ts.{name}"),
                     params,
@@ -1070,6 +1908,100 @@ impl<'a> Infer<'a> {
     }
 }
 
+/// The number an array-index-like key names, if it is one.
+fn key_index(s: &str) -> Option<u64> {
+    if s.is_empty() || s.len() > 19 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// JavaScript's own property order: an integer-like key comes first and in
+/// ascending numeric order, everything else in the order it was written.
+fn js_key_order(names: Vec<String>) -> Vec<String> {
+    let mut indices: Vec<String> =
+        names.iter().filter(|n| key_index(n).is_some()).cloned().collect();
+    indices.sort_by_key(|s| key_index(s).unwrap_or(u64::MAX));
+    let rest = names.into_iter().filter(|n| key_index(&n).is_none());
+    indices.into_iter().chain(rest).collect()
+}
+
+/// Layout order, which is canonical rather than written: an integer-like key
+/// by its number, everything else alphabetically. Two literals that spell the
+/// same properties in different orders therefore share one set of offsets, and
+/// a tuple, whose keys are its positions, keeps them in order.
+fn layout_cmp(a: &Field, b: &Field) -> std::cmp::Ordering {
+    match (key_index(&a.name), key_index(&b.name)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.name.cmp(&b.name),
+    }
+}
+
+/// The value of an enum member's initialiser, where it is a literal.
+fn enum_literal(e: &Expression<'_>) -> Option<EnumVal> {
+    match e {
+        Expression::NumericLiteral(n) => Some(EnumVal::Num(n.value)),
+        Expression::StringLiteral(s) => Some(EnumVal::Str(s.value.as_str().to_string())),
+        Expression::ParenthesizedExpression(p) => enum_literal(&p.expression),
+        Expression::UnaryExpression(u) => match (u.operator, enum_literal(&u.argument)) {
+            (UnaryOperator::UnaryNegation, Some(EnumVal::Num(x))) => Some(EnumVal::Num(-x)),
+            (UnaryOperator::UnaryPlus, v) => v,
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The text of a string literal, where the expression is one.
+fn string_literal(e: &Expression<'_>) -> Option<String> {
+    match e {
+        Expression::StringLiteral(s) => Some(s.value.as_str().to_string()),
+        Expression::ParenthesizedExpression(p) => string_literal(&p.expression),
+        _ => None,
+    }
+}
+
+fn is_import_meta(e: &Expression<'_>) -> bool {
+    matches!(e, Expression::ImportMeta(_))
+}
+
+fn export_name(n: &ModuleExportName<'_>) -> String {
+    match n {
+        ModuleExportName::IdentifierName(i) => i.name.as_str().to_string(),
+        ModuleExportName::IdentifierReference(i) => i.name.as_str().to_string(),
+        ModuleExportName::StringLiteral(l) => l.value.as_str().to_string(),
+    }
+}
+
+/// The names one exported declaration introduces.
+fn declared_names(d: &Declaration<'_>) -> Vec<String> {
+    match d {
+        Declaration::FunctionDeclaration(f) => {
+            f.id.iter().map(|i| i.name.as_str().to_string()).collect()
+        }
+        Declaration::ClassDeclaration(c) => {
+            c.id.iter().map(|i| i.name.as_str().to_string()).collect()
+        }
+        Declaration::TSTypeAliasDeclaration(t) => vec![t.id.name.as_str().to_string()],
+        Declaration::TSInterfaceDeclaration(t) => vec![t.id.name.as_str().to_string()],
+        Declaration::TSEnumDeclaration(t) => vec![t.id.name.as_str().to_string()],
+        Declaration::VariableDeclaration(v) => v
+            .declarations
+            .iter()
+            .filter_map(|x| match &x.id {
+                BindingPattern::BindingIdentifier(i) => Some(i.name.as_str().to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Parameters that must be supplied: everything before the first default or
 /// optional marker.
 pub fn required_args(params: &FormalParameters<'_>) -> usize {
@@ -1078,6 +2010,15 @@ pub fn required_args(params: &FormalParameters<'_>) -> usize {
         .iter()
         .position(|p| p.initializer.is_some() || p.optional)
         .unwrap_or(params.items.len())
+}
+
+/// A field's name, including a `#private` one, which is an ordinary field
+/// under a name no ordinary property can collide with.
+pub fn field_name(key: &PropertyKey<'_>) -> Option<String> {
+    match key {
+        PropertyKey::PrivateIdentifier(p) => Some(format!("#{}", p.name)),
+        other => prop_name(other),
+    }
 }
 
 pub fn prop_name(key: &PropertyKey<'_>) -> Option<String> {
@@ -1096,7 +2037,8 @@ pub fn is_integral(v: f64) -> bool {
 
 impl<'a> Infer<'a> {
     fn typecheck(&mut self, program: &'a Program<'a>) {
-        for stmt in &program.body {
+        let tops = crate::loader::top_level(&program.body);
+        for stmt in tops.iter().filter_map(|t| t.as_stmt()) {
             if let Statement::VariableDeclaration(d) = stmt {
                 for decl in &d.declarations {
                     if let BindingPattern::BindingIdentifier(id) = &decl.id {
@@ -1107,18 +2049,18 @@ impl<'a> Infer<'a> {
                 }
             }
         }
-        for stmt in &program.body {
-            match stmt {
-                Statement::FunctionDeclaration(f) => self.tc_function(f),
-                Statement::ClassDeclaration(c) => self.tc_class(c),
-                other => self.tc_stmt(other),
+        for top in &tops {
+            match top {
+                crate::loader::Top::Fn(f) => self.tc_function(f),
+                crate::loader::Top::Class(c) => self.tc_class(c),
+                crate::loader::Top::Stmt(other) => self.tc_stmt(other),
             }
         }
     }
 
     fn tc_function(&mut self, f: &'a Function<'a>) {
         let Some(id) = &f.id else { return };
-        let name = id.name.as_str().to_string();
+        let Some(name) = self.fn_key(id.name.as_str()).cloned() else { return };
         let sig = self.a.fns[&name].clone();
         self.bind_params(&f.params, &sig.params);
         let prev = self.cur_fn.replace(FnKey::Free(name));
@@ -1137,12 +2079,25 @@ impl<'a> Infer<'a> {
 
     fn tc_class(&mut self, class: &'a Class<'a>) {
         let Some(id) = &class.id else { return };
-        let cname = id.name.as_str().to_string();
+        let Some(cname) = self.class_key(id.name.as_str()).cloned() else { return };
         for el in &class.body.body {
             if let ClassElement::PropertyDefinition(p) = el {
                 if let Some(v) = &p.value {
-                    let want = prop_name(&p.key)
-                        .and_then(|n| self.a.classes[&cname].field(&n).map(|(_, f)| f.ty.clone()));
+                    let name = field_name(&p.key);
+                    // A static initialiser runs with the class as `this`, not
+                    // an instance, so nothing here binds one.
+                    if p.r#static {
+                        let want = name
+                            .and_then(|n| self.a.static_field(&cname, &n))
+                            .map(|(_, f)| f.ty);
+                        let got = self.tc_expr(v, want.as_ref());
+                        if let Some(w) = want {
+                            self.check(v.span(), &got, &w);
+                        }
+                        continue;
+                    }
+                    let want =
+                        name.and_then(|n| self.a.classes[&cname].field(&n).map(|(_, f)| f.ty.clone()));
                     self.this_sym.push(Ty::Class(cname.clone()));
                     let got = self.tc_expr(v, want.as_ref());
                     self.this_sym.pop();
@@ -1155,6 +2110,23 @@ impl<'a> Infer<'a> {
         for el in &class.body.body {
             let ClassElement::MethodDefinition(m) = el else { continue };
             let f = &m.value;
+            if m.r#static {
+                let Some(mname) = prop_name(&m.key) else { continue };
+                let Some(key) = self.a.static_key(&cname, &mname) else { continue };
+                let sig = self.a.fns[&key].clone();
+                self.bind_params(&f.params, &sig.params);
+                let prev = self.cur_fn.replace(FnKey::Free(key));
+                if let Some(b) = &f.body {
+                    for st in &b.statements {
+                        self.tc_stmt(st);
+                    }
+                    if sig.ret != Ty::Void && !always_returns(&b.statements) {
+                        self.err(m.span, "not all code paths return a value");
+                    }
+                }
+                self.cur_fn = prev;
+                continue;
+            }
             self.this_sym.push(Ty::Class(cname.clone()));
             self.cur_class = Some(cname.clone());
             match m.kind {
@@ -1227,6 +2199,10 @@ impl<'a> Infer<'a> {
                 self.check_assign(init.span(), &got, &want);
             }
             self.bind_pattern(&p.pattern, ty.clone(), true);
+        }
+        // The rest is the last type, and it is an ordinary array binding.
+        if let (Some(rest), Some(ty)) = (&params.rest, tys.get(params.items.len())) {
+            self.bind_pattern(&rest.rest.argument, ty.clone(), true);
         }
     }
 
@@ -1352,6 +2328,32 @@ impl<'a> Infer<'a> {
                 }
                 self.tc_stmt(&s.body);
             }
+            // `for...in` enumerates property names, which for a layout are
+            // the ones it declares and for an array are its indices written
+            // out as strings. A `Map` keeps its entries somewhere that is not
+            // a property, so enumerating one yields nothing at all, and a
+            // program that wrote it meant `keys()`.
+            Statement::ForInStatement(s) => {
+                let obj = self.tc_expr(&s.right, None);
+                match obj.inner() {
+                    Ty::Shape(_) | Ty::Class(_) | Ty::Array(_) => {}
+                    Ty::Map(..) | Ty::Set(_) => self.err(
+                        s.right.span(),
+                        format!("`for...in` enumerates properties, and `{}` keeps its entries elsewhere; iterate `keys()`", obj.inner()),
+                    ),
+                    other => self.err(
+                        s.right.span(),
+                        format!("`for...in` needs an object or an array, got `{other}`"),
+                    ),
+                }
+                if let ForStatementLeft::VariableDeclaration(d) = &s.left {
+                    let mutable = d.kind != VariableDeclarationKind::Const;
+                    self.bind_pattern(&d.declarations[0].id, Ty::Str, mutable);
+                } else {
+                    self.err(s.span, "`for...in` needs a `const`/`let` binding");
+                }
+                self.tc_stmt(&s.body);
+            }
             Statement::ThrowStatement(t) => {
                 let ty = self.tc_expr(&t.argument, None);
                 if !ty.is_ptr() {
@@ -1407,7 +2409,12 @@ impl<'a> Infer<'a> {
             | Statement::EmptyStatement(_)
             | Statement::TSTypeAliasDeclaration(_)
             | Statement::TSInterfaceDeclaration(_)
-            | Statement::ImportDeclaration(_) => {}
+            | Statement::TSEnumDeclaration(_)
+            | Statement::ImportDeclaration(_)
+            | Statement::ExportNamedDeclaration(_)
+            | Statement::ExportFromDeclaration(_)
+            | Statement::ExportAllDeclaration(_)
+            | Statement::ExportDefaultDeclaration(_) => {}
             Statement::FunctionDeclaration(f) => {
                 self.err(f.span, "nested functions need closure conversion; declare it at top level")
             }
@@ -1515,6 +2522,11 @@ impl<'a> Infer<'a> {
 
     fn tc_var_decl(&mut self, decl: &'a VariableDeclaration<'a>) {
         for d in &decl.declarations {
+            // A declarator that names a module was bound when imports were
+            // collected. There is no value to check.
+            if self.module_binding(d) {
+                continue;
+            }
             let mutable = decl.kind != VariableDeclarationKind::Const;
             if !matches!(d.id, BindingPattern::BindingIdentifier(_)) {
                 let ty = match (&d.type_annotation, &d.init) {
@@ -1671,7 +2683,7 @@ impl<'a> Infer<'a> {
                     }
                     match self.a.var_ty.get(&s) {
                         Some(t) => t.clone(),
-                        None => match self.a.fns.get(id.name.as_str()) {
+                        None => match self.fn_sig(id.name.as_str()) {
                             Some(f) => Ty::Fn(Box::new(crate::ty::FnTy {
                                 params: f.params.clone(),
                                 ret: f.ret.clone(),
@@ -1727,6 +2739,21 @@ impl<'a> Infer<'a> {
                     other => other.clone(),
                 }
             }
+            // `this.#x` is an ordinary field under a name no ordinary property
+            // can collide with, so the layout carries it like any other.
+            Expression::PrivateFieldExpression(p) => {
+                let obj = self.tc_expr(&p.object, None);
+                let name = format!("#{}", p.field.name);
+                self.tc_member_of(obj.inner().clone(), &name, p.span)
+            }
+            Expression::SequenceExpression(sq) => {
+                let last = sq.expressions.len().saturating_sub(1);
+                let mut t = Ty::Undef;
+                for (i, e) in sq.expressions.iter().enumerate() {
+                    t = self.tc_expr(e, if i == last { hint } else { None });
+                }
+                t
+            }
             Expression::UnaryExpression(u) => {
                 let a = self.tc_expr(&u.argument, None);
                 match u.operator {
@@ -1738,9 +2765,31 @@ impl<'a> Infer<'a> {
                         Ty::Num
                     }
                     UnaryOperator::BitwiseNot => Ty::Num,
-                    op => {
-                        self.err(u.span, format!("unary `{}` is not supported", op.as_str()));
-                        Ty::Num
+                    // `typeof` reads a tag no value here carries, so it is the
+                    // static type spelled out. That is strictly better than an
+                    // engine, which has to look.
+                    UnaryOperator::Typeof => Ty::Str,
+                    UnaryOperator::Void => Ty::Undef,
+                    // A declared field has a fixed offset and cannot go away,
+                    // so `delete` is only defined where the container is one.
+                    // Every property in this subset has a fixed offset, so
+                    // there is nothing `delete` could remove. A `Map` entry
+                    // goes through `.delete(k)`, which is a different thing
+                    // from removing a property.
+                    UnaryOperator::Delete => {
+                        let hint = match &u.argument {
+                            Expression::ComputedMemberExpression(m) => {
+                                let obj = self.a.ty.get(&m.object.node_id()).cloned();
+                                matches!(obj.as_ref().map(Ty::inner), Some(Ty::Map(..)))
+                            }
+                            _ => false,
+                        };
+                        if hint {
+                            self.err(u.span, "`delete` removes a property, not an entry; use `.delete(k)`");
+                        } else {
+                            self.err(u.span, "`delete` is not supported: a declared property has a fixed offset");
+                        }
+                        Ty::Bool
                     }
                 }
             }
@@ -1829,6 +2878,23 @@ impl<'a> Infer<'a> {
                                     a.operator.as_str()),
                             );
                         }
+                    }
+                    // `a ??= b` stores only when the test fails, and the
+                    // value it produces is whatever the target holds after.
+                    AssignmentOperator::LogicalAnd
+                    | AssignmentOperator::LogicalOr
+                    | AssignmentOperator::LogicalNullish => {
+                        let want = if a.operator == AssignmentOperator::LogicalNullish {
+                            target.inner().clone()
+                        } else {
+                            target.clone()
+                        };
+                        let got = self.tc_expr(&a.right, Some(&want));
+                        self.check(a.right.span(), &got, &want);
+                        if a.operator == AssignmentOperator::LogicalNullish && !target.is_opt() {
+                            self.err(a.span, format!("`{target}` is never nullish, so `??=` never stores"));
+                        }
+                        return want;
                     }
                     op => self.err(a.span, format!("`{}` is not supported", op.as_str())),
                 }
@@ -1963,7 +3029,7 @@ impl<'a> Infer<'a> {
                     };
                     fields.push(Field { name, ty, repr: Repr::Int });
                 }
-                fields.sort_by(|a, b| a.name.cmp(&b.name));
+                let written: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
                 if let (Some(w), Some(i)) = (&want, hint.map(|h| h.inner())) {
                     // Missing optional fields default to null, so the literal
                     // still has the declared layout.
@@ -1981,6 +3047,9 @@ impl<'a> Infer<'a> {
                         }
                     }
                     if ok {
+                        if let Ty::Shape(idx) = i {
+                            self.note_key_order(*idx, written);
+                        }
                         return i.clone();
                     }
                 }
@@ -2039,6 +3108,45 @@ impl<'a> Infer<'a> {
                 }
                 Ty::Bool
             }
+            // `k in m` over a map is a slot lookup. Over an object it is a
+            // question the layout already answers, so it folds, and the one
+            // case it cannot answer is an optional property, where the type
+            // does not say whether the slot was ever written.
+            B::In => {
+                match r.inner() {
+                    // `in` asks whether an object has a property. A `Map` keeps
+                    // its entries somewhere else entirely, so `"a" in m` is
+                    // false however many times `m.set("a", ...)` was called,
+                    // and a program that wrote it meant `has`.
+                    Ty::Map(..) | Ty::Set(_) => self.err(
+                        b.span,
+                        format!("`in` tests properties, and `{}` keeps its entries elsewhere; use `.has(k)`", r.inner()),
+                    ),
+                    Ty::Shape(_) | Ty::Class(_) => {
+                        let Some(name) = string_literal(&b.left) else {
+                            self.err(b.span, "`in` over an object needs a literal property name");
+                            return Ty::Bool;
+                        };
+                        let opt = match r.inner() {
+                            Ty::Shape(i) => {
+                                self.a.shapes[*i as usize].field(&name).map(|(_, f)| f.ty.is_opt())
+                            }
+                            Ty::Class(c) => {
+                                self.a.classes.get(c).and_then(|ci| ci.field(&name)).map(|(_, f)| f.ty.is_opt())
+                            }
+                            _ => None,
+                        };
+                        if opt == Some(true) {
+                            self.err(
+                                b.span,
+                                format!("`{name}` is optional here, so whether it is present is not something the layout records"),
+                            );
+                        }
+                    }
+                    other => self.err(b.span, format!("`in` is not defined for `{other}`")),
+                }
+                Ty::Bool
+            }
             op => {
                 self.err(b.span, format!("operator `{}` is not supported", op.as_str()));
                 Ty::Num
@@ -2068,6 +3176,10 @@ impl<'a> Infer<'a> {
                 if let Some(k) = self.member_key(m) {
                     self.narrowed.remove(&k);
                 }
+                if let Some(c) = self.class_value(&m.object) {
+                    let prop = m.property.name.as_str();
+                    return self.static_member_ty(&c, prop, m.span);
+                }
                 let obj = self.tc_expr(&m.object, None);
                 let prop = m.property.name.as_str();
                 if let Ty::Class(c) = obj.inner() {
@@ -2082,6 +3194,11 @@ impl<'a> Infer<'a> {
                     }
                 }
                 self.tc_member_of(obj.inner().clone(), prop, m.span)
+            }
+            AssignmentTarget::PrivateFieldExpression(p) => {
+                let obj = self.tc_expr(&p.object, None);
+                let name = format!("#{}", p.field.name);
+                self.tc_member_of(obj.inner().clone(), &name, p.span)
             }
             AssignmentTarget::ComputedMemberExpression(m) => {
                 let obj = self.tc_expr(&m.object, None);
@@ -2134,6 +3251,36 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// The enum an expression names.
+    fn enum_value(&self, e: &Expression<'a>) -> Option<String> {
+        let Expression::Identifier(id) = e else { return None };
+        if self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) {
+            return None;
+        }
+        self.a.enum_scope[self.file as usize].get(id.name.as_str()).cloned()
+    }
+
+    /// The class an expression names, when it is the class itself rather than
+    /// an instance of one.
+    fn class_value(&self, e: &'a Expression<'a>) -> Option<String> {
+        let Expression::Identifier(id) = e else { return None };
+        if self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) {
+            return None;
+        }
+        self.class_key(id.name.as_str()).cloned()
+    }
+
+    fn static_member_ty(&mut self, class: &str, prop: &str, span: Span) -> Ty {
+        if let Some((_, f)) = self.a.static_field(class, prop) {
+            return f.ty;
+        }
+        if let Some(sg) = self.a.static_method(class, prop) {
+            return Ty::Fn(Box::new(crate::ty::FnTy { params: sg.params, ret: sg.ret }));
+        }
+        self.err(span, format!("`{class}` has no static `{prop}`"));
+        Ty::Num
+    }
+
     fn global_name(&self, e: &'a Expression<'a>) -> Option<String> {
         let Expression::Identifier(id) = e else { return None };
         if self.sym_of(id).is_some() {
@@ -2144,17 +3291,33 @@ impl<'a> Infer<'a> {
 
     fn tc_static_member(&mut self, m: &'a StaticMemberExpression<'a>) -> Ty {
         let prop = m.property.name.as_str().to_string();
+        if is_import_meta(&m.object) {
+            if self.graph.unit(self.file).meta(&prop).is_none() {
+                self.err(m.span, format!("`import.meta.{prop}` is not supported"));
+            }
+            return Ty::Str;
+        }
         if let Some(k) = self.member_key(m) {
             if let Some(t) = self.narrowed.get(&k) {
                 return t.clone();
             }
         }
-        if let Some(module) = self.module_of(&m.object) {
-            if let Some(t) = builtins::module_property(&module, &prop) {
-                return t;
-            }
-            self.err(m.span, format!("`{module}.{prop}` is not supported"));
-            return Ty::Num;
+        if let Some(dep) = self.module_of(&m.object) {
+            return self.module_member_ty(dep, &prop, m.span);
+        }
+        if let Some(e) = self.enum_value(&m.object) {
+            let info = self.a.enums[&e].clone();
+            return match info.value(&prop) {
+                Some(EnumVal::Num(_)) => Ty::Num,
+                Some(EnumVal::Str(_)) => Ty::Str,
+                None => {
+                    self.err(m.span, format!("`{e}` has no member `{prop}`"));
+                    Ty::Num
+                }
+            };
+        }
+        if let Some(c) = self.class_value(&m.object) {
+            return self.static_member_ty(&c, &prop, m.span);
         }
         if let Some(g) = self.global_name(&m.object) {
             if g == "Math" {
@@ -2196,6 +3359,30 @@ impl<'a> Infer<'a> {
         m: &'a ComputedMemberExpression<'a>,
         node: NodeId,
     ) -> Ty {
+        if let Some(e) = self.enum_value(&m.object) {
+            let info = self.a.enums[&e].clone();
+            if let Some(name) = string_literal(&m.expression) {
+                return match info.value(&name) {
+                    Some(EnumVal::Num(_)) => Ty::Num,
+                    Some(EnumVal::Str(_)) => Ty::Str,
+                    None => {
+                        self.err(m.span, format!("`{e}` has no member `{name}`"));
+                        Ty::Num
+                    }
+                };
+            }
+            // The reverse lookup, which only a numeric enum whose values run
+            // from zero has.
+            if info.dense_names().is_none() {
+                self.err(
+                    m.span,
+                    format!("`{e}` has no reverse lookup: its values are not `0..n`"),
+                );
+                return Ty::Str;
+            }
+            self.tc_expr(&m.expression, Some(&Ty::Num));
+            return Ty::Str;
+        }
         let obj = self.tc_expr(&m.object, None);
         if obj.is_opt() && !m.optional {
             self.err(m.span, format!("`{obj}` may be null; use `?.`, `!`, or narrow it"));
@@ -2405,11 +3592,7 @@ impl<'a> Infer<'a> {
     }
 
     fn tc_new(&mut self, n: &'a NewExpression<'a>) -> Ty {
-        let Expression::Identifier(id) = &n.callee else {
-            self.err(n.span, "`new` needs a class name");
-            return Ty::Num;
-        };
-        let cname = id.name.as_str().to_string();
+        let Some(cname) = self.new_target(&n.callee, n.span) else { return Ty::Num };
         if cname == "Promise" {
             let t = match &n.type_arguments {
                 Some(a) => self.resolve(&a.params[0]),
@@ -2540,22 +3723,21 @@ impl<'a> Infer<'a> {
                 }
                 return sig.ret;
             }
-            if let Some(module) = self.module_of(&m.object) {
-                if let Some(sg) = builtins::module_member(&module, &prop) {
-                    let n = c.arguments.len();
-                    if n < sg.min || n > sg.params.len() {
-                        self.err(c.span, format!("`{module}.{prop}` takes {}..{} argument(s)", sg.min, sg.params.len()));
-                    }
-                    for (arg, want) in c.arguments.iter().zip(&sg.params) {
-                        if let Some(e) = arg.as_expression() {
-                            let got = self.tc_expr(e, Some(want));
-                            self.check_assign(e.span(), &got, want);
-                        }
-                    }
-                    return sg.ret;
+            if let Some(dep) = self.module_of(&m.object) {
+                return self.tc_module_call(dep, &prop, c, m.span);
+            }
+            if let Some(cls) = self.class_value(&m.object) {
+                let Some(sg) = self.a.static_method(&cls, &prop) else {
+                    return self.static_member_ty(&cls, &prop, m.span);
+                };
+                let what = format!("`{cls}.{prop}`");
+                if c.arguments.len() < sg.min_args || c.arguments.len() > sg.params.len() {
+                    self.err(
+                        c.span,
+                        format!("{what} takes {}..{} argument(s)", sg.min_args, sg.params.len()),
+                    );
                 }
-                self.err(m.span, format!("`{module}.{prop}` is not supported"));
-                return Ty::Num;
+                return self.tc_call_args(c, &sg.params, sg.ret, &what);
             }
             if let Some(g) = self.global_name(&m.object) {
                 match g.as_str() {
@@ -2766,8 +3948,8 @@ impl<'a> Infer<'a> {
                 if prop == "next" {
                     // `{ done: boolean; value: T | undefined }`
                     let fields = vec![
-                        Field { name: "done".into(), ty: Ty::Bool, repr: Repr::F64 },
                         Field { name: "value".into(), ty: (**t).clone().opt(), repr: Repr::F64 },
+                        Field { name: "done".into(), ty: Ty::Bool, repr: Repr::F64 },
                     ];
                     return Ty::Shape(self.intern_shape(fields));
                 }
@@ -2808,24 +3990,8 @@ impl<'a> Infer<'a> {
                 self.err(m.span, format!("`{cname}` has no method `{prop}`"));
                 return Ty::Num;
             };
-            if c.arguments.len() < sig.min_args || c.arguments.len() > sig.params.len() {
-                self.err(
-                    c.span,
-                    format!(
-                        "`{cname}.{prop}` expects {}..{} argument(s), got {}",
-                        sig.min_args,
-                        sig.params.len(),
-                        c.arguments.len()
-                    ),
-                );
-            }
-            for (arg, want) in c.arguments.iter().zip(&sig.params) {
-                if let Some(e) = arg.as_expression() {
-                    let got = self.tc_expr(e, Some(want));
-                    self.check(e.span(), &got, want);
-                }
-            }
-            return sig.ret;
+            let what = format!("`{cname}.{prop}`");
+            return self.tc_sig_call(c, &sig, &what);
         }
 
         if let Expression::Identifier(id) = &c.callee {
@@ -2873,32 +4039,14 @@ impl<'a> Infer<'a> {
                 }
             }
             let shadowed = self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s));
-            if let Some(sig) = self.a.fns.get(&name).cloned().filter(|_| !shadowed) {
+            if let Some(sig) = self.fn_sig(&name).cloned().filter(|_| !shadowed) {
                 if sig.is_async {
-                    let inner = sig.ret.clone();
-                    let r = self.tc_call_args(c, &sig.params, inner, &format!("`{name}`"));
+                    let what = format!("`{name}`");
+                    let r = self.tc_sig_call(c, &sig, &what);
                     return Ty::Promise(Box::new(r));
                 }
-                if c.arguments.len() < sig.min_args || c.arguments.len() > sig.params.len() {
-                    self.err(
-                        c.span,
-                        format!(
-                            "`{name}` expects {}..{} argument(s), got {}",
-                            sig.min_args,
-                            sig.params.len(),
-                            c.arguments.len()
-                        ),
-                    );
-                }
-                for (arg, want) in c.arguments.iter().zip(&sig.params) {
-                    if let Some(e) = arg.as_expression() {
-                        let got = self.tc_expr(e, Some(want));
-                        self.check_assign(e.span(), &got, want);
-                    } else {
-                        self.err(c.span, "spread arguments are not supported");
-                    }
-                }
-                return sig.ret;
+                let what = format!("`{name}`");
+                return self.tc_sig_call(c, &sig, &what);
             }
         }
         // Anything else must evaluate to a function value.
@@ -2911,6 +4059,50 @@ impl<'a> Infer<'a> {
             self.err(c.span, "this value may be null; narrow it before calling");
         }
         return self.tc_call_args(c, &ft.params, ft.ret.clone(), "this function");
+    }
+
+    /// Checks a call against a signature. Everything past the fixed parameters
+    /// goes to the rest, so `f(a, b, c)` against `f(a, ...more)` checks `b`
+    /// and `c` against the element type rather than against nothing.
+    fn tc_sig_call(&mut self, c: &'a CallExpression<'a>, sig: &FnSig, what: &str) -> Ty {
+        let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
+        let n = c.arguments.len();
+        if n < sig.min_args {
+            self.err(
+                c.span,
+                format!("{what} expects at least {} argument(s), got {n}", sig.min_args),
+            );
+        } else if !sig.rest && n > sig.params.len() {
+            self.err(
+                c.span,
+                format!(
+                    "{what} expects {}..{} argument(s), got {n}",
+                    sig.min_args,
+                    sig.params.len()
+                ),
+            );
+        }
+        let rest_elem = match sig.params.last() {
+            Some(Ty::Array(e)) if sig.rest => Some((**e).clone()),
+            _ => None,
+        };
+        for (i, arg) in c.arguments.iter().enumerate() {
+            let Some(e) = arg.as_expression() else {
+                self.err(c.span, "spread arguments are not supported");
+                continue;
+            };
+            let want = if i < fixed { sig.params.get(i).cloned() } else { rest_elem.clone() };
+            match want {
+                Some(w) => {
+                    let got = self.tc_expr(e, Some(&w));
+                    self.check_assign(e.span(), &got, &w);
+                }
+                None => {
+                    self.tc_expr(e, None);
+                }
+            }
+        }
+        sig.ret.clone()
     }
 
     fn tc_call_args(
@@ -2953,11 +4145,11 @@ fn elem_repr(_t: &Ty) -> Repr {
 
 impl<'a> Infer<'a> {
     fn repr_pass(&mut self, program: &'a Program<'a>) {
-        for stmt in &program.body {
-            match stmt {
-                Statement::FunctionDeclaration(f) => {
+        for top in crate::loader::top_level(&program.body) {
+            match top {
+                crate::loader::Top::Fn(f) => {
                     let Some(id) = &f.id else { continue };
-                    let name = id.name.as_str().to_string();
+                    let Some(name) = self.fn_key(id.name.as_str()).cloned() else { continue };
                     let sig = self.a.fns[&name].clone();
                     self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                     let prev = self.cur_fn.replace(FnKey::Free(name));
@@ -2968,8 +4160,8 @@ impl<'a> Infer<'a> {
                     }
                     self.cur_fn = prev;
                 }
-                Statement::ClassDeclaration(c) => self.rp_class(c),
-                other => self.rp_stmt(other),
+                crate::loader::Top::Class(c) => self.rp_class(c),
+                crate::loader::Top::Stmt(other) => self.rp_stmt(other),
             }
         }
     }
@@ -2996,11 +4188,28 @@ impl<'a> Infer<'a> {
 
     fn rp_class(&mut self, class: &'a Class<'a>) {
         let Some(id) = &class.id else { return };
-        let cname = id.name.as_str().to_string();
+        let Some(cname) = self.class_key(id.name.as_str()).cloned() else { return };
         for el in &class.body.body {
             if let ClassElement::PropertyDefinition(p) = el {
-                if let (Some(v), Some(fname)) = (&p.value, prop_name(&p.key)) {
+                if let (Some(v), Some(fname)) = (&p.value, field_name(&p.key)) {
                     let r = self.rp_expr(v);
+                    if p.r#static {
+                        if r == Repr::F64 {
+                            if let Some((owner, _)) = self.a.static_field(&cname, &fname) {
+                                if let Some(ci) = self.a.classes.get_mut(&owner) {
+                                    if let Some(f) =
+                                        ci.statics.iter_mut().find(|f| f.name == fname)
+                                    {
+                                        if f.repr != Repr::F64 {
+                                            f.repr = Repr::F64;
+                                            self.changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     self.demote_field(&cname, &fname, r);
                 }
             }
@@ -3008,6 +4217,20 @@ impl<'a> Infer<'a> {
         for el in &class.body.body {
             let ClassElement::MethodDefinition(m) = el else { continue };
             let f = &m.value;
+            if m.r#static {
+                let Some(mname) = prop_name(&m.key) else { continue };
+                let Some(key) = self.a.static_key(&cname, &mname) else { continue };
+                let sig = self.a.fns[&key].clone();
+                self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
+                let prev = self.cur_fn.replace(FnKey::Free(key));
+                if let Some(b) = &f.body {
+                    for st in &b.statements {
+                        self.rp_stmt(st);
+                    }
+                }
+                self.cur_fn = prev;
+                continue;
+            }
             self.this_sym.push(Ty::Class(cname.clone()));
             self.cur_class = Some(cname.clone());
             match m.kind {
@@ -3266,6 +4489,10 @@ impl<'a> Infer<'a> {
                 }
                 self.rp_stmt(&s.body);
             }
+            Statement::ForInStatement(s) => {
+                self.rp_expr(&s.right);
+                self.rp_stmt(&s.body);
+            }
             _ => {}
         }
     }
@@ -3308,6 +4535,28 @@ impl<'a> Infer<'a> {
                     self.rp_expr(x);
                 }
                 Repr::F64
+            }
+            Expression::SequenceExpression(sq) => {
+                let mut r = Repr::F64;
+                for e in &sq.expressions {
+                    r = self.rp_expr(e);
+                }
+                r
+            }
+            Expression::PrivateFieldExpression(p) => {
+                let obj_ty = self.a.ty.get(&p.object.node_id()).cloned();
+                self.rp_expr(&p.object);
+                let name = format!("#{}", p.field.name);
+                match obj_ty {
+                    Some(Ty::Class(c)) => self
+                        .a
+                        .classes
+                        .get(&c)
+                        .and_then(|ci| ci.field(&name))
+                        .map(|(_, f)| f.repr)
+                        .unwrap_or(Repr::F64),
+                    _ => Repr::F64,
+                }
             }
             Expression::UnaryExpression(u) => {
                 let a = self.rp_expr(&u.argument);
@@ -3357,7 +4606,18 @@ impl<'a> Infer<'a> {
             Expression::CallExpression(c) => self.rp_call(c),
             Expression::NewExpression(n) => {
                 let cname = match &n.callee {
-                    Expression::Identifier(id) => id.name.as_str().to_string(),
+                    Expression::Identifier(id) => {
+                        self.class_key(id.name.as_str()).cloned().unwrap_or_default()
+                    }
+                    Expression::StaticMemberExpression(m) => self
+                        .module_of(&m.object)
+                        .and_then(|d| match d {
+                            Dep::File(f) => self.a.exports[f as usize]
+                                .get(m.property.name.as_str())
+                                .and_then(|e| e.class.clone()),
+                            Dep::Builtin(_) => None,
+                        })
+                        .unwrap_or_default(),
                     _ => String::new(),
                 };
                 let ctor_repr = self
@@ -3380,6 +4640,13 @@ impl<'a> Infer<'a> {
             }
             Expression::StaticMemberExpression(m) => {
                 let prop = m.property.name.as_str().to_string();
+                if let Some(c) = self.class_value(&m.object) {
+                    return self
+                        .a
+                        .static_field(&c, &prop)
+                        .map(|(_, f)| f.repr)
+                        .unwrap_or(Repr::F64);
+                }
                 if let Some(g) = self.global_name(&m.object) {
                     if g == "Math" {
                         return Repr::F64;
@@ -3540,6 +4807,12 @@ impl<'a> Infer<'a> {
                     _ => {}
                 }
             }
+            if let Some(dep) = self.module_of(&m.object) {
+                let Dep::File(f) = dep else { return self.rp_args(c) };
+                let key = self.a.exports[f as usize].get(&prop).and_then(|e| e.func.clone());
+                let Some(key) = key else { return self.rp_args(c) };
+                return self.rp_named_call(&key, c);
+            }
             let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
             self.rp_expr(&m.object);
             if let Some(Ty::Array(el)) = &obj_ty {
@@ -3572,13 +4845,23 @@ impl<'a> Infer<'a> {
         }
 
         let Expression::Identifier(id) = &c.callee else { return self.rp_args(c) };
-        let name = id.name.as_str().to_string();
-        let Some(sig) = self.a.fns.get(&name).cloned() else { return self.rp_args(c) };
+        let Some(name) = self.fn_key(id.name.as_str()).cloned() else { return self.rp_args(c) };
+        self.rp_named_call(&name, c)
+    }
+
+    /// A call to a top-level function by its global key. An argument that has
+    /// become a double demotes the parameter, which is what carries the
+    /// fixpoint across a call.
+    fn rp_named_call(&mut self, name: &str, c: &'a CallExpression<'a>) -> Repr {
+        let sig = self.a.fns[name].clone();
+        // Everything past the fixed parameters goes into the rest array, whose
+        // elements are held as doubles whatever the arguments were.
+        let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
         for (i, arg) in c.arguments.iter().enumerate() {
             let Some(e) = arg.as_expression() else { continue };
             let r = self.rp_expr(e);
-            if r == Repr::F64 && i < sig.param_repr.len() && sig.param_repr[i] != Repr::F64 {
-                if let Some(f) = self.a.fns.get_mut(&name) {
+            if r == Repr::F64 && i < fixed && sig.param_repr[i] != Repr::F64 {
+                if let Some(f) = self.a.fns.get_mut(name) {
                     f.param_repr[i] = Repr::F64;
                     self.changed = true;
                 }
@@ -3593,7 +4876,28 @@ impl<'a> Infer<'a> {
                 Some(s) => self.var_r(s),
                 None => Repr::F64,
             },
+            AssignmentTarget::PrivateFieldExpression(p) => {
+                let obj_ty = self.a.ty.get(&p.object.node_id()).cloned();
+                let name = format!("#{}", p.field.name);
+                match obj_ty {
+                    Some(Ty::Class(c)) => self
+                        .a
+                        .classes
+                        .get(&c)
+                        .and_then(|ci| ci.field(&name))
+                        .map(|(_, f)| f.repr)
+                        .unwrap_or(Repr::F64),
+                    _ => Repr::F64,
+                }
+            }
             AssignmentTarget::StaticMemberExpression(m) => {
+                if let Some(c) = self.class_value(&m.object) {
+                    return self
+                        .a
+                        .static_field(&c, m.property.name.as_str())
+                        .map(|(_, f)| f.repr)
+                        .unwrap_or(Repr::F64);
+                }
                 let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
                 match obj_ty {
                     Some(Ty::Class(c)) => self
@@ -3645,7 +4949,28 @@ impl<'a> Infer<'a> {
                     }
                 }
             }
+            AssignmentTarget::PrivateFieldExpression(p) => {
+                let obj_ty = self.a.ty.get(&p.object.node_id()).cloned();
+                if let Some(Ty::Class(c)) = obj_ty {
+                    let name = format!("#{}", p.field.name);
+                    self.demote_field(&c, &name, Repr::F64);
+                }
+            }
             AssignmentTarget::StaticMemberExpression(m) => {
+                if let Some(c) = self.class_value(&m.object) {
+                    let name = m.property.name.as_str().to_string();
+                    if let Some((owner, _)) = self.a.static_field(&c, &name) {
+                        if let Some(ci) = self.a.classes.get_mut(&owner) {
+                            if let Some(f) = ci.statics.iter_mut().find(|f| f.name == name) {
+                                if f.repr != Repr::F64 {
+                                    f.repr = Repr::F64;
+                                    self.changed = true;
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
                 let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
                 if let Some(Ty::Class(c)) = obj_ty {
                     let f = m.property.name.as_str().to_string();
@@ -3661,16 +4986,16 @@ impl<'a> Infer<'a> {
 
 impl<'a> Infer<'a> {
     fn bce_pass(&mut self, program: &'a Program<'a>) {
-        for stmt in &program.body {
-            match stmt {
-                Statement::FunctionDeclaration(f) => {
+        for top in crate::loader::top_level(&program.body) {
+            match top {
+                crate::loader::Top::Fn(f) => {
                     if let Some(b) = &f.body {
                         for s in &b.statements {
                             self.bce_stmt(s);
                         }
                     }
                 }
-                Statement::ClassDeclaration(c) => {
+                crate::loader::Top::Class(c) => {
                     for el in &c.body.body {
                         if let ClassElement::MethodDefinition(m) = el {
                             if let Some(b) = &m.value.body {
@@ -3681,7 +5006,7 @@ impl<'a> Infer<'a> {
                         }
                     }
                 }
-                other => self.bce_stmt(other),
+                crate::loader::Top::Stmt(other) => self.bce_stmt(other),
             }
         }
     }
@@ -3781,6 +5106,10 @@ impl<'a> Infer<'a> {
                 self.collect_effects(&f.body, assigned, resized);
             }
             Statement::ForOfStatement(f) => {
+                self.effects_expr(&f.right, assigned, resized);
+                self.collect_effects(&f.body, assigned, resized);
+            }
+            Statement::ForInStatement(f) => {
                 self.effects_expr(&f.right, assigned, resized);
                 self.collect_effects(&f.body, assigned, resized);
             }
@@ -3930,6 +5259,7 @@ impl<'a> Infer<'a> {
             }
             Statement::LabeledStatement(l) => self.bce_stmt(&l.body),
             Statement::ForOfStatement(f) => self.bce_stmt(&f.body),
+            Statement::ForInStatement(f) => self.bce_stmt(&f.body),
             Statement::ExpressionStatement(e) => self.bce_expr(&e.expression),
             Statement::VariableDeclaration(d) => {
                 for x in &d.declarations {
@@ -4021,14 +5351,14 @@ impl<'a> Infer<'a> {
     pub fn escape_pass(&mut self, program: &'a Program<'a>) {
         let mut bodies: Vec<&[Statement<'a>]> = Vec::new();
         let mut top: Vec<&Statement<'a>> = Vec::new();
-        for stmt in &program.body {
+        for stmt in crate::loader::top_level(&program.body) {
             match stmt {
-                Statement::FunctionDeclaration(f) => {
+                crate::loader::Top::Fn(f) => {
                     if let Some(b) = &f.body {
                         bodies.push(&b.statements);
                     }
                 }
-                Statement::ClassDeclaration(c) => {
+                crate::loader::Top::Class(c) => {
                     for el in &c.body.body {
                         if let ClassElement::MethodDefinition(m) = el {
                             if let Some(b) = &m.value.body {
@@ -4037,7 +5367,7 @@ impl<'a> Infer<'a> {
                         }
                     }
                 }
-                other => top.push(other),
+                crate::loader::Top::Stmt(other) => top.push(other),
             }
         }
         for b in bodies {
@@ -4103,6 +5433,7 @@ impl<'a> Infer<'a> {
             Statement::WhileStatement(w) => self.collect_candidates(&w.body, out),
             Statement::ForStatement(f) => self.collect_candidates(&f.body, out),
             Statement::ForOfStatement(f) => self.collect_candidates(&f.body, out),
+            Statement::ForInStatement(f) => self.collect_candidates(&f.body, out),
             _ => {}
         }
     }
@@ -4170,6 +5501,10 @@ impl<'a> Infer<'a> {
                 self.scan_escapes(&f.body, cands, out);
             }
             Statement::ForOfStatement(f) => {
+                self.esc_expr(&f.right, cands, out);
+                self.scan_escapes(&f.body, cands, out);
+            }
+            Statement::ForInStatement(f) => {
                 self.esc_expr(&f.right, cands, out);
                 self.scan_escapes(&f.body, cands, out);
             }
@@ -4315,7 +5650,7 @@ impl<'a> Infer<'a> {
     /// is deterministic. Top-level bindings are excluded: they are reachable as
     /// module globals and need no capture.
     fn free_vars(&self, params: &'a FormalParameters<'a>, body: &LamBody<'a>) -> Vec<SymbolId> {
-        let mut fv = FreeVars { sem: self.sem, declared: HashSet::new(), referenced: Vec::new() };
+        let mut fv = FreeVars { sem: self.sem(), declared: HashSet::new(), referenced: Vec::new() };
         fv.visit_formal_parameters(params);
         match body {
             LamBody::Block(b) => fv.visit_function_body(b),
@@ -4367,6 +5702,11 @@ impl<'a> Infer<'a> {
                     }
                 }
                 Statement::ForOfStatement(f) => {
+                    if let Some(t) = self.first_return_ty(std::slice::from_ref(&f.body)) {
+                        return Some(t);
+                    }
+                }
+                Statement::ForInStatement(f) => {
                     if let Some(t) = self.first_return_ty(std::slice::from_ref(&f.body)) {
                         return Some(t);
                     }

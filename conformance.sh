@@ -39,17 +39,20 @@ command -v tsc >/dev/null && [ -z "$TSC" ] && TSC=tsc
 
 engines=()
 command -v bun >/dev/null && engines+=("bun")
-node --experimental-strip-types -e '' >/dev/null 2>&1 && engines+=("node")
+node --experimental-transform-types -e '' >/dev/null 2>&1 && engines+=("node")
 [ ${#engines[@]} -eq 0 ] && { echo "no JS engine available" >&2; exit 1; }
 
 run_engine() { # <engine> <file>
   case $1 in
     bun) bun "$2" 2>&1 ;;
-    node) node --experimental-strip-types "$2" 2>&1 ;;
+    # Transform rather than strip: an enum needs code generated for it, and
+    # strip-only refuses the file rather than running it.
+    node) node --no-warnings --experimental-transform-types "$2" 2>&1 ;;
   esac
 }
 
-for f in examples/*.ts examples/conformance/*.ts examples/async/*.ts; do
+for f in examples/*.ts examples/conformance/*.ts examples/async/*.ts \
+         examples/modules/*/main.ts; do
   [ -e "$f" ] || continue
   if ! $BIN "$f" -o "$work/exe" >/dev/null 2>"$work/err"; then
     echo "FAIL  $f (compile): $(sed -n 1p "$work/err")"; fail=1; continue
@@ -65,12 +68,14 @@ for f in examples/*.ts examples/conformance/*.ts examples/async/*.ts; do
   done
   if [ -n "$TSC" ]; then
     n=$("$TSC" --strict --noUncheckedIndexedAccess --noEmit --target es2022 \
-        --lib es2022 --module esnext --moduleResolution bundler --types node \
+        --lib es2022 --module esnext --moduleResolution bundler \
+        --allowImportingTsExtensions --types node \
         "$f" 2>&1 | grep -c "$(basename "$f")")
     if [ "$n" != "0" ]; then
       echo "FAIL  $f: tsc --strict reports $n error(s) that tsllvm accepted"
       "$TSC" --strict --noUncheckedIndexedAccess --noEmit --target es2022 \
-        --lib es2022 --module esnext --moduleResolution bundler --types node \
+        --lib es2022 --module esnext --moduleResolution bundler \
+        --allowImportingTsExtensions --types node \
         "$f" 2>&1 | grep "$(basename "$f")" | head -3
       fail=1
     fi

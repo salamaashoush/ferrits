@@ -174,7 +174,3 @@ pub fn module_property(module: &str, name: &str) -> Option<Ty> {
     }
     Some((m.ret)())
 }
-
-pub fn normalise_module(spec: &str) -> Option<&'static str> {
-    crate::modules::normalise(spec)
-}

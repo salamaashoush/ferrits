@@ -1,5 +1,6 @@
 mod build;
 mod builtins;
+mod loader;
 mod mir;
 mod emit;
 mod infer;
@@ -13,9 +14,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use oxc_allocator::Allocator;
-use oxc_parser::Parser;
-use oxc_semantic::SemanticBuilder;
-use oxc_span::SourceType;
 
 #[derive(PartialEq, Clone, Copy)]
 enum Cmd {
@@ -98,63 +96,54 @@ fn main() {
     let program_args = if program_args.is_empty() { trailing } else { program_args };
 
     let Some(input) = input else { return usage() };
-    let source = match std::fs::read_to_string(&input) {
-        Ok(s) => s,
-        Err(e) => fail(&format!("{}: {e}", input.display())),
-    };
 
     let allocator = Allocator::default();
-    let source_type = SourceType::from_path(&input).unwrap_or_else(|_| SourceType::ts());
-    let parsed = Parser::new(&allocator, &source, source_type).parse();
+    let (graph, load_errors) = loader::load(&input, &allocator);
 
-    if !parsed.diagnostics.is_empty() {
-        for d in &parsed.diagnostics {
-            eprintln!("{}: {}", input.display(), d);
+    let report = |e: &infer::Error| {
+        let Some(u) = graph.units.get(e.file as usize) else {
+            eprintln!("tsllvm: {}", e.msg);
+            return;
+        };
+        let (line, col) = line_col(u.source, e.span.start as usize);
+        eprintln!("{}:{line}:{col}: error: {}", u.display(), e.msg);
+        eprintln!("  {}", u.source.lines().nth(line - 1).unwrap_or("").trim_end());
+    };
+    if !load_errors.is_empty() {
+        for e in &load_errors {
+            report(e);
         }
         std::process::exit(1);
     }
 
-    let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
-
-    let report = |e: &infer::Error| {
-        let (line, col) = line_col(&source, e.span.start as usize);
-        eprintln!("{}:{line}:{col}: error: {}", input.display(), e.msg);
-        eprintln!("  {}", source.lines().nth(line - 1).unwrap_or("").trim_end());
-    };
-
-    let mut analysis = match infer::analyze(
-        &parsed.program,
-        &semantic,
-        infer::Options { strict_f64, unchecked_index },
-    ) {
-        Ok(a) => a,
-        Err(errs) => {
-            for e in &errs {
-                report(e);
-            }
-            std::process::exit(1);
-        }
-    };
-    infer::Infer::finish_layouts(&mut analysis);
-
-    if show_repr {
-        dump_repr(&analysis, &semantic);
-    }
-
-    if emit_mir {
-        let mut b = build::Builder::new(&analysis, &semantic);
-        b.declare_globals(&parsed.program);
-        let named = match b.build_functions(&parsed.program) {
-            Ok(v) => v,
-            Err(e) => {
-                report(&e);
+    let mut analysis =
+        match infer::analyze(&graph, infer::Options { strict_f64, unchecked_index }) {
+            Ok(a) => a,
+            Err(errs) => {
+                for e in &errs {
+                    report(e);
+                }
                 std::process::exit(1);
             }
         };
-        match b.build_main(&parsed.program) {
-            Ok(body) => {
-                let mut all = named;
-                all.push(body);
+    infer::Infer::finish_layouts(&mut analysis);
+
+    if show_repr {
+        dump_repr(&analysis, &graph);
+    }
+
+    if emit_mir {
+        let mut b = build::Builder::new(&analysis, &graph);
+        b.declare_globals();
+        b.declare_statics();
+        let built = b.build_functions().and_then(|named| {
+            let body = b.build_main()?;
+            let mut all = named;
+            all.push(body);
+            Ok(all)
+        });
+        match built {
+            Ok(mut all) => {
                 all.extend(std::mem::take(&mut b.extra));
                 for body in &mut all {
                     rc::insert(body);
@@ -175,7 +164,7 @@ fn main() {
     }
 
     let module_name = input.file_name().unwrap().to_string_lossy().to_string();
-    let ir = match build_via_mir(&parsed.program, &semantic, &analysis, &module_name, fast_math) {
+    let ir = match build_via_mir(&graph, &analysis, &module_name, fast_math) {
         Ok(ir) => ir,
         Err(e) => {
             report(&e);
@@ -260,7 +249,7 @@ fn main() {
 }
 
 /// Prints what representation selection decided, one line per `number`.
-fn dump_repr(a: &infer::Analysis, sem: &oxc_semantic::Semantic<'_>) {
+fn dump_repr(a: &infer::Analysis, graph: &loader::Graph<'_>) {
     let mut rows: Vec<(String, &'static str)> = Vec::new();
     for (sym, ty) in &a.var_ty {
         if !ty.is_num() {
@@ -268,7 +257,7 @@ fn dump_repr(a: &infer::Analysis, sem: &oxc_semantic::Semantic<'_>) {
         }
         let r = a.var_repr.get(sym).copied().unwrap_or(crate::ty::Repr::Int);
         rows.push((
-            sem.scoping().symbol_name(*sym).to_string(),
+            graph.symbol_name(*sym).to_string(),
             if r == crate::ty::Repr::Int { "i64" } else { "double" },
         ));
     }
@@ -358,18 +347,18 @@ OPTIONS
 /// out of the builder because a malformed graph emits happily and misbehaves
 /// later, which is much harder to trace back than a failure here.
 fn build_via_mir(
-    program: &oxc_ast::ast::Program<'_>,
-    semantic: &oxc_semantic::Semantic<'_>,
+    graph: &loader::Graph<'_>,
     analysis: &infer::Analysis,
     module_name: &str,
     fast_math: bool,
 ) -> Result<String, infer::Error> {
-    let mut b = build::Builder::new(analysis, semantic);
-    b.declare_globals(program);
-    let mut bodies = b.build_functions(program)?;
-    bodies.extend(b.build_classes(program)?);
-    bodies.extend(b.build_spawners(program)?);
-    bodies.push(b.build_main(program)?);
+    let mut b = build::Builder::new(analysis, graph);
+    b.declare_globals();
+    b.declare_statics();
+    let mut bodies = b.build_functions()?;
+    bodies.extend(b.build_classes()?);
+    bodies.extend(b.build_spawners()?);
+    bodies.push(b.build_main()?);
     // Lambdas are lifted out of the expressions that made them.
     bodies.extend(std::mem::take(&mut b.extra));
     for body in &mut bodies {

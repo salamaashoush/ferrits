@@ -15,6 +15,11 @@ on; the direct-from-AST path is gone.
 - [x] I. A mid-level representation, and Perceus reference counting over it
 - [x] J. A count on every heap value: strings, arrays, iterators, maps, sets,
       classes, objects, tuples, closures, environments, cells and boxes
+- [x] K. Modules: `import` and `export` in every form, relative paths,
+      `node_modules` and `package.json`, one MIR module for the whole program
+- [x] L. `typeof`, `void`, `in`, the comma operator, `&&=`, `||=`, `??=`,
+      `for...in`, and the property order those and `Object.keys` agree on
+- [x] M. `enum`, static class members, `#private` fields, rest parameters
 
 ## Not implemented
 
@@ -23,8 +28,11 @@ These are compile errors with a specific message, never silent divergence:
 - `any` / `unknown`, generics, and general union types
 - regular expressions, generators, `Symbol`, `Proxy`, `eval`
 - `JSON.parse` / `JSON.stringify`
-- multi-file `import` of your own modules (only `node:` builtins resolve)
-- decorators, `abstract`, `static` members, private `#fields`
+- import cycles, which have no evaluation order that runs each module once
+- importing a value declared only in a `.d.ts`, there being no code behind it
+- `instanceof`, which wants a base pointer in the vtable header
+- `delete`, spread arguments, tagged templates, class expressions, `new.target`
+- decorators, `abstract`
 - builtins as first-class values (`arr.map(String)`)
 - cycle detection, which will be a compile error rather than a collector
 - releasing what a `throw` skips on its way to a handler in another frame
