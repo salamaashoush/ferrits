@@ -174,7 +174,7 @@ typedef struct TsArray {
   const TsElemOps *eops;
 } TsArray;
 
-void ts_oob(int64_t index, int64_t len) {
+[[noreturn]] void ts_oob(int64_t index, int64_t len) {
   fprintf(stderr, "tsllvm: array index %lld out of range (length %lld)\n",
           (long long)index, (long long)len);
   exit(1);
@@ -332,7 +332,7 @@ static void *raw_alloc(size_t n) {  // `n` is already a multiple of 16
 // failing test.
 #ifdef TS_RC_CHECK
 #define TS_POISON 0xDD
-static void rc_fail(const char *what, const void *p) {
+[[noreturn]] static void rc_fail(const char *what, const void *p) {
   fprintf(stderr, "tsllvm: reference counting bug: %s (%p)\n", what, p);
   abort();
 }
@@ -367,7 +367,7 @@ static void bump_free(void *p, size_t n) {
   raw_free(p, n);
 }
 
-static void trap(const char *msg) {
+[[noreturn]] static void trap(const char *msg) {
   fprintf(stderr, "tsllvm: %s\n", msg);
   exit(1);
 }
@@ -744,14 +744,21 @@ static void array_retain_all(TsArray *r) {
 // The element operations for the types the runtime itself builds arrays of.
 // The compiler names these directly; a class gets one emitted alongside its
 // release function.
-const TsElemOps ts_elem_str = { (void (*)(void *))ts_str_dup,
-                                (void (*)(void *))ts_str_drop };
-const TsElemOps ts_elem_array = { (void (*)(void *))ts_array_dup,
-                                  (void (*)(void *))ts_array_drop };
+// A table holds `void (*)(void *)`, and the counting functions take their own
+// pointer type. Casting between the two is undefined even where every ABI
+// passes pointers the same way, and it is what control-flow integrity checks
+// for, so each entry gets a shim the optimiser inlines rather than a cast.
+#define TS_ELEM_OPS(table, type, dup, drop)              \
+  static void table##_dup(void *p) { dup((type *)p); }   \
+  static void table##_drop(void *p) { drop((type *)p); } \
+  extern const TsElemOps table;                          \
+  const TsElemOps table = { table##_dup, table##_drop }
+
+TS_ELEM_OPS(ts_elem_str, TsString, ts_str_dup, ts_str_drop);
+TS_ELEM_OPS(ts_elem_array, TsArray, ts_array_dup, ts_array_drop);
 void ts_iter_dup(TsIter *it);
 void ts_iter_drop(TsIter *it);
-const TsElemOps ts_elem_iter = { (void (*)(void *))ts_iter_dup,
-                                 (void (*)(void *))ts_iter_drop };
+TS_ELEM_OPS(ts_elem_iter, TsIter, ts_iter_dup, ts_iter_drop);
 
 // The memset looks like waste for a push, which overwrites its slot straight
 // away, but taking it out measured slower: it faults the new pages in one
@@ -833,7 +840,7 @@ static void ts_handlers_set(void *h) { ts_handlers = h; }
 
 void *ts_current_exc(void) { return ts_exc; }
 
-void ts_throw(void *exc) {
+[[noreturn]] void ts_throw(void *exc) {
   ts_exc = exc;
   Handler *h = ts_handlers;
   if (!h) {
@@ -916,6 +923,20 @@ void ts_log_bool(int32_t b) {
 //
 // Indices are UTF-8 byte offsets, not UTF-16 code units. The two agree for
 // ASCII, which is what the supported subset targets; see README.
+
+// ECMAScript's ToIntegerOrInfinity, which every index goes through before it
+// is used. A C cast from a double that is NaN or outside the integer range is
+// undefined, and the two architectures this targets disagree about what it
+// produces: `fcvtzs` gives zero for NaN where `cvttsd2si` gives the most
+// negative integer. `"hello".charCodeAt(NaN)` printed 104 on arm64 and NaN on
+// x86-64 until this existed.
+static int64_t to_integer(double v) {
+  if (isnan(v)) return 0;
+  double t = trunc(v);
+  if (t <= (double)INT64_MIN) return INT64_MIN;
+  if (t >= (double)INT64_MAX) return INT64_MAX;
+  return (int64_t)t;
+}
 
 static int64_t clamp_index(double v, int64_t len) {
   if (isnan(v)) return 0;
@@ -1148,8 +1169,13 @@ TsString *ts_str_trim(TsString *s, int32_t start, int32_t end) {
 }
 
 TsString *ts_str_repeat(TsString *s, double n) {
-  int64_t k = (int64_t)trunc(n);
+  int64_t k = to_integer(n);
   if (k < 0) trap("repeat count must not be negative");
+  // `"x".repeat(Infinity)` saturates to the largest integer, and the length
+  // would overflow before anything tried to allocate it.
+  if (k > 0 && s->len > 0 && k > (INT64_MAX - 1) / s->len) {
+    trap("repeated string is too long");
+  }
   int64_t total = s->len * k;
   char *buf = bump((size_t)total + 1);
   const char *d = ts_str_flatten(s);
@@ -1163,12 +1189,13 @@ TsString *ts_str_repeat(TsString *s, double n) {
 TsString *ts_str_pad(TsString *s, double target, TsString *pad, int32_t at_start) {
   ts_str_flatten(s);
   ts_str_flatten(pad);
-  int64_t want = (int64_t)trunc(target);
+  int64_t want = to_integer(target);
   if (want <= s->u16len || pad->len == 0) {
     ts_str_dup(s);
     return s;
   }
   int64_t fill = want - s->u16len;
+  if (fill > INT64_MAX / 4 - 2) trap("padded string is too long");
   char *fillbuf = bump((size_t)(fill + 2) * 4);
   int64_t fn = 0, produced = 0, pi = 0;
   while (produced < fill) {
@@ -1244,7 +1271,7 @@ TsString *ts_str_replace(TsString *s, TsString *from, TsString *to, int32_t all)
 /// astral code point.
 double ts_str_char_code_at(TsString *s, double i) {
   ts_str_flatten(s);
-  int64_t k = (int64_t)trunc(i);
+  int64_t k = to_integer(i);
   if (k < 0 || k >= s->u16len) return TS_NAN;
   if (s->u16len == s->len) return (double)(unsigned char)s->data[k];
   const char *d = s->data;
@@ -1280,7 +1307,7 @@ double ts_str_char_code_at(TsString *s, double i) {
 
 TsString *ts_str_char_at(TsString *s, double i) {
   ts_str_flatten(s);
-  int64_t k = (int64_t)trunc(i);
+  int64_t k = to_integer(i);
   if (k < 0 || k >= s->u16len) return str_alloc(bump(1), 0);
   return str_sub(s, byte_at(s, k), byte_at(s, k + 1));
 }
@@ -1479,7 +1506,7 @@ void ts_closure_drop(void *p) {
   ts_free(p, (int64_t)sizeof(TsClosureRef));
 }
 
-const TsElemOps ts_elem_closure = { ts_obj_dup, ts_closure_drop };
+TS_ELEM_OPS(ts_elem_closure, void, ts_obj_dup, ts_closure_drop);
 
 /// `number | undefined` is a pointer to a boxed double. There is nothing
 /// inside it to release, but the block itself is an allocation like any other.
@@ -1488,7 +1515,7 @@ void ts_box_drop(void *p) {
   ts_free(p, 8);
 }
 
-const TsElemOps ts_elem_box = { ts_obj_dup, ts_box_drop };
+TS_ELEM_OPS(ts_elem_box, void, ts_obj_dup, ts_box_drop);
 
 /// A closure value built by the runtime rather than laid out by the compiler,
 /// which is what `new Promise` needs: its `resolve` is a runtime function
@@ -1763,8 +1790,7 @@ void ts_map_drop(TsMap *m) {
   free(m);
 }
 
-const TsElemOps ts_elem_map = { (void (*)(void *))ts_map_dup,
-                                (void (*)(void *))ts_map_drop };
+TS_ELEM_OPS(ts_elem_map, TsMap, ts_map_dup, ts_map_drop);
 
 /// Dense snapshot of the live entries, so iteration is a plain array walk.
 ///
@@ -1884,7 +1910,7 @@ TsMap *ts_env(void) {
   return env_cache;
 }
 
-void ts_exit(double code) { exit((int)code); }
+[[noreturn]] void ts_exit(double code) { exit((int)code); }
 
 TsString *ts_cwd(void) {
   char buf[4096];
@@ -1893,7 +1919,7 @@ TsString *ts_cwd(void) {
 }
 
 // Errors surface as a thrown `Error`, so `try`/`catch` works on IO.
-static void throw_errno(const char *what, TsString *path) {
+[[noreturn]] static void throw_errno(const char *what, TsString *path) {
   char buf[1024];
   snprintf(buf, sizeof buf, "%s '%.*s': %s", what, (int)path->len,
            ts_str_flatten(path), strerror(errno));
@@ -2213,7 +2239,7 @@ TsPromise *ts_promise_resolved(uint64_t v) {
 
 // Every task runs under a root handler, so an uncaught `throw` inside an
 // async function becomes a rejected promise rather than killing the process.
-static void task_trampoline(void) {
+[[noreturn]] static void task_trampoline(void) {
   TsTask *t = cur_task;
   void *jb = ts_handler_push();
   if (_setjmp(jb) == 0) {

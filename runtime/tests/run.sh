@@ -12,7 +12,9 @@ for t in runtime/tests/*_test.c; do
   # with, so a test cannot pass under a laxer setting than the real build.
   if ! $CC -O2 -std=c23 -DTS_STATS -DTS_RC_CHECK \
         -Wall -Wextra -Wpedantic -Wcast-align -Wcast-qual -Wdouble-promotion \
-        -Wsign-conversion -Wshadow -Wstrict-prototypes -Wvla -Wformat=2 -Werror \
+        -Wsign-conversion -Wshadow -Wstrict-prototypes -Wvla -Wformat=2 \
+        -Wcast-function-type-strict -Wmissing-variable-declarations \
+        -Wmissing-noreturn -Werror \
         "$t" runtime/runtime.c -lm -o "$out/$n" 2>"$out/err"; then
     echo "FAIL  $n (compile)"; sed -n 1,3p "$out/err"; fail=1; continue
   fi

@@ -39,6 +39,12 @@ const C_WARNINGS: &[&str] = &[
     "-Wstrict-prototypes",
     "-Wvla",
     "-Wformat=2",
+    // Calling through a function pointer of a different type is undefined even
+    // where every ABI passes the arguments the same way, and it is what a
+    // control-flow integrity check looks for.
+    "-Wcast-function-type-strict",
+    "-Wmissing-variable-declarations",
+    "-Wmissing-noreturn",
     // Nothing in the runtime may warn. The suppression that used to sit here
     // was hiding `ucontext`, which is now a hand-written switch.
     "-Werror",
