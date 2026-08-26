@@ -1,0 +1,738 @@
+//! Reference counting over the MIR.
+//!
+//! The shape is Perceus, from Reinking, Xie, de Moura and Leijen. The idea it
+//! turns on: ownership is passed rather than shared, so most increments and
+//! decrements cancel before anything is emitted. A value read for the last time
+//! is *moved* into whatever consumes it, and a move needs no counting at all.
+//! Only a read that is not the last one has to increment, and only a value that
+//! nothing else took has to be released.
+//!
+//! That makes liveness the whole analysis. Walking a block backwards with the
+//! set of locals still wanted afterwards gives, for free:
+//!
+//!   * the last read of a value, which becomes a move;
+//!   * the point a value stops being wanted, which is where its release goes;
+//!   * the edges a value dies on, when it is wanted in one successor and not
+//!     another, which is where a release has to go on that edge alone.
+//!
+//! The third is the reason this is a graph pass and not a tree pass. A value
+//! live down one arm of a branch and dead down the other has no single point in
+//! the source where its release belongs.
+//!
+//! Two things keep it honest. Every counted local starts as null, and releasing
+//! null does nothing, so a release on a path where the local was never assigned
+//! is harmless rather than a crash. And a release is only emitted for a type
+//! the runtime can actually release; the analysis covers every counted type, so
+//! extending the runtime is a matter of widening `runtime_counts` and nothing
+//! else.
+
+#![allow(dead_code)]
+
+use std::collections::{HashMap, HashSet};
+
+use crate::mir::*;
+use crate::ty::Ty;
+
+/// Whether the runtime knows how to count a value of this type today.
+///
+/// The analysis below does not consult this: it reasons about every counted
+/// type, so that widening this predicate is the only change needed as the
+/// runtime grows headers for the rest.
+pub fn runtime_counts(ty: &Ty) -> bool {
+    matches!(ty.inner(), Ty::Str)
+}
+
+/// Locals whose values this pass is responsible for.
+fn counted(body: &Body, l: LocalId) -> bool {
+    let d = &body.locals[l as usize];
+    // A boxed local holds a cell rather than the value, and the cell is not
+    // counted yet, so neither is what it points at.
+    !d.boxed && rc_managed(&d.ty) && runtime_counts(&d.ty)
+}
+
+/// Where a value came from decides whether holding onto it needs an increment.
+///
+/// Something freshly allocated arrives owned: the caller is the only holder and
+/// storing it transfers that. Something read out of a place is borrowed, and
+/// the place still holds it, so keeping a second reference has to say so.
+fn produces_owned(rv: &RValue) -> bool {
+    match rv {
+        // The runtime's convention: helpers borrow their arguments and the
+        // value they return belongs to the caller.
+        RValue::Call { .. }
+        | RValue::New { .. }
+        | RValue::Array { .. }
+        | RValue::Object { .. }
+        | RValue::Tuple { .. }
+        | RValue::Closure { .. }
+        | RValue::NewCell(_)
+        | RValue::Box(_) => true,
+        // Concatenation allocates; the other operators do not produce
+        // references at all.
+        RValue::Binary(op, ..) => *op == BinOp::Concat,
+        RValue::Use(o) => o.is_move(),
+        RValue::Load(_) | RValue::Len(_) | RValue::Unary(..) | RValue::Cast { .. }
+        | RValue::Unbox(_) | RValue::ToBits(_) | RValue::FromBits(..) => false,
+    }
+}
+
+// ------------------------------------------------------------- liveness
+
+/// Locals read by a statement, and the local it writes.
+fn statement_effects(k: &StmtKind) -> (Vec<LocalId>, Option<LocalId>) {
+    let mut reads = Vec::new();
+    let mut writes = None;
+    match k {
+        StmtKind::Assign(place, rv) => {
+            match place {
+                Place::Local(l) => writes = Some(*l),
+                // Writing through a field, an index or a cell reads the base
+                // rather than replacing it.
+                Place::Field { base, .. } => reads.push(*base),
+                Place::Cell(l) => reads.push(*l),
+                Place::Index { base, index } => {
+                    reads.push(*base);
+                    if let Some(l) = index.local() {
+                        reads.push(l);
+                    }
+                }
+                Place::Global(_) => {}
+            }
+            rvalue_reads(rv, &mut |o: &Operand| {
+                if let Some(l) = o.local() {
+                    reads.push(l);
+                }
+            });
+        }
+        StmtKind::Eval(rv) => rvalue_reads(rv, &mut |o: &Operand| {
+            if let Some(l) = o.local() {
+                reads.push(l);
+            }
+        }),
+        StmtKind::Dup(o) | StmtKind::Drop(o) => {
+            if let Some(l) = o.local() {
+                reads.push(l);
+            }
+        }
+        StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+    }
+    (reads, writes)
+}
+
+fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
+    match rv {
+        RValue::Use(o)
+        | RValue::Unary(_, o)
+        | RValue::Len(o)
+        | RValue::NewCell(o)
+        | RValue::Box(o)
+        | RValue::Unbox(o)
+        | RValue::ToBits(o)
+        | RValue::FromBits(o, _) => op(o),
+        RValue::Cast { val, .. } => op(val),
+        RValue::Binary(_, a, b) => {
+            op(a);
+            op(b);
+        }
+        RValue::New { args: xs, .. }
+        | RValue::Array { items: xs, .. }
+        | RValue::Object { fields: xs, .. }
+        | RValue::Tuple { items: xs, .. }
+        | RValue::Closure { env: xs, .. } => {
+            for x in xs {
+                op(x);
+            }
+        }
+        RValue::Call { func, args } => {
+            for a in args {
+                op(a);
+            }
+            if let Callee::Virtual { recv, .. } | Callee::Closure(recv) = func {
+                op(recv);
+            }
+        }
+        RValue::Load(p) => match p {
+            Place::Field { base, .. } | Place::Cell(base) => {
+                op(&Operand::Copy(Place::Local(*base)))
+            }
+            Place::Index { base, index } => {
+                op(&Operand::Copy(Place::Local(*base)));
+                op(index);
+            }
+            Place::Local(l) => op(&Operand::Copy(Place::Local(*l))),
+            Place::Global(_) => {}
+        },
+    }
+}
+
+fn terminator_reads(t: &Term) -> Vec<LocalId> {
+    let mut reads = Vec::new();
+    let mut op = |o: &Operand| {
+        if let Some(l) = o.local() {
+            reads.push(l);
+        }
+    };
+    match t {
+        Term::If { cond, .. } => op(cond),
+        Term::Switch { scrutinee, .. } => op(scrutinee),
+        Term::Call { func, args, .. } => {
+            for a in args {
+                op(a);
+            }
+            if let Callee::Virtual { recv, .. } | Callee::Closure(recv) = func {
+                op(recv);
+            }
+        }
+        Term::Await { promise, .. } => op(promise),
+        Term::Return(Some(o)) | Term::Throw(o) => op(o),
+        _ => {}
+    }
+    reads
+}
+
+fn terminator_writes(t: &Term) -> Option<LocalId> {
+    match t {
+        Term::Call { dest: Some(Place::Local(l)), .. }
+        | Term::Await { dest: Some(Place::Local(l)), .. } => Some(*l),
+        _ => None,
+    }
+}
+
+/// Backward liveness: which counted locals are still wanted on the way out of
+/// each block.
+fn live_out_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
+    let n = body.blocks.len();
+    let mut live_in: Vec<HashSet<LocalId>> = vec![HashSet::new(); n];
+    let mut live_out: Vec<HashSet<LocalId>> = vec![HashSet::new(); n];
+
+    // Reverse postorder reversed is a good order for a backward analysis, and
+    // the loop runs to a fixed point regardless.
+    let mut order = body.rpo();
+    order.reverse();
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &order {
+            let mut out = HashSet::new();
+            for s in body.successors(b) {
+                out.extend(live_in[s as usize].iter().copied());
+            }
+            let mut cur = out.clone();
+
+            let blk = &body.blocks[b as usize];
+            if let Some(w) = terminator_writes(&blk.term) {
+                cur.remove(&w);
+            }
+            for l in terminator_reads(&blk.term) {
+                cur.insert(l);
+            }
+            for st in blk.stmts.iter().rev() {
+                let (reads, writes) = statement_effects(&st.kind);
+                if let Some(w) = writes {
+                    cur.remove(&w);
+                }
+                for l in reads {
+                    cur.insert(l);
+                }
+            }
+
+            if cur != live_in[b as usize] || out != live_out[b as usize] {
+                live_in[b as usize] = cur;
+                live_out[b as usize] = out;
+                changed = true;
+            }
+        }
+    }
+
+    live_in
+        .iter()
+        .enumerate()
+        .map(|(i, _)| (i as BlockId, live_out[i].clone()))
+        .collect()
+}
+
+fn live_in_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
+    // Recomputing the in-sets from the out-sets is one more backward sweep and
+    // keeps the two definitions in one place.
+    let out = live_out_sets(body);
+    let mut ins = HashMap::new();
+    for b in 0..body.blocks.len() as BlockId {
+        let mut cur = out[&b].clone();
+        let blk = &body.blocks[b as usize];
+        if let Some(w) = terminator_writes(&blk.term) {
+            cur.remove(&w);
+        }
+        for l in terminator_reads(&blk.term) {
+            cur.insert(l);
+        }
+        for st in blk.stmts.iter().rev() {
+            let (reads, writes) = statement_effects(&st.kind);
+            if let Some(w) = writes {
+                cur.remove(&w);
+            }
+            for l in reads {
+                cur.insert(l);
+            }
+        }
+        ins.insert(b, cur);
+    }
+    ins
+}
+
+// ------------------------------------------------------------ insertion
+
+pub struct Report {
+    pub dups: usize,
+    pub drops: usize,
+    /// Increment and release pairs that cancelled, and so were never emitted.
+    /// This is the number Perceus exists to make large.
+    pub cancelled: usize,
+}
+
+/// The model, in three rules.
+///
+/// 1. A counted local owns what it holds, and starts holding nothing.
+/// 2. Storing into one releases what was there and takes what arrives. A value
+///    that arrives borrowed is incremented first; one that arrives owned is
+///    not, because whatever produced it already counted it.
+/// 3. Every read borrows. After the last read of a local, it lets go.
+///
+/// Together those never leak and never release twice, whatever the control
+/// flow does, because every local's life is bounded by its own last read.
+///
+/// That is naive reference counting, and it is slow: a value stored and then
+/// read once pays an increment and two releases for nothing. The pass that
+/// follows cancels those, which is where Perceus gets its speed. Correctness
+/// comes first so the cancellation has something to be checked against.
+pub fn insert(body: &mut Body) -> Report {
+    let mut report = Report { dups: 0, drops: 0, cancelled: 0 };
+    if !(0..body.locals.len() as LocalId).any(|l| counted(body, l)) {
+        return report;
+    }
+
+    // Every set is computed before anything is rewritten. The operations this
+    // pass inserts are themselves reads, so measuring liveness afterwards would
+    // measure the pass rather than the program.
+    let live_out = live_out_sets(body);
+    let live_in = live_in_sets(body);
+
+    // Every block is rewritten against the original program, and nothing is
+    // written into another block until all of them are done. Placing a release
+    // into a successor as it is decided would let the next block's rewrite read
+    // that release as if the program had asked for it, and release again.
+    let mut pending: Vec<(BlockId, Vec<LocalId>)> = Vec::new();
+    for b in 0..body.blocks.len() as BlockId {
+        if let Some(after) = rewrite_block(body, b, &live_out, &mut report) {
+            pending.push((b, after));
+        }
+    }
+    for (b, dying) in pending {
+        place_after_call(body, b, dying, &mut report);
+    }
+    insert_edge_drops(body, &live_out, &live_in, &mut report);
+    seed_locals(body, &mut report);
+    report
+}
+
+/// Returns the locals whose release has to land where this block's call
+/// returns, rather than anywhere inside it.
+fn rewrite_block(
+    body: &mut Body,
+    b: BlockId,
+    live_out: &HashMap<BlockId, HashSet<LocalId>>,
+    report: &mut Report,
+) -> Option<Vec<LocalId>> {
+    let mut live: HashSet<LocalId> = live_out[&b].clone();
+
+    // The terminator runs after every statement, so its reads are considered
+    // first when walking backwards.
+    let term_reads = terminator_reads(&body.blocks[b as usize].term);
+    let term_last: Vec<LocalId> = term_reads
+        .iter()
+        .copied()
+        .filter(|l| counted(body, *l) && !live.contains(l))
+        .collect();
+    if let Some(w) = terminator_writes(&body.blocks[b as usize].term) {
+        live.remove(&w);
+    }
+    for l in &term_reads {
+        live.insert(*l);
+    }
+
+    // A value read for the last time by a terminator that hands it on goes with
+    // it. One a call merely borrows has to be released, and that release cannot
+    // sit at the end of this block: statements run before the terminator, so it
+    // would free the arguments on the way into the call. It belongs where
+    // control lands afterwards.
+    let mut post_call: Vec<LocalId> = Vec::new();
+    if !term_last.is_empty() && terminator_borrows(&body.blocks[b as usize].term) {
+        let mut seen: HashSet<LocalId> = HashSet::new();
+        for l in term_last {
+            if seen.insert(l) {
+                post_call.push(l);
+            }
+        }
+    }
+
+    let mut out: Vec<Stmt> = Vec::new();
+    let stmts = std::mem::take(&mut body.blocks[b as usize].stmts);
+
+    for st in stmts.into_iter().rev() {
+        let span = st.span;
+        let (reads, writes) = statement_effects(&st.kind);
+
+        let mut after: Vec<Stmt> = Vec::new();
+
+        // Rule 3: a read that nothing wants afterwards is the last one. The
+        // local being written here is excluded, because its old value is
+        // handled by the assignment itself.
+        //
+        // A statement can read the same local more than once, as `s === s`
+        // does. That is still one value and one release.
+        let mut released: HashSet<LocalId> = HashSet::new();
+        for l in reads.iter().copied() {
+            if counted(body, l)
+                && !live.contains(&l)
+                && Some(l) != writes
+                && released.insert(l)
+            {
+                after.push(Stmt::new(StmtKind::Drop(Operand::Copy(Place::Local(l))), span));
+                report.drops += 1;
+            }
+        }
+
+        // Whether anything reads what this statement stores.
+        let wanted_after = writes.is_some_and(|w| live.contains(&w));
+
+        // An aggregate keeps what it is built from, so each counted element it
+        // takes needs a reference of its own. This depends on the elements, not
+        // on what the aggregate is assigned to: an object holding a string is
+        // built the same way whether or not the object itself is counted.
+        let mut kept: Vec<Stmt> = Vec::new();
+        if let StmtKind::Assign(_, rv) | StmtKind::Eval(rv) = &st.kind {
+            for src in aggregate_elements(rv) {
+                if counted(body, src) {
+                    kept.push(Stmt::new(
+                        StmtKind::Dup(Operand::Copy(Place::Local(src))),
+                        span,
+                    ));
+                    report.dups += 1;
+                }
+            }
+        }
+
+        let mut replaced: Option<(LocalId, RValue)> = None;
+        if let (Some(w), StmtKind::Assign(Place::Local(_), rv)) = (writes, &st.kind) {
+            if counted(body, w) {
+                replaced = Some((w, rv.clone()));
+            }
+        }
+
+        if let Some(w) = writes {
+            live.remove(&w);
+        }
+        for l in reads {
+            live.insert(l);
+        }
+
+        // The invariant every rule here maintains: a counted local holds a
+        // value exactly while it is live. So the old value only needs releasing
+        // when the local was still live on the way in; if it was already dead,
+        // rule 3 released it where it died and the local holds nothing.
+        // Releasing again would be a second release of the same value.
+        let held_before = writes.is_some_and(|w| live.contains(&w));
+
+        match replaced {
+            None => {
+                // A value stored somewhere other than a local is held by
+                // whatever it was stored into. Without the increment the
+                // container is left pointing at something the local is about to
+                // release, which is a use after free rather than a leak.
+                let mut retained: Vec<Stmt> = Vec::new();
+                if let StmtKind::Assign(place, rv) = &st.kind {
+                    let container = matches!(
+                        place,
+                        Place::Field { .. } | Place::Index { .. } | Place::Cell(_) | Place::Global(_)
+                    );
+                    if container && !produces_owned(rv) {
+                        if let Some(src) = stored_local(rv) {
+                            if counted(body, src) {
+                                retained.push(Stmt::new(
+                                    StmtKind::Dup(Operand::Copy(Place::Local(src))),
+                                    span,
+                                ));
+                                report.dups += 1;
+                            }
+                        }
+                    }
+                }
+                for s in after.into_iter().rev() {
+                    out.push(s);
+                }
+                out.push(st);
+                for d in retained {
+                    out.push(d);
+                }
+                for k in kept {
+                    out.push(k);
+                }
+            }
+            Some((w, rv)) => {
+                // The new value is computed into a temporary before the old one
+                // is released, so `s = s + x` does not release s while the
+                // concatenation still needs it.
+                let ty = body.locals[w as usize].ty.clone();
+                let repr = body.repr_of(w);
+                let tmp = body.new_temp(ty, repr);
+
+                for s in after.into_iter().rev() {
+                    out.push(s);
+                }
+                // Stored and never read: release it at once rather than
+                // carrying a value nothing wants to the end of its block.
+                if !wanted_after {
+                    out.push(Stmt::new(
+                        StmtKind::Drop(Operand::Copy(Place::Local(w))),
+                        span,
+                    ));
+                    report.drops += 1;
+                }
+                out.push(Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(w),
+                        RValue::Use(Operand::Move(Place::Local(tmp))),
+                    ),
+                    span,
+                ));
+                if held_before {
+                    out.push(Stmt::new(
+                        StmtKind::Drop(Operand::Copy(Place::Local(w))),
+                        span,
+                    ));
+                    report.drops += 1;
+                }
+                if !produces_owned(&rv) {
+                    out.push(Stmt::new(
+                        StmtKind::Dup(Operand::Copy(Place::Local(tmp))),
+                        span,
+                    ));
+                    report.dups += 1;
+                }
+                out.push(Stmt::new(StmtKind::Assign(Place::Local(tmp), rv), span));
+                for k in kept {
+                    out.push(k);
+                }
+            }
+        }
+    }
+
+    out.reverse();
+    body.blocks[b as usize].stmts = out;
+    if post_call.is_empty() {
+        None
+    } else {
+        Some(post_call)
+    }
+}
+
+/// Put releases on the path a call returns to, rather than before it.
+fn place_after_call(body: &mut Body, b: BlockId, dying: Vec<LocalId>, report: &mut Report) {
+    let ret = match &body.blocks[b as usize].term {
+        Term::Call { ret, .. } | Term::Await { ret, .. } => *ret,
+        // Nothing else both borrows and continues, so there is nowhere else to
+        // put them and nothing that needs them put there.
+        _ => return,
+    };
+    let span = body.blocks[b as usize].span;
+    let drops: Vec<Stmt> = dying
+        .iter()
+        .map(|l| Stmt::new(StmtKind::Drop(Operand::Copy(Place::Local(*l))), span))
+        .collect();
+    report.drops += drops.len();
+
+    // Where more than one call returns to the same block, each needs its own
+    // landing spot or one call's releases run for another's arguments.
+    let preds = body.predecessors();
+    if preds.get(&ret).map(|p| p.len() == 1).unwrap_or(false) {
+        let mut head = drops;
+        head.extend(std::mem::take(&mut body.blocks[ret as usize].stmts));
+        body.blocks[ret as usize].stmts = head;
+        return;
+    }
+    let shim = body.new_block();
+    body.blocks[shim as usize].stmts = drops;
+    body.blocks[shim as usize].term = Term::Goto(ret);
+    body.blocks[shim as usize].span = span;
+    if let Term::Call { ret: r, .. } | Term::Await { ret: r, .. } =
+        &mut body.blocks[b as usize].term
+    {
+        *r = shim;
+    }
+}
+
+/// The locals an aggregate takes and keeps.
+///
+/// `New` is not among them: a constructor stores through ordinary field
+/// assignments, which take their own reference already, so counting here as
+/// well would take two for one.
+fn aggregate_elements(rv: &RValue) -> Vec<LocalId> {
+    let xs = match rv {
+        RValue::Array { items: xs, .. }
+        | RValue::Object { fields: xs, .. }
+        | RValue::Tuple { items: xs, .. }
+        | RValue::Closure { env: xs, .. } => xs,
+        RValue::NewCell(o) | RValue::Box(o) => return o.local().into_iter().collect(),
+        _ => return Vec::new(),
+    };
+    xs.iter().filter_map(|o| o.local()).collect()
+}
+
+/// The local an rvalue stores verbatim, when it stores one.
+fn stored_local(rv: &RValue) -> Option<LocalId> {
+    match rv {
+        RValue::Use(o) => o.local(),
+        RValue::Load(Place::Local(l)) => Some(*l),
+        _ => None,
+    }
+}
+
+/// Whether a terminator merely inspects the values it reads, rather than
+/// handing them on to someone who will release them.
+fn terminator_borrows(t: &Term) -> bool {
+    match t {
+        // A returned or thrown value goes to whoever catches it.
+        Term::Return(_) | Term::Throw(_) => false,
+        // Helpers borrow their arguments, so what they read is still ours.
+        Term::Call { .. } | Term::Await { .. } => true,
+        Term::If { .. } | Term::Switch { .. } => true,
+        _ => true,
+    }
+}
+
+/// A value wanted in one successor and not another dies on the edge between
+/// them, which is a point no statement in either block occupies.
+fn insert_edge_drops(
+    body: &mut Body,
+    live_out: &HashMap<BlockId, HashSet<LocalId>>,
+    live_in: &HashMap<BlockId, HashSet<LocalId>>,
+    report: &mut Report,
+) {
+    let counted_locals: Vec<LocalId> = (0..body.locals.len() as LocalId)
+        .filter(|l| counted(body, *l))
+        .collect();
+
+    let mut edges: Vec<(BlockId, BlockId, Vec<LocalId>)> = Vec::new();
+    for b in 0..body.blocks.len() as BlockId {
+        let out = &live_out[&b];
+        for s in body.successors(b) {
+            let dying: Vec<LocalId> = counted_locals
+                .iter()
+                .copied()
+                .filter(|l| out.contains(l) && !live_in[&s].contains(l))
+                .collect();
+            if !dying.is_empty() {
+                edges.push((b, s, dying));
+            }
+        }
+    }
+    if edges.is_empty() {
+        return;
+    }
+
+    let preds = body.predecessors();
+    for (from, to, dying) in edges {
+        let drops: Vec<Stmt> = dying
+            .iter()
+            .map(|l| {
+                Stmt::new(
+                    StmtKind::Drop(Operand::Copy(Place::Local(*l))),
+                    body.blocks[from as usize].span,
+                )
+            })
+            .collect();
+        report.drops += drops.len();
+
+        // Where the edge is the only way in, the releases can go at the top of
+        // the target rather than in a block of their own.
+        if preds.get(&to).map(|p| p.len() == 1).unwrap_or(false) {
+            let mut head = drops;
+            head.extend(std::mem::take(&mut body.blocks[to as usize].stmts));
+            body.blocks[to as usize].stmts = head;
+            continue;
+        }
+        let span = body.blocks[from as usize].span;
+        let shim = body.new_block();
+        body.blocks[shim as usize].stmts = drops;
+        body.blocks[shim as usize].term = Term::Goto(to);
+        body.blocks[shim as usize].span = span;
+        redirect(&mut body.blocks[from as usize].term, to, shim);
+    }
+}
+
+fn redirect(t: &mut Term, from: BlockId, to: BlockId) {
+    let swap = |b: &mut BlockId| {
+        if *b == from {
+            *b = to;
+        }
+    };
+    match t {
+        Term::Goto(b) => swap(b),
+        Term::If { then, else_, .. } => {
+            swap(then);
+            swap(else_);
+        }
+        Term::Switch { arms, default, .. } => {
+            for (_, b) in arms {
+                swap(b);
+            }
+            swap(default);
+        }
+        Term::Call { ret, unwind, .. } | Term::Await { ret, unwind, .. } => {
+            swap(ret);
+            if let Some(u) = unwind {
+                swap(u);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Rule 1: a counted local starts holding nothing, and a parameter starts
+/// holding a reference of its own.
+///
+/// Starting at null is what makes a release on a path where the local was never
+/// assigned harmless rather than a crash, since releasing null does nothing.
+/// Without it every release would have to prove the local had been written on
+/// every path reaching it, which is a second analysis for no gain.
+///
+/// A parameter is different: it arrives borrowed, because a call does not hand
+/// its arguments over. Incrementing on entry makes the callee a real owner, so
+/// the same rules apply to it as to anything else and its last read releases
+/// what the callee holds rather than what the caller does. Perceus removes most
+/// of these again by proving the parameter is only borrowed; until then one
+/// increment per counted parameter is the price of being right.
+fn seed_locals(body: &mut Body, report: &mut Report) {
+    let mut head: Vec<Stmt> = Vec::new();
+    let span = body.blocks[ENTRY as usize].span;
+
+    for l in 0..body.locals.len() as LocalId {
+        if !counted(body, l) {
+            continue;
+        }
+        if body.params.contains(&l) {
+            head.push(Stmt::new(StmtKind::Dup(Operand::Copy(Place::Local(l))), span));
+            report.dups += 1;
+        } else {
+            head.push(Stmt::new(
+                StmtKind::Assign(Place::Local(l), RValue::Use(Operand::Const(Const::Undef))),
+                span,
+            ));
+        }
+    }
+    if head.is_empty() {
+        return;
+    }
+    head.extend(std::mem::take(&mut body.blocks[ENTRY as usize].stmts));
+    body.blocks[ENTRY as usize].stmts = head;
+}

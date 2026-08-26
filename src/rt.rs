@@ -57,6 +57,10 @@ impl Rt {
 }
 
 pub static RUNTIME: &[Rt] = &[
+    // Reference counting. Neither can throw, and neither takes ownership of
+    // anything beyond the count it adjusts.
+    rt("ts_str_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_str_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_alloc", "ptr", &["i64"], Flag::NOUNWIND),
     rt("ts_str_concat", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_str_eq", "i32", &["ptr", "ptr"], Flag::NOUNWIND),

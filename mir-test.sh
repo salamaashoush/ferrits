@@ -9,6 +9,8 @@ set -u
 cd "$(dirname "$0")"
 cargo build --release --quiet || exit 1
 T=./target/release/tsllvm
+# --mir checks the path itself; --rc adds reference counting on top of it.
+MODE=${MODE:---mir}
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 fail=0 ok=0 skip=0 bad=0
 
@@ -53,7 +55,7 @@ for f in examples/*.ts examples/conformance/*.ts examples/cli/*.ts examples/asyn
   # everything under examples/ is written for noUncheckedIndexedAccess.
   case "$f" in benchmarks/suite/*) IDX=--unchecked-index ;; *) IDX= ;; esac
   say "compiling $b through the MIR"
-  limited "$TIMEOUT_S" "$work/err" $T --mir $IDX "$f" -o "$work/mir"
+  limited "$TIMEOUT_S" "$work/err" $T $MODE $IDX "$f" -o "$work/mir"
   cstatus=$?
   if [ $cstatus -eq 124 ]; then
     echo "FAIL  $b: the compiler did not finish within ${TIMEOUT_S}s"; fail=1; bad=$((bad+1)); continue
@@ -89,5 +91,5 @@ for f in examples/*.ts examples/conformance/*.ts examples/cli/*.ts examples/asyn
   fi
 done
 
-echo "MIR path: $ok identical, $skip not yet supported, $bad failing"
+echo "$MODE: $ok identical, $skip not yet supported, $bad failing"
 exit $fail

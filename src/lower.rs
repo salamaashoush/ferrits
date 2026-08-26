@@ -118,13 +118,17 @@ struct FnState {
     finallys: usize,
 }
 
-const PRELUDE: &str = r#"; `undefined` is the null pointer; `null` is this singleton, so the two
-; compare unequal exactly as they do in JavaScript.
-@ts.null = internal unnamed_addr global i8 0
-
-%TsString = type { i32, i32, i64, ptr, ptr, ptr, i64 }
+const PRELUDE: &str = r#"%TsString = type { i32, i32, i64, ptr, ptr, ptr, i64 }
 %TsClosure = type { ptr, ptr }
 %TsArray = type { i64, i64, i64, ptr }
+
+; `undefined` is the null pointer; `null` is this singleton, so the two compare
+; unequal exactly as they do in JavaScript. It is shaped like a string with a
+; count of zero, because a counted local of type `T | null` can hold it and
+; releasing it has to do nothing rather than write through a one-byte global.
+; The type has to be declared first: a struct used before it is defined is
+; opaque, and an initialiser for it has the wrong number of elements.
+@ts.null = internal unnamed_addr global %TsString { i32 0, i32 0, i64 0, ptr null, ptr null, ptr null, i64 0 }
 
 declare ptr @ts_alloc(i64) nounwind
 declare ptr @ts_str_concat(ptr, ptr) nounwind

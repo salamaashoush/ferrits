@@ -418,6 +418,12 @@ const char *ts_str_flatten(TsString *s) {
 // returned string is owned by the caller, and anything kept past the call is
 // dup'd. Getting this wrong is silent, so it is stated once here rather than
 // rediscovered at each site.
+//
+// The trap is the no-op path. A helper that finds nothing to do and hands back
+// its argument is still handing back a reference the caller will release, so it
+// has to take one first. replaceAll on a string with no match and padStart on a
+// string already long enough both looked like they were returning the argument
+// untouched, and were in fact giving away a reference they did not have.
 TsString *ts_str_concat(TsString *a, TsString *b) {
   int64_t n = a->len + b->len;
   if (n == a->len) {
@@ -929,7 +935,10 @@ TsString *ts_str_pad(TsString *s, double target, TsString *pad, int32_t at_start
   ts_str_flatten(s);
   ts_str_flatten(pad);
   int64_t want = (int64_t)trunc(target);
-  if (want <= s->u16len || pad->len == 0) return s;
+  if (want <= s->u16len || pad->len == 0) {
+    ts_str_dup(s);
+    return s;
+  }
   int64_t fill = want - s->u16len;
   char *fillbuf = bump((size_t)(fill + 2) * 4);
   int64_t fn = 0, produced = 0, pi = 0;
@@ -962,7 +971,10 @@ TsString *ts_str_replace(TsString *s, TsString *from, TsString *to, int32_t all)
   const char *h = ts_str_flatten(s);
   const char *f = ts_str_flatten(from);
   const char *t = ts_str_flatten(to);
-  if (from->len == 0 || from->len > s->len) return s;
+  if (from->len == 0 || from->len > s->len) {
+    ts_str_dup(s);
+    return s;
+  }
 
   int64_t hits = 0;
   for (int64_t i = 0; i + from->len <= s->len;) {
@@ -972,7 +984,10 @@ TsString *ts_str_replace(TsString *s, TsString *from, TsString *to, int32_t all)
     i = at + from->len;
     if (!all) break;
   }
-  if (hits == 0) return s;
+  if (hits == 0) {
+    ts_str_dup(s);
+    return s;
+  }
 
   int64_t total = s->len + hits * (to->len - from->len);
   char *buf = bump((size_t)total + 1);

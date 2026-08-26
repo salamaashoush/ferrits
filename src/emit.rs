@@ -163,8 +163,14 @@ impl<'a> Emitter<'a> {
         // `Error` is synthesised when the program uses it without declaring
         // one, and its constructor is small enough to write out directly.
         if self.a.builtin_error {
+            // The message is kept by the Error, so the Error takes a reference
+            // of its own. A constructor written in the language does this
+            // through the ordinary field-store rule; this one is written out by
+            // hand and has to say so.
+            self.rt_used("ts_str_dup");
             m.push_str(
                 "\ndefine void @ts.Error.ctor(ptr %arg.this, ptr %m) #0 {\nentry:\n  \
+                 call void @ts_str_dup(ptr %m)\n  \
                  store ptr %m, ptr %arg.this\n  ret void\n}\n",
             );
         }
@@ -1145,9 +1151,14 @@ fn escape(bytes: &[u8]) -> String {
 }
 
 const PRELUDE: &str = r#"
-@ts.null = internal unnamed_addr global i8 0
-
 %TsString = type { i32, i32, i64, ptr, ptr, ptr, i64 }
 %TsClosure = type { ptr, ptr }
 %TsArray = type { i64, i64, i64, ptr }
+
+; `undefined` is the null pointer and `null` is this singleton, so the two
+; compare unequal exactly as they do in JavaScript. It is shaped like a string
+; with a count of zero, because a counted local of type `T | null` can hold it
+; and releasing it has to be a no-op rather than a write through a one-byte
+; global.
+@ts.null = internal unnamed_addr global %TsString { i32 0, i32 0, i64 0, ptr null, ptr null, ptr null, i64 0 }
 "#;
