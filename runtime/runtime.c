@@ -1345,6 +1345,16 @@ typedef struct {
   void *env;
 } TsClosureRef;
 
+/// A closure value built by the runtime rather than laid out by the compiler,
+/// which is what `new Promise` needs: its `resolve` is a runtime function
+/// whose environment is the promise itself.
+void *ts_closure_new(void *code, void *env) {
+  TsClosureRef *c = ts_alloc(sizeof(TsClosureRef));
+  c->code = code;
+  c->env = env;
+  return c;
+}
+
 static int32_t sort_kind;
 static TsClosureRef sort_cmp;
 

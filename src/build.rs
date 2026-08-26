@@ -118,6 +118,9 @@ pub struct Builder<'a> {
     unwind_entry: Vec<BlockId>,
     /// Handler pops and finally blocks owed by the enclosing `try`s.
     cleanups: Vec<Cleanup<'a>>,
+    /// Top-level functions used as values, each of which needs a closure
+    /// thunk emitted for it.
+    pub fn_thunks: std::collections::BTreeSet<String>,
     /// Interned string literals, shared across every body in the module.
     pub strings: Vec<String>,
     string_index: HashMap<String, u32>,
@@ -142,6 +145,7 @@ impl<'a> Builder<'a> {
             this_local: None,
             unwind: Vec::new(),
             unwind_entry: Vec::new(),
+            fn_thunks: std::collections::BTreeSet::new(),
             cleanups: Vec::new(),
             strings: Vec::new(),
             string_index: HashMap::new(),
@@ -374,11 +378,31 @@ impl<'a> Builder<'a> {
                             m.span,
                         )?);
                     }
-                    _ => {
-                        return err(
+                    // An accessor is an ordinary method under a mangled name.
+                    // Reading or writing the property becomes a call to it.
+                    MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
+                        let Some(pname) = crate::infer::prop_name(&m.key) else { continue };
+                        let is_get = m.kind == MethodDefinitionKind::Get;
+                        let table = if is_get {
+                            info.getters.get(&pname).cloned()
+                        } else {
+                            info.setters.get(&pname).cloned()
+                        };
+                        let Some(sig) = table else { continue };
+                        let want = format!(
+                            "@ts.{cname}.{}{pname}",
+                            if is_get { "get$" } else { "set$" }
+                        );
+                        if sig.ll_name != want {
+                            continue;
+                        }
+                        out.push(self.build_method(
+                            &cname,
+                            &sig,
+                            &m.value.params,
+                            fbody,
                             m.span,
-                            "accessors are not supported yet in the MIR builder",
-                        )
+                        )?);
                     }
                 }
             }
@@ -1169,10 +1193,6 @@ impl<'a> Builder<'a> {
         let Some(d) = decl.declarations.first() else {
             return err(s.span, "for-of without a binding");
         };
-        let BindingPattern::BindingIdentifier(id) = &d.id else {
-            return err(s.span, "destructuring in for-of is not supported yet in the MIR builder");
-        };
-
         let (rv, subject_ty, sr) = self.expr(&s.right)?;
         let subject = self.materialise(rv, subject_ty.clone(), sr);
         // An iterator is drained into an array once, rather than resumed per
@@ -1191,6 +1211,21 @@ impl<'a> Builder<'a> {
                 let v = self.materialise(rv, arr_ty.clone(), Repr::F64);
                 (v, arr_ty)
             }
+            // Iterating a Set yields its elements and a Map its entries, which
+            // is the same dense snapshot `values()` and `entries()` build.
+            Ty::Set(e) => {
+                let arr_ty = Ty::Array(e);
+                let rv = self.rt_call("ts_map_keys", vec![subject], arr_ty.clone(), Repr::F64);
+                let v = self.materialise(rv, arr_ty.clone(), Repr::F64);
+                (v, arr_ty)
+            }
+            Ty::Map(k, v) => {
+                let pair = Ty::Tuple(vec![(*k).clone(), (*v).clone()]);
+                let arr_ty = Ty::Array(Box::new(pair));
+                let rv = self.map_entries(subject, &k, &v, s.span)?;
+                let val = self.materialise(rv, arr_ty.clone(), Repr::F64);
+                (val, arr_ty)
+            }
             _ => (subject, subject_ty),
         };
         let Ty::Array(elem) = subject_ty.inner().clone() else {
@@ -1201,11 +1236,20 @@ impl<'a> Builder<'a> {
         };
         let elem = (*elem).clone();
 
-        let Some(sym) = self.sym_of(id) else { return Ok(()) };
-        let var_ty = self.a.var_ty.get(&sym).cloned().unwrap_or(elem.clone());
-        let var_repr = self.var_repr(sym);
-        let item = self.body.new_local(var_ty.clone(), var_repr, Some(id.name.to_string()));
-        self.vars.insert(sym, item);
+        // A plain name is bound once and reassigned each turn; a pattern is
+        // taken apart inside the body, where the element it destructures has
+        // already been read.
+        let bound = match &d.id {
+            BindingPattern::BindingIdentifier(id) => {
+                let Some(sym) = self.sym_of(id) else { return Ok(()) };
+                let var_ty = self.a.var_ty.get(&sym).cloned().unwrap_or(elem.clone());
+                let var_repr = self.var_repr(sym);
+                let l = self.body.new_local(var_ty.clone(), var_repr, Some(id.name.to_string()));
+                self.vars.insert(sym, l);
+                Some((l, var_ty, var_repr))
+            }
+            _ => None,
+        };
 
         let idx = self.body.new_temp(Ty::Num, Repr::Int);
         self.emit(StmtKind::Assign(
@@ -1238,8 +1282,16 @@ impl<'a> Builder<'a> {
             index: Box::new(Operand::Copy(Place::Local(idx))),
         });
         let got = if elem.is_num() { Ty::Num } else { elem.clone() };
-        let (conv, _, _) = self.convert(load, got, Repr::F64, &var_ty, var_repr);
-        self.emit(StmtKind::Assign(Place::Local(item), conv));
+        match &bound {
+            Some((item, var_ty, var_repr)) => {
+                let (conv, _, _) = self.convert(load, got, Repr::F64, var_ty, *var_repr);
+                self.emit(StmtKind::Assign(Place::Local(*item), conv));
+            }
+            None => {
+                let v = self.into_temp(load, got.clone(), Repr::F64);
+                self.bind_pattern(&d.id, v, &got, Repr::F64)?;
+            }
+        }
         self.stmt(&s.body)?;
         self.terminate(Term::Goto(step_b));
         self.pop_loop();
@@ -1579,6 +1631,27 @@ impl<'a> Builder<'a> {
             return Ok((RValue::Load(Place::Global(name)), ty, repr));
         }
         let Some(&l) = self.vars.get(&sym) else {
+            // A named function used as a value. A closure's ABI takes an
+            // environment pointer and passes every number as a double, which a
+            // function with integer parameters does not, so it is reached
+            // through a thunk rather than directly.
+            let name = id.name.as_str().to_string();
+            if let Some(sig) = self.a.fns.get(&name).cloned() {
+                self.fn_thunks.insert(name.clone());
+                let ty = Ty::Fn(Box::new(crate::ty::FnTy {
+                    params: sig.params.clone(),
+                    ret: sig.ret.clone(),
+                }));
+                return Ok((
+                    RValue::Closure {
+                        func: format!("ts.{name}.thunk"),
+                        env: Vec::new(),
+                        env_shape: 0,
+                    },
+                    ty,
+                    Repr::F64,
+                ));
+            }
             return err(
                 id.span,
                 format!("`{}` is not supported yet in the MIR builder", id.name),
@@ -2074,13 +2147,39 @@ impl<'a> Builder<'a> {
     /// A call to a function the program declared. These can throw, so inside a
     /// `try` they end their block.
     fn user_call(&mut self, ll: String, args: Vec<Operand>, ty: Ty, repr: Repr) -> RValue {
+        self.call_with(Callee::Static(ll), args, ty, repr)
+    }
+
+    /// The vtable slot a method call on this class goes through, or `None`
+    /// where the call is exact.
+    ///
+    /// A class with no subclass anywhere in the program is called directly
+    /// however many `virtual`-looking methods it declares, which is what makes
+    /// the common case free.
+    fn virtual_slot(&self, class: &str, prop: &str) -> Option<u32> {
+        let ci = self.a.classes.get(class)?;
+        if !ci.polymorphic {
+            return None;
+        }
+        let derived = self
+            .a
+            .class_order
+            .iter()
+            .any(|n| n != class && crate::infer::Infer::derives_from(self.a, n, class));
+        if !derived {
+            return None;
+        }
+        ci.vslots.iter().position(|s| s == prop).map(|i| i as u32)
+    }
+
+    fn call_with(&mut self, func: Callee, args: Vec<Operand>, ty: Ty, repr: Repr) -> RValue {
         match self.unwind_target() {
-            None => RValue::Call { func: Callee::Static(ll), args },
+            None => RValue::Call { func, args },
             Some(unwind) => {
                 let dest = self.temp(ty.clone(), repr);
                 let next = self.fresh();
                 self.terminate(Term::Call {
-                    func: Callee::Static(ll),
+                    func,
                     args,
                     dest: Some(Place::Local(dest)),
                     ret: next,
@@ -2177,8 +2276,49 @@ impl<'a> Builder<'a> {
                             };
                             return Ok((rv, ty, repr));
                         }
-                        "Object" if prop == "keys" => {
-                            return self.object_keys(c, ty, repr)
+                        "Object" => return self.object_static(c, &prop, ty, repr),
+                        "Promise" => {
+                            let rv = match prop.as_str() {
+                                "all" => {
+                                    let Some(e) =
+                                        c.arguments.first().and_then(|a| a.as_expression())
+                                    else {
+                                        return err(m.span, "`Promise.all` takes an array");
+                                    };
+                                    let (arv, at, ar) = self.expr(e)?;
+                                    let arr = self.materialise(arv, at, ar);
+                                    self.rt_call("ts_promise_all", vec![arr], ty.clone(), repr)
+                                }
+                                "resolve" => {
+                                    let v = match c.arguments.first().and_then(|a| a.as_expression())
+                                    {
+                                        Some(e) => {
+                                            // A promise carries its value as
+                                            // raw bits and reads them back as a
+                                            // double, so an integer widens
+                                            // before it is packed.
+                                            let (rv, t, r) = self.expr(e)?;
+                                            let o = self.materialise(rv, t.clone(), r);
+                                            let o = self.coerce(o, t, r, Repr::F64);
+                                            self.into_temp(RValue::ToBits(o), Ty::Num, Repr::Int)
+                                        }
+                                        None => Operand::Const(Const::Int(0)),
+                                    };
+                                    self.rt_call(
+                                        "ts_promise_resolved",
+                                        vec![v],
+                                        ty.clone(),
+                                        repr,
+                                    )
+                                }
+                                other => {
+                                    return err(
+                                        m.span,
+                                        format!("`Promise.{other}` is not supported yet in the MIR builder"),
+                                    )
+                                }
+                            };
+                            return Ok((rv, ty, repr));
                         }
                         other => {
                             return err(
@@ -2325,6 +2465,27 @@ impl<'a> Builder<'a> {
                     repr,
                 );
                 Ok(Some((rv, ty, repr)))
+            }
+            "setTimeout" | "queueMicrotask" => {
+                let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                    return err(c.span, format!("`{name}` needs a callback"));
+                };
+                let (crv, ct, cr) = self.expr(e)?;
+                let cb = self.materialise(crv, ct, cr);
+                let ms = match c.arguments.get(1).and_then(|a| a.as_expression()) {
+                    Some(e) => {
+                        let (rv, t, r) = self.expr_as(e, &Ty::Num, Repr::F64)?;
+                        self.materialise(rv, t, r)
+                    }
+                    None => Operand::Const(Const::F64(0f64.to_bits())),
+                };
+                let rv = self.rt_call("ts_set_timeout", vec![cb, ms], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                Ok(Some((
+                    RValue::Use(Operand::Const(Const::Undef)),
+                    Ty::Void,
+                    Repr::Int,
+                )))
             }
             "isNaN" | "isFinite" => {
                 let args = self.args_as(c, &sig.params, &[Repr::F64])?;
@@ -2722,6 +2883,94 @@ impl<'a> Builder<'a> {
             self.rt_call("ts_log_str", vec![Operand::Const(Const::Str(i))], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
         Ok(())
+    }
+
+    /// `map.entries()` and `for...of` over a Map both want an array of `[K, V]`
+    /// pairs. The runtime builds the two snapshots but knows nothing of tuple
+    /// layouts, so the pairs are zipped here.
+    fn map_entries(&mut self, map: Operand, k: &Ty, v: &Ty, span: Span) -> R<RValue> {
+        let items = vec![k.clone(), v.clone()];
+        let Some(&shape) = self.a.tuple_shape.get(&items) else {
+            return err(span, "this tuple type has no layout");
+        };
+        let pair = Ty::Tuple(items.clone());
+        let kt = Ty::Array(Box::new(k.clone()));
+        let vt = Ty::Array(Box::new(v.clone()));
+        let arr_ty = Ty::Array(Box::new(pair.clone()));
+
+        let krv = self.rt_call("ts_map_keys", vec![map.clone()], kt.clone(), Repr::F64);
+        let keys = self.materialise(krv, kt, Repr::F64);
+        let vrv = self.rt_call("ts_map_values", vec![map], vt.clone(), Repr::F64);
+        let vals = self.materialise(vrv, vt, Repr::F64);
+        let (Some(kbase), Some(vbase)) = (keys.local(), vals.local()) else {
+            return err(span, "this map is not supported yet in the MIR builder");
+        };
+
+        let len = self.into_temp(RValue::Len(keys.clone()), Ty::Num, Repr::Int);
+        let out = self.temp(arr_ty.clone(), Repr::F64);
+        let seed = self.rt_call(
+            "ts_array_new",
+            vec![
+                Operand::Const(Const::Int(8)),
+                len.clone(),
+                elem_ops_operand(&pair),
+            ],
+            arr_ty.clone(),
+            Repr::F64,
+        );
+        self.emit(StmtKind::Assign(Place::Local(out), seed));
+
+        let idx = self.body.new_temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Use(Operand::Const(Const::Int(0))),
+        ));
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+
+        self.start(body_b);
+        let at = || Box::new(Operand::Copy(Place::Local(idx)));
+        let kv = self.into_temp(
+            RValue::Load(Place::Index { base: kbase, index: at() }),
+            k.clone(),
+            Repr::F64,
+        );
+        let vv = self.into_temp(
+            RValue::Load(Place::Index { base: vbase, index: at() }),
+            v.clone(),
+            Repr::F64,
+        );
+        let tup = self.into_temp(
+            RValue::Tuple { shape, items: vec![kv, vv] },
+            pair,
+            Repr::F64,
+        );
+        self.emit(StmtKind::Assign(
+            Place::Index { base: out, index: at() },
+            RValue::Use(tup),
+        ));
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(idx)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+
+        self.start(exit);
+        Ok(RValue::Use(Operand::Copy(Place::Local(out))))
     }
 
     /// Append every element of `src` to `dst`.
@@ -3234,6 +3483,19 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Eval(rv));
                 Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
             }
+            "entries" => {
+                let (kt, vt) = match base.inner() {
+                    Ty::Map(k, v) => ((**k).clone(), (**v).clone()),
+                    Ty::Set(t) => ((**t).clone(), (**t).clone()),
+                    _ => return err(span, "`entries` needs a collection"),
+                };
+                let pair = Ty::Tuple(vec![kt.clone(), vt.clone()]);
+                let arr_ty = Ty::Array(Box::new(pair));
+                let rv = self.map_entries(recv, &kt, &vt, span)?;
+                let arr = self.materialise(rv, arr_ty, Repr::F64);
+                let rv = self.rt_call("ts_iter_new", vec![arr], ty.clone(), repr);
+                Ok((rv, ty, repr))
+            }
             "keys" | "values" => {
                 let helper: &'static str = if prop == "keys" || is_set {
                     "ts_map_keys"
@@ -3498,46 +3760,124 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
 
         self.start(exit);
+        if ty == Ty::Void {
+            // `forEach` produces nothing, and the accumulator was never
+            // written. Reading it back emits a load of void, which the LLVM
+            // verifier rejects.
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, repr));
+        }
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
     }
 
-    /// `Object.keys` over a structural object is settled at compile time: the
-    /// layout is fixed, so the answer is the field names in layout order. Over
-    /// a Map it is the runtime's key list.
-    fn object_keys(
+    /// `Object.keys`, `Object.values` and `Object.entries` over a structural
+    /// object are settled at compile time: the layout is fixed, so the answer
+    /// is the fields in layout order. Over a Map they are the runtime's
+    /// snapshots.
+    fn object_static(
         &mut self,
         c: &'a CallExpression<'a>,
+        prop: &str,
         ty: Ty,
         repr: Repr,
     ) -> R<(RValue, Ty, Repr)> {
         let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) else {
-            return err(c.span, "`Object.keys` takes one argument");
+            return err(c.span, format!("`Object.{prop}` takes one argument"));
         };
         let (rv, at, ar) = self.expr(arg)?;
         let o = self.materialise(rv, at.clone(), ar);
-        match at.inner() {
-            Ty::Shape(idx) => {
-                let Some(shape) = self.a.shapes.get(*idx as usize).cloned() else {
-                    return err(c.span, "unknown object layout");
-                };
-                let mut items = Vec::new();
-                for f in &shape.fields {
-                    let i = self.intern(&f.name);
-                    items.push(Operand::Const(Const::Str(i)));
+        if let Ty::Map(k, v) = at.inner() {
+            let rv = match prop {
+                "keys" => self.rt_call("ts_map_keys", vec![o], ty.clone(), repr),
+                "values" => self.rt_call("ts_map_values", vec![o], ty.clone(), repr),
+                "entries" => {
+                    let (k, v) = ((**k).clone(), (**v).clone());
+                    self.map_entries(o, &k, &v, c.span)?
                 }
-                Ok((
-                    RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
-                    ty,
-                    Repr::F64,
-                ))
+                other => {
+                    return err(
+                        c.span,
+                        format!("`Object.{other}` is not supported yet in the MIR builder"),
+                    )
+                }
+            };
+            return Ok((rv, ty, repr));
+        }
+        let Ty::Shape(idx) = at.inner().clone() else {
+            return err(
+                c.span,
+                format!("`Object.{prop}` over {at} is not supported yet in the MIR builder"),
+            );
+        };
+        let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
+            return err(c.span, "unknown object layout");
+        };
+        if prop == "keys" {
+            let mut items = Vec::new();
+            for f in &shape.fields {
+                let i = self.intern(&f.name);
+                items.push(Operand::Const(Const::Str(i)));
             }
-            Ty::Map(..) => {
-                let rv = self.rt_call("ts_map_keys", vec![o], ty.clone(), repr);
-                Ok((rv, ty, repr))
+            return Ok((
+                RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
+                ty,
+                Repr::F64,
+            ));
+        }
+        let Some(base) = o.local() else {
+            return err(c.span, "this object is not supported yet in the MIR builder");
+        };
+        let Ty::Array(elem) = ty.inner().clone() else {
+            return err(c.span, format!("`Object.{prop}` should produce an array"));
+        };
+        let elem = (*elem).clone();
+        match prop {
+            "values" => {
+                let mut items = Vec::new();
+                for (i, f) in shape.fields.iter().enumerate() {
+                    let load = RValue::Load(Place::Field {
+                        base,
+                        index: i as u32,
+                        owner: FieldOwner::Shape(idx),
+                    });
+                    let (conv, _, _) =
+                        self.convert(load, f.ty.clone(), f.repr, &elem, Repr::F64);
+                    items.push(self.materialise(conv, elem.clone(), Repr::F64));
+                }
+                Ok((RValue::Array { elem, elem_repr: Repr::F64, items }, ty, Repr::F64))
+            }
+            "entries" => {
+                let Ty::Tuple(parts) = elem.inner().clone() else {
+                    return err(c.span, "`Object.entries` should produce pairs");
+                };
+                let Some(&tshape) = self.a.tuple_shape.get(&parts) else {
+                    return err(c.span, "this tuple type has no layout");
+                };
+                let vty = parts.get(1).cloned().unwrap_or(Ty::Num);
+                let mut items = Vec::new();
+                for (i, f) in shape.fields.iter().enumerate() {
+                    let name = self.intern(&f.name);
+                    let load = RValue::Load(Place::Field {
+                        base,
+                        index: i as u32,
+                        owner: FieldOwner::Shape(idx),
+                    });
+                    let (conv, _, _) = self.convert(load, f.ty.clone(), f.repr, &vty, Repr::F64);
+                    let v = self.materialise(conv, vty.clone(), Repr::F64);
+                    let pair = self.into_temp(
+                        RValue::Tuple {
+                            shape: tshape,
+                            items: vec![Operand::Const(Const::Str(name)), v],
+                        },
+                        elem.clone(),
+                        Repr::F64,
+                    );
+                    items.push(pair);
+                }
+                Ok((RValue::Array { elem, elem_repr: Repr::F64, items }, ty, Repr::F64))
             }
             other => err(
                 c.span,
-                format!("`Object.keys` over {other} is not supported yet in the MIR builder"),
+                format!("`Object.{other}` is not supported yet in the MIR builder"),
             ),
         }
     }
@@ -3645,6 +3985,13 @@ impl<'a> Builder<'a> {
             Ty::Map(..) | Ty::Set(_) => {
                 return self.collection_method(&prop, recv, &base, c, ty, repr, m_span)
             }
+            Ty::Iter(elem) => {
+                if prop != "next" {
+                    return err(m_span, format!("`{base}` has no method `{prop}`"));
+                }
+                let e = (**elem).clone();
+                return self.iter_next(recv, e, ty, m_span);
+            }
             Ty::Num => {
                 let args = self.args_as(c, &[Ty::Num], &[Repr::F64])?;
                 let rv = match prop.as_str() {
@@ -3674,14 +4021,80 @@ impl<'a> Builder<'a> {
                 else {
                     return err(m_span, format!("`{name}` has no method `{prop}`"));
                 };
-                let mut args = vec![recv];
+                let mut args = vec![recv.clone()];
                 args.extend(self.args_as(c, &sig.params, &sig.param_repr)?);
-                let rv = self.user_call(sig.ll_name.clone(), args, ty.clone(), repr);
+                let func = match self.virtual_slot(name, &prop) {
+                    Some(slot) => {
+                        Callee::Virtual { recv, class: name.clone(), slot }
+                    }
+                    None => Callee::Static(sig.ll_name.clone()),
+                };
+                let rv = self.call_with(func, args, ty.clone(), repr);
                 return Ok((rv, ty, repr));
             }
             _ => {}
         }
         err(m_span, format!("calling `{prop}` on {base} is not supported yet in the MIR builder"))
+    }
+
+    /// `it.next()` yields `{ done, value }`. The runtime hands back the slot
+    /// the cursor sits on, or null once it has run out, so which of the two it
+    /// is decides both fields.
+    fn iter_next(&mut self, recv: Operand, elem: Ty, ty: Ty, span: Span) -> R<(RValue, Ty, Repr)> {
+        let Ty::Shape(idx) = ty.inner().clone() else {
+            return err(span, "an iterator result needs an object type");
+        };
+        let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
+            return err(span, "unknown object layout");
+        };
+        // The payload is one eight-byte slot whatever it holds, which is what
+        // lets one helper serve every element type.
+        let slot = self.slot_temp(elem.clone(), Repr::F64, &recv);
+        let call = self.rt_call("ts_iter_next_slot", vec![recv], elem.clone(), Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(slot), call));
+        let done = self.into_temp(
+            RValue::Binary(
+                BinOp::Eq,
+                Operand::Copy(Place::Local(slot)),
+                Operand::Const(Const::Undef),
+            ),
+            Ty::Bool,
+            Repr::Int,
+        );
+
+        let vty = elem.clone().opt();
+        let value = self.temp(vty.clone(), Repr::F64);
+        let some = self.fresh();
+        let fin = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond: done.clone(), then: fin, else_: some });
+
+        self.start(some);
+        let raw = self.into_temp(RValue::Load(Place::Cell(slot)), elem.clone(), Repr::F64);
+        let (conv, _, _) = self.convert(RValue::Use(raw), elem, Repr::F64, &vty, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(value), conv));
+        self.terminate(Term::Goto(join));
+
+        self.start(fin);
+        self.emit(StmtKind::Assign(
+            Place::Local(value),
+            RValue::Use(Operand::Const(Const::Undef)),
+        ));
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        let fields: Vec<Operand> = shape
+            .fields
+            .iter()
+            .map(|f| {
+                if f.name == "done" {
+                    done.clone()
+                } else {
+                    Operand::Copy(Place::Local(value))
+                }
+            })
+            .collect();
+        Ok((RValue::Object { shape: idx, fields }, ty, Repr::F64))
     }
 
     /// Each string method names the helper it becomes and how its arguments
@@ -3909,6 +4322,10 @@ impl<'a> Builder<'a> {
                 // byte count when it is all ASCII, so the runtime decides.
                 Ty::Str => self.rt_call("ts_str_u16_len", vec![o], Ty::Num, Repr::Int),
                 Ty::Array(_) => RValue::Len(o),
+                // A tuple's arity is fixed by its type.
+                Ty::Tuple(items) => {
+                    RValue::Use(Operand::Const(Const::Int(items.len() as i64)))
+                }
                 other => {
                     return err(
                         span,
@@ -3938,6 +4355,10 @@ impl<'a> Builder<'a> {
             let Some(info) = self.a.classes.get(name) else {
                 return err(span, format!("unknown class `{name}`"));
             };
+            if let Some(g) = info.getters.get(prop).cloned() {
+                let rv = self.user_call(g.ll_name.clone(), vec![o], g.ret.clone(), g.ret_repr);
+                return Ok(self.convert(rv, g.ret, g.ret_repr, &ty, repr));
+            }
             let Some(index) = info.fields.iter().position(|f| f.name == prop) else {
                 return err(span, format!("`{name}` has no field `{prop}`"));
             };
@@ -4030,6 +4451,33 @@ impl<'a> Builder<'a> {
                 self.start(join);
                 Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
             }
+            // A tuple's positions have different types, so the index has to be
+            // known here. TypeScript says the same: `t[i]` for a variable `i`
+            // is not a tuple element read.
+            Ty::Tuple(items) => {
+                let Expression::NumericLiteral(n) = index else {
+                    return err(
+                        m_span,
+                        "a tuple index has to be a literal in the MIR builder",
+                    );
+                };
+                let at = n.value as usize;
+                let Some(ety) = items.get(at).cloned() else {
+                    return err(m_span, format!("this tuple has no element {at}"));
+                };
+                let Some(&shape) = self.a.tuple_shape.get(items) else {
+                    return err(m_span, "this tuple type has no layout");
+                };
+                let Some(l) = o.local() else {
+                    return err(m_span, "this tuple is not supported yet in the MIR builder");
+                };
+                let load = RValue::Load(Place::Field {
+                    base: l,
+                    index: at as u32,
+                    owner: FieldOwner::Tuple(shape),
+                });
+                Ok(self.convert(load, ety, Repr::F64, &ty, repr))
+            }
             other => err(m_span, format!("indexing {other} is not supported yet in the MIR builder")),
         }
     }
@@ -4088,6 +4536,46 @@ impl<'a> Builder<'a> {
             return err(n.span, "this `new` form is not supported yet in the MIR builder");
         };
         let cname = id.name.to_string();
+        if cname == "Promise" {
+            let node = n.node_id();
+            let ty = self.node_ty(node);
+            let inner = match ty.inner() {
+                Ty::Promise(t) => (**t).clone(),
+                _ => Ty::Void,
+            };
+            let rv = self.rt_call("ts_promise_new", vec![], ty.clone(), Repr::F64);
+            let p = self.materialise(rv, ty.clone(), Repr::F64);
+            // `resolve` is a closure whose environment is the promise itself,
+            // and whose code is the runtime function that stores into it.
+            let thunk: &'static str = if inner == Ty::Void {
+                "ts_resolve_void"
+            } else if inner.is_ptr() {
+                "ts_resolve_ptr"
+            } else {
+                "ts_resolve_f64"
+            };
+            self.used_rt.insert(thunk);
+            let fnty = Ty::Fn(Box::new(crate::ty::FnTy {
+                params: vec![inner.clone()],
+                ret: Ty::Void,
+            }));
+            let rv = self.rt_call(
+                "ts_closure_new",
+                vec![Operand::Const(Const::Global(thunk)), p.clone()],
+                fnty.clone(),
+                Repr::F64,
+            );
+            let resolve = self.materialise(rv, fnty, Repr::F64);
+            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(n.span, "`new Promise` takes an executor");
+            };
+            let (erv, et, er) = self.expr(e)?;
+            let exec = self.materialise(erv, et, er);
+            let call =
+                self.indirect_call(Callee::Closure(exec), vec![resolve], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+            return Ok((RValue::Use(p), ty, Repr::F64));
+        }
         if cname == "Map" || cname == "Set" {
             let node = n.node_id();
             let ty = self.node_ty(node);
@@ -4641,6 +5129,22 @@ impl<'a> Builder<'a> {
                             Repr::F64,
                         );
                         self.materialise(arr, Ty::Array(elem.clone()), Repr::F64)
+                    } else if matches!(st.inner(), Ty::Map(..) | Ty::Set(_)) {
+                        // Spreading a Set yields its elements and spreading a
+                        // Map its entries; the runtime's dense snapshot is
+                        // already in that order.
+                        let helper: &'static str = if matches!(st.inner(), Ty::Set(_)) {
+                            "ts_map_keys"
+                        } else {
+                            "ts_map_values"
+                        };
+                        let arr = self.rt_call(
+                            helper,
+                            vec![src],
+                            Ty::Array(elem.clone()),
+                            Repr::F64,
+                        );
+                        self.materialise(arr, Ty::Array(elem.clone()), Repr::F64)
                     } else {
                         return err(
                             sp.span,
@@ -4835,6 +5339,38 @@ impl<'a> Builder<'a> {
     }
 
     fn assign(&mut self, a: &'a AssignmentExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        // A property backed by a setter is a call, not a store, so the target
+        // is resolved before anything asks for a place it does not have.
+        if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
+            let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+            if let Some(Ty::Class(cname)) = obj_ty.map(|t| t.inner().clone()) {
+                let prop = m.property.name.as_str();
+                if let Some(st) =
+                    self.a.classes.get(&cname).and_then(|c| c.setters.get(prop)).cloned()
+                {
+                    if a.operator != AssignmentOperator::Assign {
+                        return err(
+                            a.span,
+                            "compound assignment through a setter is not supported yet in the MIR builder",
+                        );
+                    }
+                    let (orv, ot, or_) = self.expr(&m.object)?;
+                    let recv = self.materialise(orv, ot, or_);
+                    let want = st.params.first().cloned().unwrap_or(Ty::Num);
+                    let wr = st.param_repr.first().copied().unwrap_or(Repr::F64);
+                    let (vrv, vt, vr) = self.expr_as(&a.right, &want, wr)?;
+                    let v = self.materialise(vrv, vt, vr);
+                    let rv = self.user_call(
+                        st.ll_name.clone(),
+                        vec![recv, v.clone()],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Eval(rv));
+                    return Ok((RValue::Use(v), want, wr));
+                }
+            }
+        }
         let (place, ty, repr) = self.target_place(&a.left)?;
 
         let rv = match a.operator {

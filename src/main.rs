@@ -457,6 +457,7 @@ fn build_via_mir(
     let mut e = emit::Emitter::new(analysis, &strings);
     e.envs = std::mem::take(&mut b.envs);
     e.frames = std::mem::take(&mut b.frames);
+    e.fn_thunks = std::mem::take(&mut b.fn_thunks);
     e.globals_of(&b.global_defs());
     Ok(e.module(&bodies, module_name))
 }

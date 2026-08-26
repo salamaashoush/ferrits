@@ -145,6 +145,7 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_err_begin", "void", &[], Flag::NOUNWIND),
     rt("ts_err_end", "void", &[], Flag::NOUNWIND),
     rt("ts_init_argv", "void", &["i32", "ptr"], Flag::NOUNWIND),
+    rt("ts_closure_new", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_promise_new", "ptr", &[], Flag::NOUNWIND),
     rt("ts_promise_resolve", "void", &["ptr", "i64"], Flag::NOUNWIND),
     rt("ts_promise_resolved", "ptr", &["i64"], Flag::NOUNWIND),

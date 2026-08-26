@@ -32,6 +32,9 @@ pub struct Emitter<'a> {
     pub envs: Vec<Vec<&'static str>>,
     /// Coroutine frame layouts, in the order the builder assigned them.
     pub frames: Vec<Vec<&'static str>>,
+    /// Top-level functions used as values. Each gets a thunk with the closure
+    /// ABI that forwards to the real one.
+    pub fn_thunks: BTreeSet<String>,
     /// The LLVM type held in each module global.
     global_ll: std::collections::HashMap<String, &'static str>,
 }
@@ -58,6 +61,7 @@ impl<'a> Emitter<'a> {
             intrinsics: BTreeSet::new(),
             envs: Vec::new(),
             frames: Vec::new(),
+            fn_thunks: BTreeSet::new(),
             global_ll: std::collections::HashMap::new(),
         }
     }
@@ -158,6 +162,10 @@ impl<'a> Emitter<'a> {
                 entries.len(),
                 entries.join(", ")
             );
+        }
+
+        for name in self.fn_thunks.clone() {
+            m.push_str(&self.fn_thunk(&name));
         }
 
         // `Error` is synthesised when the program uses it without declaring
@@ -325,6 +333,55 @@ impl<'a> Emitter<'a> {
             // knows where a local's life begins and ends.
             StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
         }
+    }
+
+    /// Wraps a top-level function so it can be used as a first-class value.
+    ///
+    /// A closure is called through an environment pointer and passes every
+    /// `number` as a `double`, while a named function may hold its parameters
+    /// as integers. The thunk is where the two conventions meet.
+    fn fn_thunk(&mut self, name: &str) -> String {
+        let Some(sig) = self.a.fns.get(name).cloned() else { return String::new() };
+        let mut decls = vec!["ptr %env".to_string()];
+        let mut args = Vec::new();
+        let mut pre = String::new();
+        for (i, (ty, r)) in sig.params.iter().zip(&sig.param_repr).enumerate() {
+            let outer = if ty.is_num() { "double" } else { ty.ll() };
+            decls.push(format!("{outer} %p{i}"));
+            if ty.is_num() && *r == Repr::Int {
+                let _ = writeln!(pre, "  %c{i} = fptosi double %p{i} to i64");
+                args.push(format!("i64 %c{i}"));
+            } else {
+                args.push(format!("{outer} %p{i}"));
+            }
+        }
+        let ret_outer = if sig.ret.is_num() { "double" } else { sig.ret.ll() };
+        let mut b = String::new();
+        let _ = writeln!(
+            b,
+            "\ndefine internal {ret_outer} @ts.{name}.thunk({}) #0 {{\nentry:",
+            decls.join(", ")
+        );
+        b.push_str(&pre);
+        let sym = sig.ll_name.trim_start_matches('@').to_string();
+        if sig.ret == Ty::Void {
+            let _ = writeln!(b, "  call void @{sym}({})", args.join(", "));
+            let _ = writeln!(b, "  ret void");
+        } else {
+            let _ = writeln!(
+                b,
+                "  %r = call {} @{sym}({})",
+                sig.ret.ll_repr(sig.ret_repr),
+                args.join(", ")
+            );
+            if sig.ret.is_num() && sig.ret_repr == Repr::Int {
+                let _ = writeln!(b, "  %rf = sitofp i64 %r to double\n  ret double %rf");
+            } else {
+                let _ = writeln!(b, "  ret {ret_outer} %r");
+            }
+        }
+        let _ = writeln!(b, "}}");
+        b
     }
 
     /// The LLVM type held at a place.
@@ -668,7 +725,16 @@ impl<'a> Emitter<'a> {
                 },
                 None => "ptr".into(),
             },
-            FieldOwner::Tuple(_) => "ptr".into(),
+            // A tuple's layout is an interned shape with positional names, so
+            // the field types come from the same table. Answering "ptr" here
+            // loaded a double as a pointer and stored it back as one.
+            FieldOwner::Tuple(i) => match self.a.shapes.get(*i as usize) {
+                Some(sh) => match sh.fields.get(index as usize) {
+                    Some(f) => f.ty.ll_repr(f.repr).to_string(),
+                    None => "ptr".into(),
+                },
+                None => "ptr".into(),
+            },
             // Every captured slot is held in the widest form, so a lambda's
             // view of a capture does not depend on how the frame held it.
             FieldOwner::Env(i) => self
@@ -713,7 +779,13 @@ impl<'a> Emitter<'a> {
             Const::Null => "@ts.null".into(),
             Const::Undef => "null".into(),
             Const::FnRef(n) => format!("@{n}"),
-            Const::Global(n) => format!("@{n}"),
+            Const::Global(n) => {
+                // Taking a runtime function's address is still a use of it.
+                if let Some(sig) = rt::find(n) {
+                    self.rt_used(sig.name);
+                }
+                format!("@{n}")
+            }
         }
     }
 
@@ -919,6 +991,32 @@ impl<'a> Emitter<'a> {
                 self.line(format!("{t} = call {ret_ll} @{sym}({})", parts.join(", ")));
                 (t, ret_ll.into())
             }
+            Callee::Virtual { recv, class, slot } => {
+                let (obj, _) = self.operand(b, recv);
+                let vp = self.t();
+                self.line(format!(
+                    "{vp} = getelementptr inbounds %C.{class}, ptr {obj}, i32 0, i32 0"
+                ));
+                let vt = self.t();
+                self.line(format!("{vt} = load ptr, ptr {vp}"));
+                let ep = self.t();
+                self.line(format!("{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {slot}"));
+                let f = self.t();
+                self.line(format!("{f} = load ptr, ptr {ep}"));
+                let ret_ll = want.as_ref().map(|(t, r)| t.ll_repr(*r)).unwrap_or("void");
+                let mut parts = Vec::new();
+                for a in args {
+                    let (v, ll) = self.operand(b, a);
+                    parts.push(format!("{ll} {v}"));
+                }
+                if ret_ll == "void" {
+                    self.line(format!("call void {f}({})", parts.join(", ")));
+                    return (String::new(), "void".into());
+                }
+                let t = self.t();
+                self.line(format!("{t} = call {ret_ll} {f}({})", parts.join(", ")));
+                (t, ret_ll.into())
+            }
             Callee::Intrinsic(name, ret) => {
                 let mut parts = Vec::new();
                 for a in args {
@@ -963,7 +1061,6 @@ impl<'a> Emitter<'a> {
                 self.line(format!("{t} = call {ret_ll} {code}({})", parts.join(", ")));
                 (t, ret_ll.into())
             }
-            other => unimplemented!("emit: call {other:?}"),
         }
     }
 
@@ -982,7 +1079,21 @@ impl<'a> Emitter<'a> {
             ("i1", "i64") => self.line(format!("{t} = zext i1 {v} to i64")),
             ("i64", "i32") => self.line(format!("{t} = trunc i64 {v} to i32")),
             ("i32", "i64") => self.line(format!("{t} = sext i32 {v} to i64")),
-            _ => return v.to_string(),
+            ("i32", "double") => self.line(format!("{t} = sitofp i32 {v} to double")),
+            ("double", "i32") => self.line(format!("{t} = fptosi double {v} to i32")),
+            ("i1", "double") => self.line(format!("{t} = uitofp i1 {v} to double")),
+            // Anything else is either a pointer, which needs no conversion
+            // under opaque pointers, or void, which is not a value. A scalar
+            // pair with no rule is a hole: returning the value unchanged there
+            // stores the wrong width and reads back as garbage.
+            _ => {
+                let scalar = |x: &str| matches!(x, "i1" | "i8" | "i32" | "i64" | "double");
+                assert!(
+                    !(scalar(from) && scalar(to)),
+                    "no conversion from {from} to {to}"
+                );
+                return v.to_string();
+            }
         }
         t
     }

@@ -208,6 +208,7 @@ declare ptr @ts_platform() nounwind
 declare void @ts_err_begin() nounwind
 declare void @ts_err_end() nounwind
 declare void @ts_init_argv(i32, ptr) nounwind
+declare ptr @ts_closure_new(ptr, ptr) nounwind
 declare ptr @ts_promise_new() nounwind
 declare void @ts_promise_resolve(ptr, i64) nounwind
 declare ptr @ts_promise_resolved(i64) nounwind
@@ -4596,6 +4597,9 @@ impl<'a> Lower<'a> {
                     Some(e) => self.expr_at(e)?,
                     None => Val { v: "0".into(), ty: Ty::Num, repr: Repr::Int },
                 };
+                // A promise carries its value as raw bits and reads them back
+                // as a double, so an integer widens before it is packed.
+                let val = self.coerce(val, Repr::F64);
                 let bits = self.to_bits(&val);
                 let v = self.call_rt("ts_promise_resolved", &[format!("i64 {bits}")], "ptr");
                 Ok(Val { v, ty, repr: Repr::F64 })

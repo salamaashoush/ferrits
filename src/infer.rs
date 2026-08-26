@@ -3483,6 +3483,21 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Walk a call's arguments without claiming to know what the call returns.
+    ///
+    /// Every path out of `rp_call` has to do this. A path that returns without
+    /// walking leaves the arguments with no recorded representation, and an
+    /// absent entry reads back as `Int`: `isNaN(Number("zz"))` then held the
+    /// NaN as an integer, which is 0, and answered false.
+    fn rp_args(&mut self, c: &'a CallExpression<'a>) -> Repr {
+        for arg in &c.arguments {
+            if let Some(e) = arg.as_expression() {
+                self.rp_expr(e);
+            }
+        }
+        Repr::F64
+    }
+
     fn rp_call(&mut self, c: &'a CallExpression<'a>) -> Repr {
         if matches!(&c.callee, Expression::Super(_)) {
             for arg in &c.arguments {
@@ -3544,9 +3559,9 @@ impl<'a> Infer<'a> {
                     _ => elem_repr(el),
                 };
             }
-            let Some(Ty::Class(cname)) = obj_ty else { return Repr::F64 };
+            let Some(Ty::Class(cname)) = obj_ty else { return self.rp_args(c) };
             let sig = self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned();
-            let Some(sig) = sig else { return Repr::F64 };
+            let Some(sig) = sig else { return self.rp_args(c) };
             for (i, arg) in c.arguments.iter().enumerate() {
                 let Some(e) = arg.as_expression() else { continue };
                 let r = self.rp_expr(e);
@@ -3562,9 +3577,9 @@ impl<'a> Infer<'a> {
             return sig.ret_repr;
         }
 
-        let Expression::Identifier(id) = &c.callee else { return Repr::F64 };
+        let Expression::Identifier(id) = &c.callee else { return self.rp_args(c) };
         let name = id.name.as_str().to_string();
-        let Some(sig) = self.a.fns.get(&name).cloned() else { return Repr::F64 };
+        let Some(sig) = self.a.fns.get(&name).cloned() else { return self.rp_args(c) };
         for (i, arg) in c.arguments.iter().enumerate() {
             let Some(e) = arg.as_expression() else { continue };
             let r = self.rp_expr(e);
