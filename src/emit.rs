@@ -44,6 +44,8 @@ pub struct Emitter<'a> {
     drops: std::collections::BTreeMap<String, FieldOwner>,
     /// Cell releases asked for, by the type each cell holds.
     cells: std::collections::BTreeMap<String, Ty>,
+    /// Alias sets, one per distinct kind of location.
+    tbaa: std::collections::HashMap<String, u32>,
     /// Stack slots for objects the escape analysis kept out of the heap. They
     /// belong in the entry block: an `alloca` inside a loop grows the stack
     /// every turn, and a million-iteration loop overflows it.
@@ -80,6 +82,7 @@ impl<'a> Emitter<'a> {
             fast_math: false,
             drops: std::collections::BTreeMap::new(),
             cells: std::collections::BTreeMap::new(),
+            tbaa: std::collections::HashMap::new(),
             frame_allocas: Vec::new(),
             eops: std::collections::BTreeMap::new(),
             global_ll: std::collections::HashMap::new(),
@@ -275,6 +278,23 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(m, "{d}");
         }
         m.push_str("\nattributes #0 = { nounwind mustprogress }\n");
+        // Alias sets. An array's payload, its header, a class instance and a
+        // structural object are separate allocations of unrelated kinds, and no
+        // expression in this subset produces a pointer that is two of them at
+        // once. Telling LLVM that is what lets it hoist an array's length and
+        // payload pointer out of a loop that also writes elements.
+        m.push_str("\n!0 = !{!\"tsllvm\"}\n");
+        // A length is never negative and never absurd, which is what the loop
+        // machinery needs to compute a trip count.
+        m.push_str("!900 = !{i64 0, i64 4611686018427387904}\n");
+        m.push_str("!901 = !{}\n");
+        let mut sets: Vec<(&String, &u32)> = self.tbaa.iter().collect();
+        sets.sort_by_key(|(_, n)| **n);
+        for (name, n) in sets {
+            let ty = n * 2 + 1;
+            let _ = writeln!(m, "!{ty} = !{{!\"{name}\", !0}}");
+            let _ = writeln!(m, "!{} = !{{!{ty}, !{ty}, i64 0}}", n * 2 + 2);
+        }
         m
     }
 
@@ -510,6 +530,48 @@ impl<'a> Emitter<'a> {
         }
         let _ = writeln!(b, "}}");
         b
+    }
+
+    /// The alias set for a kind of location, as a `!tbaa` suffix.
+    ///
+    /// One set per distinct thing a pointer can point at: an array header, an
+    /// array's elements of a given type, one field of one class, one property
+    /// of one layout. Two names that differ cannot alias, which is true here
+    /// because the subset has no way to make a pointer that is both.
+    fn tbaa(&mut self, name: &str) -> String {
+        let next = self.tbaa.len() as u32;
+        let n = *self.tbaa.entry(name.to_string()).or_insert(next);
+        format!(", !tbaa !{}", n * 2 + 2)
+    }
+
+    fn elem_tbaa(&mut self, b: &Body, base: LocalId) -> String {
+        let ll = self.elem_ll(b, base);
+        self.tbaa(&format!("ts.elem.{ll}"))
+    }
+
+    fn field_tbaa(&mut self, owner: &FieldOwner, index: u32) -> String {
+        let name = match owner {
+            // The declaring class names the set, not the static type at the
+            // access. A derived instance *is* a base instance: `this.name`
+            // inside `Circle` and `s.name` through a `Shape` are the same
+            // address, and giving them two sets would let LLVM reorder a write
+            // through one past a read through the other. An inherited field
+            // keeps its base-class index, so the root of the hierarchy names
+            // the whole chain.
+            FieldOwner::Class(c) => {
+                let mut root = c.clone();
+                while let Some(b) = self.a.classes.get(&root).and_then(|i| i.base.clone()) {
+                    root = b;
+                }
+                format!("ts.field.{root}.{index}")
+            }
+            // A tuple layout is an interned shape, from the same table, so the
+            // two have to share a naming or one index would mean two sets.
+            FieldOwner::Shape(i) | FieldOwner::Tuple(i) => format!("ts.prop.{i}.{index}"),
+            FieldOwner::Env(i) => format!("ts.env.{i}.{index}"),
+            FieldOwner::Frame(i) => format!("ts.frame.{i}.{index}"),
+        };
+        self.tbaa(&name)
     }
 
     /// The `TsElemOps` constant an array of this element type walks its
@@ -768,14 +830,16 @@ impl<'a> Emitter<'a> {
             Place::Field { base, index, owner } => {
                 let obj = self.load_local(b, *base);
                 let p = self.field_ptr(&obj, *index, owner);
-                self.line(format!("store {ll} {v}, ptr {p}"));
+                let tag = self.field_tbaa(owner, *index);
+                self.line(format!("store {ll} {v}, ptr {p}{tag}"));
             }
             Place::Index { base, index } => {
                 let arr = self.load_local(b, *base);
                 let (idx, ill) = self.operand(b, index);
                 let idx = self.to_i64(&idx, &ill);
                 let p = self.elem_ptr(&arr, &idx, ll);
-                self.line(format!("store {ll} {v}, ptr {p}"));
+                let tag = self.elem_tbaa(b, *base);
+                self.line(format!("store {ll} {v}, ptr {p}{tag}"));
             }
             Place::Global(g) => self.line(format!("store {ll} {v}, ptr @{g}")),
         }
@@ -792,14 +856,17 @@ impl<'a> Emitter<'a> {
         t
     }
 
-    /// `TsArray` is `{ i32 rc, i32 kind, i64 len, i64 cap, i64 elem_size,
-    /// ptr data, ptr eops }`, so the payload pointer is field 5 and elements
-    /// are indexed off it.
+    /// `TsArray` is `{ i32 rc, i32 kind, i64 len, ptr data, i64 cap,
+    /// i64 elem_size, ptr eops }`: the length and the payload pointer are the
+    /// two hot fields and they are adjacent, at 8 and 16.
     fn elem_ptr(&mut self, arr: &str, idx: &str, ll: &str) -> String {
         let dp = self.t();
         self.line(format!("{dp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 5"));
+        let tag = self.tbaa("ts.array.header");
         let data = self.t();
-        self.line(format!("{data} = load ptr, ptr {dp}"));
+        // The payload is never null: an empty array still has a buffer, which
+        // is what lets the bounds check fold rather than testing the pointer.
+        self.line(format!("{data} = load ptr, ptr {dp}{tag}, !nonnull !901"));
         let p = self.t();
         self.line(format!("{p} = getelementptr inbounds {ll}, ptr {data}, i64 {idx}"));
         p
@@ -850,8 +917,9 @@ impl<'a> Emitter<'a> {
                 self.line(format!(
                     "{p} = getelementptr inbounds %TsArray, ptr {v}, i32 0, i32 2"
                 ));
+                let tag = self.tbaa("ts.array.header");
                 let t = self.t();
-                self.line(format!("{t} = load i64, ptr {p}"));
+                self.line(format!("{t} = load i64, ptr {p}{tag}, !range !900"));
                 (t, "i64".into())
             }
             RValue::Cast { op, val } => {
@@ -1037,8 +1105,9 @@ impl<'a> Emitter<'a> {
                 let obj = self.load_local(b, *base);
                 let ll = self.field_ll(owner, *index);
                 let fp = self.field_ptr(&obj, *index, owner);
+                let tag = self.field_tbaa(owner, *index);
                 let t = self.t();
-                self.line(format!("{t} = load {ll}, ptr {fp}"));
+                self.line(format!("{t} = load {ll}, ptr {fp}{tag}"));
                 (t, ll)
             }
             Place::Index { base, index } => {
@@ -1047,8 +1116,9 @@ impl<'a> Emitter<'a> {
                 let idx = self.to_i64(&idx, &ill);
                 let ll = self.elem_ll(b, *base);
                 let ep = self.elem_ptr(&arr, &idx, ll);
+                let tag = self.elem_tbaa(b, *base);
                 let t = self.t();
-                self.line(format!("{t} = load {ll}, ptr {ep}"));
+                self.line(format!("{t} = load {ll}, ptr {ep}{tag}"));
                 (t, ll.into())
             }
             Place::Global(g) => {
