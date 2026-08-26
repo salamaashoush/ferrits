@@ -68,6 +68,8 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_map_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_map_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_obj_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_closure_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_box_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_obj_release", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_free", "void", &["ptr", "i64"], Flag::NOUNWIND),
     rt("ts_alloc", "ptr", &["i64"], Flag::NOUNWIND),

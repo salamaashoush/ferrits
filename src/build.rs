@@ -98,7 +98,7 @@ pub struct Builder<'a> {
     /// rather than in main's frame.
     globals: HashMap<SymbolId, (String, Ty, Repr)>,
     /// Captured-environment layouts, one per lambda, in assignment order.
-    pub envs: Vec<Vec<&'static str>>,
+    pub envs: Vec<Vec<crate::mir::EnvSlot>>,
     /// Coroutine frame layouts, one per async function.
     pub frames: Vec<Vec<&'static str>>,
     /// Which frame belongs to which async function.
@@ -716,6 +716,7 @@ impl<'a> Builder<'a> {
             let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
             let boxed = self.a.boxed.contains(&sym);
             self.body.locals[l as usize].boxed = boxed;
+            self.body.locals[l as usize].cell = boxed;
             self.vars.insert(sym, l);
             self.emit(StmtKind::StorageLive(l));
             let init_val = match &d.init {
@@ -777,6 +778,8 @@ impl<'a> Builder<'a> {
                 let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
                 let boxed = self.a.boxed.contains(&sym);
                 self.body.locals[l as usize].boxed = boxed;
+                self.body.locals[l as usize].cell = boxed;
+            self.body.locals[l as usize].cell = boxed;
                 self.vars.insert(sym, l);
                 let (conv, _, _) =
                     self.convert(RValue::Use(src), src_ty.clone(), src_repr, &ty, repr);
@@ -4657,11 +4660,13 @@ impl<'a> Builder<'a> {
                 .map(|sym| {
                     let ty = self.var_ty(*sym);
                     if self.a.boxed.contains(sym) {
-                        "ptr"
+                        // The slot holds the cell, not the value: the lambda
+                        // and the frame both write through it.
+                        crate::mir::EnvSlot { ll: "ptr", ty, cell: true }
                     } else if ty.is_num() {
-                        "double"
+                        crate::mir::EnvSlot { ll: "double", ty: Ty::Num, cell: false }
                     } else {
-                        ty.ll_repr(Repr::F64)
+                        crate::mir::EnvSlot { ll: ty.ll_repr(Repr::F64), ty, cell: false }
                     }
                 })
                 .collect(),
@@ -4749,6 +4754,7 @@ impl<'a> Builder<'a> {
             let boxed = self.a.boxed.contains(sym);
             let l = self.body.new_local(ty.clone(), repr, None);
             self.body.locals[l as usize].boxed = boxed;
+            self.body.locals[l as usize].cell = boxed;
             let read = RValue::Load(Place::Field {
                 base: env,
                 index: i as u32,
@@ -4824,6 +4830,7 @@ impl<'a> Builder<'a> {
                         // the closure and the frame share one location.
                         let cell = self.body.new_local(ty, repr, None);
                         self.body.locals[cell as usize].boxed = true;
+                        self.body.locals[cell as usize].cell = true;
                         self.param_cells.push((l, cell));
                         self.vars.insert(sym, cell);
                     }

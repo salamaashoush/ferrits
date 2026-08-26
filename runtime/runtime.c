@@ -1395,10 +1395,33 @@ void *ts_array_unshift_slot(TsArray *a) {
   return a->data;
 }
 
+// A closure carries the release for the environment it captured, because the
+// function type says nothing about what a lambda closed over. NULL means the
+// environment belongs to someone else, which is how `new Promise` hands its
+// `resolve` the promise itself.
 typedef struct {
   void *code;
   void *env;
+  void (*edrop)(void *);
 } TsClosureRef;
+
+void ts_closure_drop(void *p) {
+  if (!ts_obj_release(p)) return;
+  TsClosureRef *c = p;
+  if (c->edrop) c->edrop(c->env);
+  ts_free(p, (int64_t)sizeof(TsClosureRef));
+}
+
+const TsElemOps ts_elem_closure = { ts_obj_dup, ts_closure_drop };
+
+/// `number | undefined` is a pointer to a boxed double. There is nothing
+/// inside it to release, but the block itself is an allocation like any other.
+void ts_box_drop(void *p) {
+  if (!ts_obj_release(p)) return;
+  ts_free(p, 8);
+}
+
+const TsElemOps ts_elem_box = { ts_obj_dup, ts_box_drop };
 
 /// A closure value built by the runtime rather than laid out by the compiler,
 /// which is what `new Promise` needs: its `resolve` is a runtime function
@@ -1407,6 +1430,7 @@ void *ts_closure_new(void *code, void *env) {
   TsClosureRef *c = ts_alloc(sizeof(TsClosureRef));
   c->code = code;
   c->env = env;
+  c->edrop = NULL;
   return c;
 }
 

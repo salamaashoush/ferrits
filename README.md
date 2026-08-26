@@ -218,25 +218,30 @@ takes a reference and the last read gives one up, and the allocator recycles
 through segregated free lists so that freeing and reallocating the same size
 hits the same address.
 
-It is not finished, and what is missing is worth stating exactly:
+Every kind of heap value is counted: strings, arrays, iterators, maps, sets,
+class instances, structural objects, tuples, closures, the environments they
+capture, the cells a captured variable is assigned through, and boxed
+optionals. On `wc.ts` over a 5.3 MB input, bytes still live at exit are 808 out
+of 76,779,416 allocated, and median peak RSS is 73.5 MB against 100.8 MB for
+bun and 179.9 MB for node. Before counting it was 78.7 MB with every one of
+those 76 MB still held. No benchmark got slower.
 
-- Strings, arrays, iterators, maps and sets are counted. Class instances,
-  structural objects, tuples, closures and their captured environments are not,
-  so a program built from those still leaks. On `wc.ts` over a 5.3 MB input,
-  which is strings and arrays throughout, bytes still live at exit are 936 out
-  of 76,779,384 allocated, and median peak RSS is 73.5 MB against 100.8 MB for
-  bun and 179.9 MB for node. Before counting it was 78.7 MB with every one of
-  those 76 MB still held.
+What is missing is worth stating exactly:
+
 - A `throw` is a `longjmp`, so the releases between the throw and its handler
   are skipped. Values held only by the frames in between leak on that path.
-  Frames caught by a `try` in their own function are correct; the rest are not.
+  A throw caught by a `try` in its own function is correct; the rest are not.
+- A coroutine frame is not counted, so an async function's frame and whatever
+  it held at the point it was parked leak.
 - Nothing detects cycles. Two objects that reference each other are never
   released. The intended answer is a compile error naming the field that closes
   the cycle, not a collector, which is possible here only because classes are
   nominal and the whole program is compiled at once.
-- The counting is naive: an increment for every borrowed store and a release at
-  every last read, including the pairs that cancel. Ownership passing, borrowed
-  parameters and reuse are what Perceus adds on top, and none of them is in yet.
+- The counting is still mostly naive. Two things Perceus asks for are in: an
+  object the escape analysis kept in the frame is not counted at all, and a
+  parameter a function only reads is borrowed rather than retained, which is
+  what keeps ten million method calls at 0 ms. Ownership passing at the
+  remaining sites, and reuse, are not.
 
 `tsllvm` rejects arrow functions and function values with a specific diagnostic
 rather than pretending. That boundary is the honest answer to "can you run

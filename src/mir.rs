@@ -91,6 +91,7 @@ impl Body {
             borrows: None,
             on_stack: false,
             borrowed: false,
+            cell: false,
         });
         id
     }
@@ -109,6 +110,7 @@ impl Body {
             borrows: None,
             on_stack: false,
             borrowed: false,
+            cell: false,
         });
         id
     }
@@ -216,6 +218,23 @@ pub struct LocalDecl {
     /// the whole call, so the callee needs none of its own: no increment on
     /// entry and no release at the last read.
     pub borrowed: bool,
+    /// The local holds a heap cell: a variable a closure captured and something
+    /// assigns to, so the frame and every closure share one location. `boxed`
+    /// alone does not say this, because a slot a runtime helper handed back is
+    /// boxed too and is an interior pointer rather than an allocation.
+    pub cell: bool,
+}
+
+/// One slot of a captured environment.
+///
+/// `cell` says the slot holds a heap cell rather than the value: a captured
+/// variable something assigns to is shared through one, so releasing the
+/// environment has to let go of the cell and not of what it points at.
+#[derive(Debug, Clone)]
+pub struct EnvSlot {
+    pub ll: &'static str,
+    pub ty: Ty,
+    pub cell: bool,
 }
 
 #[derive(Debug)]
@@ -523,7 +542,9 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Promise(_)
         | Ty::Iter(_)
         | Ty::Tuple(_) => true,
-        Ty::Opt(inner, _) => rc_managed(inner),
+        // `number | undefined` is a pointer to a boxed double, so it is
+        // allocated even though a bare `number` is not.
+        Ty::Opt(inner, _) => rc_managed(inner) || !inner.is_ptr(),
         Ty::Num | Ty::Bool | Ty::Void | Ty::Never | Ty::Null | Ty::Undef => false,
     }
 }

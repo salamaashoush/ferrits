@@ -13,6 +13,8 @@ on; the direct-from-AST path is gone.
 - [x] G. Optional chaining, `try`/`finally`, default parameters, destructuring
 - [x] H. Tuples, class inheritance with vtables, getters and setters
 - [x] I. A mid-level representation, and Perceus reference counting over it
+- [x] J. A count on every heap value: strings, arrays, iterators, maps, sets,
+      classes, objects, tuples, closures, environments, cells and boxes
 
 ## Not implemented
 
@@ -24,7 +26,6 @@ These are compile errors with a specific message, never silent divergence:
 - multi-file `import` of your own modules (only `node:` builtins resolve)
 - decorators, `abstract`, `static` members, private `#fields`
 - builtins as first-class values (`arr.map(String)`)
-- reference counting for class instances, structural objects, tuples and
-  closures: those four still leak, everything else is released
 - cycle detection, which will be a compile error rather than a collector
 - releasing what a `throw` skips on its way to a handler in another frame
+- counting a coroutine frame, so a parked async function releases what it held

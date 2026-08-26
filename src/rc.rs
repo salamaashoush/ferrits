@@ -49,7 +49,8 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::Class(_)
             | Ty::Shape(_)
             | Ty::Tuple(_)
-    )
+            | Ty::Fn(_)
+    ) || matches!(ty, Ty::Opt(inner, _) if !inner.is_ptr())
 }
 
 /// The pair of counting operations for a type the runtime names on its own.
@@ -57,11 +58,17 @@ pub fn runtime_counts(ty: &Ty) -> bool {
 /// A class, a structural object and a tuple are absent: their release is a
 /// function the emitter writes from the layout, so it names those itself.
 pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
+    // A `number | undefined` is a pointer to a boxed double, so the outer type
+    // is what decides here rather than what it is optional over.
+    if matches!(ty, Ty::Opt(inner, _) if !inner.is_ptr()) {
+        return Some(("ts_obj_dup", "ts_box_drop"));
+    }
     match ty.inner() {
         Ty::Str => Some(("ts_str_dup", "ts_str_drop")),
         Ty::Array(_) => Some(("ts_array_dup", "ts_array_drop")),
         Ty::Iter(_) => Some(("ts_iter_dup", "ts_iter_drop")),
         Ty::Map(..) | Ty::Set(_) => Some(("ts_map_dup", "ts_map_drop")),
+        Ty::Fn(_) => Some(("ts_obj_dup", "ts_closure_drop")),
         _ => None,
     }
 }
@@ -72,9 +79,18 @@ fn counted(body: &Body, l: LocalId) -> bool {
     if d.borrowed {
         return false;
     }
-    // A boxed local holds a cell rather than the value, and the cell is not
-    // counted yet, so neither is what it points at.
-    !d.boxed && rc_managed(&d.ty) && runtime_counts(&d.ty)
+    // A boxed local holds a cell rather than the value. The cell is an
+    // allocation whatever it holds, and a lambda that captured the variable
+    // shares it, so it is counted like anything else.
+    if d.cell {
+        return true;
+    }
+    if d.boxed {
+        // A slot a runtime helper handed back points inside something else and
+        // is not an allocation of its own.
+        return false;
+    }
+    rc_managed(&d.ty) && runtime_counts(&d.ty)
 }
 
 /// Where a value came from decides whether holding onto it needs an increment.
@@ -691,8 +707,11 @@ fn rewrite_block(
                 let repr = body.repr_of(w);
                 let tmp = body.new_temp(ty, repr);
                 // The temporary stands in for the local, so it holds whatever
-                // the local holds: a frame object stays one.
+                // the local holds: a frame object stays one, and a cell stays a
+                // cell rather than becoming the value it points at.
                 body.locals[tmp as usize].on_stack = body.locals[w as usize].on_stack;
+                body.locals[tmp as usize].boxed = body.locals[w as usize].boxed;
+                body.locals[tmp as usize].cell = body.locals[w as usize].cell;
 
                 for s in after.into_iter().rev() {
                     out.push(s);

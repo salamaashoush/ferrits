@@ -29,7 +29,7 @@ pub struct Emitter<'a> {
     /// Intrinsic declarations, deduplicated.
     intrinsics: BTreeSet<String>,
     /// Captured-environment layouts, in the order the builder assigned them.
-    pub envs: Vec<Vec<&'static str>>,
+    pub envs: Vec<Vec<EnvSlot>>,
     /// Coroutine frame layouts, in the order the builder assigned them.
     pub frames: Vec<Vec<&'static str>>,
     /// Top-level functions used as values. Each gets a thunk with the closure
@@ -42,6 +42,8 @@ pub struct Emitter<'a> {
     /// written once every function is emitted, because writing one can ask for
     /// another: a class holding an object holding a string.
     drops: std::collections::BTreeMap<String, FieldOwner>,
+    /// Cell releases asked for, by the type each cell holds.
+    cells: std::collections::BTreeMap<String, Ty>,
     /// Stack slots for objects the escape analysis kept out of the heap. They
     /// belong in the entry block: an `alloca` inside a loop grows the stack
     /// every turn, and a million-iteration loop overflows it.
@@ -77,6 +79,7 @@ impl<'a> Emitter<'a> {
             fn_thunks: BTreeSet::new(),
             fast_math: false,
             drops: std::collections::BTreeMap::new(),
+            cells: std::collections::BTreeMap::new(),
             frame_allocas: Vec::new(),
             eops: std::collections::BTreeMap::new(),
             global_ll: std::collections::HashMap::new(),
@@ -143,7 +146,11 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(m, "%T.{layout} = type {{ {} }}", tys.join(", "));
         }
         for (i, fields) in self.envs.iter().enumerate() {
-            let f = if fields.is_empty() { "i8".to_string() } else { fields.join(", ") };
+            let f = if fields.is_empty() {
+                "i8".to_string()
+            } else {
+                fields.iter().map(|f| f.ll).collect::<Vec<_>>().join(", ")
+            };
             let _ = writeln!(m, "%Env.{i} = type {{ {f} }}");
         }
         for (i, fields) in self.frames.iter().enumerate() {
@@ -241,12 +248,23 @@ impl<'a> Emitter<'a> {
                 .filter(|(k, _)| !written.contains(*k))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            if pending.is_empty() {
+            let cells: Vec<(String, Ty)> = self
+                .cells
+                .iter()
+                .filter(|(k, _)| !written.contains(*k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if pending.is_empty() && cells.is_empty() {
                 break;
             }
             for (sym, owner) in pending {
                 written.insert(sym);
                 let text = self.layout_drop_body(&owner);
+                m.push_str(&text);
+            }
+            for (sym, inner) in cells {
+                written.insert(sym.clone());
+                let text = self.cell_drop_body(&sym, &inner);
                 m.push_str(&text);
             }
         }
@@ -390,6 +408,11 @@ impl<'a> Emitter<'a> {
                 }
                 let (v, _) = self.operand(b, o);
                 let ty = counted_ty(b, o);
+                if o.local().is_some_and(|l| b.locals[l as usize].cell) {
+                    self.rt_used("ts_obj_dup");
+                    self.line(format!("call void @ts_obj_dup(ptr {v})"));
+                    return;
+                }
                 match crate::rc::counting_ops(&ty) {
                     Some((dup, _)) => {
                         self.rt_used(dup);
@@ -405,6 +428,11 @@ impl<'a> Emitter<'a> {
             }
             StmtKind::Drop(o) => {
                 let ty = counted_ty(b, o);
+                if o.local().is_some_and(|l| b.locals[l as usize].cell) {
+                    let (v, _) = self.operand(b, o);
+                    self.emit_cell_release(&v, &ty);
+                    return;
+                }
                 if o.local().is_some_and(|l| b.locals[l as usize].on_stack) {
                     // No count to drop, but the fields it holds are still let
                     // go here, which is where the local's life ends.
@@ -414,11 +442,15 @@ impl<'a> Emitter<'a> {
                         return;
                     }
                     let (v, _) = self.operand(b, o);
-                    for (i, fty) in fields {
+                    for (i, fty, cell) in fields {
                         let fp = self.field_ptr(&v, i, &owner);
                         let fv = self.t();
                         self.line(format!("{fv} = load ptr, ptr {fp}"));
-                        self.emit_release(&fv, &fty);
+                        if cell {
+                            self.emit_cell_release(&fv, &fty);
+                        } else {
+                            self.emit_release(&fv, &fty);
+                        }
                     }
                     return;
                 }
@@ -490,11 +522,15 @@ impl<'a> Emitter<'a> {
         if !crate::rc::runtime_counts(elem) {
             return "null".into();
         }
+        if matches!(elem, Ty::Opt(inner, _) if !inner.is_ptr()) {
+            return "@ts_elem_box".into();
+        }
         match elem.inner() {
             Ty::Str => "@ts_elem_str".into(),
             Ty::Array(_) => "@ts_elem_array".into(),
             Ty::Iter(_) => "@ts_elem_iter".into(),
             Ty::Map(..) | Ty::Set(_) => "@ts_elem_map".into(),
+            Ty::Fn(_) => "@ts_elem_closure".into(),
             Ty::Class(_) | Ty::Shape(_) | Ty::Tuple(_) => {
                 let t = elem.inner().clone();
                 let sym = eops_symbol(&t);
@@ -544,11 +580,15 @@ impl<'a> Emitter<'a> {
         self.line(format!("{last} = icmp ne i32 {dead}, 0"));
         self.line("br i1 {last}, label %free, label %done".replace("{last}", &last));
         self.body.push_str("free:\n");
-        for (i, ty) in fields {
+        for (i, ty, cell) in fields {
             let fp = self.field_ptr("%p", i, owner);
             let v = self.t();
             self.line(format!("{v} = load ptr, ptr {fp}"));
-            self.emit_release(&v, &ty);
+            if cell {
+                self.emit_cell_release(&v, &ty);
+            } else {
+                self.emit_release(&v, &ty);
+            }
         }
         self.line(format!("call void @ts_free(ptr %p, i64 {size})"));
         self.line("br label %done");
@@ -576,12 +616,12 @@ impl<'a> Emitter<'a> {
     }
 
     /// The counted fields of a layout, by index, and the layout's size.
-    fn layout_fields(&self, owner: &FieldOwner) -> (Vec<(u32, Ty)>, u64) {
-        let pick = |fs: &[crate::infer::Field]| -> Vec<(u32, Ty)> {
+    fn layout_fields(&self, owner: &FieldOwner) -> (Vec<(u32, Ty, bool)>, u64) {
+        let pick = |fs: &[crate::infer::Field]| -> Vec<(u32, Ty, bool)> {
             fs.iter()
                 .enumerate()
                 .filter(|(_, f)| crate::rc::runtime_counts(&f.ty))
-                .map(|(i, f)| (i as u32, f.ty.clone()))
+                .map(|(i, f)| (i as u32, f.ty.clone(), false))
                 .collect()
         };
         match owner {
@@ -595,9 +635,59 @@ impl<'a> Emitter<'a> {
                     None => (Vec::new(), 8),
                 }
             }
-            FieldOwner::Env(i) => (Vec::new(), (self.envs.get(*i as usize).map_or(1, |f| f.len().max(1)) * 8) as u64),
+            FieldOwner::Env(i) => {
+                let fs = self.envs.get(*i as usize);
+                // A cell is an allocation whatever it holds, so it is always
+                // released; a plain slot only when its type is counted.
+                let fields = fs
+                    .map(|fs| {
+                        fs.iter()
+                            .enumerate()
+                            .filter(|(_, f)| f.cell || crate::rc::runtime_counts(&f.ty))
+                            .map(|(i, f)| (i as u32, f.ty.clone(), f.cell))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (fields, (fs.map_or(1, |f| f.len().max(1)) * 8) as u64)
+            }
             FieldOwner::Frame(i) => (Vec::new(), (self.frames.get(*i as usize).map_or(1, |f| f.len().max(1)) * 8) as u64),
         }
+    }
+
+    fn cell_drop_body(&mut self, sym: &str, inner: &Ty) -> String {
+        let saved = std::mem::take(&mut self.body);
+        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+        self.rt_used("ts_obj_release");
+        self.rt_used("ts_free");
+        let dead = self.t();
+        self.line(format!("{dead} = call i32 @ts_obj_release(ptr %p)"));
+        let last = self.t();
+        self.line(format!("{last} = icmp ne i32 {dead}, 0"));
+        self.line(format!("br i1 {last}, label %free, label %done"));
+        self.body.push_str("free:\n");
+        if crate::rc::runtime_counts(inner) {
+            let v = self.t();
+            self.line(format!("{v} = load ptr, ptr %p"));
+            self.emit_release(&v, inner);
+        }
+        self.line("call void @ts_free(ptr %p, i64 8)");
+        self.line("br label %done");
+        self.body.push_str("done:\n");
+        self.line("ret void");
+        let body = std::mem::replace(&mut self.body, saved);
+        self.tmp = saved_tmp;
+        format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{body}}}\n")
+    }
+
+    /// One release of a cell already loaded into `v`.
+    ///
+    /// A cell is eight bytes holding one value of `inner`, shared between a
+    /// frame and the lambdas that captured it. Releasing it lets go of what it
+    /// holds and then hands the block back.
+    fn emit_cell_release(&mut self, v: &str, inner: &Ty) {
+        let sym = format!("ts.drop.Cell.{}", sanitise_ty(&format!("{inner}")));
+        self.cells.insert(sym.clone(), inner.clone());
+        self.line(format!("call void @{sym}(ptr {v})"));
     }
 
     /// One release of a value already loaded into `v`.
@@ -825,7 +915,7 @@ impl<'a> Emitter<'a> {
                     self.line(format!("store {want} {v}, ptr {p}"));
                 }
                 let clo = self.t();
-                self.line(format!("{clo} = call ptr @ts_alloc(i64 16)"));
+                self.line(format!("{clo} = call ptr @ts_alloc(i64 24)"));
                 let sym = func.trim_start_matches('@');
                 self.line(format!("store ptr @{sym}, ptr {clo}"));
                 let pe = self.t();
@@ -833,6 +923,15 @@ impl<'a> Emitter<'a> {
                     "{pe} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 1"
                 ));
                 self.line(format!("store ptr {envp}, ptr {pe}"));
+                // The function type says nothing about what was captured, so
+                // the closure carries its environment's release rather than
+                // the release being chosen from the type.
+                let ed = self.layout_drop(&FieldOwner::Env(*env_shape));
+                let pd = self.t();
+                self.line(format!(
+                    "{pd} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 2"
+                ));
+                self.line(format!("store ptr @{ed}, ptr {pd}"));
                 (clo, "ptr".into())
             }
             RValue::Tuple { shape, items } => {
@@ -992,10 +1091,9 @@ impl<'a> Emitter<'a> {
             FieldOwner::Env(i) => self
                 .envs
                 .get(*i as usize)
-                .and_then(|fs: &Vec<&'static str>| fs.get(index as usize))
-                .copied()
-                .unwrap_or("ptr")
-                .into(),
+                .and_then(|fs| fs.get(index as usize))
+                .map(|f| f.ll.to_string())
+                .unwrap_or_else(|| "ptr".into()),
             FieldOwner::Frame(i) => self
                 .frames
                 .get(*i as usize)
@@ -1028,7 +1126,10 @@ impl<'a> Emitter<'a> {
             Const::F64(bits) => format!("0x{:016X}", bits),
             Const::Bool(v) => v.to_string(),
             Const::Str(i) => format!("@.str.{i}"),
-            Const::Null => "@ts.null".into(),
+            Const::Null => {
+                "getelementptr inbounds ({ [8 x i8], %TsString }, ptr @ts.null.blk, i32 0, i32 1)"
+                    .into()
+            }
             Const::Undef => "null".into(),
             Const::FnRef(n) => format!("@{n}"),
             Const::Global(n) => {
@@ -1501,7 +1602,7 @@ fn counted_ty(b: &Body, o: &Operand) -> Ty {
     let Some(l) = o.local() else {
         unreachable!("a count adjusted on something that is not a local")
     };
-    b.ty_of(l).inner().clone()
+    b.ty_of(l).clone()
 }
 
 /// The release function emitted for a layout.
@@ -1562,7 +1663,7 @@ fn escape(bytes: &[u8]) -> String {
 
 const PRELUDE: &str = r#"
 %TsString = type { i32, i32, i64, ptr, ptr, ptr, i64 }
-%TsClosure = type { ptr, ptr }
+%TsClosure = type { ptr, ptr, ptr }
 %TsArray = type { i32, i32, i64, i64, i64, ptr, ptr }
 
 ; An array's payload is uniform and not laid out here, so releasing one walks
@@ -1573,11 +1674,16 @@ const PRELUDE: &str = r#"
 @ts_elem_array = external constant %TsElemOps
 @ts_elem_iter = external constant %TsElemOps
 @ts_elem_map = external constant %TsElemOps
+@ts_elem_closure = external constant %TsElemOps
+@ts_elem_box = external constant %TsElemOps
 
 ; `undefined` is the null pointer and `null` is this singleton, so the two
 ; compare unequal exactly as they do in JavaScript. It is shaped like a string
 ; with a count of zero, because a counted local of type `T | null` can hold it
 ; and releasing it has to be a no-op rather than a write through a one-byte
 ; global.
-@ts.null = internal unnamed_addr global %TsString { i32 0, i32 0, i64 0, ptr null, ptr null, ptr null, i64 0 }
+; A counted `T | null` can hold this, and a compiler-laid-out value keeps its
+; count in the eight bytes before the pointer, so those eight bytes have to
+; exist and read as zero. Zero is persistent, so releasing null does nothing.
+@ts.null.blk = internal unnamed_addr global { [8 x i8], %TsString } { [8 x i8] zeroinitializer, %TsString { i32 0, i32 0, i64 0, ptr null, ptr null, ptr null, i64 0 } }
 "#;

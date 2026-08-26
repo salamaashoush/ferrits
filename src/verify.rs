@@ -76,7 +76,10 @@ pub fn verify(body: &Body) -> Result<(), Vec<Problem>> {
                     // means the pass decided a number or a boolean was a heap
                     // reference.
                     if let Some(l) = o.local() {
-                        if l < nlocals && !rc_managed(body.ty_of(l)) {
+                        // A boxed local holds a cell, which is an allocation
+                        // whatever it holds, so its own type says nothing.
+                        let boxed = l < nlocals && body.locals[l as usize].cell;
+                        if l < nlocals && !boxed && !rc_managed(body.ty_of(l)) {
                             p.push(problem(
                                 body,
                                 &at,
