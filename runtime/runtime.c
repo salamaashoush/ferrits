@@ -61,6 +61,47 @@ typedef struct TsHeader {
   int32_t kind;
 } TsHeader;
 
+static_assert(sizeof(TsHeader) == TS_HDR, "the header must fill the eight bytes before a payload");
+static_assert(alignof(TsHeader) <= TS_HDR, "a payload eight bytes past a block must leave the header aligned");
+
+// The count and kind of a compiler-laid-out value sit in the eight bytes
+// before the pointer, so reaching them is arithmetic on a `char *` and the
+// compiler cannot see that the result is aligned. Every block leaves the bump
+// allocator on a sixteen-byte boundary and the payload is eight past that, so
+// it is; saying so here keeps the loads aligned at -O3 and keeps the one
+// pointer pun the whole layout rests on in a single place.
+static inline TsHeader *ts_header(void *payload) {
+  return (TsHeader *)__builtin_assume_aligned((char *)payload - TS_HDR, TS_HDR);
+}
+
+// Reading a value out of a payload goes through `memcpy`. The buffer is a
+// `char *`, so a typed load through it is a strict-aliasing violation that -O3
+// is entitled to reorder, and the copy is one machine word that folds to a
+// single load.
+static inline void *ts_load_ptr(const char *at) {
+  void *v;
+  memcpy(&v, at, sizeof v);
+  return v;
+}
+
+static inline void ts_store_ptr(char *at, void *v) {
+  memcpy(at, &v, sizeof v);
+}
+
+// A flat string owns the buffer `data` points at, and that buffer came from
+// the allocator as writable. The field is `const` because a literal's bytes
+// live in read-only memory and nothing may write through it; only the owning
+// case reaches here, so recovering the writable pointer is sound. This is the
+// only place that does it.
+static inline void *ts_owned(const char *p) {
+  return (void *)(uintptr_t)p;
+}
+
+// `NAN` is a `float`, and every number here is a `double`, so returning it
+// promotes. The value is the same; keeping the warning on is what would catch
+// a real `float` creeping into an arithmetic path.
+#define TS_NAN ((double)NAN)
+
 // Which of a TsString's pointer fields are live. A view borrows another
 // string's buffer instead of copying it, which is what makes split() cheap,
 // and it has to keep that string alive: `left` is unused for a view, so the
@@ -190,7 +231,7 @@ uint64_t ts_stats_live(void) { return 0; }
 #define stat_release(n)  ((void)0)
 #endif
 
-static void *xalloc_k(size_t n, enum TsAllocKind k) {
+static void *xalloc_k(size_t n, [[maybe_unused]] enum TsAllocKind k) {
   void *p = calloc(1, n ? n : 1);
   if (!p) {
     fputs("tsllvm: out of memory\n", stderr);
@@ -230,7 +271,7 @@ static void bump_retire_tail(void) {
   size_t left = bump_left & ~(size_t)15;
   if (left < 16 || left >= TS_SMALL_MAX) return;
   size_t c = left >> 4;
-  *(void **)bump_ptr = ts_free_list[c];
+  ts_store_ptr(bump_ptr, ts_free_list[c]);
   ts_free_list[c] = bump_ptr;
 }
 
@@ -239,7 +280,7 @@ static void *raw_alloc(size_t n) {  // `n` is already a multiple of 16
   if (c < TS_NCLASS) {
     void *p = ts_free_list[c];
     if (p) {
-      ts_free_list[c] = *(void **)p;
+      ts_free_list[c] = ts_load_ptr(p);
       return p;
     }
   } else {
@@ -289,14 +330,14 @@ static void raw_free(void *p, size_t n) {
 #endif
   size_t c = n >> 4;
   if (c < TS_NCLASS) {
-    *(void **)p = ts_free_list[c];
+    ts_store_ptr(p, ts_free_list[c]);
     ts_free_list[c] = p;
     return;
   }
   free(p);
 }
 
-static void *bump_k(size_t n, enum TsAllocKind k) {
+static void *bump_k(size_t n, [[maybe_unused]] enum TsAllocKind k) {
   n = (n + 15) & ~(size_t)15;
   void *p = raw_alloc(n);
   stat_req_k(n, k);
@@ -324,7 +365,7 @@ typedef struct TsIter TsIter;
 void *ts_alloc(int64_t size) {
   char *raw = bump_k((size_t)size + TS_HDR, TS_K_OBJECT);
   memset(raw, 0, (size_t)size + TS_HDR);
-  TsHeader *h = (TsHeader *)raw;
+  TsHeader *h = ts_header(raw + TS_HDR);
   h->rc = 1;
   h->kind = TS_OBJ_PLAIN;
   return raw + TS_HDR;
@@ -332,7 +373,7 @@ void *ts_alloc(int64_t size) {
 
 void ts_obj_dup(void *p) {
   if (!p) return;
-  TsHeader *h = (TsHeader *)((char *)p - TS_HDR);
+  TsHeader *h = ts_header(p);
   if (h->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if (h->rc < 0) rc_fail("dup of an object whose count is already negative", p);
@@ -347,7 +388,7 @@ void ts_obj_dup(void *p) {
 /// which knows them; only the count lives here.
 int32_t ts_obj_release(void *p) {
   if (!p) return 0;
-  TsHeader *h = (TsHeader *)((char *)p - TS_HDR);
+  TsHeader *h = ts_header(p);
   if (h->rc == TS_RC_PERSISTENT) return 0;
 #ifdef TS_RC_CHECK
   if (h->rc < 0) rc_fail("drop of an object whose count is already negative", p);
@@ -422,7 +463,7 @@ void ts_str_drop(TsString *s) {
         next = s->left;
         break;
       default:  // TS_STR_FLAT owns its buffer
-        if (s->data) bump_free((void *)s->data, (size_t)s->len + 1);
+        if (s->data) bump_free(ts_owned(s->data), (size_t)s->len + 1);
         break;
     }
     bump_free(s, sizeof(TsString));
@@ -659,7 +700,7 @@ void ts_array_drop(TsArray *a) {
   if (--a->rc > 0) return;
   if (a->eops) {
     for (int64_t i = 0; i < a->len; i++)
-      a->eops->drop(*(void **)(a->data + i * a->elem_size));
+      a->eops->drop(ts_load_ptr(a->data + i * a->elem_size));
   }
   stat_release((size_t)(a->cap * a->elem_size));
 #ifdef TS_RC_CHECK
@@ -682,7 +723,7 @@ void ts_array_drop(TsArray *a) {
 static void array_retain_all(TsArray *r) {
   if (!r->eops) return;
   for (int64_t i = 0; i < r->len; i++)
-    r->eops->dup(*(void **)(r->data + i * r->elem_size));
+    r->eops->dup(ts_load_ptr(r->data + i * r->elem_size));
 }
 
 // The element operations for the types the runtime itself builds arrays of.
@@ -970,13 +1011,13 @@ int32_t ts_str_includes(TsString *s, TsString *n) {
 static uint32_t utf8_decode(const char *d, int adv) {
   switch (adv) {
     case 1: return (unsigned char)d[0];
-    case 2: return ((unsigned char)d[0] & 0x1F) << 6 | ((unsigned char)d[1] & 0x3F);
+    case 2: return ((uint32_t)(unsigned char)d[0] & 0x1Fu) << 6 | ((uint32_t)(unsigned char)d[1] & 0x3Fu);
     case 3:
-      return ((unsigned char)d[0] & 0x0F) << 12 | ((unsigned char)d[1] & 0x3F) << 6 |
+      return ((uint32_t)(unsigned char)d[0] & 0x0Fu) << 12 | ((uint32_t)(unsigned char)d[1] & 0x3Fu) << 6 |
              ((unsigned char)d[2] & 0x3F);
     default:
-      return ((unsigned char)d[0] & 0x07) << 18 | ((unsigned char)d[1] & 0x3F) << 12 |
-             ((unsigned char)d[2] & 0x3F) << 6 | ((unsigned char)d[3] & 0x3F);
+      return ((uint32_t)(unsigned char)d[0] & 0x07u) << 18 | ((uint32_t)(unsigned char)d[1] & 0x3Fu) << 12 |
+             ((uint32_t)(unsigned char)d[2] & 0x3Fu) << 6 | ((uint32_t)(unsigned char)d[3] & 0x3Fu);
   }
 }
 
@@ -1189,7 +1230,7 @@ TsString *ts_str_replace(TsString *s, TsString *from, TsString *to, int32_t all)
 double ts_str_char_code_at(TsString *s, double i) {
   ts_str_flatten(s);
   int64_t k = (int64_t)trunc(i);
-  if (k < 0 || k >= s->u16len) return NAN;
+  if (k < 0 || k >= s->u16len) return TS_NAN;
   if (s->u16len == s->len) return (double)(unsigned char)s->data[k];
   const char *d = s->data;
   int64_t u = 0;
@@ -1200,14 +1241,14 @@ double ts_str_char_code_at(TsString *s, double i) {
       uint32_t cp = 0;
       switch (adv) {
         case 1: cp = (unsigned char)d[b]; break;
-        case 2: cp = ((unsigned char)d[b] & 0x1F) << 6 | ((unsigned char)d[b + 1] & 0x3F); break;
+        case 2: cp = ((uint32_t)(unsigned char)d[b] & 0x1Fu) << 6 | ((uint32_t)(unsigned char)d[b + 1] & 0x3Fu); break;
         case 3:
-          cp = ((unsigned char)d[b] & 0x0F) << 12 | ((unsigned char)d[b + 1] & 0x3F) << 6 |
+          cp = ((uint32_t)(unsigned char)d[b] & 0x0Fu) << 12 | ((uint32_t)(unsigned char)d[b + 1] & 0x3Fu) << 6 |
                ((unsigned char)d[b + 2] & 0x3F);
           break;
         default:
-          cp = ((unsigned char)d[b] & 0x07) << 18 | ((unsigned char)d[b + 1] & 0x3F) << 12 |
-               ((unsigned char)d[b + 2] & 0x3F) << 6 | ((unsigned char)d[b + 3] & 0x3F);
+          cp = ((uint32_t)(unsigned char)d[b] & 0x07u) << 18 | ((uint32_t)(unsigned char)d[b + 1] & 0x3Fu) << 12 |
+               ((uint32_t)(unsigned char)d[b + 2] & 0x3Fu) << 6 | ((uint32_t)(unsigned char)d[b + 3] & 0x3Fu);
           break;
       }
       if (units == 2) {
@@ -1219,7 +1260,7 @@ double ts_str_char_code_at(TsString *s, double i) {
     u += units;
     b += adv;
   }
-  return NAN;
+  return TS_NAN;
 }
 
 TsString *ts_str_char_at(TsString *s, double i) {
@@ -1249,9 +1290,9 @@ double ts_str_to_num(TsString *s) {
   while (*d && is_ws((unsigned char)*d)) d++;
   if (!*d) return 0;
   double v = strtod(d, &end);
-  if (end == d) return NAN;
+  if (end == d) return TS_NAN;
   while (*end && is_ws((unsigned char)*end)) end++;
-  return *end ? NAN : v;
+  return *end ? TS_NAN : v;
 }
 
 /// `parseInt` per ECMAScript: leading whitespace, optional sign, `0x` only
@@ -1274,7 +1315,7 @@ double ts_parse_int(TsString *s, double radix) {
       base = 10;
     }
   }
-  if (base < 2 || base > 36) return NAN;
+  if (base < 2 || base > 36) return TS_NAN;
   double acc = 0;
   int any = 0;
   for (; *d; d++) {
@@ -1288,14 +1329,14 @@ double ts_parse_int(TsString *s, double radix) {
     acc = acc * base + digit;
     any = 1;
   }
-  return any ? sign * acc : NAN;
+  return any ? sign * acc : TS_NAN;
 }
 
 double ts_parse_float(TsString *s) {
   const char *d = cstr(s);
   char *end = NULL;
   double v = strtod(d, &end);
-  return end == d ? NAN : v;
+  return end == d ? TS_NAN : v;
 }
 
 // -------------------------------------------------------- array methods
@@ -1308,10 +1349,18 @@ TsString *ts_str_new_lit(const char *lit);
 
 static TsString *elem_to_str(const char *p, int32_t kind) {
   switch (kind) {
-    case K_F64: return ts_num_to_str(*(const double *)p);
-    case K_STR: return *(TsString *const *)p;
+    case K_F64: {
+      double v;
+      memcpy(&v, p, sizeof v);
+      return ts_num_to_str(v);
+    }
+    case K_STR: return ts_load_ptr(p);
     case K_BOOL: return ts_bool_to_str(*(const int8_t *)p);
-    case K_I64: return ts_int_to_str(*(const int64_t *)p);
+    case K_I64: {
+      int64_t v;
+      memcpy(&v, p, sizeof v);
+      return ts_int_to_str(v);
+    }
     default: return ts_str_new_lit("[object]");
   }
 }
@@ -1896,7 +1945,7 @@ TsString *ts_path_join(TsArray *parts) {
   char buf[4096];
   size_t n = 0;
   for (int64_t i = 0; i < parts->len; i++) {
-    TsString *p = *(TsString **)(parts->data + i * 8);
+    TsString *p = ts_load_ptr(parts->data + i * 8);
     if (p->len == 0) continue;
     const char *d = ts_str_flatten(p);
     int64_t len = p->len;
@@ -2170,7 +2219,7 @@ TsPromise *ts_timer(double ms) {
 TsPromise *ts_promise_all(TsArray *ps) {
   TsArray *out = ts_array_new(8, ps->len, NULL);
   for (int64_t i = 0; i < ps->len; i++) {
-    TsPromise *p = *(TsPromise **)(ps->data + i * 8);
+    TsPromise *p = ts_load_ptr(ps->data + i * 8);
     uint64_t v = ts_await(p);
     memcpy(out->data + i * 8, &v, 8);
   }

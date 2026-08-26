@@ -205,8 +205,15 @@ fn main() {
     let runtime = locate_runtime();
     let mut cc = Command::new(clang());
     cc.arg(&opt)
+        // The runtime is compiled with the C standard pinned and every warning
+        // that has ever caught something here turned on. Without `-std` it was
+        // whatever the toolchain happened to default to, so a compiler upgrade
+        // could change the language under it.
+        .arg("-std=c23")
+        .args(C_WARNINGS)
         .arg("-Wno-override-module")
         .arg("-fno-math-errno")
+        // Removed with `ucontext`, which is what this is hiding.
         .arg("-Wno-deprecated-declarations");
     if stats {
         cc.arg("-DTS_STATS");
@@ -278,6 +285,23 @@ fn dump_repr(a: &infer::Analysis, graph: &loader::Graph<'_>) {
     }
     eprintln!("  bounds checks removed: {}", a.unchecked.len());
 }
+
+/// What the runtime is held to. `-Wcast-align` and `-Wcast-qual` are the two
+/// that matter most: the count living in the eight bytes before a pointer is
+/// the load-bearing pun in the whole layout, and both of them watch it.
+const C_WARNINGS: &[&str] = &[
+    "-Wall",
+    "-Wextra",
+    "-Wpedantic",
+    "-Wcast-align",
+    "-Wcast-qual",
+    "-Wdouble-promotion",
+    "-Wsign-conversion",
+    "-Wshadow",
+    "-Wstrict-prototypes",
+    "-Wvla",
+    "-Wformat=2",
+];
 
 fn clang() -> String {
     std::env::var("TSLLVM_CLANG").unwrap_or_else(|_| "clang".into())
