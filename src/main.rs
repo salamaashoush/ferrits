@@ -39,6 +39,9 @@ const C_WARNINGS: &[&str] = &[
     "-Wstrict-prototypes",
     "-Wvla",
     "-Wformat=2",
+    // Nothing in the runtime may warn. The suppression that used to sit here
+    // was hiding `ucontext`, which is now a hand-written switch.
+    "-Werror",
 ];
 
 fn main() {
@@ -230,9 +233,7 @@ fn main() {
         .arg("-std=c23")
         .args(C_WARNINGS)
         .arg("-Wno-override-module")
-        .arg("-fno-math-errno")
-        // Removed with `ucontext`, which is what this is hiding.
-        .arg("-Wno-deprecated-declarations");
+        .arg("-fno-math-errno");
     if stats {
         cc.arg("-DTS_STATS");
     }
@@ -311,7 +312,7 @@ fn dump_repr(a: &infer::Analysis, graph: &loader::Graph<'_>) {
 fn abi_check() {
     let runtime = locate_runtime();
     let out = Command::new(clang())
-        .args(["-std=c23", "-S", "-emit-llvm", "-O0", "-Wno-deprecated-declarations", "-o", "-"])
+        .args(["-std=c23", "-S", "-emit-llvm", "-O0", "-o", "-"])
         .arg(&runtime)
         .output();
     let out = match out {

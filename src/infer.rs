@@ -402,6 +402,34 @@ struct LoopFact {
     nonneg: bool,
 }
 
+/// What a loop body does to the names a loop fact depends on.
+#[derive(Default)]
+struct Effects {
+    assigned: HashSet<SymbolId>,
+    /// Arrays whose length the body may change.
+    resized: HashSet<SymbolId>,
+    /// The induction variable and the array whose length bounds it, for the
+    /// fact currently under test. A store through that exact pair is the one
+    /// store that cannot resize.
+    exempt: Option<(SymbolId, SymbolId)>,
+}
+
+impl Effects {
+    fn bounded_store(
+        &self,
+        inf: &Infer<'_>,
+        target: SymbolId,
+        index: &Expression<'_>,
+    ) -> bool {
+        let Some((iv, arr)) = self.exempt else { return false };
+        if target != arr {
+            return false;
+        }
+        let Expression::Identifier(id) = index else { return false };
+        inf.sym_of(id) == Some(iv)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Options {
     pub strict_f64: bool,
@@ -5625,110 +5653,105 @@ impl<'a> Infer<'a> {
         }
 
         // The body must not move the induction variable or resize the array.
-        let mut disturbed = HashSet::new();
-        let mut resized = HashSet::new();
-        self.collect_effects(&s.body, &mut disturbed, &mut resized);
-        if disturbed.contains(&iv) || disturbed.contains(&arr) || resized.contains(&arr) {
+        let mut eff = Effects { exempt: Some((iv, arr)), ..Effects::default() };
+        self.collect_effects(&s.body, &mut eff);
+        if eff.assigned.contains(&iv) || eff.assigned.contains(&arr) || eff.resized.contains(&arr) {
             return None;
         }
         Some(LoopFact { iv, bound_array: Some(arr), nonneg: true })
     }
 
-    fn collect_effects(
-        &self,
-        s: &'a Statement<'a>,
-        assigned: &mut HashSet<SymbolId>,
-        resized: &mut HashSet<SymbolId>,
-    ) {
+    fn collect_effects(&self, s: &'a Statement<'a>, eff: &mut Effects) {
         match s {
-            Statement::ExpressionStatement(e) => self.effects_expr(&e.expression, assigned, resized),
+            Statement::ExpressionStatement(e) => self.effects_expr(&e.expression, eff),
             Statement::BlockStatement(b) => {
                 for x in &b.body {
-                    self.collect_effects(x, assigned, resized);
+                    self.collect_effects(x, eff);
                 }
             }
             Statement::IfStatement(i) => {
-                self.effects_expr(&i.test, assigned, resized);
-                self.collect_effects(&i.consequent, assigned, resized);
+                self.effects_expr(&i.test, eff);
+                self.collect_effects(&i.consequent, eff);
                 if let Some(a) = &i.alternate {
-                    self.collect_effects(a, assigned, resized);
+                    self.collect_effects(a, eff);
                 }
             }
             Statement::WhileStatement(w) => {
-                self.effects_expr(&w.test, assigned, resized);
-                self.collect_effects(&w.body, assigned, resized);
+                self.effects_expr(&w.test, eff);
+                self.collect_effects(&w.body, eff);
             }
             Statement::ForStatement(f) => {
                 if let Some(ForStatementInit::VariableDeclaration(d)) = &f.init {
                     for x in &d.declarations {
                         if let Some(i) = &x.init {
-                            self.effects_expr(i, assigned, resized);
+                            self.effects_expr(i, eff);
                         }
                     }
                 }
                 if let Some(t) = &f.test {
-                    self.effects_expr(t, assigned, resized);
+                    self.effects_expr(t, eff);
                 }
                 if let Some(u) = &f.update {
-                    self.effects_expr(u, assigned, resized);
+                    self.effects_expr(u, eff);
                 }
-                self.collect_effects(&f.body, assigned, resized);
+                self.collect_effects(&f.body, eff);
             }
             Statement::ForOfStatement(f) => {
-                self.effects_expr(&f.right, assigned, resized);
-                self.collect_effects(&f.body, assigned, resized);
+                self.effects_expr(&f.right, eff);
+                self.collect_effects(&f.body, eff);
             }
             Statement::ForInStatement(f) => {
-                self.effects_expr(&f.right, assigned, resized);
-                self.collect_effects(&f.body, assigned, resized);
+                self.effects_expr(&f.right, eff);
+                self.collect_effects(&f.body, eff);
             }
             Statement::VariableDeclaration(d) => {
                 for x in &d.declarations {
                     if let Some(i) = &x.init {
-                        self.effects_expr(i, assigned, resized);
+                        self.effects_expr(i, eff);
                     }
                 }
             }
             Statement::ReturnStatement(r) => {
                 if let Some(e) = &r.argument {
-                    self.effects_expr(e, assigned, resized);
+                    self.effects_expr(e, eff);
                 }
             }
             _ => {}
         }
     }
 
-    fn effects_expr(
-        &self,
-        e: &'a Expression<'a>,
-        assigned: &mut HashSet<SymbolId>,
-        resized: &mut HashSet<SymbolId>,
-    ) {
+    fn effects_expr(&self, e: &'a Expression<'a>, eff: &mut Effects) {
         match e {
             Expression::AssignmentExpression(a) => {
                 match &a.left {
                     AssignmentTarget::AssignmentTargetIdentifier(id) => {
                         if let Some(s) = self.sym_of(id) {
-                            assigned.insert(s);
+                            eff.assigned.insert(s);
                         }
                     }
                     AssignmentTarget::ComputedMemberExpression(m) => {
                         // A store can extend the array, which changes `length`.
+                        // The one that cannot is the store the fact under test
+                        // already bounds: `a[i] = v` inside `i < a.length` is
+                        // in range whenever the fact holds, so it leaves the
+                        // length alone and the fact holds on the next turn too.
                         if let Expression::Identifier(id) = &m.object {
                             if let Some(s) = self.sym_of(id) {
-                                resized.insert(s);
+                                if !eff.bounded_store(self, s, &m.expression) {
+                                    eff.resized.insert(s);
+                                }
                             }
                         }
-                        self.effects_expr(&m.expression, assigned, resized);
+                        self.effects_expr(&m.expression, eff);
                     }
                     _ => {}
                 }
-                self.effects_expr(&a.right, assigned, resized);
+                self.effects_expr(&a.right, eff);
             }
             Expression::UpdateExpression(u) => {
                 if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument {
                     if let Some(s) = self.sym_of(id) {
-                        assigned.insert(s);
+                        eff.assigned.insert(s);
                     }
                 }
             }
@@ -5738,51 +5761,51 @@ impl<'a> Infer<'a> {
                     if p == "push" || p == "pop" {
                         if let Expression::Identifier(id) = &m.object {
                             if let Some(s) = self.sym_of(id) {
-                                resized.insert(s);
+                                eff.resized.insert(s);
                             }
                         }
                     }
-                    self.effects_expr(&m.object, assigned, resized);
+                    self.effects_expr(&m.object, eff);
                 }
                 for arg in &c.arguments {
                     if let Some(x) = arg.as_expression() {
-                        self.effects_expr(x, assigned, resized);
+                        self.effects_expr(x, eff);
                     }
                 }
             }
             Expression::BinaryExpression(b) => {
-                self.effects_expr(&b.left, assigned, resized);
-                self.effects_expr(&b.right, assigned, resized);
+                self.effects_expr(&b.left, eff);
+                self.effects_expr(&b.right, eff);
             }
             Expression::LogicalExpression(b) => {
-                self.effects_expr(&b.left, assigned, resized);
-                self.effects_expr(&b.right, assigned, resized);
+                self.effects_expr(&b.left, eff);
+                self.effects_expr(&b.right, eff);
             }
             Expression::ConditionalExpression(c) => {
-                self.effects_expr(&c.test, assigned, resized);
-                self.effects_expr(&c.consequent, assigned, resized);
-                self.effects_expr(&c.alternate, assigned, resized);
+                self.effects_expr(&c.test, eff);
+                self.effects_expr(&c.consequent, eff);
+                self.effects_expr(&c.alternate, eff);
             }
-            Expression::UnaryExpression(u) => self.effects_expr(&u.argument, assigned, resized),
+            Expression::UnaryExpression(u) => self.effects_expr(&u.argument, eff),
             Expression::ParenthesizedExpression(p) => {
-                self.effects_expr(&p.expression, assigned, resized)
+                self.effects_expr(&p.expression, eff)
             }
             Expression::ComputedMemberExpression(m) => {
-                self.effects_expr(&m.object, assigned, resized);
-                self.effects_expr(&m.expression, assigned, resized);
+                self.effects_expr(&m.object, eff);
+                self.effects_expr(&m.expression, eff);
             }
             Expression::StaticMemberExpression(m) => {
-                self.effects_expr(&m.object, assigned, resized)
+                self.effects_expr(&m.object, eff)
             }
             Expression::TemplateLiteral(t) => {
                 for x in &t.expressions {
-                    self.effects_expr(x, assigned, resized);
+                    self.effects_expr(x, eff);
                 }
             }
             Expression::NewExpression(n) => {
                 for arg in &n.arguments {
                     if let Some(x) = arg.as_expression() {
-                        self.effects_expr(x, assigned, resized);
+                        self.effects_expr(x, eff);
                     }
                 }
             }

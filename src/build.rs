@@ -6927,7 +6927,14 @@ impl<'a> Builder<'a> {
                         let e = (**elem).clone();
                         let repr = self.elem_r(&e);
                         let idx = self.to_int(idx);
-                        self.ensure_capacity(o.clone(), idx.clone());
+                        // A store past the end grows the array, and growing it
+                        // moves the payload, so the call has to stay inside the
+                        // loop and every element pointer has to be reloaded
+                        // after it. Where `infer.rs` already proved the index
+                        // inside the array there is nothing to grow.
+                        if !self.a.unchecked.contains(&t.node_id()) {
+                            self.ensure_capacity(o.clone(), idx.clone());
+                        }
                         Ok((
                             Place::Index { base: base_local, index: Box::new(idx) },
                             e,

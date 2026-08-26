@@ -1,6 +1,19 @@
 // `_XOPEN_SOURCE` must precede every system header: on macOS it selects
-// which `ucontext_t` layout the declarations use.
+// which `ucontext_t` layout the declarations use, which the fallback below
+// still needs on an architecture the hand-written switch does not cover.
 #define _XOPEN_SOURCE 700
+
+// A coroutine switch, by hand, on the two architectures this targets.
+//
+// `swapcontext` is deprecated on macOS and saves and restores the signal mask
+// on every switch, which is a `sigprocmask` syscall per `await`. Nothing here
+// runs in a signal handler, so the mask never needs saving. What does need
+// saving is the callee-saved registers, the stack pointer, and where to
+// resume; everything else is caller-saved and the compiler has already spilled
+// it across the call.
+#if defined(__aarch64__) || defined(__x86_64__)
+#define TS_CTX_ASM 1
+#endif
 // Minimal runtime for the tsllvm subset: strings, arrays, console.log.
 // Nothing here is freed. A real implementation needs a GC; see README.
 #include <math.h>
@@ -10,7 +23,9 @@
 #include <string.h>
 #include <time.h>
 #include <setjmp.h>
+#ifndef TS_CTX_ASM
 #include <ucontext.h>
+#endif
 #include <ctype.h>
 #include <locale.h>
 #include <wchar.h>
@@ -2021,8 +2036,110 @@ typedef struct TsPromise {
   int32_t nwaiters, wcap;
 } TsPromise;
 
+#ifdef TS_CTX_ASM
+// One word: the callee-saved registers and the resume address live on the
+// fiber's own stack, exactly as the switch below pushes them.
+typedef struct TsCtx {
+  void *sp;
+} TsCtx;
+
+// `save` takes the stack pointer of the fibre being left; `load` is the one
+// being entered. Declared here and defined in assembly below.
+void ts_ctx_switch(void **save, void *load);
+
+__asm__(
+    ".text\n"
+    ".p2align 4\n"
+#if defined(__APPLE__)
+    // `private_extern` keeps it out of the dynamic symbol table: nothing
+    // outside this file may call it, and the ABI check would flag it if it
+    // could see it.
+    ".globl _ts_ctx_switch\n"
+    ".private_extern _ts_ctx_switch\n"
+    "_ts_ctx_switch:\n"
+#else
+    ".globl ts_ctx_switch\n"
+    ".hidden ts_ctx_switch\n"
+    ".type ts_ctx_switch,@function\n"
+    "ts_ctx_switch:\n"
+#endif
+#if defined(__aarch64__)
+    // x19 through x28, the frame pointer, the link register and the low half
+    // of v8 through v15: everything AAPCS64 says a callee must preserve.
+    "  stp x29, x30, [sp, #-160]!\n"
+    "  stp x19, x20, [sp, #16]\n"
+    "  stp x21, x22, [sp, #32]\n"
+    "  stp x23, x24, [sp, #48]\n"
+    "  stp x25, x26, [sp, #64]\n"
+    "  stp x27, x28, [sp, #80]\n"
+    "  stp d8,  d9,  [sp, #96]\n"
+    "  stp d10, d11, [sp, #112]\n"
+    "  stp d12, d13, [sp, #128]\n"
+    "  stp d14, d15, [sp, #144]\n"
+    "  mov x2, sp\n"
+    "  str x2, [x0]\n"
+    "  mov sp, x1\n"
+    "  ldp x19, x20, [sp, #16]\n"
+    "  ldp x21, x22, [sp, #32]\n"
+    "  ldp x23, x24, [sp, #48]\n"
+    "  ldp x25, x26, [sp, #64]\n"
+    "  ldp x27, x28, [sp, #80]\n"
+    "  ldp d8,  d9,  [sp, #96]\n"
+    "  ldp d10, d11, [sp, #112]\n"
+    "  ldp d12, d13, [sp, #128]\n"
+    "  ldp d14, d15, [sp, #144]\n"
+    "  ldp x29, x30, [sp], #160\n"
+    "  ret\n"
+#else
+    // System V leaves every xmm register caller-saved, so six general purpose
+    // registers and the return address `call` already pushed are the whole of
+    // it.
+    "  pushq %rbp\n"
+    "  pushq %rbx\n"
+    "  pushq %r12\n"
+    "  pushq %r13\n"
+    "  pushq %r14\n"
+    "  pushq %r15\n"
+    "  movq %rsp, (%rdi)\n"
+    "  movq %rsi, %rsp\n"
+    "  popq %r15\n"
+    "  popq %r14\n"
+    "  popq %r13\n"
+    "  popq %r12\n"
+    "  popq %rbx\n"
+    "  popq %rbp\n"
+    "  ret\n"
+#endif
+);
+
+// Lays out a stack so that the first switch into it lands in `entry`, with the
+// alignment the architecture's calling convention promises a function on
+// entry.
+static void ts_ctx_make(TsCtx *c, char *stack, size_t size, void (*entry)(void)) {
+  uintptr_t top = ((uintptr_t)stack + size) & ~(uintptr_t)15;
+#if defined(__aarch64__)
+  // The epilogue's `ldp x29, x30, [sp], #160` takes the resume address from
+  // the second slot and `ret` branches to it, leaving sp at `top`.
+  uintptr_t sp = top - 160;
+  memset((void *)sp, 0, 160);
+  memcpy((void *)(sp + 8), &entry, sizeof entry);
+#else
+  // `ret` must leave `entry` seeing what a `call` would have left: the stack
+  // sixteen-byte aligned once its own return address is accounted for. That
+  // puts the address itself on a sixteen-byte boundary.
+  uintptr_t ret_slot = top - 16;
+  uintptr_t sp = ret_slot - 48;
+  memset((void *)sp, 0, 48);
+  memcpy((void *)ret_slot, &entry, sizeof entry);
+#endif
+  c->sp = (void *)sp;
+}
+#else
+typedef ucontext_t TsCtx;
+#endif
+
 struct TsTask {
-  ucontext_t ctx;
+  TsCtx ctx;
   char *stack;
   void (*entry)(void *);
   void *arg;
@@ -2032,7 +2149,18 @@ struct TsTask {
   TsTask *next;
 };
 
-static ucontext_t sched_ctx;
+static TsCtx sched_ctx;
+
+// Leaving `from` for `to`. The hand-written switch takes the saved stack
+// pointer by reference and the one to enter by value; `swapcontext` takes both
+// by reference. One helper so no call site has to know which is in use.
+static inline void ts_switch(TsCtx *from, TsCtx *to) {
+#ifdef TS_CTX_ASM
+  ts_ctx_switch(&from->sp, to->sp);
+#else
+  swapcontext(from, to);
+#endif
+}
 static TsTask *cur_task = NULL;
 static TsTask *ready_head = NULL, *ready_tail = NULL;
 static char *stack_pool[32];
@@ -2096,7 +2224,9 @@ static void task_trampoline(void) {
     ts_promise_reject(t->promise, ts_current_exc());
   }
   t->done = 1;
-  swapcontext(&t->ctx, &sched_ctx);
+  ts_switch(&t->ctx, &sched_ctx);
+  // A finished task is never resumed, so nothing comes back here.
+  trap("a finished task was resumed");
 }
 
 TsPromise *ts_spawn(void (*entry)(void *), void *arg) {
@@ -2109,11 +2239,15 @@ TsPromise *ts_spawn(void (*entry)(void *), void *arg) {
   t->entry = entry;
   t->arg = arg;
   t->promise = ts_promise_new();
+#ifdef TS_CTX_ASM
+  ts_ctx_make(&t->ctx, t->stack, TS_STACK_SIZE, task_trampoline);
+#else
   getcontext(&t->ctx);
   t->ctx.uc_stack.ss_sp = t->stack;
   t->ctx.uc_stack.ss_size = TS_STACK_SIZE;
   t->ctx.uc_link = &sched_ctx;
   makecontext(&t->ctx, task_trampoline, 0);
+#endif
   live_tasks++;
   ready_push(t);
   return t->promise;
@@ -2132,7 +2266,7 @@ static void resume(TsTask *t) {
   void *saved = ts_handlers_get();
   cur_task = t;
   ts_handlers_set(t->handlers);
-  swapcontext(&sched_ctx, &t->ctx);
+  ts_switch(&sched_ctx, &t->ctx);
   t->handlers = ts_handlers_get();
   cur_task = prev;
   ts_handlers_set(saved);
@@ -2163,7 +2297,7 @@ uint64_t ts_await(TsPromise *p) {
     while (!p->state) {
       wait_on(p, cur_task);
       cur_task->handlers = ts_handlers_get();
-      swapcontext(&cur_task->ctx, &sched_ctx);
+      ts_switch(&cur_task->ctx, &sched_ctx);
     }
   }
   if (p->state == 2) ts_throw(p->error);
