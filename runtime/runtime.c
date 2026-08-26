@@ -39,7 +39,27 @@
 // that made the mistake rather than several seconds later. Strings predate
 // this and use `kind` for their representation instead, so their tags start
 // below anything here.
-enum { TS_OBJ_ARRAY = 0x41, TS_OBJ_ITER = 0x49, TS_OBJ_MAP = 0x4D };
+enum {
+  TS_OBJ_ARRAY = 0x41,
+  TS_OBJ_ITER = 0x49,
+  TS_OBJ_MAP = 0x4D,
+  TS_OBJ_PLAIN = 0x4F,
+};
+
+// A value the compiler lays out carries its count in the eight bytes *before*
+// the pointer rather than as field zero.
+//
+// Two things make that worth the unusual shape. Every field index, struct size
+// and `getelementptr` in the emitter stays exactly as it was, so adding counts
+// to classes and objects changes no offsets. And an object the escape analysis
+// put on the stack can carry one too: the `alloca` reserves the same eight
+// bytes, zero-initialised, and a count of zero already means persistent, so
+// releasing a stack object does nothing rather than freeing the frame.
+#define TS_HDR 8
+typedef struct TsHeader {
+  int32_t rc;
+  int32_t kind;
+} TsHeader;
 
 // Which of a TsString's pointer fields are live. A view borrows another
 // string's buffer instead of copying it, which is what makes split() cheap,
@@ -302,9 +322,44 @@ void ts_str_dup(TsString *s);
 typedef struct TsIter TsIter;
 
 void *ts_alloc(int64_t size) {
-  void *p = bump_k((size_t)size, TS_K_OBJECT);
-  memset(p, 0, (size_t)size);
-  return p;
+  char *raw = bump_k((size_t)size + TS_HDR, TS_K_OBJECT);
+  memset(raw, 0, (size_t)size + TS_HDR);
+  TsHeader *h = (TsHeader *)raw;
+  h->rc = 1;
+  h->kind = TS_OBJ_PLAIN;
+  return raw + TS_HDR;
+}
+
+void ts_obj_dup(void *p) {
+  if (!p) return;
+  TsHeader *h = (TsHeader *)((char *)p - TS_HDR);
+  if (h->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (h->rc < 0) rc_fail("dup of an object whose count is already negative", p);
+  if (h->kind != TS_OBJ_PLAIN)
+    rc_fail("dup of an object with a corrupt kind, probably already freed", p);
+#endif
+  h->rc++;
+}
+
+/// Drops one reference and answers whether that was the last one. The fields a
+/// layout has to release before it goes back are emitted by the compiler,
+/// which knows them; only the count lives here.
+int32_t ts_obj_release(void *p) {
+  if (!p) return 0;
+  TsHeader *h = (TsHeader *)((char *)p - TS_HDR);
+  if (h->rc == TS_RC_PERSISTENT) return 0;
+#ifdef TS_RC_CHECK
+  if (h->rc < 0) rc_fail("drop of an object whose count is already negative", p);
+  if (h->kind != TS_OBJ_PLAIN)
+    rc_fail("drop of an object with a corrupt kind, probably already freed", p);
+#endif
+  return --h->rc == 0;
+}
+
+void ts_free(void *p, int64_t size) {
+  if (!p) return;
+  bump_free((char *)p - TS_HDR, (size_t)size + TS_HDR);
 }
 
 // ---------------------------------------------------------------- strings

@@ -2169,7 +2169,8 @@ impl<'a> Builder<'a> {
         if !derived {
             return None;
         }
-        ci.vslots.iter().position(|s| s == prop).map(|i| i as u32)
+        // Slot zero is the class's release, so declared methods start at one.
+        ci.vslots.iter().position(|s| s == prop).map(|i| i as u32 + 1)
     }
 
     fn call_with(&mut self, func: Callee, args: Vec<Operand>, ty: Ty, repr: Repr) -> RValue {
@@ -4753,16 +4754,16 @@ impl<'a> Builder<'a> {
                 index: i as u32,
                 owner: FieldOwner::Env(env_shape),
             });
-            let rv = if boxed {
+            // Every captured slot is held in the widest form, so a number
+            // arrives as a double and narrows here. Anything else is already
+            // what the body wants: reading it into a number first put a
+            // pointer in a slot holding a double.
+            let rv = if boxed || !ty.is_num() {
                 read
             } else {
                 let v = self.into_temp(read, Ty::Num, Repr::F64);
                 let (c, _, _) = self.convert(RValue::Use(v), Ty::Num, Repr::F64, &ty, repr);
-                if ty.is_num() { c } else { RValue::Load(Place::Field {
-                    base: env,
-                    index: i as u32,
-                    owner: FieldOwner::Env(env_shape),
-                }) }
+                c
             };
             self.emit(StmtKind::Assign(Place::Local(l), rv));
             self.vars.insert(*sym, l);
@@ -5510,11 +5511,9 @@ fn node_id_of_cond(c: &ConditionalExpression<'_>) -> NodeId {
 }
 
 /// The element operations an array of this type walks its payload with, as the
-/// third argument to `ts_array_new`. Absent where the elements are not counted,
-/// which is also where nothing retained them.
+/// third argument to `ts_array_new`. The emitter resolves it to a constant, or
+/// to null where the elements are not counted, which is also where nothing
+/// retained them.
 fn elem_ops_operand(elem: &Ty) -> Operand {
-    match crate::rc::elem_ops(elem) {
-        Some(name) => Operand::Const(Const::Global(name)),
-        None => Operand::Const(Const::Undef),
-    }
+    Operand::Const(Const::ElemOps(elem.clone()))
 }

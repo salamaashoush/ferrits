@@ -50,6 +50,11 @@ for f in examples/*.ts examples/conformance/*.ts examples/cli/*.ts examples/asyn
   if [ $ma -eq 124 ] || [ $mb -eq 124 ]; then
     echo "FAIL  $b: timed out after ${TIMEOUT_S}s"; fail=1; bad=$((bad+1)); continue
   fi
+  # A crash in both builds agrees with itself, so the comparison alone would
+  # pass it. Anything above 128 is a signal.
+  if [ $ma -ge 128 ] || [ $mb -ge 128 ]; then
+    echo "FAIL  $b: died with signal $((ma > mb ? ma : mb)) - 128"; fail=1; bad=$((bad+1)); continue
+  fi
   # A benchmark prints its own elapsed milliseconds on the first line, which
   # differs between any two runs. verify.sh drops it for the same reason.
   case "$f" in

@@ -82,7 +82,16 @@ impl Body {
 
     pub fn new_local(&mut self, ty: Ty, repr: Repr, name: Option<String>) -> LocalId {
         let id = self.locals.len() as LocalId;
-        self.locals.push(LocalDecl { ty, repr, name, boxed: false, is_temp: false, borrows: None });
+        self.locals.push(LocalDecl {
+            ty,
+            repr,
+            name,
+            boxed: false,
+            is_temp: false,
+            borrows: None,
+            on_stack: false,
+            borrowed: false,
+        });
         id
     }
 
@@ -98,6 +107,8 @@ impl Body {
             boxed: false,
             is_temp: true,
             borrows: None,
+            on_stack: false,
+            borrowed: false,
         });
         id
     }
@@ -196,6 +207,15 @@ pub struct LocalDecl {
     /// lands between the helper that returned the pointer and the load that
     /// follows it.
     pub borrows: Option<LocalId>,
+    /// Every value this local ever holds is an object the escape analysis kept
+    /// in the frame. Its count is then pointless: nothing outlives the frame,
+    /// so the count can only ever go from one to zero. The fields it holds
+    /// still have to be let go where the local dies.
+    pub on_stack: bool,
+    /// A parameter this function only reads. The caller holds a reference for
+    /// the whole call, so the callee needs none of its own: no increment on
+    /// entry and no release at the last read.
+    pub borrowed: bool,
 }
 
 #[derive(Debug)]
@@ -320,9 +340,12 @@ pub enum Const {
     /// A function referenced as a value, which becomes a closure with no
     /// captures.
     FnRef(String),
-    /// A named constant in the runtime, referenced by address. The element
-    /// operations an array walks its payload with are the only ones so far.
+    /// A named constant in the runtime, referenced by address.
     Global(&'static str),
+    /// The pair of counting operations for this type, as an array's payload
+    /// walker. The emitter resolves it, because for a class or an object the
+    /// release is a function it emits itself.
+    ElemOps(Ty),
 }
 
 #[derive(Debug, Clone)]
@@ -582,6 +605,7 @@ impl std::fmt::Display for Const {
             Const::Undef => write!(f, "undefined"),
             Const::FnRef(n) => write!(f, "fn {n}"),
             Const::Global(n) => write!(f, "@{n}"),
+            Const::ElemOps(t) => write!(f, "@eops({t})"),
         }
     }
 }

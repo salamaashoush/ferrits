@@ -39,13 +39,23 @@ use crate::ty::Ty;
 /// type, so that widening this predicate is the only change needed as the
 /// runtime grows headers for the rest.
 pub fn runtime_counts(ty: &Ty) -> bool {
-    matches!(ty.inner(), Ty::Str | Ty::Array(_) | Ty::Iter(_) | Ty::Map(..) | Ty::Set(_))
+    matches!(
+        ty.inner(),
+        Ty::Str
+            | Ty::Array(_)
+            | Ty::Iter(_)
+            | Ty::Map(..)
+            | Ty::Set(_)
+            | Ty::Class(_)
+            | Ty::Shape(_)
+            | Ty::Tuple(_)
+    )
 }
 
-/// The pair of counting operations for a type, as the emitter names them.
+/// The pair of counting operations for a type the runtime names on its own.
 ///
-/// `None` is not a fallback: a value whose type the runtime does not count
-/// never reaches a `Dup` or a `Drop`, because `counted` filtered it out.
+/// A class, a structural object and a tuple are absent: their release is a
+/// function the emitter writes from the layout, so it names those itself.
 pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
     match ty.inner() {
         Ty::Str => Some(("ts_str_dup", "ts_str_drop")),
@@ -56,28 +66,12 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// The static constant an array walks its payload with, for an array whose
-/// elements are of this type.
-///
-/// This has to track `runtime_counts` exactly. An array that releases what a
-/// store never retained frees a value someone else still holds, and one that
-/// retains what it will not release leaks it.
-pub fn elem_ops(elem: &Ty) -> Option<&'static str> {
-    if !runtime_counts(elem) {
-        return None;
-    }
-    match elem.inner() {
-        Ty::Str => Some("ts_elem_str"),
-        Ty::Array(_) => Some("ts_elem_array"),
-        Ty::Iter(_) => Some("ts_elem_iter"),
-        Ty::Map(..) | Ty::Set(_) => Some("ts_elem_map"),
-        _ => None,
-    }
-}
-
 /// Locals whose values this pass is responsible for.
 fn counted(body: &Body, l: LocalId) -> bool {
     let d = &body.locals[l as usize];
+    if d.borrowed {
+        return false;
+    }
     // A boxed local holds a cell rather than the value, and the cell is not
     // counted yet, so neither is what it points at.
     !d.boxed && rc_managed(&d.ty) && runtime_counts(&d.ty)
@@ -369,6 +363,8 @@ pub struct Report {
 /// follows cancels those, which is where Perceus gets its speed. Correctness
 /// comes first so the cancellation has something to be checked against.
 pub fn insert(body: &mut Body) -> Report {
+    mark_frame_locals(body);
+    mark_borrowed_params(body);
     let mut report = Report { dups: 0, drops: 0, cancelled: 0 };
     if !(0..body.locals.len() as LocalId).any(|l| counted(body, l)) {
         return report;
@@ -396,6 +392,151 @@ pub fn insert(body: &mut Body) -> Report {
     insert_edge_drops(body, &live_out, &live_in, &mut report);
     seed_locals(body, &mut report);
     report
+}
+
+/// A parameter the function only reads.
+///
+/// The convention is that an argument is borrowed: the caller holds it for the
+/// whole call, and its own release lands where the call returns. So the callee
+/// needs no reference of its own unless it keeps the value somewhere that
+/// outlives the call, which means storing it into a container, building it into
+/// an aggregate, returning it, throwing it, or copying it into a local that
+/// might do any of those.
+///
+/// Every counted parameter was incremented on entry before this. On
+/// `09_method_calls`, ten million calls to a one-line method, that was 15 ms
+/// against 0.
+fn mark_borrowed_params(body: &mut Body) {
+    let params = body.params.clone();
+    if params.is_empty() {
+        return;
+    }
+    let mut retained: HashSet<LocalId> = HashSet::new();
+    let note = |o: &Operand, retained: &mut HashSet<LocalId>| {
+        if let Some(l) = o.local() {
+            retained.insert(l);
+        }
+    };
+
+    for b in &body.blocks {
+        for st in &b.stmts {
+            match &st.kind {
+                StmtKind::Assign(place, rv) => {
+                    // The base of a field or an index is inspected, not kept.
+                    // What is stored *into* one is.
+                    match rv {
+                        // A local copy could go anywhere, so it counts.
+                        RValue::Use(o) => note(o, &mut retained),
+                        RValue::Load(Place::Local(l)) => {
+                            retained.insert(*l);
+                        }
+                        RValue::New { args: xs, .. }
+                        | RValue::Array { items: xs, .. }
+                        | RValue::Object { fields: xs, .. }
+                        | RValue::Tuple { items: xs, .. }
+                        | RValue::Closure { env: xs, .. } => {
+                            for x in xs {
+                                note(x, &mut retained);
+                            }
+                        }
+                        RValue::NewCell(o) | RValue::Box(o) | RValue::ToBits(o) => {
+                            note(o, &mut retained)
+                        }
+                        _ => {}
+                    }
+                    let _ = place;
+                }
+                StmtKind::Eval(rv) => match rv {
+                    RValue::New { args: xs, .. }
+                    | RValue::Array { items: xs, .. }
+                    | RValue::Object { fields: xs, .. }
+                    | RValue::Tuple { items: xs, .. }
+                    | RValue::Closure { env: xs, .. } => {
+                        for x in xs {
+                            note(x, &mut retained);
+                        }
+                    }
+                    RValue::NewCell(o) | RValue::Box(o) | RValue::ToBits(o) => {
+                        note(o, &mut retained)
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        if let Term::Return(Some(o)) | Term::Throw(o) = &b.term {
+            note(o, &mut retained);
+        }
+    }
+
+    for p in params {
+        if !retained.contains(&p) {
+            body.locals[p as usize].borrowed = true;
+        }
+    }
+}
+
+/// A local every one of whose values the escape analysis kept in the frame.
+///
+/// Counting one is pure cost: nothing outlives the frame, so the count only
+/// ever goes from one to zero, and passing the slot's address to a helper is
+/// what stops LLVM promoting the object into registers. `09_method_calls` went
+/// from 0 ms to 16 ms on exactly that. What still has to happen where the local
+/// dies is releasing the fields it holds.
+fn mark_frame_locals(body: &mut Body) {
+    let n = body.locals.len();
+    // A local is frame-only until something proves otherwise, and one copy from
+    // a heap value is enough. The builder routes a `new` through a chain of
+    // temporaries before it reaches the named local, so this follows copies to
+    // a fixed point rather than looking only at the assignment that allocates.
+    let mut heap = vec![false; n];
+    let mut assigned = vec![false; n];
+    let mut copies: Vec<Vec<LocalId>> = vec![Vec::new(); n];
+
+    for &p in &body.params {
+        heap[p as usize] = true;
+    }
+    for b in &body.blocks {
+        for st in &b.stmts {
+            let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+            let i = *l as usize;
+            assigned[i] = true;
+            match rv {
+                RValue::New { on_stack: true, .. } => {}
+                RValue::Use(o) => match o.place() {
+                    Some(Place::Local(m)) => copies[i].push(*m),
+                    _ => heap[i] = true,
+                },
+                RValue::Load(Place::Local(m)) => copies[i].push(*m),
+                _ => heap[i] = true,
+            }
+        }
+        if let Term::Call { dest: Some(Place::Local(l)), .. }
+        | Term::Await { dest: Some(Place::Local(l)), .. } = &b.term
+        {
+            assigned[*l as usize] = true;
+            heap[*l as usize] = true;
+        }
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..n {
+            if heap[i] {
+                continue;
+            }
+            if copies[i].iter().any(|&m| heap[m as usize] || !assigned[m as usize]) {
+                heap[i] = true;
+                changed = true;
+            }
+        }
+    }
+    for i in 0..n {
+        if assigned[i] && !heap[i] && !body.locals[i].boxed {
+            body.locals[i].on_stack = true;
+        }
+    }
 }
 
 /// Returns the locals whose release has to land where this block's call
@@ -549,6 +690,9 @@ fn rewrite_block(
                 let ty = body.locals[w as usize].ty.clone();
                 let repr = body.repr_of(w);
                 let tmp = body.new_temp(ty, repr);
+                // The temporary stands in for the local, so it holds whatever
+                // the local holds: a frame object stays one.
+                body.locals[tmp as usize].on_stack = body.locals[w as usize].on_stack;
 
                 for s in after.into_iter().rev() {
                     out.push(s);

@@ -38,6 +38,16 @@ pub struct Emitter<'a> {
     /// Whether floating point arithmetic may be reassociated. Off by default,
     /// because `(a + b) + c` and `a + (b + c)` are different doubles.
     pub fast_math: bool,
+    /// Layouts whose release function has been asked for. The bodies are
+    /// written once every function is emitted, because writing one can ask for
+    /// another: a class holding an object holding a string.
+    drops: std::collections::BTreeMap<String, FieldOwner>,
+    /// Stack slots for objects the escape analysis kept out of the heap. They
+    /// belong in the entry block: an `alloca` inside a loop grows the stack
+    /// every turn, and a million-iteration loop overflows it.
+    frame_allocas: Vec<String>,
+    /// Element types whose `TsElemOps` constant has been asked for.
+    eops: std::collections::BTreeMap<String, Ty>,
     /// The LLVM type held in each module global.
     global_ll: std::collections::HashMap<String, &'static str>,
 }
@@ -66,6 +76,9 @@ impl<'a> Emitter<'a> {
             frames: Vec::new(),
             fn_thunks: BTreeSet::new(),
             fast_math: false,
+            drops: std::collections::BTreeMap::new(),
+            frame_allocas: Vec::new(),
+            eops: std::collections::BTreeMap::new(),
             global_ll: std::collections::HashMap::new(),
         }
     }
@@ -146,19 +159,22 @@ impl<'a> Emitter<'a> {
             fields.extend(c.fields.iter().map(|f| f.ty.ll_repr(f.repr)));
             let _ = writeln!(m, "%C.{} = type {{ {} }}", c.name, fields.join(", "));
         }
-        for name in &self.a.class_order {
-            let c = &self.a.classes[name];
-            if !c.polymorphic || c.vslots.is_empty() {
+        for name in self.a.class_order.clone() {
+            let c = self.a.classes[&name].clone();
+            if !c.polymorphic {
                 continue;
             }
-            let entries: Vec<String> = c
+            // Slot zero is the release. A base-typed pointer has to run the
+            // derived class's, or it releases the wrong fields and hands the
+            // allocator the wrong size.
+            let mut entries = vec![format!("ptr @{}", self.layout_drop(&FieldOwner::Class(c.name.clone())))];
+            entries.extend(c
                 .vslots
                 .iter()
                 .map(|slot| match c.methods.get(slot) {
                     Some(sig) => format!("ptr {}", sig.ll_name),
                     None => "ptr null".to_string(),
-                })
-                .collect();
+                }));
             let _ = writeln!(
                 m,
                 "@vt.{} = internal unnamed_addr constant [{} x ptr] [{}]",
@@ -192,6 +208,49 @@ impl<'a> Emitter<'a> {
             m.push_str(&text);
         }
 
+        // An array of objects walks its payload through a constant naming the
+        // element's release, so those are resolved first: each one asks for a
+        // release that the loop below then writes.
+        for (sym, ty) in self.eops.clone() {
+            let drop = match &ty {
+                Ty::Class(c) if self.a.classes.get(c).is_some_and(|i| i.polymorphic) => {
+                    let text = self.vdrop_body(c);
+                    m.push_str(&text);
+                    self.layout_drop(&FieldOwner::Class(c.clone()));
+                    format!("ts.vdrop.C.{c}")
+                }
+                other => {
+                    let owner = self.layout_of(other).expect("a layout for an element type");
+                    self.layout_drop(&owner)
+                }
+            };
+            self.rt_used("ts_obj_dup");
+            let _ = writeln!(
+                m,
+                "@{sym} = internal unnamed_addr constant %TsElemOps {{ ptr @ts_obj_dup, ptr @{drop} }}"
+            );
+        }
+
+        // Writing one release can ask for another, so this runs to a fixed
+        // point: a class holding an object holding a string needs all three.
+        let mut written: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        loop {
+            let pending: Vec<(String, FieldOwner)> = self
+                .drops
+                .iter()
+                .filter(|(k, _)| !written.contains(*k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if pending.is_empty() {
+                break;
+            }
+            for (sym, owner) in pending {
+                written.insert(sym);
+                let text = self.layout_drop_body(&owner);
+                m.push_str(&text);
+            }
+        }
+
         m.push_str(&self.globals);
         m.push_str(&rt::declarations(&self.used_rt));
         for d in &self.intrinsics {
@@ -205,6 +264,7 @@ impl<'a> Emitter<'a> {
 
     fn function(&mut self, b: &Body) -> String {
         self.body.clear();
+        self.frame_allocas.clear();
         self.tmp = 0;
 
         let params: Vec<String> = if b.is_entry {
@@ -282,8 +342,6 @@ impl<'a> Emitter<'a> {
             self.rt_used("ts_init_argv");
             let _ = writeln!(entry, "  call void @ts_init_argv(i32 %argc, ptr %argvp)");
         }
-        let _ = writeln!(entry, "  br label %{}", label(ENTRY));
-
         for (i, blk) in b.blocks.iter().enumerate() {
             let id = i as BlockId;
             let _ = writeln!(self.body, "{}:", label(id));
@@ -292,6 +350,10 @@ impl<'a> Emitter<'a> {
             }
             self.terminator(b, &blk.term);
         }
+        for a in std::mem::take(&mut self.frame_allocas) {
+            let _ = writeln!(entry, "  {a}");
+        }
+        let _ = writeln!(entry, "  br label %{}", label(ENTRY));
 
         let body = std::mem::take(&mut self.body);
         format!(
@@ -322,16 +384,46 @@ impl<'a> Emitter<'a> {
                 let _ = self.rvalue(b, rv, None);
             }
             StmtKind::Dup(o) => {
+                // An object the frame owns outright has nothing to count.
+                if o.local().is_some_and(|l| b.locals[l as usize].on_stack) {
+                    return;
+                }
                 let (v, _) = self.operand(b, o);
-                let helper = counting_helper(b, o, true);
-                self.rt_used(helper);
-                self.line(format!("call void @{helper}(ptr {v})"));
+                let ty = counted_ty(b, o);
+                match crate::rc::counting_ops(&ty) {
+                    Some((dup, _)) => {
+                        self.rt_used(dup);
+                        self.line(format!("call void @{dup}(ptr {v})"));
+                    }
+                    // Everything the compiler lays out shares one increment:
+                    // the count is at the same place whatever the layout.
+                    None => {
+                        self.rt_used("ts_obj_dup");
+                        self.line(format!("call void @ts_obj_dup(ptr {v})"));
+                    }
+                }
             }
             StmtKind::Drop(o) => {
+                let ty = counted_ty(b, o);
+                if o.local().is_some_and(|l| b.locals[l as usize].on_stack) {
+                    // No count to drop, but the fields it holds are still let
+                    // go here, which is where the local's life ends.
+                    let Some(owner) = self.layout_of(&ty) else { return };
+                    let (fields, _) = self.layout_fields(&owner);
+                    if fields.is_empty() {
+                        return;
+                    }
+                    let (v, _) = self.operand(b, o);
+                    for (i, fty) in fields {
+                        let fp = self.field_ptr(&v, i, &owner);
+                        let fv = self.t();
+                        self.line(format!("{fv} = load ptr, ptr {fp}"));
+                        self.emit_release(&fv, &fty);
+                    }
+                    return;
+                }
                 let (v, _) = self.operand(b, o);
-                let helper = counting_helper(b, o, false);
-                self.rt_used(helper);
-                self.line(format!("call void @{helper}(ptr {v})"));
+                self.emit_release(&v, &ty);
             }
             // Storage markers carry no code; they exist so the release pass
             // knows where a local's life begins and ends.
@@ -386,6 +478,161 @@ impl<'a> Emitter<'a> {
         }
         let _ = writeln!(b, "}}");
         b
+    }
+
+    /// The `TsElemOps` constant an array of this element type walks its
+    /// payload with, or `null` where the elements are not counted.
+    ///
+    /// This has to track `rc::runtime_counts` exactly. An array that releases
+    /// what a store never retained frees a value someone else still holds, and
+    /// one that retains what it will not release leaks it.
+    fn elem_ops_symbol(&mut self, elem: &Ty) -> String {
+        if !crate::rc::runtime_counts(elem) {
+            return "null".into();
+        }
+        match elem.inner() {
+            Ty::Str => "@ts_elem_str".into(),
+            Ty::Array(_) => "@ts_elem_array".into(),
+            Ty::Iter(_) => "@ts_elem_iter".into(),
+            Ty::Map(..) | Ty::Set(_) => "@ts_elem_map".into(),
+            Ty::Class(_) | Ty::Shape(_) | Ty::Tuple(_) => {
+                let t = elem.inner().clone();
+                let sym = eops_symbol(&t);
+                self.eops.insert(sym.clone(), t);
+                format!("@{sym}")
+            }
+            _ => "null".into(),
+        }
+    }
+
+    /// The layout a counted value of this type has, when the compiler is the
+    /// one that laid it out.
+    fn layout_of(&self, ty: &Ty) -> Option<FieldOwner> {
+        match ty.inner() {
+            Ty::Class(c) => Some(FieldOwner::Class(c.clone())),
+            Ty::Shape(i) => Some(FieldOwner::Shape(*i)),
+            Ty::Tuple(items) => {
+                self.a.tuple_shape.get(items).copied().map(FieldOwner::Tuple)
+            }
+            _ => None,
+        }
+    }
+
+    /// The symbol for a layout's release, recorded so the body is written.
+    fn layout_drop(&mut self, owner: &FieldOwner) -> String {
+        let sym = drop_symbol(owner);
+        self.drops.insert(sym.clone(), owner.clone());
+        sym
+    }
+
+    /// Release every counted field, then hand the block back.
+    ///
+    /// The compiler knows the layout, so this is specialised rather than a
+    /// descriptor the runtime walks: it inlines, and a layout with no counted
+    /// field costs one decrement and a free.
+    fn layout_drop_body(&mut self, owner: &FieldOwner) -> String {
+        let sym = drop_symbol(owner);
+        let (fields, size) = self.layout_fields(owner);
+        let saved = std::mem::take(&mut self.body);
+        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+
+        self.rt_used("ts_obj_release");
+        self.rt_used("ts_free");
+        let dead = self.t();
+        self.line(format!("{dead} = call i32 @ts_obj_release(ptr %p)"));
+        let last = self.t();
+        self.line(format!("{last} = icmp ne i32 {dead}, 0"));
+        self.line("br i1 {last}, label %free, label %done".replace("{last}", &last));
+        self.body.push_str("free:\n");
+        for (i, ty) in fields {
+            let fp = self.field_ptr("%p", i, owner);
+            let v = self.t();
+            self.line(format!("{v} = load ptr, ptr {fp}"));
+            self.emit_release(&v, &ty);
+        }
+        self.line(format!("call void @ts_free(ptr %p, i64 {size})"));
+        self.line("br label %done");
+        self.body.push_str("done:\n");
+        self.line("ret void");
+
+        let body = std::mem::replace(&mut self.body, saved);
+        self.tmp = saved_tmp;
+        format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{body}}}\n")
+    }
+
+    /// A class in a hierarchy released through a function pointer needs one
+    /// that dispatches, because slot zero of the vtable is the exact release
+    /// and pointing at that would release a derived instance as a base.
+    fn vdrop_body(&mut self, class: &str) -> String {
+        let saved = std::mem::take(&mut self.body);
+        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+        let v = "%p".to_string();
+        let ty = Ty::Class(class.to_string());
+        self.emit_release(&v, &ty);
+        self.line("ret void");
+        let body = std::mem::replace(&mut self.body, saved);
+        self.tmp = saved_tmp;
+        format!("\ndefine internal void @ts.vdrop.C.{class}(ptr %p) #0 {{\nentry:\n{body}}}\n")
+    }
+
+    /// The counted fields of a layout, by index, and the layout's size.
+    fn layout_fields(&self, owner: &FieldOwner) -> (Vec<(u32, Ty)>, u64) {
+        let pick = |fs: &[crate::infer::Field]| -> Vec<(u32, Ty)> {
+            fs.iter()
+                .enumerate()
+                .filter(|(_, f)| crate::rc::runtime_counts(&f.ty))
+                .map(|(i, f)| (i as u32, f.ty.clone()))
+                .collect()
+        };
+        match owner {
+            FieldOwner::Class(c) => match self.a.classes.get(c) {
+                Some(info) => (pick(&info.fields), info.size),
+                None => (Vec::new(), 8),
+            },
+            FieldOwner::Shape(i) | FieldOwner::Tuple(i) => {
+                match self.a.shapes.get(*i as usize) {
+                    Some(sh) => (pick(&sh.fields), sh.size),
+                    None => (Vec::new(), 8),
+                }
+            }
+            FieldOwner::Env(i) => (Vec::new(), (self.envs.get(*i as usize).map_or(1, |f| f.len().max(1)) * 8) as u64),
+            FieldOwner::Frame(i) => (Vec::new(), (self.frames.get(*i as usize).map_or(1, |f| f.len().max(1)) * 8) as u64),
+        }
+    }
+
+    /// One release of a value already loaded into `v`.
+    fn emit_release(&mut self, v: &str, ty: &Ty) {
+        if let Some((_, drop)) = crate::rc::counting_ops(ty) {
+            self.rt_used(drop);
+            self.line(format!("call void @{drop}(ptr {v})"));
+            return;
+        }
+        let Some(owner) = self.layout_of(ty) else { return };
+        // A class in a hierarchy is released through its vtable: the static
+        // type may be a base, and the derived class has more fields and a
+        // bigger block.
+        if let FieldOwner::Class(c) = &owner {
+            if self.a.classes.get(c).is_some_and(|i| i.polymorphic) {
+                let notnull = self.t();
+                self.line(format!("{notnull} = icmp ne ptr {v}, null"));
+                let live = format!("vd{}", self.tmp);
+                let after = format!("vda{}", self.tmp);
+                self.line(format!("br i1 {notnull}, label %{live}, label %{after}"));
+                self.body.push_str(&format!("{live}:\n"));
+                let vp = self.t();
+                self.line(format!("{vp} = getelementptr inbounds %C.{c}, ptr {v}, i32 0, i32 0"));
+                let vt = self.t();
+                self.line(format!("{vt} = load ptr, ptr {vp}"));
+                let f = self.t();
+                self.line(format!("{f} = load ptr, ptr {vt}"));
+                self.line(format!("call void {f}(ptr {v})"));
+                self.line(format!("br label %{after}"));
+                self.body.push_str(&format!("{after}:\n"));
+                return;
+            }
+        }
+        let sym = self.layout_drop(&owner);
+        self.line(format!("call void @{sym}(ptr {v})"));
     }
 
     /// The LLVM type held at a place.
@@ -791,6 +1038,7 @@ impl<'a> Emitter<'a> {
                 }
                 format!("@{n}")
             }
+            Const::ElemOps(t) => self.elem_ops_symbol(t),
         }
     }
 
@@ -884,10 +1132,7 @@ impl<'a> Emitter<'a> {
         let (size, _) = elem.layout(elem_repr);
         self.rt_used("ts_array_new");
         let arr = self.t();
-        let eops = match crate::rc::elem_ops(elem) {
-            Some(name) => format!("@{name}"),
-            None => "null".to_string(),
-        };
+        let eops = self.elem_ops_symbol(elem);
         self.line(format!(
             "{arr} = call ptr @ts_array_new(i64 {size}, i64 {}, ptr {eops})",
             items.len()
@@ -923,14 +1168,26 @@ impl<'a> Emitter<'a> {
         let obj = self.t();
         if on_stack {
             // Escape analysis proved the object does not outlive the frame, so
-            // there is nothing to allocate and nothing to release.
-            self.line(format!("{obj} = alloca %C.{class}"));
+            // there is nothing to allocate. It still reserves the eight header
+            // bytes a heap object has, zeroed: a count of zero means persistent,
+            // so a release finds one rather than reading the frame.
+            let raw = self.t();
+            let ty = format!("{{ [8 x i8], %C.{class} }}");
+            self.frame_allocas.push(format!("{raw} = alloca {ty}, align 16"));
+            // The header is written once, in the entry block, because it never
+            // changes: zero reads as persistent. Nothing counts a frame object,
+            // and anything that did would find a count it must leave alone
+            // rather than a stack address to hand the allocator.
+            self.frame_allocas.push(format!("store [8 x i8] zeroinitializer, ptr {raw}"));
+            self.line(format!(
+                "{obj} = getelementptr inbounds {ty}, ptr {raw}, i32 0, i32 1"
+            ));
             self.line(format!("store %C.{class} zeroinitializer, ptr {obj}"));
         } else {
             self.rt_used("ts_alloc");
             self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
         }
-        if info.as_ref().is_some_and(|i| i.polymorphic && !i.vslots.is_empty()) {
+        if info.as_ref().is_some_and(|i| i.polymorphic) {
             let vp = self.t();
             self.line(format!(
                 "{vp} = getelementptr inbounds %C.{class}, ptr {obj}, i32 0, i32 0"
@@ -1239,28 +1496,42 @@ fn place_ty(b: &Body, p: &Place) -> Option<(Ty, Repr)> {
     }
 }
 
-/// Which counting helper a value of this type uses. Each heap kind has its own
-/// release path because the fields it has to release differ.
-///
-/// There is deliberately no fallback. `rc.rs` only counts what
-/// `rc::counting_ops` names, so a type arriving here without one means the two
-/// have drifted apart, and picking the wrong helper would free a value through
-/// the wrong layout.
-fn counting_helper(b: &Body, o: &Operand, dup: bool) -> &'static str {
+/// The type whose count a `Dup` or a `Drop` adjusts.
+fn counted_ty(b: &Body, o: &Operand) -> Ty {
     let Some(l) = o.local() else {
         unreachable!("a count adjusted on something that is not a local")
     };
-    let ty = b.ty_of(l);
-    match crate::rc::counting_ops(ty) {
-        Some((d, r)) => {
-            if dup {
-                d
-            } else {
-                r
-            }
-        }
-        None => unreachable!("no counting helper for {ty}"),
+    b.ty_of(l).inner().clone()
+}
+
+/// The release function emitted for a layout.
+fn drop_symbol(owner: &FieldOwner) -> String {
+    match owner {
+        FieldOwner::Class(c) => format!("ts.drop.C.{c}"),
+        FieldOwner::Shape(i) => format!("ts.drop.S.{i}"),
+        FieldOwner::Tuple(i) => format!("ts.drop.T.{i}"),
+        FieldOwner::Env(i) => format!("ts.drop.Env.{i}"),
+        FieldOwner::Frame(i) => format!("ts.drop.Frame.{i}"),
     }
+}
+
+/// The element-operations constant emitted for a compiler-laid-out type.
+fn eops_symbol(ty: &Ty) -> String {
+    match ty {
+        Ty::Class(c) => format!("ts.eops.C.{c}"),
+        Ty::Shape(i) => format!("ts.eops.S.{i}"),
+        Ty::Tuple(ts) => {
+            let parts: Vec<String> = ts.iter().map(|t| format!("{t}")).collect();
+            format!("ts.eops.T.{}", sanitise_ty(&parts.join(",")))
+        }
+        other => unreachable!("no element operations for {other}"),
+    }
+}
+
+fn sanitise_ty(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
 }
 
 fn const_ll(c: &Const) -> String {
@@ -1268,9 +1539,12 @@ fn const_ll(c: &Const) -> String {
         Const::Int(_) => "i64".into(),
         Const::F64(_) => "double".into(),
         Const::Bool(_) => "i1".into(),
-        Const::Str(_) | Const::Null | Const::Undef | Const::FnRef(_) | Const::Global(_) => {
-            "ptr".into()
-        }
+        Const::Str(_)
+        | Const::Null
+        | Const::Undef
+        | Const::FnRef(_)
+        | Const::Global(_)
+        | Const::ElemOps(_) => "ptr".into(),
     }
 }
 
