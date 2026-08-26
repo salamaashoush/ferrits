@@ -98,6 +98,7 @@ fn main() {
     let mut lto = true;
     let mut emit_mir = false;
     let mut rc_check = false;
+    let mut sanitize = false;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -110,6 +111,7 @@ fn main() {
             "--show-repr" => show_repr = true,
             "--stats" => stats = true,
             "--rc-check" => rc_check = true,
+            "--sanitize" => sanitize = true,
             "--no-lto" => lto = false,
             "--emit-mir" => emit_mir = true,
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = a.clone(),
@@ -248,6 +250,19 @@ fn main() {
     // point of the mistake rather than a plausible wrong answer later.
     if rc_check {
         cc.arg("-DTS_RC_CHECK");
+    }
+    // Undefined behaviour is the one thing the warning set cannot see, because
+    // it is about values rather than about shapes. `-fno-sanitize-recover`
+    // makes the first one fatal rather than a line on stderr nobody reads.
+    if sanitize {
+        cc.arg("-fsanitize=address,undefined")
+            .arg("-fno-sanitize-recover=all")
+            .arg("-fno-omit-frame-pointer")
+            // The bump allocator hands out slices of a `malloc`ed chunk, so
+            // the sanitiser sees one live block and cannot tell one value from
+            // the next inside it. Leaks it can still see, and those are what
+            // the counting is for.
+            .arg("-g");
     }
     // The runtime is a separate translation unit, so without this every call
     // into it survives as a call. That costs nothing today, where the calls
@@ -408,6 +423,8 @@ OPTIONS
     --no-lto      link the runtime without cross-module inlining
     --emit-mir    print the mid-level representation and stop
     --rc-check    trap on a reference counting mistake instead of carrying on
+    --sanitize    build with the address and undefined behaviour sanitisers,
+                  and stop at the first thing either of them finds
     --emit-llvm   same as the `emit` command
     --run         same as the `run` command"
     );

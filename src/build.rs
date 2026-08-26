@@ -3393,7 +3393,8 @@ impl<'a> Builder<'a> {
         };
         let sig = m.sig();
         let ret = sig.ret.clone();
-        let ret_repr = if ret.is_num() { Repr::F64 } else { Repr::F64 };
+        // A runtime helper hands every number back as a double.
+        let ret_repr = Repr::F64;
         let given = c.arguments.len();
         let supplied = self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
 
@@ -4226,7 +4227,7 @@ impl<'a> Builder<'a> {
                 Ok((RValue::Use(recv), ty, repr))
             }
             "concat" => {
-                let args = self.args_as(c, &[ty.clone()], &[Repr::F64])?;
+                let args = self.args_as(c, std::slice::from_ref(&ty), &[Repr::F64])?;
                 let rv = self.rt_call(
                     "ts_array_concat",
                     vec![recv, args[0].clone()],
@@ -5279,8 +5280,7 @@ impl<'a> Builder<'a> {
         if matches!(sink, Sink::Collect) {
             adapters.push(self.adapter_of(c, m)?);
         }
-        loop {
-            let Expression::CallExpression(inner) = cur.without_parentheses() else { break };
+        while let Expression::CallExpression(inner) = cur.without_parentheses() {
             let Expression::StaticMemberExpression(im) = &inner.callee else { break };
             if !matches!(im.property.name.as_str(), "map" | "filter") {
                 break;
@@ -6846,7 +6846,7 @@ impl<'a> Builder<'a> {
                     return err(self.file, p.span, format!("`{cname}` has no field `{prop}`"));
                 };
                 let (fty, frepr) = (f.ty.clone(), f.repr);
-                return Ok((
+                Ok((
                     Place::Field {
                         base: base_local,
                         index: index as u32,
@@ -6854,7 +6854,7 @@ impl<'a> Builder<'a> {
                     },
                     fty,
                     frepr,
-                ));
+                ))
             }
             AssignmentTarget::StaticMemberExpression(m) => {
                 let prop = m.property.name.as_str().to_string();

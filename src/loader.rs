@@ -217,7 +217,7 @@ impl<'a> Loader<'a> {
         if !parsed.diagnostics.is_empty() {
             for d in &parsed.diagnostics {
                 let span = d.labels.first().map_or(Span::default(), |l| {
-                    Span::new(l.offset() as u32, (l.offset() + l.len()) as u32)
+                    Span::new(l.offset(), l.offset() + l.len())
                 });
                 self.errors.push(Error { file: id, span, msg: d.message.to_string() });
             }

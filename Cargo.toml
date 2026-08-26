@@ -12,5 +12,27 @@ oxc_semantic = "=0.146.0"
 oxc_span = "=0.146.0"
 oxc_syntax = "=0.146.0"
 
+# The compiler contains no `unsafe`, and this is what keeps it that way. Every
+# pointer trick in this project lives in `runtime/runtime.c`, where C can be
+# held to it by the warning set rather than hidden behind a Rust block.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+# `self` is the builder here, and the value being converted is the argument, so
+# `into_temp(rv)` reads correctly where clippy expects `into_temp(self)`.
+wrong_self_convention = "allow"
+
 [profile.release]
-opt-level = 2
+# Measured over eight passes of the front end across every example, in CPU
+# seconds rather than wall clock so that what else the machine is doing does
+# not change the answer. Against the plain `opt-level = 2` this started at:
+# 3152 KB and 1.53s become 2190 KB and 1.39s. `opt-level = 3` on its own moved
+# neither; the whole of it is link-time optimisation and one codegen unit.
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# The compiler exits through `std::process::exit`; a panic is a bug in it, and
+# nothing catches one.
+panic = "abort"

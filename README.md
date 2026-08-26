@@ -52,17 +52,31 @@ Options: `--fast-math`, `--strict-f64`, `--unchecked-index`, `--show-repr`,
 `-O0..-O3`.
 
 Reference counting is always on. `--rc-check` poisons a freed block and traps on
-a count that has gone wrong, and `--stats` reports bytes allocated and bytes
-still live at exit.
+a count that has gone wrong, `--stats` reports bytes allocated and bytes still
+live at exit, and `--sanitize` builds under the address and undefined behaviour
+sanitisers and stops at the first thing either finds.
 
 ```
-./test.sh              # differential test against node, in both repr modes
-./conformance.sh       # every example vs bun AND node AND `tsc --strict`
-./benchmarks/verify.sh # every benchmark byte-identical to the reference
-./rc-test.sh           # every program with and without --rc-check
-RUNS=7 ./benchmarks/run.sh
-./benchmarks/memory.sh # peak RSS and bytes live at exit, against bun and node
+just ready             # the gate: everything below, and what a commit needs
+just test              # differential test against node, in both repr modes
+just conformance       # every example vs bun AND node AND `tsc --strict`
+just rc                # every program with and without --rc-check
+just abi               # the runtime's C surface against what declares it
+just sanitize          # every example under the address and UB sanitisers
+just bench             # the timing table; needs a quiet machine
+just memory            # peak RSS and bytes live at exit, against bun and node
 ```
+
+Every one of those is a shell script that still runs on its own; `just --list`
+shows the lot. The compiler is built with `unsafe_code` forbidden and every
+clippy lint denied, so `just clippy` fails rather than warns.
+
+The runtime is held to `-std=c23` and fourteen warning flags under `-Werror`,
+including `-Wcast-align`, `-Wcast-qual` and `-Wcast-function-type-strict`. The
+first two watch the count that lives in the eight bytes before every pointer,
+which is the one pun the whole layout rests on. `just abi` covers what a
+warning cannot: the C surface and the table the emitter writes its `declare`
+lines from describe the same ABI, and neither reads the other.
 
 ## Conformance
 

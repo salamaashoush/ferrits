@@ -1584,11 +1584,10 @@ impl<'a> Infer<'a> {
                 members.push((name, val));
             }
             let info = EnumInfo { members };
-            if !info.members.is_empty() && !info.numeric() {
-                if info.members.iter().any(|(_, v)| matches!(v, EnumVal::Num(_))) {
+            if !info.members.is_empty() && !info.numeric()
+                && info.members.iter().any(|(_, v)| matches!(v, EnumVal::Num(_))) {
                     self.err(d.span, "an enum here is all numbers or all strings, not both");
                 }
-            }
             self.a.enums.insert(key, info);
         }
     }
@@ -1998,7 +1997,7 @@ fn js_key_order(names: Vec<String>) -> Vec<String> {
     let mut indices: Vec<String> =
         names.iter().filter(|n| key_index(n).is_some()).cloned().collect();
     indices.sort_by_key(|s| key_index(s).unwrap_or(u64::MAX));
-    let rest = names.into_iter().filter(|n| key_index(&n).is_none());
+    let rest = names.into_iter().filter(|n| key_index(n).is_none());
     indices.into_iter().chain(rest).collect()
 }
 
@@ -3526,7 +3525,7 @@ impl<'a> Infer<'a> {
         }
         let chained = m.optional && obj.is_opt();
         let base = self.tc_member_of(obj.inner().clone(), &prop, m.span);
-        return if chained { base.opt() } else { base };
+        if chained { base.opt() } else { base }
     }
 
     fn tc_computed_member(
@@ -4256,7 +4255,7 @@ impl<'a> Infer<'a> {
         if callee.is_opt() {
             self.err(c.span, "this value may be null; narrow it before calling");
         }
-        return self.tc_call_args(c, &ft.params, ft.ret.clone(), "this function");
+        self.tc_call_args(c, &ft.params, ft.ret.clone(), "this function")
     }
 
     /// Checks a call against a signature. Everything past the fixed parameters
@@ -5359,7 +5358,7 @@ impl<'a> Infer<'a> {
                         // payload, or compares it against one.
                         "push" | "unshift" | "fill" | "includes" | "indexOf"
                         | "lastIndexOf" => {
-                            if args_repr.iter().any(|r| *r == Repr::F64) {
+                            if args_repr.contains(&Repr::F64) {
                                 self.demote_elem();
                             }
                         }

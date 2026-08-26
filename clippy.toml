@@ -1,0 +1,4 @@
+# A lowering helper naturally takes a receiver, an element type, the call, the
+# type and representation its node settled on, and a span. Seven is too few for
+# that and refactoring it into a struct would hide what each site passes.
+too-many-arguments-threshold = 9

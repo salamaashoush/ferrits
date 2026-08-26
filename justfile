@@ -1,0 +1,85 @@
+# Every gate this project holds itself to, in one place.
+#
+# `just ready` is the one to run before a commit. The rest are the same checks
+# on their own, for when you know which one your change can break.
+
+_default:
+    @just --list --unsorted
+
+[doc("Build the compiler")]
+build:
+    cargo build --release
+
+# `unsafe_code` is forbidden and every clippy lint denied, both in Cargo.toml,
+# so this fails rather than warns.
+[doc("Lint the compiler")]
+clippy:
+    cargo clippy --release --all-targets
+
+# The runtime's C surface and the struct layouts, against the table the emitter
+# writes its `declare` lines from. Neither half reads the other, so nothing
+# else looks at both.
+[doc("Check the runtime ABI against what declares it")]
+abi: build
+    ./target/release/tsllvm abi-check
+
+# Byte-identical to node in both representation modes, and the IR through the
+# LLVM verifier at -O0, -O2 and -O3.
+[doc("Differential test against node")]
+test:
+    ./test.sh
+
+[doc("Every example against bun, node and tsc --strict")]
+conformance:
+    ./conformance.sh
+
+# `--rc-check` poisons a freed block and traps at the mistake rather than
+# several seconds later.
+[doc("Every program compiled twice, once with --rc-check")]
+rc:
+    ./rc-test.sh
+
+[doc("The C tests for the runtime's memory operations")]
+runtime:
+    ./runtime/tests/run.sh
+
+[doc("Every benchmark byte-identical to the reference engine")]
+verify:
+    ./benchmarks/verify.sh
+
+# Slower than the rest put together, and the only thing here that sees
+# undefined behaviour, which is about values rather than the shapes a warning
+# can check.
+[doc("Every example under the address and UB sanitisers")]
+sanitize: build
+    #!/usr/bin/env bash
+    set -uo pipefail
+    bad=0
+    for f in examples/*.ts examples/conformance/*.ts examples/async/*.ts \
+             examples/modules/*/main.ts examples/timing/*.ts; do
+      [ -f "$f" ] || continue
+      if ! ./target/release/tsllvm build --sanitize "$f" -o /tmp/tsllvm-san 2>/tmp/tsllvm-san.err; then
+        echo "FAIL  $f (compile)"; head -3 /tmp/tsllvm-san.err; bad=1; continue
+      fi
+      if ! out=$(/tmp/tsllvm-san 2>&1); then
+        echo "FAIL  $f"; echo "$out" | grep -E 'runtime error|ERROR: |SUMMARY' | head -4; bad=1
+      fi
+    done
+    [ $bad -eq 0 ] && echo "sanitizers clean"
+    exit $bad
+
+[doc("The timing table; needs a quiet machine to mean anything")]
+bench runs="7":
+    RUNS={{runs}} ./benchmarks/run.sh
+
+[doc("Peak RSS and bytes live at exit, against bun and node")]
+memory:
+    ./benchmarks/memory.sh
+
+[doc("The gate: everything that must pass before a commit")]
+ready: clippy abi test conformance rc runtime verify sanitize
+    @echo "ready"
+
+[doc("Delete build output")]
+clean:
+    cargo clean
