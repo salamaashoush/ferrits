@@ -49,6 +49,18 @@ pub fn verify(body: &Body) -> Result<(), Vec<Problem>> {
                 p.push(problem(body, &at, &format!("jumps to bb{s}, which does not exist")));
             }
         }
+        // Not an edge, but the release pass indexes blocks with it.
+        if let Some(r) = b.resume {
+            if r >= nblocks {
+                p.push(problem(
+                    body,
+                    &at,
+                    &format!("resumes at bb{r}, which does not exist"),
+                ));
+            } else if !matches!(b.term, Term::Throw(_)) {
+                p.push(problem(body, &at, "names a resume point but does not throw"));
+            }
+        }
 
         for (j, st) in b.stmts.iter().enumerate() {
             let at = format!("bb{i}[{j}]");

@@ -120,7 +120,7 @@ struct FnState {
 
 const PRELUDE: &str = r#"%TsString = type { i32, i32, i64, ptr, ptr, ptr, i64 }
 %TsClosure = type { ptr, ptr }
-%TsArray = type { i64, i64, i64, ptr }
+%TsArray = type { i32, i32, i64, i64, i64, ptr, ptr }
 
 ; `undefined` is the null pointer; `null` is this singleton, so the two compare
 ; unequal exactly as they do in JavaScript. It is shaped like a string with a
@@ -136,7 +136,7 @@ declare i32 @ts_str_eq(ptr, ptr) nounwind
 declare ptr @ts_num_to_str(double) nounwind
 declare ptr @ts_int_to_str(i64) nounwind
 declare ptr @ts_bool_to_str(i32) nounwind
-declare ptr @ts_array_new(i64, i64) nounwind
+declare ptr @ts_array_new(i64, i64, ptr) nounwind
 declare ptr @ts_array_ensure(ptr, i64) nounwind
 declare ptr @ts_array_push_slot(ptr) nounwind
 declare void @ts_oob(i64, i64) noreturn nounwind cold memory(inaccessiblemem: readwrite)
@@ -178,7 +178,7 @@ declare ptr @ts_array_pop_slot(ptr) nounwind
 declare ptr @ts_array_shift_slot(ptr) nounwind
 declare ptr @ts_array_unshift_slot(ptr) nounwind
 declare void @ts_array_sort(ptr, ptr, i32) nounwind
-declare ptr @ts_map_new(i32) nounwind
+declare ptr @ts_map_new(i32, ptr) nounwind
 declare ptr @ts_map_slot(ptr, double, ptr) nounwind
 declare ptr @ts_map_insert(ptr, double, ptr) nounwind
 declare i32 @ts_map_delete(ptr, double, ptr) nounwind
@@ -615,7 +615,7 @@ impl<'a> Lower<'a> {
 impl<'a> Lower<'a> {
     fn array_len(&mut self, arr: &str) -> String {
         let p = self.t();
-        self.emit(format!("{p} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 0"));
+        self.emit(format!("{p} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 2"));
         let t = self.t();
         let tag = self.tbaa_tag("ts.array.header");
         self.emit(format!("{t} = load i64, ptr {p}{tag}, !range !900"));
@@ -624,7 +624,7 @@ impl<'a> Lower<'a> {
 
     fn array_data(&mut self, arr: &str) -> String {
         let p = self.t();
-        self.emit(format!("{p} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 3"));
+        self.emit(format!("{p} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 5"));
         let t = self.t();
         let tag = self.tbaa_tag("ts.array.header");
         self.emit(format!("{t} = load ptr, ptr {p}{tag}"));
@@ -2412,7 +2412,7 @@ impl<'a> Lower<'a> {
             // Length is not known until the spreads are evaluated, so build by
             // appending.
             let arr = self.t();
-            self.emit(format!("{arr} = call ptr @ts_array_new(i64 {size}, i64 0)"));
+            self.emit(format!("{arr} = call ptr @ts_array_new(i64 {size}, i64 0, ptr null)"));
             let tag = self.elem_tbaa(elem, er);
             for el in &a.elements {
                 if let ArrayExpressionElement::SpreadElement(sp) = el {
@@ -2442,7 +2442,7 @@ impl<'a> Lower<'a> {
         }
         let n = a.elements.len();
         let arr = self.t();
-        self.emit(format!("{arr} = call ptr @ts_array_new(i64 {size}, i64 {n})"));
+        self.emit(format!("{arr} = call ptr @ts_array_new(i64 {size}, i64 {n}, ptr null)"));
         if n > 0 {
             let d = self.array_data(&arr);
             let tag = self.elem_tbaa(elem, er);
@@ -2500,7 +2500,7 @@ impl<'a> Lower<'a> {
             };
             let is_str = (key == Ty::Str) as i32;
             let v = self.t();
-            self.emit(format!("{v} = call ptr @ts_map_new(i32 {is_str})"));
+            self.emit(format!("{v} = call ptr @ts_map_new(i32 {is_str}, ptr null)"));
             return Ok(Val { v, ty, repr: Repr::F64 });
         }
         if cname == "Array" {
@@ -2513,7 +2513,7 @@ impl<'a> Lower<'a> {
                 None => "0".to_string(),
             };
             let arr = self.t();
-            self.emit(format!("{arr} = call ptr @ts_array_new(i64 {size}, i64 {len})"));
+            self.emit(format!("{arr} = call ptr @ts_array_new(i64 {size}, i64 {len}, ptr null)"));
             return Ok(Val { v: arr, ty, repr: Repr::F64 });
         }
 
@@ -4100,13 +4100,13 @@ impl<'a> Lower<'a> {
             Iter::Map => {
                 let (osz, _) = cb_ret.layout(Repr::F64);
                 let o = self.t();
-                self.emit(format!("{o} = call ptr @ts_array_new(i64 {osz}, i64 {len})"));
+                self.emit(format!("{o} = call ptr @ts_array_new(i64 {osz}, i64 {len}, ptr null)"));
                 (Some(o), None, cb_ret.clone())
             }
             Iter::Filter => {
                 let (esz, _) = elem.layout(er);
                 let o = self.t();
-                self.emit(format!("{o} = call ptr @ts_array_new(i64 {esz}, i64 0)"));
+                self.emit(format!("{o} = call ptr @ts_array_new(i64 {esz}, i64 0, ptr null)"));
                 (Some(o), None, elem.clone())
             }
             Iter::Reduce => {
@@ -4534,7 +4534,7 @@ impl<'a> Lower<'a> {
                 // Collect the parts into an array so one runtime helper covers
                 // every arity.
                 let arr = self.t();
-                self.emit(format!("{arr} = call ptr @ts_array_new(i64 8, i64 0)"));
+                self.emit(format!("{arr} = call ptr @ts_array_new(i64 8, i64 0, ptr null)"));
                 for v in &a {
                     let slot = self.t();
                     self.emit(format!("{slot} = call ptr @ts_array_push_slot(ptr {arr})"));
@@ -4741,7 +4741,7 @@ impl<'a> Lower<'a> {
             "keys" => {
                 let arr = self.t();
                 self.emit(format!(
-                    "{arr} = call ptr @ts_array_new(i64 8, i64 {})",
+                    "{arr} = call ptr @ts_array_new(i64 8, i64 {}, ptr null)",
                     sh.fields.len()
                 ));
                 let d = self.array_data(&arr);
@@ -4760,7 +4760,7 @@ impl<'a> Lower<'a> {
                 let (esz, _) = elem.layout(er);
                 let arr = self.t();
                 self.emit(format!(
-                    "{arr} = call ptr @ts_array_new(i64 {esz}, i64 {})",
+                    "{arr} = call ptr @ts_array_new(i64 {esz}, i64 {}, ptr null)",
                     sh.fields.len()
                 ));
                 let d = self.array_data(&arr);
@@ -4786,7 +4786,7 @@ impl<'a> Lower<'a> {
                 let tsh = self.a.shapes[ti as usize].clone();
                 let arr = self.t();
                 self.emit(format!(
-                    "{arr} = call ptr @ts_array_new(i64 8, i64 {})",
+                    "{arr} = call ptr @ts_array_new(i64 8, i64 {}, ptr null)",
                     sh.fields.len()
                 ));
                 let d = self.array_data(&arr);
@@ -5038,7 +5038,7 @@ impl<'a> Lower<'a> {
         let vals = self.call_rt("ts_map_values", &[format!("ptr {}", map.v)], "ptr");
         let len = self.array_len(&keys);
         let out = self.t();
-        self.emit(format!("{out} = call ptr @ts_array_new(i64 8, i64 {len})"));
+        self.emit(format!("{out} = call ptr @ts_array_new(i64 8, i64 {len}, ptr null)"));
         let kd = self.array_data(&keys);
         let vd = self.array_data(&vals);
         let od = self.array_data(&out);

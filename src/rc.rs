@@ -39,7 +39,40 @@ use crate::ty::Ty;
 /// type, so that widening this predicate is the only change needed as the
 /// runtime grows headers for the rest.
 pub fn runtime_counts(ty: &Ty) -> bool {
-    matches!(ty.inner(), Ty::Str)
+    matches!(ty.inner(), Ty::Str | Ty::Array(_) | Ty::Iter(_) | Ty::Map(..) | Ty::Set(_))
+}
+
+/// The pair of counting operations for a type, as the emitter names them.
+///
+/// `None` is not a fallback: a value whose type the runtime does not count
+/// never reaches a `Dup` or a `Drop`, because `counted` filtered it out.
+pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
+    match ty.inner() {
+        Ty::Str => Some(("ts_str_dup", "ts_str_drop")),
+        Ty::Array(_) => Some(("ts_array_dup", "ts_array_drop")),
+        Ty::Iter(_) => Some(("ts_iter_dup", "ts_iter_drop")),
+        Ty::Map(..) | Ty::Set(_) => Some(("ts_map_dup", "ts_map_drop")),
+        _ => None,
+    }
+}
+
+/// The static constant an array walks its payload with, for an array whose
+/// elements are of this type.
+///
+/// This has to track `runtime_counts` exactly. An array that releases what a
+/// store never retained frees a value someone else still holds, and one that
+/// retains what it will not release leaks it.
+pub fn elem_ops(elem: &Ty) -> Option<&'static str> {
+    if !runtime_counts(elem) {
+        return None;
+    }
+    match elem.inner() {
+        Ty::Str => Some("ts_elem_str"),
+        Ty::Array(_) => Some("ts_elem_array"),
+        Ty::Iter(_) => Some("ts_elem_iter"),
+        Ty::Map(..) | Ty::Set(_) => Some("ts_elem_map"),
+        _ => None,
+    }
 }
 
 /// Locals whose values this pass is responsible for.
@@ -77,6 +110,29 @@ fn produces_owned(rv: &RValue) -> bool {
 }
 
 // ------------------------------------------------------------- liveness
+
+/// A read of an interior pointer is a read of what it points into.
+///
+/// A runtime helper that hands back a slot, as `push`, `Map.get` and `pop` all
+/// do, returns an address inside a counted object. The load or store that follows
+/// dereferences it, so the object has to be alive at that point and not merely
+/// at the call that produced the address. Without this the container's release
+/// lands between the two.
+fn through_borrows(body: &Body, reads: Vec<LocalId>) -> Vec<LocalId> {
+    let mut out = reads;
+    let mut i = 0;
+    while i < out.len() {
+        let l = out[i];
+        i += 1;
+        let Some(base) = body.locals.get(l as usize).and_then(|d| d.borrows) else {
+            continue;
+        };
+        if !out.contains(&base) {
+            out.push(base);
+        }
+    }
+    out
+}
 
 /// Locals read by a statement, and the local it writes.
 fn statement_effects(k: &StmtKind) -> (Vec<LocalId>, Option<LocalId>) {
@@ -218,13 +274,20 @@ fn live_out_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
             for s in body.successors(b) {
                 out.extend(live_in[s as usize].iter().copied());
             }
+            // A throw caught in this same frame resumes where the handler was
+            // installed, and that block's own edge into the handler is what
+            // releases. So everything live there is still held at the throw:
+            // treating it as dead would release it a second time.
+            if let Some(p) = body.blocks[b as usize].resume {
+                out.extend(live_out[p as usize].iter().copied());
+            }
             let mut cur = out.clone();
 
             let blk = &body.blocks[b as usize];
             if let Some(w) = terminator_writes(&blk.term) {
                 cur.remove(&w);
             }
-            for l in terminator_reads(&blk.term) {
+            for l in through_borrows(body, terminator_reads(&blk.term)) {
                 cur.insert(l);
             }
             for st in blk.stmts.iter().rev() {
@@ -232,7 +295,7 @@ fn live_out_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
                 if let Some(w) = writes {
                     cur.remove(&w);
                 }
-                for l in reads {
+                for l in through_borrows(body, reads) {
                     cur.insert(l);
                 }
             }
@@ -263,7 +326,7 @@ fn live_in_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
         if let Some(w) = terminator_writes(&blk.term) {
             cur.remove(&w);
         }
-        for l in terminator_reads(&blk.term) {
+        for l in through_borrows(body, terminator_reads(&blk.term)) {
             cur.insert(l);
         }
         for st in blk.stmts.iter().rev() {
@@ -271,7 +334,7 @@ fn live_in_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
             if let Some(w) = writes {
                 cur.remove(&w);
             }
-            for l in reads {
+            for l in through_borrows(body, reads) {
                 cur.insert(l);
             }
         }
@@ -347,7 +410,7 @@ fn rewrite_block(
 
     // The terminator runs after every statement, so its reads are considered
     // first when walking backwards.
-    let term_reads = terminator_reads(&body.blocks[b as usize].term);
+    let term_reads = through_borrows(body, terminator_reads(&body.blocks[b as usize].term));
     let term_last: Vec<LocalId> = term_reads
         .iter()
         .copied()
@@ -381,6 +444,7 @@ fn rewrite_block(
     for st in stmts.into_iter().rev() {
         let span = st.span;
         let (reads, writes) = statement_effects(&st.kind);
+        let reads = through_borrows(body, reads);
 
         let mut after: Vec<Stmt> = Vec::new();
 

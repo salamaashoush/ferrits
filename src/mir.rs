@@ -82,7 +82,7 @@ impl Body {
 
     pub fn new_local(&mut self, ty: Ty, repr: Repr, name: Option<String>) -> LocalId {
         let id = self.locals.len() as LocalId;
-        self.locals.push(LocalDecl { ty, repr, name, boxed: false, is_temp: false });
+        self.locals.push(LocalDecl { ty, repr, name, boxed: false, is_temp: false, borrows: None });
         id
     }
 
@@ -91,7 +91,14 @@ impl Body {
     /// the release pass treat their last read as the end of their life.
     pub fn new_temp(&mut self, ty: Ty, repr: Repr) -> LocalId {
         let id = self.locals.len() as LocalId;
-        self.locals.push(LocalDecl { ty, repr, name: None, boxed: false, is_temp: true });
+        self.locals.push(LocalDecl {
+            ty,
+            repr,
+            name: None,
+            boxed: false,
+            is_temp: true,
+            borrows: None,
+        });
         id
     }
 
@@ -100,6 +107,7 @@ impl Body {
         self.blocks.push(Block {
             stmts: Vec::new(),
             term: Term::Unreachable,
+            resume: None,
             span: Span::default(),
         });
         id
@@ -181,12 +189,29 @@ pub struct LocalDecl {
     /// every access goes through a load of the cell pointer.
     pub boxed: bool,
     pub is_temp: bool,
+    /// The local this one points into, when it holds an interior pointer a
+    /// runtime helper handed back: the slot `push` fills, the entry `Map.get`
+    /// found. Reading through such a pointer is a read of the container, so
+    /// liveness has to treat it as one; without that the container's release
+    /// lands between the helper that returned the pointer and the load that
+    /// follows it.
+    pub borrows: Option<LocalId>,
 }
 
 #[derive(Debug)]
 pub struct Block {
     pub stmts: Vec<Stmt>,
     pub term: Term,
+    /// For a block ending in `throw` caught by a `try` in this same function,
+    /// the block that installed the handler.
+    ///
+    /// `longjmp` resumes there, at the point `_setjmp` returns a second time,
+    /// and that block's own edge into the handler is what releases whatever
+    /// the handler does not want. So the throw itself must release nothing:
+    /// counting it as dead here and again on that edge is a double free. It is
+    /// not a successor, because control does not branch along it and the
+    /// emitter must not emit one.
+    pub resume: Option<BlockId>,
     /// Where the terminator came from.
     pub span: Span,
 }
@@ -295,6 +320,9 @@ pub enum Const {
     /// A function referenced as a value, which becomes a closure with no
     /// captures.
     FnRef(String),
+    /// A named constant in the runtime, referenced by address. The element
+    /// operations an array walks its payload with are the only ones so far.
+    Global(&'static str),
 }
 
 #[derive(Debug, Clone)]
@@ -553,6 +581,7 @@ impl std::fmt::Display for Const {
             Const::Null => write!(f, "null"),
             Const::Undef => write!(f, "undefined"),
             Const::FnRef(n) => write!(f, "fn {n}"),
+            Const::Global(n) => write!(f, "@{n}"),
         }
     }
 }

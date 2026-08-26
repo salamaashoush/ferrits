@@ -394,11 +394,12 @@ impl<'a> Emitter<'a> {
         t
     }
 
-    /// `TsArray` is `{ i64 len, i64 cap, i64 elem_size, ptr data }`, so the
-    /// payload pointer is field 3 and elements are indexed off it.
+    /// `TsArray` is `{ i32 rc, i32 kind, i64 len, i64 cap, i64 elem_size,
+    /// ptr data, ptr eops }`, so the payload pointer is field 5 and elements
+    /// are indexed off it.
     fn elem_ptr(&mut self, arr: &str, idx: &str, ll: &str) -> String {
         let dp = self.t();
-        self.line(format!("{dp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 3"));
+        self.line(format!("{dp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 5"));
         let data = self.t();
         self.line(format!("{data} = load ptr, ptr {dp}"));
         let p = self.t();
@@ -449,7 +450,7 @@ impl<'a> Emitter<'a> {
                 let (v, _) = self.operand(b, o);
                 let p = self.t();
                 self.line(format!(
-                    "{p} = getelementptr inbounds %TsArray, ptr {v}, i32 0, i32 0"
+                    "{p} = getelementptr inbounds %TsArray, ptr {v}, i32 0, i32 2"
                 ));
                 let t = self.t();
                 self.line(format!("{t} = load i64, ptr {p}"));
@@ -712,6 +713,7 @@ impl<'a> Emitter<'a> {
             Const::Null => "@ts.null".into(),
             Const::Undef => "null".into(),
             Const::FnRef(n) => format!("@{n}"),
+            Const::Global(n) => format!("@{n}"),
         }
     }
 
@@ -795,14 +797,18 @@ impl<'a> Emitter<'a> {
         let (size, _) = elem.layout(elem_repr);
         self.rt_used("ts_array_new");
         let arr = self.t();
+        let eops = match crate::rc::elem_ops(elem) {
+            Some(name) => format!("@{name}"),
+            None => "null".to_string(),
+        };
         self.line(format!(
-            "{arr} = call ptr @ts_array_new(i64 {size}, i64 {})",
+            "{arr} = call ptr @ts_array_new(i64 {size}, i64 {}, ptr {eops})",
             items.len()
         ));
         if !items.is_empty() {
             let dp = self.t();
             self.line(format!(
-                "{dp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 3"
+                "{dp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 5"
             ));
             let data = self.t();
             self.line(format!("{data} = load ptr, ptr {dp}"));
@@ -1109,23 +1115,25 @@ fn place_ty(b: &Body, p: &Place) -> Option<(Ty, Repr)> {
 
 /// Which counting helper a value of this type uses. Each heap kind has its own
 /// release path because the fields it has to release differ.
+///
+/// There is deliberately no fallback. `rc.rs` only counts what
+/// `rc::counting_ops` names, so a type arriving here without one means the two
+/// have drifted apart, and picking the wrong helper would free a value through
+/// the wrong layout.
 fn counting_helper(b: &Body, o: &Operand, dup: bool) -> &'static str {
-    let ty = o.local().map(|l| b.ty_of(l).inner().clone());
-    match ty {
-        Some(Ty::Str) => {
+    let Some(l) = o.local() else {
+        unreachable!("a count adjusted on something that is not a local")
+    };
+    let ty = b.ty_of(l);
+    match crate::rc::counting_ops(ty) {
+        Some((d, r)) => {
             if dup {
-                "ts_str_dup"
+                d
             } else {
-                "ts_str_drop"
+                r
             }
         }
-        _ => {
-            if dup {
-                "ts_str_dup"
-            } else {
-                "ts_str_drop"
-            }
-        }
+        None => unreachable!("no counting helper for {ty}"),
     }
 }
 
@@ -1134,7 +1142,9 @@ fn const_ll(c: &Const) -> String {
         Const::Int(_) => "i64".into(),
         Const::F64(_) => "double".into(),
         Const::Bool(_) => "i1".into(),
-        Const::Str(_) | Const::Null | Const::Undef | Const::FnRef(_) => "ptr".into(),
+        Const::Str(_) | Const::Null | Const::Undef | Const::FnRef(_) | Const::Global(_) => {
+            "ptr".into()
+        }
     }
 }
 
@@ -1153,7 +1163,16 @@ fn escape(bytes: &[u8]) -> String {
 const PRELUDE: &str = r#"
 %TsString = type { i32, i32, i64, ptr, ptr, ptr, i64 }
 %TsClosure = type { ptr, ptr }
-%TsArray = type { i64, i64, i64, ptr }
+%TsArray = type { i32, i32, i64, i64, i64, ptr, ptr }
+
+; An array's payload is uniform and not laid out here, so releasing one walks
+; the elements through the pair of counting operations its element type has.
+; The runtime defines one constant per type it builds arrays of.
+%TsElemOps = type { ptr, ptr }
+@ts_elem_str = external constant %TsElemOps
+@ts_elem_array = external constant %TsElemOps
+@ts_elem_iter = external constant %TsElemOps
+@ts_elem_map = external constant %TsElemOps
 
 ; `undefined` is the null pointer and `null` is this singleton, so the two
 ; compare unequal exactly as they do in JavaScript. It is shaped like a string

@@ -33,6 +33,14 @@
 // write to one would fault.
 #define TS_RC_PERSISTENT 0
 
+// The `kind` word every counted object carries after its count. A block on the
+// free list is poisoned with 0xDD under `-DTS_RC_CHECK`, so a count that has
+// gone wrong shows up as a kind outside the range its type allows, at the drop
+// that made the mistake rather than several seconds later. Strings predate
+// this and use `kind` for their representation instead, so their tags start
+// below anything here.
+enum { TS_OBJ_ARRAY = 0x41, TS_OBJ_ITER = 0x49, TS_OBJ_MAP = 0x4D };
+
 // Which of a TsString's pointer fields are live. A view borrows another
 // string's buffer instead of copying it, which is what makes split() cheap,
 // and it has to keep that string alive: `left` is unused for a view, so the
@@ -66,11 +74,28 @@ static int64_t u16_len_of(const char *d, int64_t n) {
   return u;
 }
 
-typedef struct {
+// An array's payload is uniform and the compiler does not lay it out, so its
+// release cannot be specialised at the site the way a class's can. `eops` is
+// how it walks the payload instead: one static constant per element type,
+// holding that type's pair of counting operations, or NULL when the elements
+// are not counted at all.
+//
+// Whoever builds the array decides. That is what keeps a borrowed payload
+// (`Map.keys()` hands back the map's own keys) from being released by an array
+// that never took a reference to it.
+typedef struct TsElemOps {
+  void (*dup)(void *);
+  void (*drop)(void *);
+} TsElemOps;
+
+typedef struct TsArray {
+  int32_t rc;
+  int32_t kind;
   int64_t len;
   int64_t cap;
   int64_t elem_size;
   char *data;
+  const TsElemOps *eops;
 } TsArray;
 
 void ts_oob(int64_t index, int64_t len) {
@@ -274,6 +299,7 @@ static void trap(const char *msg) {
 const char *ts_str_flatten(TsString *s);
 void ts_str_drop(TsString *s);
 void ts_str_dup(TsString *s);
+typedef struct TsIter TsIter;
 
 void *ts_alloc(int64_t size) {
   void *p = bump_k((size_t)size, TS_K_OBJECT);
@@ -535,14 +561,86 @@ TsString *ts_bool_to_str(int32_t b) {
 
 // ----------------------------------------------------------------- arrays
 
-TsArray *ts_array_new(int64_t elem_size, int64_t len) {
+TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops) {
+  // The header stays on the general allocator rather than the bump chunks.
+  // Recycling it through a size class is faster on a workload that churns
+  // small arrays (300k three-element arrays: 9 ms against 13 ms), and slower
+  // on one that keeps a single large one (`03_array_write`: 4 ms against 2 ms,
+  // reproducibly, with the emitted code identical either way). Header reuse
+  // belongs with Perceus's reuse analysis, where the allocator can be measured
+  // as a whole rather than one object at a time.
   TsArray *a = xalloc_k(sizeof(TsArray), TS_K_ARRAY_HDR);
+  a->rc = 1;
+  a->kind = TS_OBJ_ARRAY;
   a->len = len;
   a->cap = len < 8 ? 8 : len;
   a->elem_size = elem_size;
+  // The payload has to arrive zeroed: a slot past `len` is read as a hole and
+  // a counted one is released, and neither survives reading uninitialised
+  // memory. It also comes from malloc rather than the bump chunks, so a large
+  // one goes back to the OS instead of pinning a chunk.
   a->data = xalloc_k((size_t)(a->cap * elem_size), TS_K_ARRAY_DATA);
+  a->eops = eops;
   return a;
 }
+
+void ts_array_dup(TsArray *a) {
+  if (!a || a->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (a->rc < 0) rc_fail("dup of an array whose count is already negative", a);
+  if (a->kind != TS_OBJ_ARRAY)
+    rc_fail("dup of an array with a corrupt kind, probably already freed", a);
+#endif
+  a->rc++;
+}
+
+void ts_array_drop(TsArray *a) {
+  if (!a || a->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (a->rc < 0) rc_fail("drop of an array whose count is already negative", a);
+  if (a->kind != TS_OBJ_ARRAY)
+    rc_fail("drop of an array with a corrupt kind, probably already freed", a);
+#endif
+  if (--a->rc > 0) return;
+  if (a->eops) {
+    for (int64_t i = 0; i < a->len; i++)
+      a->eops->drop(*(void **)(a->data + i * a->elem_size));
+  }
+  stat_release((size_t)(a->cap * a->elem_size));
+#ifdef TS_RC_CHECK
+  memset(a->data, TS_POISON, (size_t)(a->cap * a->elem_size));
+#endif
+  free(a->data);
+  a->data = NULL;
+  stat_release(sizeof(TsArray));
+#ifdef TS_RC_CHECK
+  memset(a, TS_POISON, sizeof(TsArray));
+#endif
+  free(a);
+}
+
+/// Every element a new array copied out of an existing one is a second
+/// reference to the same value, so it needs a count of its own. The
+/// destination's own `eops` decides, not the source's: an array that will not
+/// release its payload must not retain it either, and one that will must,
+/// whichever array the bytes were copied from.
+static void array_retain_all(TsArray *r) {
+  if (!r->eops) return;
+  for (int64_t i = 0; i < r->len; i++)
+    r->eops->dup(*(void **)(r->data + i * r->elem_size));
+}
+
+// The element operations for the types the runtime itself builds arrays of.
+// The compiler names these directly; a class gets one emitted alongside its
+// release function.
+const TsElemOps ts_elem_str = { (void (*)(void *))ts_str_dup,
+                                (void (*)(void *))ts_str_drop };
+const TsElemOps ts_elem_array = { (void (*)(void *))ts_array_dup,
+                                  (void (*)(void *))ts_array_drop };
+void ts_iter_dup(TsIter *it);
+void ts_iter_drop(TsIter *it);
+const TsElemOps ts_elem_iter = { (void (*)(void *))ts_iter_dup,
+                                 (void (*)(void *))ts_iter_drop };
 
 // The memset looks like waste for a push, which overwrites its slot straight
 // away, but taking it out measured slower: it faults the new pages in one
@@ -590,17 +688,33 @@ typedef struct Handler {
 } Handler;
 
 static Handler *ts_handlers = NULL;
+// Handlers are strictly last in, first out, so a retired one is recycled
+// instead of freed and the total is bounded by the deepest nesting the program
+// reaches. A `jmp_buf` is two hundred bytes here; allocating one per execution
+// of a `try` and never reclaiming it was 200 bytes leaked per iteration of any
+// loop containing one.
+static Handler *handler_free = NULL;
 static void *ts_exc = NULL;
 
+static void handler_retire(Handler *h) {
+  h->prev = handler_free;
+  handler_free = h;
+}
+
 void *ts_handler_push(void) {
-  Handler *h = xalloc_k(sizeof(Handler), TS_K_MISC);
+  Handler *h = handler_free;
+  if (h) handler_free = h->prev;
+  else h = xalloc_k(sizeof(Handler), TS_K_MISC);
   h->prev = ts_handlers;
   ts_handlers = h;
   return h->buf;
 }
 
 void ts_handler_pop(void) {
-  if (ts_handlers) ts_handlers = ts_handlers->prev;
+  Handler *h = ts_handlers;
+  if (!h) return;
+  ts_handlers = h->prev;
+  handler_retire(h);
 }
 
 void *ts_handlers_get(void) { return ts_handlers; }
@@ -622,6 +736,10 @@ void ts_throw(void *exc) {
     exit(1);
   }
   ts_handlers = h->prev;
+  // `buf` is the first field, so retiring the handler writes only `prev` and
+  // leaves the jump buffer intact for the `_longjmp` that follows. Nothing can
+  // take it off the free list in between: the jump is the next thing that runs.
+  handler_retire(h);
   _longjmp(h->buf, 1);
 }
 
@@ -962,6 +1080,7 @@ TsString *ts_str_pad(TsString *s, double target, TsString *pad, int32_t at_start
     memcpy(buf + s->len, fillbuf, (size_t)fn);
   }
   buf[total] = 0;
+  bump_free(fillbuf, (size_t)(fill + 2) * 4);
   return str_alloc(buf, total);
 }
 
@@ -1149,12 +1268,22 @@ TsString *ts_str_new_lit(const char *lit) {
   return str_alloc(b, n);
 }
 
+/// `elem_to_str` hands back the array's own element for a string array and a
+/// freshly built one for every other kind, so which of the two the fold owns
+/// depends on `kind`. Both have to end up owned here, because the fold drops
+/// each intermediate it produces: without that the whole left spine of the
+/// concatenation stays alive, which is a leak proportional to the array.
 TsString *ts_array_join(TsArray *a, TsString *sep, int32_t kind) {
   if (a->len == 0) return ts_str_new_lit("");
   TsString *acc = elem_to_str(a->data, kind);
+  if (kind == K_STR) ts_str_dup(acc);
   for (int64_t i = 1; i < a->len; i++) {
-    acc = ts_str_concat(acc, sep);
-    acc = ts_str_concat(acc, elem_to_str(a->data + i * a->elem_size, kind));
+    TsString *joined = ts_str_concat(acc, sep);
+    ts_str_drop(acc);
+    TsString *e = elem_to_str(a->data + i * a->elem_size, kind);
+    acc = ts_str_concat(joined, e);
+    ts_str_drop(joined);
+    if (kind != K_STR) ts_str_drop(e);
   }
   return acc;
 }
@@ -1163,15 +1292,20 @@ TsArray *ts_array_slice(TsArray *a, double from, double to, int32_t has_to) {
   int64_t f = clamp_index(from, a->len);
   int64_t t = has_to ? clamp_index(to, a->len) : a->len;
   if (t < f) t = f;
-  TsArray *r = ts_array_new(a->elem_size, t - f);
+  TsArray *r = ts_array_new(a->elem_size, t - f, a->eops);
   memcpy(r->data, a->data + f * a->elem_size, (size_t)((t - f) * a->elem_size));
+  array_retain_all(r);
   return r;
 }
 
 TsArray *ts_array_concat(TsArray *a, TsArray *b) {
-  TsArray *r = ts_array_new(a->elem_size, a->len + b->len);
+  // Either source may be the one carrying counted elements; taking whichever
+  // does makes the result retain and release the whole payload, which is right
+  // whether the bytes came from an owning array or a borrowing one.
+  TsArray *r = ts_array_new(a->elem_size, a->len + b->len, a->eops ? a->eops : b->eops);
   memcpy(r->data, a->data, (size_t)(a->len * a->elem_size));
   memcpy(r->data + a->len * a->elem_size, b->data, (size_t)(b->len * b->elem_size));
+  array_retain_all(r);
   return r;
 }
 
@@ -1217,14 +1351,24 @@ static TsClosureRef sort_cmp;
 // `Array.prototype.sort` with no comparator compares the *string* forms of
 // the elements. That surprises people with numbers ([1,10,2]), but matching
 // it is the whole point.
+// The string forms are built for the comparison and belong to nobody
+// afterwards, so each one is released before the answer is returned. A sort of
+// n numbers makes O(n log n) of them.
+static int cmp_via_str(TsString *a, TsString *b) {
+  int r = ts_str_cmp(a, b);
+  ts_str_drop(a);
+  ts_str_drop(b);
+  return r;
+}
+
 static int cmp_default(const void *x, const void *y) {
   switch (sort_kind) {
     case K_F64:
-      return ts_str_cmp(ts_num_to_str(*(const double *)x), ts_num_to_str(*(const double *)y));
+      return cmp_via_str(ts_num_to_str(*(const double *)x), ts_num_to_str(*(const double *)y));
     case K_I64:
-      return ts_str_cmp(ts_int_to_str(*(const int64_t *)x), ts_int_to_str(*(const int64_t *)y));
+      return cmp_via_str(ts_int_to_str(*(const int64_t *)x), ts_int_to_str(*(const int64_t *)y));
     case K_BOOL:
-      return ts_str_cmp(ts_bool_to_str(*(const int8_t *)x), ts_bool_to_str(*(const int8_t *)y));
+      return cmp_via_str(ts_bool_to_str(*(const int8_t *)x), ts_bool_to_str(*(const int8_t *)y));
     case K_STR:
       return ts_str_cmp(*(TsString *const *)x, *(TsString *const *)y);
     default:
@@ -1268,7 +1412,13 @@ typedef struct {
   int32_t live;
 } MapEntry;
 
-typedef struct {
+// A map keeps its keys and its values, so it holds a reference to each. The
+// key is a string or a number and the runtime already knows which; the value
+// is whatever the program put there, so `vops` names its counting operations
+// the same way an array's `eops` does.
+typedef struct TsMap {
+  int32_t rc;
+  int32_t kind;
   int32_t key_is_string;
   int64_t len;       // live entries
   int64_t used;      // entries array occupancy, including tombstones
@@ -1276,7 +1426,17 @@ typedef struct {
   MapEntry *entries;
   int64_t *index;    // open-addressed: entry index + 1, or 0 for empty
   int64_t index_cap;
+  const TsElemOps *vops;
 } TsMap;
+
+static void map_release_entry(TsMap *m, MapEntry *e) {
+  if (m->key_is_string) ts_str_drop(e->ks);
+  if (m->vops) {
+    void *v;
+    memcpy(&v, &e->val, 8);
+    m->vops->drop(v);
+  }
+}
 
 static uint32_t hash_bytes(const char *p, int64_t n) {
   uint32_t h = 2166136261u;
@@ -1301,9 +1461,12 @@ static int map_eq(TsMap *m, MapEntry *e, double kn, TsString *ks) {
   return e->kn == kn || (isnan(e->kn) && isnan(kn));
 }
 
-TsMap *ts_map_new(int32_t key_is_string) {
+TsMap *ts_map_new(int32_t key_is_string, const TsElemOps *vops) {
   TsMap *m = xalloc_k(sizeof(TsMap), TS_K_MAP);
+  m->rc = 1;
+  m->kind = TS_OBJ_MAP;
   m->key_is_string = key_is_string;
+  m->vops = vops;
   m->cap = 8;
   m->entries = xalloc_k(sizeof(MapEntry) * (size_t)m->cap, TS_K_MAP);
   m->index_cap = 16;
@@ -1312,6 +1475,7 @@ TsMap *ts_map_new(int32_t key_is_string) {
 }
 
 static void map_reindex(TsMap *m, int64_t new_cap) {
+  stat_release(sizeof(int64_t) * (size_t)m->index_cap);
   free(m->index);
   m->index_cap = new_cap;
   m->index = xalloc_k(sizeof(int64_t) * (size_t)new_cap, TS_K_MAP);
@@ -1343,7 +1507,17 @@ uint64_t *ts_map_slot(TsMap *m, double kn, TsString *ks) {
 
 uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
   uint64_t *found = ts_map_slot(m, kn, ks);
-  if (found) return found;
+  if (found) {
+    // The entry keeps its original key, and the caller is about to overwrite
+    // the value through this slot, so the one already there is let go here.
+    if (m->vops) {
+      void *v;
+      memcpy(&v, found, 8);
+      m->vops->drop(v);
+      *found = 0;
+    }
+    return found;
+  }
   if (m->used == m->cap) {
     map_compact(m);
     if (m->used * 2 > m->cap) {
@@ -1357,6 +1531,7 @@ uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
   }
   if ((m->len + 1) * 4 > m->index_cap * 3) map_reindex(m, m->index_cap * 2);
   uint32_t h = map_hash(m, kn, ks);
+  if (m->key_is_string) ts_str_dup(ks);
   MapEntry *e = &m->entries[m->used];
   e->kn = kn;
   e->ks = ks;
@@ -1377,6 +1552,7 @@ int32_t ts_map_delete(TsMap *m, double kn, TsString *ks) {
   while (m->index[slot]) {
     MapEntry *e = &m->entries[m->index[slot] - 1];
     if (e->live && e->hash == h && map_eq(m, e, kn, ks)) {
+      map_release_entry(m, e);
       e->live = 0;
       m->index[slot] = 0;
       m->len--;
@@ -1389,6 +1565,8 @@ int32_t ts_map_delete(TsMap *m, double kn, TsString *ks) {
 }
 
 void ts_map_clear(TsMap *m) {
+  for (int64_t i = 0; i < m->used; i++)
+    if (m->entries[i].live) map_release_entry(m, &m->entries[i]);
   m->len = 0;
   m->used = 0;
   memset(m->index, 0, sizeof(int64_t) * (size_t)m->index_cap);
@@ -1396,24 +1574,67 @@ void ts_map_clear(TsMap *m) {
 
 double ts_map_size(TsMap *m) { return (double)m->len; }
 
+void ts_map_dup(TsMap *m) {
+  if (!m || m->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (m->rc < 0) rc_fail("dup of a map whose count is already negative", m);
+  if (m->kind != TS_OBJ_MAP)
+    rc_fail("dup of a map with a corrupt kind, probably already freed", m);
+#endif
+  m->rc++;
+}
+
+void ts_map_drop(TsMap *m) {
+  if (!m || m->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (m->rc < 0) rc_fail("drop of a map whose count is already negative", m);
+  if (m->kind != TS_OBJ_MAP)
+    rc_fail("drop of a map with a corrupt kind, probably already freed", m);
+#endif
+  if (--m->rc > 0) return;
+  for (int64_t i = 0; i < m->used; i++)
+    if (m->entries[i].live) map_release_entry(m, &m->entries[i]);
+  stat_release(sizeof(MapEntry) * (size_t)m->cap);
+  stat_release(sizeof(int64_t) * (size_t)m->index_cap);
+  free(m->entries);
+  free(m->index);
+  m->entries = NULL;
+  m->index = NULL;
+  stat_release(sizeof(TsMap));
+#ifdef TS_RC_CHECK
+  memset(m, TS_POISON, sizeof(TsMap));
+#endif
+  free(m);
+}
+
+const TsElemOps ts_elem_map = { (void (*)(void *))ts_map_dup,
+                                (void (*)(void *))ts_map_drop };
+
 /// Dense snapshot of the live entries, so iteration is a plain array walk.
+///
+/// The snapshot outlives the map it came from: `for (const k of m.keys())`
+/// reads the map for the last time when it builds this, so the map is released
+/// while the array is still being walked. The array therefore owns what it
+/// holds rather than borrowing it.
 TsArray *ts_map_keys(TsMap *m) {
-  TsArray *a = ts_array_new(8, 0);
+  TsArray *a = ts_array_new(8, 0, m->key_is_string ? &ts_elem_str : NULL);
   for (int64_t i = 0; i < m->used; i++) {
     if (!m->entries[i].live) continue;
     void *slot = ts_array_push_slot(a);
     if (m->key_is_string) memcpy(slot, &m->entries[i].ks, 8);
     else memcpy(slot, &m->entries[i].kn, 8);
   }
+  array_retain_all(a);
   return a;
 }
 
 TsArray *ts_map_values(TsMap *m) {
-  TsArray *a = ts_array_new(8, 0);
+  TsArray *a = ts_array_new(8, 0, m->vops);
   for (int64_t i = 0; i < m->used; i++) {
     if (!m->entries[i].live) continue;
     memcpy(ts_array_push_slot(a), &m->entries[i].val, 8);
   }
+  array_retain_all(a);
   return a;
 }
 
@@ -1425,7 +1646,7 @@ TsArray *ts_str_split(TsString *s, TsString *sep) {
   if (sep->len == 0) return ts_str_units(s);
   const char *sd = ts_str_flatten(sep);
 
-  TsArray *out = ts_array_new(8, 0);
+  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
   int64_t start = 0;
   for (int64_t i = 0; i + sep->len <= s->len;) {
     int64_t at = find_sub(d, s->len, sd, sep->len, i);
@@ -1469,7 +1690,8 @@ extern char **environ;
 
 void ts_init_argv(int argc, char **argv) {
   setlocale(LC_ALL, "");
-  argv_cache = ts_array_new(8, 0);
+  argv_cache = ts_array_new(8, 0, &ts_elem_str);
+  argv_cache->rc = TS_RC_PERSISTENT;
   // process.argv[0] is the executable and [1] is the script; a compiled
   // binary has no script, so the executable is repeated to keep the familiar
   // "user arguments start at index 2" shape.
@@ -1480,13 +1702,17 @@ void ts_init_argv(int argc, char **argv) {
 }
 
 TsArray *ts_argv(void) {
-  if (!argv_cache) argv_cache = ts_array_new(8, 0);
+  if (!argv_cache) {
+    argv_cache = ts_array_new(8, 0, &ts_elem_str);
+    argv_cache->rc = TS_RC_PERSISTENT;
+  }
   return argv_cache;
 }
 
 TsMap *ts_env(void) {
   if (env_cache) return env_cache;
-  env_cache = ts_map_new(1);
+  env_cache = ts_map_new(1, NULL);
+  env_cache->rc = TS_RC_PERSISTENT;
   for (char **e = environ; e && *e; e++) {
     const char *eq = strchr(*e, '=');
     if (!eq) continue;
@@ -1545,7 +1771,7 @@ int32_t ts_exists(TsString *path) { return access(cstr(path), F_OK) == 0; }
 TsArray *ts_readdir(TsString *path) {
   DIR *d = opendir(cstr(path));
   if (!d) throw_errno("ENOENT: cannot read directory", path);
-  TsArray *out = ts_array_new(8, 0);
+  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
   struct dirent *e;
   while ((e = readdir(d))) {
     if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
@@ -1853,7 +2079,7 @@ TsPromise *ts_timer(double ms) {
 
 /// `Promise.all`: resolves once every input has, preserving order.
 TsPromise *ts_promise_all(TsArray *ps) {
-  TsArray *out = ts_array_new(8, ps->len);
+  TsArray *out = ts_array_new(8, ps->len, NULL);
   for (int64_t i = 0; i < ps->len; i++) {
     TsPromise *p = *(TsPromise **)(ps->data + i * 8);
     uint64_t v = ts_await(p);
@@ -1901,16 +2127,48 @@ void ts_set_timeout(void *closure, double ms) {
 // Backed by the dense entry snapshot the collections already build. Iterators
 // are single-pass, so consuming one advances its cursor permanently.
 
-typedef struct {
+typedef struct TsIter {
+  int32_t rc;
+  int32_t kind;
   TsArray *items;
   int64_t pos;
 } TsIter;
 
+/// An iterator keeps the array it walks, so it takes a reference to it. The
+/// snapshot `Map.keys()` builds has no other owner once the expression that
+/// produced it has been consumed, and iterating a freed one is the bug this
+/// exists to prevent.
 TsIter *ts_iter_new(TsArray *a) {
-  TsIter *it = bump(sizeof(TsIter));
+  TsIter *it = bump_k(sizeof(TsIter), TS_K_MISC);
+  it->rc = 1;
+  it->kind = TS_OBJ_ITER;
   it->items = a;
   it->pos = 0;
+  ts_array_dup(a);
   return it;
+}
+
+void ts_iter_dup(TsIter *it) {
+  if (!it || it->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (it->rc < 0) rc_fail("dup of an iterator whose count is already negative", it);
+  if (it->kind != TS_OBJ_ITER)
+    rc_fail("dup of an iterator with a corrupt kind, probably already freed", it);
+#endif
+  it->rc++;
+}
+
+void ts_iter_drop(TsIter *it) {
+  if (!it || it->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (it->rc < 0) rc_fail("drop of an iterator whose count is already negative", it);
+  if (it->kind != TS_OBJ_ITER)
+    rc_fail("drop of an iterator with a corrupt kind, probably already freed", it);
+#endif
+  if (--it->rc > 0) return;
+  ts_array_drop(it->items);
+  it->items = NULL;
+  bump_free(it, sizeof(TsIter));
 }
 
 /// The elements not yet consumed, as an array; the iterator is left exhausted.
@@ -1918,8 +2176,9 @@ TsArray *ts_iter_rest(TsIter *it) {
   TsArray *a = it->items;
   int64_t n = a->len - it->pos;
   if (n < 0) n = 0;
-  TsArray *out = ts_array_new(a->elem_size, n);
+  TsArray *out = ts_array_new(a->elem_size, n, a->eops);
   memcpy(out->data, a->data + it->pos * a->elem_size, (size_t)(n * a->elem_size));
+  array_retain_all(out);
   it->pos = a->len;
   return out;
 }
@@ -1932,10 +2191,18 @@ void *ts_iter_next_slot(TsIter *it) {
 /// Replaces `dst`'s contents with `src`'s, used when building an array
 /// literal that contains a spread.
 void ts_array_adopt(TsArray *dst, TsArray *src) {
+  stat_release((size_t)(dst->cap * dst->elem_size));
+  free(dst->data);
   dst->len = src->len;
   dst->cap = src->cap;
   dst->elem_size = src->elem_size;
   dst->data = src->data;
+  dst->eops = src->eops;
+  // The payload moved rather than being shared, so releasing `src` afterwards
+  // must not free it twice or release the elements a second time.
+  src->data = NULL;
+  src->len = 0;
+  src->cap = 0;
 }
 
 /// One entry per UTF-16 code unit, which is what `split("")` yields. An
@@ -1946,7 +2213,7 @@ void ts_array_adopt(TsArray *dst, TsArray *src) {
 TsArray *ts_str_units(TsString *s) {
   ts_str_flatten(s);
   // One entry per UTF-16 code unit, and `u16len` already counted them.
-  TsArray *out = ts_array_new(8, s->u16len);
+  TsArray *out = ts_array_new(8, s->u16len, &ts_elem_str);
   out->len = 0;
   const char *d = s->data;
   for (int64_t i = 0; i < s->len;) {
@@ -1978,7 +2245,7 @@ TsArray *ts_str_units(TsString *s) {
 /// `for...of` over it yields.
 TsArray *ts_str_chars(TsString *s) {
   ts_str_flatten(s);
-  TsArray *out = ts_array_new(8, 0);
+  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
   const char *d = s->data;
   for (int64_t i = 0; i < s->len;) {
     int adv = utf8_adv((unsigned char)d[i]);

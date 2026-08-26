@@ -113,6 +113,9 @@ pub struct Builder<'a> {
     /// Innermost-last stack of blocks a throw unwinds to. Empty means the
     /// throw leaves the function.
     unwind: Vec<BlockId>,
+    /// The block that installed each of those handlers, which is where
+    /// `longjmp` actually resumes.
+    unwind_entry: Vec<BlockId>,
     /// Handler pops and finally blocks owed by the enclosing `try`s.
     cleanups: Vec<Cleanup<'a>>,
     /// Interned string literals, shared across every body in the module.
@@ -138,6 +141,7 @@ impl<'a> Builder<'a> {
             reachable: std::collections::HashSet::new(),
             this_local: None,
             unwind: Vec::new(),
+            unwind_entry: Vec::new(),
             cleanups: Vec::new(),
             strings: Vec::new(),
             string_index: HashMap::new(),
@@ -399,6 +403,7 @@ impl<'a> Builder<'a> {
         self.loops.clear();
         self.labels.clear();
         self.unwind.clear();
+        self.unwind_entry.clear();
 
         let this = self.body.new_local(
             Ty::Class(cname.to_string()),
@@ -471,6 +476,7 @@ impl<'a> Builder<'a> {
         self.loops.clear();
         self.labels.clear();
         self.unwind.clear();
+        self.unwind_entry.clear();
 
         let this = self.body.new_local(
             Ty::Class(cname.to_string()),
@@ -574,6 +580,7 @@ impl<'a> Builder<'a> {
         self.loops.clear();
         self.labels.clear();
         self.unwind.clear();
+        self.unwind_entry.clear();
 
         for (i, p) in params.items.iter().enumerate() {
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
@@ -629,7 +636,12 @@ impl<'a> Builder<'a> {
                 let (rv, ty, repr) = self.expr(&s.argument)?;
                 let o = self.materialise(rv, ty, repr);
                 self.used_rt.insert("ts_throw");
+                let resume = self.unwind_entry.last().copied();
+                let at = self.cur;
                 self.terminate(Term::Throw(o));
+                if matches!(self.body.blocks[at as usize].term, Term::Throw(_)) {
+                    self.body.blocks[at as usize].resume = resume;
+                }
                 self.stop();
                 Ok(())
             }
@@ -1078,11 +1090,13 @@ impl<'a> Builder<'a> {
             Ty::Bool,
             Repr::Int,
         );
+        let entry_b = self.cur;
         self.terminate(Term::If { cond: fresh_entry, then: body_b, else_: catch_b });
 
         // Inside the block, a call that throws lands in the handler.
         self.start(body_b);
         self.unwind.push(catch_b);
+        self.unwind_entry.push(entry_b);
         let depth = self.cleanups.len();
         self.cleanups.push(Cleanup::PopHandler);
         if let Some(f) = &t.finalizer {
@@ -1095,6 +1109,7 @@ impl<'a> Builder<'a> {
         self.run_cleanups(depth)?;
         self.cleanups.truncate(depth);
         self.unwind.pop();
+        self.unwind_entry.pop();
         self.terminate(Term::Goto(end_b));
 
         // The handler runs with its own try's cleanups already discharged: the
@@ -2749,7 +2764,7 @@ impl<'a> Builder<'a> {
             elem.clone(),
             elem_repr,
         );
-        let slot = self.boxed_temp(elem.clone(), elem_repr);
+        let slot = self.slot_temp(elem.clone(), elem_repr, &Operand::Copy(Place::Local(dst)));
         let call = self.rt_call(
             "ts_array_push_slot",
             vec![Operand::Copy(Place::Local(dst))],
@@ -2781,6 +2796,15 @@ impl<'a> Builder<'a> {
         l
     }
 
+    /// A boxed temporary holding an interior pointer into `base`, which is what
+    /// every runtime helper that hands back a slot returns. The container has
+    /// to outlive the load or store that goes through it.
+    fn slot_temp(&mut self, ty: Ty, repr: Repr, base: &Operand) -> LocalId {
+        let l = self.boxed_temp(ty, repr);
+        self.body.locals[l as usize].borrows = base.local();
+        l
+    }
+
     fn array_method(
         &mut self,
         prop: &str,
@@ -2809,7 +2833,7 @@ impl<'a> Builder<'a> {
                     };
                     let (rv, t, r) = self.expr_as(e, elem, elem_repr)?;
                     let v = self.materialise(rv, t, r);
-                    let slot = self.boxed_temp(elem.clone(), elem_repr);
+                    let slot = self.slot_temp(elem.clone(), elem_repr, &recv);
                     let call =
                         self.rt_call("ts_array_push_slot", vec![recv.clone()], elem.clone(), elem_repr);
                     self.emit(StmtKind::Assign(Place::Local(slot), call));
@@ -2839,10 +2863,10 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::If { cond: have, then: hit, else_: miss });
 
                 self.start(hit);
-                let slot = self.boxed_temp(elem.clone(), elem_repr);
+                let slot = self.slot_temp(elem.clone(), elem_repr, &recv);
                 let call = self.rt_call(helper, vec![recv], elem.clone(), elem_repr);
                 self.emit(StmtKind::Assign(Place::Local(slot), call));
-                let got = RValue::Load(Place::Cell(slot));
+                let got = RValue::Use(Operand::Move(Place::Cell(slot)));
                 let (conv, _, _) = self.convert(got, elem.clone(), elem_repr, &ty, repr);
                 self.emit(StmtKind::Assign(Place::Local(out), conv));
                 self.terminate(Term::Goto(join));
@@ -3108,7 +3132,10 @@ impl<'a> Builder<'a> {
                 let Some((kn, ks)) = key else {
                     return err(span, format!("`{prop}` needs a key"));
                 };
-                let slot = self.boxed_temp(Ty::Num, Repr::Int);
+                let held = !is_set && crate::rc::runtime_counts(&vty);
+                let (slot_ty, slot_repr) =
+                    if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
+                let slot = self.slot_temp(slot_ty, slot_repr, &recv);
                 let call = self.rt_call(
                     "ts_map_insert",
                     vec![recv.clone(), kn, ks],
@@ -3116,7 +3143,7 @@ impl<'a> Builder<'a> {
                     Repr::Int,
                 );
                 self.emit(StmtKind::Assign(Place::Local(slot), call));
-                let bits = if is_set {
+                let stored = if is_set {
                     Operand::Const(Const::Int(0))
                 } else {
                     let Some(e) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
@@ -3124,9 +3151,13 @@ impl<'a> Builder<'a> {
                     };
                     let (rv, t, r) = self.expr_as(e, &vty, Repr::F64)?;
                     let v = self.materialise(rv, t, r);
-                    self.into_temp(RValue::ToBits(v), Ty::Num, Repr::Int)
+                    if held {
+                        v
+                    } else {
+                        self.into_temp(RValue::ToBits(v), Ty::Num, Repr::Int)
+                    }
                 };
-                self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(bits)));
+                self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(stored)));
                 Ok((RValue::Use(recv), ty, repr))
             }
             "has" => {
@@ -3149,7 +3180,10 @@ impl<'a> Builder<'a> {
                 let Some((kn, ks)) = key else {
                     return err(span, "`get` needs a key");
                 };
-                let slot = self.boxed_temp(Ty::Num, Repr::Int);
+                let held = crate::rc::runtime_counts(&vty);
+                let (slot_ty, slot_repr) =
+                    if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
+                let slot = self.slot_temp(slot_ty, slot_repr, &recv);
                 let call =
                     self.rt_call("ts_map_slot", vec![recv, kn, ks], Ty::Num, Repr::Int);
                 self.emit(StmtKind::Assign(Place::Local(slot), call));
@@ -3169,8 +3203,13 @@ impl<'a> Builder<'a> {
                 let join = self.fresh();
                 self.terminate(Term::If { cond: found, then: hit, else_: miss });
                 self.start(hit);
-                let bits = self.into_temp(RValue::Load(Place::Cell(slot)), Ty::Num, Repr::Int);
-                let v = self.into_temp(RValue::FromBits(bits, vty.clone()), vty.clone(), Repr::F64);
+                let v = if held {
+                    self.into_temp(RValue::Load(Place::Cell(slot)), vty.clone(), Repr::F64)
+                } else {
+                    let bits =
+                        self.into_temp(RValue::Load(Place::Cell(slot)), Ty::Num, Repr::Int);
+                    self.into_temp(RValue::FromBits(bits, vty.clone()), vty.clone(), Repr::F64)
+                };
                 let (conv, _, _) = self.convert(RValue::Use(v), vty, Repr::F64, &ty, repr);
                 self.emit(StmtKind::Assign(Place::Local(out), conv));
                 self.terminate(Term::Goto(join));
@@ -3281,9 +3320,14 @@ impl<'a> Builder<'a> {
                     .into_elem()
                     .unwrap_or(Ty::Num)
                     .layout(Repr::F64);
+                let out_elem = ty.inner().clone().into_elem().unwrap_or(Ty::Num);
                 let rv = self.rt_call(
                     "ts_array_new",
-                    vec![Operand::Const(Const::Int(size as i64)), cap],
+                    vec![
+                        Operand::Const(Const::Int(size as i64)),
+                        cap,
+                        elem_ops_operand(&out_elem),
+                    ],
                     ty.clone(),
                     repr,
                 );
@@ -3394,7 +3438,11 @@ impl<'a> Builder<'a> {
                 self.start(hit);
                 match prop {
                     "filter" => {
-                        let slot = self.boxed_temp(elem_ty.clone(), Repr::F64);
+                        let slot = self.slot_temp(
+                            elem_ty.clone(),
+                            Repr::F64,
+                            &Operand::Copy(Place::Local(out)),
+                        );
                         let call = self.rt_call(
                             "ts_array_push_slot",
                             vec![Operand::Copy(Place::Local(out))],
@@ -4049,9 +4097,16 @@ impl<'a> Builder<'a> {
                 ty.inner(),
                 Ty::Map(k, _) if **k == Ty::Str
             ) || matches!(ty.inner(), Ty::Set(t) if **t == Ty::Str);
+            let vty = match ty.inner() {
+                Ty::Map(_, v) => (**v).clone(),
+                _ => Ty::Void,
+            };
             let rv = self.rt_call(
                 "ts_map_new",
-                vec![Operand::Const(Const::Bool(key_is_string))],
+                vec![
+                    Operand::Const(Const::Bool(key_is_string)),
+                    elem_ops_operand(&vty),
+                ],
                 ty.clone(),
                 Repr::F64,
             );
@@ -4332,6 +4387,7 @@ impl<'a> Builder<'a> {
         self.loops.clear();
         self.labels.clear();
         self.unwind.clear();
+        self.unwind_entry.clear();
         self.cleanups.clear();
 
         let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
@@ -4553,6 +4609,7 @@ impl<'a> Builder<'a> {
             vec![
                 Operand::Const(Const::Int(size as i64)),
                 Operand::Const(Const::Int(0)),
+                elem_ops_operand(&elem),
             ],
             ty.clone(),
             Repr::F64,
@@ -4601,7 +4658,11 @@ impl<'a> Builder<'a> {
                     };
                     let (rv, t, r) = self.expr_as(e, &elem, elem_repr)?;
                     let v = self.materialise(rv, t, r);
-                    let slot = self.boxed_temp((*elem).clone(), elem_repr);
+                    let slot = self.slot_temp(
+                        (*elem).clone(),
+                        elem_repr,
+                        &Operand::Copy(Place::Local(out)),
+                    );
                     let call = self.rt_call(
                         "ts_array_push_slot",
                         vec![Operand::Copy(Place::Local(out))],
@@ -4790,6 +4851,11 @@ impl<'a> Builder<'a> {
                         return err(a.span, format!("`{}` is not supported yet in the MIR builder", other.as_str()))
                     }
                 };
+                // JavaScript reads the target before it evaluates the right
+                // hand side, so `acc += f()` uses the value `acc` had on the
+                // way in even when `f` assigns to it. Reading it in the
+                // statement that stores the result would read it afterwards.
+                let old = self.into_temp(RValue::Load(place.clone()), ty.clone(), repr);
                 let (rrv, rt, rr) = if bin == BinOp::Concat {
                     self.expr(&a.right)?
                 } else {
@@ -4801,7 +4867,7 @@ impl<'a> Builder<'a> {
                 } else {
                     r
                 };
-                RValue::Binary(bin, Operand::Copy(place.clone()), r)
+                RValue::Binary(bin, old, r)
             }
         };
         self.emit(StmtKind::Assign(place.clone(), rv));
@@ -4905,4 +4971,14 @@ fn node_id_of_logical(l: &LogicalExpression<'_>) -> NodeId {
 }
 fn node_id_of_cond(c: &ConditionalExpression<'_>) -> NodeId {
     c.node_id()
+}
+
+/// The element operations an array of this type walks its payload with, as the
+/// third argument to `ts_array_new`. Absent where the elements are not counted,
+/// which is also where nothing retained them.
+fn elem_ops_operand(elem: &Ty) -> Operand {
+    match crate::rc::elem_ops(elem) {
+        Some(name) => Operand::Const(Const::Global(name)),
+        None => Operand::Const(Const::Undef),
+    }
 }
