@@ -151,12 +151,6 @@ pub struct Lambda {
 }
 
 impl Analysis {
-    pub fn ty_of(&self, e: &Expression<'_>) -> Ty {
-        self.ty.get(&e.node_id()).cloned().unwrap_or(Ty::Void)
-    }
-    pub fn repr_of(&self, e: &Expression<'_>) -> Repr {
-        self.repr.get(&e.node_id()).copied().unwrap_or(Repr::F64)
-    }
 }
 
 pub struct Infer<'a> {

@@ -82,7 +82,7 @@ for (let i = 0; i < N; i++) {
 
 `p` never leaves the iteration. `infer.rs` marks a `const x = new C(...)` as
 non-escaping when every single use of `x` is the object of a field access, and
-`lower.rs` then gives it an `alloca` in the entry block rather than a heap
+`emit.rs` then gives it an `alloca` in the entry block rather than a heap
 allocation. LLVM's SROA promotes the fields to registers, the object disappears
 entirely, and on this benchmark the induction-variable pass then closes the
 whole loop into a formula.

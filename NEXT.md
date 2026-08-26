@@ -10,30 +10,30 @@ cheap, and make "no leaks" true rather than nearly true.
 
 ## Non-negotiable, in priority order
 
-1. `./test.sh`, `./conformance.sh`, `./benchmarks/verify.sh` and
-   `./runtime/tests/run.sh` stay green. `MODE=--rc ./mir-test.sh` and
-   `MODE=--mir ./mir-test.sh` must report the same count, and neither may
-   report a failure. A program that behaves differently with counting on than
-   with it off is a bug in the counting, never in the program.
+1. `./test.sh`, `./conformance.sh`, `./benchmarks/verify.sh`,
+   `./runtime/tests/run.sh` and `./rc-test.sh` stay green. There is no longer a
+   second path to check against, so the references are bun, node and
+   `tsc --strict`, which are stronger ones. A program that behaves differently
+   under `--rc-check` than without it is a bug in the counting, never in the
+   program.
 2. Fix causes. Do not weaken a test, narrow an example, or special-case a
    benchmark. A construct that is not supported is a compile error naming it,
    never a silent miscompile.
 3. Build every counting change against `--rc-check`, which poisons a block
    before it returns to the free list and traps on a count that has gone wrong.
    It found four of the five bugs in the last round at the point of the mistake
-   rather than as a plausible wrong answer several seconds later. Run the
-   suites both with and without it: `MODE="--rc --rc-check" ./mir-test.sh`.
+   rather than as a plausible wrong answer several seconds later. `rc-test.sh`
+   runs every program both ways.
 4. Measure. `benchmarks/memory.sh` reports peak RSS against bun and node, and
    `--stats` reports bytes allocated and bytes still live at exit. A memory
    change with no number attached is not finished.
 
 ## Where this stands
 
-The compiler has two paths. `lower.rs` walks the AST straight to LLVM and is
-still the default. The MIR path (`build.rs` to `mir.rs` to `emit.rs`) is
-selected with `--mir`, and `--rc` adds counting on top of it. Thirty-nine of
-forty-five programs compile through the MIR path and produce byte-identical
-output to the AST path, with or without `--rc`.
+There is one path: `build.rs` to `mir.rs` to `rc.rs` to `emit.rs`. Reference
+counting is always on and there is no flag for it. `lower.rs`, the direct
+walk from the AST to LLVM, is deleted; it was 5,800 lines and the whole
+compiler is now 14,400.
 
 `rc.rs` implements three rules. A counted local owns what it holds and starts
 holding nothing. Storing releases what was there and takes what arrives, and a
@@ -82,9 +82,9 @@ as it does today for a class's vtable pointer.
 
 Three things to work out before starting:
 
-- **`lower.rs` shares the layouts.** Both backends emit `%C.Name`, `%S.n`,
-  `%T.n` and `%Env.n`, and `infer.rs` computes the `size` passed to `ts_alloc`.
-  All three have to move together or the AST path reads the wrong offsets.
+- **`infer.rs` computes the size.** `emit.rs` emits `%C.Name`, `%S.n`, `%T.n`
+  and `%Env.n`, and `infer.rs::finish_layouts` computes the `size` passed to
+  `ts_alloc`. The two have to move together or the header overwrites a field.
 - **An object the escape analysis put on the stack must never be released.**
   `New { on_stack: true }` is an `alloca`, and the answer is free: the alloca is
   zero-initialised, and a count of zero already means persistent.
@@ -173,43 +173,27 @@ scheduler parks a task mid-frame at `ts_await`, so a task that is never resumed
 also has to run its releases; work out what happens to a parked frame that is
 dropped.
 
-## 5. Finish the MIR path and delete the other one
+## 5. Nothing checks one lowering against another any more
 
-Six programs still compile only through the AST path:
+`mir-test.sh` compared the two paths, and with one path left it is gone.
+`rc-test.sh` replaces it with a weaker axis: every program with and without
+`--rc-check`.
 
-```
-closures.ts      a named function used as a value, which needs a closure thunk
-stdlib.ts        it.next() on an iterator
-iterators.ts     the same
-classes.ts       get and set accessors
-tuples.ts        destructuring in a for-of binding
-concurrent.ts    new Promise
-```
-
-Two more constructs miscompile rather than being rejected, both on `--mir` with
-or without `--rc`, and both reduce to one line:
+That is a real loss of coverage, and three miscompiles found in the last round
+show what it cost even when the comparison existed. Each was a construct no
+example happened to use, so nothing compared it against anything:
 
 ```ts
-const f = (s: string): string => s;   // 'ptr' stored into a slot typed double
-a.find(p); a.some(p); a.every(p);     // load void, from an unfilled result
+isNaN(Number("zz"))                   // false: the NaN was held as an integer
+(a, b) => a.localeCompare(b)          // an i32 stored into a double slot
+function f([a, b]: [number, string])  // a double loaded as a pointer
+acc += f()                            // read the target after evaluating f
 ```
 
-The first is `build.rs::var_repr` defaulting for a binding whose type it did not
-find; the second is `array_iter` leaving `out` unwritten on a path. Neither is
-deep, and until they are fixed neither is a compile error naming the construct,
-which rule 2 says it has to be.
-
-Nothing catches this class of bug today: `mir-test.sh` compares the two paths
-only on programs an example happens to contain, so a construct no example uses
-diverges silently. Both of the above, and the evaluation-order bug that
-`acc += f()` turned out to be, were found by writing a program rather than by a
-suite. A generator that walks the grammar would be worth more than any of the
-individual fixes.
-
-When `mir-test.sh` reports zero not-yet-supported, make `--mir` the default,
-delete `lower.rs`'s AST walk, and remove the flag. Until then `lower.rs` is the
-reference the MIR path is checked against, which is worth more than the
-duplication costs.
+All four were found by writing a program, not by a suite. A generator that
+walks the grammar and differentially tests against node would be worth more
+than any individual fix. Failing that, every construct the builder handles
+needs an example that exercises it.
 
 ## Traps, all of which cost a debugging session already
 
@@ -284,6 +268,16 @@ initialiser for it has the wrong number of elements.
 to `Int`, which is where the demotion fixpoint starts. Defaulting the other way
 is not merely slower: it stops an integer loop folding to its closed form and
 turns `02_loop_overhead` from 0 ms into a hundred million float iterations.
+
+**An absent representation reads back as `Int`, so every path has to record
+one.** `infer.rs::rp_call` returned early from a call it did not recognise
+without walking the arguments, and the nested expression then held a NaN as an
+integer. `rp_args` exists so no path can return without walking them.
+
+**`emit.rs::coerce` asserts rather than falling through.** It had no
+`i32`-to-`double` rule and returned the value unchanged, which stored four
+bytes into an eight-byte slot. A missing conversion between two scalar types is
+now a panic naming both.
 
 **`--stats` lies unless every free path accounts for itself.** `map_reindex` freed
 the old index table without releasing it, which read as a 64 KB leak that was not

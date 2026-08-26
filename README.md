@@ -14,7 +14,14 @@ No VM, no JIT, no bytecode: the output is an ordinary Mach-O/ELF binary.
    |                                bounds-check removal, escape analysis
    v
  Analysis (NodeId -> Ty, Repr)
-   |  lower.rs                      LLVM IR, TBAA metadata, no type logic
+   |  build.rs                      a control flow graph, no type logic
+   v
+ MIR (blocks, places, operands)
+   |  rc.rs                         reference counting, placed by liveness
+   |  verify.rs                     the graph is still a graph
+   v
+ MIR + dup/drop
+   |  emit.rs                       LLVM IR
    v
  LLVM IR  ->  clang -O3  ->  object + runtime.c  ->  binary
 ```
@@ -43,16 +50,15 @@ tsllvm run wc.ts -- -o out.txt # `--` separates the program's own flags
 Options: `--fast-math`, `--strict-f64`, `--unchecked-index`, `--show-repr`,
 `-O0..-O3`.
 
-A second path lowers through a mid-level representation before LLVM, which is
-where reference counting is inserted. `--mir` selects it, `--rc` adds counting,
-`--rc-check` poisons a freed block and traps on a count that has gone wrong, and
-`--stats` reports bytes allocated and bytes still live at exit.
+Reference counting is always on. `--rc-check` poisons a freed block and traps on
+a count that has gone wrong, and `--stats` reports bytes allocated and bytes
+still live at exit.
 
 ```
 ./test.sh              # differential test against node, in both repr modes
 ./conformance.sh       # every example vs bun AND node AND `tsc --strict`
 ./benchmarks/verify.sh # every benchmark byte-identical to the reference
-./mir-test.sh          # MIR path vs AST path; MODE=--rc adds counting
+./rc-test.sh           # every program with and without --rc-check
 RUNS=7 ./benchmarks/run.sh
 ./benchmarks/memory.sh # peak RSS and bytes live at exit, against bun and node
 ```
@@ -206,19 +212,21 @@ that is no longer TypeScript.
 
 The answer taken here is the second, in the shape Koka and Lean 4 use: Perceus
 reference counting inserted over the MIR, where liveness decides where a value
-is let go. `--rc` turns it on. Every counted type carries a count and a kind in
-its first two words, a store takes a reference and the last read gives one up,
-and the allocator recycles through segregated free lists so that freeing and
-reallocating the same size hits the same address.
+is let go. It is the only path; there is no flag and no way to turn it off.
+Every counted type carries a count and a kind in its first two words, a store
+takes a reference and the last read gives one up, and the allocator recycles
+through segregated free lists so that freeing and reallocating the same size
+hits the same address.
 
 It is not finished, and what is missing is worth stating exactly:
 
 - Strings, arrays, iterators, maps and sets are counted. Class instances,
   structural objects, tuples, closures and their captured environments are not,
   so a program built from those still leaks. On `wc.ts` over a 5.3 MB input,
-  which is strings and arrays throughout, bytes still live at exit go from
-  76,779,368 to 936, and median peak RSS from 78.7 MB to 74.2 MB, against
-  100.8 MB for bun and 179.9 MB for node.
+  which is strings and arrays throughout, bytes still live at exit are 936 out
+  of 76,779,384 allocated, and median peak RSS is 73.5 MB against 100.8 MB for
+  bun and 179.9 MB for node. Before counting it was 78.7 MB with every one of
+  those 76 MB still held.
 - A `throw` is a `longjmp`, so the releases between the throw and its handler
   are skipped. Values held only by the frames in between leak on that path.
   Frames caught by a `try` in their own function are correct; the rest are not.
@@ -253,7 +261,11 @@ size of that subset is set by how much runtime you are willing to ship.
 ```
 src/ty.rs      Ty (the TypeScript type) and Repr (i64 or double)
 src/infer.rs   type check, representation fixpoint, BCE, escape analysis
-src/lower.rs   LLVM IR emission; contains no type inference
+src/mir.rs     the mid-level representation
+src/build.rs   AST to MIR; the only place that knows about syntax
+src/rc.rs      reference counting, placed by liveness
+src/verify.rs  invariants checked between passes
+src/emit.rs    MIR to LLVM IR; contains no type inference
 src/main.rs    driver
 runtime/       strings (ropes), arrays, bump allocator, printing
 benchmarks/    Perry's suite, vendored; run.sh and verify.sh

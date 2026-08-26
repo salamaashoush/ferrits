@@ -1,6 +1,6 @@
 //! A control flow graph with explicit ownership, between `infer` and `lower`.
 //!
-//! `lower.rs` used to walk the AST and emit LLVM IR directly. That works right
+//! An earlier version walked the AST and emitted LLVM IR directly. That works right
 //! up until something has to be inserted at a point the AST does not name: the
 //! unwind edge out of a call inside a `try`, the path a `break` takes through
 //! two enclosing scopes, the frame of a coroutine parked at an `await` that is
@@ -9,7 +9,7 @@
 //!
 //! The shape is rustc's MIR, because drop elaboration is the problem it was
 //! designed for. Locals rather than SSA, so an assignment is an assignment;
-//! LLVM's `mem2reg` rebuilds SSA afterwards, which is what `lower.rs` already
+//! LLVM's `mem2reg` rebuilds SSA afterwards, which is what the direct walk already
 //! relied on. Basic blocks end in a terminator that names its successors,
 //! including where control goes when a call unwinds.
 //!
@@ -507,7 +507,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
 
 // ------------------------------------------------------------ printing
 //
-// `tsllvm emit --mir` prints this. Reading the release placement is the only
+// `tsllvm --emit-mir` prints this. Reading the release placement is the only
 // practical way to tell a correct insertion from a plausible one.
 
 impl std::fmt::Display for Body {

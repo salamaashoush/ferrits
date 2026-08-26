@@ -35,6 +35,9 @@ pub struct Emitter<'a> {
     /// Top-level functions used as values. Each gets a thunk with the closure
     /// ABI that forwards to the real one.
     pub fn_thunks: BTreeSet<String>,
+    /// Whether floating point arithmetic may be reassociated. Off by default,
+    /// because `(a + b) + c` and `a + (b + c)` are different doubles.
+    pub fast_math: bool,
     /// The LLVM type held in each module global.
     global_ll: std::collections::HashMap<String, &'static str>,
 }
@@ -62,6 +65,7 @@ impl<'a> Emitter<'a> {
             envs: Vec::new(),
             frames: Vec::new(),
             fn_thunks: BTreeSet::new(),
+            fast_math: false,
             global_ll: std::collections::HashMap::new(),
         }
     }
@@ -532,9 +536,10 @@ impl<'a> Emitter<'a> {
                 let t = self.t();
                 match op {
                     UnOp::Neg if ll == "double" => {
-                        self.line(format!("{t} = fneg double {v}"))
+                        let ff = self.ffast();
+                        self.line(format!("{t} = fneg {ff}double {v}"))
                     }
-                    UnOp::Neg => self.line(format!("{t} = sub i64 0, {v}")),
+                    UnOp::Neg => self.line(format!("{t} = sub nsw i64 0, {v}")),
                     UnOp::Not => self.line(format!("{t} = xor i1 {v}, true")),
                     UnOp::BitNot => self.line(format!("{t} = xor i64 {v}, -1")),
                     UnOp::Trunc32 => {
@@ -789,6 +794,11 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// The flags `--fast-math` puts on every floating point instruction.
+    fn ffast(&self) -> &'static str {
+        if self.fast_math { "reassoc nsz contract arcp " } else { "" }
+    }
+
     fn binary(&mut self, b: &Body, op: BinOp, x: &Operand, y: &Operand) -> (String, String) {
         if op == BinOp::Concat {
             let (a, _) = self.operand(b, x);
@@ -813,17 +823,22 @@ impl<'a> Emitter<'a> {
             "i64"
         };
 
+        // `nsw` is what lets the loop machinery recognise an integer
+        // induction variable: a counter the analysis proved integral does not
+        // wrap, and saying so is the difference between a folded loop and a
+        // hundred million iterations.
+        let ff = self.ffast();
         let instr = match (op, f) {
-            (BinOp::Add, false) => format!("add i64 {a}, {c}"),
-            (BinOp::Add, true) => format!("fadd double {a}, {c}"),
-            (BinOp::Sub, false) => format!("sub i64 {a}, {c}"),
-            (BinOp::Sub, true) => format!("fsub double {a}, {c}"),
-            (BinOp::Mul, false) => format!("mul i64 {a}, {c}"),
-            (BinOp::Mul, true) => format!("fmul double {a}, {c}"),
+            (BinOp::Add, false) => format!("add nsw i64 {a}, {c}"),
+            (BinOp::Add, true) => format!("fadd {ff}double {a}, {c}"),
+            (BinOp::Sub, false) => format!("sub nsw i64 {a}, {c}"),
+            (BinOp::Sub, true) => format!("fsub {ff}double {a}, {c}"),
+            (BinOp::Mul, false) => format!("mul nsw i64 {a}, {c}"),
+            (BinOp::Mul, true) => format!("fmul {ff}double {a}, {c}"),
             (BinOp::Div, false) => format!("sdiv i64 {a}, {c}"),
-            (BinOp::Div, true) => format!("fdiv double {a}, {c}"),
+            (BinOp::Div, true) => format!("fdiv {ff}double {a}, {c}"),
             (BinOp::Rem, false) => format!("srem i64 {a}, {c}"),
-            (BinOp::Rem, true) => format!("frem double {a}, {c}"),
+            (BinOp::Rem, true) => format!("frem {ff}double {a}, {c}"),
             (BinOp::BitAnd, _) if all == "i1" => format!("and i1 {a}, {c}"),
             (BinOp::BitOr, _) if all == "i1" => format!("or i1 {a}, {c}"),
             (BinOp::BitXor, _) if all == "i1" => format!("xor i1 {a}, {c}"),

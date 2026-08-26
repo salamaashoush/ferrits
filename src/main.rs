@@ -3,7 +3,6 @@ mod builtins;
 mod mir;
 mod emit;
 mod infer;
-mod lower;
 mod modules;
 mod rc;
 mod rt;
@@ -72,8 +71,6 @@ fn main() {
     let mut stats = false;
     let mut lto = true;
     let mut emit_mir = false;
-    let mut use_mir = false;
-    let mut use_rc = false;
     let mut rc_check = false;
 
     let mut it = args.iter();
@@ -89,11 +86,6 @@ fn main() {
             "--rc-check" => rc_check = true,
             "--no-lto" => lto = false,
             "--emit-mir" => emit_mir = true,
-            "--mir" => use_mir = true,
-            "--rc" => {
-                use_mir = true;
-                use_rc = true;
-            }
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = a.clone(),
             "-o" => output = it.next().map(PathBuf::from),
             "-h" | "--help" => return usage(),
@@ -165,9 +157,7 @@ fn main() {
                 all.push(body);
                 all.extend(std::mem::take(&mut b.extra));
                 for body in &mut all {
-                    if use_rc {
-                        rc::insert(body);
-                    }
+                    rc::insert(body);
                 }
                 for (i, s) in b.strings.iter().enumerate() {
                     println!("str#{i} = {s:?}");
@@ -184,54 +174,12 @@ fn main() {
         }
     }
 
-    if false {
-        let mut b = build::Builder::new(&analysis, &semantic);
-        match b.build_main(&parsed.program) {
-            Ok(body) => {
-                if let Err(problems) = verify::verify(&body) {
-                    for p in &problems {
-                        eprintln!("tsllvm: malformed MIR: {p}");
-                    }
-                    std::process::exit(1);
-                }
-                if let Err(problems) = verify::check_initialised(&body) {
-                    for p in &problems {
-                        eprintln!("tsllvm: malformed MIR: {p}");
-                    }
-                    std::process::exit(1);
-                }
-                for (i, s) in b.strings.iter().enumerate() {
-                    println!("str#{i} = {s:?}");
-                }
-                println!("{body}");
-            }
-            Err(e) => {
-                report(&e);
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-
     let module_name = input.file_name().unwrap().to_string_lossy().to_string();
-    let opts = lower::Opts { fast_math };
-    // The MIR path is selected explicitly while it grows; the direct-from-AST
-    // path stays the default until it passes every suite.
-    let ir = if use_mir {
-        match build_via_mir(&parsed.program, &semantic, &analysis, &module_name, use_rc) {
-            Ok(ir) => ir,
-            Err(e) => {
-                report(&e);
-                std::process::exit(1);
-            }
-        }
-    } else {
-        match lower::lower(&parsed.program, &semantic, &analysis, &module_name, opts) {
-            Ok(ir) => ir,
-            Err(e) => {
-                report(&e);
-                std::process::exit(1);
-            }
+    let ir = match build_via_mir(&parsed.program, &semantic, &analysis, &module_name, fast_math) {
+        Ok(ir) => ir,
+        Err(e) => {
+            report(&e);
+            std::process::exit(1);
         }
     };
 
@@ -400,11 +348,7 @@ OPTIONS
                   allocation path is unchanged
     --no-lto      link the runtime without cross-module inlining
     --emit-mir    print the mid-level representation and stop
-    --rc          insert reference counting over the MIR (implies --mir)
     --rc-check    trap on a reference counting mistake instead of carrying on
-    --mir         compile through the MIR path rather than straight from the
-                  AST; the two produce the same program, and this becomes the
-                  only path once it passes every suite
     --emit-llvm   same as the `emit` command
     --run         same as the `run` command"
     );
@@ -418,7 +362,7 @@ fn build_via_mir(
     semantic: &oxc_semantic::Semantic<'_>,
     analysis: &infer::Analysis,
     module_name: &str,
-    use_rc: bool,
+    fast_math: bool,
 ) -> Result<String, infer::Error> {
     let mut b = build::Builder::new(analysis, semantic);
     b.declare_globals(program);
@@ -435,22 +379,20 @@ fn build_via_mir(
             }
             std::process::exit(1);
         }
-        if use_rc {
-            let r = rc::insert(body);
-            if std::env::var_os("TSLLVM_RC_STATS").is_some() {
-                eprintln!(
-                    "rc {}: {} dup, {} drop, {} cancelled",
-                    body.name, r.dups, r.drops, r.cancelled
-                );
+        let r = rc::insert(body);
+        if std::env::var_os("TSLLVM_RC_STATS").is_some() {
+            eprintln!(
+                "rc {}: {} dup, {} drop, {} cancelled",
+                body.name, r.dups, r.drops, r.cancelled
+            );
+        }
+        // A pass that produces a malformed graph is caught here rather than at
+        // run time, which is the whole reason the verifier exists.
+        if let Err(problems) = verify::verify(body) {
+            for p in &problems {
+                eprintln!("tsllvm: reference counting produced malformed MIR: {p}");
             }
-            // A pass that produces a malformed graph is caught here rather
-            // than at run time, which is the whole reason the verifier exists.
-            if let Err(problems) = verify::verify(body) {
-                for p in &problems {
-                    eprintln!("tsllvm: reference counting produced malformed MIR: {p}");
-                }
-                std::process::exit(1);
-            }
+            std::process::exit(1);
         }
     }
     let strings = b.strings.clone();
@@ -458,6 +400,7 @@ fn build_via_mir(
     e.envs = std::mem::take(&mut b.envs);
     e.frames = std::mem::take(&mut b.frames);
     e.fn_thunks = std::mem::take(&mut b.fn_thunks);
+    e.fast_math = fast_math;
     e.globals_of(&b.global_defs());
     Ok(e.module(&bodies, module_name))
 }

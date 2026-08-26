@@ -1,6 +1,8 @@
 # Status
 
-`./test.sh`, `./conformance.sh` and `./benchmarks/verify.sh` all pass.
+`./test.sh`, `./conformance.sh`, `./benchmarks/verify.sh` and `./rc-test.sh`
+all pass. Everything compiles through the MIR, with reference counting always
+on; the direct-from-AST path is gone.
 
 - [x] A. Closures and function types (lambda lifting, boxed captured cells)
 - [x] B. Object literals, interfaces, `null`/`undefined`, `try`/`catch`/`throw`
@@ -10,6 +12,7 @@
 - [x] F. Strict TypeScript conformance (`noUncheckedIndexedAccess` by default)
 - [x] G. Optional chaining, `try`/`finally`, default parameters, destructuring
 - [x] H. Tuples, class inheritance with vtables, getters and setters
+- [x] I. A mid-level representation, and Perceus reference counting over it
 
 ## Not implemented
 
@@ -21,4 +24,7 @@ These are compile errors with a specific message, never silent divergence:
 - multi-file `import` of your own modules (only `node:` builtins resolve)
 - decorators, `abstract`, `static` members, private `#fields`
 - builtins as first-class values (`arr.map(String)`)
-- a garbage collector: memory is bump-allocated and never freed
+- reference counting for class instances, structural objects, tuples and
+  closures: those four still leak, everything else is released
+- cycle detection, which will be a compile error rather than a collector
+- releasing what a `throw` skips on its way to a handler in another frame

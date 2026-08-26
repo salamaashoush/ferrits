@@ -1,5 +1,5 @@
 //! Signatures for the built-in methods. `infer.rs` uses this to type a call and
-//! `lower.rs` uses the same names to pick an implementation, so the two cannot
+//! `build.rs` uses the same names to pick an implementation, so the two cannot
 //! drift apart.
 
 use crate::ty::{FnTy, Ty};
