@@ -408,6 +408,14 @@ struct Effects {
     assigned: HashSet<SymbolId>,
     /// Arrays whose length the body may change.
     resized: HashSet<SymbolId>,
+    /// The body calls something this pass cannot see into.
+    ///
+    /// Naming `pop` is not enough: a closure that pops is a call to an
+    /// identifier, and a loop bounded by `a.length` whose body shrinks `a`
+    /// before reading `a[i]` reads past the end. The read is inside the
+    /// allocation, so it answers with rubbish rather than trapping, which is
+    /// the worst way for it to be wrong.
+    opaque_call: bool,
     /// The induction variable and the array whose length bounds it, for the
     /// fact currently under test. A store through that exact pair is the one
     /// store that cannot resize.
@@ -5581,6 +5589,22 @@ impl<'a> Infer<'a> {
 // ------------------------------------------ pass C: bounds-check removal
 
 impl<'a> Infer<'a> {
+    /// A call that cannot change an array's length, whoever it is called on.
+    ///
+    /// Everything in `Math` and `Number` answers from its arguments, and every
+    /// string method leaves its receiver alone and hands back a new value. A
+    /// call to anything else may reach any array the program holds, including
+    /// through a closure, so it has to count as opaque.
+    fn harmless_call(&self, c: &'a CallExpression<'a>) -> bool {
+        let Expression::StaticMemberExpression(m) = &c.callee else { return false };
+        let prop = m.property.name.as_str();
+        if let Some(g) = self.global_name(&m.object) {
+            return matches!(g.as_str(), "Math" | "Number");
+        }
+        matches!(self.a.ty.get(&m.object.node_id()).map(|t| t.inner()), Some(Ty::Str))
+            && crate::builtins::string_method(prop).is_some()
+    }
+
     fn bce_pass(&mut self, program: &'a Program<'a>) {
         for top in crate::loader::top_level(&program.body) {
             match top {
@@ -5654,7 +5678,11 @@ impl<'a> Infer<'a> {
         // The body must not move the induction variable or resize the array.
         let mut eff = Effects { exempt: Some((iv, arr)), ..Effects::default() };
         self.collect_effects(&s.body, &mut eff);
-        if eff.assigned.contains(&iv) || eff.assigned.contains(&arr) || eff.resized.contains(&arr) {
+        if eff.assigned.contains(&iv)
+            || eff.assigned.contains(&arr)
+            || eff.resized.contains(&arr)
+            || eff.opaque_call
+        {
             return None;
         }
         Some(LoopFact { iv, bound_array: Some(arr), nonneg: true })
@@ -5755,6 +5783,9 @@ impl<'a> Infer<'a> {
                 }
             }
             Expression::CallExpression(c) => {
+                if !self.harmless_call(c) {
+                    eff.opaque_call = true;
+                }
                 if let Expression::StaticMemberExpression(m) = &c.callee {
                     let p = m.property.name.as_str();
                     if p == "push" || p == "pop" {
