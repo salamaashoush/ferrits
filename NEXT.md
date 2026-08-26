@@ -4,9 +4,10 @@ Paste this as the next task.
 
 ---
 
-Work in `/Users/sashoush/Workspace/tsllvm`. Reference counting covers five
-types and is correct for them. Finish it: make it cover the rest, make it
-cheap, and make "no leaks" true rather than nearly true.
+Work in `/Users/sashoush/Workspace/tsllvm`. Every heap value is counted and
+every program compiles through one path. What is left is making the counting
+cheap, making the two remaining leaks go away, and turning a cycle into a
+compile error.
 
 ## Non-negotiable, in priority order
 
@@ -40,59 +41,53 @@ holding nothing. Storing releases what was there and takes what arrives, and a
 value that arrives borrowed is incremented first. Every read borrows, so the
 last read is where a value lets go. Liveness gives all three.
 
-Strings, arrays, iterators, maps and sets are counted. On `wc.ts` over a 5.3 MB
-input that is the whole program: bytes still live at exit went from 76,779,368
-to 936, and median peak RSS from 78.7 MB to 74.2 MB, against 100.8 MB for bun
-and 179.9 MB for node. Total bytes allocated did not move, because the program
-genuinely does allocate 76 MB; what changed is that it gives them back.
+Everything is counted: strings, arrays, iterators, maps, sets, class instances,
+structural objects, tuples, closures, captured environments, the cells a
+captured variable is assigned through, and boxed optionals. Measured over five
+hundred rounds each, every one of those ends with the same 432 bytes live that
+an empty program does. On `wc.ts` over a 5.3 MB input, 808 bytes are live at
+exit out of 76,779,416 allocated, and median peak RSS is 73.5 MB against
+100.8 MB for bun and 179.9 MB for node.
 
-Every counted object now begins with the same two words:
+Every counted object carries the same two words:
 
 ```c
 int32_t rc;    // >0 thread-local, <0 shared and atomic, 0 persistent
 int32_t kind;  // a tag per type, so --rc-check catches a drop of a freed block
 ```
 
-An array cannot have its release specialised at the site, because its payload
-is uniform and the compiler does not lay it out. It carries a `TsElemOps`
-instead: one static constant per element type, holding that type's dup and drop.
-`rc::elem_ops` names it, `ts_array_new` takes it, and whoever builds the array
-decides. That is what keeps `Map.keys()`, which hands back the map's own keys,
-from being released by an array that never took a reference to them.
+Where they sit differs, and the difference is deliberate. A string, an array, a
+map and an iterator keep them as their first two fields, because the runtime
+lays those out. Everything the *compiler* lays out keeps them in the eight bytes
+*before* the pointer: no field index, struct size or `getelementptr` in the
+emitter had to move, and an object the escape analysis put in the frame reserves
+the same eight bytes zeroed, which reads as persistent.
 
-## 1. Count the rest
+An array cannot have its release specialised at the site, because its payload is
+uniform and the compiler does not lay it out. It carries a `TsElemOps` instead:
+one static constant per element type, holding that type's dup and drop. That is
+what keeps `Map.keys()`, which hands back the map's own keys, from being
+released by an array that never took a reference to them. A closure carries the
+same thing for its environment, because a function type says nothing about what
+a lambda captured.
 
-`rc::runtime_counts` answers true for `Str`, `Array`, `Iter`, `Map` and `Set`.
-What is left is everything the compiler lays out itself: class instances,
-structural objects, tuples, closures, closure environments, coroutine frames,
-boxed options and captured cells. Measured, one round of five hundred:
+## 1. Two things still leak
 
-```
-class with two fields   192 bytes leaked per round
-object literal          192
-Error in a catch        240
-arrow function          32   (the closure and its environment)
-```
+**A `throw` skips the frames between it and its handler.** The runtime unwinds
+with `setjmp` and `longjmp`, so no release placed in those frames runs. A throw
+caught by a `try` in its own function is right: it records the block that
+installed the handler in `Block::resume`, and `rc.rs` treats everything live
+there as still held. A throw that leaves its function does not.
 
-For these the layout is known, so the release is a function per class and per
-shape emitted next to it rather than a type descriptor the runtime walks: that
-is what Koka and Lean do, and it inlines. The header goes in the layout as
-fields zero and one, and `emit.rs::field_bias` already exists to shift past it,
-as it does today for a class's vtable pointer.
+Making it real means `invoke` and landing pads, a personality routine, and a
+runtime that raises rather than jumps. The MIR already records the unwind edge
+on `Term::Call` and `emit.rs` deliberately does not branch on it.
 
-Three things to work out before starting:
-
-- **`infer.rs` computes the size.** `emit.rs` emits `%C.Name`, `%S.n`, `%T.n`
-  and `%Env.n`, and `infer.rs::finish_layouts` computes the `size` passed to
-  `ts_alloc`. The two have to move together or the header overwrites a field.
-- **An object the escape analysis put on the stack must never be released.**
-  `New { on_stack: true }` is an `alloca`, and the answer is free: the alloca is
-  zero-initialised, and a count of zero already means persistent.
-- **A base-typed pointer needs the derived class's release.** A polymorphic
-  class already has a vtable; a fixed slot in it is the obvious place.
-
-Do it one kind at a time, widening `runtime_counts` as each lands, with the
-suites green in between.
+**A coroutine frame is not counted.** The scheduler parks a task mid-frame at
+`ts_await`, so a task that is never resumed keeps whatever the frame held.
+`FieldOwner::Frame` has a layout like any other and `layout_fields` returns no
+fields for it, which is where to start; work out what happens to a parked frame
+that is dropped.
 
 ## 2. Make the counting cheap
 
@@ -101,6 +96,12 @@ every last read, including the pairs that immediately cancel. Perceus is the
 set of transformations that removes them. Read the paper before starting:
 Reinking, Xie, de Moura and Leijen, *Perceus: Garbage Free Reference Counting
 with Reuse*. It ships in Koka and in Lean 4.
+
+Two of the three are partly in. An object the escape analysis kept in the frame
+is not counted at all, and a parameter a function only reads is borrowed rather
+than retained. Without the second, ten million calls to a one-line method cost
+15 ms against 0, because every call incremented `this` on entry and released it
+on the way out.
 
 **Ownership passing.** `Operand` already distinguishes `Copy` from `Move`, and
 the builder emits `Copy` almost everywhere. Where a read is the last one *and*
@@ -112,12 +113,19 @@ and the caller's new one cancel. The distinction that matters: a runtime helper
 *borrows* its arguments, so a move into one leaks. Work out per position whether
 ownership transfers, rather than per local.
 
-**Borrowed parameters.** Every counted parameter is incremented on entry today,
-because a call does not hand its arguments over. Where a function only reads a
-parameter and never stores it anywhere that outlives the call, the increment and
-the matching release are both unnecessary. This needs an interprocedural summary
-computed to a fixed point over the call graph, which does not exist yet and
-which stage 3 below also wants.
+**Borrowed parameters, the rest of them.** `rc::mark_borrowed_params` answers
+the easy question: a parameter is borrowed when nothing in the body retains it,
+where retaining means a container store, an aggregate element, a return, a
+throw, or a copy into a local. That last clause is what makes it conservative,
+because a copy into a local is how almost everything is written. Following the
+copy to see whether *it* is retained needs the same fixed point over the call
+graph that stage 3 wants.
+
+**Old values at a container store.** `arr[i] = s` and `obj.f = s` take a
+reference for `s` and never release what was there. That is a leak on every
+overwrite, and it is not the same rule as the others: the store has to read the
+old value first, and the slot a `push` hands back is fresh and zeroed while the
+one `unshift` hands back is not.
 
 **Reuse.** A value whose count reaches one at the point it is consumed can be
 updated in place instead of freed and reallocated. This is what makes
@@ -153,27 +161,7 @@ Test both directions. A program that builds a cycle must fail to compile with
 that message, and a program whose class graph is acyclic must link no cycle
 machinery at all.
 
-## 4. Exceptions still skip the releases in between
-
-The runtime unwinds with `setjmp` and `longjmp`. A throw jumps straight to the
-nearest handler and every frame in between is skipped, so no release placed in
-those frames runs.
-
-Half of this is now right. A `throw` caught by a `try` in its own function
-records the block that installed the handler in `Block::resume`, and `rc.rs`
-treats everything live there as still held at the throw. Without that, the throw
-released and then the handler edge released again, which `--rc-check` caught as
-a double free. A throw that leaves its function still skips whatever the frames
-in between were holding, which is a leak on every such path.
-
-Making it real means `invoke` and landing pads, a personality routine, and a
-runtime that raises rather than jumps. The MIR already records the unwind edge on
-`Term::Call` and `emit.rs` deliberately does not branch on it. The coroutine
-scheduler parks a task mid-frame at `ts_await`, so a task that is never resumed
-also has to run its releases; work out what happens to a parked frame that is
-dropped.
-
-## 5. Nothing checks one lowering against another any more
+## 4. Nothing checks one lowering against another any more
 
 `mir-test.sh` compared the two paths, and with one path left it is gone.
 `rc-test.sh` replaces it with a weaker axis: every program with and without
@@ -188,9 +176,10 @@ isNaN(Number("zz"))                   // false: the NaN was held as an integer
 (a, b) => a.localeCompare(b)          // an i32 stored into a double slot
 function f([a, b]: [number, string])  // a double loaded as a pointer
 acc += f()                            // read the target after evaluating f
+const f = (s: string) => pfx + s      // a pointer stored into a double slot
 ```
 
-All four were found by writing a program, not by a suite. A generator that
+All five were found by writing a program, not by a suite. A generator that
 walks the grammar and differentially tests against node would be worth more
 than any individual fix. Failing that, every construct the builder handles
 needs an example that exercises it.
@@ -247,7 +236,14 @@ backend emits statements before the terminator, so it would free the arguments o
 the way into the call. It belongs where control lands afterwards.
 
 **A parameter arrives borrowed.** Releasing one at its last read frees the
-caller's value.
+caller's value. `rc::mark_borrowed_params` is what makes that safe to exploit
+rather than merely something to avoid.
+
+**`boxed` does not mean "a cell".** A local marked `boxed` holds a pointer to a
+value rather than the value, and that is true both of a captured variable's cell
+and of the slot `push` or `Map.get` hands back. The first is an allocation to
+release; the second points inside one and releasing it corrupts the heap.
+`LocalDecl::cell` is the one that means an allocation.
 
 **An aggregate keeps what it is built from**, and that depends on the elements
 being counted, not on the aggregate being counted.
