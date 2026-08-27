@@ -143,33 +143,63 @@ fall out of the existing liveness with no new analysis. What is missing is only
 that `build.rs::unwind_target` answers `None` for a call not lexically inside a
 `try`, so no edge is recorded, and that `emit.rs` does not branch on the edge.
 
-**The fork, which wants deciding before anything is written.** With `longjmp`
-the frame is gone before any release runs, so the frame has to catch, release
-and rethrow. That means a landing pad per frame, and a landing pad reached from
-`_setjmp` returning a second time does not know which call was in flight, so it
-does not know what to release. Two ways out:
+**Do this the way every other compiler does it, which is table driven.** The
+Itanium C++ ABI model: `invoke` instead of `call`, a landing pad per unwind
+edge, a personality routine, and an unwinder that walks DWARF CFI. Clang and
+GCC use it for C++, and so do Rust and Swift. It costs *nothing* when nothing
+throws, which is the whole point: no `setjmp`, no handler stack, no flag stored
+before a call. All of it moves into `.eh_frame` and `.gcc_except_table`, which
+are read only while an exception is actually in flight.
 
-- *A state index.* Store a small constant before each unwinding call; the pad
-  switches on it and jumps to that call's unwind block. Precise, needs no
-  change to how anything is released, and costs one store per unwinding call
-  plus a `_setjmp` per frame that needs a pad.
-- *A null discipline.* Let the pad release every counted local, which is
-  correct only if a local is nulled when it stops owning its value. Releasing
-  null is already a no-op and locals already start null, so this is one store
-  per release. It also taxes every move, which is the thing that was just made
-  free, so it is the worse of the two.
+Do not reach for a `setjmp` landing pad instead. It is the design GCC still
+ships as `-fsjlj-exceptions` and deprecates everywhere it is not forced, and
+here it would be worse than that: the frames needing a pad are the ones holding
+a counted value across a call, which is most of the hot ones.
 
-Either way, only a frame that holds a counted value across an unwinding call
-needs a pad at all. That is decidable after `rc.rs` has run: if no fallback
-unwind block ended up with a release in it, strip the edges and emit no pad, so
-a function with nothing to lose pays nothing.
+**The MIR is already shaped for it**, which is not a coincidence:
 
-**The other fork is bigger.** Real `invoke` and landing pads with a personality
-routine and a runtime that raises rather than jumps is the standard answer and
-removes the dispatch question entirely. It costs a link against an unwinder and
-a rewrite of `ts_throw`. The setjmp design above is the reversible one: it
-needs no new dependency and leaves the MIR unchanged, so moving to a real
-unwinder later throws away only `emit.rs`.
+| what is here | what it becomes |
+| --- | --- |
+| `Term::Call { unwind: Some(b) }` | `invoke ... to label %ret unwind label %b` |
+| `Term::Resume` | `resume { ptr, i32 }` |
+| `rc.rs::insert_edge_drops` on an unwind edge | the cleanup pad's body, which is Rust's drop glue |
+| `Block::resume` and the catch machinery | `landingpad { ptr, i32 } catch ptr null` |
+
+So the analysis is done and neither `mir.rs` nor `rc.rs` needs new thinking.
+
+**There is no personality routine to write.** `runtime/probes/foreign_unwind.sh`
+answers the question that decides it: `__gxx_personality_v0` runs cleanup pads
+for an exception whose class is not C++'s, and a catch-all catches it. That is
+the documented foreign-exception path, and JavaScript's `catch` takes
+everything, so type matching never arises and there is no LSDA to parse. On
+arm64 macOS the unwinder and the personality are both in libSystem, so the link
+line does not change either. Run the probe before trusting that on a new
+platform.
+
+**What actually changes.** `ts_throw` raises with `_Unwind_RaiseException` over
+an object whose first field is an `_Unwind_Exception` with class `TSLLVM\0\0`;
+the `Handler` free list, `ts_handler_push`, `ts_handler_pop` and `_setjmp` all
+go. `emit.rs` grows `invoke`, `landingpad`, `resume` and a `personality` clause.
+`build.rs::unwind_target` answers for calls outside a `try` as well as inside
+one. A catch pad takes the value from `ts_current_exc` and pairs
+`__cxa_begin_catch` with `__cxa_end_catch` so the unwinder's bookkeeping stays
+straight.
+
+**The one real cost, which wants measuring rather than asserting.**
+`attributes #0 = { nounwind mustprogress }` is on every function today, and
+that is a claim that nothing unwinds. It has to become accurate, so a function
+that can throw loses `nounwind` and some optimisation with it. Every compiler
+pays this; the question is how much, and `benchmarks/run.sh` is what answers it.
+
+**Do the synchronous case first, because async is a separate problem.** Tasks
+are stackful: `makecontext` gives each one its own stack and `ts_switch` swaps
+into it, which is why `ts_await` saves and restores the handler chain per task.
+A DWARF unwinder walks the machine stack, and a `makecontext` stack does not
+chain back to the scheduler, so an exception raised inside a task cannot walk
+out into it. That is the right behaviour, and it means the task trampoline has
+to hold a catch-all that turns anything escaping the task into a rejected
+promise. Until that exists, leave the coroutine path on the old mechanism or
+land the two together.
 
 **A coroutine frame is not counted.** The scheduler parks a task mid-frame at
 `ts_await`, so a task that is never resumed keeps whatever the frame held.
