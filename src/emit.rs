@@ -1649,7 +1649,16 @@ impl<'a> Emitter<'a> {
                     "double" => self.line(format!("{bits} = bitcast double {v} to i64")),
                     "ptr" => self.line(format!("{bits} = ptrtoint ptr {v} to i64")),
                     "i1" => self.line(format!("{bits} = zext i1 {v} to i64")),
-                    _ => self.line(format!("{bits} = add i64 {v}, 0")),
+                    // The only other thing a body returns is a number the
+                    // fixpoint chose to hold as an integer, and the bits are
+                    // read back as a double. Packing the integer itself made
+                    // `return x * 2` arrive as its own bit pattern: 6 came out
+                    // as 3e-323.
+                    _ => {
+                        let d = self.t();
+                        self.line(format!("{d} = sitofp i64 {v} to double"));
+                        self.line(format!("{bits} = bitcast double {d} to i64"));
+                    }
                 }
                 self.line(format!("call void @ts_task_resolve(i64 {bits})"));
                 self.line("ret void");
