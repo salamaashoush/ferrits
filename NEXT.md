@@ -124,9 +124,52 @@ caught by a `try` in its own function is right: it records the block that
 installed the handler in `Block::resume`, and `rc.rs` treats everything live
 there as still held. A throw that leaves its function does not.
 
-Making it real means `invoke` and landing pads, a personality routine, and a
-runtime that raises rather than jumps. The MIR already records the unwind edge
-on `Term::Call` and `emit.rs` deliberately does not branch on it.
+It is reproducible and it is unbounded. Twenty thousand throws past a frame
+holding a string and an array, under `--stats`:
+
+```
+value dead before the throw    live=632 bytes
+value live across the call     live=3,840,632 bytes
+```
+
+192 bytes a throw. The shape that leaks needs the value live *across* a call
+that throws past the frame; where it is dead before the throw, `rc.rs` has
+already released it and nothing is lost.
+
+**What is already in place.** `Term::Call` carries an unwind edge, `Term::Resume`
+rethrows, and `rc.rs::insert_edge_drops` computes releases per edge. An unwind
+block ending in `Resume` has nothing live after it, so the releases it wants
+fall out of the existing liveness with no new analysis. What is missing is only
+that `build.rs::unwind_target` answers `None` for a call not lexically inside a
+`try`, so no edge is recorded, and that `emit.rs` does not branch on the edge.
+
+**The fork, which wants deciding before anything is written.** With `longjmp`
+the frame is gone before any release runs, so the frame has to catch, release
+and rethrow. That means a landing pad per frame, and a landing pad reached from
+`_setjmp` returning a second time does not know which call was in flight, so it
+does not know what to release. Two ways out:
+
+- *A state index.* Store a small constant before each unwinding call; the pad
+  switches on it and jumps to that call's unwind block. Precise, needs no
+  change to how anything is released, and costs one store per unwinding call
+  plus a `_setjmp` per frame that needs a pad.
+- *A null discipline.* Let the pad release every counted local, which is
+  correct only if a local is nulled when it stops owning its value. Releasing
+  null is already a no-op and locals already start null, so this is one store
+  per release. It also taxes every move, which is the thing that was just made
+  free, so it is the worse of the two.
+
+Either way, only a frame that holds a counted value across an unwinding call
+needs a pad at all. That is decidable after `rc.rs` has run: if no fallback
+unwind block ended up with a release in it, strip the edges and emit no pad, so
+a function with nothing to lose pays nothing.
+
+**The other fork is bigger.** Real `invoke` and landing pads with a personality
+routine and a runtime that raises rather than jumps is the standard answer and
+removes the dispatch question entirely. It costs a link against an unwinder and
+a rewrite of `ts_throw`. The setjmp design above is the reversible one: it
+needs no new dependency and leaves the MIR unchanged, so moving to a real
+unwinder later throws away only `emit.rs`.
 
 **A coroutine frame is not counted.** The scheduler parks a task mid-frame at
 `ts_await`, so a task that is never resumed keeps whatever the frame held.
