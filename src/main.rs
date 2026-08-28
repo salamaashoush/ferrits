@@ -249,6 +249,13 @@ fn main() {
         // whatever the toolchain happened to default to, so a compiler upgrade
         // could change the language under it.
         "-std=c23".into(),
+        // Pinning the standard also sets `__STRICT_ANSI__`, and musl then
+        // hides `clock_gettime` behind a feature macro, so the runtime did not
+        // compile on Linux at all. This asks for POSIX 2008, which is what it
+        // actually uses, and the Darwin escape keeps kqueue visible once that
+        // narrows the namespace. The second is an unknown macro on Linux.
+        "-D_POSIX_C_SOURCE=200809L".into(),
+        "-D_DARWIN_C_SOURCE".into(),
     ];
     cflags.extend(C_WARNINGS.iter().map(|s| (*s).to_string()));
     // C has no exceptions, so clang marks every function in the runtime
@@ -307,10 +314,14 @@ fn main() {
         .args(&runtime)
         .arg("-lm")
         // `__gxx_personality_v0` is the personality the landing pads name, and
-        // it lives here rather than in libSystem. Nothing else of C++'s is
-        // linked in: a foreign exception needs no LSDA read and no type
-        // matched, which is what `runtime/probes/foreign_unwind.sh` proves.
-        .arg("-lc++abi")
+        // it is not in libc. Nothing else of C++'s is linked in: a foreign
+        // exception needs no LSDA read and no type matched, which is what
+        // `runtime/probes/foreign_unwind.sh` proves.
+        //
+        // Which library holds it differs. macOS has libc++abi beside libSystem;
+        // on Linux libstdc++ is what clang already depends on, and libc++abi is
+        // a package a user would have to install for no other reason.
+        .arg(if cfg!(target_os = "macos") { "-lc++abi" } else { "-lstdc++" })
         .arg("-o")
         .arg(&exe)
         .status();

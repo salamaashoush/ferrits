@@ -29,6 +29,7 @@ cat > "$work/probe.c" <<'C'
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__APPLE__) || defined(__FreeBSD__)
@@ -151,7 +152,14 @@ static void probe_bad_registration(void) {
 }
 
 /* 3. A wake from a thread that is not the one waiting. */
-static void *waker(void *unused) { (void)unused; usleep(50000); wake_fire(); return NULL; }
+static void *waker(void *unused) {
+  (void)unused;
+  /* `usleep` left POSIX in 2008 and musl hides it accordingly. */
+  struct timespec t = {0, 50 * 1000000L};
+  nanosleep(&t, NULL);
+  wake_fire();
+  return NULL;
+}
 static void probe_wake(void) {
   if (!wake_arm()) { say("cross-thread wake", 0, "could not arm"); return; }
   pthread_t th;
@@ -200,5 +208,6 @@ int main(void) {
 C
 
 cc=${TSLLVM_CLANG:-clang}
-"$cc" -std=c23 -O1 -Wall -Wextra "$work/probe.c" -o "$work/probe"
+"$cc" -std=c23 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -O1 \
+    -Wall -Wextra "$work/probe.c" -o "$work/probe"
 "$work/probe"

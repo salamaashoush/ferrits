@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 static int failed = 0;
@@ -65,8 +66,15 @@ static void bad_registration_is_reported(TsPoll *p) {
   if (added) tsi_poll_del(p, fd, TS_POLL_READ);
 }
 
+// `usleep` left POSIX in 2008, so it is hidden wherever the namespace is the
+// standard one. This is the replacement it names.
+static void nap_ms(long ms) {
+  struct timespec t = {ms / 1000, (ms % 1000) * 1000000L};
+  nanosleep(&t, NULL);
+}
+
 static void *waker(void *arg) {
-  usleep(50000);
+  nap_ms(50);
   tsi_poll_wake((TsPoll *)arg);
   return NULL;
 }

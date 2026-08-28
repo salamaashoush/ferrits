@@ -135,10 +135,6 @@ int tsi_poll_wait(TsPoll *p, double timeout_ms, TsPollEvent *out, int max) {
     double now = poll_now_ms();
     return poll_sleep(now, timeout_ms < 0 ? -1 : now + timeout_ms);
   }
-  if (!p->opened) {
-    double now = poll_now_ms();
-    return poll_sleep(now, timeout_ms < 0 ? -1 : now + timeout_ms);
-  }
   struct kevent evs[64];
   if (max > 64) max = 64;
   double deadline = timeout_ms < 0 ? -1 : poll_now_ms() + timeout_ms;
@@ -252,6 +248,10 @@ int tsi_poll_wake(TsPoll *p) {
 
 int tsi_poll_wait(TsPoll *p, double timeout_ms, TsPollEvent *out, int max) {
   if (max <= 0) return 0;
+  if (!p->opened) {
+    double now = poll_now_ms();
+    return poll_sleep(now, timeout_ms < 0 ? -1 : now + timeout_ms);
+  }
   struct epoll_event evs[64];
   if (max > 64) max = 64;
   double deadline = timeout_ms < 0 ? -1 : poll_now_ms() + timeout_ms;
