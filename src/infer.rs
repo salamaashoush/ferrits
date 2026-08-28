@@ -24,7 +24,6 @@ use oxc_syntax::operator::{
 };
 use oxc_syntax::symbol::SymbolId;
 
-use crate::builtins;
 use crate::loader::{Dep, FileId, Graph};
 use crate::ty::{Nullish, Repr, Ty};
 
@@ -875,8 +874,8 @@ impl<'a> Infer<'a> {
     ) {
         let from = match dep {
             Dep::Builtin(module) => {
-                if builtins::module_member(module, name).is_none()
-                    && builtins::module_property(module, name).is_none()
+                if crate::api::callable(module, name).is_none()
+                    && crate::api::property(module, name).is_none()
                 {
                     self.err(span, format!("`{module}.{name}` is not supported"));
                 }
@@ -1120,7 +1119,7 @@ impl<'a> Infer<'a> {
     /// reaching through a namespace costs no more than importing by name.
     fn module_member_ty(&mut self, dep: Dep, prop: &str, span: Span) -> Ty {
         match dep {
-            Dep::Builtin(m) => match builtins::module_property(m, prop) {
+            Dep::Builtin(m) => match crate::api::property(m, prop) {
                 Some(t) => t,
                 None => {
                     self.err(span, format!("`{m}.{prop}` is not supported"));
@@ -1153,7 +1152,7 @@ impl<'a> Infer<'a> {
         span: Span,
     ) -> Ty {
         let (params, ret, min) = match dep {
-            Dep::Builtin(m) => match builtins::module_member(m, prop) {
+            Dep::Builtin(m) => match crate::api::callable(m, prop) {
                 Some(sg) => (sg.params, sg.ret, sg.min),
                 None => {
                     self.err(span, format!("`{m}.{prop}` is not supported"));
@@ -3267,7 +3266,7 @@ impl<'a> Infer<'a> {
                         return t.clone();
                     }
                     if let Some((module, member)) = self.a.imports.get(&s).cloned() {
-                        if let Some(t) = builtins::module_property(&module, &member) {
+                        if let Some(t) = crate::api::property(&module, &member) {
                             return t;
                         }
                     }
@@ -4088,6 +4087,10 @@ impl<'a> Infer<'a> {
         if let Some(sg) = self.a.static_method(class, prop) {
             return Ty::Fn(Box::new(crate::ty::FnTy { params: sg.params, ret: sg.ret }));
         }
+        if let Some(entry) = crate::api::find(class, prop) {
+            self.err(span, format!("`{class}.{prop}` is declared but not implemented yet"));
+            return (entry.ret)(&Ty::Void);
+        }
         self.err(span, format!("`{class}` has no static `{prop}`"));
         Ty::Num
     }
@@ -4673,7 +4676,11 @@ impl<'a> Infer<'a> {
             return Ty::Array(Box::new(elem));
         }
         let Some(info) = self.a.classes.get(&cname) else {
-            self.err(n.span, format!("unknown class `{cname}`"));
+            if crate::api::has_surface(&cname) {
+                self.err(n.span, format!("`{cname}` is declared but not implemented yet"));
+            } else {
+                self.err(n.span, format!("unknown class `{cname}`"));
+            }
             return Ty::Num;
         };
         let params = info.ctor.clone().unwrap_or_default();
@@ -4764,6 +4771,19 @@ impl<'a> Infer<'a> {
                 return self.tc_call_args(c, &sg.params, sg.ret, &what);
             }
             if let Some(g) = self.global_name(&m.object) {
+                // The table is the inventory of the whole surface, including
+                // what is declared and not built. Reaching one of those is an
+                // error naming it rather than a member that is silently not
+                // there, which is the difference between a gap and a mystery.
+                if let Some(entry) = crate::api::find(&g, &prop) {
+                    if matches!(entry.lower, crate::api::Lower::Todo) {
+                        self.err(
+                            m.span,
+                            format!("`{g}.{prop}` is declared but not implemented yet"),
+                        );
+                        return (entry.ret)(&Ty::Void);
+                    }
+                }
                 match g.as_str() {
                     "console" if prop == "log" || prop == "error" || prop == "warn" || prop == "info" => {
                         for arg in &c.arguments {
@@ -5250,15 +5270,11 @@ impl<'a> Infer<'a> {
                 self.err(m.span, format!("`{recv}` has no method `{prop}`"));
                 return Ty::Num;
             }
-            let table = match &recv {
-                Ty::Str => builtins::string_method(&prop),
-                Ty::Num => builtins::number_method(&prop),
-                Ty::Array(e) => builtins::array_method(e, &prop),
-                Ty::Map(k, v) => builtins::map_method(k, v, &prop),
-                Ty::Set(t) => builtins::set_method(t, &prop),
-                _ => None,
-            };
-            if let Some(sg) = table {
+            // Every receiver surface is in the table now, so this is the only
+            // place a method's signature comes from. A type the table does not
+            // name falls through to the arms below, which is where the
+            // iterator, generator, promise and group methods still are.
+            if let Some(sg) = crate::api::method(&recv, &prop).map(|m| m.sig(&recv)) {
                 let n = c.arguments.len();
                 if n < sg.min || n > sg.params.len() {
                     self.err(
@@ -5315,7 +5331,7 @@ impl<'a> Infer<'a> {
             let name = id.name.as_str().to_string();
             if let Some(sym) = self.sym_of(id) {
                 if let Some((module, member)) = self.a.imports.get(&sym).cloned() {
-                    let Some(sg) = builtins::module_member(&module, &member) else {
+                    let Some(sg) = crate::api::callable(&module, &member) else {
                         self.err(c.span, format!("`{module}.{member}` is not callable"));
                         return Ty::Num;
                     };
@@ -5340,7 +5356,16 @@ impl<'a> Infer<'a> {
                 return Ty::Num;
             }
             if self.sym_of(id).is_none() {
-                if let Some(sg) = builtins::global_fn(&name) {
+                if let Some(entry) = crate::api::find("", &name) {
+                    if matches!(entry.lower, crate::api::Lower::Todo) {
+                        self.err(
+                            c.span,
+                            format!("`{name}` is declared but not implemented yet"),
+                        );
+                        return (entry.ret)(&Ty::Void);
+                    }
+                }
+                if let Some(sg) = crate::api::callable("", &name) {
                     let n = c.arguments.len();
                     if n < sg.min || n > sg.params.len() {
                         self.err(c.span, format!("`{name}` takes {}..{} argument(s)", sg.min, sg.params.len()));
@@ -6829,7 +6854,7 @@ impl<'a> Infer<'a> {
             return matches!(g.as_str(), "Math" | "Number");
         }
         matches!(self.a.ty.get(&m.object.node_id()).map(|t| t.inner()), Some(Ty::Str))
-            && crate::builtins::string_method(prop).is_some()
+            && crate::api::find("String.prototype", prop).is_some()
     }
 
     fn bce_pass(&mut self, program: &'a Program<'a>) {

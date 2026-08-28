@@ -56,7 +56,7 @@ STD="-std=c23 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE"
 UNITS=""
 fail=0
 
-for f in core text collections except poll pool sys async; do
+for f in core text collections bytes except poll pool sys async; do
   UNITS="$UNITS runtime/$f.c"
   if ! clang $STD -O2 $W -Iruntime -fexceptions -fno-math-errno \
        -c runtime/$f.c -o /tmp/$f.o 2>/tmp/e; then

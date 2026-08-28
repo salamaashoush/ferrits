@@ -35,6 +35,27 @@ const fn f3(a: Flag, b: Flag, c: Flag) -> Flag {
     Flag(a.0 | b.0 | c.0)
 }
 
+/// How a runtime helper that works on any element should read one.
+///
+/// A helper such as `ts_array_join` is handed the payload and this, because
+/// the payload is uniform bytes and the compiler is the only side that knows
+/// what they mean.
+pub fn elem_kind(t: &crate::ty::Ty, int_repr: bool) -> i32 {
+    use crate::ty::Ty;
+    match t {
+        Ty::Num => {
+            if int_repr {
+                4
+            } else {
+                0
+            }
+        }
+        Ty::Str => 1,
+        Ty::Bool => 3,
+        _ => 2,
+    }
+}
+
 pub struct Rt {
     pub name: &'static str,
     pub ret: &'static str,
@@ -188,6 +209,14 @@ pub static RUNTIME: &[Rt] = &[
     // expected shape.
     rt("ts_set_error_layout", "void", &["i64", "i64", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_closure_new", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // Typed arrays. Every one is a memset, a memcpy or a memchr, and none of
+    // them throws: an index outside the array is clamped rather than refused,
+    // which is what `Array.prototype.slice` does and what node does here.
+    rt("ts_bytes_fill", "ptr", &["ptr", "double", "double", "double"], Flag::NOUNWIND),
+    rt("ts_bytes_set", "void", &["ptr", "ptr", "double"], Flag::NOUNWIND),
+    rt("ts_bytes_slice", "ptr", &["ptr", "double", "double"], Flag::NOUNWIND),
+    rt("ts_bytes_index_of", "i64", &["ptr", "double", "double"], Flag::NOUNWIND),
+    rt("ts_bytes_includes", "i32", &["ptr", "double", "double"], Flag::NOUNWIND),
     rt("ts_promise_new", "ptr", &[], Flag::NOUNWIND),
     // Hands the read to the threadpool and answers a pending promise. It
     // rejects rather than throwing, so nothing unwinds out of it.

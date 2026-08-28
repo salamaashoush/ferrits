@@ -4485,7 +4485,7 @@ impl<'a> Builder<'a> {
                 }
             }
             if let Some((module, member)) = sym.and_then(|s| self.a.imports.get(&s)).cloned() {
-                if let Some(m) = crate::modules::normalise(&module) {
+                if let Some(m) = crate::api::normalise(&module) {
                     return self.module_call(Dep::Builtin(m), &member, c, ty.clone(), repr);
                 }
             }
@@ -4710,7 +4710,15 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
     ) -> R<Option<(RValue, Ty, Repr)>> {
-        let Some(sig) = crate::builtins::global_fn(name) else { return Ok(None) };
+        let Some(entry) = crate::api::find("", name) else { return Ok(None) };
+        if matches!(entry.lower, crate::api::Lower::Todo) {
+            return err(
+                self.file,
+                c.span,
+                format!("`{name}` is declared but not implemented yet"),
+            );
+        }
+        let sig = entry.sig(&Ty::Void);
         // A local binding of the same name wins, and the caller already ruled
         // that out before reaching here.
         match name {
@@ -4936,13 +4944,13 @@ impl<'a> Builder<'a> {
                 return self.call_free(&sig, c, ty, repr);
             }
         };
-        let Some(m) = crate::modules::find(module, member) else {
+        let Some(m) = crate::api::find(module, member) else {
             return err(self.file, 
                 c.span,
                 format!("`{module}.{member}` is not supported yet in the MIR builder"),
             );
         };
-        let sig = m.sig();
+        let sig = m.sig(&Ty::Void);
         let ret = sig.ret.clone();
         // A runtime helper hands every number back as a double.
         let ret_repr = Repr::F64;
@@ -4950,45 +4958,157 @@ impl<'a> Builder<'a> {
         let supplied = self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
 
         match m.lower {
-            crate::modules::Lower::Rt(name, spec) => {
+            crate::api::Lower::Rt(name, spec) => {
                 let Some(rt) = crate::rt::find(name) else {
                     return err(self.file, c.span, format!("the runtime has no `{name}`"));
                 };
-                let mut args = Vec::new();
-                for a in spec {
-                    args.push(match a {
-                        crate::modules::Arg::At(i) => match supplied.get(*i) {
-                            Some(o) => o.clone(),
-                            None => {
-                                return err(self.file, 
-                                    c.span,
-                                    format!("`{module}.{member}` needs {} arguments", i + 1),
-                                )
-                            }
-                        },
-                        crate::modules::Arg::AtOr(i, lit) => match supplied.get(*i) {
-                            Some(o) => o.clone(),
-                            None => Operand::Const(self.lit(*lit)),
-                        },
-                        crate::modules::Arg::Const(lit) => Operand::Const(self.lit(*lit)),
-                        crate::modules::Arg::Given => {
-                            Operand::Const(Const::Int(given as i64))
-                        }
-                    });
-                }
+                let what = format!("{module}.{member}");
+                let args =
+                    self.table_args(spec, &supplied, given, None, None, c.span, &what)?;
                 let rv = self.rt_call(rt.name, args, ret.clone(), ret_repr);
                 Ok((rv, ret, ret_repr))
             }
-            crate::modules::Lower::Value(name) => {
+            crate::api::Lower::Value(name) => {
                 let Some(rt) = crate::rt::find(name) else {
                     return err(self.file, c.span, format!("the runtime has no `{name}`"));
                 };
                 let rv = self.rt_call(rt.name, vec![], ret.clone(), ret_repr);
                 Ok((rv, ret, ret_repr))
             }
-            crate::modules::Lower::Custom => {
+            crate::api::Lower::Custom => {
                 self.module_custom(module, member, supplied, ret, ret_repr, c.span)
             }
+            crate::api::Lower::Intrinsic(name) => {
+                let args = self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
+                let call = RValue::Call {
+                    func: Callee::Intrinsic(format!("llvm.{name}.f64"), "double"),
+                    args,
+                };
+                Ok(self.convert(call, Ty::Num, Repr::F64, &ret, ret_repr))
+            }
+            crate::api::Lower::Todo => err(
+                self.file,
+                c.span,
+                format!("`{module}.{member}` is declared but not implemented yet"),
+            ),
+        }
+    }
+
+    /// The arguments a table entry hands its helper.
+    ///
+    /// Shared by the module half and the method half, which differ only in
+    /// whether there is a receiver: `Recv` and the two length forms are what a
+    /// method needs and a module function never asks for.
+    fn table_args(
+        &mut self,
+        spec: &[crate::api::Arg],
+        supplied: &[Operand],
+        given: usize,
+        recv: Option<&Operand>,
+        recv_ty: Option<&Ty>,
+        span: Span,
+        what: &str,
+    ) -> R<Vec<Operand>> {
+        let mut out = Vec::new();
+        for a in spec {
+            out.push(match a {
+                crate::api::Arg::At(i) => match supplied.get(*i) {
+                    Some(o) => o.clone(),
+                    None => {
+                        return err(self.file, span, format!("`{what}` needs {} arguments", i + 1))
+                    }
+                },
+                crate::api::Arg::AtOr(i, lit) => match supplied.get(*i) {
+                    Some(o) => o.clone(),
+                    None => Operand::Const(self.lit(*lit)),
+                },
+                crate::api::Arg::Const(lit) => Operand::Const(self.lit(*lit)),
+                crate::api::Arg::Given => Operand::Const(Const::Int(given as i64)),
+                crate::api::Arg::Have(i) => Operand::Const(Const::Bool(*i < given)),
+                crate::api::Arg::Recv => {
+                    let Some(o) = recv else {
+                        return err(self.file, span, format!("`{what}` has no receiver"));
+                    };
+                    // A pointer receiver arrives as one. A `number` may be held
+                    // as an integer, and every helper takes it as a double, so
+                    // the widening happens here rather than in each entry.
+                    match recv_ty {
+                        Some(Ty::Num) => {
+                            let r = self.operand_repr(o);
+                            self.coerce(o.clone(), Ty::Num, r, Repr::F64)
+                        }
+                        _ => o.clone(),
+                    }
+                }
+                crate::api::Arg::RecvLen | crate::api::Arg::AtOrLen(_) => {
+                    if let crate::api::Arg::AtOrLen(i) = a {
+                        if let Some(o) = supplied.get(*i) {
+                            out.push(o.clone());
+                            continue;
+                        }
+                    }
+                    let Some(o) = recv else {
+                        return err(self.file, span, format!("`{what}` has no receiver"));
+                    };
+                    self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int)
+                }
+            });
+        }
+        Ok(out)
+    }
+
+    /// A method the table declares, lowered the way a module member is.
+    fn table_method(
+        &mut self,
+        m: &'static crate::api::Member,
+        recv: Operand,
+        recv_ty: &Ty,
+        c: &'a CallExpression<'a>,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let sig = m.sig(recv_ty);
+        let given = c.arguments.len();
+        let supplied = self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
+        let what = format!("{}.{}", m.surface, m.name);
+        match m.lower {
+            crate::api::Lower::Rt(name, spec) => {
+                let Some(rt) = crate::rt::find(name) else {
+                    return err(self.file, span, format!("the runtime has no `{name}`"));
+                };
+                let args = self.table_args(
+                    spec,
+                    &supplied,
+                    given,
+                    Some(&recv),
+                    Some(recv_ty),
+                    span,
+                    &what,
+                )?;
+                // The declared return type in `rt.rs` is the one source for how
+                // the answer is held, so a helper answering an integer is not
+                // widened and narrowed again on the way out.
+                let out_repr = if rt.ret == "i64" { Repr::Int } else { Repr::F64 };
+                let out = sig.ret.clone();
+                let rv = self.rt_call(rt.name, args, out.clone(), out_repr);
+                Ok(self.convert(rv, out, out_repr, &ty, repr))
+            }
+            crate::api::Lower::Intrinsic(name) => {
+                let args = self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
+                let call = RValue::Call {
+                    func: Callee::Intrinsic(format!("llvm.{name}.f64"), "double"),
+                    args,
+                };
+                let out = sig.ret.clone();
+                Ok(self.convert(call, out, Repr::F64, &ty, repr))
+            }
+            crate::api::Lower::Todo => err(
+                self.file,
+                span,
+                format!("`{what}` is declared but not implemented yet"),
+            ),
+            _ => err(self.file, span, format!("`{what}` needs a lowering the table cannot spell")),
         }
     }
 
@@ -5025,16 +5145,16 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn lit(&mut self, l: crate::modules::Lit) -> Const {
+    fn lit(&mut self, l: crate::api::Lit) -> Const {
         match l {
-            crate::modules::Lit::Int(i) => Const::Int(i),
-            crate::modules::Lit::F64(f) => Const::F64(f.to_bits()),
-            crate::modules::Lit::Bool(b) => Const::Bool(b),
-            crate::modules::Lit::Str(s) => {
+            crate::api::Lit::Int(i) => Const::Int(i),
+            crate::api::Lit::F64(f) => Const::F64(f.to_bits()),
+            crate::api::Lit::Bool(b) => Const::Bool(b),
+            crate::api::Lit::Str(s) => {
                 let i = self.intern(s);
                 Const::Str(i)
             }
-            crate::modules::Lit::Undef => Const::Undef,
+            crate::api::Lit::Undef => Const::Undef,
         }
     }
 
@@ -5075,16 +5195,21 @@ impl<'a> Builder<'a> {
                 );
             }
         };
-        let Some(m) = crate::modules::find(module, name) else {
+        let Some(m) = crate::api::find(module, name) else {
             return err(self.file, span, format!("`{module}.{name}` is not supported yet in the MIR builder"));
         };
-        let ret = (m.ret)();
+        let ret = (m.ret)(&Ty::Void);
         match m.lower {
-            crate::modules::Lower::Value(helper) | crate::modules::Lower::Rt(helper, _) => {
+            crate::api::Lower::Value(helper) | crate::api::Lower::Rt(helper, _) => {
                 let rv = self.rt_call(helper, vec![], ret.clone(), Repr::F64);
                 Ok((rv, ret, Repr::F64))
             }
-            crate::modules::Lower::Custom => {
+            crate::api::Lower::Todo => err(
+                self.file,
+                span,
+                format!("`{module}.{name}` is declared but not implemented yet"),
+            ),
+            crate::api::Lower::Custom | crate::api::Lower::Intrinsic(_) => {
                 err(self.file, span, format!("`{module}.{name}` is not supported yet in the MIR builder"))
             }
         }
@@ -5096,7 +5221,7 @@ impl<'a> Builder<'a> {
         let Expression::Identifier(id) = e else { return None };
         match self.sym_of_ref(id) {
             Some(sym) => self.a.namespaces.get(&sym).copied(),
-            None => crate::modules::normalise(id.name.as_str()).map(Dep::Builtin),
+            None => crate::api::normalise(id.name.as_str()).map(Dep::Builtin),
         }
     }
 
@@ -5540,6 +5665,30 @@ impl<'a> Builder<'a> {
                 let _ = last;
                 Ok((RValue::Len(recv), Ty::Num, Repr::Int))
             }
+            // The same shape as `push`, at the other end. The runtime moves
+            // the payload up and hands back the slot that opened at the front.
+            "unshift" => {
+                let mut n = 0;
+                for arg in c.arguments.iter().rev() {
+                    let Some(e) = arg.as_expression() else {
+                        return err(self.file, span, "spread arguments are not supported yet in the MIR builder");
+                    };
+                    let (rv, t, r) = self.elem_as(e, elem, elem_repr)?;
+                    let v = self.materialise(rv, t, r);
+                    let slot = self.slot_temp(elem.clone(), elem_repr, &recv);
+                    let call = self.rt_call(
+                        "ts_array_unshift_slot",
+                        vec![recv.clone()],
+                        elem.clone(),
+                        elem_repr,
+                    );
+                    self.emit(StmtKind::Assign(Place::Local(slot), call));
+                    self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
+                    n += 1;
+                }
+                let _ = n;
+                Ok((RValue::Len(recv), Ty::Num, Repr::Int))
+            }
             "pop" | "shift" => {
                 // The runtime hands back the payload pointer for an empty
                 // array rather than null, and expects the length to have been
@@ -5589,7 +5738,7 @@ impl<'a> Builder<'a> {
                         Operand::Const(Const::Str(i))
                     }
                 };
-                let kind = crate::builtins::elem_kind(elem, elem_repr == Repr::Int);
+                let kind = crate::rt::elem_kind(elem, elem_repr == Repr::Int);
                 let rv = self.rt_call(
                     "ts_array_join",
                     vec![recv, sep, Operand::Const(Const::Int(kind as i64))],
@@ -5722,7 +5871,7 @@ impl<'a> Builder<'a> {
                     }
                     None => Operand::Const(Const::Undef),
                 };
-                let kind = crate::builtins::elem_kind(elem, elem_repr == Repr::Int);
+                let kind = crate::rt::elem_kind(elem, elem_repr == Repr::Int);
                 let rv = self.rt_call(
                     "ts_array_sort",
                     vec![recv.clone(), cmp, Operand::Const(Const::Int(kind as i64))],
@@ -7073,8 +7222,8 @@ impl<'a> Builder<'a> {
         match self.node_ty(m.object.node_id()).inner() {
             // Every entry in these two tables answers from its arguments and
             // leaves the receiver alone.
-            Ty::Str => crate::builtins::string_method(prop).is_some(),
-            Ty::Num => crate::builtins::number_method(prop).is_some(),
+            Ty::Str => crate::api::find("String.prototype", prop).is_some(),
+            Ty::Num => crate::api::find("Number.prototype", prop).is_some(),
             _ => false,
         }
     }
@@ -7089,19 +7238,21 @@ impl<'a> Builder<'a> {
         repr: Repr,
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
-        let (recv, ot, or_) = receiver;
+        let (recv, ot, _) = receiver;
         let prop = prop.to_string();
         let base = ot.inner().clone();
         let m_span = span;
 
-        match &base {
-            Ty::Str => {
-                let Some(sg) = crate::builtins::string_method(&prop) else {
-                    return err(self.file, m_span, format!("`String.{prop}` is not supported yet in the MIR builder"));
-                };
-                let args = self.args_as(c, &sg.params, &vec![Repr::F64; sg.params.len()])?;
-                return self.string_method(&prop, recv, args, ty, repr, m_span);
+        // A `Custom` member is in the table for its signature, which is where
+        // the arity bug lives, and falls through to the arm below for its
+        // lowering, which is control flow rather than a call.
+        if let Some(m) = crate::api::method(&base, &prop) {
+            if !matches!(m.lower, crate::api::Lower::Custom) {
+                return self.table_method(m, recv, &base, c, ty, repr, m_span);
             }
+        }
+
+        match &base {
             Ty::Array(elem) => {
                 let e = (**elem).clone();
                 return self.array_method(&prop, recv, &e, c, ty, repr, m_span);
@@ -7211,30 +7362,6 @@ impl<'a> Builder<'a> {
                 }
                 let e = (**elem).clone();
                 return self.agen_next(recv, e, ty, repr, m_span);
-            }
-            Ty::Num => {
-                let args = self.args_as(c, &[Ty::Num], &[Repr::F64])?;
-                let rv = match prop.as_str() {
-                    "toFixed" => {
-                        let digits = args
-                            .first()
-                            .cloned()
-                            .unwrap_or(Operand::Const(Const::F64(0f64.to_bits())));
-                        let recv = self.coerce(recv, Ty::Num, or_, Repr::F64);
-                        self.rt_call("ts_num_to_fixed", vec![recv, digits], ty.clone(), repr)
-                    }
-                    "toString" => {
-                        let recv = self.coerce(recv, Ty::Num, or_, Repr::F64);
-                        self.rt_call("ts_num_to_str", vec![recv], ty.clone(), repr)
-                    }
-                    other => {
-                        return err(self.file, 
-                            m_span,
-                            format!("`Number.{other}` is not supported yet in the MIR builder"),
-                        )
-                    }
-                };
-                return Ok((rv, ty, repr));
             }
             Ty::Promise(v) if matches!(prop.as_str(), "then" | "catch" | "finally") => {
                 let value = (**v).clone();
@@ -7618,89 +7745,6 @@ impl<'a> Builder<'a> {
             })
             .collect();
         Ok((RValue::Object { shape: idx, fields }, ty, Repr::F64))
-    }
-
-    /// Each string method names the helper it becomes and how its arguments
-    /// marshal. The runtime takes doubles for indices regardless of what
-    /// representation the caller had.
-    fn string_method(
-        &mut self,
-        prop: &str,
-        recv: Operand,
-        mut args: Vec<Operand>,
-        ty: Ty,
-        repr: Repr,
-        span: Span,
-    ) -> R<(RValue, Ty, Repr)> {
-        let got = args.len();
-        let zero = Operand::Const(Const::F64(0f64.to_bits()));
-        let flag = |b: bool| Operand::Const(Const::Bool(b));
-        let rv = match prop {
-            "toUpperCase" => self.rt_call("ts_str_upper", vec![recv], ty.clone(), repr),
-            "toLowerCase" => self.rt_call("ts_str_lower", vec![recv], ty.clone(), repr),
-            "trim" | "trimStart" | "trimEnd" => {
-                let (st, en) = match prop {
-                    "trimStart" => (true, false),
-                    "trimEnd" => (false, true),
-                    _ => (true, true),
-                };
-                self.rt_call("ts_str_trim", vec![recv, flag(st), flag(en)], ty.clone(), repr)
-            }
-            "slice" | "substring" => {
-                let f = if prop == "slice" { "ts_str_slice" } else { "ts_str_substring" };
-                let b = if got > 1 { args[1].clone() } else { zero };
-                self.rt_call(f, vec![recv, args[0].clone(), b, flag(got > 1)], ty.clone(), repr)
-            }
-            "indexOf" => {
-                let from = if got > 1 { args[1].clone() } else { zero };
-                self.rt_call("ts_str_index_of", vec![recv, args[0].clone(), from], ty.clone(), repr)
-            }
-            "lastIndexOf" => {
-                self.rt_call("ts_str_last_index_of", vec![recv, args.remove(0)], ty.clone(), repr)
-            }
-            "includes" => self.rt_call("ts_str_includes", vec![recv, args.remove(0)], ty.clone(), repr),
-            "startsWith" => {
-                self.rt_call("ts_str_starts_with", vec![recv, args.remove(0)], ty.clone(), repr)
-            }
-            "endsWith" => {
-                self.rt_call("ts_str_ends_with", vec![recv, args.remove(0)], ty.clone(), repr)
-            }
-            "split" => self.rt_call("ts_str_split", vec![recv, args.remove(0)], ty.clone(), repr),
-            "repeat" => self.rt_call("ts_str_repeat", vec![recv, args.remove(0)], ty.clone(), repr),
-            "charAt" | "at" => {
-                self.rt_call("ts_str_char_at", vec![recv, args.remove(0)], ty.clone(), repr)
-            }
-            "charCodeAt" | "codePointAt" => {
-                self.rt_call("ts_str_char_code_at", vec![recv, args.remove(0)], ty.clone(), repr)
-            }
-            "replace" | "replaceAll" => {
-                let all = flag(prop == "replaceAll");
-                let to = args.remove(1);
-                let from = args.remove(0);
-                self.rt_call("ts_str_replace", vec![recv, from, to, all], ty.clone(), repr)
-            }
-            "padStart" | "padEnd" => {
-                let at_start = flag(prop == "padStart");
-                let pad = if got > 1 {
-                    args[1].clone()
-                } else {
-                    let i = self.intern(" ");
-                    Operand::Const(Const::Str(i))
-                };
-                self.rt_call(
-                    "ts_str_pad",
-                    vec![recv, args[0].clone(), pad, at_start],
-                    ty.clone(),
-                    repr,
-                )
-            }
-            "concat" => self.rt_call("ts_str_concat", vec![recv, args.remove(0)], ty.clone(), repr),
-            "localeCompare" => {
-                self.rt_call("ts_str_cmp", vec![recv, args.remove(0)], ty.clone(), repr)
-            }
-            other => return err(self.file, span, format!("`String.{other}` is not supported yet in the MIR builder")),
-        };
-        Ok((rv, ty, repr))
     }
 
     // ------------------------------------------------ member access

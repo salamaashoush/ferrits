@@ -1,0 +1,429 @@
+//! The API surface, declared once.
+//!
+//! A built-in used to be spelled out in three unrelated places: its TypeScript
+//! signature in one file, its lowering to a runtime call in another, and the
+//! runtime's own prototype in a third. Nothing tied them together, so an arity
+//! that disagreed produced IR that verified and then miscompiled. That is
+//! survivable for six functions and not for the surface a real program needs.
+//!
+//! Here each member is one line carrying both halves. `infer.rs` reads the
+//! signature to type a call and `build.rs` reads the lowering to emit one, so
+//! the two cannot disagree. Adding a function means adding a line here and its
+//! implementation in the runtime; nothing else has to know.
+//!
+//! ```text
+//! opt1 readFileSync(Str, Str) -> Str     = ts_read_file(0);
+//! ```
+//!
+//! reads as: takes two strings of which the first is required, returns a
+//! string, and lowers to `ts_read_file` passing argument 0. The lowering names
+//! its arguments by position so a helper can reorder them, drop them, or take
+//! a constant the source never wrote, which is what the flag arguments in the
+//! runtime are.
+
+#![allow(dead_code)]
+
+use crate::ty::Ty;
+
+/// One argument to the runtime helper.
+#[derive(Clone, Copy, Debug)]
+pub enum Arg {
+    /// The call's n-th argument.
+    At(usize),
+    /// The n-th argument, or this constant when the caller left it off.
+    AtOr(usize, Lit),
+    /// A constant the source never wrote, such as an append-or-truncate flag.
+    Const(Lit),
+    /// How many arguments the caller actually passed.
+    Given,
+    /// The object the method was called on. A module function has none.
+    Recv,
+    /// The receiver's length, which is what a method whose range defaults to
+    /// the whole thing needs: `fill(v)` is `fill(v, 0, this.length)`.
+    RecvLen,
+    /// The n-th argument, or the receiver's length when it was left off.
+    AtOrLen(usize),
+    /// Whether the caller wrote an n-th argument at all, as a boolean.
+    ///
+    /// Not the same question as what it was: `s.slice(2)` runs to the end and
+    /// `s.slice(2, 0)` is empty, so a default of zero cannot stand in for it.
+    Have(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Lit {
+    Int(i64),
+    F64(f64),
+    Bool(bool),
+    /// An interned string literal, given by its text.
+    Str(&'static str),
+    Undef,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Lower {
+    /// Call this helper with these arguments.
+    Rt(&'static str, &'static [Arg]),
+    /// Read a runtime value that takes no arguments, such as `process.argv`.
+    Value(&'static str),
+    /// The builder handles it: the lowering is control flow, not a call.
+    Custom,
+    /// An LLVM intrinsic over doubles, named without its `llvm.` and `.f64`.
+    /// These fold at compile time for a constant argument and become one
+    /// instruction otherwise, which is why they are not runtime calls.
+    Intrinsic(&'static str),
+    /// Declared here so the surface is one list, and not implemented.
+    ///
+    /// A program reaching one gets an error naming it, which is the contract:
+    /// the alternative to a divergence is stopping. Listing them is what makes
+    /// the table an inventory of what exists rather than only of what works.
+    Todo,
+}
+
+/// What a lookup answers with: the types a call has to match and how many of
+/// them are required.
+pub struct Sig {
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    /// Arguments that must be present; the rest are optional.
+    pub min: usize,
+}
+
+pub struct Member {
+    /// What this member hangs off: a node module such as `fs`, or a type such
+    /// as `Uint8Array`. The two are looked up the same way; only the first
+    /// kind can be imported.
+    pub surface: &'static str,
+    pub name: &'static str,
+    /// Parameter types, given the receiver.
+    ///
+    /// A method on a container answers in terms of what it holds, so the
+    /// receiver has to reach the signature: `Array<T>.push` takes a `T` and
+    /// `Map<K, V>.get` answers a `V | undefined`. Without that, a container's
+    /// methods cannot be in a table at all, which is why they used to be four
+    /// hand-written lookups instead. The module half never needs it.
+    pub params: fn(&Ty) -> Vec<Ty>,
+    pub ret: fn(&Ty) -> Ty,
+    /// How many parameters are required; the rest are optional.
+    pub min: usize,
+    /// True where the member takes any number of arguments, so the arity
+    /// check has only a lower bound.
+    pub is_variadic: bool,
+    /// True for a property such as `process.argv`, which is read rather than
+    /// called.
+    pub is_property: bool,
+    pub lower: Lower,
+}
+
+impl Member {
+    /// `Ty::Void` is the receiver for a module function, which has none.
+    pub fn sig(&self, recv: &Ty) -> Sig {
+        Sig {
+            params: (self.params)(recv),
+            ret: (self.ret)(recv),
+            min: self.min,
+        }
+    }
+}
+
+/// What a container holds, for the projections the table writes as `Elem`,
+/// `Key` and `Val`. A receiver of the wrong shape answers `Num`, which is what
+/// every other unreachable branch here answers.
+pub fn elem_of(t: &Ty) -> Ty {
+    match t.inner() {
+        Ty::Array(e) | Ty::Set(e) | Ty::Iter(e) | Ty::Promise(e) => (**e).clone(),
+        // A typed array's element is a number whatever its width, which is
+        // storage rather than type.
+        Ty::TypedArray(_) => Ty::Num,
+        Ty::Str => Ty::Str,
+        _ => Ty::Num,
+    }
+}
+
+pub fn key_of(t: &Ty) -> Ty {
+    match t.inner() {
+        Ty::Map(k, _) => (**k).clone(),
+        Ty::Set(e) => (**e).clone(),
+        _ => Ty::Num,
+    }
+}
+
+pub fn val_of(t: &Ty) -> Ty {
+    match t.inner() {
+        Ty::Map(_, v) => (**v).clone(),
+        other => elem_of(other),
+    }
+}
+
+/// Spells a type in the table without writing `Box::new` five times.
+/// Spells a type in the table without writing `Box::new` five times.
+///
+/// Every arm carries the receiver, because `Elem`, `Key`, `Val` and `Self`
+/// are projections out of it and macro hygiene will not let one be picked up
+/// from the surrounding closure.
+macro_rules! t {
+    ($r:expr, Str) => { Ty::Str };
+    ($r:expr, Num) => { Ty::Num };
+    ($r:expr, Bool) => { Ty::Bool };
+    ($r:expr, Void) => { Ty::Void };
+    ($r:expr, Never) => { Ty::Never };
+    // The receiver itself, for a method that answers the thing it was called
+    // on: `fill`, `set`, `sort`, `reverse`.
+    ($r:expr, Self) => { $r.clone() };
+    ($r:expr, Elem) => { elem_of($r) };
+    ($r:expr, Key) => { key_of($r) };
+    ($r:expr, Val) => { val_of($r) };
+    ($r:expr, [$($inner:tt)+]) => { Ty::Array(Box::new(t!($r, $($inner)+))) };
+    ($r:expr, Map<$k:tt, $v:tt>) => {
+        Ty::Map(Box::new(t!($r, $k)), Box::new(t!($r, $v)))
+    };
+    ($r:expr, Set<$inner:tt>) => { Ty::Set(Box::new(t!($r, $inner))) };
+    ($r:expr, Iter<$inner:tt>) => { Ty::Iter(Box::new(t!($r, $inner))) };
+    // A callback, which every array method that takes one needs.
+    ($r:expr, Fn($($p:tt),*) -> $fr:tt) => {
+        Ty::Fn(Box::new(crate::ty::FnTy {
+            params: vec![$(t!($r, $p)),*],
+            ret: t!($r, $fr),
+        }))
+    };
+    ($r:expr, Tuple<$a:tt, $b:tt>) => { Ty::Tuple(vec![t!($r, $a), t!($r, $b)]) };
+    ($r:expr, Promise<$inner:tt>) => { Ty::Promise(Box::new(t!($r, $inner))) };
+    ($r:expr, Opt<$inner:tt>) => { t!($r, $inner).opt() };
+    // A type spelled with angle brackets is more than one token, so the table
+    // writes it parenthesised to keep it a single tree.
+    ($r:expr, ($($inner:tt)+)) => { t!($r, $($inner)+) };
+}
+
+macro_rules! members {
+    ($(
+        $module:literal {
+            $(
+                $(#[$meta:meta])*
+                $kind:ident $name:ident ( $($ptype:tt),* ) -> $ret:tt = $lower:expr ;
+            )*
+        }
+    )*) => {
+        pub static MEMBERS: &[Member] = &[
+            $($(
+                Member {
+                    surface: $module,
+                    name: stringify!($name),
+                    params: |__r: &Ty| vec![$(t!(__r, $ptype)),*],
+                    ret: |__r: &Ty| t!(__r, $ret),
+                    min: min_of(stringify!($kind), &[$(stringify!($ptype)),*]),
+                    is_variadic: is_variadic(stringify!($kind)),
+                    is_property: is_property(stringify!($kind)),
+                    lower: $lower,
+                },
+            )*)*
+        ];
+
+        pub static SURFACES: &[&str] = &[$($module),*];
+    };
+}
+
+/// `fn` takes every parameter, `opt1`/`opt2` make that many required, and
+/// `prop` is read rather than called.
+const fn is_property(kind: &str) -> bool {
+    matches!(kind.as_bytes(), b"prop")
+}
+
+const fn is_variadic(kind: &str) -> bool {
+    matches!(kind.as_bytes(), b"rest")
+}
+
+const fn min_of(kind: &str, params: &[&str]) -> usize {
+    match kind.as_bytes() {
+        b"rest" => 0,
+        b"opt0" => 0,
+        b"opt1" => 1,
+        b"opt2" => 2,
+        b"prop" => 0,
+        _ => params.len(),
+    }
+}
+
+use Arg::{At, AtOr, AtOrLen, Const, Have, Recv};
+use Lit::Bool as B;
+use Lit::F64 as F;
+use Lit::Int as I;
+use Lit::Str as S;
+
+mod array;
+mod arraybuffer;
+mod assert;
+mod bigint;
+mod buffer;
+mod bytes;
+mod child_process;
+mod console;
+mod crypto;
+mod date;
+mod error;
+mod events;
+mod fs;
+mod fs_promises;
+mod globals;
+mod globalthis;
+mod http;
+mod intl;
+mod iterator;
+mod json;
+mod map;
+mod math;
+mod number;
+mod object;
+mod os;
+mod path;
+mod process;
+mod promise;
+mod proxy;
+mod reflect;
+mod regexp;
+mod set;
+mod stream;
+mod string;
+mod symbol;
+mod temporal;
+mod url;
+mod util;
+mod weak;
+mod worker_threads;
+
+/// One table per surface, so a new one is a new file rather than a longer
+/// match. Nothing here depends on the order.
+static TABLES: &[&[Member]] = &[
+    array::MEMBERS,
+    arraybuffer::MEMBERS,
+    assert::MEMBERS,
+    bigint::MEMBERS,
+    buffer::MEMBERS,
+    bytes::MEMBERS,
+    child_process::MEMBERS,
+    console::MEMBERS,
+    crypto::MEMBERS,
+    date::MEMBERS,
+    error::MEMBERS,
+    events::MEMBERS,
+    fs::MEMBERS,
+    fs_promises::MEMBERS,
+    globals::MEMBERS,
+    globalthis::MEMBERS,
+    http::MEMBERS,
+    intl::MEMBERS,
+    iterator::MEMBERS,
+    json::MEMBERS,
+    map::MEMBERS,
+    math::MEMBERS,
+    number::MEMBERS,
+    object::MEMBERS,
+    os::MEMBERS,
+    path::MEMBERS,
+    process::MEMBERS,
+    promise::MEMBERS,
+    proxy::MEMBERS,
+    reflect::MEMBERS,
+    regexp::MEMBERS,
+    set::MEMBERS,
+    stream::MEMBERS,
+    string::MEMBERS,
+    symbol::MEMBERS,
+    temporal::MEMBERS,
+    url::MEMBERS,
+    util::MEMBERS,
+    weak::MEMBERS,
+    worker_threads::MEMBERS,
+];
+
+/// The surfaces that can be imported. A type's methods and a global object's
+/// statics live in the same table and are not among them.
+pub static MODULES: &[&str] = &[
+    "assert",
+    "buffer",
+    "child_process",
+    "crypto",
+    "events",
+    "fs",
+    "fs/promises",
+    "http",
+    "os",
+    "path",
+    "process",
+    "stream",
+    "url",
+    "util",
+    "worker_threads",
+];
+
+fn all() -> impl Iterator<Item = &'static Member> {
+    TABLES.iter().flat_map(|t| t.iter())
+}
+
+/// The table's name for a receiver's surface, where it has one.
+///
+/// A type absent here has no methods the table names, and its call falls
+/// through to whatever `method_on` does with it: the iterator, generator,
+/// promise, group and signal surfaces are still arms there.
+pub fn surface_of(t: &Ty) -> Option<&'static str> {
+    match t.inner() {
+        Ty::TypedArray(p) => Some(match p {
+            crate::ty::Prim::U8 => "Uint8Array.prototype",
+        }),
+        // A literal type is a string in every machine sense and the receiver
+        // has been through `widen_lits` before it arrives here, so this covers
+        // those too.
+        Ty::Str => Some("String.prototype"),
+        Ty::Num => Some("Number.prototype"),
+        Ty::Array(_) => Some("Array.prototype"),
+        Ty::Map(..) => Some("Map.prototype"),
+        Ty::Set(_) => Some("Set.prototype"),
+        _ => None,
+    }
+}
+
+/// Whether the table names this surface at all.
+///
+/// A constructor is not a member, so `new WeakMap()` cannot be looked up by
+/// name. What the table can still say is that the type is one it knows about
+/// and has not built, which is a better answer than not knowing the name.
+pub fn has_surface(name: &str) -> bool {
+    all().any(|m| m.surface == name || m.surface.starts_with(&format!("{name}.")))
+}
+
+/// A module member that is called rather than read.
+pub fn callable(module: &str, name: &str) -> Option<Sig> {
+    let m = find(module, name)?;
+    if m.is_property {
+        return None;
+    }
+    Some(m.sig(&Ty::Void))
+}
+
+/// A module member that is read rather than called, such as `process.argv`.
+pub fn property(module: &str, name: &str) -> Option<Ty> {
+    let m = find(module, name)?;
+    if !m.is_property {
+        return None;
+    }
+    Some((m.ret)(&Ty::Void))
+}
+
+/// The member a method call names, where the table has it.
+pub fn method(recv: &Ty, name: &str) -> Option<&'static Member> {
+    find(surface_of(recv)?, name)
+}
+
+pub fn find(module: &str, name: &str) -> Option<&'static Member> {
+    all().find(|m| m.surface == module && m.name == name)
+}
+
+/// `node:fs` and `fs` name the same module; anything else is not one we have.
+pub fn normalise(spec: &str) -> Option<&'static str> {
+    let bare = spec.trim_start_matches("node:");
+    MODULES.iter().find(|m| **m == bare).copied()
+}
+
+/// Every member a module exports, for `import * as fs`.
+pub fn members_of(module: &str) -> Vec<&'static Member> {
+    all().filter(|m| m.surface == module).collect()
+}

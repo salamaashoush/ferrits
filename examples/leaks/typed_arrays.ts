@@ -38,3 +38,12 @@ for (let i = 0; i < N; i++) {
 }
 
 console.log(checksum, kept.length, total(kept) > 0);
+
+// The methods allocate too: `slice` builds a new array every turn and `fill`
+// answers the one it was given, so the count it takes has to come back.
+let bytes = 0;
+for (let i = 0; i < N; i++) {
+  const t = new Uint8Array(8).fill(i);
+  bytes += t.slice(2, 6).length + (t.includes(i) ? 1 : 0);
+}
+console.log(bytes);

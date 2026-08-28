@@ -73,3 +73,33 @@ console.log(a[-1], a.length);
 // back out, and compares by identity.
 const held: Uint8Array[] = [b, c];
 console.log(held.length, held[0] === b, held[1] === b);
+
+// The methods, all of which are a memset, a memcpy or a memchr with the range
+// clamped the way `Array.prototype.slice` clamps it. Each is one line of the
+// table in `src/api/bytes.rs` and no code in the compiler.
+const m = new Uint8Array(6);
+m.fill(7);
+console.log("filled:", m[0], m[5]);
+
+// The store truncates here too, and a range fills only what it names.
+m.fill(300, 1, 3);
+console.log("ranged:", m[0], m[1], m[2], m[3]);
+
+const src = new Uint8Array(3);
+src.fill(9);
+m.set(src, 2);
+console.log("set:", m[1], m[2], m[3], m[4], m[5]);
+
+const part = m.slice(1, 4);
+console.log("slice:", part.length, part[0], part[1], part[2]);
+
+// A negative bound counts back from the end.
+const tail = m.slice(-2);
+console.log("tail:", tail.length, tail[0], tail[1]);
+
+// Searching answers an index or -1, and a value no byte can hold is in none.
+console.log("indexOf:", m.indexOf(9), m.indexOf(200), m.indexOf(9, 4));
+console.log("includes:", m.includes(9), m.includes(200));
+
+// `fill` answers the array it filled, so it chains.
+console.log("chained:", new Uint8Array(3).fill(4).slice(1).length);

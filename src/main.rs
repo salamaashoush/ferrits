@@ -1,12 +1,11 @@
 mod build;
 mod coro;
 mod devirt;
-mod builtins;
 mod loader;
 mod mir;
 mod emit;
 mod infer;
-mod modules;
+mod api;
 mod rc;
 mod rt;
 mod ty;
@@ -536,9 +535,9 @@ fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 8] = [
-    "core.c", "text.c", "collections.c", "except.c", "poll.c", "pool.c", "sys.c",
-    "async.c",
+const RUNTIME_UNITS: [&str; 9] = [
+    "core.c", "text.c", "collections.c", "bytes.c", "except.c", "poll.c",
+    "pool.c", "sys.c", "async.c",
 ];
 
 fn locate_runtime() -> Vec<PathBuf> {
