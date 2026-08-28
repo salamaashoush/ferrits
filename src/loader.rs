@@ -260,7 +260,7 @@ impl<'a> Loader<'a> {
 
 /// `node:fs` and `fs` name the same module; anything else is not one we have.
 fn builtin(spec: &str) -> Option<&'static str> {
-    crate::modules::normalise(spec)
+    crate::api::normalise(spec)
 }
 
 // --------------------------------------------------------------- top level
