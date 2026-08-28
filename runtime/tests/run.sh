@@ -8,7 +8,7 @@ CC=${TSLLVM_CLANG:-clang}
 # way a compiled program does. `RUNTIME_UNITS` in `src/main.rs` is the same
 # list; a unit added there and not here fails at the link rather than silently.
 UNITS=(runtime/core.c runtime/text.c runtime/collections.c runtime/except.c
-       runtime/poll.c runtime/sys.c runtime/async.c)
+       runtime/poll.c runtime/pool.c runtime/sys.c runtime/async.c)
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 fail=0
 for t in runtime/tests/*_test.c; do

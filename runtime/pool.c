@@ -1,0 +1,113 @@
+// A fixed pool of threads, started on the first piece of work.
+//
+// One pool serves the whole process, the way libuv's does, because the threads
+// are there to absorb blocking syscalls rather than to belong to anything. The
+// completions are per loop, so a thread finishing work posts it back to the
+// loop that asked and wakes that loop and no other.
+#include "pool.h"
+
+#include <errno.h>
+#include <string.h>
+#include <unistd.h>
+
+// Four is libuv's default and the number a file workload saturates well before
+// it saturates a disk. It is not per core: these threads are blocked on a
+// syscall rather than running, so more of them buys queueing rather than
+// throughput.
+#define TS_POOL_THREADS 4
+
+static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pool_ready = PTHREAD_COND_INITIALIZER;
+static TsWork *pool_head;
+static TsWork *pool_tail;
+static int32_t pool_started;
+
+static void *pool_thread(void *unused) {
+  (void)unused;
+  for (;;) {
+    pthread_mutex_lock(&pool_lock);
+    while (!pool_head) pthread_cond_wait(&pool_ready, &pool_lock);
+    TsWork *w = pool_head;
+    pool_head = w->next;
+    if (!pool_head) pool_tail = NULL;
+    pthread_mutex_unlock(&pool_lock);
+
+    w->run(w);
+
+    // Posted back before the wake, so a loop that wakes finds the work rather
+    // than an empty queue and another sleep.
+    TsQueue *q = w->home;
+    pthread_mutex_lock(&q->lock);
+    w->next = NULL;
+    if (q->tail) q->tail->next = w;
+    else q->head = w;
+    q->tail = w;
+    pthread_mutex_unlock(&q->lock);
+    tsi_poll_wake(q->wake);
+  }
+  return NULL;
+}
+
+// Started on the first piece of work rather than at startup, so a program that
+// never reads a file never has four threads it did not ask for.
+static int pool_start(void) {
+  if (pool_started) return 1;
+  for (int i = 0; i < TS_POOL_THREADS; i++) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, pool_thread, NULL) != 0) return 0;
+    pthread_detach(th);
+  }
+  pool_started = 1;
+  return 1;
+}
+
+int tsi_pool_submit(TsQueue *q, TsWork *w) {
+  if (!q->ready) {
+    if (pthread_mutex_init(&q->lock, NULL) != 0) return 0;
+    q->ready = 1;
+  }
+  pthread_mutex_lock(&pool_lock);
+  if (!pool_start()) {
+    pthread_mutex_unlock(&pool_lock);
+    return 0;
+  }
+  // Counted before the work is queued: a thread can finish and post the
+  // completion before this returns, and a loop that saw zero in between would
+  // call itself deadlocked.
+  pthread_mutex_lock(&q->lock);
+  q->outstanding++;
+  pthread_mutex_unlock(&q->lock);
+
+  // Set here rather than by the caller: a pool thread reads it to find where
+  // to post the answer, and forgetting it is a crash on another thread.
+  w->home = q;
+  w->next = NULL;
+  if (pool_tail) pool_tail->next = w;
+  else pool_head = w;
+  pool_tail = w;
+  pthread_cond_signal(&pool_ready);
+  pthread_mutex_unlock(&pool_lock);
+  return 1;
+}
+
+TsWork *tsi_pool_take(TsQueue *q) {
+  if (!q->ready) return NULL;
+  pthread_mutex_lock(&q->lock);
+  TsWork *w = q->head;
+  if (w) {
+    q->head = w->next;
+    if (!q->head) q->tail = NULL;
+    q->outstanding--;
+  }
+  pthread_mutex_unlock(&q->lock);
+  if (w) w->next = NULL;
+  return w;
+}
+
+int64_t tsi_pool_outstanding(TsQueue *q) {
+  if (!q->ready) return 0;
+  pthread_mutex_lock(&q->lock);
+  int64_t n = q->outstanding;
+  pthread_mutex_unlock(&q->lock);
+  return n;
+}

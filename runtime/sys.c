@@ -1,4 +1,6 @@
 // The clock, console.log, and the node surface: process, fs and path.
+#include "async.h"
+#include "pool.h"
 #include "rt.h"
 #include "collections.h"
 #include "except.h"
@@ -263,3 +265,90 @@ TsString *ts_platform(void) {
 }
 
 
+
+// `fs/promises.readFile`, which is the first thing to use the threadpool.
+//
+// POSIX has no portable asynchronous file read, so this is a blocking one on
+// another thread. Nothing `read_run` touches is counted: the bump allocator is
+// a single unlocked global, so the bytes cross as plain memory and the string
+// is built in `read_done`, back on the loop thread.
+typedef struct {
+  TsWork w;
+  TsPromise *promise;
+  char *path;
+  char *data;
+  int64_t len;
+  int err;
+} ReadWork;
+
+static void read_run(TsWork *w) {
+  ReadWork *r = (ReadWork *)w;
+  FILE *f = fopen(r->path, "rb");
+  if (!f) {
+    r->err = errno ? errno : ENOENT;
+    return;
+  }
+  if (fseek(f, 0, SEEK_END) != 0) {
+    r->err = errno ? errno : EIO;
+    fclose(f);
+    return;
+  }
+  long n = ftell(f);
+  if (n < 0) {
+    r->err = errno ? errno : EIO;
+    fclose(f);
+    return;
+  }
+  rewind(f);
+  char *buf = malloc((size_t)n + 1);
+  if (!buf) {
+    r->err = ENOMEM;
+    fclose(f);
+    return;
+  }
+  size_t got = fread(buf, 1, (size_t)n, f);
+  buf[got] = 0;
+  r->data = buf;
+  r->len = (int64_t)got;
+  fclose(f);
+}
+
+static void read_done(TsWork *w) {
+  ReadWork *r = (ReadWork *)w;
+  if (r->err) {
+    char msg[1024];
+    // node's wording, because a program that prints `e.message` prints this.
+    snprintf(msg, sizeof msg, "ENOENT: no such file or directory, open \'%s\'",
+             r->path);
+    tsi_promise_settle_error(r->promise, msg);
+  } else {
+    // The bytes came from malloc on another thread, so they are copied into a
+    // block this allocator owns before a string can point at them.
+    char *owned = tsi_bump_k((size_t)r->len + 1, TS_K_STR_DATA);
+    memcpy(owned, r->data, (size_t)r->len + 1);
+    tsi_promise_settle_str(r->promise, tsi_str_alloc(owned, r->len));
+  }
+  ts_promise_drop(r->promise);
+  free(r->path);
+  free(r->data);
+  free(r);
+}
+
+TsPromise *ts_read_file_async(TsString *path) {
+  ReadWork *r = calloc(1, sizeof *r);
+  if (!r) trap("out of memory starting a file read");
+  r->w.run = read_run;
+  r->w.done = read_done;
+  r->promise = tsi_promise_for_str();
+  const char *p = tsi_cstr(path);
+  r->path = strdup(p ? p : "");
+  // One reference for the work and one for whoever awaits it.
+  ts_promise_dup(r->promise);
+  if (!tsi_loop_submit(&r->w)) {
+    tsi_promise_settle_error(r->promise, "could not start a file read");
+    ts_promise_drop(r->promise);
+    free(r->path);
+    free(r);
+  }
+  return r->promise;
+}

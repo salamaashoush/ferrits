@@ -189,6 +189,9 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_set_error_layout", "void", &["i64", "i64", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_closure_new", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_promise_new", "ptr", &[], Flag::NOUNWIND),
+    // Hands the read to the threadpool and answers a pending promise. It
+    // rejects rather than throwing, so nothing unwinds out of it.
+    rt("ts_read_file_async", "ptr", &["ptr"], Flag::NOUNWIND),
     // The value a promise settles with is the promise's until it is dropped,
     // so it is given the counting operations for that value up front, where
     // the type is known.

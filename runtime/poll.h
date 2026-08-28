@@ -56,6 +56,13 @@ typedef struct TsPoll {
   int64_t watched;
 } TsPoll;
 
+// Opens the poller if it is not open already.
+//
+// Registering a descriptor does this on its own. Work handed to the threadpool
+// does not register anything, and its completion arrives through the wake, so
+// without this a program that only reads files would post a completion to a
+// poller nobody can wake and then sleep for ever.
+int tsi_poll_ensure(TsPoll *p);
 void tsi_poll_close(TsPoll *p);
 
 // `mask` is TS_POLL_READ, TS_POLL_WRITE or both. A registration that cannot

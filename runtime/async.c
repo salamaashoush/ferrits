@@ -1,7 +1,9 @@
 // Promises, the task scheduler and the timer list it waits on, and the state
 // machines `coro.rs` builds: generators, async generators and the task groups
 // that own them.
+#include "async.h"
 #include "poll.h"
+#include "pool.h"
 #include "rt.h"
 #include "collections.h"
 #include "except.h"
@@ -50,7 +52,7 @@ typedef struct TsPromise {
   // How to count `error`. A rejected promise can be awaited any number of
   // times and each `await` throws, so each one needs its own reference: the
   // promise keeps one of its own and hands out copies.
-  const TsElemOps *tsi_error_ops;
+  const TsElemOps *error_ops;
   TsTask **waiters;
   int32_t nwaiters, wcap;
   // Whether anything ever took the outcome: an `await`, a parked task, or a
@@ -219,6 +221,9 @@ typedef struct TsLoop {
   // unopened, so a program that never registers anything never opens a poller
   // and its waits stay the sleep they always were.
   TsPoll poll;
+  // Work finished on a pool thread and posted back here. The third thing that
+  // can make a stalled loop move, alongside a timer and a descriptor.
+  TsQueue pool;
 } TsLoop;
 
 static TsLoop the_loop;
@@ -298,11 +303,11 @@ void ts_promise_drop(TsPromise *p) {
   // value it has to print.
   if (p->state == 2 && !p->handled && !lp->unhandled_err) {
     lp->unhandled_err = p->error;
-    lp->unhandled_err_ops = p->tsi_error_ops;
+    lp->unhandled_err_ops = p->error_ops;
     p->error = NULL;
-    p->tsi_error_ops = NULL;
+    p->error_ops = NULL;
   }
-  if (p->tsi_error_ops && p->error) p->tsi_error_ops->drop(p->error);
+  if (p->error_ops && p->error) p->error_ops->drop(p->error);
   p->error = NULL;
   free(p->waiters);
   p->waiters = NULL;
@@ -390,7 +395,7 @@ static void settle(TsPromise *p, int32_t state, uint64_t v, void *err,
   p->state = state;
   p->value = v;
   p->error = err;
-  p->tsi_error_ops = err_ops;
+  p->error_ops = err_ops;
   for (int32_t i = 0; i < p->nwaiters; i++) {
     p->waiters[i]->waiting_on = NULL;
     ready_push(p->waiters[i]);
@@ -426,6 +431,30 @@ static void promise_own_value(TsPromise *p, uint64_t v) {
   void *raw;
   memcpy(&raw, &v, sizeof raw);
   p->value_ops->dup(raw);
+}
+
+TsPromise *tsi_promise_for_str(void) { return ts_promise_new_of(&ts_elem_str); }
+
+void tsi_promise_settle_str(TsPromise *p, TsString *s) {
+  uint64_t bits = 0;
+  memcpy(&bits, &s, sizeof s);
+  // Handed over rather than lent: the completion built this string and holds
+  // the only reference to it.
+  settle(p, 1, bits, NULL, NULL);
+}
+
+// A failure that has to reach a `catch`, laid out as the program's own `Error`
+// so `instanceof` and `.message` both answer on it. The layout comes from
+// `ts_set_error_layout`, exactly as a synthesised CancellationError's does.
+void tsi_promise_settle_error(TsPromise *p, const char *message) {
+  if (!tsi_error_size) {
+    trap("a runtime call failed but the program declares no Error to reject with");
+  }
+  TsString *msg = ts_str_new_lit(message);
+  void *e = ts_alloc((int64_t)tsi_error_size);
+  if (tsi_error_vtable) memcpy(e, &tsi_error_vtable, sizeof tsi_error_vtable);
+  memcpy((char *)e + tsi_error_msg_off, &msg, sizeof msg);
+  settle(p, 2, 0, e, tsi_error_ops);
 }
 
 TsPromise *ts_promise_resolved(uint64_t v, const TsElemOps *value_ops) {
@@ -628,8 +657,8 @@ uint64_t ts_await_value(TsPromise *p) {
   if (p->state == 2) {
     // The promise keeps its own reference, so awaiting the same rejection
     // twice throws a live value both times rather than a freed one the second.
-    if (p->tsi_error_ops && p->error) p->tsi_error_ops->dup(p->error);
-    ts_throw(p->error, p->tsi_error_ops);
+    if (p->error_ops && p->error) p->error_ops->dup(p->error);
+    ts_throw(p->error, p->error_ops);
   }
   if (p->value_ops && p->value) {
     void *raw;
@@ -652,7 +681,9 @@ uint64_t ts_await_value(TsPromise *p) {
 static void await_settled(TsPromise *p) {
   TsLoop *lp = cur_loop();
   while (!p->state) {
-    if (!lp->ready_head && !lp->ntimers && !lp->poll.watched) exit(13);
+    if (!lp->ready_head && !lp->ntimers && !lp->poll.watched
+        && !tsi_pool_outstanding(&lp->pool))
+      exit(13);
     pump_once(1);
   }
 }
@@ -699,7 +730,7 @@ uint64_t ts_promise_take_value(TsPromise *p) {
 }
 
 void *ts_promise_take_error(TsPromise *p) {
-  if (p->tsi_error_ops && p->error) p->tsi_error_ops->dup(p->error);
+  if (p->error_ops && p->error) p->error_ops->dup(p->error);
   return p->error;
 }
 
@@ -789,8 +820,24 @@ static int fire_one_timer(void) {
 // One step of the loop: a ready task if there is one, otherwise the earliest
 // timer once it is due. Tasks first, because a timer callback's continuation
 // lands on that queue and has to run before the next timer fires.
+int tsi_loop_submit(TsWork *w) {
+  TsLoop *lp = cur_loop();
+  // The completion arrives through the wake, and a program that only reads
+  // files registers no descriptor, so without this it would post to a poller
+  // nobody can wake and then sleep for ever.
+  if (!tsi_poll_ensure(&lp->poll)) return 0;
+  lp->pool.wake = &lp->poll;
+  return tsi_pool_submit(&lp->pool, w);
+}
+
 static void pump_once(int block) {
   TsLoop *lp = cur_loop();
+  // Completions first, on this thread. A `done` settles a promise, which puts
+  // its waiters on the ready queue; like an event, it never resumes a task
+  // from here, which is what keeps one task per pump.
+  for (TsWork *w = tsi_pool_take(&lp->pool); w; w = tsi_pool_take(&lp->pool)) {
+    w->done(w);
+  }
   if (lp->ready_head) {
     TsTask *t = lp->ready_head;
     lp->ready_head = t->next;
@@ -798,7 +845,7 @@ static void pump_once(int block) {
     enter(t);
     return;
   }
-  if (!lp->ntimers && !lp->poll.watched) return;
+  if (!lp->ntimers && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool)) return;
   // The root of the heap is the earliest. With no timer at all the wait is
   // open-ended, which only happens once something is registered.
   double wait = lp->ntimers ? lp->timers[0]->due_ms - now_ms_f() : -1;
@@ -818,7 +865,8 @@ void ts_run_loop(void) {
   TsLoop *lp = cur_loop();
   // The top-level body has just finished, which ends the first turn.
   check_unhandled();
-  while (lp->ready_head || lp->ntimers || lp->poll.watched) {
+  while (lp->ready_head || lp->ntimers || lp->poll.watched
+         || tsi_pool_outstanding(&lp->pool)) {
     pump_once(1);
     check_unhandled();
   }
@@ -880,8 +928,8 @@ TsPromise *ts_promise_race(TsArray *ps, const TsElemOps *value_ops) {
         return out;
       }
       if (p->state == 2) {
-        if (p->tsi_error_ops && p->error) p->tsi_error_ops->dup(p->error);
-        settle(out, 2, 0, p->error, p->tsi_error_ops);
+        if (p->error_ops && p->error) p->error_ops->dup(p->error);
+        settle(out, 2, 0, p->error, p->error_ops);
         return out;
       }
     }
@@ -914,7 +962,9 @@ int64_t ts_promise_any_wait(TsArray *ps) {
     if (!pending) return -1;
     // Nothing ready, no timer and nothing watched means no input can ever
     // settle, which is the same deadlock `ts_await` reports.
-    if (!lp->ready_head && !lp->ntimers && !lp->poll.watched) exit(13);
+    if (!lp->ready_head && !lp->ntimers && !lp->poll.watched
+        && !tsi_pool_outstanding(&lp->pool))
+      exit(13);
     pump_once(1);
   }
 }
@@ -958,7 +1008,9 @@ TsPromise *ts_promise_all(TsArray *ps) {
     if (!pending) break;
     // Nothing ready, no timer and nothing watched means no input can ever
     // settle, which is the same deadlock `ts_await` reports.
-    if (!lp->ready_head && !lp->ntimers && !lp->poll.watched) exit(13);
+    if (!lp->ready_head && !lp->ntimers && !lp->poll.watched
+        && !tsi_pool_outstanding(&lp->pool))
+      exit(13);
     pump_once(1);
   }
   TsArray *out = ts_array_new(8, ps->len, vops);
@@ -1448,8 +1500,8 @@ static int32_t group_wait(TsGroup *g, int stop_on_error) {
   TsPromise *p = g->kids[bad];
   group_cancel(g);
   group_wait(g, 0);
-  if (p->tsi_error_ops && p->error) p->tsi_error_ops->dup(p->error);
-  ts_throw(p->error, p->tsi_error_ops);
+  if (p->error_ops && p->error) p->error_ops->dup(p->error);
+  ts_throw(p->error, p->error_ops);
 }
 
 // A group dropped without being joined cancels what it started and waits, so

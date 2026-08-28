@@ -88,7 +88,7 @@ macro_rules! t {
     ([$($inner:tt)+]) => { Ty::Array(Box::new(t!($($inner)+))) };
     (Map<$k:tt, $v:tt>) => { Ty::Map(Box::new(t!($k)), Box::new(t!($v))) };
     (Set<$($inner:tt)+>) => { Ty::Set(Box::new(t!($($inner)+))) };
-    (Promise<$($inner:tt)+>) => { Ty::Promise(Box::new(t!($($inner)+))) };
+    (Promise<$inner:tt>) => { Ty::Promise(Box::new(t!($inner))) };
     (Opt<$($inner:tt)+>) => { t!($($inner)+).opt() };
     // A type spelled with angle brackets is more than one token, so the table
     // writes it parenthesised to keep it a single tree.
@@ -97,7 +97,7 @@ macro_rules! t {
 
 macro_rules! modules {
     ($(
-        $module:ident {
+        $module:literal {
             $(
                 $(#[$meta:meta])*
                 $kind:ident $name:ident ( $($ptype:tt),* ) -> $ret:tt = $lower:expr ;
@@ -107,7 +107,7 @@ macro_rules! modules {
         pub static MEMBERS: &[Member] = &[
             $($(
                 Member {
-                    module: stringify!($module),
+                    module: $module,
                     name: stringify!($name),
                     params: || vec![$(t!($ptype)),*],
                     ret: || t!($ret),
@@ -118,7 +118,7 @@ macro_rules! modules {
             )*)*
         ];
 
-        pub static MODULES: &[&str] = &[$(stringify!($module)),*];
+        pub static MODULES: &[&str] = &[$($module),*];
     };
 }
 
@@ -142,7 +142,7 @@ use Arg::{At, AtOr, Const};
 use Lit::Bool as B;
 
 modules! {
-    fs {
+    "fs" {
         // Node hands back a Buffer when no encoding is given, and there is no
         // Buffer type here yet, so the encoding is required rather than
         // silently returning something else.
@@ -158,7 +158,16 @@ modules! {
         fn rmSync(Str) -> Void = Lower::Rt("ts_unlink", &[At(0)]);
     }
 
-    path {
+    // node spells the promise-returning half of fs as its own module, so this
+    // is `import { readFile } from "node:fs/promises"` and not a property.
+    "fs/promises" {
+        // The encoding is required for the same reason it is on readFileSync:
+        // node hands back a Buffer without one.
+        fn readFile(Str, Str) -> (Promise<Str>) =
+            Lower::Rt("ts_read_file_async", &[At(0)]);
+    }
+
+    "path" {
         // join takes any number of segments, so the runtime takes the array
         // and the builder packs them.
         opt1 join(Str, Str, Str, Str) -> Str = Lower::Custom;
@@ -168,11 +177,11 @@ modules! {
         fn extname(Str) -> Str = Lower::Rt("ts_extname", &[At(0)]);
     }
 
-    os {
+    "os" {
         fn platform() -> Str = Lower::Rt("ts_platform", &[]);
     }
 
-    process {
+    "process" {
         opt0 exit(Num) -> Never = Lower::Rt("ts_exit", &[AtOr(0, Lit::F64(0.0))]);
         fn cwd() -> Str = Lower::Rt("ts_cwd", &[]);
         prop argv() -> [Str] = Lower::Value("ts_argv");

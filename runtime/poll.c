@@ -56,7 +56,7 @@ static int poll_sleep(double now, double deadline) {
 // filter, so it cannot collide with a descriptor.
 #define TS_WAKE_IDENT 1
 
-static int poll_open(TsPoll *p) {
+int tsi_poll_ensure(TsPoll *p) {
   if (p->opened) return 1;
   p->fd = kqueue();
   p->wake_fd = -1;
@@ -107,7 +107,7 @@ static int kq_change(TsPoll *p, int fd, int mask, void *tag, uint16_t flags) {
 }
 
 int tsi_poll_add(TsPoll *p, int fd, int mask, void *tag) {
-  if (!poll_open(p)) return 0;
+  if (!tsi_poll_ensure(p)) return 0;
   if (!kq_change(p, fd, mask, tag, EV_ADD)) return 0;
   p->watched++;
   return 1;
@@ -185,7 +185,7 @@ int tsi_poll_wait(TsPoll *p, double timeout_ms, TsPollEvent *out, int max) {
 
 #else
 
-static int poll_open(TsPoll *p) {
+int tsi_poll_ensure(TsPoll *p) {
   if (p->opened) return 1;
   p->fd = epoll_create1(EPOLL_CLOEXEC);
   if (p->fd < 0) return 0;
@@ -226,7 +226,7 @@ static uint32_t ep_mask(int mask) {
 }
 
 int tsi_poll_add(TsPoll *p, int fd, int mask, void *tag) {
-  if (!poll_open(p)) return 0;
+  if (!tsi_poll_ensure(p)) return 0;
   struct epoll_event e = {.events = ep_mask(mask), .data = {.ptr = tag}};
   if (epoll_ctl(p->fd, EPOLL_CTL_ADD, fd, &e) != 0) return 0;
   p->watched++;
