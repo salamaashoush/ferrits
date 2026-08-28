@@ -24,7 +24,7 @@ const NULL_VALUE: &str =
 
 
 /// The `kind` word every compiler-laid-out object carries, mirroring
-/// `TS_OBJ_PLAIN` in `runtime.c`. A layout that is a member of a discriminated
+/// `TS_OBJ_PLAIN` in `runtime/rt.h`. A layout that is a member of a discriminated
 /// union puts its layout index in the high bits, which is why the runtime
 /// masks before comparing.
 const TS_OBJ_PLAIN: u32 = 0x4F;
@@ -767,8 +767,11 @@ impl<'a> Emitter<'a> {
         format!(", !tbaa !{}", n * 2 + 2)
     }
 
+    /// Keyed on what the payload holds rather than on what a read produces, so
+    /// a byte array and an `i64` one are different sets and LLVM may reorder
+    /// across them.
     fn elem_tbaa(&mut self, b: &Body, base: LocalId) -> String {
-        let ll = self.elem_ll(b, base);
+        let ll = self.elem_store_ll(b, base);
         self.tbaa(&format!("ts.elem.{ll}"))
     }
 
@@ -1162,10 +1165,24 @@ impl<'a> Emitter<'a> {
     /// What one element of an array occupies. A `number` element is whichever
     /// of `i64` and `double` the whole program settled on; every other element
     /// type keeps its own shape.
+    /// The LLVM type an element *is* once loaded. A typed array holds bytes
+    /// and hands back a `number`, so this is wider than what the payload
+    /// occupies and `elem_store_ll` is the other half.
     fn elem_ll(&self, b: &Body, base: LocalId) -> &'static str {
         match b.locals[base as usize].ty.inner() {
             Ty::Array(e) => e.ll_repr(self.a.elem_repr(e)),
+            Ty::TypedArray(_) => "i64",
             _ => "ptr",
+        }
+    }
+
+    /// The LLVM type an element occupies in the payload. The load widens from
+    /// it and the store truncates to it, and that truncation is `ToUint8`
+    /// exactly, so `a[0] = 300` reads back as 44 without a case for it.
+    fn elem_store_ll(&self, b: &Body, base: LocalId) -> &'static str {
+        match b.locals[base as usize].ty.inner() {
+            Ty::TypedArray(p) => p.ll(),
+            _ => self.elem_ll(b, base),
         }
     }
 
@@ -1187,9 +1204,17 @@ impl<'a> Emitter<'a> {
                 let arr = self.load_local(b, *base);
                 let (idx, ill) = self.operand(b, index);
                 let idx = self.to_i64(&idx, &ill);
-                let p = self.elem_ptr(&arr, &idx, ll);
+                let sll = self.elem_store_ll(b, *base);
+                let p = self.elem_ptr(&arr, &idx, sll);
                 let tag = self.elem_tbaa(b, *base);
-                self.line(format!("store {ll} {v}, ptr {p}{tag}"));
+                let v = if sll == ll {
+                    v.to_string()
+                } else {
+                    let t = self.t();
+                    self.line(format!("{t} = trunc {ll} {v} to {sll}"));
+                    t
+                };
+                self.line(format!("store {sll} {v}, ptr {p}{tag}"));
             }
             Place::Global(g) => self.line(format!("store {ll} {v}, ptr @{g}")),
         }
@@ -1562,11 +1587,19 @@ impl<'a> Emitter<'a> {
                 let (idx, ill) = self.operand(b, index);
                 let idx = self.to_i64(&idx, &ill);
                 let ll = self.elem_ll(b, *base);
-                let ep = self.elem_ptr(&arr, &idx, ll);
+                let sll = self.elem_store_ll(b, *base);
+                let ep = self.elem_ptr(&arr, &idx, sll);
                 let tag = self.elem_tbaa(b, *base);
                 let t = self.t();
-                self.line(format!("{t} = load {ll}, ptr {ep}{tag}"));
-                (t, ll.into())
+                self.line(format!("{t} = load {sll}, ptr {ep}{tag}"));
+                if sll == ll {
+                    return (t, ll.into());
+                }
+                // Unsigned, so the byte widens with zeros: a `Uint8Array`
+                // never reads back negative.
+                let w = self.t();
+                self.line(format!("{w} = zext {sll} {t} to {ll}"));
+                (w, ll.into())
             }
             Place::Global(g) => {
                 let ll = self.global_ll.get(g.as_str()).copied().unwrap_or("ptr");

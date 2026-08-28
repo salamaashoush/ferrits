@@ -2045,7 +2045,8 @@ impl<'a> Builder<'a> {
 
         self.push_loop(step_b, exit);
         self.start(body_b);
-        let text = self.to_string_op(Operand::Copy(Place::Local(idx)), &Ty::Num, Repr::Int);
+        let text =
+            self.to_string_op(Operand::Copy(Place::Local(idx)), &Ty::Num, Repr::Int, span)?;
         self.emit(StmtKind::Assign(Place::Local(item), RValue::Use(text)));
         self.stmt(body)?;
         self.terminate(Term::Goto(step_b));
@@ -3430,10 +3431,10 @@ impl<'a> Builder<'a> {
             // Either side may be a number or a boolean, which has to become a
             // string before the concatenation, by what it is rather than by
             // what the result type says.
-            let l = self.to_string_op(l, &lt, lr);
+            let l = self.to_string_op(l, &lt, lr, b.left.span())?;
             let (rrv, rt, rr) = self.expr(&b.right)?;
             let r = self.materialise(rrv, rt.clone(), rr);
-            let r = self.to_string_op(r, &rt, rr);
+            let r = self.to_string_op(r, &rt, rr, b.right.span())?;
             return Ok((RValue::Binary(BinOp::Concat, l, r), Ty::Str, Repr::F64));
         }
 
@@ -4719,7 +4720,7 @@ impl<'a> Builder<'a> {
                 };
                 let (rv, t, r) = self.expr(e)?;
                 let o = self.materialise(rv, t.clone(), r);
-                let out = self.to_string_op(o, &t, r);
+                let out = self.to_string_op(o, &t, r, e.span())?;
                 Ok(Some((RValue::Use(out), Ty::Str, Repr::F64)))
             }
             "Number" => {
@@ -7890,7 +7891,7 @@ impl<'a> Builder<'a> {
                 // A string's length is in UTF-16 code units, which is only the
                 // byte count when it is all ASCII, so the runtime decides.
                 Ty::Str => self.rt_call("ts_str_u16_len", vec![o], Ty::Num, Repr::Int),
-                Ty::Array(_) => RValue::Len(o),
+                Ty::Array(_) | Ty::TypedArray(_) => RValue::Len(o),
                 // A tuple's arity is fixed by its type.
                 Ty::Tuple(items) => {
                     RValue::Use(Operand::Const(Const::Int(items.len() as i64)))
@@ -8025,9 +8026,19 @@ impl<'a> Builder<'a> {
         };
         let m_span = span;
         match ot.inner() {
-            Ty::Array(elem) => {
-                let e = (**elem).clone();
-                let elem_ty = if e.is_num() { Ty::Num } else { e };
+            Ty::Array(_) | Ty::TypedArray(_) => {
+                let (elem_ty, er) = match ot.inner() {
+                    Ty::Array(elem) => {
+                        let e = (**elem).clone();
+                        let e = if e.is_num() { Ty::Num } else { e };
+                        let r = self.elem_r(&e);
+                        (e, r)
+                    }
+                    // A typed array's element is a `number` held as an
+                    // integer whatever its width in the payload, and the
+                    // load is what widens it.
+                    _ => (Ty::Num, Repr::Int),
+                };
                 let idx = self.to_int(idx);
 
                 // Two different readings of the same syntax. Where the index
@@ -8036,7 +8047,6 @@ impl<'a> Builder<'a> {
                 // going outside traps. Under noUncheckedIndexedAccess it is
                 // `T | undefined` and going outside yields undefined, which
                 // means the read itself is a branch.
-                let er = self.elem_r(&elem_ty);
                 if !ty.is_opt() || self.a.unchecked.contains(&node) {
                     self.bounds_check(o.clone(), idx.clone(), node);
                     let load = RValue::Load(Place::Index { base: l, index: Box::new(idx) });
@@ -8194,6 +8204,29 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call_pure("ts_signal_new");
             self.used_rt.insert("ts_signal_new");
             return Ok((rv, Ty::Controller, Repr::F64));
+        }
+        // A typed array is an ordinary `TsArray` with a one-byte element and
+        // no element operations, so it allocates through the same helper. The
+        // payload arrives zeroed, which is what `new Uint8Array(n)` promises.
+        if let Some(p) = crate::ty::Prim::from_name(&cname) {
+            let ty = Ty::TypedArray(p);
+            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(self.file, n.span, "a typed array needs a length");
+            };
+            let (lrv, lty, lrepr) = self.expr(e)?;
+            let len = self.materialise(lrv, lty, lrepr);
+            let len = self.to_int(len);
+            let rv = self.rt_call(
+                "ts_array_new",
+                vec![
+                    Operand::Const(Const::Int(p.size())),
+                    len,
+                    Operand::Const(Const::ElemOps(Ty::Num)),
+                ],
+                ty.clone(),
+                Repr::F64,
+            );
+            return Ok((rv, ty, Repr::F64));
         }
         if cname == "Promise" {
             let node = n.node_id();
@@ -9197,7 +9230,7 @@ impl<'a> Builder<'a> {
             if let Some(e) = exprs.next() {
                 let (rv, ety, er) = self.expr(e)?;
                 let o = self.materialise(rv, ety.clone(), er);
-                let o = self.to_string_op(o, &ety, er);
+                let o = self.to_string_op(o, &ety, er, e.span())?;
                 push(self, o, &mut acc);
             }
         }
@@ -9208,16 +9241,36 @@ impl<'a> Builder<'a> {
         Ok((RValue::Use(out), Ty::Str, Repr::F64))
     }
 
-    fn to_string_op(&mut self, o: Operand, ty: &Ty, repr: Repr) -> Operand {
+    /// The string form of a value.
+    ///
+    /// This used to answer a type it had no conversion for with the value
+    /// unchanged, so `String(x)` over an array handed a raw pointer to
+    /// something that then read it as a string and faulted, a long way from
+    /// the cause. A type with no string form is named here instead.
+    fn to_string_op(&mut self, o: Operand, ty: &Ty, repr: Repr, span: Span) -> R<Operand> {
         let helper: &'static str = match (ty, repr) {
-            (Ty::Str, _) => return o,
+            // A literal string type and a union of them are held exactly as a
+            // `string` is, so they are already in string form.
+            (Ty::Str | Ty::StrLit(_) | Ty::StrSet(_), _) => return Ok(o),
             (Ty::Bool, _) => "ts_bool_to_str",
             (Ty::Num, Repr::Int) => "ts_int_to_str",
             (Ty::Num, Repr::F64) => "ts_num_to_str",
-            _ => return o,
+            // An error's string form is its name and its message, the way
+            // `Error.prototype.toString` builds it. Nothing else has a
+            // `toString` here, so nothing else converts.
+            (Ty::Class(c), _) if crate::infer::Infer::derives_from(self.a, c, "Error") => {
+                "ts_error_to_str"
+            }
+            _ => {
+                return err(
+                    self.file,
+                    span,
+                    format!("there is no string form of a `{ty}` yet"),
+                )
+            }
         };
         let rv = self.rt_call(helper, vec![o], Ty::Str, Repr::F64);
-        self.into_temp(rv, Ty::Str, Repr::F64)
+        Ok(self.into_temp(rv, Ty::Str, Repr::F64))
     }
 
     /// Resolve an assignment target to the place it writes and the type that
@@ -9412,6 +9465,65 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        // A typed array is fixed length, so a store outside it is dropped: it
+        // neither grows the array the way `Array` does nor traps the way a
+        // checked read does. The right hand side is still evaluated, because
+        // `a[9] = f()` calls `f`, and the expression still yields it
+        // untruncated, because that is the value node hands back.
+        if let AssignmentTarget::ComputedMemberExpression(m) = &a.left {
+            let obj_ty = self.a.ty.get(&m.object.node_id()).map(|t| t.inner().clone());
+            if matches!(obj_ty, Some(Ty::TypedArray(_))) {
+                if a.operator != AssignmentOperator::Assign {
+                    return err(
+                        self.file,
+                        a.span,
+                        "compound assignment into a typed array is not supported yet in the MIR builder",
+                    );
+                }
+                let (orv, ot, or_) = self.expr(&m.object)?;
+                let o = self.materialise(orv, ot, or_);
+                let (irv, it, ir) = self.expr(&m.expression)?;
+                let idx = self.materialise(irv, it, ir);
+                let idx = self.to_int(idx);
+                let (vrv, vt, vr) = self.expr_as(&a.right, &Ty::Num, Repr::Int)?;
+                let v = self.materialise(vrv, vt, vr);
+                let Some(base) = o.local() else {
+                    return err(
+                        self.file,
+                        m.span,
+                        "this assignment target is not supported yet in the MIR builder",
+                    );
+                };
+                let len = self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int);
+                let nonneg = self.into_temp(
+                    RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let below = self.into_temp(
+                    RValue::Binary(BinOp::Lt, idx.clone(), len),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let lower_ok = self.fresh();
+                let store = self.fresh();
+                let join = self.fresh();
+                self.terminate(Term::If { cond: nonneg, then: lower_ok, else_: join });
+                self.start(lower_ok);
+                self.terminate(Term::If { cond: below, then: store, else_: join });
+                self.start(store);
+                self.emit(StmtKind::Assign(
+                    Place::Index { base, index: Box::new(idx) },
+                    RValue::Use(v.clone()),
+                ));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                let node = a.node_id();
+                let want = self.node_ty(node);
+                let wr = self.node_repr(node);
+                return Ok(self.convert(RValue::Use(v), Ty::Num, Repr::Int, &want, wr));
+            }
+        }
         let (place, ty, repr) = self.target_place(&a.left)?;
 
         let elem_store = matches!(place, Place::Index { .. });
@@ -9476,7 +9588,7 @@ impl<'a> Builder<'a> {
                 };
                 let r = self.materialise(rrv, rt.clone(), rr);
                 let r = if bin == BinOp::Concat {
-                    self.to_string_op(r, &rt, rr)
+                    self.to_string_op(r, &rt, rr, a.right.span())?
                 } else {
                     r
                 };

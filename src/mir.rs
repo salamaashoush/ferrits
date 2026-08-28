@@ -756,6 +756,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::StrSet(_)
         | Ty::Union(_)
         | Ty::Array(_)
+        | Ty::TypedArray(_)
         | Ty::Class(_)
         | Ty::Shape(_)
         | Ty::Fn(_)

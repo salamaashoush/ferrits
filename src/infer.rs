@@ -1630,6 +1630,11 @@ impl<'a> Infer<'a> {
                         }
                     }
                 };
+                // A typed array takes no type argument: its element width is
+                // the name.
+                if let Some(p) = crate::ty::Prim::from_name(&n) {
+                    return Ty::TypedArray(p);
+                }
                 match n.as_str() {
                     "Array" | "ReadonlyArray" => return Ty::Array(Box::new(arg(self, 0))),
                     // What a template tag is handed. `raw` is not carried, so
@@ -3234,7 +3239,7 @@ impl<'a> Infer<'a> {
             Expression::TemplateLiteral(t) => {
                 for x in &t.expressions {
                     let ty = self.tc_expr(x, None);
-                    if matches!(ty, Ty::Array(_) | Ty::Class(_) | Ty::Void) {
+                    if matches!(ty, Ty::Array(_) | Ty::TypedArray(_) | Ty::Class(_) | Ty::Void) {
                         self.err(x.span(), format!("cannot interpolate a `{ty}`"));
                     }
                 }
@@ -3818,7 +3823,8 @@ impl<'a> Infer<'a> {
         }
         let l = self.tc_expr(&b.left, None);
         let r = self.tc_expr(&b.right, Some(&l));
-        let printable = |t: &Ty| !matches!(t, Ty::Array(_) | Ty::Class(_) | Ty::Void);
+        let printable =
+            |t: &Ty| !matches!(t, Ty::Array(_) | Ty::TypedArray(_) | Ty::Class(_) | Ty::Void);
         match b.operator {
             // JS string coercion: `"n=" + 1` is a string. Kept because every
             // benchmark and every console.log in the wild relies on it.
@@ -3957,6 +3963,9 @@ impl<'a> Infer<'a> {
                 self.tc_expr(&m.expression, Some(&Ty::Num));
                 match obj {
                     Ty::Array(e) => *e,
+                    // The store truncates to the element width, which is what
+                    // `ToUint8` does, so any `number` is assignable.
+                    Ty::TypedArray(_) => Ty::Num,
                     other => {
                         self.err(m.span, format!("cannot index into `{other}`"));
                         Ty::Num
@@ -4220,6 +4229,15 @@ impl<'a> Infer<'a> {
                     (**e).clone().opt()
                 }
             }
+            // A typed array's element is always a `number`; the width is
+            // storage rather than type.
+            Ty::TypedArray(_) => {
+                if self.unchecked_index || self.a.unchecked.contains(&node) {
+                    Ty::Num
+                } else {
+                    Ty::Num.opt()
+                }
+            }
             other => {
                 self.err(m.span, format!("cannot index into `{other}`"));
                 Ty::Num
@@ -4297,7 +4315,9 @@ impl<'a> Infer<'a> {
                 Ty::Num
             }
             (Ty::Map(..), "size") | (Ty::Set(_), "size") => Ty::Num,
-            (Ty::Array(_), "length") | (Ty::Str, "length") => Ty::Num,
+            (Ty::Array(_), "length") | (Ty::TypedArray(_), "length") | (Ty::Str, "length") => {
+                Ty::Num
+            }
             (Ty::Class(c), _) => {
                 if let Some(g) = self.a.classes.get(c).and_then(|ci| ci.getters.get(prop)) {
                     return g.ret.clone();
@@ -4588,6 +4608,28 @@ impl<'a> Infer<'a> {
             }
             return Ty::Controller;
         }
+        if let Some(p) = crate::ty::Prim::from_name(&cname) {
+            // A length, and only a length. The other constructors JavaScript
+            // has take a buffer or an array to copy, and neither exists here
+            // yet; naming that is better than accepting one and quietly
+            // producing an empty array of the wrong size.
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, Some(&Ty::Num));
+                    if got.inner() != &Ty::Num {
+                        self.err(
+                            e.span(),
+                            format!("`new {}` takes a length; this is a {got}", p.name()),
+                        );
+                    }
+                }
+                None => self.err(n.span, format!("`new {}` needs a length", p.name())),
+            }
+            if n.arguments.len() > 1 {
+                self.err(n.span, format!("`new {}` takes one argument here", p.name()));
+            }
+            return Ty::TypedArray(p);
+        }
         if cname == "AbortSignal" {
             self.err(
                 n.span,
@@ -4727,7 +4769,14 @@ impl<'a> Infer<'a> {
                         for arg in &c.arguments {
                             if let Some(e) = arg.as_expression() {
                                 let t = self.tc_expr(e, None);
-                                if matches!(t.inner(), Ty::Array(_) | Ty::Class(_) | Ty::Void | Ty::Shape(_))
+                                if matches!(
+                                    t.inner(),
+                                    Ty::Array(_)
+                                        | Ty::TypedArray(_)
+                                        | Ty::Class(_)
+                                        | Ty::Void
+                                        | Ty::Shape(_)
+                                )
                                 {
                                     self.err(e.span(), format!("console.log cannot print a `{t}`"));
                                 }

@@ -12,6 +12,11 @@ pub enum Ty {
     /// The type of a `throw`, and of a function that never returns.
     Never,
     Array(Box<Ty>),
+    /// A typed array: a fixed-width view over bytes, and the only container
+    /// whose elements are never counted. It is a `TsArray` like any other,
+    /// with `elem_size` set from `Prim` and no element operations, so the
+    /// runtime needs nothing of its own to allocate or release one.
+    TypedArray(Prim),
     Class(String),
     /// A structural object type: an `interface`, a type alias for an object
     /// type, or the type of an object literal. The index is into
@@ -70,6 +75,46 @@ pub enum Ty {
     /// for them, and an error in one cancels the rest, so no task outlives the
     /// `taskGroup` that started it.
     Group(Box<Ty>),
+}
+
+/// A typed array's element width. It decides how many bytes an element takes
+/// and nothing else: what a read produces is a `number` like any other, so
+/// `Repr` stays the two cases it has always had.
+///
+/// The store truncates, which is `ToUint8` exactly, so `a[0] = 300` reads back
+/// as 44 the way it does under node without a case for it anywhere.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Prim {
+    U8,
+}
+
+impl Prim {
+    /// The LLVM type of one element in the payload, which is not the type the
+    /// value has once loaded.
+    pub fn ll(self) -> &'static str {
+        match self {
+            Prim::U8 => "i8",
+        }
+    }
+
+    pub fn size(self) -> i64 {
+        match self {
+            Prim::U8 => 1,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Prim::U8 => "Uint8Array",
+        }
+    }
+
+    pub fn from_name(n: &str) -> Option<Prim> {
+        match n {
+            "Uint8Array" => Some(Prim::U8),
+            _ => None,
+        }
+    }
 }
 
 /// Which of `null` and `undefined` a value may be.
@@ -143,6 +188,7 @@ impl Ty {
                 | Ty::StrSet(_)
                 | Ty::Union(_)
                 | Ty::Array(_)
+                | Ty::TypedArray(_)
                 | Ty::Class(_)
                 | Ty::Shape(_)
                 | Ty::Fn(_)
@@ -281,6 +327,7 @@ impl std::fmt::Display for Ty {
             Ty::Undef => f.write_str("undefined"),
             Ty::Never => f.write_str("never"),
             Ty::Array(t) => write!(f, "{t}[]"),
+            Ty::TypedArray(p) => f.write_str(p.name()),
             Ty::Class(n) => f.write_str(n),
             Ty::Shape(i) => write!(f, "object#{i}"),
             Ty::Opt(t, n) => {

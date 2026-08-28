@@ -43,6 +43,7 @@ pub fn runtime_counts(ty: &Ty) -> bool {
         ty.inner(),
         Ty::Str
             | Ty::Array(_)
+            | Ty::TypedArray(_)
             | Ty::Iter(_)
             | Ty::Gen(_)
             | Ty::AsyncGen(_)
@@ -75,7 +76,9 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
     }
     match ty.inner() {
         Ty::Str => Some(("ts_str_dup", "ts_str_drop")),
-        Ty::Array(_) => Some(("ts_array_dup", "ts_array_drop")),
+        // A typed array is a `TsArray` whose element operations are null,
+        // so the same release walks nothing and frees the payload.
+        Ty::Array(_) | Ty::TypedArray(_) => Some(("ts_array_dup", "ts_array_drop")),
         Ty::Iter(_) => Some(("ts_iter_dup", "ts_iter_drop")),
         Ty::Gen(_) => Some(("ts_gen_dup", "ts_gen_drop")),
         Ty::AsyncGen(_) => Some(("ts_agen_dup", "ts_agen_drop")),
