@@ -58,11 +58,28 @@ optimisation below. On a Linux box: build, run `runtime/probes/readiness.sh`,
 run `runtime/tests/run.sh`, then `just ready`. The probe is the one that
 matters, because it asks the platform rather than the wrapper.
 
-Three answers to expect differently there. `epoll_wait` takes whole
-milliseconds and `poll.c` rounds up, so the sub-millisecond case should still
-wait rather than spin. `EPOLLERR` and `EPOLLHUP` arrive whether or not they
-were asked for. `avail` is always -1, because epoll reports readiness and never
-a count, and nothing may come to depend on the number kqueue gives.
+**Done**, through `just linux`, which builds a small Alpine image and runs the
+probe and the C tests against real epoll, real eventfd and musl. It is part of
+`just ready`. Two bugs lived only there: strict `c23` sets `__STRICT_ANSI__` and
+musl then hides `clock_gettime`, so the runtime did not compile at all, and the
+unopened-poller fallback had been added to the kqueue half twice and the epoll
+half not at all, which would have spun a core on every timer.
+
+What it measured, and the one that decides the socket layer: a refused
+connection arrives differently. kqueue reports it writable with `EV_EOF` set;
+epoll reports **neither**, only `EPOLLERR`. A socket layer that waits for a
+writable event to complete a connect will hang on Linux. Both paths have to
+read `SO_ERROR`, and the error case has to be one of the things that wakes a
+pending connect.
+
+`avail` is -1 on epoll and a byte count on kqueue, so nothing may come to
+depend on it. `epoll_wait` takes whole milliseconds and `poll.c` rounds up, so a
+sub-millisecond wait still waits rather than spinning: measured at 0.62 ms
+there against 0.50 ms here.
+
+The container is musl rather than glibc, which is a stricter test of feature
+macros and a weaker one of glibc-specific behaviour. Neither the runtime nor
+the tests use anything glibc-only today.
 
 ## Stage 2: `Uint8Array` grows methods
 
@@ -111,10 +128,11 @@ job.
 
 Then the four things `readiness.sh` measured, which are the whole of what a
 socket layer has to get right. Drain to zero before treating EOF as done, or
-every response loses its tail. Read `SO_ERROR` after a writable event on a
-connecting socket, or a refused connection looks like a successful one. Check
-the event list for a failed registration, not the return code. Ignore
-`SIGPIPE`, or a write to a dead peer kills the process.
+every response loses its tail. Read `SO_ERROR` when a connecting socket wakes,
+and wake it on error as well as on writable, because Linux reports a refused
+connection only as `EPOLLERR` while kqueue reports it writable. Check the event
+list for a failed registration, not the return code. Ignore `SIGPIPE`, or a
+write to a dead peer kills the process.
 
 Prove it with an echo server before anything parses HTTP.
 

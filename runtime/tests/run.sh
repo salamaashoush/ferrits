@@ -15,7 +15,8 @@ for t in runtime/tests/*_test.c; do
   n=$(basename "$t" .c)
   # The same standard and the same warnings the compiler builds the runtime
   # with, so a test cannot pass under a laxer setting than the real build.
-  if ! $CC -O2 -std=c23 -DTS_STATS -DTS_RC_CHECK \
+  if ! $CC -O2 -std=c23 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE \
+        -DTS_STATS -DTS_RC_CHECK \
         -Wall -Wextra -Wpedantic -Wcast-align -Wcast-qual -Wdouble-promotion \
         -Wsign-conversion -Wshadow -Wstrict-prototypes -Wvla -Wformat=2 \
         -Wcast-function-type-strict -Wmissing-variable-declarations \
@@ -25,5 +26,30 @@ for t in runtime/tests/*_test.c; do
   fi
   "$out/$n" 2>/dev/null || fail=1
 done
+
+# The half of poll.c this platform does not build.
+#
+# Everything here was written and measured on one of the two, so the other one
+# rots silently: the epoll branch spent a day uncompiled, and by the time it
+# was tried it had an unused function that -Werror rejects and no unopened-poller
+# case at all, which would have spun a core on every timer. Stubs from the man
+# pages are enough to catch a shape, which is what rots.
+if [ "$(uname -s)" = "Darwin" ] || [ "$(uname -s)" = "FreeBSD" ]; then
+  other="epoll"; undef=(-U__APPLE__ -U__FreeBSD__ -U__OpenBSD__ -U__NetBSD__)
+else
+  other="kqueue"; undef=(-D__FreeBSD__=1)
+fi
+if ! $CC -fsyntax-only -O2 -std=c23 -D_POSIX_C_SOURCE=200809L \
+      -D_DARWIN_C_SOURCE -DTS_STATS -DTS_RC_CHECK \
+      -Wall -Wextra -Wpedantic -Wcast-align -Wcast-qual -Wdouble-promotion \
+      -Wsign-conversion -Wshadow -Wstrict-prototypes -Wvla -Wformat=2 \
+      -Wcast-function-type-strict -Wmissing-variable-declarations \
+      -Wmissing-noreturn -Werror \
+      "${undef[@]}" -Iruntime -Iruntime/tests/otherplatform \
+      runtime/poll.c 2>"$out/other"; then
+  echo "FAIL  the $other half of poll.c"; sed -n 1,4p "$out/other"; fail=1
+else
+  echo "ok    the $other half of poll.c still compiles"
+fi
 [ $fail -eq 0 ] && echo "runtime tests pass"
 exit $fail

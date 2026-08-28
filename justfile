@@ -43,6 +43,13 @@ rc:
 runtime:
     ./runtime/tests/run.sh
 
+# Everything here is developed on macOS, so the epoll branch and the feature
+# macros musl needs rot silently. Two bugs that exist only there have already
+# been found this way, one of which stopped the runtime compiling at all.
+[doc("The same runtime, compiled and run on linux in a container")]
+linux:
+    ./runtime/tests/linux/run.sh
+
 [doc("Every benchmark byte-identical to the reference engine")]
 verify:
     ./benchmarks/verify.sh
@@ -88,7 +95,7 @@ memory:
     ./benchmarks/memory.sh
 
 [doc("The gate: everything that must pass before a commit")]
-ready: clippy abi test conformance rc runtime verify sanitize
+ready: clippy abi test conformance rc runtime linux verify sanitize
     @echo "ready"
 
 [doc("Delete build output")]

@@ -2,6 +2,10 @@ target/
 node_modules/
 *.ll
 
+# What `just linux` hands to the container: emitted IR and the output this
+# machine produced for it, both regenerated on every run.
+runtime/tests/linux/stage/
+
 # Compiled example and benchmark binaries carry no extension.
 examples/**
 benchmarks/**
