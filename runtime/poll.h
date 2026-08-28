@@ -1,0 +1,78 @@
+// Waiting on descriptors, so the loop has a second wakeup source.
+//
+// `pump_once` could only ever wait on time. Everything a socket needs is
+// behind these seven calls, and `runtime/probes/readiness.sh` is what settles
+// the four platform questions they rest on, on any machine before the answers
+// are trusted there.
+#ifndef TS_POLL_H
+#define TS_POLL_H
+
+#include "rt.h"
+
+// What a registration asks to hear about.
+enum {
+  TS_POLL_READ = 1,
+  TS_POLL_WRITE = 2,
+};
+
+// What one event reports. A read event and an end-of-file arrive together
+// when the peer half-closed with bytes still unread, so a reader has to drain
+// before it treats the EOF as done or it loses the tail of every response.
+enum {
+  TS_EV_READ = 1,
+  TS_EV_WRITE = 2,
+  TS_EV_EOF = 4,
+  TS_EV_ERROR = 8,
+  TS_EV_WAKE = 16,
+};
+
+typedef struct TsPollEvent {
+  // Whatever the registration was given. Never a bare descriptor: an event
+  // can name a watcher closed earlier in the same batch, so the tag has to be
+  // something whose lifetime the caller controls.
+  void *tag;
+  int32_t what;
+  int32_t err;
+  // Bytes the backend says are readable, or -1 where it reports no count.
+  // kqueue has one and epoll does not, so nothing may depend on it.
+  int64_t avail;
+} TsPollEvent;
+
+// Small enough to be a field of `TsLoop` rather than an allocation, which is
+// what keeps one poller per loop available.
+//
+// A zeroed one is a valid unopened poller, which matters because the loop it
+// sits in is a file-scope object: a program that never registers a descriptor
+// never opens a kqueue, and its waits are the plain sleep they always were.
+typedef struct TsPoll {
+  int32_t opened;
+  int fd;
+  // The descriptor a wake writes to. kqueue wakes through EVFILT_USER and
+  // needs none, so it stays -1 there.
+  int wake_fd;
+  // Registrations outstanding. A loop with nothing ready, no timer and none of
+  // these is deadlocked rather than idle, which is the difference `ts_await`
+  // exits 13 on.
+  int64_t watched;
+} TsPoll;
+
+void tsi_poll_close(TsPoll *p);
+
+// `mask` is TS_POLL_READ, TS_POLL_WRITE or both. A registration that cannot
+// succeed answers zero with errno set: kqueue reports that inside the event
+// list rather than from the call, so a caller that only checks the return
+// value of `kevent` registers nothing and then waits for ever.
+int tsi_poll_add(TsPoll *p, int fd, int mask, void *tag);
+int tsi_poll_del(TsPoll *p, int fd, int mask);
+
+// Answers how many events landed in `out`, which is zero on a timeout.
+// `timeout_ms` below zero blocks until something happens. An interrupted wait
+// is resumed against the deadline it started with rather than restarted, so a
+// signal cannot stretch it.
+int tsi_poll_wait(TsPoll *p, double timeout_ms, TsPollEvent *out, int max);
+
+// Safe to call from a thread other than the one waiting, which is what the
+// file threadpool and cross-thread cancellation both need.
+int tsi_poll_wake(TsPoll *p);
+
+#endif

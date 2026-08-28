@@ -398,8 +398,8 @@ fn clang() -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 6] =
-    ["core.c", "text.c", "collections.c", "except.c", "sys.c", "async.c"];
+const RUNTIME_UNITS: [&str; 7] =
+    ["core.c", "text.c", "collections.c", "except.c", "poll.c", "sys.c", "async.c"];
 
 fn locate_runtime() -> Vec<PathBuf> {
     let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime");

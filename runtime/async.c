@@ -1,6 +1,7 @@
 // Promises, the task scheduler and the timer list it waits on, and the state
 // machines `coro.rs` builds: generators, async generators and the task groups
 // that own them.
+#include "poll.h"
 #include "rt.h"
 #include "collections.h"
 #include "except.h"
@@ -154,7 +155,6 @@ typedef struct Timer {
   // the same clock twice. Node fires those in creation order, and the list
   // used to be a stack, so it fired them backwards.
   uint64_t seq;
-  struct Timer *next;
 } Timer;
 
 // Everything one event loop owns.
@@ -197,10 +197,15 @@ typedef struct TsLoop {
   TsTask *cur_task;
   TsTask *ready_head, *ready_tail;
   int64_t live_tasks;
-  // Sorted by (due_ms, seq), so firing is taking from the front while the front
-  // is due. Insertion walks the list, which is what a handful of timers wants;
-  // a heap would be the answer at a different scale.
-  Timer *timers;
+  // The pending timers, as a four-ary min-heap on (due_ms, seq).
+  //
+  // A sorted list made creating one O(n), which is what a server holding a
+  // timeout per connection pays on every connection. Four children rather than
+  // two because the heap is then shallower and a level is one cache line.
+  // Nothing ever removes a timer except firing it, there being no
+  // `clearTimeout` here, so no timer has to know where it sits.
+  Timer **timers;
+  int64_t ntimers, timers_cap;
   uint64_t timer_seq;
   // The first rejection that reached a count of zero with nothing having taken
   // it, held until the turn it happened in is over. See `ts_promise_drop`.
@@ -210,6 +215,10 @@ typedef struct TsLoop {
   // threading a second argument through every resume point. The same shape as
   // `cur_task`, and for the same reason.
   TsGen *cur_gen;
+  // Descriptors, which is the loop's second wakeup source. A zeroed one is
+  // unopened, so a program that never registers anything never opens a poller
+  // and its waits stay the sleep they always were.
+  TsPoll poll;
 } TsLoop;
 
 static TsLoop the_loop;
@@ -643,7 +652,7 @@ uint64_t ts_await_value(TsPromise *p) {
 static void await_settled(TsPromise *p) {
   TsLoop *lp = cur_loop();
   while (!p->state) {
-    if (!lp->ready_head && !lp->timers) exit(13);
+    if (!lp->ready_head && !lp->ntimers && !lp->poll.watched) exit(13);
     pump_once(1);
   }
 }
@@ -694,6 +703,64 @@ void *ts_promise_take_error(TsPromise *p) {
   return p->error;
 }
 
+static int timer_before(const Timer *a, const Timer *b) {
+  if (a->due_ms != b->due_ms) return a->due_ms < b->due_ms;
+  // Two timers due in the same millisecond fire in creation order, which node
+  // does and `due_ms` alone cannot say: `setTimeout(f, 0)` twice in a row
+  // reads the same clock twice.
+  return a->seq < b->seq;
+}
+
+static void timer_sift_up(TsLoop *lp, int64_t i) {
+  Timer *t = lp->timers[i];
+  while (i > 0) {
+    int64_t parent = (i - 1) / 4;
+    if (!timer_before(t, lp->timers[parent])) break;
+    lp->timers[i] = lp->timers[parent];
+    i = parent;
+  }
+  lp->timers[i] = t;
+}
+
+static void timer_sift_down(TsLoop *lp, int64_t i) {
+  Timer *t = lp->timers[i];
+  for (;;) {
+    int64_t first = i * 4 + 1;
+    if (first >= lp->ntimers) break;
+    int64_t last = first + 4 < lp->ntimers ? first + 4 : lp->ntimers;
+    int64_t best = first;
+    for (int64_t c = first + 1; c < last; c++) {
+      if (timer_before(lp->timers[c], lp->timers[best])) best = c;
+    }
+    if (!timer_before(lp->timers[best], t)) break;
+    lp->timers[i] = lp->timers[best];
+    i = best;
+  }
+  lp->timers[i] = t;
+}
+
+static void timer_push(TsLoop *lp, Timer *t) {
+  if (lp->ntimers == lp->timers_cap) {
+    int64_t cap = lp->timers_cap ? lp->timers_cap * 2 : 8;
+    Timer **grown = realloc(lp->timers, (size_t)cap * sizeof(Timer *));
+    if (!grown) trap("out of memory growing the timer heap");
+    lp->timers = grown;
+    lp->timers_cap = cap;
+  }
+  lp->timers[lp->ntimers++] = t;
+  timer_sift_up(lp, lp->ntimers - 1);
+}
+
+static Timer *timer_pop(TsLoop *lp) {
+  Timer *t = lp->timers[0];
+  lp->ntimers--;
+  if (lp->ntimers) {
+    lp->timers[0] = lp->timers[lp->ntimers];
+    timer_sift_down(lp, 0);
+  }
+  return t;
+}
+
 // Fire the earliest timer if it is due, and answer whether one was fired.
 //
 // One, not every due one. Node drains the microtask queue between two timer
@@ -703,11 +770,10 @@ void *ts_promise_take_error(TsPromise *p) {
 // ready queue, which is a different program order and not node's.
 static int fire_one_timer(void) {
   TsLoop *lp = cur_loop();
-  if (!lp->timers || lp->timers->due_ms > now_ms_f()) return 0;
-  // Taken off the list before the callback runs: a callback that makes another
+  if (!lp->ntimers || lp->timers[0]->due_ms > now_ms_f()) return 0;
+  // Taken off the heap before the callback runs: a callback that makes another
   // timer must not have it fired by this same pass.
-  Timer *t = lp->timers;
-  lp->timers = t->next;
+  Timer *t = timer_pop(lp);
   ts_promise_resolve(t->promise, 0);
   if (t->cb) {
     TsClosureRef *c = t->cb;
@@ -732,15 +798,18 @@ static void pump_once(int block) {
     enter(t);
     return;
   }
-  if (!lp->timers) return;
-  // The list is sorted, so the front is the earliest.
-  double wait = lp->timers->due_ms - now_ms_f();
-  if (wait > 0) {
+  if (!lp->ntimers && !lp->poll.watched) return;
+  // The root of the heap is the earliest. With no timer at all the wait is
+  // open-ended, which only happens once something is registered.
+  double wait = lp->ntimers ? lp->timers[0]->due_ms - now_ms_f() : -1;
+  if (wait != 0 && (wait > 0 || !lp->timers)) {
     if (!block) return;
-    struct timespec ts;
-    ts.tv_sec = (time_t)(wait / 1000.0);
-    ts.tv_nsec = (long)((wait - (double)ts.tv_sec * 1000.0) * 1e6);
-    nanosleep(&ts, NULL);
+    // An event never resumes a task from here: a handler pushes onto the
+    // ready queue and returns, which is what keeps one task per pump and so
+    // puts the microtask drain between two timer callbacks the way node does.
+    // Nothing registers yet, so the count is always zero.
+    TsPollEvent evs[32];
+    (void)tsi_poll_wait(&lp->poll, wait, evs, 32);
   }
   fire_one_timer();
 }
@@ -749,7 +818,7 @@ void ts_run_loop(void) {
   TsLoop *lp = cur_loop();
   // The top-level body has just finished, which ends the first turn.
   check_unhandled();
-  while (lp->ready_head || lp->timers) {
+  while (lp->ready_head || lp->ntimers || lp->poll.watched) {
     pump_once(1);
     check_unhandled();
   }
@@ -759,16 +828,16 @@ static Timer *timer_new(double ms) {
   TsLoop *lp = cur_loop();
   Timer *t = tsi_bump_k(sizeof(Timer), TS_K_MISC);
   memset(t, 0, sizeof(Timer));
-  t->due_ms = now_ms_f() + (ms < 0 ? 0 : ms);
+  // node clamps anything that is not at least a millisecond, and anything a
+  // 32-bit signed integer cannot hold, to one. That is not a rounding detail:
+  // `setTimeout(f, 0)` written after `setTimeout(g, 1)` fires second there,
+  // and fired first here, because 0 sorted ahead of 1. The comparison is
+  // written so that NaN takes the same path.
+  if (!(ms >= 1.0) || ms > 2147483647.0) ms = 1.0;
+  t->due_ms = now_ms_f() + ms;
   t->seq = lp->timer_seq++;
   t->promise = ts_promise_new();
-  Timer **pp = &lp->timers;
-  while (*pp && ((*pp)->due_ms < t->due_ms
-                 || ((*pp)->due_ms == t->due_ms && (*pp)->seq < t->seq))) {
-    pp = &(*pp)->next;
-  }
-  t->next = *pp;
-  *pp = t;
+  timer_push(lp, t);
   return t;
 }
 
@@ -843,9 +912,9 @@ int64_t ts_promise_any_wait(TsArray *ps) {
       if (!p->state) pending++;
     }
     if (!pending) return -1;
-    // Nothing ready and no timer means no input can ever settle, which is the
-    // same deadlock `ts_await` reports.
-    if (!lp->ready_head && !lp->timers) exit(13);
+    // Nothing ready, no timer and nothing watched means no input can ever
+    // settle, which is the same deadlock `ts_await` reports.
+    if (!lp->ready_head && !lp->ntimers && !lp->poll.watched) exit(13);
     pump_once(1);
   }
 }
@@ -887,9 +956,9 @@ TsPromise *ts_promise_all(TsArray *ps) {
     }
     if (bad >= 0) ts_await_value(ts_load_ptr(ps->data + bad * 8));  // raises
     if (!pending) break;
-    // Nothing ready and no timer means no input can ever settle, which is the
-    // same deadlock `ts_await` reports.
-    if (!lp->ready_head && !lp->timers) exit(13);
+    // Nothing ready, no timer and nothing watched means no input can ever
+    // settle, which is the same deadlock `ts_await` reports.
+    if (!lp->ready_head && !lp->ntimers && !lp->poll.watched) exit(13);
     pump_once(1);
   }
   TsArray *out = ts_array_new(8, ps->len, vops);

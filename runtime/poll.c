@@ -1,0 +1,298 @@
+// kqueue on the BSDs and epoll on Linux, behind one interface.
+//
+// The two disagree about more than their spelling, and every disagreement
+// below is one `runtime/probes/readiness.sh` measures rather than one this
+// file assumes.
+#include "poll.h"
+
+#include <errno.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+// A wait interrupted by a signal is resumed against the deadline it started
+// with. Recomputing from the original timeout instead would let a stream of
+// signals stretch a 5 ms wait without bound.
+static double poll_now_ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
+
+// A loop that has never registered a descriptor has no poller to wait on, and
+// its waits are then only about time. Sleeping here rather than opening a
+// kqueue for it is what keeps a program that touches no descriptor paying
+// nothing for one. A negative timeout means block until something happens, and
+// nothing can, so it answers at once and the caller's own deadlock check is
+// what notices.
+static int poll_sleep(double now, double deadline) {
+  while (deadline >= 0) {
+    double left = deadline - now;
+    if (left <= 0) break;
+    struct timespec ts;
+    ts.tv_sec = (time_t)(left / 1000.0);
+    ts.tv_nsec = (long)((left - (double)ts.tv_sec * 1000.0) * 1e6);
+    if (nanosleep(&ts, NULL) == 0) break;
+    if (errno != EINTR) break;
+    now = poll_now_ms();
+  }
+  return 0;
+}
+
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) \
+    || defined(__NetBSD__)
+#define TS_POLL_KQUEUE 1
+#include <sys/event.h>
+#else
+#define TS_POLL_KQUEUE 0
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#endif
+
+
+#if TS_POLL_KQUEUE
+
+// The identifier EVFILT_USER is registered under. Nothing else uses that
+// filter, so it cannot collide with a descriptor.
+#define TS_WAKE_IDENT 1
+
+static int poll_open(TsPoll *p) {
+  if (p->opened) return 1;
+  p->fd = kqueue();
+  p->wake_fd = -1;
+  if (p->fd < 0) return 0;
+  struct kevent ch;
+  EV_SET(&ch, TS_WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  if (kevent(p->fd, &ch, 1, NULL, 0, NULL) < 0) {
+    close(p->fd);
+    p->fd = -1;
+    return 0;
+  }
+  p->opened = 1;
+  return 1;
+}
+
+void tsi_poll_close(TsPoll *p) {
+  if (!p->opened) return;
+  close(p->fd);
+  p->fd = -1;
+  p->opened = 0;
+}
+
+// One change per filter, because kqueue registers a descriptor once for
+// reading and again for writing rather than holding a mask.
+static int kq_change(TsPoll *p, int fd, int mask, void *tag, uint16_t flags) {
+  struct kevent ch[2];
+  int n = 0;
+  if (mask & TS_POLL_READ) {
+    EV_SET(&ch[n++], (uintptr_t)fd, EVFILT_READ, flags, 0, 0, tag);
+  }
+  if (mask & TS_POLL_WRITE) {
+    EV_SET(&ch[n++], (uintptr_t)fd, EVFILT_WRITE, flags, 0, 0, tag);
+  }
+  if (!n) return 1;
+  // A failed change comes back as an event rather than as a return code, so
+  // the event list is what has to be read to notice one.
+  struct kevent got[2];
+  struct timespec zero = {0, 0};
+  int r = kevent(p->fd, ch, n, got, n, &zero);
+  if (r < 0) return 0;
+  for (int i = 0; i < r; i++) {
+    if ((got[i].flags & EV_ERROR) && got[i].data) {
+      errno = (int)got[i].data;
+      return 0;
+    }
+  }
+  return 1;
+}
+
+int tsi_poll_add(TsPoll *p, int fd, int mask, void *tag) {
+  if (!poll_open(p)) return 0;
+  if (!kq_change(p, fd, mask, tag, EV_ADD)) return 0;
+  p->watched++;
+  return 1;
+}
+
+int tsi_poll_del(TsPoll *p, int fd, int mask) {
+  if (!p->opened) return 1;
+  // Deleting a filter that was never added answers ENOENT, which is not a
+  // failure here: the caller is closing a descriptor and wants it gone.
+  kq_change(p, fd, mask, NULL, EV_DELETE);
+  if (p->watched > 0) p->watched--;
+  return 1;
+}
+
+int tsi_poll_wake(TsPoll *p) {
+  if (!p->opened) return 0;
+  struct kevent ch;
+  EV_SET(&ch, TS_WAKE_IDENT, EVFILT_USER, EV_ENABLE, NOTE_TRIGGER, 0, NULL);
+  return kevent(p->fd, &ch, 1, NULL, 0, NULL) >= 0;
+}
+
+int tsi_poll_wait(TsPoll *p, double timeout_ms, TsPollEvent *out, int max) {
+  if (max <= 0) return 0;
+  if (!p->opened) {
+    double now = poll_now_ms();
+    return poll_sleep(now, timeout_ms < 0 ? -1 : now + timeout_ms);
+  }
+  if (!p->opened) {
+    double now = poll_now_ms();
+    return poll_sleep(now, timeout_ms < 0 ? -1 : now + timeout_ms);
+  }
+  struct kevent evs[64];
+  if (max > 64) max = 64;
+  double deadline = timeout_ms < 0 ? -1 : poll_now_ms() + timeout_ms;
+  for (;;) {
+    struct timespec ts;
+    struct timespec *tp = NULL;
+    if (deadline >= 0) {
+      double left = deadline - poll_now_ms();
+      if (left < 0) left = 0;
+      ts.tv_sec = (time_t)(left / 1000.0);
+      ts.tv_nsec = (long)((left - (double)ts.tv_sec * 1000.0) * 1e6);
+      tp = &ts;
+    }
+    int n = kevent(p->fd, NULL, 0, evs, max, tp);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return 0;
+    }
+    for (int i = 0; i < n; i++) {
+      int what = 0;
+      out[i].err = 0;
+      out[i].avail = -1;
+      if (evs[i].filter == EVFILT_USER) {
+        what = TS_EV_WAKE;
+      } else if (evs[i].filter == EVFILT_READ) {
+        what = TS_EV_READ;
+        out[i].avail = (int64_t)evs[i].data;
+      } else if (evs[i].filter == EVFILT_WRITE) {
+        what = TS_EV_WRITE;
+      }
+      // EV_EOF rides alongside a readable event with the unread byte count
+      // still in `data`, so both flags are reported and the reader decides.
+      if (evs[i].flags & EV_EOF) what |= TS_EV_EOF;
+      if (evs[i].flags & EV_ERROR) {
+        what |= TS_EV_ERROR;
+        out[i].err = (int)evs[i].data;
+      }
+      out[i].tag = evs[i].udata;
+      out[i].what = what;
+    }
+    return n;
+  }
+}
+
+#else
+
+static int poll_open(TsPoll *p) {
+  if (p->opened) return 1;
+  p->fd = epoll_create1(EPOLL_CLOEXEC);
+  if (p->fd < 0) return 0;
+  p->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (p->wake_fd < 0) {
+    close(p->fd);
+    p->fd = -1;
+    return 0;
+  }
+  struct epoll_event e = {.events = EPOLLIN, .data = {.ptr = NULL}};
+  if (epoll_ctl(p->fd, EPOLL_CTL_ADD, p->wake_fd, &e) != 0) {
+    close(p->wake_fd);
+    close(p->fd);
+    p->fd = -1;
+    p->wake_fd = -1;
+    return 0;
+  }
+  p->opened = 1;
+  return 1;
+}
+
+void tsi_poll_close(TsPoll *p) {
+  if (!p->opened) return;
+  close(p->wake_fd);
+  close(p->fd);
+  p->fd = -1;
+  p->wake_fd = -1;
+  p->opened = 0;
+}
+
+static uint32_t ep_mask(int mask) {
+  uint32_t e = 0;
+  // EPOLLRDHUP is the half-close signal and is not implied by EPOLLIN, so it
+  // has to be asked for or a peer that shuts down its write side is silent.
+  if (mask & TS_POLL_READ) e |= EPOLLIN | EPOLLRDHUP;
+  if (mask & TS_POLL_WRITE) e |= EPOLLOUT;
+  return e;
+}
+
+int tsi_poll_add(TsPoll *p, int fd, int mask, void *tag) {
+  if (!poll_open(p)) return 0;
+  struct epoll_event e = {.events = ep_mask(mask), .data = {.ptr = tag}};
+  if (epoll_ctl(p->fd, EPOLL_CTL_ADD, fd, &e) != 0) return 0;
+  p->watched++;
+  return 1;
+}
+
+int tsi_poll_del(TsPoll *p, int fd, int mask) {
+  (void)mask;
+  if (!p->opened) return 1;
+  // Closing a descriptor removes it only when the last one referring to the
+  // same open file description closes, so a duplicated descriptor stays
+  // registered. Deleting first is what makes that not matter.
+  epoll_ctl(p->fd, EPOLL_CTL_DEL, fd, NULL);
+  if (p->watched > 0) p->watched--;
+  return 1;
+}
+
+int tsi_poll_wake(TsPoll *p) {
+  if (!p->opened) return 0;
+  uint64_t one = 1;
+  return write(p->wake_fd, &one, sizeof one) == (ssize_t)sizeof one;
+}
+
+int tsi_poll_wait(TsPoll *p, double timeout_ms, TsPollEvent *out, int max) {
+  if (max <= 0) return 0;
+  struct epoll_event evs[64];
+  if (max > 64) max = 64;
+  double deadline = timeout_ms < 0 ? -1 : poll_now_ms() + timeout_ms;
+  for (;;) {
+    int ms = -1;
+    if (deadline >= 0) {
+      double left = deadline - poll_now_ms();
+      if (left < 0) left = 0;
+      // Rounded up, because epoll takes whole milliseconds and truncating a
+      // 0.4 ms wait to 0 spins until the deadline passes.
+      double up = left + 0.999999;
+      ms = up >= 2147483647.0 ? 2147483647 : (int)up;
+    }
+    int n = epoll_wait(p->fd, evs, max, ms);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return 0;
+    }
+    for (int i = 0; i < n; i++) {
+      out[i].err = 0;
+      // epoll reports readiness and never a count, so nothing may read this.
+      out[i].avail = -1;
+      out[i].tag = evs[i].data.ptr;
+      if (!evs[i].data.ptr) {
+        uint64_t drain;
+        ssize_t got = read(p->wake_fd, &drain, sizeof drain);
+        (void)got;
+        out[i].what = TS_EV_WAKE;
+        continue;
+      }
+      int what = 0;
+      if (evs[i].events & EPOLLIN) what |= TS_EV_READ;
+      if (evs[i].events & EPOLLOUT) what |= TS_EV_WRITE;
+      if (evs[i].events & (EPOLLRDHUP | EPOLLHUP)) what |= TS_EV_EOF;
+      // EPOLLERR arrives whether or not it was asked for, and a caller that
+      // ignores it spins at full tilt on a closed socket for ever.
+      if (evs[i].events & EPOLLERR) what |= TS_EV_ERROR;
+      out[i].what = what;
+    }
+    return n;
+  }
+}
+
+#endif
