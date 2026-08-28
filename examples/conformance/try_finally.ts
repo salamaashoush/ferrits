@@ -3,7 +3,7 @@ function f(n: number): string {
     if (n === 0) { throw new Error("zero"); }
     return "ok:" + n;
   } catch (e) {
-    return "caught:" + e.message;
+    return "caught:" + (e instanceof Error ? e.message : String(e));
   } finally {
     console.log("finally", n);
   }
@@ -27,4 +27,4 @@ console.log("g:", g());
 
 try {
   try { throw new Error("inner"); } finally { console.log("inner finally"); }
-} catch (e) { console.log("outer caught:", e.message); }
+} catch (e) { console.log("outer caught:", (e instanceof Error ? e.message : String(e))); }

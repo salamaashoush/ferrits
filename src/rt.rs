@@ -86,11 +86,31 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_array_push_slot", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_oob", "void", &["i64", "i64"], f3(Flag::NORETURN, Flag::COLD, Flag::NOUNWIND)),
     rt("ts_now_ms", "i64", &[], Flag::NOUNWIND),
-    rt("ts_handler_push", "ptr", &[], Flag::NOUNWIND),
-    rt("ts_handler_pop", "void", &[], Flag::NOUNWIND),
     rt("ts_current_exc", "ptr", &[], Flag::NOUNWIND),
-    rt("ts_throw", "void", &["ptr"], f(Flag::NORETURN, Flag::NOUNWIND)),
-    rt("_setjmp", "i32", &["ptr"], f(Flag::RETURNS_TWICE, Flag::LIBC)),
+    // It raises, so it is the one helper that must not be `nounwind`: LLVM
+    // deletes the unwind edge of an `invoke` whose callee cannot unwind, and
+    // deleting this one takes every cleanup pad in the program with it.
+    rt("ts_throw", "void", &["ptr", "ptr"], Flag::NORETURN),
+    rt("ts_exc_release", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_task_reject_current", "void", &[], Flag::NOUNWIND),
+    // Driving a generator runs the program's own code, so it throws whatever
+    // that body throws.
+    rt("ts_gen_new", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_gen_next", "i32", &["ptr"], Flag::NONE),
+    rt("ts_gen_value", "i64", &["ptr"], Flag::NOUNWIND),
+    rt("ts_gen_yield", "void", &["i64"], Flag::NOUNWIND),
+    rt("ts_gen_done", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_gen_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_gen_drop", "void", &["ptr"], Flag::NOUNWIND),
+    // An async generator steps by entering its body, which is the program's
+    // own code and throws whatever that throws. `ts_agen_drop` runs the
+    // frame's release, which is the compiler's code for the same reason.
+    rt("ts_agen_new", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_agen_step", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_agen_step_done", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_agen_yield", "void", &["i64"], Flag::NOUNWIND),
+    rt("ts_agen_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_agen_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_str_slice", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
     rt("ts_str_substring", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
     rt("ts_str_index_of", "double", &["ptr", "ptr", "double"], Flag::NOUNWIND),
@@ -122,7 +142,10 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_array_pop_slot", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_array_shift_slot", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_array_unshift_slot", "ptr", &["ptr"], Flag::NOUNWIND),
-    rt("ts_array_sort", "void", &["ptr", "ptr", "i32"], Flag::NOUNWIND),
+    // It calls the program's own comparator, so it throws whatever that
+    // throws. Claiming otherwise cost the `try` around a `sort` its landing
+    // pad, and the throw walked out of the process instead.
+    rt("ts_array_sort", "void", &["ptr", "ptr", "i32"], Flag::NONE),
     rt("ts_map_new", "ptr", &["i32", "ptr"], Flag::NOUNWIND),
     rt("ts_map_slot", "ptr", &["ptr", "double", "ptr"], Flag::NOUNWIND),
     rt("ts_map_insert", "ptr", &["ptr", "double", "ptr"], Flag::NOUNWIND),
@@ -153,19 +176,77 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_err_begin", "void", &[], Flag::NOUNWIND),
     rt("ts_err_end", "void", &[], Flag::NOUNWIND),
     rt("ts_init_argv", "void", &["i32", "ptr"], Flag::NOUNWIND),
+    // How the program lays out an `Error`: the message's byte offset, the
+    // object's size, its vtable if it is polymorphic, and its counting
+    // operations. Extending `Error` puts a vtable pointer in front of the
+    // message, so neither the offset nor the size is a constant the runtime
+    // can know. A size of zero means the program has no `Error` of the
+    // expected shape.
+    rt("ts_set_error_layout", "void", &["i64", "i64", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_closure_new", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_promise_new", "ptr", &[], Flag::NOUNWIND),
+    // The value a promise settles with is the promise's until it is dropped,
+    // so it is given the counting operations for that value up front, where
+    // the type is known.
+    rt("ts_promise_new_of", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_promise_resolve", "void", &["ptr", "i64"], Flag::NOUNWIND),
-    rt("ts_promise_resolved", "ptr", &["i64"], Flag::NOUNWIND),
+    rt("ts_promise_resolved", "ptr", &["i64", "ptr"], Flag::NOUNWIND),
     rt("ts_promise_all", "ptr", &["ptr"], Flag::NONE),
-    rt("ts_spawn", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // `Promise.allSettled` builds an object per outcome, and only the compiler
+    // knows those layouts, so the loop is emitted rather than called. These
+    // are the three things it needs from the runtime: wait without throwing,
+    // then take the value or the error, each with a reference already taken.
+    rt("ts_promise_resolved_obj", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_promise_resolved_owned", "ptr", &["i64", "ptr"], Flag::NOUNWIND),
+    // A `then` reaction never runs in the turn that registered it, so the
+    // task it becomes is queued rather than entered.
+    rt("ts_spawn_reaction", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_promise_any_wait", "i64", &["ptr"], Flag::NOUNWIND),
+    rt("ts_promise_await_settled", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_promise_take_value", "i64", &["ptr"], Flag::NOUNWIND),
+    rt("ts_promise_take_error", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_promise_rejected", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_promise_race", "ptr", &["ptr", "ptr"], Flag::NONE),
+    // The body runs synchronously up to its first `await`, so spawning enters
+    // it and anything it throws comes back out here.
+    rt("ts_spawn", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::NONE),
     rt("ts_await", "i64", &["ptr"], Flag::NONE),
+    rt("ts_promise_settled", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_promise_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_promise_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_promise_closure", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_task_park", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_await_value", "i64", &["ptr"], Flag::NONE),
+    // Cancellation. `ts_signal_check` raises where the signal has already
+    // aborted, and so does `ts_await_value` for a task the signal cancelled,
+    // which is why that one has never been `nounwind`.
+    rt("ts_signal_new", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_signal_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_signal_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_signal_aborted", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_signal_reason", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_signal_abort", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_signal_check", "void", &["ptr"], Flag::NONE),
+    rt("ts_set_cancel_layout", "void", &["i64", "i64", "ptr", "ptr"], Flag::NOUNWIND),
+    // Structured concurrency. `collect` and `join` raise the first child
+    // failure; `drop` cancels and waits, and the releases it runs are the
+    // compiler's own code, which cannot raise.
+    rt("ts_group_new", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_group_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_group_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_group_spawning", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_group_add", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_group_collect", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_group_join", "void", &["ptr"], Flag::NONE),
+    rt("ts_group_abandon", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_group_size", "i64", &["ptr"], Flag::NOUNWIND),
     rt("ts_task_resolve", "void", &["i64"], Flag::NOUNWIND),
     rt("ts_run_loop", "void", &[], Flag::NONE),
     rt("ts_timer", "ptr", &["double"], Flag::NOUNWIND),
     rt("ts_set_timeout", "void", &["ptr", "double"], Flag::NOUNWIND),
     rt("ts_resolve_f64", "void", &["ptr", "double"], Flag::NOUNWIND),
     rt("ts_resolve_ptr", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_reject_error", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_resolve_void", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_log_begin", "void", &[], Flag::NOUNWIND),
     rt("ts_log_end", "void", &[], Flag::NOUNWIND),

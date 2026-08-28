@@ -46,6 +46,9 @@ pub struct Body {
     /// The body runs as a coroutine, so a return resolves a promise instead of
     /// returning, and every parked point is a place a value can be held.
     pub is_async: bool,
+    /// The body is a generator: it suspends at `yield` and is driven by
+    /// `next()` rather than by the scheduler.
+    pub is_generator: bool,
     /// Set for a method; `this` is then `locals[0]`.
     pub self_class: Option<String>,
     /// Set for a lifted lambda: the environment is `locals[0]` and holds the
@@ -60,6 +63,12 @@ pub struct Body {
     /// argv, hands them to the runtime, drains the event loop before it
     /// returns, and returns a status rather than nothing.
     pub is_entry: bool,
+    /// Where a call that is not inside any `try` unwinds to: one block per
+    /// body, holding nothing but a `Resume`, created the first time something
+    /// needs it. Whether it earns a landing pad is not knowable until `rc.rs`
+    /// has decided what this frame owns across each call, so every such edge
+    /// is recorded and the ones with no release behind them are deleted after.
+    pub fallback_pad: Option<BlockId>,
 }
 
 pub const ENTRY: BlockId = 0;
@@ -73,10 +82,12 @@ impl Body {
             blocks: Vec::new(),
             ret,
             is_async: false,
+            is_generator: false,
             self_class: None,
             env_shape: None,
             coroutine: None,
             is_entry: false,
+            fallback_pad: None,
         }
     }
 
@@ -120,8 +131,8 @@ impl Body {
         self.blocks.push(Block {
             stmts: Vec::new(),
             term: Term::Unreachable,
-            resume: None,
             span: Span::default(),
+            catches: false,
         });
         id
     }
@@ -183,6 +194,167 @@ impl Body {
     }
 }
 
+/// The bodies an exception can leave, by name.
+///
+/// `nounwind` on a function an exception passes through is not a missed
+/// optimisation but a miscompile: LLVM deletes the unwind edge of any
+/// `invoke` whose callee cannot unwind, and deleting it takes the cleanup pad
+/// and its releases with it. So the claim has to be accurate, and accuracy is
+/// a fixpoint over the call graph: a body unwinds if it throws, if it calls a
+/// runtime helper that throws, or if it calls anything that does.
+///
+/// A call through a closure or a vtable is assumed to unwind. The callee is
+/// not known here, and being wrong in that direction only costs optimisation.
+pub fn unwinding_bodies(bodies: &[Body]) -> std::collections::HashSet<String> {
+    use std::collections::{HashMap, HashSet};
+    let mut calls: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut unwinds: HashSet<String> = HashSet::new();
+
+    for body in bodies {
+        let mut direct: Vec<&str> = Vec::new();
+        let mut seed = false;
+        for blk in &body.blocks {
+            if matches!(blk.term, Term::Throw { .. } | Term::Resume) {
+                seed = true;
+            }
+            let callees = blk
+                .stmts
+                .iter()
+                .filter_map(|s| match &s.kind {
+                    StmtKind::Assign(_, RValue::Call { func, .. })
+                    | StmtKind::Eval(RValue::Call { func, .. }) => Some(func),
+                    _ => None,
+                })
+                .chain(match &blk.term {
+                    Term::Call { func, .. } => Some(func),
+                    _ => None,
+                });
+            for c in callees {
+                match c {
+                    Callee::Static(n) | Callee::Lambda { func: n, .. } => {
+                        direct.push(n.trim_start_matches('@'));
+                    }
+                    Callee::Runtime(n) => {
+                        if crate::rt::find(n).is_some_and(|r| r.unwinds()) {
+                            seed = true;
+                        }
+                    }
+                    Callee::Virtual { .. } | Callee::Closure(_) => seed = true,
+                    Callee::Intrinsic(..) => {}
+                }
+            }
+            // Awaiting a rejected promise throws.
+            if matches!(blk.term, Term::Await { .. }) {
+                seed = true;
+            }
+        }
+        let name = body.name.trim_start_matches('@');
+        calls.insert(name, direct);
+        if seed {
+            unwinds.insert(name.to_string());
+        }
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (caller, callees) in &calls {
+            if unwinds.contains(*caller) {
+                continue;
+            }
+            if callees.iter().any(|c| unwinds.contains(*c)) {
+                unwinds.insert((*caller).to_string());
+                changed = true;
+            }
+        }
+    }
+    unwinds
+}
+
+/// Every block some terminator names as its unwind edge.
+///
+/// These are the landing pads: control arrives from the unwinder rather than
+/// from a branch, so each one opens with a `landingpad` and LLVM requires that
+/// nothing else jump to it.
+pub fn pad_blocks(body: &Body) -> std::collections::HashSet<BlockId> {
+    let mut out = std::collections::HashSet::new();
+    for b in &body.blocks {
+        match &b.term {
+            Term::Call { unwind: Some(u), .. }
+            | Term::Await { unwind: Some(u), .. }
+            | Term::Throw { unwind: Some(u), .. } => {
+                out.insert(*u);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Every block something reaches by an ordinary branch rather than by
+/// unwinding.
+pub fn plain_branch_targets(body: &Body) -> std::collections::HashSet<BlockId> {
+    let mut out = std::collections::HashSet::new();
+    for b in 0..body.blocks.len() as BlockId {
+        match &body.blocks[b as usize].term {
+            Term::Call { ret, .. } | Term::Await { ret, .. } | Term::Yield { ret, .. } => {
+                out.insert(*ret);
+            }
+            Term::Throw { .. } => {}
+            t => out.extend(t.successors()),
+        }
+    }
+    out
+}
+
+/// Whether a pad stops the exception or only releases what the frame held.
+///
+/// The release pass interposes a block of its own on an unwind edge that has
+/// something to drop, so the pad reached by the unwinder is often not the
+/// block the builder marked. Following the chain of releases answers for the
+/// pad that actually exists.
+pub fn pad_catches(body: &Body, pad: BlockId) -> bool {
+    // Nothing leaves a coroutine body: `coro::seal` turned every `Resume` in
+    // one into a rejection of the task's promise, so every pad in one is a
+    // handler. Phase one of the unwind searches for a handler before anything
+    // is unwound, so a pad that says `cleanup` here is one the search walks
+    // straight past, and the exception is reported uncaught without the
+    // `finally` underneath it ever running.
+    if body.coroutine.is_some() {
+        return true;
+    }
+    let mut cur = pad;
+    for _ in 0..=body.blocks.len() {
+        let b = &body.blocks[cur as usize];
+        if b.catches {
+            return true;
+        }
+        if !b.stmts.iter().all(|s| matches!(s.kind, StmtKind::Drop(_))) {
+            return false;
+        }
+        match b.term {
+            Term::Goto(n) => cur = n,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// One field of a coroutine's heap frame.
+///
+/// The frame is a counted object like any other, so a slot has to say what it
+/// holds and not only how wide it is: a frame that is dropped releases the
+/// values it was holding across the `await` that parked it, and without the
+/// type there is nothing to release them with.
+#[derive(Debug, Clone)]
+pub struct FrameSlot {
+    pub ll: &'static str,
+    pub ty: Ty,
+    /// The slot holds a cell rather than the value, because the local it
+    /// spills is a captured variable.
+    pub cell: bool,
+}
+
 /// The spawner and body pair an async function becomes.
 #[derive(Debug, Clone)]
 pub struct Coroutine {
@@ -190,6 +362,9 @@ pub struct Coroutine {
     pub frame: u32,
     /// Types held in that frame, in parameter order.
     pub param_lls: Vec<&'static str>,
+    /// Frame slot holding the resume index, assigned when the body is split
+    /// into a state machine.
+    pub state_slot: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -241,18 +416,15 @@ pub struct EnvSlot {
 pub struct Block {
     pub stmts: Vec<Stmt>,
     pub term: Term,
-    /// For a block ending in `throw` caught by a `try` in this same function,
-    /// the block that installed the handler.
-    ///
-    /// `longjmp` resumes there, at the point `_setjmp` returns a second time,
-    /// and that block's own edge into the handler is what releases whatever
-    /// the handler does not want. So the throw itself must release nothing:
-    /// counting it as dead here and again on that edge is a double free. It is
-    /// not a successor, because control does not branch along it and the
-    /// emitter must not emit one.
-    pub resume: Option<BlockId>,
     /// Where the terminator came from.
     pub span: Span,
+    /// The block a `try` with a `catch` clause hands control to. It is what
+    /// tells a landing pad reached along an unwind edge that it *stops* the
+    /// exception rather than releasing what this frame held and letting it
+    /// carry on, which is the difference between `catch ptr null` and
+    /// `cleanup`. A `try` with only a `finally` is a cleanup: the exception
+    /// passes through it.
+    pub catches: bool,
 }
 
 /// A statement and the source it came from.
@@ -312,6 +484,10 @@ pub enum FieldOwner {
     Env(u32),
     /// An async function's argument frame, by layout index.
     Frame(u32),
+    /// A discriminated union, by union index. It has no fields of its own: the
+    /// release it names dispatches on the tag the object carries and runs the
+    /// member's.
+    Union(u32),
 }
 
 /// A value read, and whether reading it transferred ownership.
@@ -365,6 +541,10 @@ pub enum Const {
     /// walker. The emitter resolves it, because for a class or an object the
     /// release is a function it emits itself.
     ElemOps(Ty),
+    /// The size of a coroutine frame. Not a number when the spawner is built:
+    /// the frame grows a slot per local that turns out to live across an
+    /// `await`, and that is only known once `coro.rs` has split the body.
+    FrameSize(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -376,7 +556,11 @@ pub enum RValue {
     Cast { op: CastOp, val: Operand },
     /// `new C(args)`. `on_stack` is set when escape analysis proved the object
     /// does not outlive the frame, in which case there is nothing to release.
-    New { class: String, args: Vec<Operand>, on_stack: bool },
+    /// Allocating an instance. `ctor` is false where the builder emits the
+    /// constructor call itself, which it does so the call can carry an unwind
+    /// edge: a constructor runs the program's own code and can throw, and a
+    /// `new` inside a `try` has to be caught by it.
+    New { class: String, args: Vec<Operand>, on_stack: bool, ctor: bool },
     /// An array literal or a `new Array`-shaped construction.
     Array { elem: Ty, elem_repr: Repr, items: Vec<Operand> },
     Object { shape: u32, fields: Vec<Operand> },
@@ -406,6 +590,13 @@ pub enum RValue {
     /// this is an identity test against the vtables of `C` and everything
     /// deriving from it, not a walk up a chain.
     IsInstance { value: Operand, base: String, class: String },
+    /// The discriminant of a discriminated union, as the string it holds.
+    ///
+    /// Which member a union holds lives in the `kind` word of the header, next
+    /// to the count, so this is a load and an index into a constant table of
+    /// the literals. The members are laid out separately and the discriminant
+    /// has no shared offset, which is why this does not read a field.
+    UnionTag { value: Operand, union: u32 },
     /// A call that cannot throw, so it does not need to end its block. Most
     /// runtime helpers are in this class; anything that can unwind is a
     /// `Term::Call` instead, because a release has to be able to run on the
@@ -510,7 +701,20 @@ pub enum Term {
         unwind: Option<BlockId>,
     },
     Return(Option<Operand>),
-    Throw(Operand),
+    /// Handing a value out of a generator and suspending until `next()` is
+    /// called again. Like an `await` that always parks: there is no settled
+    /// case to take, because nothing has been waited on.
+    Yield { value: Operand, ret: BlockId },
+    /// Leaving a coroutine body because an `await` parked it.
+    ///
+    /// Not a `Return`: a return from a coroutine settles the promise the task
+    /// handed its caller, and a parked body has not finished. Everything it
+    /// still holds is in the frame by this point.
+    Park,
+    /// `unwind` is the pad in this same function that takes it, where there is
+    /// one. Control does reach that pad, so unlike everything else about a
+    /// throw this is an ordinary edge and liveness follows it.
+    Throw { value: Operand, unwind: Option<BlockId> },
     /// Rethrow on an unwind path once the local releases have run.
     Resume,
     Unreachable,
@@ -530,7 +734,10 @@ impl Term {
                 Some(u) => vec![*ret, *u],
                 None => vec![*ret],
             },
-            Term::Return(_) | Term::Throw(_) | Term::Resume | Term::Unreachable => Vec::new(),
+            Term::Yield { ret, .. } => vec![*ret],
+            Term::Throw { unwind: Some(u), .. } => vec![*u],
+            Term::Return(_) | Term::Throw { .. } | Term::Resume | Term::Park
+            | Term::Unreachable => Vec::new(),
         }
     }
 }
@@ -542,7 +749,12 @@ impl Term {
 /// is left is everything the allocator hands out.
 pub fn rc_managed(ty: &Ty) -> bool {
     match ty {
+        // A literal string type and a union of them are held exactly as a
+        // `string` is, so they are counted the same way.
         Ty::Str
+        | Ty::StrLit(_)
+        | Ty::StrSet(_)
+        | Ty::Union(_)
         | Ty::Array(_)
         | Ty::Class(_)
         | Ty::Shape(_)
@@ -551,6 +763,11 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Set(_)
         | Ty::Promise(_)
         | Ty::Iter(_)
+        | Ty::Gen(_)
+        | Ty::AsyncGen(_)
+        | Ty::Controller
+        | Ty::Signal
+        | Ty::Group(_)
         | Ty::Tuple(_) => true,
         // `number | undefined` is a pointer to a boxed double, so it is
         // allocated even though a bare `number` is not.
@@ -637,6 +854,7 @@ impl std::fmt::Display for Const {
             Const::FnRef(n) => write!(f, "fn {n}"),
             Const::Global(n) => write!(f, "@{n}"),
             Const::ElemOps(t) => write!(f, "@eops({t})"),
+            Const::FrameSize(i) => write!(f, "sizeof(frame {i})"),
         }
     }
 }
@@ -648,12 +866,13 @@ impl std::fmt::Display for RValue {
             RValue::Binary(op, a, b) => write!(f, "{a} {op:?} {b}"),
             RValue::Unary(op, a) => write!(f, "{op:?} {a}"),
             RValue::Cast { op, val } => write!(f, "{op:?}({val})"),
-            RValue::New { class, args, on_stack } => {
+            RValue::New { class, args, on_stack, .. } => {
                 let where_ = if *on_stack { "stack " } else { "" };
                 write!(f, "{where_}new {class}({})", join(args))
             }
             RValue::Array { items, .. } => write!(f, "[{}]", join(items)),
             RValue::Object { shape, fields } => write!(f, "shape#{shape} {{{}}}", join(fields)),
+            RValue::UnionTag { value, union } => write!(f, "tag#{union}({value})"),
             RValue::Tuple { items, .. } => write!(f, "({})", join(items)),
             RValue::Load(p) => write!(f, "{p}"),
             RValue::Len(o) => write!(f, "len {o}"),
@@ -696,7 +915,12 @@ impl std::fmt::Display for Term {
             }
             Term::Return(Some(o)) => write!(f, "return {o}"),
             Term::Return(None) => write!(f, "return"),
-            Term::Throw(o) => write!(f, "throw {o}"),
+            Term::Park => write!(f, "park"),
+            Term::Yield { value, ret } => write!(f, "yield {value} -> bb{ret}"),
+            Term::Throw { value, unwind: None } => write!(f, "throw {value}"),
+            Term::Throw { value, unwind: Some(u) } => {
+                write!(f, "throw {value} unwind bb{u}")
+            }
             Term::Resume => write!(f, "resume"),
             Term::Unreachable => write!(f, "unreachable"),
         }

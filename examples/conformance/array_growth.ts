@@ -1,3 +1,7 @@
+// tsc-diverges: TS2532 -- `rmw[i] += 10` under an index this compiler proved
+// inside the array keeps the plain element type. `tsc
+// --noUncheckedIndexedAccess` has no such proof and always adds `undefined`,
+// so it asks for a check that cannot fail.
 // A store past the end of an array grows it, and growing it moves the payload.
 // The compiler skips that call only where it proved the index inside the array
 // already, so every shape that is not that one has to still grow.

@@ -1,3 +1,6 @@
+// tsc-diverges: TS2532 -- a constant index into an array literal is proved in
+// range here and keeps the plain element type, where tsc
+// --noUncheckedIndexedAccess always adds `undefined`.
 // Array elements the representation fixpoint proved integral, so the payload
 // is i64 and `%` is an instruction rather than a call into fmod. Nothing here
 // may put a fractional number into an array, and nothing may reach one of the

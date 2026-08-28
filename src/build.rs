@@ -57,12 +57,10 @@ struct SavedState<'a> {
 /// Work that has to run on every way out of a `try`, innermost last.
 ///
 /// Leaving by falling off the end is the easy case. A return, a break or a
-/// continue also leaves, and each has to pop the handler it pushed and run any
-/// finally on the way, or the handler stack drifts and the finally silently
-/// does not happen.
+/// continue also leaves, and each has to run any finally on the way out or it
+/// silently does not happen.
 #[derive(Clone, Copy)]
 enum Cleanup<'x> {
-    PopHandler,
     Finally(&'x BlockStatement<'x>),
 }
 
@@ -108,7 +106,7 @@ pub struct Builder<'a> {
     /// Captured-environment layouts, one per lambda, in assignment order.
     pub envs: Vec<Vec<crate::mir::EnvSlot>>,
     /// Coroutine frame layouts, one per async function.
-    pub frames: Vec<Vec<&'static str>>,
+    pub frames: Vec<Vec<FrameSlot>>,
     /// Which frame belongs to which async function.
     pub frame_of: HashMap<String, u32>,
     /// Bodies lifted out of expressions, emitted alongside the rest.
@@ -116,6 +114,9 @@ pub struct Builder<'a> {
     /// Parameters that have to be moved into a cell once the entry block
     /// exists, because a closure captures and assigns them.
     param_cells: Vec<(LocalId, LocalId)>,
+    /// Parameters that a closure captures, and so need a cell. Recorded while
+    /// the parameters are declared and turned into locals once they all are.
+    param_boxes: Vec<(LocalId, SymbolId, Ty, Repr)>,
     /// Destructured parameters, unpacked once the entry block exists.
     param_patterns: Vec<(&'a BindingPattern<'a>, LocalId, Ty, Repr)>,
     /// Innermost-last stack of blocks a throw unwinds to. Empty means the
@@ -169,6 +170,7 @@ impl<'a> Builder<'a> {
             frame_of: HashMap::new(),
             extra: Vec::new(),
             param_cells: Vec::new(),
+            param_boxes: Vec::new(),
             param_patterns: Vec::new(),
             taken_globals: std::collections::HashSet::new(),
             static_globals: std::collections::BTreeMap::new(),
@@ -386,9 +388,69 @@ impl<'a> Builder<'a> {
         Operand::Copy(Place::Local(t))
     }
 
-    /// The block a throw at the current point unwinds to.
-    fn unwind_target(&self) -> Option<BlockId> {
-        self.unwind.last().copied()
+    /// Every module global, with what it holds. A store into one replaces a
+    /// value nothing else is holding, so the release pass needs the type.
+    pub fn global_types(&self) -> Vec<(String, Ty)> {
+        self.globals.values().map(|(n, t, _)| (n.clone(), t.clone())).collect()
+    }
+
+    /// The pad in this function that a `throw` at the current point is caught
+    /// by, which is only ever an enclosing `try`.
+    fn catch_target(&mut self) -> Option<BlockId> {
+        if let Some(b) = self.unwind.last() {
+            return Some(*b);
+        }
+        // A coroutine's stack came from `makecontext` and does not chain back
+        // to the scheduler, so an exception with no pad in this body would
+        // unwind off the end of it. The catch-all turns it into a rejection.
+        if self.body.coroutine.is_some() {
+            return Some(self.fallback_pad());
+        }
+        None
+    }
+
+    /// The block a call at the current point unwinds to.
+    ///
+    /// Inside a `try` that is the handler. Outside one it is this body's
+    /// fallback pad, because the frame may still own counted values that an
+    /// exception passing through would otherwise strand: that is the whole of
+    /// the leak in `examples/leaks/throw_across_frames.ts`. Whether the pad is
+    /// worth emitting is decided in `rc.rs` once it is known what actually
+    /// dies on the edge, so recording it here costs nothing when the answer is
+    /// nothing.
+    fn unwind_target(&mut self) -> Option<BlockId> {
+        if let Some(b) = self.unwind.last() {
+            return Some(*b);
+        }
+        Some(self.fallback_pad())
+    }
+
+    /// This body's fallback pad, made on first use. A coroutine's is a
+    /// catch-all rather than a `Resume`: its stack came from `makecontext` and
+    /// does not chain back to the scheduler, so an exception that walked out of
+    /// the body would have nowhere to go. `finish_coroutine_pad` fills it in.
+    fn fallback_pad(&mut self) -> BlockId {
+        if let Some(b) = self.body.fallback_pad {
+            return b;
+        }
+        let b = self.body.new_block();
+        if self.body.coroutine.is_some() {
+            self.used_rt.insert("ts_task_reject_current");
+            let rv = RValue::Call {
+                func: Callee::Runtime("ts_task_reject_current"),
+                args: Vec::new(),
+            };
+            let blk = &mut self.body.blocks[b as usize];
+            blk.catches = true;
+            blk.stmts.push(Stmt::new(StmtKind::Eval(rv), Span::default()));
+            // The promise is already settled by the line above, and settling
+            // twice is a no-op, so this is only how the body returns.
+            blk.term = Term::Return(None);
+        } else {
+            self.body.blocks[b as usize].term = Term::Resume;
+        }
+        self.body.fallback_pad = Some(b);
+        b
     }
 
     // ------------------------------------------------------------ bodies
@@ -659,13 +721,50 @@ impl<'a> Builder<'a> {
             }
         }
 
+        // A derived class with no constructor of its own gets the implicit
+        // `constructor(...args) { super(...args); }`. `ClassInfo::ctor` is
+        // inherited from the base, so every call site already passes the
+        // base's arguments; without this the body took none of them, dropped
+        // them on the floor and never ran the base at all.
+        let forwards = declared.is_none() && info.base.is_some() && info.ctor.is_some();
+        let mut forwarded: Vec<LocalId> = Vec::new();
+        if forwards {
+            let params = info.ctor.clone().unwrap_or_default();
+            for (i, ty) in params.iter().enumerate() {
+                let repr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
+                let l = self.body.new_local(ty.clone(), repr, Some(format!("arg{i}")));
+                self.body.params.push(l);
+                forwarded.push(l);
+            }
+            // The trailing count an optional parameter needs travels with them.
+            if params.len() > info.ctor_min {
+                let argc = self.body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
+                self.body.params.push(argc);
+                forwarded.push(argc);
+            }
+        }
+
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
+        // A constructor's parameters can be captured too, and the cells they
+        // need are owed here rather than left for whichever body is built
+        // next.
+        self.create_param_cells();
+        self.flush_param_cells();
         self.unpack_params()?;
         if let Some((m, _)) = declared {
             let params = info.ctor.clone().unwrap_or_default();
             self.bind_defaults(&m.value.params, &params, &info.ctor_repr, info.ctor_min)?;
+        }
+        // `super(...)` comes first, so the base has built its half of the
+        // object before a field initialiser can read it.
+        if forwards {
+            let base = info.base.clone().expect("a forwarding ctor has a base");
+            let mut args = vec![Operand::Copy(Place::Local(this))];
+            args.extend(forwarded.iter().map(|l| Operand::Copy(Place::Local(*l))));
+            let rv = self.user_call(format!("ts.{base}.ctor"), args, Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
         }
         // Field initialisers run before the constructor body, as they do in
         // JavaScript.
@@ -706,6 +805,9 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<Body> {
         let name = sig.ll_name.trim_start_matches('@').to_string();
+        if sig.is_async {
+            return self.build_coroutine(sig, &name, params, fbody, span, Some(cname));
+        }
         self.body = Body::new(name, (sig.ret.clone(), sig.ret_repr));
         self.body.self_class = Some(cname.to_string());
         self.body.is_async = sig.is_async;
@@ -738,6 +840,7 @@ impl<'a> Builder<'a> {
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
+        self.create_param_cells();
         self.flush_param_cells();
         self.unpack_params()?;
         self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
@@ -814,8 +917,8 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<Body> {
         let name = sig.ll_name.trim_start_matches('@').to_string();
-        if sig.is_async {
-            return self.build_coroutine(sig, &name, params, fbody, span);
+        if sig.is_async || sig.is_generator {
+            return self.build_coroutine(sig, &name, params, fbody, span, None);
         }
         self.body = Body::new(name, (sig.ret.clone(), sig.ret_repr));
         self.body.is_async = sig.is_async;
@@ -841,6 +944,7 @@ impl<'a> Builder<'a> {
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
+        self.create_param_cells();
         self.flush_param_cells();
         self.unpack_params()?;
         self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
@@ -884,14 +988,15 @@ impl<'a> Builder<'a> {
             Statement::ContinueStatement(s) => self.continue_stmt(s),
             Statement::ThrowStatement(s) => {
                 let (rv, ty, repr) = self.expr(&s.argument)?;
-                let o = self.materialise(rv, ty, repr);
+                let o = self.owned(rv, ty, repr);
                 self.used_rt.insert("ts_throw");
-                let resume = self.unwind_entry.last().copied();
-                let at = self.cur;
-                self.terminate(Term::Throw(o));
-                if matches!(self.body.blocks[at as usize].term, Term::Throw(_)) {
-                    self.body.blocks[at as usize].resume = resume;
-                }
+                // A throw caught by a `try` in this same function reaches that
+                // handler's pad, so it is an edge like any other and liveness
+                // follows it. Outside a `try` there is nothing left in this
+                // frame to release: everything it owned is dead by the throw
+                // and `rc.rs` has already placed those releases above it.
+                let unwind = self.catch_target();
+                self.terminate(Term::Throw { value: o, unwind });
                 self.stop();
                 Ok(())
             }
@@ -1401,43 +1506,35 @@ impl<'a> Builder<'a> {
 
     /// `try` / `catch` / `finally`.
     ///
-    /// The runtime unwinds with setjmp and longjmp, so a throw jumps straight
-    /// to the nearest handler and the frames in between never run. That is why
-    /// the unwind edge recorded here is not branched on by the emitter: it
-    /// says where a release would have to go, which is what the release pass
-    /// needs, and turning it into a real landing pad is what makes a throw
-    /// through a frame stop leaking that frame.
+    /// The handler block is a landing pad: every call in the body carries an
+    /// unwind edge to it, the unwinder walks DWARF CFI to find it, and nothing
+    /// at all is written on the way in. A `try` that does not throw therefore
+    /// costs exactly what the same code without it costs.
     fn try_stmt(&mut self, t: &'a TryStatement<'a>) -> R<()> {
         let body_b = self.fresh();
         let catch_b = self.fresh();
         let end_b = self.fresh();
 
-        let jb = self.into_temp(
-            self.rt_call_pure("ts_handler_push"),
-            Ty::Undef,
-            Repr::F64,
-        );
-        let r = self.into_temp(
-            RValue::Call { func: Callee::Runtime("_setjmp"), args: vec![jb] },
-            Ty::Num,
-            Repr::Int,
-        );
-        self.used_rt.insert("ts_handler_push");
-        self.used_rt.insert("_setjmp");
-        let fresh_entry = self.into_temp(
-            RValue::Binary(BinOp::Eq, r, Operand::Const(Const::Int(0))),
-            Ty::Bool,
-            Repr::Int,
-        );
-        let entry_b = self.cur;
-        self.terminate(Term::If { cond: fresh_entry, then: body_b, else_: catch_b });
+        // Whether this pad stops the exception is not simply whether this `try`
+        // has a `catch`. A bare `finally` nested inside one that does catch is
+        // still in a frame that handles the exception, and the unwinder decides
+        // per frame, in a first pass, whether to unwind to it at all: a pad
+        // that says only `cleanup` is passed over, and the outer `catch` in
+        // this same function is then never reached. So the answer is
+        // inherited, and it has to be settled before the body is built because
+        // a `try` inside that body asks the same question of this one.
+        let enclosing_catches = self
+            .unwind
+            .last()
+            .is_some_and(|b| self.body.blocks[*b as usize].catches);
+        self.body.blocks[catch_b as usize].catches = t.handler.is_some() || enclosing_catches;
+
+        self.terminate(Term::Goto(body_b));
 
         // Inside the block, a call that throws lands in the handler.
         self.start(body_b);
         self.unwind.push(catch_b);
-        self.unwind_entry.push(entry_b);
         let depth = self.cleanups.len();
-        self.cleanups.push(Cleanup::PopHandler);
         if let Some(f) = &t.finalizer {
             self.cleanups.push(Cleanup::Finally(f));
         }
@@ -1448,15 +1545,11 @@ impl<'a> Builder<'a> {
         self.run_cleanups(depth)?;
         self.cleanups.truncate(depth);
         self.unwind.pop();
-        self.unwind_entry.pop();
         self.terminate(Term::Goto(end_b));
 
-        // The handler runs with its own try's cleanups already discharged: the
-        // runtime popped the handler when it jumped here.
+        // Reached with the frame intact, which is what lets the handler read
+        // what the body still held.
         self.start(catch_b);
-        // The runtime popped the handler when it jumped here, so the catch owes
-        // only the finally. It still owes it on every way out, including a
-        // return from inside the handler.
         let catch_depth = self.cleanups.len();
         if let Some(f) = &t.finalizer {
             self.cleanups.push(Cleanup::Finally(f));
@@ -1481,10 +1574,14 @@ impl<'a> Builder<'a> {
         }
         self.run_cleanups(catch_depth)?;
         self.cleanups.truncate(catch_depth);
-        // With no catch clause the exception carries on outward, after the
-        // finally has run.
+        // With no catch clause the exception carries on after the finally has
+        // run: to the next handler out in this function where there is one,
+        // and out of the frame entirely where there is not.
         if t.handler.is_none() {
-            self.terminate(Term::Resume);
+            match self.unwind.last().copied() {
+                Some(outer) => self.terminate(Term::Goto(outer)),
+                None => self.terminate(Term::Resume),
+            }
         } else {
             self.terminate(Term::Goto(end_b));
         }
@@ -1501,6 +1598,266 @@ impl<'a> Builder<'a> {
     /// `for (const x of xs)`. Over an array this is an index loop rather than
     /// an iterator: the length is read once per turn and the element is loaded
     /// directly, which is what lets the bounds check fall away.
+    /// `for (const v of gen())`, one `next()` per turn.
+    fn for_of_generator(
+        &mut self,
+        s: &'a ForOfStatement<'a>,
+        d: &'a VariableDeclarator<'a>,
+        subject: Operand,
+        elem: Ty,
+    ) -> R<()> {
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let end = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let call = self.rt_call("ts_gen_next", vec![subject.clone()], Ty::Bool, Repr::Int);
+        let got = self.into_temp(call, Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: got, then: body_b, else_: end });
+
+        self.start(body_b);
+        let bits = self.into_temp(
+            self.rt_call_args("ts_gen_value", vec![subject]),
+            Ty::Num,
+            Repr::Int,
+        );
+        self.used_rt.insert("ts_gen_value");
+        let er = self.elem_r(&elem);
+        let raw = self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64);
+        let v = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &elem, er);
+        let v = self.materialise(v.0, elem.clone(), er);
+        self.bind_pattern(&d.id, v, &elem, er)?;
+
+        self.loops.push(LoopTargets { brk: end, cont: Some(head), finally_depth: self.cleanups.len() });
+        self.stmt(&s.body)?;
+        self.loops.pop();
+        self.terminate(Term::Goto(head));
+
+        self.start(end);
+        Ok(())
+    }
+
+    /// `for await (const v of asyncGen())`, one step per turn.
+    ///
+    /// A step is a promise rather than a value, because the body may `await`
+    /// between two yields. The `await` is inside the loop, so the enclosing
+    /// body parks here like anywhere else and the index, the generator and the
+    /// step promise all land in its frame.
+    fn for_of_async_generator(
+        &mut self,
+        s: &'a ForOfStatement<'a>,
+        d: &'a VariableDeclarator<'a>,
+        subject: Operand,
+        elem: Ty,
+    ) -> R<()> {
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let end = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let (p, bits) = self.agen_step(subject, &elem, s.span)?;
+        let done = self.into_temp(
+            self.rt_call_args("ts_agen_step_done", vec![p]),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.used_rt.insert("ts_agen_step_done");
+        self.terminate(Term::If { cond: done, then: end, else_: body_b });
+
+        self.start(body_b);
+        let er = self.elem_r(&elem);
+        let raw = self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64);
+        let v = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &elem, er);
+        let v = self.materialise(v.0, elem.clone(), er);
+        self.bind_pattern(&d.id, v, &elem, er)?;
+
+        self.loops.push(LoopTargets {
+            brk: end,
+            cont: Some(head),
+            finally_depth: self.cleanups.len(),
+        });
+        self.stmt(&s.body)?;
+        self.loops.pop();
+        self.terminate(Term::Goto(head));
+
+        self.start(end);
+        Ok(())
+    }
+
+    /// Ask an async generator for one more value and wait for it.
+    ///
+    /// Answers with the step promise, still live, and the raw bits the await
+    /// produced. The promise is what says whether the step ended the body, so
+    /// it is read again after the `await` and stays live across it.
+    fn agen_step(&mut self, subject: Operand, elem: &Ty, span: Span) -> R<(Operand, Operand)> {
+        let pty = Ty::Promise(Box::new(elem.clone()));
+        let rv = self.rt_call("ts_agen_step", vec![subject], pty.clone(), Repr::F64);
+        let p = self.into_temp(rv, pty, Repr::F64);
+        self.used_rt.insert("ts_agen_step");
+        let Some(p_l) = p.local() else {
+            return err(self.file, span, "an async generator step needs its promise in a local");
+        };
+        let dest = self.temp(Ty::Num, Repr::Int);
+        let next = self.fresh();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Await {
+            promise: Operand::Copy(Place::Local(p_l)),
+            dest: Some(Place::Local(dest)),
+            ret: next,
+            unwind,
+        });
+        self.start(next);
+        Ok((Operand::Copy(Place::Local(p_l)), Operand::Copy(Place::Local(dest))))
+    }
+
+    /// `yield* inner`: hand over everything `inner` hands over, one at a time.
+    ///
+    /// A loop around the inner generator rather than a transfer of control,
+    /// which is all the difference there is here: `return` out of a generator
+    /// and `next(v)` into one are both compile errors, and a generator has no
+    /// `throw` or `return` method to pass through, so there is nothing a
+    /// transfer would carry that this loop drops.
+    fn yield_delegate(&mut self, inner: &'a Expression<'a>, span: Span) -> R<()> {
+        let (rv, ity, ir) = self.expr(inner)?;
+        let subject = self.materialise(rv, ity.clone(), ir);
+        match ity.inner().clone() {
+            Ty::Gen(e) => self.delegate_generator(subject, *e),
+            Ty::AsyncGen(e) => self.delegate_async_generator(subject, *e, span),
+            _ => self.delegate_snapshot(subject, ity, span),
+        }
+    }
+
+    /// Whatever a `for...of` would walk by index: an array, and the dense
+    /// snapshot the runtime builds for the rest.
+    fn delegate_snapshot(&mut self, subject: Operand, ity: Ty, span: Span) -> R<()> {
+        let (subject, elem) = match ity.inner().clone() {
+            Ty::Array(e) => (subject, *e),
+            Ty::Iter(e) => {
+                self.runtime_array(&e, "iterating", span)?;
+                let arr = Ty::Array(e.clone());
+                let rv = self.rt_call("ts_iter_rest", vec![subject], arr.clone(), Repr::F64);
+                (self.materialise(rv, arr, Repr::F64), *e)
+            }
+            Ty::Set(e) => {
+                self.runtime_array(&e, "iterating", span)?;
+                let arr = Ty::Array(e.clone());
+                let rv = self.rt_call("ts_map_keys", vec![subject], arr.clone(), Repr::F64);
+                (self.materialise(rv, arr, Repr::F64), *e)
+            }
+            Ty::Str => {
+                let arr = Ty::Array(Box::new(Ty::Str));
+                let rv = self.rt_call("ts_str_chars", vec![subject], arr.clone(), Repr::F64);
+                (self.materialise(rv, arr, Repr::F64), Ty::Str)
+            }
+            other => {
+                return err(self.file, span, format!("`yield* {other}` is not supported yet in the MIR builder"));
+            }
+        };
+        let Some(base) = subject.local() else {
+            return err(self.file, span, "`yield*` needs its subject in a local");
+        };
+        let idx = self.body.new_temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(Operand::Const(Const::Int(0)))));
+
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let len = self.into_temp(RValue::Len(subject.clone()), Ty::Num, Repr::Int);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+
+        self.start(body_b);
+        let er = self.elem_r(&elem);
+        let load = RValue::Load(Place::Index {
+            base,
+            index: Box::new(Operand::Copy(Place::Local(idx))),
+        });
+        let v = self.into_temp(load, elem.clone(), er);
+        self.hand_over(v, elem, er);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(idx)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+
+        self.start(exit);
+        Ok(())
+    }
+
+    fn delegate_generator(&mut self, subject: Operand, elem: Ty) -> R<()> {
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let call = self.rt_call("ts_gen_next", vec![subject.clone()], Ty::Bool, Repr::Int);
+        let got = self.into_temp(call, Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: got, then: body_b, else_: exit });
+
+        self.start(body_b);
+        let bits = self.into_temp(
+            self.rt_call_args("ts_gen_value", vec![subject]),
+            Ty::Num,
+            Repr::Int,
+        );
+        self.used_rt.insert("ts_gen_value");
+        let v = self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64);
+        self.hand_over(v, elem, Repr::F64);
+        self.terminate(Term::Goto(head));
+
+        self.start(exit);
+        Ok(())
+    }
+
+    fn delegate_async_generator(&mut self, subject: Operand, elem: Ty, span: Span) -> R<()> {
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let (p, bits) = self.agen_step(subject, &elem, span)?;
+        let done = self.into_temp(
+            self.rt_call_args("ts_agen_step_done", vec![p]),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.used_rt.insert("ts_agen_step_done");
+        self.terminate(Term::If { cond: done, then: exit, else_: body_b });
+
+        self.start(body_b);
+        let v = self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64);
+        self.hand_over(v, elem, Repr::F64);
+        self.terminate(Term::Goto(head));
+
+        self.start(exit);
+        Ok(())
+    }
+
+    /// One `yield` of an already-evaluated value, as the delegation loops need
+    /// it. The value widens to a double first, because that is how a generator
+    /// carries what it hands over.
+    fn hand_over(&mut self, v: Operand, ty: Ty, repr: Repr) {
+        let value = self.coerce(v, ty, repr, Repr::F64);
+        let next = self.fresh();
+        self.terminate(Term::Yield { value, ret: next });
+        self.start(next);
+    }
+
     fn for_of(&mut self, s: &'a ForOfStatement<'a>) -> R<()> {
         let ForStatementLeft::VariableDeclaration(decl) = &s.left else {
             return err(self.file, s.span, "this for-of binding is not supported yet in the MIR builder");
@@ -1513,6 +1870,15 @@ impl<'a> Builder<'a> {
         // An iterator is drained into an array once, rather than resumed per
         // turn: the runtime already builds the backing array, and walking it by
         // index keeps the loop the same shape as any other for-of.
+        // A generator is walked lazily: it may be endless, and running it to
+        // the end to build an array would not terminate. Every other subject
+        // here is a snapshot the runtime already has.
+        if let Ty::Gen(e) = subject_ty.inner().clone() {
+            return self.for_of_generator(s, d, subject, *e);
+        }
+        if let Ty::AsyncGen(e) = subject_ty.inner().clone() {
+            return self.for_of_async_generator(s, d, subject, *e);
+        }
         let (subject, subject_ty) = match subject_ty.inner().clone() {
             Ty::Iter(e) => {
                 self.runtime_array(&e, "iterating", s.span)?;
@@ -1552,7 +1918,7 @@ impl<'a> Builder<'a> {
             );
         };
         let elem = (*elem).clone();
-        self.iterate_array(subject, elem, &d.id, &s.body, s.span)
+        self.iterate_array(subject, elem, &d.id, &s.body, s.span, s.r#await)
     }
 
     /// `for...in` enumerates property names. A layout's are known at compile
@@ -1586,7 +1952,7 @@ impl<'a> Builder<'a> {
             arr_ty,
             Repr::F64,
         );
-        self.iterate_array(keys, Ty::Str, &d.id, &s.body, s.span)
+        self.iterate_array(keys, Ty::Str, &d.id, &s.body, s.span, false)
     }
 
     /// The property names of a layout, in the order JavaScript enumerates
@@ -1708,6 +2074,7 @@ impl<'a> Builder<'a> {
         binding: &'a BindingPattern<'a>,
         loop_body: &'a Statement<'a>,
         span: Span,
+        awaited: bool,
     ) -> R<()> {
         let s_span = span;
         // A plain name is bound once and reassigned each turn; a pattern is
@@ -1755,8 +2122,24 @@ impl<'a> Builder<'a> {
             base,
             index: Box::new(Operand::Copy(Place::Local(idx))),
         });
-        let got = if elem.is_num() { Ty::Num } else { elem.clone() };
-        let er = self.elem_r(&got);
+        let (load, got, er) = if awaited {
+            // `for await` waits on each element in turn. The suspension is
+            // inside the loop, so a body that parks here comes back to the
+            // same turn, with the index in the frame like any other local
+            // live across an `await`.
+            let inner = match elem.inner() {
+                Ty::Promise(t) => (**t).clone(),
+                other => other.clone(),
+            };
+            let p = self.into_temp(load, elem.clone(), Repr::F64);
+            let ir = self.elem_r(&inner);
+            let (rv, t, r) = self.await_value(p, inner, ir)?;
+            (rv, t, r)
+        } else {
+            let got = if elem.is_num() { Ty::Num } else { elem.clone() };
+            let er = self.elem_r(&got);
+            (load, got, er)
+        };
         match &bound {
             Some((item, var_ty, var_repr)) => {
                 let (conv, _, _) = self.convert(load, got, er, var_ty, *var_repr);
@@ -1840,7 +2223,7 @@ impl<'a> Builder<'a> {
             Some(e) => {
                 let (ty, repr) = self.body.ret.clone();
                 let (rv, t, r) = self.expr_as(e, &ty, repr)?;
-                Some(self.materialise(rv, t, r))
+                Some(self.owned(rv, t, r))
             }
         };
         self.run_cleanups(0)?;
@@ -1881,10 +2264,6 @@ impl<'a> Builder<'a> {
     fn run_cleanups(&mut self, depth: usize) -> R<()> {
         for i in (depth..self.cleanups.len()).rev() {
             match self.cleanups[i] {
-                Cleanup::PopHandler => {
-                    let rv = self.rt_call("ts_handler_pop", vec![], Ty::Void, Repr::Int);
-                    self.emit(StmtKind::Eval(rv));
-                }
                 Cleanup::Finally(block) => {
                     for st in &block.body {
                         self.stmt(st)?;
@@ -2010,6 +2389,35 @@ impl<'a> Builder<'a> {
             Expression::NewExpression(n) => self.new_expr(n),
             Expression::ObjectExpression(o) => self.object_lit(o),
             Expression::ChainExpression(c) => self.chain(c),
+            Expression::YieldExpression(y) => {
+                // A `yield` always suspends, so it is a terminator like an
+                // `await` and `coro.rs` splits the body here. What comes back
+                // in is `undefined`: `next()` takes no argument.
+                let ty = self.node_ty(y.node_id());
+                if y.delegate {
+                    let Some(inner) = &y.argument else {
+                        return err(self.file, y.span, "`yield*` needs something to delegate to");
+                    };
+                    self.yield_delegate(inner, y.span)?;
+                    return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, Repr::F64));
+                }
+                // A generator carries its value as raw bits and reads them
+                // back as a double, so an integer widens before it is packed.
+                // Without that, `yield i * 10` handed over its own bit
+                // pattern and 10 came out as 5e-323.
+                let value = match &y.argument {
+                    Some(e) => {
+                        let (rv, t, r) = self.expr(e)?;
+                        let o = self.owned(rv, t.clone(), r);
+                        self.coerce(o, t, r, Repr::F64)
+                    }
+                    None => Operand::Const(Const::Undef),
+                };
+                let next = self.fresh();
+                self.terminate(Term::Yield { value, ret: next });
+                self.start(next);
+                Ok((RValue::Use(Operand::Const(Const::Undef)), ty, Repr::F64))
+            }
             Expression::AwaitExpression(aw) => {
                 // The body has a real stack, so awaiting is a call that parks
                 // it and resumes where it left off. The promise carries its
@@ -2019,13 +2427,24 @@ impl<'a> Builder<'a> {
                 let repr = self.node_repr(node);
                 let (rv, pt, pr) = self.expr(&aw.argument)?;
                 let p = self.materialise(rv, pt.clone(), pr);
-                let bits = self.into_temp(
-                    self.rt_call_args("ts_await", vec![p]),
-                    Ty::Num,
-                    Repr::Int,
-                );
-                self.used_rt.insert("ts_await");
-                if ty == Ty::Void {
+                // A terminator, because `coro.rs` splits the body here: the
+                // half after the `await` becomes a resume target. Awaiting a
+                // rejected promise throws, so it carries an unwind edge like
+                // any other call that can.
+                let dest = self.temp(Ty::Num, Repr::Int);
+                let next = self.fresh();
+                let unwind = self.unwind_target();
+                self.terminate(Term::Await {
+                    promise: p,
+                    dest: Some(Place::Local(dest)),
+                    ret: next,
+                    unwind,
+                });
+                self.start(next);
+                let bits = Operand::Copy(Place::Local(dest));
+                // `await Promise.reject(e)` has no value type: it throws.
+                // There is nothing to unpack and no slot to unpack it into.
+                if matches!(ty, Ty::Void | Ty::Never) {
                     return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, repr));
                 }
                 let v = self.into_temp(RValue::FromBits(bits, ty.clone()), ty.clone(), Repr::F64);
@@ -2091,6 +2510,13 @@ impl<'a> Builder<'a> {
             // Fields are laid out base first, so a `Derived*` is a valid
             // `Base*` and, once a test has proved which it is, back again.
             (Ty::Class(_), Ty::Class(_)) => (rv, want.clone(), wr),
+            // A union and one of its members are the same pointer. Narrowing
+            // has decided which layout it is and widening back forgets it
+            // again; neither moves anything. Falling through instead kept the
+            // original type, so a narrowed read went on looking like a union.
+            (Ty::Shape(_), Ty::Union(_)) | (Ty::Union(_), Ty::Shape(_)) => {
+                (rv, want.clone(), wr)
+            }
             (Ty::Opt(inner, _), got) if !got.is_opt() => {
                 if inner.is_ptr() {
                     (rv, want.clone(), wr)
@@ -2161,6 +2587,711 @@ impl<'a> Builder<'a> {
     /// representation the fixpoint chose. Reading such a payload back as
     /// `i64` would print the bit pattern, so `infer.rs` has to have demoted
     /// the element representation before any of them is reached.
+    /// `Promise.allSettled`, as a loop this emits rather than a helper it calls.
+    ///
+    /// The runtime cannot build the result: an outcome is
+    /// `{ status: "fulfilled"; value: T }` or `{ status: "rejected"; reason:
+    /// Error }`, and those are layouts only the compiler knows. So the waiting
+    /// is three runtime calls that never throw, and everything else is here.
+    ///
+    /// Unlike `all`, this settles every input. A rejection becomes an object
+    /// rather than an exception, which is the whole difference between them.
+    /// `resolve` for a promise: a closure whose environment is the promise and
+    /// whose code is the runtime function that settles it. Which thunk depends
+    /// only on how the value is passed.
+    fn resolve_closure(&mut self, promise: &Operand, inner: &Ty) -> Operand {
+        let thunk: &'static str = if *inner == Ty::Void {
+            "ts_resolve_void"
+        } else if inner.is_ptr() {
+            "ts_resolve_ptr"
+        } else {
+            "ts_resolve_f64"
+        };
+        self.used_rt.insert(thunk);
+        let fnty = Ty::Fn(Box::new(crate::ty::FnTy {
+            params: vec![inner.clone()],
+            ret: Ty::Void,
+        }));
+        let rv = self.rt_call(
+            "ts_promise_closure",
+            vec![Operand::Const(Const::Global(thunk)), promise.clone()],
+            fnty.clone(),
+            Repr::F64,
+        );
+        self.materialise(rv, fnty, Repr::F64)
+    }
+
+    /// `reject` for a promise: a closure whose environment is the promise and
+    /// whose code is the runtime function that settles it as rejected. The
+    /// same shape `resolve` has, over a different thunk.
+    fn reject_closure(&mut self, promise: &Operand) -> Operand {
+        self.used_rt.insert("ts_reject_error");
+        let fnty = Ty::Fn(Box::new(crate::ty::FnTy {
+            params: vec![Ty::Class("Error".into())],
+            ret: Ty::Void,
+        }));
+        let rv = self.rt_call(
+            "ts_promise_closure",
+            vec![Operand::Const(Const::Global("ts_reject_error")), promise.clone()],
+            fnty.clone(),
+            Repr::F64,
+        );
+        self.materialise(rv, fnty, Repr::F64)
+    }
+
+    /// `Promise.any`, as a loop this emits rather than a helper it calls.
+    ///
+    /// The runtime says which input fulfilled first, or that none did. What it
+    /// cannot do is build the `AggregateError` for the second case: that is a
+    /// class with a layout, and the runtime has no way to lay one out.
+    /// `p.then(f)`, as a task that awaits `p` and calls `f`.
+    ///
+    /// This is deliberately not a second suspension mechanism. The reaction is
+    /// a coroutine whose only `await` is of `p`, so parking, resuming and
+    /// turning a throw into a rejected promise are all the machinery `await`
+    /// already has. What `then` adds is that the task is queued rather than
+    /// entered, because a reaction never runs in the turn that registered it.
+    ///
+    /// A rejected `p` needs no handling here either: awaiting one throws, and
+    /// the catch-all every coroutine body carries turns that into a rejection
+    /// of the chained promise, which is what `then` with one callback does.
+    fn promise_then(
+        &mut self,
+        recv: Operand,
+        value: &Ty,
+        cb: &'a Expression<'a>,
+        ty: &Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        self.promise_reaction(recv, value, cb, ty, repr, span, Reaction::Then)
+    }
+
+    fn promise_reaction(
+        &mut self,
+        recv: Operand,
+        value: &Ty,
+        cb: &'a Expression<'a>,
+        ty: &Ty,
+        repr: Repr,
+        span: Span,
+        kind: Reaction,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Ty::Promise(result) = ty.inner().clone() else {
+            return err(self.file, span, "`then` answers with a promise");
+        };
+        let result = *result;
+        let cb_ty = Ty::Fn(Box::new(match kind {
+            Reaction::Then => crate::ty::FnTy {
+                params: vec![value.clone()],
+                ret: result.clone(),
+            },
+            Reaction::Catch => crate::ty::FnTy {
+                params: vec![Ty::Class("Error".into())],
+                ret: result.clone(),
+            },
+            Reaction::Finally => crate::ty::FnTy { params: vec![], ret: Ty::Void },
+        }));
+        let (crv, ct, cr) = self.expr(cb)?;
+        let callback = self.materialise(crv, ct, cr);
+
+        // The frame carries what the reaction needs: the promise to await and
+        // the callback to call. Both are counted, so the frame owns them and
+        // its release is what lets them go.
+        let frame_idx = self.frames.len() as u32;
+        let src_ty = Ty::Promise(Box::new(value.clone()));
+        self.frames.push(vec![
+            FrameSlot { ll: "ptr", ty: src_ty.clone(), cell: false },
+            FrameSlot { ll: "ptr", ty: cb_ty.clone(), cell: false },
+        ]);
+        let name = format!("ts.{}.{frame_idx}", kind.tag());
+
+        let saved = self.swap_out();
+        let built = self.reaction_body(&name, frame_idx, &src_ty, &cb_ty, &result, kind);
+        self.swap_in(saved);
+        self.extra.push(built?);
+
+        // Fill the frame in and queue the reaction.
+        let fr = self.into_temp(
+            RValue::Call {
+                func: Callee::Runtime("ts_alloc"),
+                args: vec![Operand::Const(Const::FrameSize(frame_idx))],
+            },
+            Ty::Undef,
+            Repr::F64,
+        );
+        self.used_rt.insert("ts_alloc");
+        let Some(fr_l) = fr.local() else {
+            return err(self.file, span, "the reaction frame needs a local");
+        };
+        self.emit(StmtKind::Assign(
+            Place::Field { base: fr_l, index: 0, owner: FieldOwner::Frame(frame_idx) },
+            RValue::Use(recv),
+        ));
+        self.emit(StmtKind::Assign(
+            Place::Field { base: fr_l, index: 1, owner: FieldOwner::Frame(frame_idx) },
+            RValue::Use(callback),
+        ));
+        self.used_rt.insert("ts_spawn_reaction");
+        let src = self.into_temp(
+            RValue::Load(Place::Field {
+                base: fr_l,
+                index: 0,
+                owner: FieldOwner::Frame(frame_idx),
+            }),
+            src_ty.clone(),
+            Repr::F64,
+        );
+        let call = self.rt_call(
+            "ts_spawn_reaction",
+            vec![
+                Operand::Const(Const::FnRef(format!("{name}.body"))),
+                fr.clone(),
+                Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame_idx}"))),
+                Operand::Const(Const::ElemOps(result)),
+                src,
+            ],
+            ty.clone(),
+            Repr::F64,
+        );
+        Ok((call, ty.clone(), repr))
+    }
+
+    /// The reaction's body: `await` the source, call the callback, return.
+    /// Hand-built rather than compiled from a source function, because there is
+    /// no source for it; everything after this is the ordinary coroutine
+    /// pipeline, so `coro::split` turns the `await` into a state machine and
+    /// `rc` places the releases.
+    fn reaction_body(
+        &mut self,
+        name: &str,
+        frame: u32,
+        src_ty: &Ty,
+        cb_ty: &Ty,
+        result: &Ty,
+        kind: Reaction,
+    ) -> R<Body> {
+        let param_lls = vec!["ptr", "ptr"];
+        self.body = Body::new(format!("{name}.body"), (result.clone(), Repr::F64));
+        self.body.is_async = true;
+        self.body.coroutine = Some(Coroutine { frame, param_lls, state_slot: None });
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+        self.cleanups.clear();
+
+        let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
+        self.body.params.push(fr);
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+
+        let src = self.body.new_local(src_ty.clone(), Repr::F64, Some("src".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(src),
+            RValue::Load(Place::Field { base: fr, index: 0, owner: FieldOwner::Frame(frame) }),
+        ));
+        let cb = self.body.new_local(cb_ty.clone(), Repr::F64, Some("cb".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(cb),
+            RValue::Load(Place::Field { base: fr, index: 1, owner: FieldOwner::Frame(frame) }),
+        ));
+
+        // Where a rejection goes. `then` has no handler, so it goes to the
+        // catch-all every coroutine carries, which rejects this task's promise
+        // and is exactly what `then` should do. The other two handle it, so
+        // they get a pad of their own that stops the exception.
+        let handler = match kind {
+            Reaction::Then => None,
+            Reaction::Catch | Reaction::Finally => {
+                let b = self.body.new_block();
+                self.body.blocks[b as usize].catches = true;
+                Some(b)
+            }
+        };
+        let bits = self.body.new_temp(Ty::Num, Repr::Int);
+        let after = self.fresh();
+        let unwind = match handler {
+            Some(b) => Some(b),
+            None => self.unwind_target(),
+        };
+        self.terminate(Term::Await {
+            promise: Operand::Copy(Place::Local(src)),
+            dest: Some(Place::Local(bits)),
+            ret: after,
+            unwind,
+        });
+
+        // The source settled. `then` and `catch` answer with the value they
+        // were given; `finally` runs its callback first and answers with the
+        // value either way.
+        self.start(after);
+        let value = match src_ty.inner() {
+            Ty::Promise(v) => (**v).clone(),
+            other => other.clone(),
+        };
+        let raw = self.into_temp(
+            RValue::FromBits(Operand::Copy(Place::Local(bits)), value.clone()),
+            value.clone(),
+            Repr::F64,
+        );
+        match kind {
+            Reaction::Then => {
+                let out = self.indirect_call(
+                    Callee::Closure(Operand::Copy(Place::Local(cb))),
+                    vec![raw],
+                    result.clone(),
+                    Repr::F64,
+                );
+                let answer = self.materialise(out, result.clone(), Repr::F64);
+                self.terminate(Term::Return(Some(answer)));
+            }
+            Reaction::Catch => {
+                self.terminate(Term::Return(Some(raw)));
+            }
+            Reaction::Finally => {
+                let call = self.indirect_call(
+                    Callee::Closure(Operand::Copy(Place::Local(cb))),
+                    Vec::new(),
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(call));
+                self.terminate(Term::Return(Some(raw)));
+            }
+        }
+
+        // The rejected path, for the two that handle one. `catch` answers with
+        // what its handler returns; `finally` runs its callback and rethrows,
+        // so the chained promise rejects with the reason the source had.
+        if let Some(pad) = handler {
+            self.start(pad);
+            let err_ty = Ty::Class("Error".into());
+            let exc = self.rt_call("ts_current_exc", vec![], err_ty.clone(), Repr::F64);
+            let e = self.into_temp(exc, err_ty.clone(), Repr::F64);
+            match kind {
+                Reaction::Catch => {
+                    let out = self.indirect_call(
+                        Callee::Closure(Operand::Copy(Place::Local(cb))),
+                        vec![e],
+                        result.clone(),
+                        Repr::F64,
+                    );
+                    let answer = self.materialise(out, result.clone(), Repr::F64);
+                    self.terminate(Term::Return(Some(answer)));
+                }
+                _ => {
+                    let call = self.indirect_call(
+                        Callee::Closure(Operand::Copy(Place::Local(cb))),
+                        Vec::new(),
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Eval(call));
+                    let unwind = self.unwind_target();
+                    self.terminate(Term::Throw { value: e, unwind });
+                }
+            }
+        }
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    fn promise_any(
+        &mut self,
+        arg: &'a Expression<'a>,
+        ty: &Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Ty::Promise(value) = ty.inner().clone() else {
+            return err(self.file, span, "`Promise.any` answers with a promise");
+        };
+        let value = *value;
+        let (arv, at, ar) = self.expr(arg)?;
+        let ps = self.materialise(arv, at, ar);
+        let Some(ps_l) = ps.local() else {
+            return err(self.file, span, "`Promise.any` needs its array in a local");
+        };
+
+        let won = self.into_temp(
+            self.rt_call_args("ts_promise_any_wait", vec![ps.clone()]),
+            Ty::Num,
+            Repr::Int,
+        );
+        self.used_rt.insert("ts_promise_any_wait");
+        let fulfilled = self.into_temp(
+            RValue::Binary(BinOp::Ge, won.clone(), Operand::Const(Const::Int(0))),
+            Ty::Bool,
+            Repr::Int,
+        );
+
+        // One local for the answer, so the two paths join without a phi.
+        let out = self.body.new_local(ty.clone(), Repr::F64, Some("any".into()));
+        let ok_b = self.fresh();
+        let none_b = self.fresh();
+        let done_b = self.fresh();
+        self.terminate(Term::If { cond: fulfilled, then: ok_b, else_: none_b });
+
+        // Something fulfilled: hand its value over, with the reference the
+        // runtime already took.
+        self.start(ok_b);
+        let winner = self.into_temp(
+            RValue::Load(Place::Index { base: ps_l, index: Box::new(won.clone()) }),
+            Ty::Promise(Box::new(value.clone())),
+            Repr::F64,
+        );
+        let bits = self.into_temp(
+            self.rt_call_args("ts_promise_take_value", vec![winner.clone()]),
+            Ty::Num,
+            Repr::Int,
+        );
+        self.used_rt.insert("ts_promise_take_value");
+        // The bits come back with a reference already taken, so they are
+        // handed straight over rather than read out and packed again. Reading
+        // them out would need converting back, and that conversion is where a
+        // value stops carrying its liveness.
+        let rv = self.rt_call(
+            "ts_promise_resolved_owned",
+            vec![bits.clone(), Operand::Const(Const::ElemOps(value.clone()))],
+            ty.clone(),
+            Repr::F64,
+        );
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(done_b));
+
+        // Every one rejected: collect the reasons and reject with an
+        // `AggregateError` over them, which is what node does.
+        self.start(none_b);
+        let errs_ty = Ty::Array(Box::new(Ty::Class("Error".into())));
+        let n = self.into_temp(RValue::Len(ps.clone()), Ty::Num, Repr::Int);
+        let errs_rv = self.rt_call(
+            "ts_array_new",
+            vec![
+                Operand::Const(Const::Int(8)),
+                n.clone(),
+                Operand::Const(Const::ElemOps(Ty::Class("Error".into()))),
+            ],
+            errs_ty.clone(),
+            Repr::F64,
+        );
+        let errs = self.materialise(errs_rv, errs_ty.clone(), Repr::F64);
+        let Some(errs_l) = errs.local() else {
+            return err(self.file, span, "the reasons array needs a local");
+        };
+        let i = self.body.new_local(Ty::Num, Repr::Int, Some("i".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(i),
+            RValue::Use(Operand::Const(Const::Int(0))),
+        ));
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let built = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), n.clone()),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: built });
+
+        self.start(body_b);
+        let p = self.into_temp(
+            RValue::Load(Place::Index {
+                base: ps_l,
+                index: Box::new(Operand::Copy(Place::Local(i))),
+            }),
+            Ty::Promise(Box::new(value.clone())),
+            Repr::F64,
+        );
+        let reason = self.into_temp(
+            self.rt_call_args("ts_promise_take_error", vec![p.clone()]),
+            Ty::Class("Error".into()),
+            Repr::F64,
+        );
+        self.used_rt.insert("ts_promise_take_error");
+        self.emit(StmtKind::Assign(
+            Place::Index {
+                base: errs_l,
+                index: Box::new(Operand::Copy(Place::Local(i))),
+            },
+            RValue::Use(reason),
+        ));
+        self.emit(StmtKind::Assign(
+            Place::Local(i),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(i)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+
+        // The `AggregateError` itself: allocated zeroed and filled in, rather
+        // than through a constructor. A hand-written constructor for a
+        // synthesised class is what made `class MyError extends Error` a
+        // segfault, and there is no reason to have a second one.
+        self.start(built);
+        let agg_ty = Ty::Class("AggregateError".into());
+        let agg = self.into_temp(
+            RValue::New {
+                class: "AggregateError".into(),
+                args: Vec::new(),
+                on_stack: false,
+                ctor: false,
+            },
+            agg_ty.clone(),
+            Repr::F64,
+        );
+        let Some(agg_l) = agg.local() else {
+            return err(self.file, span, "the aggregate error needs a local");
+        };
+        let msg = self.intern("All promises were rejected");
+        let info = self.a.classes["AggregateError"].clone();
+        let (mi, _) = info.field("message").expect("an inherited message field");
+        let (ei, _) = info.field("errors").expect("an errors field");
+        self.emit(StmtKind::Assign(
+            Place::Field {
+                base: agg_l,
+                index: mi as u32,
+                owner: FieldOwner::Class("AggregateError".into()),
+            },
+            RValue::Use(Operand::Const(Const::Str(msg))),
+        ));
+        self.emit(StmtKind::Assign(
+            Place::Field {
+                base: agg_l,
+                index: ei as u32,
+                owner: FieldOwner::Class("AggregateError".into()),
+            },
+            RValue::Use(errs),
+        ));
+        let rv = self.rt_call(
+            "ts_promise_rejected",
+            vec![agg.clone(), Operand::Const(Const::ElemOps(agg_ty))],
+            ty.clone(),
+            Repr::F64,
+        );
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(done_b));
+
+        self.start(done_b);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty.clone(), repr))
+    }
+
+    fn all_settled(
+        &mut self,
+        arg: &'a Expression<'a>,
+        ty: &Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Ty::Promise(inner) = ty.inner() else {
+            return err(self.file, span, "`Promise.allSettled` answers with a promise");
+        };
+        let Ty::Array(elem) = inner.inner().clone() else {
+            return err(self.file, span, "`Promise.allSettled` answers with an array");
+        };
+        let elem = *elem;
+        let Ty::Union(u) = elem.inner().clone() else {
+            return err(self.file, span, "`Promise.allSettled` answers with a union");
+        };
+        let info = self.a.unions[u as usize].clone();
+        let (ok_shape, bad_shape) = (
+            info.member_of("fulfilled").expect("a fulfilled member"),
+            info.member_of("rejected").expect("a rejected member"),
+        );
+        let field = |me: &Self, shape: u32, name: &str| -> (u32, Ty, Repr) {
+            let sh = &me.a.shapes[shape as usize];
+            let (i, f) = sh.field(name).expect("a member field");
+            (i as u32, f.ty.clone(), f.repr)
+        };
+        let (ok_status_i, _, _) = field(self, ok_shape, "status");
+        let (ok_value_i, ok_value_ty, ok_value_r) = field(self, ok_shape, "value");
+        let (bad_status_i, _, _) = field(self, bad_shape, "status");
+        let (bad_reason_i, bad_reason_ty, bad_reason_r) = field(self, bad_shape, "reason");
+        let ok_lit = self.intern("fulfilled");
+        let bad_lit = self.intern("rejected");
+
+        let (arv, at, ar) = self.expr(arg)?;
+        let ps = self.materialise(arv, at, ar);
+        let Some(ps_l) = ps.local() else {
+            return err(self.file, span, "`Promise.allSettled` needs its array in a local");
+        };
+
+        // The output is as long as the input and its payload starts zeroed, so
+        // the store into each slot releases nothing.
+        let n = self.into_temp(RValue::Len(ps.clone()), Ty::Num, Repr::Int);
+        let arr_ty = Ty::Array(Box::new(elem.clone()));
+        // `ts_array_new` takes the element size first, not a capacity. Every
+        // element here is a pointer to a member layout, so eight bytes.
+        let out_rv = self.rt_call(
+            "ts_array_new",
+            vec![
+                Operand::Const(Const::Int(8)),
+                n.clone(),
+                Operand::Const(Const::ElemOps(elem.clone())),
+            ],
+            arr_ty.clone(),
+            Repr::F64,
+        );
+        let out = self.materialise(out_rv, arr_ty.clone(), Repr::F64);
+        let Some(out_l) = out.local() else {
+            return err(self.file, span, "the result array needs a local");
+        };
+
+        let i = self.body.new_local(Ty::Num, Repr::Int, Some("i".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(i),
+            RValue::Use(Operand::Const(Const::Int(0))),
+        ));
+        // One local for the object either arm builds, so the two paths join
+        // without needing a phi the MIR does not have.
+        let obj = self.body.new_local(elem.clone(), Repr::F64, Some("settled".into()));
+
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let ok_b = self.fresh();
+        let bad_b = self.fresh();
+        let store_b = self.fresh();
+        let end = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let more_o = self.into_temp(
+            RValue::Binary(
+                BinOp::Lt,
+                Operand::Copy(Place::Local(i)),
+                n.clone(),
+            ),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more_o, then: body_b, else_: end });
+
+        self.start(body_b);
+        let p = self.into_temp(
+            RValue::Load(Place::Index {
+                base: ps_l,
+                index: Box::new(Operand::Copy(Place::Local(i))),
+            }),
+            Ty::Promise(Box::new(ok_value_ty.clone())),
+            Repr::F64,
+        );
+        let state = self.into_temp(
+            self.rt_call_args("ts_promise_await_settled", vec![p.clone()]),
+            Ty::Num,
+            Repr::Int,
+        );
+        self.used_rt.insert("ts_promise_await_settled");
+        let settled_o = self.into_temp(
+            RValue::Binary(
+                BinOp::Eq,
+                state.clone(),
+                Operand::Const(Const::Int(1)),
+            ),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: settled_o, then: ok_b, else_: bad_b });
+
+        // Fulfilled: the value arrives as raw bits with a reference already
+        // taken, exactly as an `await` of the same promise would hand it over.
+        self.start(ok_b);
+        let bits = self.into_temp(
+            self.rt_call_args("ts_promise_take_value", vec![p.clone()]),
+            Ty::Num,
+            Repr::Int,
+        );
+        self.used_rt.insert("ts_promise_take_value");
+        let raw = self.into_temp(
+            RValue::FromBits(bits.clone(), ok_value_ty.clone()),
+            ok_value_ty.clone(),
+            Repr::F64,
+        );
+        let (vrv, _, _) = self.convert(
+            RValue::Use(raw.clone()),
+            ok_value_ty.clone(),
+            Repr::F64,
+            &ok_value_ty,
+            ok_value_r,
+        );
+        let v = self.materialise(vrv, ok_value_ty.clone(), ok_value_r);
+        let mut ok_fields: Vec<(u32, Operand)> =
+            vec![(ok_status_i, Operand::Const(Const::Str(ok_lit))), (ok_value_i, v)];
+        ok_fields.sort_by_key(|(i, _)| *i);
+        let built = RValue::Object {
+            shape: ok_shape,
+            fields: ok_fields.into_iter().map(|(_, o)| o).collect(),
+        };
+        let made = self.into_temp(built, Ty::Shape(ok_shape), Repr::F64);
+        self.emit(StmtKind::Assign(
+            Place::Local(obj),
+            RValue::Use(made.clone()),
+        ));
+        self.terminate(Term::Goto(store_b));
+
+        // Rejected: the error likewise, and it is an object rather than a
+        // throw, which is what separates this from `Promise.all`.
+        self.start(bad_b);
+        let e = self.into_temp(
+            self.rt_call_args("ts_promise_take_error", vec![p.clone()]),
+            bad_reason_ty.clone(),
+            bad_reason_r,
+        );
+        self.used_rt.insert("ts_promise_take_error");
+        let mut bad_fields: Vec<(u32, Operand)> = vec![
+            (bad_status_i, Operand::Const(Const::Str(bad_lit))),
+            (bad_reason_i, e.clone()),
+        ];
+        bad_fields.sort_by_key(|(i, _)| *i);
+        let built = RValue::Object {
+            shape: bad_shape,
+            fields: bad_fields.into_iter().map(|(_, o)| o).collect(),
+        };
+        let made = self.into_temp(built, Ty::Shape(bad_shape), Repr::F64);
+        self.emit(StmtKind::Assign(
+            Place::Local(obj),
+            RValue::Use(made.clone()),
+        ));
+        self.terminate(Term::Goto(store_b));
+
+        self.start(store_b);
+        self.emit(StmtKind::Assign(
+            Place::Index {
+                base: out_l,
+                index: Box::new(Operand::Copy(Place::Local(i))),
+            },
+            RValue::Use(Operand::Copy(Place::Local(obj))),
+        ));
+        self.emit(StmtKind::Assign(
+            Place::Local(i),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(i)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+
+        self.start(end);
+        // The array goes over as a pointer rather than as bits. Converting it
+        // first would make the conversion its last read, so the release pass
+        // would put the release there, before the promise had taken its own
+        // reference. Passing it to the call means it dies at the call, which
+        // is a place the pass already knows to release after.
+        let rv = self.rt_call(
+            "ts_promise_resolved_obj",
+            vec![out.clone(), Operand::Const(Const::ElemOps(arr_ty))],
+            ty.clone(),
+            repr,
+        );
+        Ok((rv, ty.clone(), repr))
+    }
+
     fn runtime_array(&self, elem: &Ty, what: &str, span: Span) -> R<()> {
         if elem.is_num() && self.a.elem_repr(elem) == Repr::Int {
             return err(
@@ -2189,11 +3320,57 @@ impl<'a> Builder<'a> {
 
     /// Force an rvalue into an operand, introducing a temporary when it is not
     /// already one.
+    /// Awaiting a promise, wherever the `await` came from.
+    ///
+    /// A terminator, because `coro.rs` splits the body here: the half after it
+    /// becomes a resume target. Awaiting a rejected promise throws, so it
+    /// carries an unwind edge like any other call that can. The promise
+    /// carries its value as raw bits.
+    fn await_value(&mut self, p: Operand, ty: Ty, repr: Repr) -> R<(RValue, Ty, Repr)> {
+        let dest = self.temp(Ty::Num, Repr::Int);
+        let next = self.fresh();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Await {
+            promise: p,
+            dest: Some(Place::Local(dest)),
+            ret: next,
+            unwind,
+        });
+        self.start(next);
+        let bits = Operand::Copy(Place::Local(dest));
+        self.used_rt.insert("ts_await");
+        // `await Promise.reject(e)` has no value type: it throws. There is
+        // nothing to unpack and no slot to unpack it into.
+        if matches!(ty, Ty::Void | Ty::Never) {
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, repr));
+        }
+        let v = self.into_temp(RValue::FromBits(bits, ty.clone()), ty.clone(), Repr::F64);
+        Ok(self.convert(RValue::Use(v), ty.clone(), Repr::F64, &ty, repr))
+    }
+
     fn materialise(&mut self, rv: RValue, ty: Ty, repr: Repr) -> Operand {
         match rv {
             RValue::Use(o) => o,
             other => self.into_temp(other, ty, repr),
         }
+    }
+
+    /// An operand for a position that takes ownership of what it is given: a
+    /// `return`, or a `throw`.
+    ///
+    /// A read through a cell borrows, because the cell goes on holding what it
+    /// holds. Handing that straight to a caller gives away a reference nobody
+    /// gave up, and the caller releases it: the next read of the captured
+    /// variable is then a read of freed memory. Every other kind of place read
+    /// already arrives through a temporary, where the ordinary rules take a
+    /// reference for it; this makes the cell read do the same.
+    fn owned(&mut self, rv: RValue, ty: Ty, repr: Repr) -> Operand {
+        if let RValue::Use(o) = &rv {
+            if matches!(o.place(), Some(Place::Cell(_))) {
+                return self.into_temp(RValue::Load(o.place().expect("just matched").clone()), ty, repr);
+            }
+        }
+        self.materialise(rv, ty, repr)
     }
 
     fn ident(&mut self, id: &'a IdentifierReference<'a>) -> R<(RValue, Ty, Repr)> {
@@ -2830,21 +4007,37 @@ impl<'a> Builder<'a> {
     fn rt_call(&mut self, name: &'static str, args: Vec<Operand>, ty: Ty, repr: Repr) -> RValue {
         self.used_rt.insert(name);
         let unwinds = crate::rt::find(name).is_some_and(|r| r.unwinds());
-        if !unwinds || self.unwind_target().is_none() {
+        if !unwinds {
             return RValue::Call { func: Callee::Runtime(name), args };
         }
-        let dest = self.temp(ty.clone(), repr);
         let next = self.fresh();
         let unwind = self.unwind_target();
+        let dest = self.call_dest(&ty, repr);
         self.terminate(Term::Call {
             func: Callee::Runtime(name),
             args,
-            dest: Some(Place::Local(dest)),
+            dest: dest.clone(),
             ret: next,
             unwind,
         });
         self.start(next);
-        RValue::Use(Operand::Copy(Place::Local(dest)))
+        self.call_result(dest)
+    }
+
+    /// Where a call that ends its block puts its result, which is nowhere when
+    /// it returns nothing. A void local has no slot to load back out of.
+    fn call_dest(&mut self, ty: &Ty, repr: Repr) -> Option<Place> {
+        if matches!(ty, Ty::Void | Ty::Never) {
+            return None;
+        }
+        Some(Place::Local(self.temp(ty.clone(), repr)))
+    }
+
+    fn call_result(&self, dest: Option<Place>) -> RValue {
+        match dest {
+            Some(p) => RValue::Use(Operand::Copy(p)),
+            None => RValue::Use(Operand::Const(Const::Undef)),
+        }
     }
 
     /// A call through a closure value, which like a direct call can throw.
@@ -2852,17 +4045,17 @@ impl<'a> Builder<'a> {
         match self.unwind_target() {
             None => RValue::Call { func: f, args },
             Some(unwind) => {
-                let dest = self.temp(ty.clone(), repr);
                 let next = self.fresh();
+                let dest = self.call_dest(&ty, repr);
                 self.terminate(Term::Call {
                     func: f,
                     args,
-                    dest: Some(Place::Local(dest)),
+                    dest: dest.clone(),
                     ret: next,
                     unwind: Some(unwind),
                 });
                 self.start(next);
-                RValue::Use(Operand::Copy(Place::Local(dest)))
+                self.call_result(dest)
             }
         }
     }
@@ -2900,17 +4093,17 @@ impl<'a> Builder<'a> {
         match self.unwind_target() {
             None => RValue::Call { func, args },
             Some(unwind) => {
-                let dest = self.temp(ty.clone(), repr);
                 let next = self.fresh();
+                let dest = self.call_dest(&ty, repr);
                 self.terminate(Term::Call {
                     func,
                     args,
-                    dest: Some(Place::Local(dest)),
+                    dest: dest.clone(),
                     ret: next,
                     unwind: Some(unwind),
                 });
                 self.start(next);
-                RValue::Use(Operand::Copy(Place::Local(dest)))
+                self.call_result(dest)
             }
         }
     }
@@ -3130,6 +4323,71 @@ impl<'a> Builder<'a> {
                                     }
                                     self.rt_call("ts_promise_all", vec![arr], ty.clone(), repr)
                                 }
+                                "withResolvers" => {
+                                    // The promise and the two closures over
+                                    // it, packed into the object the caller
+                                    // destructures. Nothing here is new: this
+                                    // is `new Promise`'s pieces without the
+                                    // executor to hand them to.
+                                    let Ty::Shape(shape) = ty.inner().clone() else {
+                                        return err(
+                                            self.file,
+                                            m.span,
+                                            "`Promise.withResolvers` answers with an object",
+                                        );
+                                    };
+                                    let sh = self.a.shapes[shape as usize].clone();
+                                    let (_, pf) =
+                                        sh.field("promise").expect("a promise field");
+                                    let pty = pf.ty.clone();
+                                    let inner = match pty.inner() {
+                                        Ty::Promise(t) => (**t).clone(),
+                                        _ => Ty::Void,
+                                    };
+                                    let prv = self.rt_call(
+                                        "ts_promise_new_of",
+                                        vec![Operand::Const(Const::ElemOps(inner.clone()))],
+                                        pty.clone(),
+                                        Repr::F64,
+                                    );
+                                    let p = self.materialise(prv, pty.clone(), Repr::F64);
+                                    let resolve = self.resolve_closure(&p, &inner);
+                                    let reject = self.reject_closure(&p);
+                                    let mut fields: Vec<(usize, Operand)> = vec![
+                                        (sh.field("promise").expect("promise").0, p),
+                                        (sh.field("reject").expect("reject").0, reject),
+                                        (sh.field("resolve").expect("resolve").0, resolve),
+                                    ];
+                                    fields.sort_by_key(|(i, _)| *i);
+                                    RValue::Object {
+                                        shape,
+                                        fields: fields.into_iter().map(|(_, o)| o).collect(),
+                                    }
+                                }
+                                "any" => {
+                                    let Some(e) =
+                                        c.arguments.first().and_then(|a| a.as_expression())
+                                    else {
+                                        return err(
+                                            self.file,
+                                            m.span,
+                                            "`Promise.any` takes an array",
+                                        );
+                                    };
+                                    return self.promise_any(e, &ty, repr, m.span);
+                                }
+                                "allSettled" => {
+                                    let Some(e) =
+                                        c.arguments.first().and_then(|a| a.as_expression())
+                                    else {
+                                        return err(
+                                            self.file,
+                                            m.span,
+                                            "`Promise.allSettled` takes an array",
+                                        );
+                                    };
+                                    return self.all_settled(e, &ty, repr, m.span);
+                                }
                                 "resolve" => {
                                     let v = match c.arguments.first().and_then(|a| a.as_expression())
                                     {
@@ -3145,9 +4403,47 @@ impl<'a> Builder<'a> {
                                         }
                                         None => Operand::Const(Const::Int(0)),
                                     };
+                                    let held = match ty.inner() {
+                                        Ty::Promise(t) => (**t).clone(),
+                                        _ => Ty::Void,
+                                    };
                                     self.rt_call(
                                         "ts_promise_resolved",
-                                        vec![v],
+                                        vec![v, Operand::Const(Const::ElemOps(held))],
+                                        ty.clone(),
+                                        repr,
+                                    )
+                                }
+                                "reject" => {
+                                    let Some(e) =
+                                        c.arguments.first().and_then(|a| a.as_expression())
+                                    else {
+                                        return err(self.file, m.span, "`Promise.reject` takes a value");
+                                    };
+                                    let (rv, t, r) = self.expr(e)?;
+                                    let o = self.materialise(rv, t.clone(), r);
+                                    self.rt_call(
+                                        "ts_promise_rejected",
+                                        vec![o, Operand::Const(Const::ElemOps(t))],
+                                        ty.clone(),
+                                        repr,
+                                    )
+                                }
+                                "race" => {
+                                    let Some(e) =
+                                        c.arguments.first().and_then(|a| a.as_expression())
+                                    else {
+                                        return err(self.file, m.span, "`Promise.race` takes an array");
+                                    };
+                                    let (arv, at, ar) = self.expr(e)?;
+                                    let arr = self.materialise(arv, at, ar);
+                                    let held = match ty.inner() {
+                                        Ty::Promise(t) => (**t).clone(),
+                                        _ => Ty::Void,
+                                    };
+                                    self.rt_call(
+                                        "ts_promise_race",
+                                        vec![arr, Operand::Const(Const::ElemOps(held))],
                                         ty.clone(),
                                         repr,
                                     )
@@ -3179,6 +4475,9 @@ impl<'a> Builder<'a> {
 
         if let Expression::Identifier(id) = &c.callee {
             let sym = self.sym_of_ref(id);
+            if sym.is_none() && id.name.as_str() == "taskGroup" {
+                return self.task_group(c, ty, repr);
+            }
             if sym.is_none() {
                 if let Some(v) = self.global_fn(id.name.as_str(), c, ty.clone(), repr)? {
                     return Ok(v);
@@ -3198,7 +4497,16 @@ impl<'a> Builder<'a> {
                     let Ty::Fn(f) = self.body.ty_of(l).inner().clone() else { unreachable!() };
                     let args =
                         self.args_as(c, &f.params, &vec![Repr::F64; f.params.len()])?;
-                    let callee = Callee::Closure(Operand::Copy(Place::Local(l)));
+                    // A captured local lives in a cell, and the closure is
+                    // what the cell holds rather than the cell itself.
+                    // Calling the cell read its one word as the code pointer
+                    // and jumped into the environment.
+                    let place = if self.body.locals[l as usize].boxed {
+                        Place::Cell(l)
+                    } else {
+                        Place::Local(l)
+                    };
+                    let callee = Callee::Closure(Operand::Copy(place));
                     let rv = self.indirect_call(callee, args, f.ret.clone(), Repr::F64);
                     return Ok((rv, f.ret.clone(), Repr::F64));
                 }
@@ -3240,6 +4548,156 @@ impl<'a> Builder<'a> {
         let rv = self.user_call(format!("ts.{base}.ctor"), args, Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
         Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+    }
+
+    /// `taskGroup<T>(async (group) => { ... })`.
+    ///
+    /// A scope that owns the tasks started inside it. Built as a coroutine of
+    /// its own rather than lowered in place, because leaving the scope has to
+    /// wait and there is nowhere in the caller to wait: the caller has an
+    /// `await` in front of this and expects a promise back.
+    ///
+    /// The body is hand-built the way `then`'s is, and everything after that is
+    /// the ordinary pipeline.
+    fn task_group(&mut self, c: &'a CallExpression<'a>, ty: Ty, repr: Repr) -> R<(RValue, Ty, Repr)> {
+        let Ty::Promise(results) = ty.inner().clone() else {
+            return err(self.file, c.span, "`taskGroup` answers with a promise");
+        };
+        let results = *results;
+        let Ty::Array(elem) = results.inner().clone() else {
+            return err(self.file, c.span, "`taskGroup` answers with an array of results");
+        };
+        let cb_ty = Ty::Fn(Box::new(crate::ty::FnTy {
+            params: vec![Ty::Group(elem.clone())],
+            ret: Ty::Promise(Box::new(results.clone())),
+        }));
+        let Some(cb_e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+            return err(self.file, c.span, "`taskGroup` needs a body");
+        };
+        let (crv, ct, cr) = self.expr(cb_e)?;
+        let callback = self.materialise(crv, ct, cr);
+
+        let frame_idx = self.frames.len() as u32;
+        self.frames.push(vec![FrameSlot { ll: "ptr", ty: cb_ty.clone(), cell: false }]);
+        let name = format!("ts.taskgroup.{frame_idx}");
+
+        let saved = self.swap_out();
+        let built = self.task_group_body(&name, frame_idx, &cb_ty, &elem, &results);
+        self.swap_in(saved);
+        self.extra.push(built?);
+
+        let fr = self.into_temp(
+            RValue::Call {
+                func: Callee::Runtime("ts_alloc"),
+                args: vec![Operand::Const(Const::FrameSize(frame_idx))],
+            },
+            Ty::Undef,
+            Repr::F64,
+        );
+        self.used_rt.insert("ts_alloc");
+        let Some(fr_l) = fr.local() else {
+            return err(self.file, c.span, "the task group frame needs a local");
+        };
+        self.emit(StmtKind::Assign(
+            Place::Field { base: fr_l, index: 0, owner: FieldOwner::Frame(frame_idx) },
+            RValue::Use(callback),
+        ));
+        self.used_rt.insert("ts_spawn");
+        let call = self.rt_call(
+            "ts_spawn",
+            vec![
+                Operand::Const(Const::FnRef(format!("{name}.body"))),
+                fr,
+                Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame_idx}"))),
+                Operand::Const(Const::ElemOps(results)),
+            ],
+            ty.clone(),
+            Repr::F64,
+        );
+        Ok((call, ty, repr))
+    }
+
+    /// Make the group, run the body, wait for what it started.
+    ///
+    /// The group is a local, so it is live across the `await` and `coro::split`
+    /// spills it into the frame like anything else. That is what makes the
+    /// frame's release the thing that cancels an abandoned group: a task that
+    /// is never resumed still releases what it was holding.
+    fn task_group_body(
+        &mut self,
+        name: &str,
+        frame: u32,
+        cb_ty: &Ty,
+        elem: &Ty,
+        results: &Ty,
+    ) -> R<Body> {
+        self.body = Body::new(format!("{name}.body"), (results.clone(), Repr::F64));
+        self.body.is_async = true;
+        self.body.coroutine = Some(Coroutine { frame, param_lls: vec!["ptr"], state_slot: None });
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+        self.cleanups.clear();
+
+        let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
+        self.body.params.push(fr);
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+
+        let cb = self.body.new_local(cb_ty.clone(), Repr::F64, Some("body".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(cb),
+            RValue::Load(Place::Field { base: fr, index: 0, owner: FieldOwner::Frame(frame) }),
+        ));
+
+        let gty = Ty::Group(Box::new(elem.clone()));
+        let gnew = self.rt_call(
+            "ts_group_new",
+            vec![Operand::Const(Const::ElemOps(elem.clone()))],
+            gty.clone(),
+            Repr::F64,
+        );
+        let g = self.body.new_local(gty.clone(), Repr::F64, Some("group".into()));
+        self.emit(StmtKind::Assign(Place::Local(g), gnew));
+
+        // Where an exception leaving the body goes: cancel what the group
+        // started, wait for it, and carry on outwards with the exception that
+        // got here rather than whatever a cancelled child threw.
+        let pad = self.body.new_block();
+        self.body.blocks[pad as usize].catches = true;
+        self.unwind.push(pad);
+
+        let pty = Ty::Promise(Box::new(results.clone()));
+        let ran = self.indirect_call(
+            Callee::Closure(Operand::Copy(Place::Local(cb))),
+            vec![Operand::Copy(Place::Local(g))],
+            pty.clone(),
+            Repr::F64,
+        );
+        let p = self.materialise(ran, pty, Repr::F64);
+        let pr = self.elem_r(results);
+        let (rv, rt, rr) = self.await_value(p, results.clone(), pr)?;
+        let answer = self.materialise(rv, rt, rr);
+        // Leaving the scope waits, and raises the first child that failed.
+        let join = self.rt_call("ts_group_join", vec![Operand::Copy(Place::Local(g))], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(join));
+        self.unwind.pop();
+        self.terminate(Term::Return(Some(answer)));
+
+        self.start(pad);
+        let err_ty = Ty::Class("Error".into());
+        let exc = self.rt_call("ts_current_exc", vec![], err_ty.clone(), Repr::F64);
+        let e = self.into_temp(exc, err_ty.clone(), Repr::F64);
+        let abandon =
+            self.rt_call("ts_group_abandon", vec![Operand::Copy(Place::Local(g))], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(abandon));
+        let unwind = self.unwind_target();
+        self.terminate(Term::Throw { value: e, unwind });
+
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
 
     /// The conversion functions that are not attached to anything: String(x),
@@ -3423,7 +4881,14 @@ impl<'a> Builder<'a> {
             }
             args.push(Operand::Const(Const::Int(given as i64)));
         }
-        let ret = if sig.is_async { Ty::Promise(Box::new(sig.ret.clone())) } else { ty };
+        // An async generator is the exception: what the call answers with is
+        // the state machine, not a promise of the body's return type, and the
+        // analysis already recorded that.
+        let ret = if sig.is_async && !sig.is_generator {
+            Ty::Promise(Box::new(sig.ret.clone()))
+        } else {
+            ty
+        };
         let rv = self.user_call(sig.ll_name.clone(), args, ret.clone(), repr);
         Ok((rv, ret, repr))
     }
@@ -5500,7 +6965,7 @@ impl<'a> Builder<'a> {
         ) -> bool {
             match s {
                 Statement::ReturnStatement(r) => {
-                    r.argument.as_ref().map(|e| pure_expr(e)).unwrap_or(true)
+                    r.argument.as_ref().map(pure_expr).unwrap_or(true)
                 }
                 Statement::IfStatement(i) => {
                     pure_expr(&i.test)
@@ -5573,7 +7038,7 @@ impl<'a> Builder<'a> {
                 Expression::TSNonNullExpression(a) => pure_expr(&a.expression),
                 Expression::CallExpression(c) => {
                     self.pure_call(c) && c.arguments.iter().all(|a| {
-                        a.as_expression().map(|x| pure_expr(x)).unwrap_or(false)
+                        a.as_expression().map(&pure_expr).unwrap_or(false)
                     })
                 }
                 _ => false,
@@ -5650,6 +7115,102 @@ impl<'a> Builder<'a> {
                 let e = (**elem).clone();
                 return self.iter_next(recv, e, ty, m_span);
             }
+            Ty::Gen(elem) => {
+                if prop != "next" {
+                    return err(self.file, m_span, format!("`{base}` has no method `{prop}`"));
+                }
+                let e = (**elem).clone();
+                return self.gen_next(recv, e, ty, m_span);
+            }
+            Ty::Group(elem) => {
+                let e = (**elem).clone();
+                match prop.as_str() {
+                    "spawn" => {
+                        let want = Ty::Fn(Box::new(crate::ty::FnTy {
+                            params: vec![],
+                            ret: Ty::Promise(Box::new(e.clone())),
+                        }));
+                        let args = self.args_as(c, std::slice::from_ref(&want), &[Repr::F64])?;
+                        let Some(f) = args.into_iter().next() else {
+                            return err(self.file, m_span, "`spawn` needs a function to run");
+                        };
+                        // Armed before the call and taken down by `ts_group_add`
+                        // either way: the task the closure starts is adopted by
+                        // the group rather than by whoever called `spawn`, so it
+                        // outlives the body that spawned it and is still
+                        // reachable when the group is joined.
+                        let arm = self.rt_call(
+                            "ts_group_spawning",
+                            vec![recv.clone()],
+                            Ty::Void,
+                            Repr::Int,
+                        );
+                        self.emit(StmtKind::Eval(arm));
+                        let pty = Ty::Promise(Box::new(e));
+                        let call = self.indirect_call(Callee::Closure(f), Vec::new(), pty.clone(), Repr::F64);
+                        let p = self.materialise(call, pty, Repr::F64);
+                        let rv = self.rt_call("ts_group_add", vec![recv, p], Ty::Void, Repr::Int);
+                        return Ok((rv, Ty::Void, Repr::Int));
+                    }
+                    "collect" => {
+                        let arr = Ty::Array(Box::new(e));
+                        let got = self.rt_call("ts_group_collect", vec![recv], arr.clone(), Repr::F64);
+                        let v = self.materialise(got, arr.clone(), Repr::F64);
+                        // The results are in hand and the signature says a
+                        // promise, so one is made around them. The promise
+                        // takes a reference of its own and the local dies here,
+                        // which is the ordinary shape rather than a hand-over.
+                        let pty = Ty::Promise(Box::new(arr.clone()));
+                        let rv = self.rt_call(
+                            "ts_promise_resolved_obj",
+                            vec![v, Operand::Const(Const::ElemOps(arr))],
+                            pty.clone(),
+                            Repr::F64,
+                        );
+                        return Ok((rv, pty, Repr::F64));
+                    }
+                    _ => {
+                        return err(self.file, m_span, format!("`{base}` has no method `{prop}`"))
+                    }
+                }
+            }
+            Ty::Controller | Ty::Signal => {
+                match prop.as_str() {
+                    "abort" => {
+                        let want = Ty::Class("Error".into());
+                        let args = self.args_as(c, std::slice::from_ref(&want), &[Repr::F64])?;
+                        let Some(reason) = args.into_iter().next() else {
+                            return err(self.file, m_span, "`abort` needs a reason");
+                        };
+                        let rv = self.rt_call(
+                            "ts_signal_abort",
+                            vec![recv, reason, Operand::Const(Const::ElemOps(want))],
+                            Ty::Void,
+                            Repr::Int,
+                        );
+                        return Ok((rv, Ty::Void, Repr::Int));
+                    }
+                    // Standard where it throws, and the point at which the
+                    // running task says this signal governs it. See the
+                    // runtime's cancellation section for why that is here
+                    // rather than at every `await` in a function that happens
+                    // to take a signal.
+                    "throwIfAborted" => {
+                        let rv = self.rt_call("ts_signal_check", vec![recv], Ty::Void, Repr::Int);
+                        return Ok((rv, Ty::Void, Repr::Int));
+                    }
+                    _ => {
+                        return err(self.file, m_span, format!("`{base}` has no method `{prop}`"))
+                    }
+                }
+            }
+            Ty::AsyncGen(elem) => {
+                if prop != "next" {
+                    return err(self.file, m_span, format!("`{base}` has no method `{prop}`"));
+                }
+                let e = (**elem).clone();
+                return self.agen_next(recv, e, ty, repr, m_span);
+            }
             Ty::Num => {
                 let args = self.args_as(c, &[Ty::Num], &[Repr::F64])?;
                 let rv = match prop.as_str() {
@@ -5674,7 +7235,24 @@ impl<'a> Builder<'a> {
                 };
                 return Ok((rv, ty, repr));
             }
+            Ty::Promise(v) if matches!(prop.as_str(), "then" | "catch" | "finally") => {
+                let value = (**v).clone();
+                let kind = match prop.as_str() {
+                    "then" => Reaction::Then,
+                    "catch" => Reaction::Catch,
+                    _ => Reaction::Finally,
+                };
+                let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                    return err(self.file, m_span, format!("`{prop}` takes a callback"));
+                };
+                return self.promise_reaction(recv, &value, e, &ty, repr, m_span, kind);
+            }
             Ty::Class(name) => {
+                // A field holding a function is reached through the property
+                // and called through the closure it holds, with no receiver.
+                if let Some(rv) = self.call_field(&recv, base.clone(), &prop, c, &ty, repr)? {
+                    return Ok((rv, ty, repr));
+                }
                 let Some(sig) = self.a.classes.get(name).and_then(|c| c.methods.get(&prop)).cloned()
                 else {
                     return err(self.file, m_span, format!("`{name}` has no method `{prop}`"));
@@ -5692,12 +7270,298 @@ impl<'a> Builder<'a> {
             }
             _ => {}
         }
+        if let Some(rv) = self.call_field(&recv, base.clone(), &prop, c, &ty, repr)? {
+            return Ok((rv, ty, repr));
+        }
         err(self.file, m_span, format!("calling `{prop}` on {base} is not supported yet in the MIR builder"))
+    }
+
+    /// Call a function held in a field, as `withResolvers().resolve(v)` does.
+    /// Answers `None` when the property is not a field of function type, which
+    /// leaves the caller to report whatever it was expecting instead.
+    fn call_field(
+        &mut self,
+        recv: &Operand,
+        base: Ty,
+        prop: &str,
+        c: &'a CallExpression<'a>,
+        ty: &Ty,
+        repr: Repr,
+    ) -> R<Option<RValue>> {
+        let (index, owner, fty) = match &base {
+            Ty::Shape(i) => {
+                let sh = &self.a.shapes[*i as usize];
+                match sh.field(prop) {
+                    Some((n, f)) if matches!(f.ty, Ty::Fn(_)) => {
+                        (n, FieldOwner::Shape(*i), f.ty.clone())
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            Ty::Class(name) => {
+                let Some(info) = self.a.classes.get(name) else { return Ok(None) };
+                match info.field(prop) {
+                    Some((n, f)) if matches!(f.ty, Ty::Fn(_)) => {
+                        (n, FieldOwner::Class(name.clone()), f.ty.clone())
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        let Some(l) = recv.local() else {
+            return err(self.file, c.span, "this call needs its receiver in a local");
+        };
+        let held = self.into_temp(
+            RValue::Load(Place::Field { base: l, index: index as u32, owner }),
+            fty.clone(),
+            Repr::F64,
+        );
+        let Ty::Fn(sig) = fty else { return Ok(None) };
+        let mut args = Vec::new();
+        for (arg, want) in c.arguments.iter().zip(&sig.params) {
+            let Some(e) = arg.as_expression() else {
+                return err(self.file, c.span, "spread into a field call is not supported");
+            };
+            // A closure's ABI passes every number as a double, so the
+            // argument is produced as one whatever the callee holds it as.
+            let (rv, t, r) = self.expr_as(e, want, Repr::F64)?;
+            args.push(self.materialise(rv, t, r));
+        }
+        Ok(Some(self.indirect_call(Callee::Closure(held), args, ty.clone(), repr)))
     }
 
     /// `it.next()` yields `{ done, value }`. The runtime hands back the slot
     /// the cursor sits on, or null once it has run out, so which of the two it
     /// is decides both fields.
+    /// One step of a generator, as the `{ value, done }` object JavaScript
+    /// hands back.
+    ///
+    /// Unlike an iterator, which walks a snapshot the runtime already built,
+    /// this runs the program's own code up to the next `yield`. The value
+    /// comes back as raw bits because one helper serves every yielded type.
+    fn gen_next(&mut self, recv: Operand, elem: Ty, ty: Ty, span: Span) -> R<(RValue, Ty, Repr)> {
+        let Ty::Shape(idx) = ty.inner().clone() else {
+            return err(self.file, span, "a generator result needs an object type");
+        };
+        let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
+            return err(self.file, span, "unknown object layout");
+        };
+        let call = self.rt_call("ts_gen_next", vec![recv.clone()], Ty::Bool, Repr::Int);
+        let got = self.into_temp(call, Ty::Bool, Repr::Int);
+        let done = self.into_temp(
+            RValue::Unary(UnOp::Not, got.clone()),
+            Ty::Bool,
+            Repr::Int,
+        );
+
+        let vty = elem.clone().opt();
+        let value = self.temp(vty.clone(), Repr::F64);
+        let some = self.fresh();
+        let fin = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond: got, then: some, else_: fin });
+
+        self.start(some);
+        let bits = self.into_temp(
+            self.rt_call_args("ts_gen_value", vec![recv]),
+            Ty::Num,
+            Repr::Int,
+        );
+        self.used_rt.insert("ts_gen_value");
+        let raw = self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64);
+        let (conv, _, _) = self.convert(RValue::Use(raw), elem, Repr::F64, &vty, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(value), conv));
+        self.terminate(Term::Goto(join));
+
+        self.start(fin);
+        self.emit(StmtKind::Assign(
+            Place::Local(value),
+            RValue::Use(Operand::Const(Const::Undef)),
+        ));
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        let fields: Vec<Operand> = shape
+            .fields
+            .iter()
+            .map(|f| {
+                if f.name == "done" {
+                    done.clone()
+                } else {
+                    Operand::Copy(Place::Local(value))
+                }
+            })
+            .collect();
+        Ok((RValue::Object { shape: idx, fields }, ty, Repr::F64))
+    }
+
+    /// `it.next()` on an async generator: `Promise<{ value, done }>`.
+    ///
+    /// The step itself is a promise, and the `{ value, done }` object cannot
+    /// be built until it settles, which may be several turns away. So this is
+    /// a reaction on the step promise, hand-built the way `then` is: there is
+    /// no source for it, and everything after it is the ordinary coroutine
+    /// pipeline.
+    fn agen_next(
+        &mut self,
+        recv: Operand,
+        elem: Ty,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Ty::Promise(result) = ty.inner().clone() else {
+            return err(self.file, span, "`next` on an async generator answers with a promise");
+        };
+        let result = *result;
+        let Ty::Shape(idx) = result.inner().clone() else {
+            return err(self.file, span, "an async generator result needs an object type");
+        };
+        let step_ty = Ty::Promise(Box::new(elem.clone()));
+        let step = self.rt_call("ts_agen_step", vec![recv], step_ty.clone(), Repr::F64);
+        let step = self.materialise(step, step_ty.clone(), Repr::F64);
+        self.used_rt.insert("ts_agen_step");
+
+        let frame_idx = self.frames.len() as u32;
+        self.frames.push(vec![FrameSlot { ll: "ptr", ty: step_ty.clone(), cell: false }]);
+        let name = format!("ts.agen.step.{frame_idx}");
+
+        let saved = self.swap_out();
+        let built = self.agen_next_body(&name, frame_idx, &step_ty, &elem, &result, idx);
+        self.swap_in(saved);
+        self.extra.push(built?);
+
+        let fr = self.into_temp(
+            RValue::Call {
+                func: Callee::Runtime("ts_alloc"),
+                args: vec![Operand::Const(Const::FrameSize(frame_idx))],
+            },
+            Ty::Undef,
+            Repr::F64,
+        );
+        self.used_rt.insert("ts_alloc");
+        let Some(fr_l) = fr.local() else {
+            return err(self.file, span, "the step frame needs a local");
+        };
+        self.emit(StmtKind::Assign(
+            Place::Field { base: fr_l, index: 0, owner: FieldOwner::Frame(frame_idx) },
+            RValue::Use(step),
+        ));
+        let src = self.into_temp(
+            RValue::Load(Place::Field { base: fr_l, index: 0, owner: FieldOwner::Frame(frame_idx) }),
+            step_ty,
+            Repr::F64,
+        );
+        self.used_rt.insert("ts_spawn_reaction");
+        let call = self.rt_call(
+            "ts_spawn_reaction",
+            vec![
+                Operand::Const(Const::FnRef(format!("{name}.body"))),
+                fr,
+                Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame_idx}"))),
+                Operand::Const(Const::ElemOps(result)),
+                src,
+            ],
+            ty.clone(),
+            Repr::F64,
+        );
+        Ok((call, ty.clone(), repr))
+    }
+
+    /// Await the step, then build what `next()` answers with.
+    fn agen_next_body(
+        &mut self,
+        name: &str,
+        frame: u32,
+        step_ty: &Ty,
+        elem: &Ty,
+        result: &Ty,
+        shape_idx: u32,
+    ) -> R<Body> {
+        let Some(shape) = self.a.shapes.get(shape_idx as usize).cloned() else {
+            return err(self.file, Span::default(), "unknown object layout");
+        };
+        self.body = Body::new(format!("{name}.body"), (result.clone(), Repr::F64));
+        self.body.is_async = true;
+        self.body.coroutine = Some(Coroutine { frame, param_lls: vec!["ptr"], state_slot: None });
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+        self.cleanups.clear();
+
+        let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
+        self.body.params.push(fr);
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+
+        let p = self.body.new_local(step_ty.clone(), Repr::F64, Some("step".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(p),
+            RValue::Load(Place::Field { base: fr, index: 0, owner: FieldOwner::Frame(frame) }),
+        ));
+
+        let bits = self.body.new_temp(Ty::Num, Repr::Int);
+        let after = self.fresh();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Await {
+            promise: Operand::Copy(Place::Local(p)),
+            dest: Some(Place::Local(bits)),
+            ret: after,
+            unwind,
+        });
+
+        self.start(after);
+        let done = self.into_temp(
+            self.rt_call_args("ts_agen_step_done", vec![Operand::Copy(Place::Local(p))]),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.used_rt.insert("ts_agen_step_done");
+        let vty = elem.clone().opt();
+        let value = self.temp(vty.clone(), Repr::F64);
+        let some = self.fresh();
+        let fin = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond: done.clone(), then: fin, else_: some });
+
+        self.start(some);
+        let raw = self.into_temp(
+            RValue::FromBits(Operand::Copy(Place::Local(bits)), elem.clone()),
+            elem.clone(),
+            Repr::F64,
+        );
+        let (conv, _, _) = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &vty, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(value), conv));
+        self.terminate(Term::Goto(join));
+
+        self.start(fin);
+        self.emit(StmtKind::Assign(
+            Place::Local(value),
+            RValue::Use(Operand::Const(Const::Undef)),
+        ));
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        let fields: Vec<Operand> = shape
+            .fields
+            .iter()
+            .map(|f| {
+                if f.name == "done" {
+                    done.clone()
+                } else {
+                    Operand::Copy(Place::Local(value))
+                }
+            })
+            .collect();
+        let obj = self.into_temp(RValue::Object { shape: shape_idx, fields }, result.clone(), Repr::F64);
+        self.terminate(Term::Return(Some(obj)));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
     fn iter_next(&mut self, recv: Operand, elem: Ty, ty: Ty, span: Span) -> R<(RValue, Ty, Repr)> {
         let Ty::Shape(idx) = ty.inner().clone() else {
             return err(self.file, span, "an iterator result needs an object type");
@@ -5993,6 +7857,25 @@ impl<'a> Builder<'a> {
         let repr = self.node_repr(node);
         let base = ot.inner().clone();
 
+        if matches!(base, Ty::Controller | Ty::Signal) {
+            match prop {
+                // One object, two types: reading `.signal` off a controller is
+                // the identity, and the only thing it changes is what the type
+                // checker will accept next.
+                "signal" => return Ok((RValue::Use(o), Ty::Signal, Repr::F64)),
+                "aborted" => {
+                    let rv = self.rt_call("ts_signal_aborted", vec![o], Ty::Bool, Repr::Int);
+                    return Ok(self.convert(rv, Ty::Bool, Repr::Int, &ty, repr));
+                }
+                "reason" => {
+                    let t = Ty::Class("Error".into()).opt();
+                    let rv = self.rt_call("ts_signal_reason", vec![o], t.clone(), Repr::F64);
+                    return Ok(self.convert(rv, t, Repr::F64, &ty, repr));
+                }
+                _ => return err(self.file, span, format!("`{base}` has no property `{prop}`")),
+            }
+        }
+
         if prop == "size" && matches!(base, Ty::Map(..) | Ty::Set(_)) {
             let rv = self.rt_call("ts_map_size", vec![o], Ty::Num, Repr::F64);
             return Ok(self.convert(rv, Ty::Num, Repr::F64, &ty, repr));
@@ -6020,6 +7903,30 @@ impl<'a> Builder<'a> {
                 }
             };
             return Ok(self.convert(rv, Ty::Num, Repr::Int, &ty, repr));
+        }
+
+        // Before it narrows, the only thing readable off a union is its
+        // discriminant, and that comes from the tag rather than from a field:
+        // the members are laid out separately, so the field has no shared
+        // offset. Interning the literals here is what puts them in the string
+        // table for the constant the emitter indexes.
+        if let Ty::Union(u) = &base {
+            let info = self.a.unions[*u as usize].clone();
+            if prop != info.tag {
+                return err(
+                    self.file,
+                    span,
+                    format!(
+                        "`{prop}` needs `{}` narrowed to one member first",
+                        info.tag
+                    ),
+                );
+            }
+            for (lit, _) in &info.members {
+                self.intern(lit);
+            }
+            let rv = RValue::UnionTag { value: o, union: *u };
+            return Ok(self.convert(rv, Ty::Str, Repr::F64, &ty, repr));
         }
 
         if let Ty::Shape(idx) = &base {
@@ -6283,6 +8190,11 @@ impl<'a> Builder<'a> {
                 )
             }
         };
+        if cname == "AbortController" {
+            let rv = self.rt_call_pure("ts_signal_new");
+            self.used_rt.insert("ts_signal_new");
+            return Ok((rv, Ty::Controller, Repr::F64));
+        }
         if cname == "Promise" {
             let node = n.node_id();
             let ty = self.node_ty(node);
@@ -6290,7 +8202,12 @@ impl<'a> Builder<'a> {
                 Ty::Promise(t) => (**t).clone(),
                 _ => Ty::Void,
             };
-            let rv = self.rt_call("ts_promise_new", vec![], ty.clone(), Repr::F64);
+            let rv = self.rt_call(
+                "ts_promise_new_of",
+                vec![Operand::Const(Const::ElemOps(inner.clone()))],
+                ty.clone(),
+                Repr::F64,
+            );
             let p = self.materialise(rv, ty.clone(), Repr::F64);
             // `resolve` is a closure whose environment is the promise itself,
             // and whose code is the runtime function that stores into it.
@@ -6307,7 +8224,7 @@ impl<'a> Builder<'a> {
                 ret: Ty::Void,
             }));
             let rv = self.rt_call(
-                "ts_closure_new",
+                "ts_promise_closure",
                 vec![Operand::Const(Const::Global(thunk)), p.clone()],
                 fnty.clone(),
                 Repr::F64,
@@ -6317,9 +8234,21 @@ impl<'a> Builder<'a> {
                 return err(self.file, n.span, "`new Promise` takes an executor");
             };
             let (erv, et, er) = self.expr(e)?;
+            // How many arguments the executor actually declares. A closure is
+            // called through a pointer with the arguments built at the site,
+            // so handing one more than it takes is undefined rather than
+            // ignored: an executor naming only `resolve` gets only `resolve`.
+            let wants_reject = match et.inner() {
+                Ty::Fn(f) => f.params.len() >= 2,
+                _ => false,
+            };
             let exec = self.materialise(erv, et, er);
+            let mut args = vec![resolve];
+            if wants_reject {
+                args.push(self.reject_closure(&p));
+            }
             let call =
-                self.indirect_call(Callee::Closure(exec), vec![resolve], Ty::Void, Repr::Int);
+                self.indirect_call(Callee::Closure(exec), args, Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(call));
             return Ok((RValue::Use(p), ty, Repr::F64));
         }
@@ -6386,7 +8315,33 @@ impl<'a> Builder<'a> {
         }
         let on_stack = self.a.stack_new.contains(&n.node_id());
         let ty = Ty::Class(cname.clone());
-        Ok((RValue::New { class: cname, args, on_stack }, ty, Repr::F64))
+        if info.ctor.is_none() {
+            return Ok((
+                RValue::New { class: cname, args, on_stack, ctor: true },
+                ty,
+                Repr::F64,
+            ));
+        }
+        // A constructor runs the program's own code, so it can throw, and a
+        // `new` inside a `try` has to be caught by it. That needs the call to
+        // be a terminator with an unwind edge, which it cannot be while it is
+        // buried inside the allocation. The object is allocated zeroed, so a
+        // pad reached part way through releases null fields.
+        let obj = self.into_temp(
+            RValue::New { class: cname.clone(), args: Vec::new(), on_stack, ctor: false },
+            ty.clone(),
+            Repr::F64,
+        );
+        let mut cargs = vec![obj.clone()];
+        cargs.extend(args);
+        let call = self.call_with(
+            Callee::Static(format!("ts.{cname}.ctor")),
+            cargs,
+            Ty::Void,
+            Repr::Int,
+        );
+        self.emit(StmtKind::Eval(call));
+        Ok((RValue::Use(obj), ty, Repr::F64))
     }
 
     /// An object literal takes the layout `infer.rs` assigned it. Two literals
@@ -6453,15 +8408,41 @@ impl<'a> Builder<'a> {
             env_values.push(o);
         }
 
+        // An `async` lambda is a coroutine like an `async function`: the body
+        // is a state machine over a heap frame and the name a caller reaches is
+        // a spawner that fills that frame in and hands back the promise. Its
+        // frame carries the environment in slot zero and the parameters after
+        // it, so the body reads all of them the same way.
+        let frame = lam.is_async.then(|| {
+            let f = self.frames.len() as u32;
+            let mut slots = vec![FrameSlot { ll: "ptr", ty: Ty::Undef, cell: false }];
+            for (i, t) in lam.params.iter().enumerate() {
+                let r = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
+                slots.push(FrameSlot { ll: t.ll_repr(r), ty: t.clone(), cell: false });
+            }
+            self.frames.push(slots);
+            f
+        });
+
         let saved = self.swap_out();
-        let built = self.build_lambda_body(&lam, env_shape, params, body);
+        let built = self.build_lambda_body(&lam, env_shape, params, body, frame);
         self.swap_in(saved);
         let lifted = built?;
         self.extra.push(lifted);
 
+        let ret = if let Some(frame) = frame {
+            let saved = self.swap_out();
+            let spawner = self.build_lambda_spawner(&lam, frame);
+            self.swap_in(saved);
+            self.extra.push(spawner?);
+            Ty::Promise(Box::new(lam.ret.clone()))
+        } else {
+            lam.ret.clone()
+        };
+
         let ty = Ty::Fn(Box::new(crate::ty::FnTy {
             params: lam.params.clone(),
-            ret: lam.ret.clone(),
+            ret,
         }));
         Ok((
             RValue::Closure {
@@ -6474,39 +8455,141 @@ impl<'a> Builder<'a> {
         ))
     }
 
+    /// The spawner half of an `async` lambda: the name a caller reaches.
+    ///
+    /// The same shape `spawner_for` builds for a named `async function`, with
+    /// the environment taking slot zero the way a method's receiver does.
+    fn build_lambda_spawner(&mut self, lam: &crate::infer::Lambda, frame: u32) -> R<Body> {
+        let out = Ty::Promise(Box::new(lam.ret.clone()));
+        self.body = Body::new(
+            lam.ll_name.trim_start_matches('@').to_string(),
+            (out.clone(), Repr::F64),
+        );
+        self.vars.clear();
+        let env = self.body.new_local(Ty::Undef, Repr::F64, Some("env".into()));
+        self.body.params.push(env);
+        let mut args = vec![env];
+        for (i, t) in lam.params.iter().enumerate() {
+            let r = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            let l = self.body.new_local(t.clone(), r, None);
+            self.body.params.push(l);
+            args.push(l);
+        }
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+
+        let fr = self.into_temp(
+            RValue::Call {
+                func: Callee::Runtime("ts_alloc"),
+                args: vec![Operand::Const(Const::FrameSize(frame))],
+            },
+            Ty::Undef,
+            Repr::F64,
+        );
+        self.used_rt.insert("ts_alloc");
+        let Some(frl) = fr.local() else {
+            return err(self.file, Span::default(), "the lambda frame needs a local");
+        };
+        for (i, &a) in args.iter().enumerate() {
+            self.emit(StmtKind::Assign(
+                Place::Field { base: frl, index: i as u32, owner: FieldOwner::Frame(frame) },
+                RValue::Use(Operand::Copy(Place::Local(a))),
+            ));
+        }
+        self.used_rt.insert("ts_spawn");
+        let call = self.rt_call(
+            "ts_spawn",
+            vec![
+                Operand::Const(Const::FnRef(format!(
+                    "{}.body",
+                    lam.ll_name.trim_start_matches('@')
+                ))),
+                fr,
+                Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame}"))),
+                Operand::Const(Const::ElemOps(lam.ret.clone())),
+            ],
+            out.clone(),
+            Repr::F64,
+        );
+        let promise = self.into_temp(call, out, Repr::F64);
+        self.terminate(Term::Return(Some(promise)));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
     fn build_lambda_body(
         &mut self,
         lam: &crate::infer::Lambda,
         env_shape: u32,
         params: &'a FormalParameters<'a>,
         body: LamBody<'a>,
+        frame: Option<u32>,
     ) -> R<Body> {
         let name = lam.ll_name.trim_start_matches('@').to_string();
-        self.body = Body::new(name, (lam.ret.clone(), lam.ret_repr));
-        self.body.env_shape = Some(env_shape);
+        let env;
+        match frame {
+            // A coroutine takes its frame and reads everything out of it.
+            Some(f) => {
+                let mut param_lls = vec!["ptr"];
+                for (i, t) in lam.params.iter().enumerate() {
+                    param_lls.push(t.ll_repr(lam.param_repr.get(i).copied().unwrap_or(Repr::F64)));
+                }
+                self.body = Body::new(format!("{name}.body"), (lam.ret.clone(), lam.ret_repr));
+                self.body.is_async = true;
+                self.body.coroutine = Some(Coroutine { frame: f, param_lls, state_slot: None });
+                self.body.env_shape = Some(env_shape);
+                let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
+                self.body.params.push(fr);
+                let entry = self.fresh();
+                self.reachable.clear();
+                self.start_entry(entry);
+                env = self.body.new_local(Ty::Undef, Repr::F64, Some("env".into()));
+                self.emit(StmtKind::Assign(
+                    Place::Local(env),
+                    RValue::Load(Place::Field { base: fr, index: 0, owner: FieldOwner::Frame(f) }),
+                ));
+                for (i, p) in params.items.iter().enumerate() {
+                    let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
+                    let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
+                    let read = RValue::Load(Place::Field {
+                        base: fr,
+                        index: (i + 1) as u32,
+                        owner: FieldOwner::Frame(f),
+                    });
+                    let v = self.into_temp(read, ty.clone(), repr);
+                    self.bind_pattern(&p.pattern, v, &ty, repr)?;
+                }
+            }
+            None => {
+                self.body = Body::new(name, (lam.ret.clone(), lam.ret_repr));
+                self.body.env_shape = Some(env_shape);
 
-        // The environment is an opaque pointer as far as the body is
-        // concerned; only the field reads know its layout.
-        let env = self.body.new_local(Ty::Undef, Repr::F64, Some("env".into()));
-        self.body.params.push(env);
+                // The environment is an opaque pointer as far as the body is
+                // concerned; only the field reads know its layout.
+                env = self.body.new_local(Ty::Undef, Repr::F64, Some("env".into()));
+                self.body.params.push(env);
 
-        for (i, p) in params.items.iter().enumerate() {
-            let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
-            let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            self.bind_param(&p.pattern, ty, repr);
+                for (i, p) in params.items.iter().enumerate() {
+                    let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
+                    let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
+                    self.bind_param(&p.pattern, ty, repr);
+                }
+
+                let entry = self.fresh();
+                self.reachable.clear();
+                self.start_entry(entry);
+                self.create_param_cells();
+                self.flush_param_cells();
+                self.unpack_params()?;
+            }
         }
-
-        let entry = self.fresh();
-        self.reachable.clear();
-        self.start_entry(entry);
-        self.flush_param_cells();
-        self.unpack_params()?;
 
         // A closure's ABI passes every number as a double. Where the fixpoint
         // settled on holding one of them as an integer, the narrowing happens
         // once here rather than at every use, and the parameter's own slot
-        // keeps the shape the ABI gave it.
-        for (i, p) in params.items.iter().enumerate() {
+        // keeps the shape the ABI gave it. A coroutine's parameters arrive
+        // through the frame, which already holds them in the body's own shape.
+        for (i, p) in params.items.iter().enumerate().take(if frame.is_some() { 0 } else { usize::MAX }) {
             let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
             let Some(sym) = self.sym_of(id) else { continue };
             let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
@@ -6609,12 +8692,13 @@ impl<'a> Builder<'a> {
                     self.vars.insert(sym, l);
                     if self.a.boxed.contains(&sym) {
                         // A captured parameter moves into a cell on entry so
-                        // the closure and the frame share one location.
-                        let cell = self.body.new_local(ty, repr, None);
-                        self.body.locals[cell as usize].boxed = true;
-                        self.body.locals[cell as usize].cell = true;
-                        self.param_cells.push((l, cell));
-                        self.vars.insert(sym, cell);
+                        // the closure and the frame share one location. The
+                        // cell is a local like any other and cannot be
+                        // declared here: every parameter has to be declared
+                        // before anything else, or a later one stops being the
+                        // local its own position names. `(v, ms) => ...` with
+                        // `v` captured is enough to reach that.
+                        self.param_boxes.push((l, sym, ty, repr));
                     }
                 }
                 l
@@ -6647,20 +8731,38 @@ impl<'a> Builder<'a> {
         params: &'a FormalParameters<'a>,
         fbody: &'a FunctionBody<'a>,
         span: Span,
+        self_class: Option<&str>,
     ) -> R<Body> {
         let frame = self.frames.len() as u32;
-        let param_lls: Vec<&'static str> = sig
-            .params
-            .iter()
-            .zip(&sig.param_repr)
-            .map(|(t, r)| t.ll_repr(*r))
+        // A receiver travels in the frame like every other argument, and takes
+        // slot zero so the declared parameters keep their own order after it.
+        let recv: Vec<(Ty, Repr)> = self_class
+            .map(|c| (Ty::Class(c.to_string()), Repr::F64))
+            .into_iter()
             .collect();
-        self.frames.push(param_lls.clone());
+        let all: Vec<(Ty, Repr)> = recv
+            .iter()
+            .cloned()
+            .chain(
+                sig.params
+                    .iter()
+                    .cloned()
+                    .zip(sig.param_repr.iter().copied().chain(std::iter::repeat(Repr::F64))),
+            )
+            .collect();
+        let param_lls: Vec<&'static str> = all.iter().map(|(t, r)| t.ll_repr(*r)).collect();
+        let slots: Vec<FrameSlot> = all
+            .iter()
+            .map(|(t, r)| FrameSlot { ll: t.ll_repr(*r), ty: t.clone(), cell: false })
+            .collect();
+        self.frames.push(slots);
         self.frame_of.insert(name.to_string(), frame);
 
         self.body = Body::new(format!("{name}.body"), (sig.ret.clone(), sig.ret_repr));
-        self.body.is_async = true;
-        self.body.coroutine = Some(Coroutine { frame, param_lls });
+        self.body.is_async = sig.is_async;
+        self.body.is_generator = sig.is_generator;
+        self.body.self_class = self_class.map(|c| c.to_string());
+        self.body.coroutine = Some(Coroutine { frame, param_lls, state_slot: None });
         self.vars.clear();
         self.loops.clear();
         self.labels.clear();
@@ -6675,12 +8777,24 @@ impl<'a> Builder<'a> {
         self.reachable.clear();
         self.start_entry(entry);
 
+        let shift = if self_class.is_some() { 1 } else { 0 };
+        if let Some(c) = self_class {
+            let ty = Ty::Class(c.to_string());
+            let read = RValue::Load(Place::Field {
+                base: fr,
+                index: 0,
+                owner: FieldOwner::Frame(frame),
+            });
+            let this = self.body.new_local(ty.clone(), Repr::F64, Some("this".into()));
+            self.emit(StmtKind::Assign(Place::Local(this), read));
+            self.this_local = Some(this);
+        }
         for (i, p) in params.items.iter().enumerate() {
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
             let read = RValue::Load(Place::Field {
                 base: fr,
-                index: i as u32,
+                index: (i + shift) as u32,
                 owner: FieldOwner::Frame(frame),
             });
             let v = self.into_temp(read, ty.clone(), repr);
@@ -6691,6 +8805,7 @@ impl<'a> Builder<'a> {
             self.stmt(st)?;
         }
         self.terminate(Term::Return(None));
+        self.this_local = None;
         let _ = span;
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
@@ -6703,21 +8818,80 @@ impl<'a> Builder<'a> {
 
     fn spawners_of(&mut self, body: &'a [Statement<'a>]) -> R<Vec<Body>> {
         let mut out = Vec::new();
-        for f in crate::loader::top_level(body).iter().filter_map(|t| t.as_fn()) {
-            let Some(id) = &f.id else { continue };
-            let Some(sig) = self.fn_sig(id.name.as_str()).cloned() else { continue };
-            if !sig.is_async {
+        for t in crate::loader::top_level(body).iter() {
+            if let Some(f) = t.as_fn() {
+                let Some(id) = &f.id else { continue };
+                let Some(sig) = self.fn_sig(id.name.as_str()).cloned() else { continue };
+                if let Some(b) = self.spawner_for(&sig, None)? {
+                    out.push(b);
+                }
                 continue;
             }
-            let name = sig.ll_name.trim_start_matches('@').to_string();
-            let Some(&frame) = self.frame_of.get(&name) else { continue };
+            let Some((class, name)) = t.as_class() else { continue };
+            let Some(cname) = self.class_key(name).cloned() else { continue };
+            let Some(info) = self.a.classes.get(&cname).cloned() else { continue };
+            for el in &class.body.body {
+                let ClassElement::MethodDefinition(m) = el else { continue };
+                if m.kind != MethodDefinitionKind::Method || m.value.body.is_none() {
+                    continue;
+                }
+                let Some(mname) = crate::infer::prop_name(&m.key) else { continue };
+                let sig = if m.r#static {
+                    let key = format!("{cname}.static.{mname}");
+                    self.a.fns.get(&key).cloned()
+                } else {
+                    info.methods.get(&mname).cloned()
+                };
+                let Some(sig) = sig else { continue };
+                // An inherited method belongs to the class that declared it.
+                let owned = if m.r#static {
+                    sig.ll_name == format!("@ts.{cname}.static.{mname}")
+                } else {
+                    sig.ll_name == format!("@ts.{cname}.{mname}")
+                };
+                if !owned {
+                    continue;
+                }
+                let recv = (!m.r#static).then(|| cname.clone());
+                if let Some(b) = self.spawner_for(&sig, recv.as_deref())? {
+                    out.push(b);
+                }
+            }
+        }
+        Ok(out)
+    }
 
-            self.body = Body::new(
-                name.clone(),
-                (Ty::Promise(Box::new(sig.ret.clone())), Repr::F64),
-            );
+    /// The spawner half of one async function or method: pack the arguments
+    /// into a frame, start the task, and hand back the promise it will settle.
+    ///
+    /// A method's receiver is an argument like any other and takes slot zero,
+    /// which is what lets `build_coroutine` read `this` back out of the frame.
+    fn spawner_for(&mut self, sig: &FnSig, self_class: Option<&str>) -> R<Option<Body>> {
+        {
+            if !sig.is_async && !sig.is_generator {
+                return Ok(None);
+            }
+            let name = sig.ll_name.trim_start_matches('@').to_string();
+            let Some(&frame) = self.frame_of.get(&name) else { return Ok(None) };
+
+            // A generator hands back a suspended state machine; an async
+            // function hands back the promise its task will settle. An async
+            // generator is the first: what it hands back is stepped, and each
+            // step is a promise of its own.
+            let out_ty = match (sig.is_generator, sig.is_async) {
+                (true, false) => Ty::Gen(Box::new(sig.yields.clone())),
+                (true, true) => Ty::AsyncGen(Box::new(sig.yields.clone())),
+                (false, _) => Ty::Promise(Box::new(sig.ret.clone())),
+            };
+            self.body = Body::new(name.clone(), (out_ty.clone(), Repr::F64));
+            self.body.self_class = self_class.map(|c| c.to_string());
             self.vars.clear();
             let mut args = Vec::new();
+            if let Some(c) = self_class {
+                let l = self.body.new_local(Ty::Class(c.to_string()), Repr::F64, Some("this".into()));
+                self.body.params.push(l);
+                args.push(l);
+            }
             for (i, t) in sig.params.iter().enumerate() {
                 let r = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
                 let l = self.body.new_local(t.clone(), r, None);
@@ -6728,42 +8902,67 @@ impl<'a> Builder<'a> {
             self.reachable.clear();
             self.start_entry(entry);
 
-            let size = (sig.params.len().max(1) * 8) as i64;
             let fr = self.into_temp(
                 RValue::Call {
                     func: Callee::Runtime("ts_alloc"),
-                    args: vec![Operand::Const(Const::Int(size))],
+                    args: vec![Operand::Const(Const::FrameSize(frame))],
                 },
                 Ty::Undef,
                 Repr::F64,
             );
             self.used_rt.insert("ts_alloc");
-            let Some(frl) = fr.local() else { continue };
+            let Some(frl) = fr.local() else { return Ok(None) };
             for (i, &a) in args.iter().enumerate() {
                 self.emit(StmtKind::Assign(
                     Place::Field { base: frl, index: i as u32, owner: FieldOwner::Frame(frame) },
                     RValue::Use(Operand::Copy(Place::Local(a))),
                 ));
             }
-            let promise = self.into_temp(
-                RValue::Call {
-                    func: Callee::Runtime("ts_spawn"),
-                    args: vec![
-                        Operand::Const(Const::FnRef(format!("{name}.body"))),
-                        fr,
-                    ],
-                },
-                Ty::Promise(Box::new(sig.ret.clone())),
+            // Whichever it is owns the frame, so it is handed the frame's
+            // release too: what a suspension spilled is released when the task
+            // ends or the generator is dropped, and nothing else knows the
+            // layout. `ts_gen_new` does not run the body; `ts_spawn` does,
+            // because JavaScript runs an async body up to its first `await`.
+            let helper = match (sig.is_generator, sig.is_async) {
+                (true, false) => "ts_gen_new",
+                (true, true) => "ts_agen_new",
+                (false, _) => "ts_spawn",
+            };
+            // What it settles or yields is its own until it is dropped, so it
+            // is handed the counting operations for that type here, where the
+            // type is still known.
+            let held = if sig.is_generator { sig.yields.clone() } else { sig.ret.clone() };
+            let call = self.rt_call(
+                helper,
+                vec![
+                    Operand::Const(Const::FnRef(format!("{name}.body"))),
+                    fr,
+                    Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame}"))),
+                    Operand::Const(Const::ElemOps(held)),
+                ],
+                out_ty.clone(),
                 Repr::F64,
             );
-            self.used_rt.insert("ts_spawn");
+            let promise = self.into_temp(call, out_ty, Repr::F64);
+            self.used_rt.insert(helper);
             self.terminate(Term::Return(Some(promise)));
-            out.push(std::mem::replace(
+            Ok(Some(std::mem::replace(
                 &mut self.body,
                 Body::new(String::new(), (Ty::Void, Repr::Int)),
-            ));
+            )))
         }
-        Ok(out)
+    }
+
+    /// Declare the cells captured parameters need, now that every parameter is
+    /// a local and none of them can move.
+    fn create_param_cells(&mut self) {
+        for (l, sym, ty, repr) in std::mem::take(&mut self.param_boxes) {
+            let cell = self.body.new_local(ty, repr, None);
+            self.body.locals[cell as usize].boxed = true;
+            self.body.locals[cell as usize].cell = true;
+            self.param_cells.push((l, cell));
+            self.vars.insert(sym, cell);
+        }
     }
 
     fn flush_param_cells(&mut self) {
@@ -7482,4 +9681,24 @@ fn single_return<'a>(stmts: &'a [Statement<'a>]) -> Option<&'a Expression<'a>> {
 /// retained them.
 fn elem_ops_operand(elem: &Ty) -> Operand {
     Operand::Const(Const::ElemOps(elem.clone()))
+}
+
+/// Which of `then`, `catch` and `finally` a reaction is. All three are the same
+/// task awaiting the same promise; they differ only in which settlement runs
+/// the callback and what the chained promise answers with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reaction {
+    Then,
+    Catch,
+    Finally,
+}
+
+impl Reaction {
+    fn tag(self) -> &'static str {
+        match self {
+            Reaction::Then => "then",
+            Reaction::Catch => "catch",
+            Reaction::Finally => "finally",
+        }
+    }
 }

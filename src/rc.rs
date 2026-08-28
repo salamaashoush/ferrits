@@ -31,7 +31,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::mir::*;
-use crate::ty::Ty;
+use crate::ty::{Repr, Ty};
 
 /// Whether the runtime knows how to count a value of this type today.
 ///
@@ -44,12 +44,22 @@ pub fn runtime_counts(ty: &Ty) -> bool {
         Ty::Str
             | Ty::Array(_)
             | Ty::Iter(_)
+            | Ty::Gen(_)
+            | Ty::AsyncGen(_)
+            | Ty::Controller
+            | Ty::Signal
+            | Ty::Group(_)
             | Ty::Map(..)
             | Ty::Set(_)
             | Ty::Class(_)
             | Ty::Shape(_)
+            // A union is one of its member layouts, so it is counted the way
+            // they are. Which one it is comes from the tag, and the release
+            // the emitter writes for it is what reads that.
+            | Ty::Union(_)
             | Ty::Tuple(_)
             | Ty::Fn(_)
+            | Ty::Promise(_)
     ) || matches!(ty, Ty::Opt(inner, _) if !inner.is_ptr())
 }
 
@@ -67,8 +77,13 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         Ty::Str => Some(("ts_str_dup", "ts_str_drop")),
         Ty::Array(_) => Some(("ts_array_dup", "ts_array_drop")),
         Ty::Iter(_) => Some(("ts_iter_dup", "ts_iter_drop")),
+        Ty::Gen(_) => Some(("ts_gen_dup", "ts_gen_drop")),
+        Ty::AsyncGen(_) => Some(("ts_agen_dup", "ts_agen_drop")),
+        Ty::Controller | Ty::Signal => Some(("ts_signal_dup", "ts_signal_drop")),
+        Ty::Group(_) => Some(("ts_group_dup", "ts_group_drop")),
         Ty::Map(..) | Ty::Set(_) => Some(("ts_map_dup", "ts_map_drop")),
         Ty::Fn(_) => Some(("ts_obj_dup", "ts_closure_drop")),
+        Ty::Promise(_) => Some(("ts_promise_dup", "ts_promise_drop")),
         _ => None,
     }
 }
@@ -114,9 +129,17 @@ fn produces_owned(rv: &RValue) -> bool {
         // references at all.
         RValue::Binary(op, ..) => *op == BinOp::Concat,
         RValue::Use(o) => o.is_move(),
-        RValue::Load(_) | RValue::Len(_) | RValue::Unary(..) | RValue::Cast { .. }
+        // Reading a value back out of the raw bits a promise or a generator
+        // handed over. Those come with a reference already taken, because the
+        // bits are an integer and nothing in the graph can see that the
+        // container is what was keeping the value alive.
+        RValue::FromBits(..) => true,
+        // The discriminant is a string literal in read-only memory, whose
+        // count is zero and stays zero, so nothing was taken to produce it.
+        RValue::UnionTag { .. }
+        | RValue::Load(_) | RValue::Len(_) | RValue::Unary(..) | RValue::Cast { .. }
         | RValue::IsInstance { .. }
-        | RValue::Unbox(_) | RValue::ToBits(_) | RValue::FromBits(..) => false,
+        | RValue::Unbox(_) | RValue::ToBits(_) => false,
     }
 }
 
@@ -191,7 +214,7 @@ fn last_read_move(body: &Body, k: &StmtKind, live: &HashSet<LocalId>) -> Option<
 }
 
 /// Locals read by a statement, and the local it writes.
-fn statement_effects(k: &StmtKind) -> (Vec<LocalId>, Option<LocalId>) {
+pub(crate) fn statement_effects(k: &StmtKind) -> (Vec<LocalId>, Option<LocalId>) {
     let mut reads = Vec::new();
     let mut writes = None;
     match k {
@@ -237,6 +260,7 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::Unary(_, o)
         | RValue::Len(o)
         | RValue::IsInstance { value: o, .. }
+        | RValue::UnionTag { value: o, .. }
         | RValue::NewCell(o)
         | RValue::Box(o)
         | RValue::Unbox(o)
@@ -281,7 +305,7 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
     }
 }
 
-fn terminator_reads(t: &Term) -> Vec<LocalId> {
+pub(crate) fn terminator_reads(t: &Term) -> Vec<LocalId> {
     let mut reads = Vec::new();
     let mut op = |o: &Operand| {
         if let Some(l) = o.local() {
@@ -303,13 +327,14 @@ fn terminator_reads(t: &Term) -> Vec<LocalId> {
             }
         }
         Term::Await { promise, .. } => op(promise),
-        Term::Return(Some(o)) | Term::Throw(o) => op(o),
+        Term::Yield { value, .. } => op(value),
+        Term::Return(Some(o)) | Term::Throw { value: o, .. } => op(o),
         _ => {}
     }
     reads
 }
 
-fn terminator_writes(t: &Term) -> Option<LocalId> {
+pub(crate) fn terminator_writes(t: &Term) -> Option<LocalId> {
     match t {
         Term::Call { dest: Some(Place::Local(l)), .. }
         | Term::Await { dest: Some(Place::Local(l)), .. } => Some(*l),
@@ -319,7 +344,7 @@ fn terminator_writes(t: &Term) -> Option<LocalId> {
 
 /// Backward liveness: which counted locals are still wanted on the way out of
 /// each block.
-fn live_out_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
+pub(crate) fn live_out_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
     let n = body.blocks.len();
     let mut live_in: Vec<HashSet<LocalId>> = vec![HashSet::new(); n];
     let mut live_out: Vec<HashSet<LocalId>> = vec![HashSet::new(); n];
@@ -336,13 +361,6 @@ fn live_out_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
             let mut out = HashSet::new();
             for s in body.successors(b) {
                 out.extend(live_in[s as usize].iter().copied());
-            }
-            // A throw caught in this same frame resumes where the handler was
-            // installed, and that block's own edge into the handler is what
-            // releases. So everything live there is still held at the throw:
-            // treating it as dead would release it a second time.
-            if let Some(p) = body.blocks[b as usize].resume {
-                out.extend(live_out[p as usize].iter().copied());
             }
             let mut cur = out.clone();
 
@@ -416,6 +434,108 @@ pub struct Report {
     pub cancelled: usize,
 }
 
+/// What each container slot holds, so a store can release what was there.
+///
+/// Rule 2 has two halves and only one of them was implemented: a store took a
+/// reference for what arrived and left what was already there unreleased. That
+/// leaked on every overwrite, without bound, in code as ordinary as
+/// `a[i] = s` inside a loop. Doing the other half needs the slot's type, and
+/// the layouts are the only thing that knows it.
+///
+/// A slot the runtime hands back (`push`, `Map.set`) is not in here. Those go
+/// through an interior pointer, and whether the slot is fresh or occupied is
+/// the helper's business: `ts_map_insert` already releases what it replaces,
+/// and `ts_array_push_slot` hands back a slot that was never anything.
+#[derive(Default)]
+pub struct Slots {
+    class: HashMap<String, Vec<Ty>>,
+    shape: Vec<Vec<Ty>>,
+    env: Vec<Vec<(Ty, bool)>>,
+    frame: Vec<Vec<(Ty, bool)>>,
+    global: HashMap<String, Ty>,
+}
+
+impl Slots {
+    pub fn new(
+        a: &crate::infer::Analysis,
+        envs: &[Vec<EnvSlot>],
+        frames: &[Vec<FrameSlot>],
+        globals: &[(String, Ty)],
+    ) -> Slots {
+        Slots {
+            class: a
+                .classes
+                .iter()
+                .map(|(n, i)| (n.clone(), i.fields.iter().map(|f| f.ty.clone()).collect()))
+                .collect(),
+            shape: a
+                .shapes
+                .iter()
+                .map(|sh| sh.fields.iter().map(|f| f.ty.clone()).collect())
+                .collect(),
+            env: envs
+                .iter()
+                .map(|fs| fs.iter().map(|f| (f.ty.clone(), f.cell)).collect())
+                .collect(),
+            frame: frames
+                .iter()
+                .map(|fs| fs.iter().map(|f| (f.ty.clone(), f.cell)).collect())
+                .collect(),
+            global: globals.iter().cloned().collect(),
+        }
+    }
+
+    /// What a store into this place overwrites, where that is a counted value
+    /// this pass is responsible for. `None` means there is nothing to release,
+    /// either because the slot holds something uncounted or because whatever
+    /// owns the slot releases it itself.
+    fn overwritten(&self, body: &Body, place: &Place) -> Option<(Ty, bool)> {
+        let plain = |t: &Ty| runtime_counts(t).then(|| (t.clone(), false));
+        match place {
+            Place::Local(_) => None,
+            Place::Field { index, owner, .. } => {
+                let i = *index as usize;
+                match owner {
+                    FieldOwner::Class(c) => self.class.get(c).and_then(|f| f.get(i)).and_then(plain),
+                    FieldOwner::Shape(s) | FieldOwner::Tuple(s) => {
+                        self.shape.get(*s as usize).and_then(|f| f.get(i)).and_then(plain)
+                    }
+                    FieldOwner::Env(e) => self.slot_of(&self.env, *e, i),
+                    FieldOwner::Frame(f) => self.slot_of(&self.frame, *f, i),
+                    // Nothing stores through a union: a field is written on
+                    // the member layout, which is what narrowing produces.
+                    FieldOwner::Union(_) => None,
+                }
+            }
+            // Only an array is stored into by index; a map goes through a slot
+            // the runtime hands back.
+            Place::Index { base, .. } => match body.ty_of(*base).inner() {
+                Ty::Array(elem) => plain(elem),
+                _ => None,
+            },
+            // A cell is an allocation whatever it holds, and assigning the
+            // variable replaces its contents. An interior pointer is not a
+            // cell: it names a slot inside a container that owns it.
+            Place::Cell(l) => {
+                let d = &body.locals[*l as usize];
+                if d.borrows.is_some() || !d.cell {
+                    return None;
+                }
+                plain(&d.ty)
+            }
+            Place::Global(name) => self.global.get(name).and_then(plain),
+        }
+    }
+
+    fn slot_of(&self, table: &[Vec<(Ty, bool)>], i: u32, index: usize) -> Option<(Ty, bool)> {
+        let (ty, cell) = table.get(i as usize)?.get(index)?;
+        if !*cell && !runtime_counts(ty) {
+            return None;
+        }
+        Some((ty.clone(), *cell))
+    }
+}
+
 /// The model, in three rules.
 ///
 /// 1. A counted local owns what it holds, and starts holding nothing.
@@ -431,7 +551,7 @@ pub struct Report {
 /// read once pays an increment and two releases for nothing. The pass that
 /// follows cancels those, which is where Perceus gets its speed. Correctness
 /// comes first so the cancellation has something to be checked against.
-pub fn insert(body: &mut Body) -> Report {
+pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     mark_frame_locals(body);
     mark_borrowed_params(body);
     mark_element_borrows(body);
@@ -452,16 +572,155 @@ pub fn insert(body: &mut Body) -> Report {
     // that release as if the program had asked for it, and release again.
     let mut pending: Vec<(BlockId, Vec<LocalId>)> = Vec::new();
     for b in 0..body.blocks.len() as BlockId {
-        if let Some(after) = rewrite_block(body, b, &live_out, &mut report) {
+        if let Some(after) = rewrite_block(body, b, &live_out, slots, &mut report) {
             pending.push((b, after));
         }
     }
+    // Edges first, because `place_after_call` interposes blocks and the sets
+    // above were measured before it did. Running it first left every edge whose
+    // target it had just created invisible here, so a value live across a call
+    // that threw was released on the way back and not on the way out: every
+    // `await` of a rejecting promise stranded whatever the body was holding.
+    insert_edge_drops(body, &live_out, &live_in, &mut report);
     for (b, dying) in pending {
         place_after_call(body, b, dying, &mut report);
     }
-    insert_edge_drops(body, &live_out, &live_in, &mut report);
     seed_locals(body, &mut report);
     report
+}
+
+/// Delete every unwind edge that turned out to have nothing behind it, then
+/// put the graph back the way it would have been built without one.
+///
+/// The builder cannot know which calls need a landing pad, because the answer
+/// is whether this frame still owns a counted value at that call, and that is
+/// what this pass has just decided. So it records the edge everywhere and the
+/// ones that earned nothing are removed here. What is left is that a function
+/// with nothing to lose emits exactly the IR it emitted before any of this,
+/// keeps `nounwind`, and keeps the optimisation that comes with it.
+pub fn finish_unwind_edges(body: &mut Body) {
+    prune_unwind_edges(body);
+    fuse_calls(body);
+    clear_unreachable(body);
+    split_shared_pads(body);
+}
+
+fn has_drop(b: &Block) -> bool {
+    b.stmts.iter().any(|s| matches!(s.kind, StmtKind::Drop(_)))
+}
+
+/// An edge straight into the fallback pad releases nothing: where the release
+/// pass had something to drop it interposed a block of its own, and that block
+/// is the edge's target instead. So a bare edge is one whose frame owned
+/// nothing at that call, and it can go.
+///
+/// A coroutine's fallback pad is exempt. It is not a `Resume` but the
+/// catch-all that turns anything escaping the body into a rejected promise,
+/// and dropping its edges would let an exception walk off a stack that does
+/// not chain back to the scheduler.
+fn prune_unwind_edges(body: &mut Body) {
+    let Some(fallback) = body.fallback_pad else { return };
+    if body.blocks[fallback as usize].catches || has_drop(&body.blocks[fallback as usize]) {
+        return;
+    }
+    for b in 0..body.blocks.len() as BlockId {
+        let u = match &mut body.blocks[b as usize].term {
+            Term::Call { unwind, .. } | Term::Await { unwind, .. } => unwind,
+            _ => continue,
+        };
+        if *u == Some(fallback) {
+            *u = None;
+        }
+    }
+}
+
+/// A call with no unwind edge left is not a terminator any more.
+///
+/// The builder ended a block at every call so the release pass would have an
+/// edge to hang a drop on. Where no drop landed there, the split has no
+/// meaning, and folding it back is what keeps the emitted IR identical to
+/// what it was before unwinding existed.
+fn fuse_calls(body: &mut Body) {
+    loop {
+        let preds = body.predecessors();
+        let mut fused = false;
+        for b in 0..body.blocks.len() as BlockId {
+            let Term::Call { func, args, dest, ret, unwind: None } = &body.blocks[b as usize].term
+            else {
+                continue;
+            };
+            let (ret, func, args, dest) = (*ret, func.clone(), args.clone(), dest.clone());
+            if ret == b || preds.get(&ret).map(|p| p.len()) != Some(1) {
+                continue;
+            }
+            // A pad is entered by the unwinder, so it is never the normal
+            // continuation of anything and must not be folded into one.
+            if body.blocks[ret as usize].catches {
+                continue;
+            }
+            let call = RValue::Call { func, args };
+            let span = body.blocks[b as usize].span;
+            let stmt = match dest {
+                Some(d) => Stmt::new(StmtKind::Assign(d, call), span),
+                None => Stmt::new(StmtKind::Eval(call), span),
+            };
+            let moved = std::mem::take(&mut body.blocks[ret as usize].stmts);
+            let term = std::mem::replace(&mut body.blocks[ret as usize].term, Term::Unreachable);
+            let blk = &mut body.blocks[b as usize];
+            blk.stmts.push(stmt);
+            blk.stmts.extend(moved);
+            blk.term = term;
+            fused = true;
+        }
+        if !fused {
+            return;
+        }
+    }
+}
+
+/// A block nothing reaches any more still gets emitted, so empty it. Left
+/// alone, a `Resume` stranded by pruning would ask for a landing pad value
+/// this function no longer has.
+fn clear_unreachable(body: &mut Body) {
+    let live: HashSet<BlockId> = body.rpo().into_iter().collect();
+    for b in 0..body.blocks.len() as BlockId {
+        if live.contains(&b) {
+            continue;
+        }
+        body.blocks[b as usize].stmts.clear();
+        body.blocks[b as usize].term = Term::Unreachable;
+        body.blocks[b as usize].catches = false;
+    }
+}
+
+/// Give a pad its own way in where anything also branches to it.
+///
+/// Two calls in one `try` share a handler, and the release pass interposes a
+/// block on whichever of them has something to drop. That leaves the handler
+/// reached by an unwind edge from one and an ordinary branch from the other,
+/// which LLVM rejects: a `landingpad` block may be entered only by unwinding.
+fn split_shared_pads(body: &mut Body) {
+    let pads = crate::mir::pad_blocks(body);
+    let plain = crate::mir::plain_branch_targets(body);
+    for pad in pads {
+        if !plain.contains(&pad) {
+            continue;
+        }
+        let span = body.blocks[pad as usize].span;
+        let shim = body.new_block();
+        body.blocks[shim as usize].term = Term::Goto(pad);
+        body.blocks[shim as usize].span = span;
+        for b in 0..body.blocks.len() as BlockId {
+            let u = match &mut body.blocks[b as usize].term {
+                Term::Call { unwind, .. } | Term::Await { unwind, .. } => unwind,
+                Term::Throw { unwind, .. } => unwind,
+                _ => continue,
+            };
+            if *u == Some(pad) {
+                *u = Some(shim);
+            }
+        }
+    }
 }
 
 /// A local that names an element of a container without keeping it alive.
@@ -690,7 +949,7 @@ fn mark_borrowed_params(body: &mut Body) {
                 _ => {}
             }
         }
-        if let Term::Return(Some(o)) | Term::Throw(o) = &b.term {
+        if let Term::Return(Some(o)) | Term::Throw { value: o, .. } = &b.term {
             note(o, &mut retained);
         }
     }
@@ -771,6 +1030,7 @@ fn rewrite_block(
     body: &mut Body,
     b: BlockId,
     live_out: &HashMap<BlockId, HashSet<LocalId>>,
+    slots: &Slots,
     report: &mut Report,
 ) -> Option<Vec<LocalId>> {
     let mut live: HashSet<LocalId> = live_out[&b].clone();
@@ -852,12 +1112,9 @@ fn rewrite_block(
         // built the same way whether or not the object itself is counted.
         let mut kept: Vec<Stmt> = Vec::new();
         if let StmtKind::Assign(_, rv) | StmtKind::Eval(rv) = &st.kind {
-            for src in aggregate_elements(rv) {
-                if counted(body, src) {
-                    kept.push(Stmt::new(
-                        StmtKind::Dup(Operand::Copy(Place::Local(src))),
-                        span,
-                    ));
+            for o in aggregate_elements(rv) {
+                if counted_operand(body, &o) {
+                    kept.push(Stmt::new(StmtKind::Dup(o), span));
                     report.dups += 1;
                 }
             }
@@ -891,25 +1148,51 @@ fn rewrite_block(
                 // container is left pointing at something the local is about to
                 // release, which is a use after free rather than a leak.
                 let mut retained: Vec<Stmt> = Vec::new();
+                let mut replaces: Option<(LocalId, bool)> = None;
                 if let StmtKind::Assign(place, rv) = &st.kind {
                     let container = matches!(
                         place,
                         Place::Field { .. } | Place::Index { .. } | Place::Cell(_) | Place::Global(_)
                     );
                     if container && !produces_owned(rv) {
-                        if let Some(src) = stored_local(rv) {
-                            if counted(body, src) {
-                                retained.push(Stmt::new(
-                                    StmtKind::Dup(Operand::Copy(Place::Local(src))),
-                                    span,
-                                ));
+                        if let Some(o) = stored_operand(rv) {
+                            if counted_operand(body, &o) {
+                                retained.push(Stmt::new(StmtKind::Dup(o), span));
                                 report.dups += 1;
                             }
                         }
                     }
+                    // The other half of rule 2: whatever the slot held is not
+                    // held by anything else once this store lands.
+                    if container {
+                        if let Some((ty, cell)) = slots.overwritten(body, place) {
+                            let old = body.new_temp(ty, Repr::F64);
+                            body.locals[old as usize].cell = cell;
+                            body.locals[old as usize].boxed = cell;
+                            // Read directly, not counted: this borrows the
+                            // slot's value for exactly as long as it takes to
+                            // release it, and counting it would cancel out.
+                            body.locals[old as usize].borrowed = true;
+                            replaces = Some((old, cell));
+                        }
+                    }
                 }
+                let read_old = replaces.map(|(old, _)| {
+                    let place = match &st.kind {
+                        StmtKind::Assign(p, _) => p.clone(),
+                        _ => unreachable!("a container store is an assignment"),
+                    };
+                    Stmt::new(StmtKind::Assign(Place::Local(old), RValue::Load(place)), span)
+                });
                 for s in after.into_iter().rev() {
                     out.push(s);
+                }
+                // After the store, so `a[i] = a[i]` cannot free what it is
+                // about to write, and after the increment above for the same
+                // reason.
+                if let Some((old, _)) = replaces {
+                    out.push(Stmt::new(StmtKind::Drop(Operand::Copy(Place::Local(old))), span));
+                    report.drops += 1;
                 }
                 out.push(st);
                 for d in retained {
@@ -917,6 +1200,9 @@ fn rewrite_block(
                 }
                 for k in kept {
                     out.push(k);
+                }
+                if let Some(r) = read_old {
+                    out.push(r);
                 }
             }
             Some((w, rv)) => {
@@ -985,37 +1271,60 @@ fn rewrite_block(
 
 /// Put releases on the path a call returns to, rather than before it.
 fn place_after_call(body: &mut Body, b: BlockId, dying: Vec<LocalId>, report: &mut Report) {
-    let ret = match &body.blocks[b as usize].term {
-        Term::Call { ret, .. } | Term::Await { ret, .. } => *ret,
+    let (ret, unwind) = match &body.blocks[b as usize].term {
+        Term::Call { ret, unwind, .. } | Term::Await { ret, unwind, .. } => (*ret, *unwind),
         // Nothing else both borrows and continues, so there is nowhere else to
         // put them and nothing that needs them put there.
         _ => return,
     };
+    // A call borrows its arguments, so a value whose last read is one of them
+    // is still this frame's when the call throws. Releasing it only on the
+    // way back leaked it on the way out: `await` of a promise that rejects
+    // took the unwind edge every time, and the promise, the error it held and
+    // that error's message went with it, once per rejection.
+    for edge in [ret].into_iter().chain(unwind) {
+        place_on_edge(body, b, edge, &dying, report);
+    }
+}
+
+/// Release `dying` on the edge from `b` to `edge`.
+///
+/// A landing pad is entered by the unwinder and cannot be branched to, so the
+/// releases cannot sit in a block in front of one. Where the pad is this
+/// call's alone they go at its top; otherwise the new block becomes the
+/// unwind target itself and the old pad follows it, which is the same shape
+/// `insert_edge_drops` builds and what `prune_unwind_edges` reads back.
+fn place_on_edge(
+    body: &mut Body,
+    b: BlockId,
+    edge: BlockId,
+    dying: &[LocalId],
+    report: &mut Report,
+) {
     let span = body.blocks[b as usize].span;
     let drops: Vec<Stmt> = dying
         .iter()
         .map(|l| Stmt::new(StmtKind::Drop(Operand::Copy(Place::Local(*l))), span))
         .collect();
+    if drops.is_empty() {
+        return;
+    }
     report.drops += drops.len();
 
     // Where more than one call returns to the same block, each needs its own
     // landing spot or one call's releases run for another's arguments.
     let preds = body.predecessors();
-    if preds.get(&ret).map(|p| p.len() == 1).unwrap_or(false) {
+    if preds.get(&edge).map(|p| p.len() == 1).unwrap_or(false) {
         let mut head = drops;
-        head.extend(std::mem::take(&mut body.blocks[ret as usize].stmts));
-        body.blocks[ret as usize].stmts = head;
+        head.extend(std::mem::take(&mut body.blocks[edge as usize].stmts));
+        body.blocks[edge as usize].stmts = head;
         return;
     }
     let shim = body.new_block();
     body.blocks[shim as usize].stmts = drops;
-    body.blocks[shim as usize].term = Term::Goto(ret);
+    body.blocks[shim as usize].term = Term::Goto(edge);
     body.blocks[shim as usize].span = span;
-    if let Term::Call { ret: r, .. } | Term::Await { ret: r, .. } =
-        &mut body.blocks[b as usize].term
-    {
-        *r = shim;
-    }
+    redirect(&mut body.blocks[b as usize].term, edge, shim);
 }
 
 /// The locals an aggregate takes and keeps.
@@ -1023,24 +1332,46 @@ fn place_after_call(body: &mut Body, b: BlockId, dying: Vec<LocalId>, report: &m
 /// `New` is not among them: a constructor stores through ordinary field
 /// assignments, which take their own reference already, so counting here as
 /// well would take two for one.
-fn aggregate_elements(rv: &RValue) -> Vec<LocalId> {
+/// The values an aggregate keeps, as the operands they were read through.
+///
+/// The operand and not the local: reading a captured variable is
+/// `Copy(Place::Cell(l))` and naming the cell is `Copy(Place::Local(l))`, and
+/// both report `l`. Taking a reference for the first through the second
+/// increments the cell as though it were the string inside it, and the count
+/// it lands on is the first word of a value that has no count there.
+fn aggregate_elements(rv: &RValue) -> Vec<Operand> {
     let xs = match rv {
         RValue::Array { items: xs, .. }
         | RValue::Object { fields: xs, .. }
         | RValue::Tuple { items: xs, .. }
         | RValue::Closure { env: xs, .. } => xs,
-        RValue::NewCell(o) | RValue::Box(o) => return o.local().into_iter().collect(),
+        RValue::NewCell(o) | RValue::Box(o) => return vec![o.clone()],
         _ => return Vec::new(),
     };
-    xs.iter().filter_map(|o| o.local()).collect()
+    xs.iter().filter(|o| o.place().is_some()).cloned().collect()
 }
 
-/// The local an rvalue stores verbatim, when it stores one.
-fn stored_local(rv: &RValue) -> Option<LocalId> {
+/// The value an rvalue stores verbatim, as the operand it was read through.
+fn stored_operand(rv: &RValue) -> Option<Operand> {
     match rv {
-        RValue::Use(o) => o.local(),
-        RValue::Load(Place::Local(l)) => Some(*l),
+        RValue::Use(o) => o.place().map(|_| o.clone()),
+        RValue::Load(p @ Place::Local(_)) => Some(Operand::Copy(p.clone())),
         _ => None,
+    }
+}
+
+/// Whether handing this operand's value to an owner needs a reference taken.
+///
+/// Naming a cell is naming an allocation, which is counted. Reading through
+/// one is reading the value inside, which is counted only if its own type is.
+fn counted_operand(body: &Body, o: &Operand) -> bool {
+    match o.place() {
+        Some(Place::Cell(l)) => {
+            let d = &body.locals[*l as usize];
+            d.cell && runtime_counts(&d.ty)
+        }
+        Some(Place::Local(l)) => counted(body, *l),
+        _ => false,
     }
 }
 
@@ -1049,7 +1380,7 @@ fn stored_local(rv: &RValue) -> Option<LocalId> {
 fn terminator_borrows(t: &Term) -> bool {
     match t {
         // A returned or thrown value goes to whoever catches it.
-        Term::Return(_) | Term::Throw(_) => false,
+        Term::Return(_) | Term::Throw { .. } => false,
         // Helpers borrow their arguments, so what they read is still ours.
         Term::Call { .. } | Term::Await { .. } => true,
         Term::If { .. } | Term::Switch { .. } => true,
@@ -1071,12 +1402,16 @@ fn insert_edge_drops(
 
     let mut edges: Vec<(BlockId, BlockId, Vec<LocalId>)> = Vec::new();
     for b in 0..body.blocks.len() as BlockId {
-        let out = &live_out[&b];
+        // Blocks `place_after_call` interposed are not in the sets, which were
+        // measured before it ran. Each holds releases and a branch, so there
+        // is nothing there for this pass to find anyway.
+        let (Some(out), true) = (live_out.get(&b), live_in.contains_key(&b)) else { continue };
         for s in body.successors(b) {
+            let Some(in_s) = live_in.get(&s) else { continue };
             let dying: Vec<LocalId> = counted_locals
                 .iter()
                 .copied()
-                .filter(|l| out.contains(l) && !live_in[&s].contains(l))
+                .filter(|l| out.contains(l) && !in_s.contains(l))
                 .collect();
             if !dying.is_empty() {
                 edges.push((b, s, dying));
@@ -1141,6 +1476,8 @@ fn redirect(t: &mut Term, from: BlockId, to: BlockId) {
                 swap(u);
             }
         }
+        Term::Yield { ret, .. } => swap(ret),
+        Term::Throw { unwind: Some(u), .. } => swap(u),
         _ => {}
     }
 }

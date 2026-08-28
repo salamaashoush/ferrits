@@ -38,6 +38,9 @@ pub fn verify(body: &Body) -> Result<(), Vec<Problem>> {
         return Err(p);
     }
 
+    let pads = crate::mir::pad_blocks(body);
+    let plain_preds = crate::mir::plain_branch_targets(body);
+
     for (i, b) in body.blocks.iter().enumerate() {
         let bid = i as BlockId;
         let at = format!("bb{i}");
@@ -49,17 +52,16 @@ pub fn verify(body: &Body) -> Result<(), Vec<Problem>> {
                 p.push(problem(body, &at, &format!("jumps to bb{s}, which does not exist")));
             }
         }
-        // Not an edge, but the release pass indexes blocks with it.
-        if let Some(r) = b.resume {
-            if r >= nblocks {
-                p.push(problem(
-                    body,
-                    &at,
-                    &format!("resumes at bb{r}, which does not exist"),
-                ));
-            } else if !matches!(b.term, Term::Throw(_)) {
-                p.push(problem(body, &at, "names a resume point but does not throw"));
-            }
+        // A landing pad is entered by the unwinder, not by a branch, so LLVM
+        // requires every way in to be an unwind edge. Mixing the two is IR
+        // that fails the verifier rather than a wrong answer, and the pass
+        // that separates them runs after the release pass, so check it here.
+        if pads.contains(&bid) && plain_preds.contains(&bid) {
+            p.push(problem(
+                body,
+                &at,
+                "is both a landing pad and an ordinary branch target",
+            ));
         }
 
         for (j, st) in b.stmts.iter().enumerate() {
@@ -125,10 +127,11 @@ pub fn verify(body: &Body) -> Result<(), Vec<Problem>> {
                     check_place(body, d, nlocals, &at, &mut p);
                 }
             }
-            Term::Return(Some(o)) | Term::Throw(o) => {
+            Term::Return(Some(o)) | Term::Throw { value: o, .. } | Term::Yield { value: o, .. } => {
                 check_operand(body, o, nlocals, &at, &mut p)
             }
-            Term::Goto(_) | Term::Return(None) | Term::Resume | Term::Unreachable => {}
+            Term::Goto(_) | Term::Return(None) | Term::Resume | Term::Park
+            | Term::Unreachable => {}
         }
     }
 
@@ -201,6 +204,7 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Prob
         | RValue::Unary(_, o)
         | RValue::Len(o)
         | RValue::IsInstance { value: o, .. }
+        | RValue::UnionTag { value: o, .. }
         | RValue::NewCell(o)
         | RValue::Box(o)
         | RValue::Unbox(o)
@@ -346,6 +350,7 @@ fn reads_of_rvalue(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::Unary(_, o)
         | RValue::Len(o)
         | RValue::IsInstance { value: o, .. }
+        | RValue::UnionTag { value: o, .. }
         | RValue::NewCell(o)
         | RValue::Box(o)
         | RValue::Unbox(o)

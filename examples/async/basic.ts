@@ -25,9 +25,13 @@ async function main(): Promise<void> {
     await failing();
     console.log("unreachable");
   } catch (e) {
-    console.log("caught from async:", e.message);
+    console.log("caught from async:", (e instanceof Error ? e.message : String(e)));
   }
   console.log("done");
 }
 
 await main();
+
+// Top-level `await` needs the file to be a module, which `tsc --strict`
+// enforces and the engines infer.
+export {};

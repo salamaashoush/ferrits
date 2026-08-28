@@ -29,8 +29,8 @@ run() {
 }
 
 for f in examples/*.ts examples/conformance/*.ts examples/cli/*.ts examples/async/*.ts \
-         examples/timing/*.ts examples/divergent/*.ts examples/modules/*/main.ts \
-         benchmarks/suite/*.ts; do
+         examples/timing/*.ts examples/divergent/*.ts examples/leaks/*.ts \
+         examples/extensions/*.ts examples/modules/*/main.ts benchmarks/suite/*.ts; do
   [ -f "$f" ] || continue
   b=$(basename "$f" .ts)
   # Every multi-file program is entered through a `main.ts`, so the directory
@@ -41,6 +41,10 @@ for f in examples/*.ts examples/conformance/*.ts examples/cli/*.ts examples/asyn
   case "$f" in benchmarks/suite/*) IDX=--unchecked-index ;; *) IDX= ;; esac
   # An app that needs arguments is exercised by benchmarks/cli.sh instead.
   case "$f" in examples/cli/*) ARG=$0 ;; *) ARG= ;; esac
+  # The leak programs default to tens of thousands of turns because that is
+  # what makes a leak visible in `--stats`. A counting mistake shows on the
+  # first turn, so this runs them short.
+  case "$f" in examples/leaks/*) ARG=200 ;; esac
 
   if ! $T $IDX "$f" -o "$work/plain" 2>"$work/err"; then
     echo "FAIL  $b: $(sed -n 1p "$work/err")"; fail=1; bad=$((bad+1)); continue

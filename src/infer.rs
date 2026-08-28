@@ -46,6 +46,11 @@ pub struct FnSig {
     pub rest: bool,
     /// The body runs as a coroutine and the callable returns a promise.
     pub is_async: bool,
+    /// The body is a state machine driven by `next()` and the callable returns
+    /// a generator. What `yield` hands over is `yields`; the body itself
+    /// returns nothing.
+    pub is_generator: bool,
+    pub yields: Ty,
     pub params: Vec<Ty>,
     pub ret: Ty,
     pub param_repr: Vec<Repr>,
@@ -162,6 +167,8 @@ pub struct Analysis {
     pub tuple_shape: HashMap<Vec<Ty>, u32>,
     /// Structural object layouts, indexed by `Ty::Shape`.
     pub shapes: Vec<Shape>,
+    /// Discriminated unions, indexed by `Ty::Union`.
+    pub unions: Vec<UnionInfo>,
     /// One entry per arrow function or function expression.
     pub lambdas: HashMap<NodeId, Lambda>,
     /// Captured variables that are also assigned, so they live in a heap cell
@@ -217,6 +224,28 @@ pub struct LoopGuard {
     /// The other arrays a store in the body indexes at that variable. Each one
     /// long enough is what the guard tests.
     pub guarded: Vec<SymbolId>,
+}
+
+/// A discriminated union of object shapes.
+///
+/// Every member is a layout, and every member gives the discriminant field a
+/// different string literal type. That is what makes `r.status === "rejected"`
+/// decide which layout `r` is, and it is why a union of two classes with no
+/// such field is rejected rather than guessed at.
+#[derive(Clone)]
+pub struct UnionInfo {
+    /// The discriminant's field name, the same in every member.
+    pub tag: String,
+    /// One entry per member: the literal its discriminant holds, and the
+    /// layout it is. In declaration order, and the position is the runtime
+    /// tag written into the object's `kind` word.
+    pub members: Vec<(String, u32)>,
+}
+
+impl UnionInfo {
+    pub fn member_of(&self, lit: &str) -> Option<u32> {
+        self.members.iter().find(|(l, _)| l == lit).map(|(_, s)| *s)
+    }
 }
 
 /// One `enum`. Every member's value is known at compile time, so a read of one
@@ -321,6 +350,11 @@ pub struct Lambda {
     pub nat_ret: Repr,
     /// Free variables, in env-slot order.
     pub captures: Vec<SymbolId>,
+    /// Whether the body is a coroutine. An `async` lambda is compiled the way
+    /// an `async function` is, as a state machine over a heap frame plus a
+    /// spawner, and `ret` above is what the *body* answers with rather than
+    /// what a caller gets, which is a promise of it.
+    pub is_async: bool,
 }
 
 impl Analysis {
@@ -392,6 +426,9 @@ pub struct Infer<'a> {
     /// `noUncheckedIndexedAccess`.
     unchecked_index: bool,
     in_async: bool,
+    /// What `yield` in the body being checked must hand over, when that body
+    /// is a generator.
+    yield_ty: Option<Ty>,
     /// Flow-narrowed types, keyed by a canonical access path.
     narrowed: HashMap<String, Ty>,
     /// Final pass: record per-node reprs instead of only propagating.
@@ -495,6 +532,7 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         force_f64: false,
         unchecked_index: opts.unchecked_index,
         in_async: false,
+        yield_ty: None,
         narrowed: HashMap::new(),
         recording: false,
         this_sym: Vec::new(),
@@ -506,6 +544,8 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
     inf.a.enum_scope = vec![HashMap::new(); n];
 
     inf.builtin_error();
+    inf.builtin_aggregate_error();
+    inf.builtin_cancellation_error();
     // Dependency-first, so that by the time a file's imports are bound the
     // file they name has had its declarations collected.
     for f in graph.order.clone() {
@@ -577,8 +617,18 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
     inf.recording = true;
     inf.each_file(|inf, p| inf.repr_pass(p));
 
+    // Literal string types have done their work: every check that needed to
+    // know `"pending"` is not a `Status` has run. From here down they are a
+    // `string` in every machine sense, so they are erased rather than threaded
+    // through eighty-odd places that ask whether a type is `Ty::Str`. Missing
+    // one of those is a wrong answer, not a compile error, which is why this
+    // is a single pass and not a wider match.
+    erase_literal_types(&mut inf.a);
+
     // Tuples borrow the structural-layout machinery, so every tuple type that
-    // survived type checking needs a layout allocated before codegen.
+    // survived type checking needs a layout allocated before codegen. It keys
+    // its layouts on the type list, so it runs after the erasure or a lookup
+    // made with an erased type misses the layout interned with a literal one.
     inf.intern_all_tuples();
 
     // Pass D: escape analysis.
@@ -1240,6 +1290,113 @@ impl<'a> Infer<'a> {
     /// The fields arrive in the order they were written, which is the order
     /// `Object.keys` has to answer in, and are laid out sorted, which is what
     /// makes a field offset well defined for both spellings.
+    /// `{ status: "fulfilled"; value: T } | { status: "rejected"; reason: Error }`,
+    /// which is what `Promise.allSettled` answers with. An ordinary
+    /// discriminated union, built here rather than written by the program.
+    fn settled_union(&mut self, value: Ty) -> Ty {
+        let ok = self.intern_shape(vec![
+            Field {
+                name: "status".into(),
+                ty: Ty::StrLit("fulfilled".into()),
+                repr: Repr::F64,
+            },
+            Field { name: "value".into(), ty: value, repr: Repr::F64 },
+        ]);
+        let bad = self.intern_shape(vec![
+            Field {
+                name: "status".into(),
+                ty: Ty::StrLit("rejected".into()),
+                repr: Repr::F64,
+            },
+            Field { name: "reason".into(), ty: Ty::Class("Error".into()), repr: Repr::F64 },
+        ]);
+        self.union_of("status", vec![("fulfilled".into(), ok), ("rejected".into(), bad)])
+            .expect("two members make a union")
+    }
+
+    /// Build a discriminated union from its object members, or say what stopped
+    /// it. The discriminant is a field every member has whose type is a string
+    /// literal, and whose literal is different in each: that is exactly the
+    /// condition under which `x.tag === "..."` decides which member `x` is.
+    fn build_union(&mut self, span: Span, members: &[(Span, Ty)]) -> Ty {
+        let idx: Vec<u32> = members
+            .iter()
+            .map(|(_, t)| match t {
+                Ty::Shape(i) => *i,
+                _ => unreachable!("build_union takes object members only"),
+            })
+            .collect();
+
+        // A field is a candidate when every member has it with a literal type.
+        // `tsc` allows a member to hold a union of literals here; this wants
+        // one literal per member, because the tag has to be a single value.
+        let first = &self.a.shapes[idx[0] as usize];
+        let mut candidates: Vec<String> = first
+            .fields
+            .iter()
+            .filter(|f| matches!(f.ty, Ty::StrLit(_)))
+            .map(|f| f.name.clone())
+            .collect();
+        candidates.retain(|name| {
+            idx.iter().all(|i| {
+                matches!(
+                    self.a.shapes[*i as usize].field(name).map(|(_, f)| &f.ty),
+                    Some(Ty::StrLit(_))
+                )
+            })
+        });
+        // And the literals it holds must all differ, or the tag does not tell
+        // the members apart.
+        candidates.retain(|name| {
+            let mut seen: Vec<&str> = Vec::new();
+            for i in &idx {
+                let Some((_, f)) = self.a.shapes[*i as usize].field(name) else {
+                    return false;
+                };
+                let Ty::StrLit(v) = &f.ty else { return false };
+                if seen.contains(&v.as_str()) {
+                    return false;
+                }
+                seen.push(v);
+            }
+            true
+        });
+
+        let Some(tag) = candidates.first().cloned() else {
+            self.err(
+                span,
+                r#"a union of object types needs a discriminant: one field every member declares with a different string literal type, as in `{ status: "fulfilled" } | { status: "rejected" }`"#,
+            );
+            return Ty::Num;
+        };
+        if candidates.len() > 1 {
+            self.err(
+                span,
+                format!(
+                    "this union has more than one field that could be its discriminant \
+                     ({}); which one tags it is then ambiguous",
+                    candidates.join(", ")
+                ),
+            );
+            return Ty::Num;
+        }
+
+        let mut list: Vec<(String, u32)> = Vec::new();
+        for i in &idx {
+            let Some((_, f)) = self.a.shapes[*i as usize].field(&tag) else { continue };
+            let Ty::StrLit(v) = &f.ty else { continue };
+            list.push((v.clone(), *i));
+        }
+        // Two spellings of the same union are one type, so the members are put
+        // in a canonical order and an existing entry is reused.
+        list.sort();
+        if let Some(u) = self.a.unions.iter().position(|u| u.tag == tag && u.members == list) {
+            return Ty::Union(u as u32);
+        }
+        self.a.unions.push(UnionInfo { tag, members: list });
+        Ty::Union(self.a.unions.len() as u32 - 1)
+    }
+
     fn intern_shape(&mut self, mut fields: Vec<Field>) -> u32 {
         let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
         fields.sort_by(layout_cmp);
@@ -1384,26 +1541,71 @@ impl<'a> Infer<'a> {
                 let ret = self.resolve(&f.return_type.type_annotation);
                 Ty::Fn(Box::new(crate::ty::FnTy { params, ret }))
             }
-            // Only `T | null` and `T | undefined` are supported. A general
-            // union has no single machine layout.
+            // `T | null` and `T | undefined`, and a union of string literal
+            // types. A union of anything else has no single machine layout.
             TSType::TSUnionType(u) => {
                 let mut base: Option<Ty> = None;
                 let mut n = Nullish { null: false, undef: false };
+                // Collected separately because they combine into one type
+                // rather than picking a single base: `"a" | "b"` is a set.
+                let mut lits: Vec<String> = Vec::new();
+                // Object members, held with their spans so a rejection can
+                // point at the one that made the union undecidable.
+                let mut shapes: Vec<(Span, Ty)> = Vec::new();
                 for m in &u.types {
                     let r = self.resolve(m);
                     match r {
                         Ty::Null => n.null = true,
                         Ty::Undef => n.undef = true,
-                        r if base.is_none() => base = Some(r),
+                        Ty::StrLit(v) if base.is_none() => lits.push(v),
+                        Ty::StrSet(vs) if base.is_none() => lits.extend(vs),
+                        r if base.is_none() && lits.is_empty() => base = Some(r),
                         r if base.as_ref() == Some(&r) => {}
-                        _ => {
+                        // Two object layouts. Collect the rest and decide
+                        // once they are all in: a discriminated union needs to
+                        // see every member before it can say which field tags
+                        // them apart.
+                        r @ Ty::Shape(_) if matches!(base, Some(Ty::Shape(_))) => {
+                            shapes.push((m.span(), r));
+                        }
+                        r => {
+                            // Name what made it a union this compiler cannot
+                            // lay out, rather than the union as a whole: the
+                            // member is what has to change.
+                            let had = match (&base, lits.first()) {
+                                (Some(b), _) => format!("`{b}`"),
+                                (None, Some(l)) => format!("`\"{l}\"`"),
+                                (None, None) => "the members before it".to_string(),
+                            };
                             self.err(
-                                u.span,
-                                "only unions with `null` and `undefined` are supported",
+                                m.span(),
+                                format!(
+                                    "a union of `{r}` with {had} has no single \
+                                     representation; only `null`, `undefined`, \
+                                     unions of string literal types and \
+                                     discriminated unions of object types are \
+                                     supported"
+                                ),
                             );
                             return Ty::Num;
                         }
                     }
+                }
+                if !shapes.is_empty() {
+                    let mut all = vec![(u.types[0].span(), base.clone().unwrap())];
+                    all.extend(shapes);
+                    let ty = self.build_union(u.span, &all);
+                    return if n.null || n.undef { ty.opt_with(n) } else { ty };
+                }
+                if !lits.is_empty() {
+                    lits.sort();
+                    lits.dedup();
+                    let set = if lits.len() == 1 {
+                        Ty::StrLit(lits.remove(0))
+                    } else {
+                        Ty::StrSet(lits)
+                    };
+                    return if n.null || n.undef { set.opt_with(n) } else { set };
                 }
                 match base {
                     Some(b) if n.null || n.undef => b.opt_with(n),
@@ -1434,6 +1636,18 @@ impl<'a> Infer<'a> {
                     // reaching for it is an error rather than a wrong answer.
                     "TemplateStringsArray" => return Ty::Array(Box::new(Ty::Str)),
                     "Promise" => return Ty::Promise(Box::new(arg(self, 0))),
+                    // `Generator<T, TReturn, TNext>`: only the yielded type is
+                    // carried. A `return` with a value and a `next(v)` that
+                    // sends one are both compile errors, so the other two
+                    // parameters would describe nothing.
+                    "Generator" | "IterableIterator" | "Iterable" | "Iterator" => {
+                        return Ty::Gen(Box::new(arg(self, 0)))
+                    }
+                    "AsyncGenerator" | "AsyncIterableIterator" | "AsyncIterable"
+                    | "AsyncIterator" => return Ty::AsyncGen(Box::new(arg(self, 0))),
+                    "AbortController" => return Ty::Controller,
+                    "AbortSignal" => return Ty::Signal,
+                    "TaskGroup" => return Ty::Group(Box::new(arg(self, 0))),
                     "Set" | "ReadonlySet" => return Ty::Set(Box::new(arg(self, 0))),
                     "Map" | "ReadonlyMap" => {
                         let k = arg(self, 0);
@@ -1478,6 +1692,22 @@ impl<'a> Infer<'a> {
             {
                 self.resolve(&o.type_annotation)
             }
+            // `"fulfilled"` as a type. Only string literals: a numeric
+            // literal type would need the value to survive into a `number`,
+            // which has no spare bit pattern to distinguish it from any other
+            // double, and a boolean one buys nothing `true`/`false` does not.
+            TSType::TSLiteralType(l) => match &l.literal {
+                TSLiteral::StringLiteral(sl) => Ty::StrLit(sl.value.as_str().to_string()),
+                TSLiteral::BooleanLiteral(_) => Ty::Bool,
+                other => {
+                    self.err(
+                        other.span(),
+                        "only a string literal type is supported; a numeric \
+                         literal type has no representation distinct from `number`",
+                    );
+                    Ty::Num
+                }
+            },
             TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_) => {
                 self.err(
                     t.span(),
@@ -1571,6 +1801,119 @@ impl<'a> Infer<'a> {
             },
         );
         self.a.builtin_error = true;
+    }
+
+    /// `AggregateError`, which is what `Promise.any` rejects with when every
+    /// input rejected. An ordinary class extending `Error`, with the reasons in
+    /// an `errors` field.
+    ///
+    /// Synthesised only where the program can reach it. Declaring it makes
+    /// `Error` polymorphic, which puts a vtable pointer in front of every
+    /// `Error` in the program, and no program should pay that for a class it
+    /// never names. The test is textual because it has to run before anything
+    /// is collected: a false positive costs one class nothing else refers to.
+    fn builtin_aggregate_error(&mut self) {
+        if !self.a.builtin_error || self.a.classes.contains_key("AggregateError") {
+            return;
+        }
+        let reaches = self.graph.units.iter().any(|u| {
+            u.source.contains("AggregateError") || u.source.contains(".any")
+        });
+        if !reaches {
+            return;
+        }
+        self.taken.insert("AggregateError".into());
+        for s in &mut self.a.class_scope {
+            s.insert("AggregateError".into(), "AggregateError".into());
+        }
+        self.a.class_order.push("AggregateError".into());
+        // Extending `Error` makes both ends polymorphic. The pass that does
+        // this walks the classes the program declares, and a synthesised one
+        // is not among them, so it says so here instead. Without it `Error`
+        // keeps `message` at offset zero while `AggregateError` has a vtable
+        // in front of it, and the two disagree about where the field is.
+        if let Some(b) = self.a.classes.get_mut("Error") {
+            b.polymorphic = true;
+        }
+        self.a.classes.insert(
+            "AggregateError".into(),
+            ClassInfo {
+                name: "AggregateError".into(),
+                base: Some("Error".into()),
+                vslots: vec![],
+                polymorphic: true,
+                getters: HashMap::new(),
+                setters: HashMap::new(),
+                statics: vec![],
+                static_methods: HashMap::new(),
+                // `message` is inherited from `Error` and prepended by the
+                // hierarchy pass, so only the new field is named here.
+                fields: vec![Field {
+                    name: "errors".into(),
+                    ty: Ty::Array(Box::new(Ty::Class("Error".into()))),
+                    repr: Repr::F64,
+                }],
+                methods: HashMap::new(),
+                ctor: None,
+                ctor_repr: vec![],
+                ctor_min: 0,
+                size: 8,
+            },
+        );
+    }
+
+    /// `CancellationError`, which is what a task cancelled with no reason of
+    /// its own throws: a group cancelling its children, rather than an
+    /// `abort(reason)` that says what to throw.
+    ///
+    /// Synthesised on the same terms as `AggregateError`, and for the same
+    /// reason: extending `Error` makes it polymorphic, which puts a vtable
+    /// pointer in front of every `Error` in the program, and no program should
+    /// pay that for a class it cannot reach.
+    fn builtin_cancellation_error(&mut self) {
+        if !self.a.builtin_error || self.a.classes.contains_key("CancellationError") {
+            return;
+        }
+        let reaches = self.graph.units.iter().any(|u| {
+            u.source.contains("CancellationError")
+                || u.source.contains("AbortController")
+                || u.source.contains("AbortSignal")
+                // A group cancels what it started when a child fails or the
+                // body gives up, and a child cancelled that way has no reason
+                // of its own, so this is what it throws.
+                || u.source.contains("taskGroup")
+        });
+        if !reaches {
+            return;
+        }
+        self.taken.insert("CancellationError".into());
+        for s in &mut self.a.class_scope {
+            s.insert("CancellationError".into(), "CancellationError".into());
+        }
+        self.a.class_order.push("CancellationError".into());
+        if let Some(b) = self.a.classes.get_mut("Error") {
+            b.polymorphic = true;
+        }
+        self.a.classes.insert(
+            "CancellationError".into(),
+            ClassInfo {
+                name: "CancellationError".into(),
+                base: Some("Error".into()),
+                vslots: vec![],
+                polymorphic: true,
+                getters: HashMap::new(),
+                setters: HashMap::new(),
+                statics: vec![],
+                static_methods: HashMap::new(),
+                // `message` is inherited and prepended by the hierarchy pass.
+                fields: vec![],
+                methods: HashMap::new(),
+                ctor: None,
+                ctor_repr: vec![],
+                ctor_min: 0,
+                size: 8,
+            },
+        );
     }
 
     /// Every `enum`, with each member's value worked out. Nothing about an
@@ -1745,13 +2088,22 @@ impl<'a> Infer<'a> {
                         // `fns` like any other function's, which is what makes
                         // the representation fixpoint reach it.
                         let key = format!("{name}.static.{mname}");
+                        if f.generator {
+                            self.err(
+                                m.span,
+                                "a generator method is not supported yet: write it as a `function*` or an `async function*` and call that",
+                            );
+                        }
                         static_methods.insert(mname.clone(), key.clone());
+                        let ret = unwrap_async(ret, f.r#async);
                         self.a.fns.insert(
                             key.clone(),
                             FnSig {
                                 min_args: required_args(&f.params),
                                 rest: f.params.rest.is_some(),
-                                is_async: false,
+                                is_async: f.r#async,
+                                is_generator: false,
+                                yields: Ty::Void,
                                 ll_name: format!("@ts.{key}"),
                                 params,
                                 ret,
@@ -1784,13 +2136,24 @@ impl<'a> Infer<'a> {
                                     Some(a) => self.resolve(&a.type_annotation),
                                     None => Ty::Void,
                                 };
+                                // The body returns `T`; callers see
+                                // `Promise<T>`, exactly as for a function.
+                                let ret = unwrap_async(ret, f.r#async);
+                                if f.generator {
+                                    self.err(
+                                        m.span,
+                                        "a generator method is not supported yet: write it as a `function*` or an `async function*` and call that",
+                                    );
+                                }
                                 let n = params.len();
                                 methods.insert(
                                     mname.clone(),
                                     FnSig {
                                         min_args: required_args(&f.params),
                                         rest: f.params.rest.is_some(),
-                                        is_async: false,
+                                        is_async: f.r#async,
+                                        is_generator: false,
+                                        yields: Ty::Void,
                                         ll_name: format!("@ts.{name}.{mname}"),
                                         params,
                                         ret,
@@ -1815,6 +2178,8 @@ impl<'a> Infer<'a> {
                                     min_args: n,
                                     rest: false,
                                     is_async: false,
+                                    is_generator: false,
+                                    yields: Ty::Void,
                                     ll_name: format!(
                                         "@ts.{name}.{}{pname}",
                                         if is_get { "get$" } else { "set$" }
@@ -1980,9 +2345,6 @@ impl<'a> Infer<'a> {
                 self.err(f.span, "function needs a name");
                 continue;
             };
-            if f.generator {
-                self.err(f.span, "generator functions are not supported");
-            }
             let local = id.name.as_str().to_string();
             let name = self.unique(&local);
             self.a.fn_scope[file].insert(local, name.clone());
@@ -1991,14 +2353,31 @@ impl<'a> Infer<'a> {
                 Some(a) => self.resolve(&a.type_annotation),
                 None => Ty::Void,
             };
-            // The body returns `T`; callers see `Promise<T>`.
-            let ret = if f.r#async {
-                match &declared {
-                    Ty::Promise(t) => (**t).clone(),
-                    other => other.clone(),
+            // The body returns `T`; callers see `Promise<T>`. A generator's
+            // body returns nothing at all: what it hands over goes through
+            // `yield`, and the declared `Generator<T>` says what that is. An
+            // `async function*` is annotated `AsyncGenerator<T>` and is the
+            // same state machine, suspending at `await` as well.
+            let yields = match (&declared, f.generator, f.r#async) {
+                (Ty::Gen(t), true, false) => (**t).clone(),
+                (Ty::AsyncGen(t), true, true) => (**t).clone(),
+                (_, true, false) => {
+                    self.err(f.span, "a generator function needs a `Generator<T>` return type");
+                    Ty::Num
                 }
+                (_, true, true) => {
+                    self.err(
+                        f.span,
+                        "an `async function*` needs an `AsyncGenerator<T>` return type",
+                    );
+                    Ty::Num
+                }
+                _ => Ty::Void,
+            };
+            let ret = if f.generator {
+                Ty::Void
             } else {
-                declared
+                unwrap_async(declared, f.r#async)
             };
             let n = params.len();
             self.a.fns.insert(
@@ -2007,6 +2386,8 @@ impl<'a> Infer<'a> {
                     min_args: required_args(&f.params),
                     rest: f.params.rest.is_some(),
                     is_async: f.r#async,
+                    is_generator: f.generator,
+                    yields,
                     ll_name: format!("@ts.{name}"),
                     params,
                     ret,
@@ -2121,6 +2502,18 @@ fn declared_names(d: &Declaration<'_>) -> Vec<String> {
 
 /// Parameters that must be supplied: everything before the first default or
 /// optional marker.
+/// What the body of a function returns, given what its signature says.
+///
+/// An `async` function's declared type is what the caller sees, and the body
+/// returns what is inside it. Writing `Promise<T>` and returning `T` is the
+/// only shape the language allows, so the two differ by exactly this.
+fn unwrap_async(declared: Ty, is_async: bool) -> Ty {
+    match (&declared, is_async) {
+        (Ty::Promise(t), true) => (**t).clone(),
+        _ => declared,
+    }
+}
+
 pub fn required_args(params: &FormalParameters<'_>) -> usize {
     params
         .items
@@ -2181,6 +2574,11 @@ impl<'a> Infer<'a> {
         let sig = self.a.fns[&name].clone();
         self.bind_params(&f.params, &sig.params);
         let prev = self.cur_fn.replace(FnKey::Free(name));
+        let prev_yield = std::mem::replace(
+            &mut self.yield_ty,
+            sig.is_generator.then(|| sig.yields.clone()),
+        );
+        let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
         if let Some(body) = &f.body {
             for s in &body.statements {
                 self.tc_stmt(s);
@@ -2191,6 +2589,8 @@ impl<'a> Infer<'a> {
         } else {
             self.err(f.span, "function needs a body");
         }
+        self.yield_ty = prev_yield;
+        self.in_async = prev_async;
         self.cur_fn = prev;
     }
 
@@ -2334,6 +2734,11 @@ impl<'a> Infer<'a> {
         }
         match (got, want) {
             (Ty::Class(a), Ty::Class(b)) => Self::derives_from(&self.a, a, b),
+            // A member of a union is a value of it. Nothing goes the other
+            // way: which member a union holds is not known until it narrows.
+            (Ty::Shape(i), Ty::Union(u)) => {
+                self.a.unions[*u as usize].members.iter().any(|(_, s)| s == i)
+            }
             (Ty::Shape(a), Ty::Shape(b)) => {
                 let (sa, sb) = (&self.a.shapes[*a as usize], &self.a.shapes[*b as usize]);
                 sa.fields.len() == sb.fields.len()
@@ -2342,6 +2747,12 @@ impl<'a> Infer<'a> {
                     })
             }
             (g, Ty::Opt(w, _)) => self.compatible(g, w),
+            // `never` is the bottom type: nothing ever produces a value of it,
+            // so it stands in wherever a value is wanted. `Promise.reject`
+            // hands back a `Promise<never>`, and that has to sit in an array
+            // of `Promise<number>` the way TypeScript lets it.
+            (Ty::Promise(a), Ty::Promise(b)) if **a == Ty::Never || **b == Ty::Never => true,
+            (Ty::Promise(a), Ty::Promise(b)) => self.compatible(a, b),
             (Ty::Fn(a), Ty::Fn(b)) => {
                 a.params.len() <= b.params.len()
                     && a.params.iter().zip(&b.params).all(|(x, y)| self.compatible(x, y))
@@ -2370,11 +2781,31 @@ impl<'a> Infer<'a> {
                     (None, t) => self.err(r.span, format!("expected a `{t}` return value")),
                     (Some(e), Ty::Void) => {
                         self.tc_expr(e, None);
-                        self.err(r.span, "this function returns void");
+                        if self.yield_ty.is_some() {
+                            self.err(
+                                r.span,
+                                "a generator's `return` value needs the second type parameter of `Generator`, which nothing here carries",
+                            );
+                        } else {
+                            self.err(r.span, "this function returns void");
+                        }
                     }
                     (Some(e), t) => {
                         let got = self.tc_expr(e, Some(&t));
-                        self.check(e.span(), &got, &t);
+                        // `return somePromise` inside an `async` function is
+                        // an implicit await everywhere else. Here the body
+                        // returns the value and the caller is handed the
+                        // promise, so the two do not meet and the fix is to
+                        // say so rather than to leave the reader with a type
+                        // mismatch that reads like a mistake.
+                        if self.in_async && matches!(got.inner(), Ty::Promise(inner) if **inner == t) {
+                            self.err(
+                                r.span,
+                                format!("an `async` function here returns a `{t}` rather than a promise of one; write `return await ...`"),
+                            );
+                        } else {
+                            self.check(e.span(), &got, &t);
+                        }
                     }
                 }
             }
@@ -2425,16 +2856,44 @@ impl<'a> Infer<'a> {
             Statement::ForOfStatement(s) => {
                 let arr = self.tc_expr(&s.right, None);
                 let elem = match arr.inner() {
-                    Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) => (**e).clone(),
+                    Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) | Ty::Gen(e) => (**e).clone(),
+                    // An async generator hands over one promise per step, so
+                    // it is reachable only through `for await`. Without the
+                    // `await` the binding would be the step rather than the
+                    // value, which is a wrong answer rather than a missing
+                    // feature, so it is named here.
+                    Ty::AsyncGen(e) => {
+                        if !s.r#await {
+                            self.err(
+                                s.right.span(),
+                                format!("`for await...of` is what walks an `{arr}`; a plain `for...of` cannot"),
+                            );
+                        }
+                        (**e).clone()
+                    }
                     Ty::Str => Ty::Str,
                     Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
                     other => {
                         self.err(
                             s.right.span(),
-                            format!("`for...of` needs an array, iterator, set or string, got `{other}`"),
+                            format!("`for...of` needs an array, generator, iterator, set or string, got `{other}`"),
                         );
                         Ty::Num
                     }
+                };
+                // `for await (const v of xs)` waits on each element, so the
+                // binding is what the element resolves to rather than the
+                // promise itself.
+                let elem = if s.r#await {
+                    if !self.in_async {
+                        self.err(s.span, "`for await` outside an async function");
+                    }
+                    match elem.inner() {
+                        Ty::Promise(t) => (**t).clone(),
+                        other => other.clone(),
+                    }
+                } else {
+                    elem
                 };
                 if let ForStatementLeft::VariableDeclaration(d) = &s.left {
                     let mutable = d.kind != VariableDeclarationKind::Const;
@@ -2761,7 +3220,17 @@ impl<'a> Infer<'a> {
             Expression::NullLiteral(_) => Ty::Null,
             Expression::NumericLiteral(_) => Ty::Num,
             Expression::BooleanLiteral(_) => Ty::Bool,
-            Expression::StringLiteral(_) => Ty::Str,
+            // A string literal takes a literal type only where one is wanted.
+            // Everywhere else it is a `string`, so `let s = "a"` stays widened
+            // the way `let` does in TypeScript. Giving it the literal type even
+            // when it does not match the hint is deliberate: the error then
+            // reads `expected "a", found "b"` rather than naming `string`.
+            Expression::StringLiteral(sl) => match hint.map(Ty::inner) {
+                Some(Ty::StrLit(_) | Ty::StrSet(_)) => {
+                    Ty::StrLit(sl.value.as_str().to_string())
+                }
+                _ => Ty::Str,
+            },
             Expression::TemplateLiteral(t) => {
                 for x in &t.expressions {
                     let ty = self.tc_expr(x, None);
@@ -2854,6 +3323,63 @@ impl<'a> Infer<'a> {
                     Ty::Promise(inner) => (**inner).clone(),
                     other => other.clone(),
                 }
+            }
+            // `yield v` hands `v` to whoever called `next()`. What comes back
+            // in is always `undefined`, because `next(v)` with an argument is
+            // an error: carrying the sent value would need the third parameter
+            // of `Generator`, which nothing here reads.
+            Expression::YieldExpression(y) => {
+                let Some(want) = self.yield_ty.clone() else {
+                    self.err(y.span, "`yield` outside a generator function");
+                    return Ty::Undef;
+                };
+                // `yield* inner` hands over everything `inner` hands over.
+                // Its own value is `inner`'s `return` value, which is always
+                // `undefined` here because a generator that returns one is
+                // rejected above.
+                if y.delegate {
+                    let Some(e) = &y.argument else {
+                        self.err(y.span, "`yield*` needs something to delegate to");
+                        return Ty::Undef;
+                    };
+                    let got = self.tc_expr(e, None);
+                    let inner = match got.inner() {
+                        Ty::Gen(t) | Ty::Array(t) | Ty::Iter(t) | Ty::Set(t) => (**t).clone(),
+                        Ty::Str => Ty::Str,
+                        // Delegating to an async generator suspends on every
+                        // step, which only an `async function*` can do.
+                        Ty::AsyncGen(t) => {
+                            if !self.in_async {
+                                self.err(
+                                    e.span(),
+                                    format!("`yield* {got}` suspends, so it needs an `async function*`"),
+                                );
+                            }
+                            (**t).clone()
+                        }
+                        other => {
+                            self.err(
+                                e.span(),
+                                format!("`yield*` needs a generator, array, iterator, set or string, got `{other}`"),
+                            );
+                            return Ty::Undef;
+                        }
+                    };
+                    self.check_assign(e.span(), &inner, &want);
+                    return Ty::Undef;
+                }
+                match &y.argument {
+                    Some(e) => {
+                        let got = self.tc_expr(e, Some(&want));
+                        self.check_assign(e.span(), &got, &want);
+                    }
+                    None => {
+                        if want != Ty::Undef && want != Ty::Void {
+                            self.err(y.span, format!("`yield` here has to hand over a {want}"));
+                        }
+                    }
+                }
+                Ty::Undef
             }
             // `this.#x` is an ordinary field under a name no ordinary property
             // can collide with, so the layout carries it like any other.
@@ -2969,8 +3495,29 @@ impl<'a> Infer<'a> {
                 let a = self.tc_expr(&c.consequent, hint);
                 self.unnarrow(saved);
                 let saved = self.narrow(&c.test, false);
-                let b = self.tc_expr(&c.alternate, Some(&a));
+                // Both arms answer to the same context, so the second is typed
+                // against the hint rather than against the first arm wherever
+                // literal types are in play. Otherwise the first arm has
+                // already narrowed to `"a"` and `cond ? "a" : "b"` cannot type.
+                let lit_hint = hint.filter(|h| {
+                    matches!(h.inner(), Ty::StrLit(_) | Ty::StrSet(_) | Ty::Union(_))
+                });
+                let b = self.tc_expr(&c.alternate, lit_hint.or(Some(&a)));
                 self.unnarrow(saved);
+                if let Some(j) = join_str_lits(&a, &b) {
+                    return j;
+                }
+                // Two members of the same union are that union, not one of
+                // them: `cond ? okShape : errShape` under a `Settled` hint
+                // answers `Settled`.
+                if let Some(h) = hint.map(Ty::inner) {
+                    if matches!(h, Ty::Union(_))
+                        && self.compatible(&a, h)
+                        && self.compatible(&b, h)
+                    {
+                        return h.clone();
+                    }
+                }
                 self.check(c.alternate.span(), &b, &a);
                 a
             }
@@ -3110,6 +3657,17 @@ impl<'a> Infer<'a> {
                     self.err(f.span, "function expression needs a body");
                     return Ty::Num;
                 };
+                // A generator has a state machine and a frame; a function
+                // expression here is a closure over an environment and has
+                // neither. Saying so beats the `yield` outside a generator
+                // this would otherwise report from inside the body.
+                if f.generator {
+                    self.err(
+                        f.span,
+                        "a generator function expression is not supported yet: declare it as a `function*` and name it",
+                    );
+                    return Ty::Num;
+                }
                 self.tc_lambda(
                     e.node_id(),
                     &f.params,
@@ -3120,10 +3678,40 @@ impl<'a> Infer<'a> {
                 )
             }
             Expression::ObjectExpression(o) => {
-                let want = match hint.map(|h| h.inner()) {
-                    Some(Ty::Shape(i)) => Some(self.a.shapes[*i as usize].clone()),
+                // Under a union hint the literal answers to one member, and
+                // which one is settled by the discriminant it writes. Without
+                // this the fields get no hint at all, so `status: "fulfilled"`
+                // stays a `string` and the literal matches no member.
+                let want_shape = match hint.map(|h| h.inner()) {
+                    Some(Ty::Shape(i)) => Some(*i),
+                    Some(Ty::Union(u)) => {
+                        let info = self.a.unions[*u as usize].clone();
+                        let written = object_literal_str(o, &info.tag);
+                        match written.as_deref().and_then(|v| info.member_of(v)) {
+                            Some(i) => Some(i),
+                            None => {
+                                self.err(
+                                    o.span,
+                                    match written {
+                                        Some(v) => format!(
+                                            "no member of this union has `{}` of \"{v}\"",
+                                            info.tag
+                                        ),
+                                        None => format!(
+                                            "an object literal for a union has to write \
+                                             its discriminant `{}` as a string literal, \
+                                             so which member it is can be decided here",
+                                            info.tag
+                                        ),
+                                    },
+                                );
+                                None
+                            }
+                        }
+                    }
                     _ => None,
                 };
+                let want = want_shape.map(|i| self.a.shapes[i as usize].clone());
                 let mut fields: Vec<Field> = Vec::new();
                 for prop in &o.properties {
                     let ObjectPropertyKind::ObjectProperty(pr) = prop else {
@@ -3150,7 +3738,11 @@ impl<'a> Infer<'a> {
                     fields.push(Field { name, ty, repr: Repr::Int });
                 }
                 let written: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
-                if let (Some(w), Some(i)) = (&want, hint.map(|h| h.inner())) {
+                // Under a union hint the answer is the member layout, not the
+                // union: assignability takes it the rest of the way, and the
+                // narrower type is what a `const` should keep.
+                let target = want_shape.map(Ty::Shape);
+                if let (Some(w), Some(i)) = (&want, target.as_ref().or(hint.map(|h| h.inner()))) {
                     // Missing optional fields default to null, so the literal
                     // still has the declared layout.
                     let mut ok = true;
@@ -3190,9 +3782,7 @@ impl<'a> Infer<'a> {
                         Some("regular expressions are not supported")
                     }
                     Expression::BigIntLiteral(_) => Some("`bigint` is not supported"),
-                    Expression::YieldExpression(_) => {
-                        Some("generators are not supported")
-                    }
+                    Expression::YieldExpression(_) => None,
                     _ => None,
                 };
                 match what {
@@ -3640,9 +4230,19 @@ impl<'a> Infer<'a> {
 
     fn tc_member_of(&mut self, obj: Ty, prop: &str, span: Span) -> Ty {
         let m_span = span;
+        // `"one".length` is `string`'s `length`.
+        let obj = obj.widen_lits();
         match (obj.inner(), prop) {
             // A tuple's length is a compile-time constant.
             (Ty::Tuple(_), "length") => Ty::Num,
+            // The controller and its signal are one object; `.signal` is a
+            // retyping rather than a read.
+            (Ty::Controller, "signal") => Ty::Signal,
+            (Ty::Signal, "aborted") => Ty::Bool,
+            // `tsc` types `reason` as `any`, which accepts this and everything
+            // else. What `abort` is given here is an `Error`, so that is what
+            // comes back out.
+            (Ty::Signal, "reason") => Ty::Class("Error".into()).opt(),
             (Ty::Shape(i), _) => {
                 let sh = &self.a.shapes[*i as usize];
                 match sh.field(prop) {
@@ -3653,6 +4253,48 @@ impl<'a> Infer<'a> {
                         Ty::Num
                     }
                 }
+            }
+            // Before it narrows, a union offers what every member agrees on:
+            // the discriminant, as the set of literals it can hold, and any
+            // field they all declare with the same type. Reaching for a field
+            // only one member has is the error that narrowing exists to fix.
+            (Ty::Union(u), _) => {
+                let info = self.a.unions[*u as usize].clone();
+                if prop == info.tag {
+                    let mut vs: Vec<String> =
+                        info.members.iter().map(|(l, _)| l.clone()).collect();
+                    vs.sort();
+                    vs.dedup();
+                    return if vs.len() == 1 { Ty::StrLit(vs.remove(0)) } else { Ty::StrSet(vs) };
+                }
+                // Everything else waits for narrowing, including a field
+                // every member happens to declare. Members are laid out
+                // independently, so a shared field is not at a shared offset,
+                // and reading one without knowing the member would need the
+                // tag to pick an offset at run time. Narrowing settles it at
+                // compile time instead, and costs nothing.
+                let shared = info
+                    .members
+                    .iter()
+                    .all(|(_, sh)| self.a.shapes[*sh as usize].field(prop).is_some());
+                self.err(
+                    m_span,
+                    if shared {
+                        format!(
+                            "`{prop}` is on every member of this union, but they are \
+                             laid out separately, so it has no single offset; narrow \
+                             with `x.{} === \"...\"` first",
+                            info.tag
+                        )
+                    } else {
+                        format!(
+                            "`{prop}` is not on every member of this union; narrow \
+                             with `x.{} === \"...\"` first",
+                            info.tag
+                        )
+                    },
+                );
+                Ty::Num
             }
             (Ty::Map(..), "size") | (Ty::Set(_), "size") => Ty::Num,
             (Ty::Array(_), "length") | (Ty::Str, "length") => Ty::Num,
@@ -3719,6 +4361,40 @@ impl<'a> Infer<'a> {
                 let prev = self.narrowed.insert(key.clone(), Ty::Class(to));
                 return vec![(key, prev)];
             }
+            // `r.status === "fulfilled"` is what makes a discriminated union
+            // usable: it decides which member `r` is, so `r.value` becomes
+            // reachable and `r.reason` becomes an error. This is the whole
+            // point of the discriminant.
+            if matches!(b.operator, B::StrictEquality | B::StrictInequality) {
+                let eq = b.operator == B::StrictEquality;
+                let pair = union_tag_test(&b.left, &b.right)
+                    .or_else(|| union_tag_test(&b.right, &b.left));
+                if let Some((obj, prop, lit)) = pair {
+                    if let Some(key) = self.path_key(obj) {
+                        let cur = match self.narrowed.get(&key) {
+                            Some(t) => t.clone(),
+                            None => self.path_ty(obj),
+                        };
+                        if let Ty::Union(u) = cur.inner() {
+                            let info = self.a.unions[*u as usize].clone();
+                            if prop == info.tag {
+                                // The branch that took the test keeps the one
+                                // member; the other branch keeps the rest.
+                                let keep: Vec<(String, u32)> = info
+                                    .members
+                                    .iter()
+                                    .filter(|(l, _)| (l == &lit) == (eq == positive))
+                                    .cloned()
+                                    .collect();
+                                if let Some(t) = self.union_of(&info.tag, keep) {
+                                    let prev = self.narrowed.insert(key.clone(), t);
+                                    return vec![(key, prev)];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         let (target, want_nonnull, remove) = match test {
             Expression::Identifier(_) | Expression::StaticMemberExpression(_) => {
@@ -3784,6 +4460,40 @@ impl<'a> Infer<'a> {
         vec![(key, prev)]
     }
 
+    /// The type a subset of a union's members makes: one member is that
+    /// member's layout, several are a union of them, and none is nothing to
+    /// narrow to.
+    fn union_of(&mut self, tag: &str, mut members: Vec<(String, u32)>) -> Option<Ty> {
+        match members.len() {
+            0 => None,
+            1 => Some(Ty::Shape(members.remove(0).1)),
+            _ => {
+                members.sort();
+                if let Some(u) =
+                    self.a.unions.iter().position(|u| u.tag == tag && u.members == members)
+                {
+                    return Some(Ty::Union(u as u32));
+                }
+                self.a.unions.push(UnionInfo { tag: tag.to_string(), members });
+                Some(Ty::Union(self.a.unions.len() as u32 - 1))
+            }
+        }
+    }
+
+    /// The function type of a field named `prop` on this receiver, when it has
+    /// one. This is what makes `box.callback(x)` a call rather than an error.
+    fn callable_field(&self, recv: &Ty, prop: &str) -> Option<Box<crate::ty::FnTy>> {
+        let ty = match recv {
+            Ty::Shape(i) => self.a.shapes.get(*i as usize)?.field(prop).map(|(_, f)| &f.ty),
+            Ty::Class(c) => self.a.classes.get(c)?.field(prop).map(|(_, f)| &f.ty),
+            _ => None,
+        }?;
+        match ty {
+            Ty::Fn(f) => Some(f.clone()),
+            _ => None,
+        }
+    }
+
     /// The declared type of an access path, ignoring any narrowing.
     fn path_ty(&mut self, e: &Expression<'_>) -> Ty {
         match e {
@@ -3828,6 +4538,17 @@ impl<'a> Infer<'a> {
 
     fn tc_new(&mut self, n: &'a NewExpression<'a>) -> Ty {
         let Some(cname) = self.new_target(&n.callee, n.span) else { return Ty::Num };
+        // The synthesised `AggregateError` inherits `Error`'s constructor,
+        // which takes a message and would leave `errors` empty. Rather than
+        // build one that quietly answers wrongly, say so: `Promise.any` is the
+        // only thing that produces one.
+        if cname == "AggregateError" && self.a.builtin_error {
+            self.err(
+                n.span,
+                "`AggregateError` is only produced by `Promise.any` here; declare a                  class of your own to construct one directly",
+            );
+            return Ty::Class("AggregateError".into());
+        }
         if cname == "Promise" {
             let t = match &n.type_arguments {
                 Some(a) => self.resolve(&a.params[0]),
@@ -3838,7 +4559,20 @@ impl<'a> Infer<'a> {
             } else {
                 Ty::Fn(Box::new(crate::ty::FnTy { params: vec![t.clone()], ret: Ty::Void }))
             };
-            let exec = Ty::Fn(Box::new(crate::ty::FnTy { params: vec![resolve], ret: Ty::Void }));
+            // An executor may take `reject` as well. A lambda that only names
+            // `resolve` still satisfies this, because a function of fewer
+            // parameters is assignable to one of more; the lowering passes as
+            // many arguments as the executor actually declares, since a
+            // closure is called through a pointer and handing it one more than
+            // it takes is undefined.
+            let reject = Ty::Fn(Box::new(crate::ty::FnTy {
+                params: vec![Ty::Class("Error".into())],
+                ret: Ty::Void,
+            }));
+            let exec = Ty::Fn(Box::new(crate::ty::FnTy {
+                params: vec![resolve, reject],
+                ret: Ty::Void,
+            }));
             match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
                     let got = self.tc_expr(e, Some(&exec));
@@ -3847,6 +4581,19 @@ impl<'a> Infer<'a> {
                 None => self.err(n.span, "`new Promise` needs an executor"),
             }
             return Ty::Promise(Box::new(t));
+        }
+        if cname == "AbortController" {
+            if !n.arguments.is_empty() {
+                self.err(n.span, "`new AbortController` takes no arguments");
+            }
+            return Ty::Controller;
+        }
+        if cname == "AbortSignal" {
+            self.err(
+                n.span,
+                "an `AbortSignal` comes from an `AbortController`; `new AbortSignal` is not constructible",
+            );
+            return Ty::Signal;
         }
         if cname == "Map" || cname == "Set" {
             for arg in &n.arguments {
@@ -4088,6 +4835,103 @@ impl<'a> Infer<'a> {
                                 let t = arg.map(|e| self.tc_expr(e, None)).unwrap_or(Ty::Void);
                                 Ty::Promise(Box::new(t))
                             }
+                            // Nothing ever comes back out of a rejection, so
+                            // there is no value type to name. `never` is
+                            // assignable to whatever the context wanted.
+                            "reject" => {
+                                if let Some(e) = arg {
+                                    self.tc_expr(e, None);
+                                }
+                                Ty::Promise(Box::new(Ty::Never))
+                            }
+                            "race" => {
+                                let t = arg.map(|e| self.tc_expr(e, None)).unwrap_or(Ty::Num);
+                                match t.inner() {
+                                    Ty::Array(inner) => match inner.inner() {
+                                        Ty::Promise(v) => Ty::Promise(v.clone()),
+                                        other => Ty::Promise(Box::new(other.clone())),
+                                    },
+                                    _ => {
+                                        self.err(c.span, "`Promise.race` needs an array of promises");
+                                        Ty::Num
+                                    }
+                                }
+                            }
+                            "allSettled" => {
+                                let t = arg.map(|e| self.tc_expr(e, None)).unwrap_or(Ty::Num);
+                                match t.inner() {
+                                    Ty::Array(inner) => {
+                                        let v = match inner.inner() {
+                                            Ty::Promise(v) => (**v).clone(),
+                                            other => other.clone(),
+                                        };
+                                        let u = self.settled_union(v);
+                                        Ty::Promise(Box::new(Ty::Array(Box::new(u))))
+                                    }
+                                    _ => {
+                                        self.err(
+                                            c.span,
+                                            "`Promise.allSettled` needs an array of promises",
+                                        );
+                                        Ty::Num
+                                    }
+                                }
+                            }
+                            "withResolvers" => {
+                                let t = match &c.type_arguments {
+                                    Some(a) if !a.params.is_empty() => self.resolve(&a.params[0]),
+                                    _ => {
+                                        self.err(
+                                            m.span,
+                                            "`Promise.withResolvers` needs its value type \
+                                             written out, as in \
+                                             `Promise.withResolvers<number>()`: there is no \
+                                             argument to infer it from",
+                                        );
+                                        Ty::Num
+                                    }
+                                };
+                                let resolve = Ty::Fn(Box::new(crate::ty::FnTy {
+                                    params: vec![t.clone()],
+                                    ret: Ty::Void,
+                                }));
+                                let reject = Ty::Fn(Box::new(crate::ty::FnTy {
+                                    params: vec![Ty::Class("Error".into())],
+                                    ret: Ty::Void,
+                                }));
+                                let fields = vec![
+                                    Field {
+                                        name: "promise".into(),
+                                        ty: Ty::Promise(Box::new(t)),
+                                        repr: Repr::F64,
+                                    },
+                                    Field { name: "reject".into(), ty: reject, repr: Repr::F64 },
+                                    Field { name: "resolve".into(), ty: resolve, repr: Repr::F64 },
+                                ];
+                                Ty::Shape(self.intern_shape(fields))
+                            }
+                            "any" => {
+                                let t = arg.map(|e| self.tc_expr(e, None)).unwrap_or(Ty::Num);
+                                if !self.a.classes.contains_key("AggregateError") {
+                                    self.err(
+                                        m.span,
+                                        "`Promise.any` rejects with an `AggregateError`, and \
+                                         this program declares an `Error` of its own, so there \
+                                         is no `Error` to extend",
+                                    );
+                                    return Ty::Num;
+                                }
+                                match t.inner() {
+                                    Ty::Array(inner) => match inner.inner() {
+                                        Ty::Promise(v) => Ty::Promise(v.clone()),
+                                        other => Ty::Promise(Box::new(other.clone())),
+                                    },
+                                    _ => {
+                                        self.err(c.span, "`Promise.any` needs an array of promises");
+                                        Ty::Num
+                                    }
+                                }
+                            }
                             _ => {
                                 self.err(m.span, format!("`Promise.{prop}` is not supported"));
                                 Ty::Num
@@ -4125,7 +4969,7 @@ impl<'a> Infer<'a> {
             }
             // `a?.m()` is `undefined` when `a` is nullish.
             let make_opt = opt_call && obj.is_opt();
-            let recv = obj.inner().clone();
+            let recv = obj.widen_lits().inner().clone();
 
             // Methods whose result type comes from a callback have to type the
             // callback first, so they are not in the signature table.
@@ -4179,6 +5023,172 @@ impl<'a> Infer<'a> {
                 }
             }
 
+            // `p.then(f)` is `await` through a different door: it becomes a
+            // task that awaits `p` and calls `f`, so there is one suspension
+            // mechanism rather than two. The chained promise is the task's own.
+            if let Ty::Promise(v) = &recv {
+                let value = (**v).clone();
+                if prop == "then" {
+                    let cb = Ty::Fn(Box::new(crate::ty::FnTy {
+                        params: vec![value.clone()],
+                        ret: Ty::Void,
+                    }));
+                    let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                        self.err(m.span, "`then` takes a callback");
+                        return Ty::Num;
+                    };
+                    if c.arguments.len() > 1 {
+                        self.err(
+                            m.span,
+                            "`then` with a second callback is not supported; use                              `.catch(...)` after it, which is the same thing and                              reads better",
+                        );
+                        return Ty::Num;
+                    }
+                    let got = self.tc_expr(e, Some(&cb));
+                    let Ty::Fn(f) = got.inner() else {
+                        self.err(e.span(), format!("`then` takes a function, found `{got}`"));
+                        return Ty::Num;
+                    };
+                    if f.params.len() > 1 {
+                        self.err(e.span(), "`then`'s callback takes one argument");
+                    }
+                    if let Some(want) = f.params.first() {
+                        if !self.compatible(&value, want) {
+                            self.err(
+                                e.span(),
+                                format!("`then`'s callback takes `{want}`, but the                                          promise settles with `{value}`"),
+                            );
+                        }
+                    }
+                    return Ty::Promise(Box::new(f.ret.clone()));
+                }
+                if prop == "catch" {
+                    let cb = Ty::Fn(Box::new(crate::ty::FnTy {
+                        params: vec![Ty::Class("Error".into())],
+                        ret: value.clone(),
+                    }));
+                    let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                        self.err(m.span, "`catch` takes a handler");
+                        return Ty::Num;
+                    };
+                    let got = self.tc_expr(e, Some(&cb));
+                    let Ty::Fn(f) = got.inner() else {
+                        self.err(e.span(), format!("`catch` takes a function, found `{got}`"));
+                        return Ty::Num;
+                    };
+                    if f.params.len() > 1 {
+                        self.err(e.span(), "`catch`'s handler takes one argument");
+                    }
+                    // TypeScript answers `Promise<T | U>` here. A union of two
+                    // unrelated types has no single representation, so the
+                    // handler has to answer with something the promise could
+                    // already have settled with, and a mismatch is named.
+                    //
+                    // A handler answering with nothing used to be let through,
+                    // which is how `p.catch(() => {})` on a `Promise<number>`
+                    // compiled: the reaction then read a double the handler had
+                    // never written and trapped on it. Where the promise itself
+                    // settles with nothing there is nothing to answer with and
+                    // `compatible` says so, so this needs no exception for it.
+                    if !self.compatible(&f.ret, &value) {
+                        let ret = f.ret.clone();
+                        self.err(
+                            e.span(),
+                            format!(
+                                "`catch`'s handler answers with `{ret}`, but the promise settles with `{value}`; a union of the two has no single representation here"
+                            ),
+                        );
+                    }
+                    return Ty::Promise(Box::new(value));
+                }
+                if prop == "finally" {
+                    let cb = Ty::Fn(Box::new(crate::ty::FnTy { params: vec![], ret: Ty::Void }));
+                    let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                        self.err(m.span, "`finally` takes a callback");
+                        return Ty::Num;
+                    };
+                    let got = self.tc_expr(e, Some(&cb));
+                    let Ty::Fn(f) = got.inner() else {
+                        self.err(e.span(), format!("`finally` takes a function, found `{got}`"));
+                        return Ty::Num;
+                    };
+                    if !f.params.is_empty() {
+                        self.err(e.span(), "`finally`'s callback takes no arguments");
+                    }
+                    return Ty::Promise(Box::new(value));
+                }
+            }
+
+            if recv == Ty::Controller || recv == Ty::Signal {
+                return self.tc_abort_method(&recv, &prop, c, m.span);
+            }
+
+            if let Ty::Group(t) = &recv {
+                let elem = (**t).clone();
+                match prop.as_str() {
+                    "spawn" => {
+                        // A thunk rather than a promise, so the group is what
+                        // decides when the work starts. It starts it now,
+                        // because calling an async function runs it to its
+                        // first suspension point and that is what everything
+                        // else here does.
+                        let want = Ty::Fn(Box::new(crate::ty::FnTy {
+                            params: vec![],
+                            ret: Ty::Promise(Box::new(elem)),
+                        }));
+                        match c.arguments.first().and_then(|a| a.as_expression()) {
+                            Some(e) => {
+                                let got = self.tc_expr(e, Some(&want));
+                                self.check_assign(e.span(), &got, &want);
+                            }
+                            None => self.err(m.span, "`spawn` needs a function to run"),
+                        }
+                        return Ty::Void;
+                    }
+                    "collect" => {
+                        if !c.arguments.is_empty() {
+                            self.err(m.span, "`collect` takes no arguments");
+                        }
+                        return Ty::Promise(Box::new(Ty::Array(Box::new(elem))));
+                    }
+                    _ => {
+                        self.err(m.span, format!("`{recv}` has no method `{prop}`"));
+                        return Ty::Num;
+                    }
+                }
+            }
+
+            if let Ty::AsyncGen(t) = &recv {
+                if prop == "next" {
+                    if !c.arguments.is_empty() {
+                        self.err(m.span, "`next` with an argument is not supported: nothing here reads what a `yield` is sent");
+                    }
+                    let fields = vec![
+                        Field { name: "value".into(), ty: (**t).clone().opt(), repr: Repr::F64 },
+                        Field { name: "done".into(), ty: Ty::Bool, repr: Repr::F64 },
+                    ];
+                    let step = Ty::Shape(self.intern_shape(fields));
+                    return Ty::Promise(Box::new(step));
+                }
+                self.err(m.span, format!("`{recv}` has no method `{prop}`"));
+                return Ty::Num;
+            }
+
+            if let Ty::Gen(t) = &recv {
+                if prop == "next" {
+                    if !c.arguments.is_empty() {
+                        self.err(m.span, "`next` with an argument is not supported: nothing here reads what a `yield` is sent");
+                    }
+                    let fields = vec![
+                        Field { name: "value".into(), ty: (**t).clone().opt(), repr: Repr::F64 },
+                        Field { name: "done".into(), ty: Ty::Bool, repr: Repr::F64 },
+                    ];
+                    return Ty::Shape(self.intern_shape(fields));
+                }
+                self.err(m.span, format!("`{recv}` has no method `{prop}`"));
+                return Ty::Num;
+            }
+
             if let Ty::Iter(t) = &recv {
                 if prop == "next" {
                     // `{ done: boolean; value: T | undefined }`
@@ -4216,6 +5226,29 @@ impl<'a> Infer<'a> {
                 return if make_opt { sg.ret.opt() } else { sg.ret };
             }
 
+            // A field holding a function is callable through the property that
+            // names it. It is not a method: there is no receiver, and the call
+            // goes through the closure the field holds.
+            if let Some(ft) = self.callable_field(&recv, &prop) {
+                for (arg, want) in c.arguments.iter().zip(&ft.params) {
+                    if let Some(e) = arg.as_expression() {
+                        let got = self.tc_expr(e, Some(want));
+                        self.check_assign(e.span(), &got, want);
+                    }
+                }
+                if c.arguments.len() != ft.params.len() {
+                    self.err(
+                        c.span,
+                        format!(
+                            "`{prop}` takes {} argument(s), given {}",
+                            ft.params.len(),
+                            c.arguments.len()
+                        ),
+                    );
+                }
+                return ft.ret.clone();
+            }
+
             let Ty::Class(cname) = &recv else {
                 self.err(m.span, format!("`{recv}` has no method `{prop}`"));
                 return Ty::Num;
@@ -4250,6 +5283,9 @@ impl<'a> Infer<'a> {
                     return sg.ret;
                 }
             }
+            if self.sym_of(id).is_none() && name == "taskGroup" {
+                return self.tc_task_group(c);
+            }
             if self.sym_of(id).is_none() && name == "Array" {
                 self.err(c.span, "call `Array.from(...)` rather than `Array(...)`");
                 return Ty::Num;
@@ -4275,11 +5311,6 @@ impl<'a> Infer<'a> {
             }
             let shadowed = self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s));
             if let Some(sig) = self.fn_sig(&name).cloned().filter(|_| !shadowed) {
-                if sig.is_async {
-                    let what = format!("`{name}`");
-                    let r = self.tc_sig_call(c, &sig, &what);
-                    return Ty::Promise(Box::new(r));
-                }
                 let what = format!("`{name}`");
                 return self.tc_sig_call(c, &sig, &what);
             }
@@ -4341,7 +5372,98 @@ impl<'a> Infer<'a> {
                 }
             }
         }
+        // The body returns `T` and the caller gets `Promise<T>`. Doing it here
+        // rather than at each kind of call site is what makes an `async`
+        // method behave like an `async` function, which it did not.
+        if sig.is_generator {
+            return if sig.is_async {
+                Ty::AsyncGen(Box::new(sig.yields.clone()))
+            } else {
+                Ty::Gen(Box::new(sig.yields.clone()))
+            };
+        }
+        if sig.is_async {
+            return Ty::Promise(Box::new(sig.ret.clone()));
+        }
         sig.ret.clone()
+    }
+
+    /// `taskGroup<T>(async (group) => { ... })`.
+    ///
+    /// One type parameter and a fixed shape. The body answers with the group's
+    /// results, which is what `collect` produces, so there is no second type
+    /// parameter for a body that answers with something else: that would be a
+    /// wrong answer waiting to happen rather than a feature, and it is a
+    /// compile error naming itself instead.
+    fn tc_task_group(&mut self, c: &'a CallExpression<'a>) -> Ty {
+        let elem = match &c.type_arguments {
+            Some(a) if !a.params.is_empty() => self.resolve(&a.params[0]),
+            _ => {
+                self.err(
+                    c.span,
+                    "`taskGroup` needs its element type written out, as `taskGroup<number>(...)`: nothing here infers it from the body",
+                );
+                Ty::Num
+            }
+        };
+        let results = Ty::Array(Box::new(elem.clone()));
+        let want = Ty::Fn(Box::new(crate::ty::FnTy {
+            params: vec![Ty::Group(Box::new(elem))],
+            ret: Ty::Promise(Box::new(results.clone())),
+        }));
+        match c.arguments.first().and_then(|a| a.as_expression()) {
+            Some(e) => {
+                let got = self.tc_expr(e, Some(&want));
+                self.check_assign(e.span(), &got, &want);
+            }
+            None => self.err(c.span, "`taskGroup` needs a body"),
+        }
+        if c.arguments.len() > 1 {
+            self.err(c.span, "`taskGroup` takes one argument");
+        }
+        Ty::Promise(Box::new(results))
+    }
+
+    /// `controller.abort(reason)` and `signal.throwIfAborted()`.
+    ///
+    /// `abort` takes its reason rather than defaulting one. Node's default is
+    /// a `DOMException` whose message reads "This operation was aborted" and
+    /// bun's reads "The operation was aborted." -- there is no default this
+    /// compiler could pick that agrees with both engines, and picking a third
+    /// would be a divergence from each of them rather than a feature.
+    fn tc_abort_method(
+        &mut self,
+        recv: &Ty,
+        prop: &str,
+        c: &'a CallExpression<'a>,
+        span: Span,
+    ) -> Ty {
+        match (recv, prop) {
+            (Ty::Controller, "abort") => {
+                let want = Ty::Class("Error".into());
+                match c.arguments.first().and_then(|a| a.as_expression()) {
+                    Some(e) => {
+                        let got = self.tc_expr(e, Some(&want));
+                        self.check_assign(e.span(), &got, &want);
+                    }
+                    None => self.err(
+                        span,
+                        "`abort` needs a reason here: node and bun disagree about the default one, so there is no default that matches both",
+                    ),
+                }
+                Ty::Void
+            }
+            (Ty::Signal, "throwIfAborted") => {
+                if !c.arguments.is_empty() {
+                    self.err(span, "`throwIfAborted` takes no arguments");
+                }
+                Ty::Void
+            }
+            _ => {
+                self.err(span, format!("`{recv}` has no method `{prop}`"));
+                Ty::Num
+            }
+        }
     }
 
     /// The arguments a call passes once a tuple spread is written out. A tuple
@@ -4495,7 +5617,10 @@ impl<'a> Infer<'a> {
     /// back holds doubles whatever the fixpoint decided.
     fn demote_for_snapshot(&mut self, t: &Ty) {
         let holds_num = match t.inner() {
-            Ty::Set(e) | Ty::Iter(e) => e.is_num(),
+            // A generator carries its values as raw bits read back as a
+            // double, exactly as a promise does, so a number that came out of
+            // one is a double whatever the rest of the program decided.
+            Ty::Set(e) | Ty::Iter(e) | Ty::Gen(e) | Ty::AsyncGen(e) => e.is_num(),
             Ty::Map(k, v) => k.is_num() || v.is_num(),
             _ => false,
         };
@@ -4933,9 +6058,11 @@ impl<'a> Infer<'a> {
                 if let Some(t) = arr_ty.clone() {
                     self.demote_for_snapshot(&t);
                 }
-                if let (ForStatementLeft::VariableDeclaration(d), Some(Ty::Array(e))) =
-                    (&s.left, arr_ty)
-                {
+                let bound_elem = match arr_ty {
+                    Some(Ty::Array(e)) | Some(Ty::Gen(e)) | Some(Ty::AsyncGen(e)) => Some(e),
+                    _ => None,
+                };
+                if let (ForStatementLeft::VariableDeclaration(d), Some(e)) = (&s.left, bound_elem) {
                     if let BindingPattern::BindingIdentifier(id) = &d.declarations[0].id {
                         if let Some(sym) = self.binding_sym(id) {
                             if e.is_num() && self.elem_r(&e) == Repr::F64 {
@@ -5200,6 +6327,27 @@ impl<'a> Infer<'a> {
             }
             Expression::AwaitExpression(a) => {
                 self.rp_expr(&a.argument);
+                Repr::F64
+            }
+            Expression::YieldExpression(y) => {
+                if let Some(a) = &y.argument {
+                    let r = self.rp_expr(a);
+                    // A delegated `yield*` reads the inner values back out of
+                    // a snapshot or a generator, where a number is a double,
+                    // and hands them straight on. So the element repr is
+                    // settled by what is being delegated to, not by the
+                    // subject expression, which is the container.
+                    if y.delegate {
+                        if let Some(t) = self.a.ty.get(&a.node_id()).cloned() {
+                            self.demote_for_snapshot(&t);
+                            if delegated_elem(&t).is_some_and(|e| e.is_num()) {
+                                self.demote_elem();
+                            }
+                        }
+                    } else if r == Repr::F64 {
+                        self.demote_elem();
+                    }
+                }
                 Repr::F64
             }
             Expression::ObjectExpression(o) => {
@@ -6479,6 +7627,23 @@ impl<'a> Infer<'a> {
             (Ty::Promise(t), true) => (**t).clone(),
             _ => ret.clone(),
         };
+        // The same check a named function gets. Without it a lambda whose
+        // return type came from the hint rather than from its own body -- which
+        // is every callback -- could fall off the end, and the builder emits an
+        // `unreachable` there. `p.catch(() => {})` on a `Promise<number>` is
+        // the shape that reaches it: the hint says the handler answers with a
+        // number, the body answers with nothing, and the reaction reads a
+        // double that was never written.
+        if inner_ret != Ty::Void && inner_ret != Ty::Never {
+            if let LamBody::Block(b) = &body {
+                if !always_returns(&b.statements) {
+                    self.err(
+                        b.span,
+                        format!("not all code paths return a value; this function has to answer with a `{inner_ret}`"),
+                    );
+                }
+            }
+        }
 
         let n = self.lambda_n;
         self.lambda_n += 1;
@@ -6493,6 +7658,7 @@ impl<'a> Infer<'a> {
                 ret_repr: Repr::F64,
                 nat_ret: Repr::Int,
                 captures: Vec::new(),
+                is_async,
             },
         );
 
@@ -6527,4 +7693,137 @@ impl<'a> Infer<'a> {
         }
         Ty::Fn(Box::new(crate::ty::FnTy { params: ptys, ret: outer_ret }))
     }
+}
+
+/// The union of two string literal types, or `None` if either is something
+/// else. Two arms of a conditional, or two branches returning different
+/// literals, produce the set of what they can be rather than one of them.
+fn join_str_lits(a: &Ty, b: &Ty) -> Option<Ty> {
+    let mut vs: Vec<String> = Vec::new();
+    for t in [a, b] {
+        match t {
+            Ty::StrLit(v) => vs.push(v.clone()),
+            Ty::StrSet(xs) => vs.extend(xs.iter().cloned()),
+            _ => return None,
+        }
+    }
+    vs.sort();
+    vs.dedup();
+    Some(if vs.len() == 1 { Ty::StrLit(vs.remove(0)) } else { Ty::StrSet(vs) })
+}
+
+/// What `yield* subject` hands over, one at a time.
+fn delegated_elem(t: &Ty) -> Option<Ty> {
+    match t.inner() {
+        Ty::Gen(e) | Ty::AsyncGen(e) | Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) => {
+            Some((**e).clone())
+        }
+        Ty::Str => Some(Ty::Str),
+        _ => None,
+    }
+}
+
+/// Replace every string literal type with `string`, everywhere the analysis
+/// records one. See the call site for why this exists.
+fn erase_ty(t: &mut Ty) {
+    match t {
+        Ty::StrLit(_) | Ty::StrSet(_) => *t = Ty::Str,
+        Ty::Array(e)
+        | Ty::Set(e)
+        | Ty::Promise(e)
+        | Ty::Iter(e)
+        | Ty::Gen(e)
+        | Ty::AsyncGen(e)
+        | Ty::Group(e) => erase_ty(e),
+        Ty::Opt(e, _) => erase_ty(e),
+        Ty::Map(k, v) => {
+            erase_ty(k);
+            erase_ty(v);
+        }
+        Ty::Tuple(ts) => ts.iter_mut().for_each(erase_ty),
+        Ty::Fn(f) => {
+            f.params.iter_mut().for_each(erase_ty);
+            erase_ty(&mut f.ret);
+        }
+        _ => {}
+    }
+}
+
+fn erase_sig(s: &mut FnSig) {
+    s.params.iter_mut().for_each(erase_ty);
+    erase_ty(&mut s.ret);
+    erase_ty(&mut s.yields);
+}
+
+fn erase_fields(fs: &mut [Field]) {
+    for f in fs {
+        erase_ty(&mut f.ty);
+    }
+}
+
+fn erase_literal_types(a: &mut Analysis) {
+    for t in a.ty.values_mut() {
+        erase_ty(t);
+    }
+    for t in a.var_ty.values_mut() {
+        erase_ty(t);
+    }
+    for s in a.fns.values_mut() {
+        erase_sig(s);
+    }
+    for l in a.lambdas.values_mut() {
+        l.params.iter_mut().for_each(erase_ty);
+        erase_ty(&mut l.ret);
+    }
+    for sh in &mut a.shapes {
+        erase_fields(&mut sh.fields);
+    }
+    for c in a.classes.values_mut() {
+        erase_fields(&mut c.fields);
+        erase_fields(&mut c.statics);
+        for s in c.methods.values_mut().chain(c.getters.values_mut()).chain(c.setters.values_mut())
+        {
+            erase_sig(s);
+        }
+        if let Some(ps) = &mut c.ctor {
+            ps.iter_mut().for_each(erase_ty);
+        }
+    }
+    // Keyed on the type list, so the keys move rather than the values.
+    a.tuple_shape = std::mem::take(&mut a.tuple_shape)
+        .into_iter()
+        .map(|(mut k, v)| {
+            k.iter_mut().for_each(erase_ty);
+            (k, v)
+        })
+        .collect();
+}
+
+/// The string a literal writes for a given property, when it writes one
+/// directly. This is how an object literal says which member of a union it is.
+fn object_literal_str(o: &ObjectExpression<'_>, name: &str) -> Option<String> {
+    for prop in &o.properties {
+        let ObjectPropertyKind::ObjectProperty(pr) = prop else { continue };
+        if pr.computed || prop_name(&pr.key).as_deref() != Some(name) {
+            continue;
+        }
+        if let Expression::StringLiteral(sl) = &pr.value {
+            return Some(sl.value.as_str().to_string());
+        }
+    }
+    None
+}
+
+/// `x.tag === "lit"` decomposed into the object, the property and the literal.
+fn union_tag_test<'a>(
+    member: &'a Expression<'a>,
+    lit: &Expression<'a>,
+) -> Option<(&'a Expression<'a>, String, String)> {
+    let Expression::StaticMemberExpression(m) = member else { return None };
+    let Expression::StringLiteral(sl) = lit else { return None };
+    Some((
+        &m.object,
+        m.property.name.as_str().to_string(),
+        sl.value.as_str().to_string(),
+    ))
 }

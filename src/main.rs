@@ -1,4 +1,5 @@
 mod build;
+mod coro;
 mod devirt;
 mod builtins;
 mod loader;
@@ -175,8 +176,15 @@ fn main() {
         match built {
             Ok(mut all) => {
                 all.extend(std::mem::take(&mut b.extra));
+                let mut frames = std::mem::take(&mut b.frames);
                 for body in &mut all {
-                    rc::insert(body);
+                    coro::split(body, &mut frames);
+                    coro::seal(body);
+                }
+                let slots = rc::Slots::new(&analysis, &b.envs, &frames, &b.global_types());
+                for body in &mut all {
+                    rc::insert(body, &slots);
+                    rc::finish_unwind_edges(body);
                 }
                 for (i, s) in b.strings.iter().enumerate() {
                     println!("str#{i} = {s:?}");
@@ -241,6 +249,14 @@ fn main() {
         .arg("-std=c23")
         .args(C_WARNINGS)
         .arg("-Wno-override-module")
+        // C has no exceptions, so clang marks every function in the runtime
+        // `nounwind`. Under LTO that is fatal rather than untidy: `ts_throw`
+        // inlines into its caller, the caller inherits the claim, and LLVM
+        // deletes the unwind edge of every `invoke` reaching it, which deletes
+        // the cleanup pads and the releases in them. The throw then reports
+        // itself uncaught. This says what is true, that an exception passes
+        // through the runtime.
+        .arg("-fexceptions")
         .arg("-fno-math-errno");
     if stats {
         cc.arg("-DTS_STATS");
@@ -275,6 +291,11 @@ fn main() {
         .arg(&ll)
         .arg(&runtime)
         .arg("-lm")
+        // `__gxx_personality_v0` is the personality the landing pads name, and
+        // it lives here rather than in libSystem. Nothing else of C++'s is
+        // linked in: a foreign exception needs no LSDA read and no type
+        // matched, which is what `runtime/probes/foreign_unwind.sh` proves.
+        .arg("-lc++abi")
         .arg("-o")
         .arg(&exe)
         .status();
@@ -448,6 +469,19 @@ fn build_via_mir(
     bodies.push(b.build_main()?);
     // Lambdas are lifted out of the expressions that made them.
     bodies.extend(std::mem::take(&mut b.extra));
+    // Before counting, because the spill of a live local into the frame is an
+    // ordinary field store and the release pass has to see it as one. That is
+    // what makes a dropped task release what it was holding.
+    let mut frames = std::mem::take(&mut b.frames);
+    for body in &mut bodies {
+        coro::split(body, &mut frames);
+        // After the split, so the blocks it made are sealed too.
+        coro::seal(body);
+    }
+    // What each container slot holds, so a store can release what it replaces.
+    // Built after the split, because a coroutine frame grows a slot per local
+    // that turns out to live across an `await`.
+    let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types());
     for body in &mut bodies {
         if let Err(problems) = verify::verify(body) {
             for p in &problems {
@@ -458,7 +492,11 @@ fn build_via_mir(
         // Before counting, so a call that turns out to be direct is one the
         // release pass sees as direct too.
         let direct = devirt::run(body);
-        let r = rc::insert(body);
+        let r = rc::insert(body, &slots);
+        // Which unwind edges earned a landing pad is only answerable once the
+        // releases are placed, so it is decided here rather than in the
+        // builder, and the verifier below sees the graph that gets emitted.
+        rc::finish_unwind_edges(body);
         if std::env::var_os("TSLLVM_RC_STATS").is_some() {
             eprintln!(
                 "rc {}: {} dup, {} drop, {} cancelled, {} devirtualised",
@@ -477,7 +515,7 @@ fn build_via_mir(
     let strings = b.strings.clone();
     let mut e = emit::Emitter::new(analysis, &strings);
     e.envs = std::mem::take(&mut b.envs);
-    e.frames = std::mem::take(&mut b.frames);
+    e.frames = frames;
     e.fn_thunks = std::mem::take(&mut b.fn_thunks);
     e.fast_math = fast_math;
     e.globals_of(&b.global_defs());

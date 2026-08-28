@@ -1,3 +1,6 @@
+// tsc-diverges: TS2869 -- `"" ?? "x"` is the whole point of the line: `??`
+// falls back on null and undefined, never on a falsy value. tsc reports the
+// right operand as unreachable, which is true and is what is being pinned.
 let a: string | null = null;
 console.log(a ?? "fallback");
 a = "set";

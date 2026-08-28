@@ -1,0 +1,63 @@
+// A captured variable that is also assigned lives in a heap cell the closure
+// and the frame share. Reading one borrows: the cell goes on holding what it
+// holds, so anything that takes ownership of the value needs a reference of
+// its own.
+//
+// Handing a cell read straight to a `return` gave away a reference nobody gave
+// up. The caller released it, and the next read of the variable was a read of
+// freed memory. It stayed hidden because a store into a cell did not release
+// what it replaced either, and the two mistakes cancelled: fixing the leak is
+// what made the wrong answer visible. A literal hides it too, because a
+// literal is persistent and releasing one does nothing, so the value here has
+// to be freshly built every turn.
+
+function counter(): () => string {
+  let held = "seed";
+  return (): string => {
+    held = "held " + held.length;
+    return held;
+  };
+}
+
+function accumulate(): () => number {
+  let parts: string[] = [];
+  return (): number => {
+    parts = parts.concat(["p" + parts.length]);
+    return parts.length;
+  };
+}
+
+// The same value returned, thrown, put in an array, and put in an object, each
+// of which takes ownership of what it is given.
+function everyWay(): string {
+  let held = "x";
+  const ret = (): string => { held = held + "y"; return held; };
+  const arr = (): string[] => { held = held + "y"; return [held, held]; };
+  const obj = (): { f: string } => { held = held + "y"; return { f: held }; };
+  const thrown = (): string => {
+    held = held + "y";
+    try { throw new Error(held); } catch (e) { return (e instanceof Error ? e.message : String(e)); }
+  };
+  return ret() + " " + arr().join("|") + " " + obj().f + " " + thrown();
+}
+
+const next = counter();
+for (let i = 0; i < 4; i++) { console.log(next()); }
+
+const add = accumulate();
+for (let i = 0; i < 3; i++) { console.log("count:", add()); }
+
+console.log(everyWay());
+
+// Two closures over one cell see the same variable, and each of them
+// reassigning it has to leave the other reading something live.
+function shared(): string {
+  let slot = "a";
+  const write = (s: string): void => { slot = slot + s; };
+  const read = (): string => { return slot; };
+  write("b");
+  const first = read();
+  write("c");
+  return first + "/" + read();
+}
+console.log(shared());

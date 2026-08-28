@@ -33,6 +33,43 @@ pub enum Ty {
     Iter(Box<Ty>),
     /// A fixed-length heterogeneous list, e.g. `[string, number]`.
     Tuple(Vec<Ty>),
+    /// A string literal type: `"fulfilled"`. Held exactly as a `string` is, so
+    /// it costs nothing at run time; what it buys is that the set of values is
+    /// known, which is what makes a discriminated union decidable.
+    StrLit(String),
+    /// A union of string literal types: `"fulfilled" | "rejected"`. Also just a
+    /// string at run time. Kept as its own type rather than widened to `string`
+    /// because widening would accept `"anything"`, which `tsc` rejects, and a
+    /// divergence that accepts too much is still a divergence.
+    ///
+    /// The members are sorted and deduplicated, so two spellings of the same
+    /// union are the same type.
+    StrSet(Vec<String>),
+    /// A discriminated union of object shapes, tagged by a field whose type is
+    /// a string literal in every member. The index is into `Analysis::unions`.
+    ///
+    /// A value is a pointer to one of the member layouts, and which one it is
+    /// lives in the `kind` word of the eight bytes before it, next to the
+    /// count. Nothing but a member of a union pays for that: an ordinary shape
+    /// is allocated exactly as it was.
+    Union(u32),
+    /// What a `function*` returns: a suspended state machine that hands back
+    /// one value per `next()`. Unlike `Iter`, which is a snapshot the runtime
+    /// already built, this is lazy and may never end.
+    Gen(Box<Ty>),
+    /// What an `async function*` returns. The same state machine, suspending
+    /// at `await` as well as at `yield`, so a step is a promise rather than a
+    /// value and the scheduler drives the gaps between yields.
+    AsyncGen(Box<Ty>),
+    /// `AbortController` and the `AbortSignal` it owns. Two types and one
+    /// object: `.signal` is the identity, and nothing at run time tells them
+    /// apart, so the distinction is entirely the type checker's.
+    Controller,
+    Signal,
+    /// A scope that owns the tasks started inside it. Leaving the scope waits
+    /// for them, and an error in one cancels the rest, so no task outlives the
+    /// `taskGroup` that started it.
+    Group(Box<Ty>),
 }
 
 /// Which of `null` and `undefined` a value may be.
@@ -102,6 +139,9 @@ impl Ty {
         matches!(
             self,
             Ty::Str
+                | Ty::StrLit(_)
+                | Ty::StrSet(_)
+                | Ty::Union(_)
                 | Ty::Array(_)
                 | Ty::Class(_)
                 | Ty::Shape(_)
@@ -110,6 +150,11 @@ impl Ty {
                 | Ty::Set(_)
                 | Ty::Promise(_)
                 | Ty::Iter(_)
+                | Ty::Gen(_)
+                | Ty::AsyncGen(_)
+                | Ty::Controller
+                | Ty::Signal
+                | Ty::Group(_)
                 | Ty::Tuple(_)
                 | Ty::Null
                 | Ty::Undef
@@ -157,6 +202,18 @@ impl Ty {
         matches!(self, Ty::Num)
     }
 
+    /// The type with any string literal type widened to `string`.
+    ///
+    /// A literal type has every member `string` has, so looking one up goes
+    /// through this rather than every lookup site learning about them.
+    pub fn widen_lits(&self) -> Ty {
+        match self {
+            Ty::StrLit(_) | Ty::StrSet(_) => Ty::Str,
+            Ty::Opt(t, n) => Ty::Opt(Box::new(t.widen_lits()), *n),
+            other => other.clone(),
+        }
+    }
+
     /// Strips the nullish part, leaving the underlying type.
     pub fn inner(&self) -> &Ty {
         match self {
@@ -200,6 +257,12 @@ impl Ty {
         match (self, want) {
             (Ty::Null, w) => w.nullish().is_some_and(|n| n.null),
             (Ty::Undef, w) => w.nullish().is_some_and(|n| n.undef),
+            // A literal string is a `string`, and one of a set of them.
+            // Nothing goes the other way: widening `string` back to a literal
+            // would accept every string where one value was meant.
+            (Ty::StrLit(_) | Ty::StrSet(_), Ty::Str) => true,
+            (Ty::StrLit(a), Ty::StrSet(w)) => w.contains(a),
+            (Ty::StrSet(a), Ty::StrSet(w)) => a.iter().all(|m| w.contains(m)),
             (Ty::Opt(s, sn), Ty::Opt(w, wn)) => wn.covers(*sn) && s.assignable_to(w),
             (s, Ty::Opt(w, _)) => s.assignable_to(w),
             _ => false,
@@ -234,6 +297,22 @@ impl std::fmt::Display for Ty {
             Ty::Set(t) => write!(f, "Set<{t}>"),
             Ty::Promise(t) => write!(f, "Promise<{t}>"),
             Ty::Iter(t) => write!(f, "IterableIterator<{t}>"),
+            Ty::Gen(t) => write!(f, "Generator<{t}>"),
+            Ty::AsyncGen(t) => write!(f, "AsyncGenerator<{t}>"),
+            Ty::Controller => f.write_str("AbortController"),
+            Ty::Signal => f.write_str("AbortSignal"),
+            Ty::Group(t) => write!(f, "TaskGroup<{t}>"),
+            Ty::Union(i) => write!(f, "union#{i}"),
+            Ty::StrLit(v) => write!(f, "\"{v}\""),
+            Ty::StrSet(vs) => {
+                for (i, v) in vs.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" | ")?;
+                    }
+                    write!(f, "\"{v}\"")?;
+                }
+                Ok(())
+            }
             Ty::Tuple(ts) => {
                 f.write_str("[")?;
                 for (i, t) in ts.iter().enumerate() {

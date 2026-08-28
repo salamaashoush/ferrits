@@ -1,5 +1,11 @@
 # Prompt: real unwinding, and coroutines that cost what they should
 
+**Done.** `NEXT.md` section 1 records what landed and what the design had to be
+corrected on, and `runtime/probes/nested_foreign_catch.sh` is the measurement
+that changed the catch pad. The prompt is kept below as it was written.
+
+---
+
 Paste this as the next task. It is one piece of work in two halves that meet in
 the middle: the unwinder cannot finish until coroutines stop owning stacks, and
 coroutines cannot get fast while they do. Doing either alone leaves the other

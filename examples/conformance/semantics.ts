@@ -1,3 +1,6 @@
+// tsc-diverges: TS2873 -- `0 || 1` and `"" || "x"` are pinning that `||`
+// falls back on any falsy value, unlike `??`. tsc reports the constant left
+// operand as always falsy, which is exactly what is being tested.
 // numeric formatting and edge values
 console.log(0.1 + 0.2, 1 / 3, 1e21, 1e-7, -0, 1 / 0, -1 / 0, 0 / 0);
 console.log((123.456).toFixed(1), (0.5).toFixed(0), (1.005).toFixed(2), (-1.5).toFixed(0));

@@ -1,0 +1,6 @@
+# The examples are checked against `tsc --strict`, so the compiler and the node
+# type definitions are dependencies of the test gate. Pin the public registry
+# here: a developer whose global npmrc points at a private mirror would
+# otherwise write that host into the lockfile of a public repository.
+[install]
+registry = "https://registry.npmjs.org"

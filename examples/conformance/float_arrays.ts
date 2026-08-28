@@ -1,3 +1,6 @@
+// tsc-diverges: TS2532 -- a constant index into an array literal is proved in
+// range here and keeps the plain element type, where tsc
+// --noUncheckedIndexedAccess always adds `undefined`.
 // The other side of `int_arrays.ts`: every construct here demotes array
 // elements back to doubles, for the whole program, because none of them can be
 // proved integral. Getting any one of these wrong is a wrong answer rather

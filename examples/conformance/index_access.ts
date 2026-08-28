@@ -1,3 +1,6 @@
+// tsc-diverges: TS2532 -- the loop index below is proved inside the array, so
+// it keeps the plain element type. That proof is the point of this file, and
+// tsc --noUncheckedIndexedAccess does not have it.
 // Out-of-range reads yield undefined, exactly as in JavaScript. Accesses the
 // compiler can prove in range keep the plain element type, so the ordinary
 // loop idiom needs no annotation.

@@ -20,3 +20,7 @@ async function main(): Promise<void> {
 }
 
 await main();
+
+// Top-level `await` needs the file to be a module, which `tsc --strict`
+// enforces and the engines infer.
+export {};

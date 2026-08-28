@@ -1,0 +1,600 @@
+# Prompt: concurrency that costs what Rust and Swift charge
+
+Paste this as the next task. It finishes the async surface and then goes past
+it, to the primitives a systems language is expected to have. The first half is
+blocked on a type system feature rather than on anything about concurrency,
+which is why it comes first.
+
+---
+
+Work in `/Users/sashoush/Workspace/tsllvm`.
+
+## Non-negotiable, in priority order
+
+1. `./test.sh`, `./conformance.sh`, `./benchmarks/verify.sh`,
+   `./runtime/tests/run.sh` and `./rc-test.sh` stay green, and anything new
+   gets an example that matches bun, node and `tsc --strict`. `just ready` is
+   the whole set.
+2. A construct that is not handled is a compile error naming it, never a silent
+   divergence. Three of the things below are silent divergences today and the
+   first job of the stage that owns each is to make it not be.
+3. `--rc-check` and `rc-test.sh` both ways. Every stage here adds a place where
+   a value stops being owned, so a mistake is a use-after-free rather than a
+   wrong number.
+4. `--stats`. `live=` on the last line is what the program still holds at exit,
+   and it has to be flat in the iteration count, not merely small. Four leaks
+   were closed by measuring it at two sizes and comparing.
+5. Measure against bun and node. `benchmarks/micro/run.sh` and
+   `benchmarks/run.sh` have the columns, and both are worthless on a loaded
+   machine: check `uptime` first and expect a load average under three.
+
+## Where this stands
+
+Async is no longer the place this compiler loses. An async body is a state
+machine over a counted heap frame, a task owns no stack, and `function*` is the
+same machinery driven by `next()` instead of by the scheduler:
+
+```
+case        tsllvm     bun    node
+await           14      20      35     one million awaits of a resolved promise
+spawn            4       8      20     start a task, then await it
+```
+
+Nothing leaks. Every case in `examples/leaks/` is flat at a few hundred bytes
+whether it runs fifty thousand turns or a hundred thousand.
+
+What is there to build on, by name:
+
+- `coro.rs::split` turns `Term::Await` and `Term::Yield` into a park, a resume
+  target and a dispatch switch. It decides the spill set from liveness and
+  gives each spilled local a `FrameSlot`.
+- `Term::Park` leaves a body without settling anything. `Term::Resume` and the
+  landing pads are the unwinder from `NEXT-UNWIND.md`.
+- `rc::Slots` says what every container slot holds, so a store releases what it
+  replaces. Frames are ordinary counted objects and use it.
+- `ts_spawn`, `ts_task_park`, `ts_await_value`, `ts_gen_new`, `ts_gen_next`,
+  `ts_gen_value` and `ts_gen_yield` are the whole runtime surface. A promise
+  and a generator each carry the counting operations for what they hold.
+- `FnSig` carries `is_async`, `is_generator` and `yields`. `Ty::Promise` and
+  `Ty::Gen` are the two suspended types.
+
+What is missing splits cleanly in two. The first half is the rest of
+JavaScript. The second half is what Rust, Swift and C++20 have and JavaScript
+does not, and it is the half that decides whether this is a fast event loop or
+a concurrency runtime.
+
+## The one decision to make before writing anything
+
+**Is there more than one thread?**
+
+Everything today runs on one. There is a single ready queue, `pump_once` drains
+it, and `Promise.all` and `Promise.race` drive a nested loop rather than
+parking. That is node's model and it is a coherent answer.
+
+It is not Rust's or Swift's. Those get their throughput from running tasks on
+several cores, and every primitive below has a different shape depending on the
+answer. A task group that cannot run its children in parallel is a scheduling
+convenience; one that can is why the API exists.
+
+The runtime already reserves for it. Every counted object uses Lean 4's
+encoding, written at the top of `runtime.c`: a positive count is thread-local
+and updated without atomics, a negative count is shared across threads and
+updated atomically, and zero is persistent. The negative case is designed and
+not implemented.
+
+Decide this first and write the answer down. Stages 1 to 6 are worth doing
+either way. Stage 7 only exists if the answer is yes, and if it is, stages 5
+and 6 should be built knowing that.
+
+## The decision: yes, there is more than one thread
+
+Answered 2026-08-27. Stages 5 and 6 are built knowing their children run on
+several cores, and stage 7 exists.
+
+What that commits to, in the order the work needs it:
+
+- The rc encoding's negative half stops being reserved. A shared object's count
+  is updated atomically and the sign is the branch, exactly as `runtime.c`
+  already documents. The positive path must stay a plain increment, or every
+  single-threaded program pays for a facility it does not use.
+- Which values are shared is computed, not annotated: a `Send`-shaped analysis
+  over the same whole-program field graph section 3 of `NEXT.md` wants for its
+  cycle check. A value that crosses a thread and is not shared is a compile
+  error naming the value, because a data race is the one class of bug
+  `--rc-check` cannot find and a runtime check would be too late.
+- The bump allocator gets per-thread chunks and a per-thread free list.
+- `pump_once` stops being re-entrant. `Promise.all` and `Promise.race` drive a
+  nested loop today only because they can, and that goes before task groups
+  land, not after.
+
+Why this rather than node's model: a task group whose children cannot run in
+parallel is a scheduling convenience, and the API only earns its shape when
+they can. The cost is that `--rc-check`'s guarantee has to be extended rather
+than assumed, which is why the sharing analysis is a compile error and not a
+runtime trap.
+
+Order of work is depth-first in priority order: each stage green under
+`just ready`, with its example, `--rc-check`, and `--stats` flat, before the
+next one starts.
+
+## What has landed against this prompt
+
+### Async generators, `yield*`, cancellation and structured concurrency
+
+Stages one to three of the second round. `just ready` is green over all of it,
+`benchmarks/micro/run.sh` still shows `await` at 14-15 and `spawn` at 3, and
+`07_object_create` and `12_binary_trees` are still 0 ms.
+
+**`async function*`.** `Ty::AsyncGen` is the second suspended type. The body is
+the state machine `coro::split` already built, suspending at `await` as well as
+at `yield`; what is new is that a step is a promise, because the value does not
+exist when `next()` returns. So it needs a task underneath, and that task
+outlives any one `next()`: `enter` grew a third way out, beside parking and
+finishing. Requests queue, because `next()` may be called again before the last
+has settled and running one state machine twice at once would interleave it
+with itself.
+
+`for await` over one is a step, an ordinary `await` and a test, so the enclosing
+body parks and resumes exactly as it does anywhere else. `next()` is the
+`{ value, done }` object built in a reaction on the step promise, which is the
+`then` pattern with no source to compile from. Whether a step ended the body
+rides in four bytes of padding `TsPromise` already had: a step that ends the
+body settles fulfilled with no value and the step before it settles fulfilled
+*with* one, and nothing else tells those apart.
+
+**`yield*`.** A loop around the inner generator, over a generator, an async
+generator, an array, a set, an iterator or a string. The prompt expected the
+difference between that and a transfer of control to need writing down; it does
+not, because a generator here has no `throw` or `return` method to pass through
+and `return v` out of one is a compile error, so there is nothing a transfer
+would carry that the loop drops. `return v` and `next(v)` now name the type
+parameter of `Generator` they would need instead of failing generically.
+
+**Cancellation.** `TsTask` carries an atomic flag, a reason and a parent, and
+cancellation is cooperative and observed at suspension points. Three things
+were not obvious going in:
+
+- Where the check goes decides whether the throw is catchable. `ts_task_park`
+  is a plain call in the park block with no unwind edge, so raising there walks
+  past the frame's cleanups and out of `enter` into the event loop, which has
+  no handler. It is observed in `ts_await_value` instead, which is the take
+  block's terminator and already throws for a rejected promise, and
+  `ts_task_park` queues a cancelled task rather than joining a waiter list it
+  may never be woken from.
+- The bookkeeping, not the check, is what costs. A million spawn-and-await
+  pairs is 14 ms without the task tree and 16 ms with it, and the check itself
+  does not show. So the tree is armed statically, by the same emitter call that
+  hands over the `CancellationError` layout, which happens exactly where the
+  program can reach cancellation at all. Arming it on the first
+  `new AbortController()` instead would have left every task made before that
+  call outside the tree, which is a wrong answer rather than a missing feature.
+- Children are a tree, not a list. A flat list of live tasks is a scan per
+  cancellation and a scan per teardown, which for a group of a thousand
+  children is quadratic in the size of the group.
+
+`AbortController` and `AbortSignal` are the surface and are exactly standard,
+so `examples/conformance/cancellation.ts` matches node, bun and `tsc --strict`
+line for line. Two deliberate decisions:
+
+- `abort` requires its reason. Node's default is a `DOMException` reading
+  "This operation was aborted" and bun's reads "The operation was aborted." --
+  there is no default that agrees with both, and picking a third would diverge
+  from each of them.
+- `throwIfAborted()` does what it does everywhere, and additionally says that
+  this signal governs the running task. From that call on the cancellation is
+  observed at every suspension point rather than only where the program looks.
+  It is opt-in, so a program that never calls it is unaffected, and a program
+  that checks right after each `await` -- the idiom -- behaves identically on
+  all three. `examples/divergent/cancellation.ts` is the case where they do
+  differ, which is the feature.
+
+**Structured concurrency.** `taskGroup<T>(async (group) => ...)` with
+`group.spawn` and `group.collect`. The scope is a counted object; leaving it
+waits whether by returning or by throwing, and an error in one child cancels
+the rest at their next suspension point. A group's children are reparented onto
+the group's own task when they are spawned, so they outlive the body that
+started them and are still reachable when the scope is left: without that, a
+child failing after the body had finished left its siblings running.
+
+A deadlocked group exits 13, which is the answer `ts_await` already gives to
+the same question. `examples/extensions/` is how a construct JavaScript does
+not have is gated: each file is paired with a `.reference.ts` next to it, the
+same program in plain TypeScript with the scope written out by hand, and
+`test.sh` runs tsllvm on one and node on the other and requires the exit status
+and the output to agree. So the semantics are pinned against a real engine
+rather than against a golden file this repository wrote for itself.
+
+### Five bugs found on the way, none of which the suite could see
+
+- **An exception could not leave a coroutine through a `finally`.** A `try` with
+  no `catch` ends its exceptional path in a `Resume`, which re-raises into
+  whoever called the frame. For a coroutine resumed by the scheduler there is
+  no such frame, so phase one of the unwind found no handler anywhere and
+  reported the throw uncaught *before the `finally` had run at all*. It looked
+  right whenever the promise had already settled, because the body was then
+  still on the spawner's stack and the exception landed in *its* `catch`.
+  `coro::seal` turns a coroutine's `Resume` into the rejection its catch-all
+  already does, and `pad_catches` says the other half, which is that phase one
+  has to be able to see it.
+- **An `async` lambda crashed.** `async () => ...` was compiled as an ordinary
+  lifted function returning the unwrapped type, so the caller read a promise
+  out of a register holding a number. It is a coroutine now, with a frame
+  carrying the environment in slot zero and a spawner under the name the caller
+  reaches, which is `spawner_for` with one more argument.
+- **A lambda could fall off the end of its body.** A named function is checked
+  for returning on every path and a lambda was not, so a callback whose return
+  type came from the hint rather than from its own body -- which is every
+  callback -- reached the `unreachable` the builder emits there.
+  `p.catch(() => {})` on a `Promise<number>` is the shape that gets there.
+- **Two timers with the same deadline fired backwards, and every due timer
+  fired before any task ran.** The timer list was a stack, so
+  `setTimeout(f, 0); setTimeout(g, 0)` ran `g` first. And node drains the
+  microtask queue between two timer callbacks, so a `setTimeout` that resolves
+  a promise lets whoever awaited it run before the next callback; firing every
+  due timer in one pass ran the second callback while the first one's
+  continuation was still on the ready queue. The list is sorted on
+  `(due_ms, seq)` now and the loop takes one timer at a time, tasks first.
+- **`Promise.all` noticed a rejection late.** It waited on its inputs in index
+  order, so a rejection was not seen until every input before it had settled,
+  and a sibling that would have finished in the meantime did finish. The answer
+  was the same and the side effects were not.
+
+### What is not done
+
+Stage four, parallelism. It is the largest piece by a wide margin and starting
+it without finishing it would leave a compiler that can race, which is worse
+than one that cannot run in parallel at all. What it needs, in the order the
+pieces block each other:
+
+- The rc encoding's negative half, which `runtime.c` already describes: a
+  shared count is atomic and a thread-local one is a plain increment, and the
+  positive path must stay a plain increment or every single-threaded program
+  pays for a facility it does not use.
+- Which values are shared, computed rather than annotated, over the same
+  whole-program field graph the cycle check in `NEXT.md` wants. A value that
+  crosses a thread and is not shared is a data race, the one class of bug
+  `--rc-check` cannot find, so it has to be a compile error naming the value
+  that crossed.
+- Per-thread bump chunks and a free list per thread. The allocator is one
+  global today.
+- A work-stealing scheduler, and the end of `pump_once` re-entrancy.
+  `Promise.all`, `race`, `any` and `ts_group_join` all drive a nested loop
+  today precisely because they can.
+
+One decision was made ahead of it, because deciding it twice is more expensive
+than deciding it now: the cancelled flag is `_Atomic int32_t` and is read with
+`memory_order_relaxed`. Relaxed is all it needs -- the flag is the whole
+message, nothing is published alongside it, and a task that misses one turn
+observes it at the next suspension point.
+
+## What had landed before it
+
+Stage 2's crash, the two other silent divergences, and four leaks the async
+surface had been carrying. Each is pinned by an example and measured, and
+`just ready` is green over all of it.
+
+**`class MyError extends Error` no longer segfaults.** Subclassing makes
+`Error` polymorphic, which puts the vtable pointer in slot zero and moves
+`message` one along. `ts.Error.ctor` is written out by hand rather than
+compiled from a class body, and it stored the message through the bare `this`,
+over the vtable. The first virtual call after that jumped into a string.
+`emit.rs::field_bias` already knew the answer and the constructor now asks it.
+
+**A derived class with no constructor of its own dropped every argument.**
+`ClassInfo::ctor` is inherited from the base, so every call site passed the
+base's arguments, but `build_ctor` bound none of them and never called the
+base. `class Derived extends Base {}` with `new Derived(5)` printed `0`, which
+is worse than the segfault: nothing crashes and the number is wrong. The
+implicit `constructor(...args) { super(...args); }` is now built.
+
+**An uncaught `Error` subclass printed 192KB of process memory.** The runtime
+read the message at offset zero unconditionally, so on a subclass it flattened
+the vtable pointer as a string. The compiler now hands the layout over at
+startup, and `throw_errno` uses the same layout to build the `Error` it throws
+for a failed file operation, which had been laying out its own with the message
+where a polymorphic `Error` keeps its vtable.
+
+**An `await` nothing can settle exited 13 rather than spinning.** `ts_await`
+loops on `pump_once`, and `pump_once` with an empty ready queue and no timer
+returns at once. An empty ready queue and no timers is the state where nothing
+can change the answer, so it is a deadlock and node's exit code is 13.
+`examples/exit_status/` is checked on exit status, because bun hangs on the
+same programs and node prints a stack this compiler does not build.
+
+**An unhandled rejection prints and exits non-zero.** `ts_promise_drop`
+reaching a count of zero while still rejected is the moment nothing can take
+the outcome. It is recorded there and reported at the next turn boundary rather
+than on the spot, or the rest of the turn's output was swallowed. `Promise.all`
+and `Promise.race` mark every input handled up front, as attaching a reaction
+does in JavaScript, so a loser that rejects is not reported.
+
+**Four leaks in the async surface, none of which moved an answer.** All four
+are pinned by `examples/leaks/rejection_and_all.ts`, and `test.sh` now runs
+every file in `examples/leaks/` at two sizes and fails when `live=` differs, so
+this is a gate rather than a ritual.
+
+- `rc::place_after_call` released a value whose last read was a call's argument
+  on the way back from the call and not on the way out of it. A call borrows
+  its arguments, so the frame still owns them when it throws. Every `await` of
+  a rejecting promise took that edge, and the promise, its error and the error's
+  message went with it. This was the release pass rather than the runtime, so
+  it was every throwing call and not only that one.
+- `Promise.all` built its output array, handed it to a promise that takes a
+  reference of its own, and never released the one it held.
+- That output array was built with the *input* array's element operations, so
+  it counted its contents as promises. Releasing it once the leak above was
+  fixed ran `ts_promise_drop` over a row of doubles.
+- `ts_await_value` hands a value over with a reference already taken, and
+  `Promise.all` took a second for the array, so every counted result was held
+  for ever.
+
+**Stage 1 is done: literal types and discriminated unions.** `Ty::StrLit` and
+`Ty::StrSet` carry `"fulfilled"` and `"fulfilled" | "rejected"`; `Ty::Union`
+carries a union of object shapes tagged by a discriminant field. Two things
+were not obvious going in:
+
+- A literal type is a `string` in every machine sense, so it is *erased* after
+  checking rather than threaded through the eighty-odd places that ask whether
+  a type is `Ty::Str`. Missing one of those is a wrong answer rather than a
+  compile error, so the erasure is a single pass over the analysis and there is
+  no second string type below it.
+- The tag is the layout index, in the `kind` word next to the count, and it is
+  written only by the allocation of a layout some union names. `emit` of
+  `07_object_create` and `12_binary_trees` contains no header write at all, so
+  those benchmarks cannot have moved.
+
+Both arms of a conditional had to start answering to the hint rather than to
+whichever arm came first, or `cond ? "a" : "b"` could not type: the first arm
+had already narrowed the expected type to `"a"`. The same fix carries a union
+hint through, so `cond ? okShape : errShape` is the union rather than one
+member.
+
+`convert` fell through for `Union` against one of its members and silently kept
+the wider type, which is the same trap `NEXT.md` records for `emit.rs::coerce`.
+A narrowed read then went on looking like a union all the way to the emitter.
+
+What stage 1 does not do, each a compile error naming itself: a union of object
+types with no discriminant, one with two candidate discriminants, a numeric
+literal type, and reading any field but the discriminant before narrowing. That
+last one is because members are laid out separately, so a field they share is
+not at a shared offset; narrowing settles it at compile time and costs nothing.
+
+Narrowing is also only as good as it was: `if (x === null) return; ...` does not
+narrow after the `if`, for a union exactly as for `T | null`. That is a
+pre-existing limit of the narrowing machinery rather than anything unions
+introduced, and it is why the examples use `if`/`else`.
+
+**The `tsc --strict` half of the conformance gate had never run.** `tsc` was
+invoked with `--types node` and no `@types/node` installed, so it stopped at
+`TS2688` and reported nothing about the file; the gate counted zero errors and
+passed. It is a dev dependency now, pinned to the public registry in
+`bunfig.toml` because a private mirror in the lockfile of a public repository is
+its own problem. Turning it on found 37 real errors. Twenty-one were catch
+bindings, which `tsc --strict` types as `unknown` and this compiler types as
+`Error`; those are narrowed in the examples now, which is what real TypeScript
+does and costs nothing. The rest are places this compiler deliberately accepts
+more than `tsc`, and each says so in a `tsc-diverges: TS####` comment with the
+reason. A declared code that stops firing fails too, so the list cannot rot
+into a blanket suppression.
+
+## Stage 1: union types, because three things are blocked on them
+
+`Ty::Opt` covers `T | null` and `T | undefined`, and everything else is
+`only unions with null and undefined are supported`. That single restriction is
+what makes `Promise.allSettled` impossible to type, and it is in the way of
+ordinary code long before that.
+
+Start where the async API needs it, which is also where real code uses it: a
+**discriminated union of object shapes**, tagged by a field whose type is a
+string literal.
+
+```ts
+type Settled =
+  | { status: "fulfilled"; value: number }
+  | { status: "rejected"; reason: Error };
+```
+
+- A union of pointer-shaped members is a pointer plus a tag. Put the tag where
+  the count and kind already are, in the eight bytes before the pointer: the
+  shape index is already a small integer and `FieldOwner::Shape` names it.
+- Narrowing on the discriminant is the whole point. `if (r.status === "fulfilled")`
+  has to make `r.value` reachable and `r.reason` an error. The narrowing
+  machinery `instanceof` uses is the model, and `Ty::Opt` already narrows.
+- A union including a number is a different problem, because a double has no
+  spare bit pattern. `Ty::Opt` boxes that case today and this can too, but say
+  so rather than discovering it.
+- Reject what is not covered by name. A union of two classes with no common
+  discriminant, a union of function types: each is a compile error saying which
+  member made it one.
+
+**Measure the cost.** A union is a tag load and a branch where a plain shape is
+neither. `07_object_create` and `12_binary_trees` are the benchmarks that would
+notice if the tag leaked into non-union objects, and they must not move.
+
+## Stage 2: AggregateError, and the crash underneath it
+
+`class MyError extends Error` compiles today and then segfaults. That is a
+silent divergence, it is the first thing to fix here, and nothing above it is
+worth building until it is:
+
+```ts
+class MyError extends Error {
+  code: number;
+  constructor(m: string, c: number) { super(m); this.code = c; }
+}
+new MyError("bad", 7);   // exits 139
+```
+
+`Error` is synthesised rather than declared, which `Analysis::builtin_error`
+records, and `ts.Error.ctor` is written by hand in `emit.rs` rather than built
+from a class body. A subclass goes through the ordinary vtable path and the two
+do not meet. Find where and say so in the commit.
+
+With that fixed, `AggregateError extends Error` with an `errors: Error[]` field
+is an ordinary class. `Promise.any` needs it and nothing else does.
+
+## Stage 3: the rest of the promise surface
+
+- `Promise.allSettled`, which is stage 1's discriminated union and then twenty
+  lines of runtime.
+- `Promise.any`, which is stage 2's `AggregateError` and the same loop as
+  `race` with the settled test inverted.
+- `Promise.withResolvers`, which returns `{ promise, resolve, reject }`. The
+  `resolve` closure already exists as `ts_promise_closure`; `reject` is the
+  same shape over `ts_promise_rejected`.
+- `p.then`, `p.catch`, `p.finally`. These are the ones that need real
+  machinery: a promise has to hold a list of callbacks and a chained promise,
+  where today it holds a list of waiting tasks. `await` is the same thing
+  through a different door, so the two have to end up on one mechanism rather
+  than two.
+
+**Unhandled rejections are silently swallowed.** A rejected promise nobody
+awaits prints nothing and exits zero; node prints the error and exits non-zero.
+That is a divergence, and the fix belongs here because `ts_promise_drop` is
+already the place that knows a rejection was never taken.
+
+## Stage 4: async generators, and `yield*`
+
+`async function*` and `yield*` are compile errors today, which is honest but
+not finished.
+
+An async generator suspends at both kinds of point, so its body is the same
+state machine with two sorts of resume: one driven by `next()` and one by the
+scheduler. `coro.rs` already splits at both `Term::Await` and `Term::Yield`,
+and `Suspend` is the enum that tells them apart. What is new is that `next()`
+returns a promise rather than a value, so the generator needs the task
+machinery underneath it.
+
+`yield*` delegates to another generator. Done properly it is not a loop around
+`next()`, because `return` and `throw` have to pass through, but a loop is the
+right first version if the difference is written down as a compile error rather
+than a silent one.
+
+`for await...of` over an async generator follows, and `for await` over an array
+of promises already works.
+
+Two smaller things in the same territory: `next(v)` sending a value in, which
+needs the third type parameter of `Generator`, and `return v` out of a
+generator, which needs the second. Both are compile errors naming what they
+need.
+
+## Stage 5: cancellation
+
+This is the first thing on the list that JavaScript does not have and the other
+three languages do. Swift's model is the one that fits a state machine: a task
+carries a cancelled flag, cancellation is cooperative, and it is observed at
+suspension points.
+
+- `TsTask` grows a flag and a parent. `ts_task_park` checks it before
+  registering as a waiter, and an already-cancelled task resumes into a throw
+  rather than parking.
+- The thrown value is a `CancellationError`, which is stage 2's machinery.
+- A cancelled task still unwinds through its landing pads, so everything the
+  frame held is released. That is the whole reason stage 1 of `NEXT-UNWIND.md`
+  came first, and it should need no new work here. Prove it with `--stats`.
+- The surface: `AbortController` and `AbortSignal` are what JavaScript calls
+  this, and matching them keeps the examples runnable under node.
+
+**The cost to measure rather than assert.** A check per suspension point is a
+load and a branch on a path that already does a call. `benchmarks/micro/await.ts`
+is where it would show, and 14 ms is the number to hold.
+
+## Stage 6: structured concurrency
+
+Swift's `TaskGroup`, Rust's `JoinSet`, C++'s `when_all`. The idea all three
+share: children are owned by a scope, leaving the scope waits for them, and an
+error in one cancels the rest.
+
+```ts
+const results = await taskGroup(async (group) => {
+  group.spawn(() => fetchOne(a));
+  group.spawn(() => fetchOne(b));
+  return group.collect();
+});
+```
+
+- A group owns its children, so it is a counted object holding an array of
+  tasks, and dropping it cancels them. Stage 5 is a hard prerequisite.
+- Leaving the scope waits, whether by returning or by throwing. That is the
+  same `finally` the unwinder already runs, so the group's release is where the
+  waiting goes rather than a special path.
+- This is where a leak would hide: a group abandoned mid-flight holds every
+  frame of every child. `--stats` over a loop that creates and abandons groups
+  is the test, and it has to be flat.
+
+Without stage 7 this is scheduling rather than parallelism, and it is still
+worth having: it is what makes "spawn three, wait for all, cancel on the first
+failure" one construct instead of four.
+
+## Stage 7: parallelism, if the answer at the top was yes
+
+The largest piece here by a wide margin, and the only one that needs the rc
+encoding's negative half.
+
+- **Shared values need atomic counts.** The encoding is designed for it and the
+  branch is written down in `runtime.c`. What is not decided is which values
+  are shared, and that is a compiler question rather than a runtime one:
+  something like Rust's `Send`, computed rather than annotated, over the same
+  whole-program field graph the cycle check in `NEXT.md` section 3 wants.
+- **A value that crosses a thread and is not shared is a data race**, which is
+  the one class of bug `--rc-check` cannot find. Whatever decides sharing has
+  to be a compile error naming the value that crossed, not a runtime check.
+- **The bump allocator is one global.** Per-thread chunks, and a free list per
+  thread, or every allocation contends.
+- **The scheduler becomes work-stealing**, and `pump_once` stops being a
+  function anything can call re-entrantly. `Promise.all` and `Promise.race`
+  drive a nested loop today precisely because they can, and that has to go.
+
+Measure this against a real workload rather than a microbenchmark. A parallel
+map over a large array, against Rust's rayon and against bun, is the shape that
+answers whether any of it was worth it.
+
+## How to know it worked
+
+- `examples/conformance/async_api.ts` grows `allSettled`, `any`,
+  `withResolvers` and a `then` chain, and still matches bun and node.
+- A new example covers an async generator, `yield*`, and `for await` over both.
+- A new example cancels a task mid-flight and shows the frames released, with
+  `--stats` flat over a loop of them.
+- `class MyError extends Error` runs, and an example pins it.
+- An unhandled rejection prints and exits non-zero, like node.
+- `benchmarks/micro/run.sh` still shows `await` at 14 ms and `spawn` at 4 ms.
+  Every stage above adds a check to the suspension path and none of them is
+  allowed to cost more than a branch.
+- `benchmarks/run.sh` has not moved. Stage 1 is the one most likely to move it,
+  because a tag on a shape would be paid by every object.
+
+## Traps
+
+**An `await` that can never settle spins.** `ts_await` loops on `pump_once`,
+and `pump_once` with nothing ready and no timers returns at once, so the loop
+burns a core. Node exits cleanly on the same program. `Promise.race` over an
+empty array produces exactly this promise, and so does an executor that never
+calls its resolve. Whatever fixes it also decides what a deadlocked task group
+does, so stage 6 should not be built before it.
+
+**A value handed over as raw bits carries no liveness.** A promise's value and
+a generator's are `uint64_t`, so nothing in the graph can see that the
+container is what keeps the value alive: the release pass had the promise die
+at the very call that read the value out of it. Both helpers hand over a
+reference already taken and `produces_owned` says so on the other side. Any new
+helper that hands a value out of a container has to do the same.
+
+**An integer has to widen to a double before it is packed.** `await f(3)`
+printed 3e-323 and `yield i * 10` handed over its own bit pattern, both for
+this reason. `examples/conformance/async_values.ts` and
+`examples/conformance/generators.ts` pin every shape.
+
+**A helper that calls the program's own code can throw**, and `rt.rs` has to
+say so. `ts_array_sort` claimed `nounwind`, so a `try` around a `sort` got no
+landing pad and the throw walked out of the process. Every new callback-taking
+helper is the same question.
+
+**Do not add a second suspension mechanism.** `then` is `await` through a
+different door and an async generator is two state machines that are really
+one. Each of those is a place where two mechanisms would work and one is
+correct, and the second one always ends up the one that leaks.
+
+**Everything in `NEXT.md`'s trap list still applies**, in particular that an
+interior pointer keeps its container alive, that a snapshot outlives what it
+was taken from, and that `emit.rs::coerce` asserts rather than falling through.

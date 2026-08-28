@@ -26,7 +26,8 @@ function inner(n: number): number {
 }
 
 let caught = 0;
-for (let i = 0; i < 20000; i++) {
+const turns = Number(process.argv[2] ?? "20000");
+for (let i = 0; i < turns; i++) {
   try { inner(i); } catch (e) { caught = caught + 1; }
 }
 console.log("caught:" + caught);

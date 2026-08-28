@@ -23,6 +23,12 @@ const NULL_VALUE: &str =
     "getelementptr inbounds ({ [8 x i8], %TsString }, ptr @ts.null.blk, i32 0, i32 1)";
 
 
+/// The `kind` word every compiler-laid-out object carries, mirroring
+/// `TS_OBJ_PLAIN` in `runtime.c`. A layout that is a member of a discriminated
+/// union puts its layout index in the high bits, which is why the runtime
+/// masks before comparing.
+const TS_OBJ_PLAIN: u32 = 0x4F;
+
 pub struct Emitter<'a> {
     a: &'a Analysis,
     strings: &'a [String],
@@ -37,7 +43,7 @@ pub struct Emitter<'a> {
     /// Captured-environment layouts, in the order the builder assigned them.
     pub envs: Vec<Vec<EnvSlot>>,
     /// Coroutine frame layouts, in the order the builder assigned them.
-    pub frames: Vec<Vec<&'static str>>,
+    pub frames: Vec<Vec<FrameSlot>>,
     /// Top-level functions used as values. Each gets a thunk with the closure
     /// ABI that forwards to the real one.
     pub fn_thunks: BTreeSet<String>,
@@ -50,6 +56,11 @@ pub struct Emitter<'a> {
     drops: std::collections::BTreeMap<String, FieldOwner>,
     /// Cell releases asked for, by the type each cell holds.
     cells: std::collections::BTreeMap<String, Ty>,
+    /// Unions whose discriminant table has been emitted.
+    union_tables: std::collections::BTreeSet<u32>,
+    /// Constants a body asked for while it was being written, which cannot go
+    /// into the module text until that body is finished.
+    pending_globals: Vec<String>,
     /// Alias sets, one per distinct kind of location.
     tbaa: std::collections::HashMap<String, u32>,
     /// Stack slots for objects the escape analysis kept out of the heap. They
@@ -60,6 +71,22 @@ pub struct Emitter<'a> {
     eops: std::collections::BTreeMap<String, Ty>,
     /// The LLVM type held in each module global.
     global_ll: std::collections::HashMap<String, &'static str>,
+    /// The unwind edge the call being emitted carries, as the label it returns
+    /// to and the pad it unwinds to. Set only while a `Term::Call` that has one
+    /// is being written, which is what turns `call` into `invoke`.
+    invoke: Option<(String, String)>,
+    /// Whether the function being emitted has a landing pad, and so needs a
+    /// personality, a slot to keep the pad's value in, and honest attributes.
+    has_pads: bool,
+    /// Whether anything in the module named a personality, which is what the
+    /// `declare` for it waits on.
+    personality_used: bool,
+    /// The bodies an exception can leave, which are the ones that must not
+    /// claim `nounwind`.
+    unwinding: std::collections::HashSet<String>,
+    /// Whether any function in the module needed the attribute set without
+    /// `nounwind` in it.
+    unwind_attr_used: bool,
 }
 
 /// LLVM name for a local's slot.
@@ -71,6 +98,11 @@ fn label(b: BlockId) -> String {
     format!("bb{b}")
 }
 
+/// Where a landing pad parks the `{ ptr, i32 }` the unwinder hands it, so a
+/// `resume` in a later block can hand it back without the value being threaded
+/// through the graph as an SSA name. `mem2reg` removes the slot again.
+const EH_SLOT: &str = "%eh.slot";
+
 impl<'a> Emitter<'a> {
     pub fn new(a: &'a Analysis, strings: &'a [String]) -> Emitter<'a> {
         Emitter {
@@ -79,6 +111,11 @@ impl<'a> Emitter<'a> {
             out: String::new(),
             body: String::new(),
             tmp: 0,
+            invoke: None,
+            has_pads: false,
+            personality_used: false,
+            unwinding: std::collections::HashSet::new(),
+            unwind_attr_used: false,
             used_rt: BTreeSet::new(),
             globals: String::new(),
             intrinsics: BTreeSet::new(),
@@ -88,6 +125,8 @@ impl<'a> Emitter<'a> {
             fast_math: false,
             drops: std::collections::BTreeMap::new(),
             cells: std::collections::BTreeMap::new(),
+            union_tables: std::collections::BTreeSet::new(),
+            pending_globals: Vec::new(),
             tbaa: std::collections::HashMap::new(),
             frame_allocas: Vec::new(),
             eops: std::collections::BTreeMap::new(),
@@ -112,6 +151,24 @@ impl<'a> Emitter<'a> {
 
     fn line(&mut self, s: impl AsRef<str>) {
         let _ = writeln!(self.body, "  {}", s.as_ref());
+    }
+
+    fn cont_label(&mut self) -> String {
+        self.tmp += 1;
+        format!("cont{}", self.tmp)
+    }
+
+    /// Write a call, as an `invoke` where the terminator being emitted carries
+    /// an unwind edge. `invoke` is itself a terminator, so what follows it goes
+    /// in the block it returns to, and that label is opened here.
+    fn call_line(&mut self, head: &str, tail: &str) {
+        match self.invoke.take() {
+            None => self.line(format!("{head}call {tail}")),
+            Some((cont, pad)) => {
+                self.line(format!("{head}invoke {tail} to label %{cont} unwind label %{pad}"));
+                let _ = writeln!(self.body, "{cont}:");
+            }
+        }
     }
 
     fn rt_used(&mut self, name: &'static str) {
@@ -163,7 +220,11 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(m, "%Env.{i} = type {{ {f} }}");
         }
         for (i, fields) in self.frames.iter().enumerate() {
-            let f = if fields.is_empty() { "i8".to_string() } else { fields.join(", ") };
+            let f = if fields.is_empty() {
+                "i8".to_string()
+            } else {
+                fields.iter().map(|f| f.ll).collect::<Vec<_>>().join(", ")
+            };
             let _ = writeln!(m, "%AFrame.{i} = type {{ {f} }}");
         }
         for name in &self.a.class_order {
@@ -212,16 +273,36 @@ impl<'a> Emitter<'a> {
             // through the ordinary field-store rule; this one is written out by
             // hand and has to say so.
             self.rt_used("ts_str_dup");
-            m.push_str(
-                "\ndefine void @ts.Error.ctor(ptr %arg.this, ptr %m) #0 {\nentry:\n  \
+            // Subclassing `Error` makes it polymorphic, which puts the vtable
+            // pointer in slot zero and pushes `message` one along. Storing
+            // through the bare `this` wrote the message over the vtable, and
+            // the first virtual call after that jumped into a string.
+            let slot = self.field_bias(&FieldOwner::Class("Error".into()));
+            let _ = write!(
+                m,
+                "\ndefine void @ts.Error.ctor(ptr %arg.this, ptr %m) #0 {{\nentry:\n  \
                  call void @ts_str_dup(ptr %m)\n  \
-                 store ptr %m, ptr %arg.this\n  ret void\n}\n",
+                 %msg = getelementptr inbounds %C.Error, ptr %arg.this, i32 0, i32 {slot}\n  \
+                 store ptr %m, ptr %msg\n  ret void\n}}\n",
             );
         }
 
+        self.unwinding = crate::mir::unwinding_bodies(bodies);
         for b in bodies {
             let text = self.function(b);
+            // A body can ask for a constant while it is being written, and the
+            // constant cannot go inside it, so it lands here.
+            for g in std::mem::take(&mut self.pending_globals) {
+                m.push_str(&g);
+            }
             m.push_str(&text);
+        }
+
+        // Every coroutine frame needs its release written: the spawner hands
+        // the symbol to `ts_spawn`, which is the only thing that knows when
+        // the task is over and the frame's contents can go.
+        for i in 0..self.frames.len() as u32 {
+            self.layout_drop(&FieldOwner::Frame(i));
         }
 
         // An array of objects walks its payload through a constant naming the
@@ -283,7 +364,19 @@ impl<'a> Emitter<'a> {
         for d in &self.intrinsics {
             let _ = writeln!(m, "{d}");
         }
+        if self.personality_used {
+            m.push_str("\ndeclare i32 @__gxx_personality_v0(...)\n");
+        }
         m.push_str("\nattributes #0 = { nounwind mustprogress }\n");
+        // A function with a landing pad in it does unwind, and saying so is
+        // what the whole mechanism rests on. `uwtable` goes with it: without
+        // that attribute LLVM emits no unwind information for the function at
+        // all, and a table-driven unwinder walking a frame it has no table for
+        // finds nothing and reports the throw as uncaught.
+        // `benchmarks/run.sh` is where the cost of the lost `nounwind` shows.
+        if self.unwind_attr_used {
+            m.push_str("attributes #1 = { mustprogress uwtable }\n");
+        }
         // Alias sets. An array's payload, its header, a class instance and a
         // structural object are separate allocations of unrelated kinds, and no
         // expression in this subset produces a pointer that is two of them at
@@ -385,10 +478,55 @@ impl<'a> Emitter<'a> {
             // be handed it before any top-level statement runs.
             self.rt_used("ts_init_argv");
             let _ = writeln!(entry, "  call void @ts_init_argv(i32 %argc, ptr %argvp)");
+            // Where an `Error` keeps its message, how big one is, and how to
+            // count it. Only the compiler knows: subclassing `Error` makes it
+            // polymorphic, which puts a vtable pointer in front of the message.
+            //
+            // Two things read this. Reporting an uncaught throw, which used to
+            // take offset zero unconditionally and on a thrown subclass
+            // printed the vtable pointer as a string, dumping whatever
+            // followed it in memory. And `throw_errno`, which builds an
+            // `Error` for a failed file operation and had been laying it out
+            // its own way, so catching one read a field that was not there.
+            self.rt_used("ts_set_error_layout");
+            let (off, size, vt, ops) = self.error_layout();
+            let _ = writeln!(
+                entry,
+                "  call void @ts_set_error_layout(i64 {off}, i64 {size}, ptr {vt}, ptr {ops})"
+            );
+            // The same for `CancellationError`, which the runtime builds when
+            // a task is cancelled with no reason of its own. It is a subclass,
+            // so it has a vtable of its own and a size the base's does not
+            // give; only the compiler knows either.
+            if let Some((c_off, c_size, c_vt, c_ops)) = self.cancel_layout() {
+                self.rt_used("ts_set_cancel_layout");
+                let _ = writeln!(
+                    entry,
+                    "  call void @ts_set_cancel_layout(i64 {c_off}, i64 {c_size}, ptr {c_vt}, ptr {c_ops})"
+                );
+            }
         }
+        let pads = crate::mir::pad_blocks(b);
+        self.has_pads = !pads.is_empty();
+        if self.has_pads {
+            let _ = writeln!(entry, "  {EH_SLOT} = alloca {{ ptr, i32 }}");
+        }
+        // A block nothing reaches has been emptied by `rc::finish_unwind_edges`,
+        // so skipping it drops no code and nothing can branch to it: every
+        // reference to one is in another unreachable block, which goes too.
+        let reachable: std::collections::HashSet<BlockId> = b.rpo().into_iter().collect();
         for (i, blk) in b.blocks.iter().enumerate() {
             let id = i as BlockId;
+            if !reachable.contains(&id)
+                && blk.stmts.is_empty()
+                && matches!(blk.term, Term::Unreachable)
+            {
+                continue;
+            }
             let _ = writeln!(self.body, "{}:", label(id));
+            if pads.contains(&id) {
+                self.landing_pad(b, id);
+            }
             for s in &blk.stmts {
                 self.stmt(b, &s.kind);
             }
@@ -400,11 +538,56 @@ impl<'a> Emitter<'a> {
         let _ = writeln!(entry, "  br label %{}", label(ENTRY));
 
         let body = std::mem::take(&mut self.body);
+        // `#0` claims `nounwind`, and for a function with a landing pad that
+        // claim is false: LLVM would delete the unwind edge of every `invoke`
+        // in it and take the releases with it. `#1` is the same set with the
+        // claim dropped.
+        // A frame an exception merely passes through needs honest attributes
+        // too: `nounwind` there is what lets LLVM delete a caller's unwind
+        // edge, and the pad it deletes is where the releases live.
+        let unwinds = self.has_pads || self.unwinding.contains(b.name.trim_start_matches('@'));
+        let (attrs, eh) = match (unwinds, self.has_pads) {
+            (false, _) => ("#0", ""),
+            (true, false) => ("#1", ""),
+            (true, true) => ("#1", " personality ptr @__gxx_personality_v0"),
+        };
+        if self.has_pads {
+            self.personality_used = true;
+        }
+        if unwinds {
+            self.unwind_attr_used = true;
+        }
         format!(
-            "\ndefine {ret_ll} @{}({}) #0 {{\nentry:\n{entry}{body}}}\n",
+            "\ndefine {ret_ll} @{}({}) {attrs}{eh} {{\nentry:\n{entry}{body}}}\n",
             b.name,
             params.join(", ")
         )
+    }
+
+    /// The instruction that opens a block the unwinder enters.
+    ///
+    /// `cleanup` releases what this frame held and lets the exception carry
+    /// on. `catch ptr null` is a catch-all, which is what a JavaScript `catch`
+    /// is: it takes everything, so no type ever has to be matched and there is
+    /// no LSDA to read.
+    fn landing_pad(&mut self, b: &Body, id: BlockId) {
+        let lp = self.t();
+        let clause = if crate::mir::pad_catches(b, id) { "catch ptr null" } else { "cleanup" };
+        self.line(format!("{lp} = landingpad {{ ptr, i32 }} {clause}"));
+        self.line(format!("store {{ ptr, i32 }} {lp}, ptr {EH_SLOT}"));
+        if clause == "cleanup" {
+            return;
+        }
+        // The handler owns the exception from here. Freeing it now, rather
+        // than pairing `__cxa_begin_catch` with `__cxa_end_catch` around the
+        // handler body, is what keeps `catch (e) { throw e }` working:
+        // libc++abi calls `std::terminate` when a second foreign exception
+        // arrives while one is still marked as being handled.
+        // `runtime/probes/nested_foreign_catch.sh` measures it.
+        let exc = self.t();
+        self.line(format!("{exc} = extractvalue {{ ptr, i32 }} {lp}, 0"));
+        self.rt_used("ts_exc_release");
+        self.line(format!("call void @ts_exc_release(ptr {exc})"));
     }
 
     // -------------------------------------------------------- statements
@@ -413,7 +596,9 @@ impl<'a> Emitter<'a> {
         match k {
             StmtKind::Assign(place, rv) => {
                 let (v, ll) = self.rvalue(b, rv, place_ty(b, place));
-                if ll != "void" {
+                // A void local has no slot, so nothing can be written to it.
+                let void_dest = place_ty(b, place).is_some_and(|(t, _)| matches!(t, Ty::Void | Ty::Never));
+                if ll != "void" && !void_dest {
                     // Store at the destination's type, not the value's. With
                     // opaque pointers an i64 written into a slot holding a
                     // double passes the verifier and reads back as garbage, so
@@ -437,12 +622,16 @@ impl<'a> Emitter<'a> {
             }
             StmtKind::Dup(o) => {
                 // An object the frame owns outright has nothing to count.
-                if o.local().is_some_and(|l| b.locals[l as usize].on_stack) {
+                if names_local(b, o, |d| d.on_stack) {
                     return;
                 }
                 let (v, _) = self.operand(b, o);
                 let ty = counted_ty(b, o);
-                if o.local().is_some_and(|l| b.locals[l as usize].cell) {
+                // Naming the local holding a cell is the cell itself, which is
+                // an allocation whatever it holds. Reading *through* it is the
+                // value inside, which is counted by its own type. The two are
+                // the same local and only the place tells them apart.
+                if names_local(b, o, |d| d.cell) {
                     self.rt_used("ts_obj_dup");
                     self.line(format!("call void @ts_obj_dup(ptr {v})"));
                     return;
@@ -462,12 +651,12 @@ impl<'a> Emitter<'a> {
             }
             StmtKind::Drop(o) => {
                 let ty = counted_ty(b, o);
-                if o.local().is_some_and(|l| b.locals[l as usize].cell) {
+                if names_local(b, o, |d| d.cell) {
                     let (v, _) = self.operand(b, o);
                     self.emit_cell_release(&v, &ty);
                     return;
                 }
-                if o.local().is_some_and(|l| b.locals[l as usize].on_stack) {
+                if names_local(b, o, |d| d.on_stack) {
                     // No count to drop, but the fields it holds are still let
                     // go here, which is where the local's life ends.
                     let Some(owner) = self.layout_of(&ty) else { return };
@@ -604,6 +793,9 @@ impl<'a> Emitter<'a> {
             FieldOwner::Shape(i) | FieldOwner::Tuple(i) => format!("ts.prop.{i}.{index}"),
             FieldOwner::Env(i) => format!("ts.env.{i}.{index}"),
             FieldOwner::Frame(i) => format!("ts.frame.{i}.{index}"),
+            // A union has no fields of its own: its release dispatches on the
+            // tag and runs a member's, so nothing asks it for a layout.
+            FieldOwner::Union(_) => unreachable!("a union has no field layout"),
         };
         self.tbaa(&name)
     }
@@ -625,9 +817,17 @@ impl<'a> Emitter<'a> {
             Ty::Str => "@ts_elem_str".into(),
             Ty::Array(_) => "@ts_elem_array".into(),
             Ty::Iter(_) => "@ts_elem_iter".into(),
+            Ty::Gen(_) => "@ts_elem_gen".into(),
+            Ty::AsyncGen(_) => "@ts_elem_agen".into(),
+            Ty::Controller | Ty::Signal => "@ts_elem_signal".into(),
+            Ty::Group(_) => "@ts_elem_group".into(),
+            Ty::Promise(_) => "@ts_elem_promise".into(),
             Ty::Map(..) | Ty::Set(_) => "@ts_elem_map".into(),
             Ty::Fn(_) => "@ts_elem_closure".into(),
-            Ty::Class(_) | Ty::Shape(_) | Ty::Tuple(_) => {
+            // A union in a container is counted like any other object the
+            // compiler laid out. Without this the element operations were
+            // null, so an array of them released nothing it held.
+            Ty::Class(_) | Ty::Shape(_) | Ty::Tuple(_) | Ty::Union(_) => {
                 let t = elem.inner().clone();
                 let sym = eops_symbol(&t);
                 self.eops.insert(sym.clone(), t);
@@ -637,12 +837,43 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// What the runtime needs to read an `Error`'s message and to build one:
+    /// the message's byte offset, the object's size, its vtable if it has one,
+    /// and the counting operations for it. A size of zero means there is no
+    /// `Error` shaped the way the runtime expects, and it falls back to
+    /// laying its own out.
+    fn error_layout(&mut self) -> (u64, u64, String, String) {
+        let Some(info) = self.a.classes.get("Error").cloned() else {
+            return (0, 0, "null".into(), "null".into());
+        };
+        // A program that declares its own `Error` may keep anything in it. Only
+        // the shape this runtime knows how to fill in is claimed.
+        if info.fields.first().map(|f| (f.name.as_str(), &f.ty)) != Some(("message", &Ty::Str)) {
+            return (0, 0, "null".into(), "null".into());
+        }
+        let off = 8 * u64::from(self.field_bias(&FieldOwner::Class("Error".into())));
+        let vt = if info.polymorphic { "@vt.Error".to_string() } else { "null".into() };
+        let ops = self.elem_ops_symbol(&Ty::Class("Error".into()));
+        (off, info.size, vt, ops)
+    }
+
+    /// `CancellationError`'s layout, when the program can reach one.
+    fn cancel_layout(&mut self) -> Option<(u64, u64, String, String)> {
+        let info = self.a.classes.get("CancellationError").cloned()?;
+        let owner = FieldOwner::Class("CancellationError".into());
+        let off = 8 * u64::from(self.field_bias(&owner));
+        let vt = if info.polymorphic { "@vt.CancellationError".to_string() } else { "null".into() };
+        let ops = self.elem_ops_symbol(&Ty::Class("CancellationError".into()));
+        Some((off, info.size, vt, ops))
+    }
+
     /// The layout a counted value of this type has, when the compiler is the
     /// one that laid it out.
     fn layout_of(&self, ty: &Ty) -> Option<FieldOwner> {
         match ty.inner() {
             Ty::Class(c) => Some(FieldOwner::Class(c.clone())),
             Ty::Shape(i) => Some(FieldOwner::Shape(*i)),
+            Ty::Union(u) => Some(FieldOwner::Union(*u)),
             Ty::Tuple(items) => {
                 self.a.tuple_shape.get(items).copied().map(FieldOwner::Tuple)
             }
@@ -663,6 +894,9 @@ impl<'a> Emitter<'a> {
     /// descriptor the runtime walks: it inlines, and a layout with no counted
     /// field costs one decrement and a free.
     fn layout_drop_body(&mut self, owner: &FieldOwner) -> String {
+        if let FieldOwner::Union(u) = owner {
+            return self.union_drop_body(*u);
+        }
         let sym = drop_symbol(owner);
         let (fields, size) = self.layout_fields(owner);
         let saved = std::mem::take(&mut self.body);
@@ -688,6 +922,58 @@ impl<'a> Emitter<'a> {
         }
         self.line(format!("call void @ts_free(ptr %p, i64 {size})"));
         self.line("br label %done");
+        self.body.push_str("done:\n");
+        self.line("ret void");
+
+        let body = std::mem::replace(&mut self.body, saved);
+        self.tmp = saved_tmp;
+        format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{body}}}\n")
+    }
+
+    /// Releasing a union means releasing whichever member it holds, and which
+    /// one that is comes from the tag in the object's `kind` word. The members
+    /// are separate layouts with separate releases, so this is a switch over
+    /// them rather than a field walk.
+    ///
+    /// The count is not touched here: each member's release does that, so a
+    /// union whose count has not reached zero decrements exactly once.
+    fn union_drop_body(&mut self, union: u32) -> String {
+        let sym = drop_symbol(&FieldOwner::Union(union));
+        let members: Vec<u32> =
+            self.a.unions[union as usize].members.iter().map(|(_, m)| *m).collect();
+        let drops: Vec<(u32, String)> = members
+            .iter()
+            .map(|m| (*m, self.layout_drop(&FieldOwner::Shape(*m))))
+            .collect();
+
+        let saved = std::mem::take(&mut self.body);
+        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+
+        let null = self.t();
+        self.line(format!("{null} = icmp eq ptr %p, null"));
+        self.line(format!("br i1 {null}, label %done, label %live"));
+        self.body.push_str("live:\n");
+        let kp = self.t();
+        self.line(format!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
+        let kind = self.t();
+        self.line(format!("{kind} = load i32, ptr {kp}"));
+        let tag = self.t();
+        self.line(format!("{tag} = lshr i32 {kind}, 8"));
+        let arms: Vec<String> = drops
+            .iter()
+            .map(|(m, _)| format!("i32 {m}, label %m{m}"))
+            .collect();
+        // The default is unreachable: the tag was written by the allocation of
+        // a member and nothing else can be here.
+        self.line(format!(
+            "switch i32 {tag}, label %done [ {} ]",
+            arms.join(" ")
+        ));
+        for (m, d) in &drops {
+            self.body.push_str(&format!("m{m}:\n"));
+            self.line(format!("call void @{d}(ptr %p)"));
+            self.line("br label %done");
+        }
         self.body.push_str("done:\n");
         self.line("ret void");
 
@@ -746,7 +1032,25 @@ impl<'a> Emitter<'a> {
                     .unwrap_or_default();
                 (fields, (fs.map_or(1, |f| f.len().max(1)) * 8) as u64)
             }
-            FieldOwner::Frame(i) => (Vec::new(), (self.frames.get(*i as usize).map_or(1, |f| f.len().max(1)) * 8) as u64),
+            // A parked coroutine's frame owns everything it spilled, so
+            // dropping the task releases them. Returning no fields here is
+            // what leaked a frame's contents for every `await` that parked.
+            FieldOwner::Frame(i) => {
+                let fs = self.frames.get(*i as usize);
+                let fields = fs
+                    .map(|fs| {
+                        fs.iter()
+                            .enumerate()
+                            .filter(|(_, f)| f.cell || crate::rc::runtime_counts(&f.ty))
+                            .map(|(i, f)| (i as u32, f.ty.clone(), f.cell))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (fields, (fs.map_or(1, |f| f.len().max(1)) * 8) as u64)
+            }
+            // A union has no fields of its own: its release dispatches on the
+            // tag and runs a member's, so nothing asks it for a layout.
+            FieldOwner::Union(_) => unreachable!("a union has no field layout"),
         }
     }
 
@@ -928,6 +1232,40 @@ impl<'a> Emitter<'a> {
         p
     }
 
+    /// The constant naming each member's discriminant, indexed by the layout
+    /// index the object carries in its `kind` word. Sparse, because a layout
+    /// index is global and only some of them are members here; the holes are
+    /// unreachable, since only a member of this union is ever read through it.
+    ///
+    /// Indexed by the layout rather than by position in the union, because one
+    /// layout can be a member of several unions and the tag it carries has to
+    /// mean the same thing in all of them.
+    fn union_tag_table(&mut self, union: u32) -> String {
+        let sym = format!("@ts.union.{union}.tags");
+        if self.union_tables.insert(union) {
+            let info = &self.a.unions[union as usize];
+            let n = info.members.iter().map(|(_, m)| *m).max().unwrap_or(0) + 1;
+            let entries: Vec<String> = (0..n)
+                .map(|shape| match info.members.iter().find(|(_, m)| *m == shape) {
+                    // The builder interns every member's literal before asking
+                    // for this, so a miss is a bug there rather than a program
+                    // this cannot compile.
+                    Some((lit, _)) => match self.strings.iter().position(|s| s == lit) {
+                        Some(i) => format!("ptr @.str.{i}"),
+                        None => unreachable!("union literal {lit} was never interned"),
+                    },
+                    None => "ptr null".to_string(),
+                })
+                .collect();
+            self.pending_globals.push(format!(
+                "{sym} = internal unnamed_addr constant [{} x ptr] [{}]\n",
+                entries.len(),
+                entries.join(", ")
+            ));
+        }
+        sym
+    }
+
     /// A class in a hierarchy keeps its vtable pointer in field zero, so every
     /// declared field sits one slot further along.
     fn field_bias(&self, owner: &FieldOwner) -> u32 {
@@ -946,6 +1284,9 @@ impl<'a> Emitter<'a> {
             FieldOwner::Tuple(i) => format!("%T.{i}"),
             FieldOwner::Env(i) => format!("%Env.{i}"),
             FieldOwner::Frame(i) => format!("%AFrame.{i}"),
+            // A union has no fields of its own: its release dispatches on the
+            // tag and runs a member's, so nothing asks it for a layout.
+            FieldOwner::Union(_) => unreachable!("a union has no field layout"),
         }
     }
 
@@ -957,6 +1298,29 @@ impl<'a> Emitter<'a> {
         match rv {
             RValue::Use(o) => self.operand(b, o),
             RValue::Load(p) => self.load_place(b, p),
+            // Which member a union holds is the high half of the `kind` word
+            // in the eight bytes before the payload, and the answer is the
+            // literal that member declares. The literals are a constant table,
+            // so this is a load and an index rather than a chain of compares.
+            RValue::UnionTag { value, union } => {
+                let (obj, _) = self.operand(b, value);
+                let sym = self.union_tag_table(*union);
+                let hdr = self.t();
+                self.line(format!("{hdr} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+                let kind = self.t();
+                self.line(format!("{kind} = load i32, ptr {hdr}"));
+                let idx = self.t();
+                self.line(format!("{idx} = lshr i32 {kind}, 8"));
+                let wide = self.t();
+                self.line(format!("{wide} = zext i32 {idx} to i64"));
+                let slot = self.t();
+                self.line(format!(
+                    "{slot} = getelementptr inbounds ptr, ptr {sym}, i64 {wide}"
+                ));
+                let out = self.t();
+                self.line(format!("{out} = load ptr, ptr {slot}"));
+                (out, "ptr".into())
+            }
             RValue::IsInstance { value, base, class } => {
                 let (obj, _) = self.operand(b, value);
                 let vp = self.t();
@@ -1038,7 +1402,9 @@ impl<'a> Emitter<'a> {
             RValue::Array { elem, elem_repr, items } => {
                 self.array(b, elem, *elem_repr, items)
             }
-            RValue::New { class, args, on_stack } => self.new_object(b, class, args, *on_stack),
+            RValue::New { class, args, on_stack, ctor } => {
+                self.new_object(b, class, args, *on_stack, *ctor)
+            }
             RValue::Closure { func, env, env_shape } => {
                 self.rt_used("ts_alloc");
                 let envp = self.t();
@@ -1094,6 +1460,15 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_alloc");
                 let obj = self.t();
                 self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
+                // A layout that is a member of some union carries which one it
+                // is, in the `kind` word `ts_alloc` has just written. Nothing
+                // else pays for it: an ordinary object is allocated exactly as
+                // it was, which is what keeps `07_object_create` where it is.
+                if self.a.unions.iter().any(|u| u.members.iter().any(|(_, m)| m == shape)) {
+                    let kp = self.t();
+                    self.line(format!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+                    self.line(format!("store i32 {}, ptr {kp}", TS_OBJ_PLAIN | (*shape << 8)));
+                }
                 for (i, f) in fields.iter().enumerate() {
                     let (v, ll) = self.operand(b, f);
                     let want = self.field_ll(&FieldOwner::Shape(*shape), i as u32);
@@ -1239,10 +1614,12 @@ impl<'a> Emitter<'a> {
             FieldOwner::Frame(i) => self
                 .frames
                 .get(*i as usize)
-                .and_then(|fs: &Vec<&'static str>| fs.get(index as usize))
-                .copied()
-                .unwrap_or("ptr")
-                .into(),
+                .and_then(|fs| fs.get(index as usize))
+                .map(|f| f.ll.to_string())
+                .unwrap_or_else(|| "ptr".into()),
+            // A union has no fields of its own: its release dispatches on the
+            // tag and runs a member's, so nothing asks it for a layout.
+            FieldOwner::Union(_) => unreachable!("a union has no field layout"),
         }
     }
 
@@ -1279,6 +1656,9 @@ impl<'a> Emitter<'a> {
                 format!("@{n}")
             }
             Const::ElemOps(t) => self.elem_ops_symbol(t),
+            Const::FrameSize(i) => {
+                (self.frames.get(*i as usize).map_or(1, |f| f.len().max(1)) * 8).to_string()
+            }
         }
     }
 
@@ -1402,6 +1782,7 @@ impl<'a> Emitter<'a> {
         class: &str,
         args: &[Operand],
         on_stack: bool,
+        ctor: bool,
     ) -> (String, String) {
         let info = self.a.classes.get(class).cloned();
         let size = info.as_ref().map(|i| i.size).unwrap_or(8);
@@ -1434,7 +1815,7 @@ impl<'a> Emitter<'a> {
             ));
             self.line(format!("store ptr @vt.{class}, ptr {vp}"));
         }
-        if info.as_ref().is_some_and(|i| i.ctor.is_some()) {
+        if ctor && info.as_ref().is_some_and(|i| i.ctor.is_some()) {
             let mut parts = vec![format!("ptr {obj}")];
             for a in args {
                 let (v, ll) = self.operand(b, a);
@@ -1466,16 +1847,14 @@ impl<'a> Emitter<'a> {
                     parts.push(format!("{want_ll} {v}"));
                 }
                 if sig.ret == "void" {
-                    self.line(format!("call void @{}({})", sig.name, parts.join(", ")));
+                    self.call_line("", &format!("void @{}({})", sig.name, parts.join(", ")));
                     return (String::new(), "void".into());
                 }
                 let t = self.t();
-                self.line(format!(
-                    "{t} = call {} @{}({})",
-                    sig.ret,
-                    sig.name,
-                    parts.join(", ")
-                ));
+                self.call_line(
+                    &format!("{t} = "),
+                    &format!("{} @{}({})", sig.ret, sig.name, parts.join(", ")),
+                );
                 // The runtime speaks i32 for booleans; the compiler speaks i1.
                 if sig.ret == "i32" && want.as_ref().is_some_and(|(t, _)| *t == Ty::Bool) {
                     let c = self.t();
@@ -1496,11 +1875,11 @@ impl<'a> Emitter<'a> {
                 }
                 let sym = name.trim_start_matches('@');
                 if ret_ll == "void" {
-                    self.line(format!("call void @{sym}({})", parts.join(", ")));
+                    self.call_line("", &format!("void @{sym}({})", parts.join(", ")));
                     return (String::new(), "void".into());
                 }
                 let t = self.t();
-                self.line(format!("{t} = call {ret_ll} @{sym}({})", parts.join(", ")));
+                self.call_line(&format!("{t} = "), &format!("{ret_ll} @{sym}({})", parts.join(", ")));
                 (t, ret_ll.into())
             }
             Callee::Virtual { recv, class, slot } => {
@@ -1522,14 +1901,18 @@ impl<'a> Emitter<'a> {
                     parts.push(format!("{ll} {v}"));
                 }
                 if ret_ll == "void" {
-                    self.line(format!("call void {f}({})", parts.join(", ")));
+                    self.call_line("", &format!("void {f}({})", parts.join(", ")));
                     return (String::new(), "void".into());
                 }
                 let t = self.t();
-                self.line(format!("{t} = call {ret_ll} {f}({})", parts.join(", ")));
+                self.call_line(&format!("{t} = "), &format!("{ret_ll} {f}({})", parts.join(", ")));
                 (t, ret_ll.into())
             }
             Callee::Intrinsic(name, ret) => {
+                // One instruction, and it cannot throw, so the builder never
+                // gives it an edge. An edge left set here would be picked up
+                // by whatever call came next, in whatever block that was.
+                assert!(self.invoke.is_none(), "an intrinsic was given an unwind edge");
                 let mut parts = Vec::new();
                 for a in args {
                     let (v, ll) = self.operand(b, a);
@@ -1577,11 +1960,11 @@ impl<'a> Emitter<'a> {
                     .map(|(t, _)| if t.is_num() { "double" } else { t.ll() })
                     .unwrap_or("void");
                 if ret_ll == "void" {
-                    self.line(format!("call void {code}({})", parts.join(", ")));
+                    self.call_line("", &format!("void {code}({})", parts.join(", ")));
                     return (String::new(), "void".into());
                 }
                 let t = self.t();
-                self.line(format!("{t} = call {ret_ll} {code}({})", parts.join(", ")));
+                self.call_line(&format!("{t} = "), &format!("{ret_ll} {code}({})", parts.join(", ")));
                 (t, ret_ll.into())
             }
         }
@@ -1635,6 +2018,10 @@ impl<'a> Emitter<'a> {
                     label(*else_)
                 ));
             }
+            // A parked body returns without settling anything: it has not
+            // finished, and the runtime knows to expect it back because
+            // `ts_task_park` said so.
+            Term::Park => self.line("ret void"),
             Term::Return(None) if b.coroutine.is_some() => {
                 self.rt_used("ts_task_resolve");
                 self.line("call void @ts_task_resolve(i64 0)");
@@ -1699,29 +2086,53 @@ impl<'a> Emitter<'a> {
                     label(*default)
                 ));
             }
-            Term::Throw(o) => {
-                let (v, _) = self.operand(b, o);
+            // A throw caught by a `try` in this same function has to be an
+            // `invoke`: a plain call cannot reach a landing pad in its own
+            // frame. Outside one it leaves, and there is nothing here to
+            // release on the way.
+            Term::Throw { value, unwind } => {
+                let (v, _) = self.operand(b, value);
+                // The value's counting operations travel with it, because a
+                // rejected promise hands the same value to every `await` of it
+                // and each one takes ownership.
+                let ops = match value.local() {
+                    Some(l) => self.elem_ops_symbol(&b.ty_of(l).clone()),
+                    None => "null".into(),
+                };
                 self.rt_used("ts_throw");
-                self.line(format!("call void @ts_throw(ptr {v})"));
+                if let Some(u) = unwind {
+                    let cont = self.cont_label();
+                    self.line(format!(
+                        "invoke void @ts_throw(ptr {v}, ptr {ops}) to label %{cont} unwind label %{}",
+                        label(*u)
+                    ));
+                    let _ = writeln!(self.body, "{cont}:");
+                } else {
+                    self.line(format!("call void @ts_throw(ptr {v}, ptr {ops})"));
+                }
                 self.line("unreachable");
             }
-            // A handler that does not catch lets the exception carry on. With
-            // setjmp unwinding that means jumping to the next handler out,
-            // which the runtime already knows how to find.
+            // The frame's releases have run and the exception carries on
+            // outward. The unwinder needs back the value the pad was handed,
+            // which the pad parked in this function's slot.
             Term::Resume => {
-                self.rt_used("ts_current_exc");
-                self.rt_used("ts_throw");
-                let e = self.t();
-                self.line(format!("{e} = call ptr @ts_current_exc()"));
-                self.line(format!("call void @ts_throw(ptr {e})"));
-                self.line("unreachable");
+                let r = self.t();
+                self.line(format!("{r} = load {{ ptr, i32 }}, ptr {EH_SLOT}"));
+                self.line(format!("resume {{ ptr, i32 }} {r}"));
             }
-            // The unwind edge is recorded in the graph but not branched on:
-            // longjmp transfers control without the caller's participation.
-            // Emitting a landing pad here is what a leak-free throw needs.
-            Term::Call { func, args, dest, ret, .. } => {
+            Term::Call { func, args, dest, ret, unwind } => {
                 let want = dest.as_ref().and_then(|d| place_ty(b, d));
+                if let Some(u) = unwind {
+                    let cont = self.cont_label();
+                    self.invoke = Some((cont, label(*u)));
+                }
                 let (v, ll) = self.call(b, func, args, want);
+                // `call` consumes the edge as it writes the instruction. A
+                // callee kind that wrote a plain `call` instead would leave it
+                // set for the next call in the next block to pick up, which is
+                // IR that names a landing pad from a completely unrelated
+                // place. Cheap to check and a miscompile to miss.
+                assert!(self.invoke.is_none(), "an unwind edge went unused");
                 if let Some(d) = dest {
                     if ll != "void" {
                         let w = self.place_ll(b, d);
@@ -1756,6 +2167,18 @@ fn place_ty(b: &Body, p: &Place) -> Option<(Ty, Repr)> {
     }
 }
 
+/// Whether the operand names a local outright, rather than reading through it,
+/// and that local answers the question asked.
+///
+/// `Place::Local(l)` and `Place::Cell(l)` both report `l`, so anything that
+/// asks only for the local cannot tell "the cell" from "what is in the cell".
+fn names_local(b: &Body, o: &Operand, f: impl Fn(&LocalDecl) -> bool) -> bool {
+    match o.place() {
+        Some(Place::Local(l)) => f(&b.locals[*l as usize]),
+        _ => false,
+    }
+}
+
 /// The type whose count a `Dup` or a `Drop` adjusts.
 fn counted_ty(b: &Body, o: &Operand) -> Ty {
     let Some(l) = o.local() else {
@@ -1772,6 +2195,7 @@ fn drop_symbol(owner: &FieldOwner) -> String {
         FieldOwner::Tuple(i) => format!("ts.drop.T.{i}"),
         FieldOwner::Env(i) => format!("ts.drop.Env.{i}"),
         FieldOwner::Frame(i) => format!("ts.drop.Frame.{i}"),
+        FieldOwner::Union(i) => format!("ts.drop.U.{i}"),
     }
 }
 
@@ -1780,6 +2204,7 @@ fn eops_symbol(ty: &Ty) -> String {
     match ty {
         Ty::Class(c) => format!("ts.eops.C.{c}"),
         Ty::Shape(i) => format!("ts.eops.S.{i}"),
+        Ty::Union(i) => format!("ts.eops.U.{i}"),
         Ty::Tuple(ts) => {
             let parts: Vec<String> = ts.iter().map(|t| format!("{t}")).collect();
             format!("ts.eops.T.{}", sanitise_ty(&parts.join(",")))
@@ -1796,7 +2221,7 @@ fn sanitise_ty(s: &str) -> String {
 
 fn const_ll(c: &Const) -> String {
     match c {
-        Const::Int(_) => "i64".into(),
+        Const::Int(_) | Const::FrameSize(_) => "i64".into(),
         Const::F64(_) => "double".into(),
         Const::Bool(_) => "i1".into(),
         Const::Str(_)
@@ -1834,6 +2259,8 @@ pub const PRELUDE: &str = r#"
 @ts_elem_str = external constant %TsElemOps
 @ts_elem_array = external constant %TsElemOps
 @ts_elem_iter = external constant %TsElemOps
+@ts_elem_promise = external constant %TsElemOps
+@ts_elem_gen = external constant %TsElemOps
 @ts_elem_map = external constant %TsElemOps
 @ts_elem_closure = external constant %TsElemOps
 @ts_elem_box = external constant %TsElemOps

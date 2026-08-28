@@ -8,7 +8,7 @@ try {
   console.log("bad:", parsePositive("b", -1));
   console.log("never reached");
 } catch (e) {
-  console.log("caught:", e.message);
+  console.log("caught:", (e instanceof Error ? e.message : String(e)));
 }
 
 // nested, and returning out of a try

@@ -1,0 +1,378 @@
+//! Async functions, as state machines rather than as threads.
+//!
+//! A stackful coroutine costs a stack, a task, and two context switches every
+//! time it parks. This pass replaces all of it. An async body becomes an
+//! ordinary function that may be called more than once: its frame is a heap
+//! object holding the locals that are live across an `await` and an integer
+//! saying where to carry on, and `await` returns to whoever called it. That is
+//! what Rust, C++20, C# and every JavaScript engine do, and for the same
+//! reasons: the frame is exactly as big as the live set instead of 128 KB,
+//! resuming is a call, and an exception raised inside a task unwinds through
+//! ordinary frames because that is all a task is now.
+//!
+//! Each `Term::Await` becomes four blocks:
+//!
+//! ```text
+//!   at:      has the promise already settled?
+//!   park:    write the resume index, spill the live set, register as a
+//!            waiter, and return to whoever called this body
+//!   resume:  reached from the dispatch switch; reload the live set
+//!   take:    read the value out, which throws where the promise rejected
+//! ```
+//!
+//! The fast path matters as much as the rest. Awaiting an already-settled
+//! promise is most of what real code does, and it costs a load, a branch and a
+//! call: nothing is spilled and no state is written, because nothing parks.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::mir::*;
+use crate::ty::{Repr, Ty};
+
+/// Turn every `await` in this body into a park and a resume point.
+///
+/// A body that is not a coroutine can still contain awaits: a module's top
+/// level can await, and there is no coroutine to park there, so those keep
+/// driving the event loop.
+pub fn split(body: &mut Body, frames: &mut [Vec<FrameSlot>]) {
+    let awaits: Vec<BlockId> = (0..body.blocks.len() as BlockId)
+        .filter(|b| {
+            matches!(
+                body.blocks[*b as usize].term,
+                Term::Await { .. } | Term::Yield { .. }
+            )
+        })
+        .collect();
+    if awaits.is_empty() {
+        return;
+    }
+    let Some(frame) = body.coroutine.as_ref().map(|c| c.frame) else {
+        for b in awaits {
+            lower_blocking_await(body, b);
+        }
+        return;
+    };
+
+    let live_out = crate::rc::live_out_sets(body);
+
+    // The first slot this pass appends is the resume index. Everything after
+    // it is one local's spill slot, shared by every `await` that spills it.
+    let state_slot = frames[frame as usize].len() as u32;
+    frames[frame as usize].push(FrameSlot { ll: "i64", ty: Ty::Num, cell: false });
+    if let Some(c) = &mut body.coroutine {
+        c.state_slot = Some(state_slot);
+    }
+
+    let frame_local = body.params[0];
+    let mut slot_of: HashMap<LocalId, u32> = HashMap::new();
+    let mut targets: Vec<(i64, BlockId)> = Vec::new();
+
+    for (i, at) in awaits.iter().enumerate() {
+        let state = i as i64 + 1;
+        let spill = spill_set(body, *at, &live_out);
+        for l in &spill {
+            if slot_of.contains_key(l) {
+                continue;
+            }
+            let d = &body.locals[*l as usize];
+            let ll = if d.boxed { "ptr" } else { d.ty.ll_repr(d.repr) };
+            let slot = frames[frame as usize].len() as u32;
+            frames[frame as usize].push(FrameSlot { ll, ty: d.ty.clone(), cell: d.boxed });
+            slot_of.insert(*l, slot);
+        }
+        let at_ctx = Ctx { frame, frame_local, state_slot };
+        targets.push((state, rewrite_await(body, *at, state, &spill, &slot_of, &at_ctx)));
+    }
+
+    install_dispatch(body, &Ctx { frame, frame_local, state_slot }, &targets);
+}
+
+/// Nothing may leave a coroutine body.
+///
+/// A `try`/`finally` with no `catch` ends its exceptional path in a `Resume`,
+/// which re-raises into whatever called this frame. For an ordinary function
+/// that is the caller. For a coroutine resumed by the scheduler there is no
+/// such frame: `enter` called the body from the event loop, which has no
+/// handler, so phase one of the unwind found none anywhere and the exception
+/// was reported uncaught *before* the `finally` had run at all.
+///
+/// So a coroutine's `Resume` becomes what its catch-all already does: settle
+/// the task's promise with what was thrown, and return. `pad_catches` says the
+/// other half, which is that phase one has to be able to see it.
+pub fn seal(body: &mut Body) {
+    if body.coroutine.is_none() {
+        return;
+    }
+    for b in 0..body.blocks.len() {
+        if !matches!(body.blocks[b].term, Term::Resume) {
+            continue;
+        }
+        let span = body.blocks[b].span;
+        let blk = &mut body.blocks[b];
+        blk.catches = true;
+        blk.stmts.push(Stmt::new(
+            StmtKind::Eval(RValue::Call {
+                func: Callee::Runtime("ts_task_reject_current"),
+                args: Vec::new(),
+            }),
+            span,
+        ));
+        blk.term = Term::Return(None);
+    }
+}
+
+/// Where this body's frame is and how to reach it.
+struct Ctx {
+    frame: u32,
+    frame_local: LocalId,
+    state_slot: u32,
+}
+
+impl Ctx {
+    fn slot(&self, index: u32) -> Place {
+        Place::Field { base: self.frame_local, index, owner: FieldOwner::Frame(self.frame) }
+    }
+}
+
+/// What has to survive the park: everything wanted after the `await`, plus the
+/// promise, because the value is read out of it once it settles.
+///
+/// The destination is excluded. The resume writes it rather than reading it,
+/// and reloading it would read a slot nothing has filled.
+///
+/// This is where a `for` loop containing an `await` is either right or wrong.
+/// Its induction variable is live across the split, so it lands in the frame
+/// like everything else instead of in a register the park throws away.
+fn spill_set(
+    body: &Body,
+    at: BlockId,
+    live_out: &HashMap<BlockId, HashSet<LocalId>>,
+) -> Vec<LocalId> {
+    let (promise, dest) = match &body.blocks[at as usize].term {
+        Term::Await { promise, dest, .. } => (Some(promise), dest.clone()),
+        // A `yield` hands its value out and keeps nothing: the value is gone
+        // by the time the generator is resumed, so only what the body still
+        // wants afterwards is spilled.
+        Term::Yield { .. } => (None, None),
+        _ => unreachable!("not a suspension point"),
+    };
+    let mut set: HashSet<LocalId> = live_out[&at].clone();
+    if let Some(Place::Local(w)) = &dest {
+        set.remove(w);
+    }
+    if let Some(l) = promise.and_then(|p| p.local()) {
+        set.insert(l);
+    }
+    let mut out: Vec<LocalId> = set
+        .into_iter()
+        .filter(|l| !matches!(body.locals[*l as usize].ty, Ty::Void | Ty::Never))
+        .collect();
+    // Slots are handed out in this order, so it has to be stable across runs.
+    out.sort_unstable();
+    out
+}
+
+/// Rewrite one `await`, and answer with the block the dispatch switch sends
+/// this resume index to.
+fn rewrite_await(
+    body: &mut Body,
+    at: BlockId,
+    state: i64,
+    spill: &[LocalId],
+    slot_of: &HashMap<LocalId, u32>,
+    cx: &Ctx,
+) -> BlockId {
+    let suspend = match &body.blocks[at as usize].term {
+        Term::Await { promise, dest, ret, unwind } => {
+            Suspend::Await { promise: promise.clone(), dest: dest.clone(), ret: *ret, unwind: *unwind }
+        }
+        Term::Yield { value, ret } => Suspend::Yield { value: value.clone(), ret: *ret },
+        _ => unreachable!("not a suspension point"),
+    };
+    let span = body.blocks[at as usize].span;
+
+    let park = body.new_block();
+    let resume = body.new_block();
+    let take = body.new_block();
+    for b in [park, resume, take] {
+        body.blocks[b as usize].span = span;
+    }
+
+    match &suspend {
+        // An already-settled promise is taken without parking at all, which is
+        // the path most `await`s follow.
+        Suspend::Await { promise, .. } => {
+            let settled = body.new_temp(Ty::Bool, Repr::Int);
+            let blk = &mut body.blocks[at as usize];
+            blk.stmts.push(Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(settled),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_promise_settled"),
+                        args: vec![promise.clone()],
+                    },
+                ),
+                span,
+            ));
+            blk.term =
+                Term::If { cond: Operand::Copy(Place::Local(settled)), then: take, else_: park };
+        }
+        // A `yield` has nothing to wait on: it always hands its value over and
+        // suspends. The value goes to the generator before the frame is
+        // written, so a release placed on the spill cannot reach it first.
+        Suspend::Yield { value, .. } => {
+            let bits = body.new_temp(Ty::Num, Repr::Int);
+            // The generator holds what it hands over until the next `next()`
+            // or until it is dropped, so it takes a reference of its own.
+            // Packing the value into bits is an ordinary borrowed read, and
+            // the release pass lets the local go straight after it.
+            let counted = value
+                .local()
+                .is_some_and(|l| crate::rc::runtime_counts(&body.locals[l as usize].ty));
+            // An async generator hands its value to a task rather than to a
+            // caller on the stack, because the step it settles may be several
+            // turns away. Which of the two this is decides nothing else: the
+            // split is the same, and so is the frame.
+            let hand_over =
+                if body.is_async { "ts_agen_yield" } else { "ts_gen_yield" };
+            let blk = &mut body.blocks[at as usize];
+            if counted {
+                blk.stmts.push(Stmt::new(StmtKind::Dup(value.clone()), span));
+            }
+            blk.stmts.push(Stmt::new(
+                StmtKind::Assign(Place::Local(bits), RValue::ToBits(value.clone())),
+                span,
+            ));
+            blk.stmts.push(Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Runtime(hand_over),
+                    args: vec![Operand::Copy(Place::Local(bits))],
+                }),
+                span,
+            ));
+            blk.term = Term::Goto(park);
+        }
+    }
+
+    let mut parked = vec![Stmt::new(
+        StmtKind::Assign(
+            cx.slot(cx.state_slot),
+            RValue::Use(Operand::Const(Const::Int(state))),
+        ),
+        span,
+    )];
+    for l in spill {
+        parked.push(Stmt::new(
+            StmtKind::Assign(
+                cx.slot(slot_of[l]),
+                RValue::Use(Operand::Copy(Place::Local(*l))),
+            ),
+            span,
+        ));
+    }
+    if let Suspend::Await { promise, .. } = &suspend {
+        parked.push(Stmt::new(
+            StmtKind::Eval(RValue::Call {
+                func: Callee::Runtime("ts_task_park"),
+                args: vec![promise.clone()],
+            }),
+            span,
+        ));
+    }
+    body.blocks[park as usize].stmts = parked;
+    body.blocks[park as usize].term = Term::Park;
+
+    // A plain reload. The park below stores into the same slot every time
+    // round a loop, and a store now releases what the slot held, so the
+    // previous turn's value is not stranded there.
+    body.blocks[resume as usize].stmts = spill
+        .iter()
+        .map(|l| {
+            Stmt::new(
+                StmtKind::Assign(Place::Local(*l), RValue::Load(cx.slot(slot_of[l]))),
+                span,
+            )
+        })
+        .collect();
+    body.blocks[resume as usize].term = Term::Goto(take);
+
+    body.blocks[take as usize].term = match suspend {
+        Suspend::Await { promise, dest, ret, unwind } => {
+            // Taking the value needs the promise the resume path just
+            // reloaded, so it reads the local rather than the operand the
+            // terminator held.
+            let p = match promise.local() {
+                Some(l) => Operand::Copy(Place::Local(l)),
+                None => promise,
+            };
+            Term::Call {
+                func: Callee::Runtime("ts_await_value"),
+                args: vec![p],
+                dest: dest.clone(),
+                ret,
+                unwind,
+            }
+        }
+        // Resuming a generator carries on where it stopped. `next()` takes no
+        // argument here, so a `yield` produces nothing to bind.
+        Suspend::Yield { ret, .. } => Term::Goto(ret),
+    };
+    resume
+}
+
+/// What a suspension point suspends on.
+enum Suspend {
+    Await { promise: Operand, dest: Option<Place>, ret: BlockId, unwind: Option<BlockId> },
+    Yield { value: Operand, ret: BlockId },
+}
+
+/// Make the entry block a switch on the resume index.
+///
+/// What was in the entry block moves into a block of its own: those are the
+/// loads that unpack the parameters out of the frame, and they belong to the
+/// first call only. A resume skips them and reloads its locals from their
+/// spill slots instead.
+fn install_dispatch(body: &mut Body, cx: &Ctx, targets: &[(i64, BlockId)]) {
+    let first = body.new_block();
+    let span = body.blocks[ENTRY as usize].span;
+    {
+        let (head, tail) = body.blocks.split_at_mut(first as usize);
+        let entry = &mut head[ENTRY as usize];
+        let first_b = &mut tail[0];
+        first_b.stmts = std::mem::take(&mut entry.stmts);
+        first_b.term = std::mem::replace(&mut entry.term, Term::Unreachable);
+        first_b.span = span;
+        first_b.catches = entry.catches;
+        entry.catches = false;
+    }
+
+    let state = body.new_temp(Ty::Num, Repr::Int);
+    body.blocks[ENTRY as usize].stmts.push(Stmt::new(
+        StmtKind::Assign(Place::Local(state), RValue::Load(cx.slot(cx.state_slot))),
+        span,
+    ));
+    body.blocks[ENTRY as usize].term = Term::Switch {
+        scrutinee: Operand::Copy(Place::Local(state)),
+        arms: targets.iter().map(|(s, b)| (Const::Int(*s), *b)).collect(),
+        default: first,
+    };
+}
+
+/// An `await` with no coroutine around it, which is a module's top level.
+///
+/// There is nothing to park, so this drives the event loop until the promise
+/// settles, which is what the runtime has always done there.
+fn lower_blocking_await(body: &mut Body, at: BlockId) {
+    let Term::Await { promise, dest, ret, unwind } = &body.blocks[at as usize].term else {
+        // A `yield` outside a generator is rejected by the type checker, so
+        // this only ever sees an `await` at a module's top level.
+        unreachable!("a yield reached a body with no frame to suspend into")
+    };
+    body.blocks[at as usize].term = Term::Call {
+        func: Callee::Runtime("ts_await"),
+        args: vec![promise.clone()],
+        dest: dest.clone(),
+        ret: *ret,
+        unwind: *unwind,
+    };
+}

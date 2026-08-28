@@ -62,9 +62,10 @@ that what was asked for and what arrived can be compared.
 
 One path: `loader.rs` to `build.rs` to `mir.rs` to `rc.rs` to `emit.rs`, with
 `infer.rs` doing the type check, the `Int`/`F64` representation fixpoint,
-bounds-check removal and escape analysis. `runtime/runtime.c` is 2,347 lines
-and holds strings as ropes, arrays, maps, iterators, promises over `ucontext`,
-exceptions over `setjmp`, and a bump allocator with segregated free lists.
+bounds-check removal and escape analysis. `runtime/runtime.c` holds strings as ropes,
+arrays, maps, iterators, promises driving a task queue of state machines,
+exceptions over `_Unwind_RaiseException`, and a bump allocator with segregated
+free lists.
 
 Measured against ECMAScript 2026:
 

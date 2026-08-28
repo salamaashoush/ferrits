@@ -1,3 +1,5 @@
+// tsc-diverges: TS2358 -- `instanceof` is allowed here on a `T | null`, which
+// answers false for null. tsc requires the left side be non-nullable first.
 // `instanceof` and the narrowing it buys. The hierarchy settles most of these
 // at compile time; what is left is an identity test against the vtables of the
 // class and everything deriving from it.

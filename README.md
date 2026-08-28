@@ -310,13 +310,34 @@ of 76,779,416 allocated, and median peak RSS is 73.5 MB against 100.8 MB for
 bun and 179.9 MB for node. Before counting it was 78.7 MB with every one of
 those 76 MB still held. No benchmark got slower.
 
+A `throw` releases what the frames it passes through were holding. Unwinding is
+table driven, the way clang, gcc, rustc and swiftc all do it: `invoke` and
+landing pads, `__gxx_personality_v0`, and DWARF call frame information, so a
+`try` that does not throw costs nothing and no flag is written before a call.
+Twenty thousand throws past a frame holding a string and an array end with 240
+bytes live, where the `longjmp` this replaced ended with 3.8 MB.
+
+Only a frame that owns a counted value across a call that can throw gets a pad.
+Everything else keeps `nounwind`, which is checked rather than assumed: the
+attribute is computed as a fixed point over the call graph, because a function
+an exception merely passes through must not claim it either. Across the
+benchmark suite that costs nothing measurable.
+
+A store releases what the slot held and takes what arrives, so overwriting an
+array element, a field, a global or a captured variable no longer strands the
+old value. A slot the runtime hands back is its own business: `Map.set` already
+releases what it replaces, and the slot `push` returns was never anything.
+
+An `async` function is a state machine, not a thread. The body is split at
+every `await`, what is live across one is spilled into a counted heap frame,
+and resuming is an ordinary call, so a task owns no stack and a dropped one
+releases what it was holding. A million awaits of a resolved promise run in
+14 ms against bun's 20 and node's 35; starting and awaiting a task is 4 ms
+against 8 and 20. `function*` is the same machinery driven by `next()` instead
+of by the scheduler.
+
 What is missing is worth stating exactly:
 
-- A `throw` is a `longjmp`, so the releases between the throw and its handler
-  are skipped. Values held only by the frames in between leak on that path.
-  A throw caught by a `try` in its own function is correct; the rest are not.
-- A coroutine frame is not counted, so an async function's frame and whatever
-  it held at the point it was parked leak.
 - Nothing detects cycles. Two objects that reference each other are never
   released. The intended answer is a compile error naming the field that closes
   the cycle, not a collector, which is possible here only because classes are

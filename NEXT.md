@@ -116,96 +116,96 @@ The references are now 35 programs under `conformance.sh` against bun, node and
 `--experimental-transform-types` rather than strip-only, because an enum needs
 code generated for it and strip-only refuses the file.
 
-## 1. Two things still leak
+## 1. Both leaks are closed
 
-**A `throw` skips the frames between it and its handler.** The runtime unwinds
-with `setjmp` and `longjmp`, so no release placed in those frames runs. A throw
-caught by a `try` in its own function is right: it records the block that
-installed the handler in `Block::resume`, and `rc.rs` treats everything live
-there as still held. A throw that leaves its function does not.
+Done, in the commit this paragraph landed with. Kept here because the numbers
+are what the rest of the file is measured against.
 
-It is reproducible and it is unbounded. Twenty thousand throws past a frame
-holding a string and an array, under `--stats`:
+**A `throw` releases the frames it passes through.** Unwinding is table driven:
+`invoke` and landing pads, `__gxx_personality_v0`, `_Unwind_RaiseException`,
+and DWARF call frame information. `setjmp`, the `Handler` free list and the
+per-task handler chain are gone. Twenty thousand throws past a frame holding a
+string and an array, under `--stats`:
 
 ```
-value dead before the throw    live=632 bytes
-value live across the call     live=3,840,632 bytes
+before   live=3,840,632
+after    live=240
 ```
 
-192 bytes a throw. The shape that leaks needs the value live *across* a call
-that throws past the frame; where it is dead before the throw, `rc.rs` has
-already released it and nothing is lost.
+Only a frame that owns a counted value across a call that can throw gets a pad.
+`build.rs::unwind_target` records an edge at every such call, `rc.rs` decides
+what dies on it, and `rc::finish_unwind_edges` deletes the edges that earned
+nothing and folds the block back together, so a function with nothing to lose
+emits what it emitted before. Across `benchmarks/run.sh` that costs nothing
+measurable: interleaved runs of the two builds have the same minimum on every
+case, including the two slowest.
 
-**What is already in place.** `Term::Call` carries an unwind edge, `Term::Resume`
-rethrows, and `rc.rs::insert_edge_drops` computes releases per edge. An unwind
-block ending in `Resume` has nothing live after it, so the releases it wants
-fall out of the existing liveness with no new analysis. What is missing is only
-that `build.rs::unwind_target` answers `None` for a call not lexically inside a
-`try`, so no edge is recorded, and that `emit.rs` does not branch on the edge.
+Three things the design had to be corrected on, each measured rather than
+argued:
 
-**Do this the way every other compiler does it, which is table driven.** The
-Itanium C++ ABI model: `invoke` instead of `call`, a landing pad per unwind
-edge, a personality routine, and an unwinder that walks DWARF CFI. Clang and
-GCC use it for C++, and so do Rust and Swift. It costs *nothing* when nothing
-throws, which is the whole point: no `setjmp`, no handler stack, no flag stored
-before a call. All of it moves into `.eh_frame` and `.gcc_except_table`, which
-are read only while an exception is actually in flight.
+- **`__cxa_begin_catch` cannot be held across a handler body.** `NEXT-UNWIND.md`
+  said to pair it with `__cxa_end_catch` around the handler. libc++abi calls
+  `std::terminate` the moment a second foreign exception is raised while one is
+  still marked as being handled, which `catch (e) { throw e }` does constantly.
+  The runtime frees the exception header itself instead, and libc++abi's
+  handler stack stays out of it. `runtime/probes/nested_foreign_catch.sh`.
+- **The link line does change**: `__gxx_personality_v0` is in libc++abi here,
+  not libSystem, so `-lc++abi` is on it.
+- **A runtime helper that calls the program's own code can throw**, and the
+  table has to say so. `ts_array_sort` calls the comparator through `qsort` and
+  was marked `nounwind`, so a `try` around a `sort` got no landing pad and the
+  throw walked out of the process. `setjmp` did not care what the table said,
+  which is why this only surfaced here. `examples/conformance/unwinding.ts`
+  pins it.
+- **`nounwind` has to be accurate across the call graph, and the runtime is
+  part of that graph.** C has no exceptions, so clang marks every function in
+  `runtime.c` `nounwind`; under LTO `ts_throw` inlines into its caller, the
+  caller inherits the claim, and LLVM deletes the unwind edge of every `invoke`
+  reaching it. Every pad in the program goes with it and the throw reports
+  itself uncaught. The runtime is compiled `-fexceptions`, and the emitter
+  computes which bodies can unwind as a fixed point rather than asserting it.
+  `uwtable` goes with it: without that attribute LLVM emits no unwind
+  information at all and the walk finds nothing.
 
-Do not reach for a `setjmp` landing pad instead. It is the design GCC still
-ships as `-fsjlj-exceptions` and deprecates everywhere it is not forced, and
-here it would be worse than that: the frames needing a pad are the ones holding
-a counted value across a call, which is most of the hot ones.
+**A coroutine frame is counted, because a coroutine no longer owns a stack.**
+An async body is split at each `await` into a state machine. `coro.rs` computes
+what is live across the split and gives each of those a frame slot. The `await`
+itself becomes three things: a settled-promise check, a park that spills and
+returns, and a resume target the dispatch switch at the top of the body jumps
+to. The frame is an ordinary counted object, so `ts_spawn` is handed its
+release and a task that ends releases what it was holding.
 
-**The MIR is already shaped for it**, which is not a coincidence:
+`ts_switch`, the hand-written register save on two architectures, `makecontext`,
+`TS_STACK_SIZE`, the stack pool and the per-task handler chain are all deleted.
+Awaiting an already-settled promise never parks, which is the path that
+matters: it is a load, a branch and a call.
 
-| what is here | what it becomes |
-| --- | --- |
-| `Term::Call { unwind: Some(b) }` | `invoke ... to label %ret unwind label %b` |
-| `Term::Resume` | `resume { ptr, i32 }` |
-| `rc.rs::insert_edge_drops` on an unwind edge | the cleanup pad's body, which is Rust's drop glue |
-| `Block::resume` and the catch machinery | `landingpad { ptr, i32 } catch ptr null` |
+```
+case        before     now     bun    node
+await          140      13      19      34     one million awaits of a resolved promise
+spawn           29       3       5      10     start a task, then await it
+await --stats   120 MB   240 bytes live at exit
+```
 
-So the analysis is done and neither `mir.rs` nor `rc.rs` needs new thinking.
+Promises are counted now, which they had to be once anything freed them: forty
+bytes an `await` was all that `benchmarks/micro/await.ts` had left live. A
+`throw` carries its value's counting operations with it, so a rejected promise
+can hand the same value to every `await` of it and keep one of its own.
 
-**There is no personality routine to write.** `runtime/probes/foreign_unwind.sh`
-answers the question that decides it: `__gxx_personality_v0` runs cleanup pads
-for an exception whose class is not C++'s, and a catch-all catches it. That is
-the documented foreign-exception path, and JavaScript's `catch` takes
-everything, so type matching never arises and there is no LSDA to parse. On
-arm64 macOS the unwinder and the personality are both in libSystem, so the link
-line does not change either. Run the probe before trusting that on a new
-platform.
+Two more leaks went with those, both in the same place: a value handed over as
+raw bits. A promise and a generator each own what they settle or yield with,
+so `ts_await_value` and `ts_gen_value` hand the reader a reference of its own
+and `produces_owned` says so on the other side. Without that the bits were an
+integer nothing could see through: the release pass had the promise die at the
+very call that read the value out of it, and freed the value first. Awaiting a
+string leaked one per await; reading one out after the promise died was worse.
 
-**What actually changes.** `ts_throw` raises with `_Unwind_RaiseException` over
-an object whose first field is an `_Unwind_Exception` with class `TSLLVM\0\0`;
-the `Handler` free list, `ts_handler_push`, `ts_handler_pop` and `_setjmp` all
-go. `emit.rs` grows `invoke`, `landingpad`, `resume` and a `personality` clause.
-`build.rs::unwind_target` answers for calls outside a `try` as well as inside
-one. A catch pad takes the value from `ts_current_exc` and pairs
-`__cxa_begin_catch` with `__cxa_end_catch` so the unwinder's bookkeeping stays
-straight.
-
-**The one real cost, which wants measuring rather than asserting.**
-`attributes #0 = { nounwind mustprogress }` is on every function today, and
-that is a claim that nothing unwinds. It has to become accurate, so a function
-that can throw loses `nounwind` and some optimisation with it. Every compiler
-pays this; the question is how much, and `benchmarks/run.sh` is what answers it.
-
-**Do the synchronous case first, because async is a separate problem.** Tasks
-are stackful: `makecontext` gives each one its own stack and `ts_switch` swaps
-into it, which is why `ts_await` saves and restores the handler chain per task.
-A DWARF unwinder walks the machine stack, and a `makecontext` stack does not
-chain back to the scheduler, so an exception raised inside a task cannot walk
-out into it. That is the right behaviour, and it means the task trampoline has
-to hold a catch-all that turns anything escaping the task into a rejected
-promise. Until that exists, leave the coroutine path on the old mechanism or
-land the two together.
-
-**A coroutine frame is not counted.** The scheduler parks a task mid-frame at
-`ts_await`, so a task that is never resumed keeps whatever the frame held.
-`FieldOwner::Frame` has a layout like any other and `layout_fields` returns no
-fields for it, which is where to start; work out what happens to a parked frame
-that is dropped.
+Resuming takes a value back out of its frame slot and empties it, rather than
+copying it. A container store does not release what was there yet, which is
+section 2's work, so a loop that parks every turn would otherwise strand the
+previous turn's value in the slot it reuses: 128 bytes an iteration, without
+bound. `examples/leaks/await_in_loop.ts` is that shape, and the number it has
+to hold is the same for two thousand turns as for four thousand.
 
 ## 2. Make the counting cheap
 
@@ -239,11 +239,34 @@ because a copy into a local is how almost everything is written. Following the
 copy to see whether *it* is retained needs the same fixed point over the call
 graph that stage 3 wants.
 
-**Old values at a container store.** `arr[i] = s` and `obj.f = s` take a
-reference for `s` and never release what was there. That is a leak on every
-overwrite, and it is not the same rule as the others: the store has to read the
-old value first, and the slot a `push` hands back is fresh and zeroed while the
-one `unshift` hands back is not.
+**Old values at a container store.** Done. `arr[i] = s` and `obj.f = s` took a
+reference for `s` and left what was there unreleased: 64 bytes an overwrite,
+without bound, and the third of the three leaks. It is the only one reachable
+without a `throw` or an `await`.
+
+`rc::Slots` carries what each slot holds, because releasing it needs the type
+and only the layouts know that. A slot the runtime hands back is left alone:
+`ts_map_insert` releases what it replaces itself, and `ts_array_push_slot`
+hands back a slot that was never anything, which is the distinction between the
+two that had to be made rather than assumed.
+`examples/leaks/container_overwrite.ts` measures all four kinds of slot.
+
+Two older mistakes were cancelling this one out, and closing it is what made
+them visible. Both are in `examples/conformance/captured_cells.ts`:
+
+- **Returning a captured variable gave away a reference nobody gave up.** A
+  read through a cell borrows, so the caller released a value the cell still
+  held and the next read was of freed memory. `return` and `throw` take an
+  owned operand now.
+- **`Place::Local(l)` and `Place::Cell(l)` both report `l`**, so taking a
+  reference for a captured variable incremented the *cell* as though it were
+  the string inside it, landing on the first word of a value whose count is not
+  there. The place decides now, not the local.
+
+The cost is real and it is where the rest of this section starts: two million
+stores of a counted value into an array went from 5 ms to 10 ms, against 3 ms
+for bun and node. Nothing in `benchmarks/run.sh` moved, because none of its
+loops stores a counted value in the hot path.
 
 **Reuse.** A value whose count reaches one at the point it is consumed can be
 updated in place instead of freed and reallocated. This is what makes
