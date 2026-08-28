@@ -56,12 +56,23 @@ sanitize: build
     set -uo pipefail
     bad=0
     for f in examples/*.ts examples/conformance/*.ts examples/async/*.ts \
-             examples/modules/*/main.ts examples/timing/*.ts; do
+             examples/extensions/*.ts examples/modules/*/main.ts \
+             examples/timing/*.ts; do
       [ -f "$f" ] || continue
       if ! ./target/release/tsllvm build --sanitize "$f" -o /tmp/tsllvm-san 2>/tmp/tsllvm-san.err; then
         echo "FAIL  $f (compile)"; head -3 /tmp/tsllvm-san.err; bad=1; continue
       fi
-      if ! out=$(/tmp/tsllvm-san 2>&1); then
+      out=$(/tmp/tsllvm-san 2>&1); got=$?
+      # A program whose observable is a non-zero exit says so at the top of the
+      # file. What is being looked for here is a sanitiser report, which is on
+      # stderr either way; the status is only how the ordinary programs say
+      # they were fine.
+      want=$(sed -n 's|^// exits: *\([0-9]*\).*|\1|p' "$f" | head -1)
+      want=${want:-0}
+      if [ "$got" != "$want" ]; then
+        echo "FAIL  $f (exit $got, expected $want)"
+        echo "$out" | grep -E 'runtime error|ERROR: |SUMMARY' | head -4; bad=1
+      elif echo "$out" | grep -qE 'runtime error|ERROR: AddressSanitizer'; then
         echo "FAIL  $f"; echo "$out" | grep -E 'runtime error|ERROR: |SUMMARY' | head -4; bad=1
       fi
     done
