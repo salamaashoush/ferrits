@@ -58,12 +58,21 @@ optimisation below. On a Linux box: build, run `runtime/probes/readiness.sh`,
 run `runtime/tests/run.sh`, then `just ready`. The probe is the one that
 matters, because it asks the platform rather than the wrapper.
 
-**Done**, through `just linux`, which builds a small Alpine image and runs the
-probe and the C tests against real epoll, real eventfd and musl. It is part of
-`just ready`. Two bugs lived only there: strict `c23` sets `__STRICT_ANSI__` and
-musl then hides `clock_gettime`, so the runtime did not compile at all, and the
+**Done**, through `just linux`, which builds a Debian image and runs the probe,
+the C tests, and eight compiled programs whose output has to match what the
+host produced for the same IR. It is part of `just ready`.
+
+Four bugs lived only there. Strict `c23` sets `__STRICT_ANSI__` and libc then
+hides `clock_gettime`, so three units did not compile. `usleep` left POSIX in
+2008 and is hidden by the same rule, which the probe and both C tests used. The
 unopened-poller fallback had been added to the kqueue half twice and the epoll
-half not at all, which would have spun a core on every timer.
+half not at all, which would have spun a core on every timer. And
+`__gxx_personality_v0` is in libc++abi on macOS and libstdc++ on Linux, so a
+compiled program did not link at all.
+
+Alpine was the first attempt and was the wrong choice: musl hid the missing
+libc++abi behind a stack-protector relocation error that sent me after `-fPIC`
+for two rounds. glibc reported the real one immediately.
 
 What it measured, and the one that decides the socket layer: a refused
 connection arrives differently. kqueue reports it writable with `EV_EOF` set;
@@ -81,12 +90,33 @@ The container is musl rather than glibc, which is a stricter test of feature
 macros and a weaker one of glibc-specific behaviour. Neither the runtime nor
 the tests use anything glibc-only today.
 
+## How a member gets added at all
+
+This changed under the stages below, so read it before writing one.
+
+Every method, static, global and node module is declared in `src/api/`, one
+file per service, and both halves of the compiler read it. A member is a line
+carrying its signature and how it lowers, and `CLAUDE.md` has the four ways it
+can lower. Implementing something is turning one `Todo` into an `Rt`, an
+`Intrinsic` or a `Custom`, plus a runtime helper and its `rt.rs` line where it
+needs one. Neither `infer.rs` nor `build.rs` is touched.
+
+The whole surface is declared, including what does not exist, so a gap is an
+error naming the member rather than a member that silently is not there. That
+is the working loop for everything below: the list is already written down and
+the job is reducing it.
+
 ## Stage 2: `Uint8Array` grows methods
 
-`builtins.rs` has no typed-array entries at all, so every method is a compile
-error today. The ones a byte pipeline actually needs, in the order it needs
-them: `fill`, `set`, `subarray`, `slice`, `at`, `indexOf`, then `for...of` and
-spread, then `b[i] += 1`, which is a named error rather than a lowering.
+**Partly done.** `fill`, `set`, `slice`, `indexOf` and `includes` are in
+`src/api/bytes.rs` and identical to node, including negative bounds and the
+`ToUint8` truncation, and `runtime/bytes.c` is their unit. Each was one line of
+table and no code in the compiler.
+
+Still missing, in the order a byte pipeline needs them: `at`, then `for...of`
+and spread, then `b[i] += 1`, which is a named error rather than a lowering.
+`at` is the awkward one of those three because it answers `number | undefined`,
+which is a boxed value rather than a register.
 
 `subarray` is the interesting one and the reason to do it early: it is a view
 over the same bytes, which is the first aliasing this runtime has. Two views
@@ -97,6 +127,10 @@ during. `slice` copies and has no such problem, so it is the cheap half.
 Then the ES2026 pair, `toBase64` and `toHex` with their `fromBase64` and
 `fromHex`. Those are where a dependency earns its place: simdutf does base64 at
 memory bandwidth and is already the implementation in node, bun and WebKit.
+
+And the other widths. `Prim` in `ty.rs` has one variant and is shaped for more;
+`Uint16Array` and the rest are a variant each plus a line of table, because the
+width is storage and the element is a `number` either way.
 
 ## Stage 3: the rest of `fs/promises`
 

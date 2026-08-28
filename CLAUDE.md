@@ -28,19 +28,42 @@ behaving the way node's does.
 makes the freedom above safe: the alternative to a divergence is stopping,
 never an approximation.
 
-## A builtin is declared once
+## The API surface is one table
 
-The surface to cover is every ES2026 method and most of node's, which is
-hundreds. Declare each one in the table in `modules.rs`, on a single line
-carrying both its signature and its lowering, so `infer.rs` and `build.rs` read
-the same source. `Lower::Custom` is the escape where the lowering is control
-flow rather than a call, which is what chain fusion and `push` growing a
-payload are.
+Every method, static, global and node module is declared in `src/api/`, one
+file per service, and `infer.rs` and `build.rs` both read it. A member is a
+line carrying its signature and how it lowers, so the two cannot disagree about
+arity, which they used to and which produced IR that verified and then
+miscompiled.
 
-**Copying the nearest example is what to avoid here, because the nearest
-example is the old way.** `charAt` and its neighbours put the signature in
-`builtins.rs` and the lowering in a match arm of `build.rs`, in different files
-with nothing tying them, and an arity that disagrees across the two produces IR
-that verifies and then miscompiles. That is the failure the table was written
-to end. Those arms predate it and stay until something forces them to move;
-new work goes in the table.
+Instance surfaces take the name the specification gives them, `Array.prototype`
+and `String.prototype`, and statics take the bare one, `Array` and `Object`. A
+service with both halves declares both in its own file.
+
+Four ways a member lowers:
+
+- **`Rt`** calls a runtime helper, naming its arguments by position so the
+  table can reorder them, drop them, supply a default, pass the receiver or its
+  length, or pass a constant the source never wrote. Most members are this.
+- **`Intrinsic`** is an LLVM intrinsic over doubles, which folds for a constant
+  argument and is one instruction otherwise. `Math` is all of these.
+- **`Custom`** keeps the signature here and the lowering where it is, for the
+  ones that are control flow: chain fusion, `push` growing a payload, `Map.set`
+  storing through an interior pointer with the counting either side.
+- **`Todo`** is declared and not built. A program reaching one is told which
+  member is missing, by name.
+
+**That last one is the working loop, and it is deliberate.** Declare the whole
+surface first, including what does not exist, then reduce the errors. It means
+a gap is a sentence naming it rather than a member that silently is not there,
+it makes what is left countable, and it keeps the contract: the alternative to
+a divergence is stopping, never an approximation.
+
+So implementing something is changing one `Todo` to an `Rt`, an `Intrinsic` or
+a `Custom`, plus the runtime helper if it needs one and its line in `rt.rs`.
+Adding something node does not have is a new line. Neither touches `infer.rs`
+or `build.rs`.
+
+`abi-check` is what holds the other end: a runtime function whose name starts
+`ts_` must be in `rt.rs`'s table with a matching signature, and anything
+internal to the runtime starts `tsi_` instead.
