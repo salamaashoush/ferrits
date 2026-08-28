@@ -27,3 +27,20 @@ behaving the way node's does.
 **An unsupported construct is a compile error naming it.** The refusal is what
 makes the freedom above safe: the alternative to a divergence is stopping,
 never an approximation.
+
+## A builtin is declared once
+
+The surface to cover is every ES2026 method and most of node's, which is
+hundreds. Declare each one in the table in `modules.rs`, on a single line
+carrying both its signature and its lowering, so `infer.rs` and `build.rs` read
+the same source. `Lower::Custom` is the escape where the lowering is control
+flow rather than a call, which is what chain fusion and `push` growing a
+payload are.
+
+**Copying the nearest example is what to avoid here, because the nearest
+example is the old way.** `charAt` and its neighbours put the signature in
+`builtins.rs` and the lowering in a match arm of `build.rs`, in different files
+with nothing tying them, and an arity that disagrees across the two produces IR
+that verifies and then miscompiles. That is the failure the table was written
+to end. Those arms predate it and stay until something forces them to move;
+new work goes in the table.
