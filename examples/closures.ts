@@ -25,3 +25,9 @@ console.log(c1(), c1(), c2(), c1());
 function apply(f: (a: number, b: number) => number, a: number, b: number): number { return f(a, b); }
 console.log("named fn as value:", apply(twiceArgs, 3, 4));
 function twiceArgs(a: number, b: number): number { return a * b; }
+
+// A concise body whose value is `void`. The arrow returns the call, so the
+// builder hands the emitter a return with an operand for a function whose
+// return type has none, and `ret void null` is not IR.
+const shout = (s: string): void => console.log("shout:", s);
+shout("here");

@@ -2096,6 +2096,13 @@ impl<'a> Emitter<'a> {
                     self.line(format!("ret {} zeroinitializer", b.ret.0.ll_repr(b.ret.1)));
                 }
             }
+            // A `void` return carries no operand whatever the builder put
+            // there, and `ret void null` is not IR. A concise-bodied arrow is
+            // where this arrives: `(): void => f()` has a body whose value is
+            // the void call, so the builder returns it.
+            Term::Return(Some(_)) if !b.is_entry && matches!(b.ret.0, Ty::Void | Ty::Never) => {
+                self.line("ret void");
+            }
             Term::Return(Some(o)) => {
                 let (v, ll) = self.operand(b, o);
                 let want = if b.env_shape.is_some() && b.ret.0.is_num() {
