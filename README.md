@@ -24,7 +24,7 @@ No VM, no JIT, no bytecode: the output is an ordinary Mach-O/ELF binary.
  MIR + dup/drop
    |  emit.rs                       LLVM IR
    v
- LLVM IR  ->  clang -O3  ->  object + runtime.c  ->  binary
+ LLVM IR  ->  clang -O3  ->  object + runtime/*.c  ->  binary
 ```
 
 That is the same shape as rustc (`Rust -> HIR -> MIR -> LLVM IR -> object`).

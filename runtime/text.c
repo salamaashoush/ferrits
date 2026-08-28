@@ -1,0 +1,748 @@
+// Strings: the flat, view and rope representations, and every method the
+// subset exposes on one.
+#include "rt.h"
+#include "collections.h"
+#include "text.h"
+
+#include <ctype.h>
+#include <locale.h>
+#include <wchar.h>
+#include <wctype.h>
+
+// ---------------------------------------------------------------- strings
+
+TsString *tsi_str_alloc(char *data, int64_t len) {
+  TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+  s->rc = 1;
+  s->kind = TS_STR_FLAT;
+  s->len = len;
+  s->data = data;
+  s->left = NULL;
+  s->right = NULL;
+  s->u16len = u16_len_of(data, len);
+  return s;
+}
+
+/// Byte offset of a UTF-16 index. Landing inside a surrogate pair yields the
+/// start of that code point.
+static int64_t byte_at(const TsString *s, int64_t idx) {
+  const char *d = s->data;
+  if (s->u16len == s->len) return idx < 0 ? 0 : (idx > s->len ? s->len : idx);
+  int64_t u = 0;
+  for (int64_t i = 0; i < s->len;) {
+    if (u >= idx) return i;
+    int adv = utf8_adv((unsigned char)d[i]);
+    u += adv == 4 ? 2 : 1;
+    i += adv;
+  }
+  return s->len;
+}
+
+static int64_t u16_at(const TsString *s, int64_t byte) {
+  if (s->u16len == s->len) return byte;
+  return u16_len_of(s->data, byte);
+}
+
+// Releasing a string releases whatever it borrows: a view holds its owner
+// alive, a rope holds both children, and a flat string owns its bytes.
+//
+// The walk is iterative along the left spine. `s = s + x` in a loop builds a
+// rope whose depth is the iteration count and split() chains views, so
+// recursing on those would overflow the stack on exactly the inputs this is
+// meant to handle. Right children of a rope are shallow, so they recurse.
+void ts_str_drop(TsString *s) {
+  while (s) {
+    if (s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+    if (s->rc < 0) rc_fail("drop of a string whose count is already negative", s);
+    if (s->kind < TS_STR_FLAT || s->kind > TS_STR_ROPE)
+      rc_fail("drop of a string with a corrupt kind, probably already freed", s);
+#endif
+    if (--s->rc > 0) return;
+    TsString *next = NULL;
+    switch (s->kind) {
+      case TS_STR_VIEW:
+        next = s->left;
+        break;
+      case TS_STR_ROPE:
+        ts_str_drop(s->right);
+        next = s->left;
+        break;
+      default:  // TS_STR_FLAT owns its buffer
+        if (s->data) tsi_bump_free(ts_owned(s->data), (size_t)s->len + 1);
+        break;
+    }
+    tsi_bump_free(s, sizeof(TsString));
+    s = next;
+  }
+}
+
+void ts_str_dup(TsString *s) {
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("dup of a string whose count is already negative", s);
+  if (s->kind < TS_STR_FLAT || s->kind > TS_STR_ROPE)
+    rc_fail("dup of a string with a corrupt kind, probably already freed", s);
+#endif
+  s->rc++;
+}
+
+int64_t ts_str_u16_len(TsString *s) {
+  ts_str_flatten(s);
+  return s->u16len;
+}
+
+// Copy a rope into `out` without recursing. `s = s + x` in a loop builds a
+// left-leaning tree whose depth is the iteration count, so the stack has to
+// grow rather than being capped.
+static void rope_copy(TsString *s, char **out) {
+  TsString *small[64];
+  TsString **stack = small;
+  int sp = 0, cap = 64;
+  for (;;) {
+    while (s->data == NULL) {
+      if (sp == cap) {
+        cap *= 2;
+        TsString **grown = malloc(sizeof(TsString *) * (size_t)cap);
+        if (!grown) trap("out of memory flattening a string");
+        memcpy(grown, stack, sizeof(TsString *) * (size_t)sp);
+        if (stack != small) free(stack);
+        stack = grown;
+      }
+      stack[sp++] = s->right;
+      s = s->left;
+    }
+    memcpy(*out, s->data, (size_t)s->len);
+    *out += s->len;
+    if (sp == 0) break;
+    s = stack[--sp];
+  }
+  if (stack != small) free(stack);
+}
+
+const char *ts_str_flatten(TsString *s) {
+  if (s->data) return s->data;
+  char *buf = tsi_bump_k((size_t)s->len + 1, TS_K_STR_DATA);
+  char *out = buf;
+  rope_copy(s, &out);
+  *out = 0;
+  s->data = buf;
+  // The children have been copied out and the node now owns its bytes, so the
+  // references it held have to go. Clearing the fields without releasing them
+  // is what would strand the whole left spine of a concatenation loop.
+  TsString *l = s->left, *r = s->right;
+  s->kind = TS_STR_FLAT;
+  s->left = NULL;
+  s->right = NULL;
+  ts_str_drop(l);
+  ts_str_drop(r);
+  return buf;
+}
+
+// Short results are flattened eagerly: a rope node costs more than the copy.
+#define TS_ROPE_MIN 32
+
+// The convention every string helper follows: arguments are borrowed, the
+// returned string is owned by the caller, and anything kept past the call is
+// dup'd. Getting this wrong is silent, so it is stated once here rather than
+// rediscovered at each site.
+//
+// The trap is the no-op path. A helper that finds nothing to do and hands back
+// its argument is still handing back a reference the caller will release, so it
+// has to take one first. replaceAll on a string with no match and padStart on a
+// string already long enough both looked like they were returning the argument
+// untouched, and were in fact giving away a reference they did not have.
+TsString *ts_str_concat(TsString *a, TsString *b) {
+  int64_t n = a->len + b->len;
+  if (n == a->len) {
+    ts_str_dup(a);
+    return a;
+  }
+  if (n == b->len) {
+    ts_str_dup(b);
+    return b;
+  }
+  if (n < TS_ROPE_MIN) {
+    char *buf = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
+    memcpy(buf, ts_str_flatten(a), (size_t)a->len);
+    memcpy(buf + a->len, ts_str_flatten(b), (size_t)b->len);
+    buf[n] = 0;
+    return tsi_str_alloc(buf, n);
+  }
+  TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+  s->rc = 1;
+  s->len = n;
+  s->data = NULL;
+  s->kind = TS_STR_ROPE;
+  s->left = a;
+  s->right = b;
+  ts_str_dup(a);
+  ts_str_dup(b);
+  s->u16len = a->u16len + b->u16len;
+  return s;
+}
+
+int32_t ts_str_eq(TsString *a, TsString *b) {
+  if (a->len != b->len) return 0;
+  return memcmp(ts_str_flatten(a), ts_str_flatten(b), (size_t)a->len) == 0;
+}
+
+// ECMAScript Number::toString(10), spec section "Number::toString".
+// Step 1 finds the shortest decimal that round-trips; steps 2+ apply the
+// spec's fixed-vs-exponential formatting rules, which %g does not match.
+TsString *ts_num_to_str(double x) {
+  char buf[64], out[64];
+  if (isnan(x))
+    return tsi_str_alloc(strcpy(tsi_bump_k(4, TS_K_STR_DATA), "NaN"), 3);
+  if (isinf(x)) {
+    const char *s = x > 0 ? "Infinity" : "-Infinity";
+    int64_t n = (int64_t)strlen(s);
+    return tsi_str_alloc(
+        memcpy(tsi_bump_k((size_t)n + 1, TS_K_STR_DATA), s, (size_t)n + 1), n);
+  }
+  if (x == 0)
+    return tsi_str_alloc(strcpy(tsi_bump_k(2, TS_K_STR_DATA), "0"), 1);
+
+  for (int prec = 0; prec <= 17; prec++) {
+    snprintf(buf, sizeof buf, "%.*e", prec, x);
+    if (strtod(buf, NULL) == x) break;
+  }
+
+  const char *p = buf;
+  int neg = 0;
+  if (*p == '-') { neg = 1; p++; }
+  char digits[32];
+  int k = 0;
+  for (; *p && *p != 'e'; p++)
+    if (*p != '.') digits[k++] = *p;
+  int n = atoi(p + 1) + 1;  // value == 0.digits * 10^n
+  while (k > 1 && digits[k - 1] == '0') k--;
+  digits[k] = 0;
+
+  char *o = out;
+  if (neg) *o++ = '-';
+  if (k <= n && n <= 21) {
+    memcpy(o, digits, (size_t)k);
+    o += k;
+    for (int i = 0; i < n - k; i++) *o++ = '0';
+  } else if (0 < n && n <= 21) {
+    memcpy(o, digits, (size_t)n);
+    o += n;
+    *o++ = '.';
+    memcpy(o, digits + n, (size_t)(k - n));
+    o += k - n;
+  } else if (-6 < n && n <= 0) {
+    *o++ = '0';
+    *o++ = '.';
+    for (int i = 0; i < -n; i++) *o++ = '0';
+    memcpy(o, digits, (size_t)k);
+    o += k;
+  } else {
+    *o++ = digits[0];
+    if (k > 1) {
+      *o++ = '.';
+      memcpy(o, digits + 1, (size_t)(k - 1));
+      o += k - 1;
+    }
+    o += snprintf(o, 12, "e%c%d", n - 1 >= 0 ? '+' : '-', abs(n - 1));
+  }
+  *o = 0;
+  int64_t len = o - out;
+  return tsi_str_alloc(
+      memcpy(tsi_bump_k((size_t)len + 1, TS_K_STR_DATA), out, (size_t)len + 1),
+      len);
+}
+
+// Integers skip the shortest-round-trip search entirely.
+TsString *ts_int_to_str(int64_t v) {
+  char buf[24];
+  int n = snprintf(buf, sizeof buf, "%lld", (long long)v);
+  return tsi_str_alloc(
+      memcpy(tsi_bump_k((size_t)n + 1, TS_K_STR_DATA), buf, (size_t)n + 1), n);
+}
+
+TsString *ts_bool_to_str(int32_t b) {
+  const char *s = b ? "true" : "false";
+  int64_t n = (int64_t)strlen(s);
+  return tsi_str_alloc(
+      memcpy(tsi_bump_k((size_t)n + 1, TS_K_STR_DATA), s, (size_t)n + 1), n);
+}
+
+// ------------------------------------------------------- string methods
+//
+// Indices are UTF-8 byte offsets, not UTF-16 code units. The two agree for
+// ASCII, which is what the supported subset targets; see README.
+
+// ECMAScript's ToIntegerOrInfinity, which every index goes through before it
+// is used. A C cast from a double that is NaN or outside the integer range is
+// undefined, and the two architectures this targets disagree about what it
+// produces: `fcvtzs` gives zero for NaN where `cvttsd2si` gives the most
+// negative integer. `"hello".charCodeAt(NaN)` printed 104 on arm64 and NaN on
+// x86-64 until this existed.
+static int64_t to_integer(double v) {
+  if (isnan(v)) return 0;
+  double t = trunc(v);
+  if (t <= (double)INT64_MIN) return INT64_MIN;
+  if (t >= (double)INT64_MAX) return INT64_MAX;
+  return (int64_t)t;
+}
+
+int64_t tsi_clamp_index(double v, int64_t len) {
+  if (isnan(v)) return 0;
+  double t = trunc(v);
+  if (t < 0) {
+    t += (double)len;
+    if (t < 0) return 0;
+  }
+  if (t > (double)len) return len;
+  return (int64_t)t;
+}
+
+/// A substring shares the parent's buffer. `data[len]` is always readable
+/// (it is either the parent's next byte or its terminator), which is what
+/// `tsi_cstr` below relies on to decide whether a copy is needed.
+TsString *tsi_str_sub(TsString *s, int64_t from, int64_t to) {
+  if (to < from) to = from;
+  const char *base = ts_str_flatten(s);
+  int64_t n = to - from;
+  TsString *v = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+  v->rc = 1;
+  v->kind = TS_STR_VIEW;
+  v->len = n;
+  v->data = base + from;
+  v->left = s;  // the owner of `data`, kept alive for as long as the view is
+  ts_str_dup(s);
+  v->right = NULL;
+  // An all-ASCII parent has all-ASCII slices, so the scan is skipped.
+  v->u16len = (s->u16len == s->len) ? n : u16_len_of(base + from, n);
+  return v;
+}
+
+/// A NUL-terminated view of the bytes, for the C library. Slices usually
+/// already end at a terminator or at a byte that happens to be zero; only the
+/// remaining cases copy.
+const char *tsi_cstr(TsString *s) {
+  const char *d = ts_str_flatten(s);
+  if (d[s->len] == 0) return d;
+  char *buf = bump((size_t)s->len + 1);
+  memcpy(buf, d, (size_t)s->len);
+  buf[s->len] = 0;
+  return buf;
+}
+
+TsString *ts_str_slice(TsString *s, double a, double b, int32_t has_b) {
+  ts_str_flatten(s);
+  int64_t from = tsi_clamp_index(a, s->u16len);
+  int64_t to = has_b ? tsi_clamp_index(b, s->u16len) : s->u16len;
+  return tsi_str_sub(s, byte_at(s, from), byte_at(s, to));
+}
+
+TsString *ts_str_substring(TsString *s, double a, double b, int32_t has_b) {
+  ts_str_flatten(s);
+  int64_t from = tsi_clamp_index(a < 0 ? 0 : a, s->u16len);
+  int64_t to = has_b ? tsi_clamp_index(b < 0 ? 0 : b, s->u16len) : s->u16len;
+  if (from > to) {
+    int64_t t = from;
+    from = to;
+    to = t;
+  }
+  return tsi_str_sub(s, byte_at(s, from), byte_at(s, to));
+}
+
+/// Searching byte by byte with `memcmp` costs a call per position. Anchoring
+/// on the needle's first byte with `memchr` lets the C library use its vector
+/// path, which is most of the difference on multi-megabyte inputs.
+int64_t tsi_find_sub(const char *h, int64_t hn, const char *n, int64_t nn,
+                     int64_t from) {
+  if (nn == 0) return from <= hn ? from : hn;
+  if (from < 0) from = 0;
+  while (from + nn <= hn) {
+    const char *hit = memchr(h + from, n[0], (size_t)(hn - from - nn + 1));
+    if (!hit) return -1;
+    int64_t i = hit - h;
+    if (nn == 1 || memcmp(h + i + 1, n + 1, (size_t)(nn - 1)) == 0) return i;
+    from = i + 1;
+  }
+  return -1;
+}
+
+double ts_str_index_of(TsString *s, TsString *n, double from) {
+  ts_str_flatten(s);
+  int64_t f = byte_at(s, tsi_clamp_index(from < 0 ? 0 : from, s->u16len));
+  int64_t at = tsi_find_sub(s->data, s->len, ts_str_flatten(n), n->len, f);
+  return at < 0 ? -1 : (double)u16_at(s, at);
+}
+
+double ts_str_last_index_of(TsString *s, TsString *n) {
+  const char *h = ts_str_flatten(s);
+  const char *nd = ts_str_flatten(n);
+  for (int64_t i = s->len - n->len; i >= 0; i--)
+    if (memcmp(h + i, nd, (size_t)n->len) == 0) return (double)u16_at(s, i);
+  return -1;
+}
+
+int32_t ts_str_starts_with(TsString *s, TsString *p) {
+  return s->len >= p->len && memcmp(ts_str_flatten(s), ts_str_flatten(p), (size_t)p->len) == 0;
+}
+
+int32_t ts_str_ends_with(TsString *s, TsString *p) {
+  return s->len >= p->len &&
+         memcmp(ts_str_flatten(s) + s->len - p->len, ts_str_flatten(p), (size_t)p->len) == 0;
+}
+
+int32_t ts_str_includes(TsString *s, TsString *n) {
+  return tsi_find_sub(ts_str_flatten(s), s->len, ts_str_flatten(n), n->len, 0)
+         >= 0;
+}
+
+uint32_t tsi_utf8_decode(const char *d, int adv) {
+  switch (adv) {
+    case 1: return (unsigned char)d[0];
+    case 2: return ((uint32_t)(unsigned char)d[0] & 0x1Fu) << 6 | ((uint32_t)(unsigned char)d[1] & 0x3Fu);
+    case 3:
+      return ((uint32_t)(unsigned char)d[0] & 0x0Fu) << 12 | ((uint32_t)(unsigned char)d[1] & 0x3Fu) << 6 |
+             ((unsigned char)d[2] & 0x3F);
+    default:
+      return ((uint32_t)(unsigned char)d[0] & 0x07u) << 18 | ((uint32_t)(unsigned char)d[1] & 0x3Fu) << 12 |
+             ((uint32_t)(unsigned char)d[2] & 0x3Fu) << 6 | ((uint32_t)(unsigned char)d[3] & 0x3Fu);
+  }
+}
+
+int tsi_utf8_encode(uint32_t cp, char *out) {
+  if (cp < 0x80) { out[0] = (char)cp; return 1; }
+  if (cp < 0x800) {
+    out[0] = (char)(0xC0 | (cp >> 6));
+    out[1] = (char)(0x80 | (cp & 0x3F));
+    return 2;
+  }
+  if (cp < 0x10000) {
+    out[0] = (char)(0xE0 | (cp >> 12));
+    out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[2] = (char)(0x80 | (cp & 0x3F));
+    return 3;
+  }
+  out[0] = (char)(0xF0 | (cp >> 18));
+  out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+  out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+  out[3] = (char)(0x80 | (cp & 0x3F));
+  return 4;
+}
+
+// Unicode SpecialCasing: the code points whose uppercase form is more than
+// one code point. `towupper` cannot express these because it maps one wide
+// character to one wide character, so they are handled from a table first.
+// The polytonic Greek iota-subscript block (U+1F80..U+1FFC) is not included;
+// see README.
+static const struct {
+  uint32_t cp;
+  uint32_t up[3];
+} special_upper[] = {
+    {0x00DF, {0x0053, 0x0053, 0}},        // sharp s
+    {0x0149, {0x02BC, 0x004E, 0}},
+    {0x01F0, {0x004A, 0x030C, 0}},
+    {0x0390, {0x0399, 0x0308, 0x0301}},
+    {0x03B0, {0x03A5, 0x0308, 0x0301}},
+    {0x0587, {0x0535, 0x0552, 0}},
+    {0x1E96, {0x0048, 0x0331, 0}},
+    {0x1E97, {0x0054, 0x0308, 0}},
+    {0x1E98, {0x0057, 0x030A, 0}},
+    {0x1E99, {0x0059, 0x030A, 0}},
+    {0x1E9A, {0x0041, 0x02BE, 0}},
+    {0x1F50, {0x03A5, 0x0313, 0}},
+    {0x1F52, {0x03A5, 0x0313, 0x0300}},
+    {0x1F54, {0x03A5, 0x0313, 0x0301}},
+    {0x1F56, {0x03A5, 0x0313, 0x0342}},
+    {0xFB00, {0x0046, 0x0046, 0}},
+    {0xFB01, {0x0046, 0x0049, 0}},
+    {0xFB02, {0x0046, 0x004C, 0}},
+    {0xFB03, {0x0046, 0x0046, 0x0049}},
+    {0xFB04, {0x0046, 0x0046, 0x004C}},
+    {0xFB05, {0x0053, 0x0054, 0}},
+    {0xFB06, {0x0053, 0x0054, 0}},
+    {0xFB13, {0x0544, 0x0546, 0}},
+    {0xFB14, {0x0544, 0x0535, 0}},
+    {0xFB15, {0x0544, 0x053B, 0}},
+    {0xFB16, {0x054E, 0x0546, 0}},
+    {0xFB17, {0x0544, 0x053D, 0}},
+};
+
+static const uint32_t *special_upper_of(uint32_t cp) {
+  for (size_t i = 0; i < sizeof special_upper / sizeof special_upper[0]; i++)
+    if (special_upper[i].cp == cp) return special_upper[i].up;
+  return NULL;
+}
+
+/// Case mapping goes through the C library's wide-character tables, so
+/// accented Latin, Greek and Cyrillic map the way JavaScript maps them rather
+/// than being left alone by a byte-wise `toupper`.
+static TsString *map_case(TsString *s, int up) {
+  const char *d = ts_str_flatten(s);
+  if (s->u16len == s->len) {  // ASCII fast path
+    char *buf = bump((size_t)s->len + 1);
+    for (int64_t i = 0; i < s->len; i++) {
+      unsigned char c = (unsigned char)d[i];
+      buf[i] = (char)(up ? toupper(c) : tolower(c));
+    }
+    buf[s->len] = 0;
+    return tsi_str_alloc(buf, s->len);
+  }
+  char *buf = bump((size_t)s->len * 4 + 8);
+  int64_t n = 0;
+  for (int64_t i = 0; i < s->len;) {
+    int adv = utf8_adv((unsigned char)d[i]);
+    uint32_t cp = tsi_utf8_decode(d + i, adv);
+    const uint32_t *sp = up ? special_upper_of(cp) : NULL;
+    if (sp) {
+      for (int k = 0; k < 3 && sp[k]; k++) n += tsi_utf8_encode(sp[k], buf + n);
+    } else {
+      wint_t m = up ? towupper((wint_t)cp) : towlower((wint_t)cp);
+      n += tsi_utf8_encode((uint32_t)m, buf + n);
+    }
+    i += adv;
+  }
+  buf[n] = 0;
+  return tsi_str_alloc(buf, n);
+}
+
+TsString *ts_str_upper(TsString *s) { return map_case(s, 1); }
+TsString *ts_str_lower(TsString *s) { return map_case(s, 0); }
+
+static int is_ws(unsigned char c) { return c == ' ' || (c >= 9 && c <= 13); }
+
+TsString *ts_str_trim(TsString *s, int32_t start, int32_t end) {
+  const char *d = ts_str_flatten(s);
+  int64_t a = 0, b = s->len;
+  if (start)
+    while (a < b && is_ws((unsigned char)d[a])) a++;
+  if (end)
+    while (b > a && is_ws((unsigned char)d[b - 1])) b--;
+  return tsi_str_sub(s, a, b);
+}
+
+TsString *ts_str_repeat(TsString *s, double n) {
+  int64_t k = to_integer(n);
+  if (k < 0) trap("repeat count must not be negative");
+  // `"x".repeat(Infinity)` saturates to the largest integer, and the length
+  // would overflow before anything tried to allocate it.
+  if (k > 0 && s->len > 0 && k > (INT64_MAX - 1) / s->len) {
+    trap("repeated string is too long");
+  }
+  int64_t total = s->len * k;
+  char *buf = bump((size_t)total + 1);
+  const char *d = ts_str_flatten(s);
+  for (int64_t i = 0; i < k; i++) memcpy(buf + i * s->len, d, (size_t)s->len);
+  buf[total] = 0;
+  return tsi_str_alloc(buf, total);
+}
+
+/// Pads to a target measured in UTF-16 code units, repeating whole code
+/// points from the pad string rather than raw bytes.
+TsString *ts_str_pad(TsString *s, double target, TsString *pad, int32_t at_start) {
+  ts_str_flatten(s);
+  ts_str_flatten(pad);
+  int64_t want = to_integer(target);
+  if (want <= s->u16len || pad->len == 0) {
+    ts_str_dup(s);
+    return s;
+  }
+  int64_t fill = want - s->u16len;
+  if (fill > INT64_MAX / 4 - 2) trap("padded string is too long");
+  char *fillbuf = bump((size_t)(fill + 2) * 4);
+  int64_t fn = 0, produced = 0, pi = 0;
+  while (produced < fill) {
+    int adv = utf8_adv((unsigned char)pad->data[pi]);
+    int64_t units = adv == 4 ? 2 : 1;
+    if (produced + units > fill) break;
+    memcpy(fillbuf + fn, pad->data + pi, (size_t)adv);
+    fn += adv;
+    produced += units;
+    pi += adv;
+    if (pi >= pad->len) pi = 0;
+  }
+  int64_t total = s->len + fn;
+  char *buf = bump((size_t)total + 1);
+  if (at_start) {
+    memcpy(buf, fillbuf, (size_t)fn);
+    memcpy(buf + fn, s->data, (size_t)s->len);
+  } else {
+    memcpy(buf, s->data, (size_t)s->len);
+    memcpy(buf + s->len, fillbuf, (size_t)fn);
+  }
+  buf[total] = 0;
+  tsi_bump_free(fillbuf, (size_t)(fill + 2) * 4);
+  return tsi_str_alloc(buf, total);
+}
+
+/// Two passes: count the matches to size the result exactly, then fill it.
+/// Growing byte by byte made this quadratic on large inputs.
+TsString *ts_str_replace(TsString *s, TsString *from, TsString *to, int32_t all) {
+  const char *h = ts_str_flatten(s);
+  const char *f = ts_str_flatten(from);
+  const char *t = ts_str_flatten(to);
+  if (from->len == 0 || from->len > s->len) {
+    ts_str_dup(s);
+    return s;
+  }
+
+  int64_t hits = 0;
+  for (int64_t i = 0; i + from->len <= s->len;) {
+    int64_t at = tsi_find_sub(h, s->len, f, from->len, i);
+    if (at < 0) break;
+    hits++;
+    i = at + from->len;
+    if (!all) break;
+  }
+  if (hits == 0) {
+    ts_str_dup(s);
+    return s;
+  }
+
+  int64_t total = s->len + hits * (to->len - from->len);
+  char *buf = bump((size_t)total + 1);
+  int64_t n = 0, i = 0, left = hits;
+  while (i < s->len) {
+    int64_t at = left > 0 ? tsi_find_sub(h, s->len, f, from->len, i) : -1;
+    if (at < 0) {
+      memcpy(buf + n, h + i, (size_t)(s->len - i));
+      n += s->len - i;
+      break;
+    }
+    memcpy(buf + n, h + i, (size_t)(at - i));
+    n += at - i;
+    memcpy(buf + n, t, (size_t)to->len);
+    n += to->len;
+    i = at + from->len;
+    left--;
+  }
+  buf[n] = 0;
+  return tsi_str_alloc(buf, n);
+}
+
+/// The UTF-16 code unit at `i`, including the surrogate halves of an
+/// astral code point.
+double ts_str_char_code_at(TsString *s, double i) {
+  ts_str_flatten(s);
+  int64_t k = to_integer(i);
+  if (k < 0 || k >= s->u16len) return TS_NAN;
+  if (s->u16len == s->len) return (double)(unsigned char)s->data[k];
+  const char *d = s->data;
+  int64_t u = 0;
+  for (int64_t b = 0; b < s->len;) {
+    int adv = utf8_adv((unsigned char)d[b]);
+    int64_t units = adv == 4 ? 2 : 1;
+    if (k < u + units) {
+      uint32_t cp = 0;
+      switch (adv) {
+        case 1: cp = (unsigned char)d[b]; break;
+        case 2: cp = ((uint32_t)(unsigned char)d[b] & 0x1Fu) << 6 | ((uint32_t)(unsigned char)d[b + 1] & 0x3Fu); break;
+        case 3:
+          cp = ((uint32_t)(unsigned char)d[b] & 0x0Fu) << 12 | ((uint32_t)(unsigned char)d[b + 1] & 0x3Fu) << 6 |
+               ((unsigned char)d[b + 2] & 0x3F);
+          break;
+        default:
+          cp = ((uint32_t)(unsigned char)d[b] & 0x07u) << 18 | ((uint32_t)(unsigned char)d[b + 1] & 0x3Fu) << 12 |
+               ((uint32_t)(unsigned char)d[b + 2] & 0x3Fu) << 6 | ((uint32_t)(unsigned char)d[b + 3] & 0x3Fu);
+          break;
+      }
+      if (units == 2) {
+        cp -= 0x10000;
+        return (double)(k == u ? 0xD800 + (cp >> 10) : 0xDC00 + (cp & 0x3FF));
+      }
+      return (double)cp;
+    }
+    u += units;
+    b += adv;
+  }
+  return TS_NAN;
+}
+
+TsString *ts_str_char_at(TsString *s, double i) {
+  ts_str_flatten(s);
+  int64_t k = to_integer(i);
+  if (k < 0 || k >= s->u16len) return tsi_str_alloc(bump(1), 0);
+  return tsi_str_sub(s, byte_at(s, k), byte_at(s, k + 1));
+}
+
+// `String.fromCharCode`, finished but not yet reachable: nothing in
+// `builtins.rs` exposes it, so no emitted call names it. Kept rather than
+// deleted because the code is complete and the missing half is one line.
+[[maybe_unused]] static TsString *ts_str_from_char_code(double c) {
+  char *b = bump(2);
+  b[0] = (char)(int)c;
+  b[1] = 0;
+  return tsi_str_alloc(b, 1);
+}
+
+int32_t ts_str_cmp(TsString *a, TsString *b) {
+  int64_t n = a->len < b->len ? a->len : b->len;
+  int r = memcmp(ts_str_flatten(a), ts_str_flatten(b), (size_t)n);
+  if (r) return r < 0 ? -1 : 1;
+  return a->len == b->len ? 0 : (a->len < b->len ? -1 : 1);
+}
+
+double ts_str_to_num(TsString *s) {
+  const char *d = tsi_cstr(s);
+  char *end = NULL;
+  while (*d && is_ws((unsigned char)*d)) d++;
+  if (!*d) return 0;
+  double v = strtod(d, &end);
+  if (end == d) return TS_NAN;
+  while (*end && is_ws((unsigned char)*end)) end++;
+  return *end ? TS_NAN : v;
+}
+
+/// `parseInt` per ECMAScript: leading whitespace, optional sign, `0x` only
+/// when the radix is 16 or unspecified, and never an octal interpretation of
+/// a leading zero.
+double ts_parse_int(TsString *s, double radix) {
+  const char *d = tsi_cstr(s);
+  while (*d && is_ws((unsigned char)*d)) d++;
+  int sign = 1;
+  if (*d == '+' || *d == '-') {
+    if (*d == '-') sign = -1;
+    d++;
+  }
+  int base = isnan(radix) ? 0 : (int)radix;
+  if (base == 0 || base == 16) {
+    if (d[0] == '0' && (d[1] == 'x' || d[1] == 'X')) {
+      d += 2;
+      base = 16;
+    } else if (base == 0) {
+      base = 10;
+    }
+  }
+  if (base < 2 || base > 36) return TS_NAN;
+  double acc = 0;
+  int any = 0;
+  for (; *d; d++) {
+    int c = (unsigned char)*d;
+    int digit;
+    if (c >= '0' && c <= '9') digit = c - '0';
+    else if (c >= 'a' && c <= 'z') digit = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'Z') digit = c - 'A' + 10;
+    else break;
+    if (digit >= base) break;
+    acc = acc * base + digit;
+    any = 1;
+  }
+  return any ? sign * acc : TS_NAN;
+}
+
+double ts_parse_float(TsString *s) {
+  const char *d = tsi_cstr(s);
+  char *end = NULL;
+  double v = strtod(d, &end);
+  return end == d ? TS_NAN : v;
+}
+
+TsString *ts_str_new_lit(const char *lit) {
+  int64_t n = (int64_t)strlen(lit);
+  char *b = bump((size_t)n + 1);
+  memcpy(b, lit, (size_t)n + 1);
+  return tsi_str_alloc(b, n);
+}
+
+/// `elem_to_str` hands back the array's own element for a string array and a
+/// freshly built one for every other kind, so which of the two the fold owns
+/// depends on `kind`. Both have to end up owned here, because the fold drops
+/// each intermediate it produces: without that the whole left spine of the

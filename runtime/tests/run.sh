@@ -4,6 +4,11 @@
 set -u
 cd "$(dirname "$0")/../.."
 CC=${TSLLVM_CLANG:-clang}
+# Every unit, because a test reaching one of them links the whole runtime the
+# way a compiled program does. `RUNTIME_UNITS` in `src/main.rs` is the same
+# list; a unit added there and not here fails at the link rather than silently.
+UNITS=(runtime/core.c runtime/text.c runtime/collections.c runtime/except.c
+       runtime/sys.c runtime/async.c)
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 fail=0
 for t in runtime/tests/*_test.c; do
@@ -15,7 +20,7 @@ for t in runtime/tests/*_test.c; do
         -Wsign-conversion -Wshadow -Wstrict-prototypes -Wvla -Wformat=2 \
         -Wcast-function-type-strict -Wmissing-variable-declarations \
         -Wmissing-noreturn -Werror \
-        "$t" runtime/runtime.c -lm -o "$out/$n" 2>"$out/err"; then
+        "$t" "${UNITS[@]}" -lm -o "$out/$n" 2>"$out/err"; then
     echo "FAIL  $n (compile)"; sed -n 1,3p "$out/err"; fail=1; continue
   fi
   "$out/$n" 2>/dev/null || fail=1

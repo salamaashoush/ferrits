@@ -1,0 +1,256 @@
+// Reference counting, the bump allocator the counts hand blocks back to, and
+// the allocation statistics `--stats` reads.
+#include "rt.h"
+
+[[noreturn]] void ts_oob(int64_t index, int64_t len) {
+  fprintf(stderr, "tsllvm: array index %lld out of range (length %lld)\n",
+          (long long)index, (long long)len);
+  exit(1);
+}
+
+// ------------------------------------------------------------- statistics
+//
+// `bytes` is what the program asked for and `reserved` is what was taken from
+// the OS; bump chunks make the second much larger than the first for small
+// objects, which is the number a peak-RSS comparison actually reflects.
+// `live` and `peak` only diverge from `bytes` once something is released, so
+// today they are a baseline to measure the memory system against rather than
+// a measurement of it.
+//
+// Everything here is behind `-DTS_STATS`, which the driver passes only for
+// `--stats`, so an ordinary build allocates exactly as it did before.
+#ifdef TS_STATS
+static const char *const ts_kind_name[TS_K__N] = {
+  "object", "str.hdr", "str.data", "arr.hdr", "arr.data", "map", "task", "misc"
+};
+static struct {
+  uint64_t allocs;
+  uint64_t bytes;
+  uint64_t reserved;
+  uint64_t live;
+  uint64_t peak;
+  uint64_t k_allocs[TS_K__N];
+  uint64_t k_bytes[TS_K__N];
+} ts_stats;
+
+void tsi_stat_req_k(size_t n, enum TsAllocKind k) {
+  ts_stats.allocs++;
+  ts_stats.bytes += n;
+  ts_stats.live += n;
+  if (ts_stats.live > ts_stats.peak) ts_stats.peak = ts_stats.live;
+  ts_stats.k_allocs[k]++;
+  ts_stats.k_bytes[k] += n;
+}
+void tsi_stat_reserve(size_t n) { ts_stats.reserved += n; }
+void tsi_stat_release(size_t n) { ts_stats.live -= n; }
+
+static void ts_stats_dump(void) {
+  fprintf(stderr,
+          "tsllvm-stats allocs=%llu bytes=%llu reserved=%llu peak=%llu live=%llu\n",
+          (unsigned long long)ts_stats.allocs, (unsigned long long)ts_stats.bytes,
+          (unsigned long long)ts_stats.reserved, (unsigned long long)ts_stats.peak,
+          (unsigned long long)ts_stats.live);
+  for (int i = 0; i < TS_K__N; i++) {
+    if (!ts_stats.k_allocs[i]) continue;
+    fprintf(stderr, "tsllvm-stats   %-9s allocs=%-10llu bytes=%llu\n",
+            ts_kind_name[i], (unsigned long long)ts_stats.k_allocs[i],
+            (unsigned long long)ts_stats.k_bytes[i]);
+  }
+}
+__attribute__((constructor)) static void ts_stats_install(void) {
+  atexit(ts_stats_dump);
+}
+uint64_t ts_stats_live(void) { return ts_stats.live; }
+#else
+uint64_t ts_stats_live(void) { return 0; }
+#define tsi_stat_req_k(n, k) ((void)0)
+#define tsi_stat_reserve(n)  ((void)0)
+#define tsi_stat_release(n)  ((void)0)
+#endif
+
+void *tsi_xalloc_k(size_t n, [[maybe_unused]] enum TsAllocKind k) {
+  void *p = calloc(1, n ? n : 1);
+  if (!p) {
+    fputs("tsllvm: out of memory\n", stderr);
+    exit(1);
+  }
+  tsi_stat_req_k(n ? n : 1, k);
+  tsi_stat_reserve(n ? n : 1);
+  return p;
+}
+
+// Nothing is ever freed (there is no GC yet), so object allocation is a
+// pointer bump inside 1 MiB chunks rather than a malloc call. Escaping objects
+// and rope nodes both come from here.
+#define TS_CHUNK (1u << 20)
+static char *bump_ptr = NULL;
+static size_t bump_left = 0;
+
+// Segregated free lists over the bump chunks.
+//
+// A pointer bump cannot hand anything back, which is the whole reason nothing
+// was ever freed. Recycling through a per-size-class list keeps allocation at
+// a load and a store on the hot path, which is what Perceus's reuse analysis
+// needs: freeing a value and immediately allocating one the same size has to
+// hit the same address rather than walking a general-purpose allocator.
+//
+// Sizes above the small limit go straight to malloc so a large buffer can be
+// returned to the OS instead of pinning a chunk forever.
+#define TS_SMALL_MAX 1024
+#define TS_NCLASS    (TS_SMALL_MAX / 16 + 1)
+static void *ts_free_list[TS_NCLASS];
+
+// The tail of a retired chunk would otherwise be stranded. Cutting it into
+// the free list for its own size class costs one push and reclaims what a
+// large allocation arriving at an awkward moment used to waste.
+static void bump_retire_tail(void) {
+  size_t left = bump_left & ~(size_t)15;
+  if (left < 16 || left >= TS_SMALL_MAX) return;
+  size_t c = left >> 4;
+  ts_store_ptr(bump_ptr, ts_free_list[c]);
+  ts_free_list[c] = bump_ptr;
+}
+
+static void *raw_alloc(size_t n) {  // `n` is already a multiple of 16
+  size_t c = n >> 4;
+  if (c < TS_NCLASS) {
+    void *p = ts_free_list[c];
+    if (p) {
+      ts_free_list[c] = ts_load_ptr(p);
+      return p;
+    }
+  } else {
+    void *p = malloc(n);
+    if (!p) {
+      fputs("tsllvm: out of memory\n", stderr);
+      exit(1);
+    }
+    tsi_stat_reserve(n);
+    return p;
+  }
+  if (n > bump_left) {
+    bump_retire_tail();
+    size_t chunk = n > TS_CHUNK ? n : TS_CHUNK;
+    bump_ptr = malloc(chunk);
+    if (!bump_ptr) {
+      fputs("tsllvm: out of memory\n", stderr);
+      exit(1);
+    }
+    bump_left = chunk;
+    tsi_stat_reserve(chunk);
+  }
+  void *p = bump_ptr;
+  bump_ptr += n;
+  bump_left -= n;
+  return p;
+}
+
+// Under -DTS_RC_CHECK a freed block is filled with a pattern before it goes
+// back on the list, so a read through a stale pointer returns something that
+// cannot be mistaken for a live value, and the count is checked for going
+// negative. Emitting dup and drop from the compiler is the part most likely to
+// be wrong, and without this a mistake is silent corruption rather than a
+// failing test.
+
+static void raw_free(void *p, size_t n) {
+  n = (n + 15) & ~(size_t)15;
+#ifdef TS_RC_CHECK
+  memset(p, TS_POISON, n);
+#endif
+  size_t c = n >> 4;
+  if (c < TS_NCLASS) {
+    ts_store_ptr(p, ts_free_list[c]);
+    ts_free_list[c] = p;
+    return;
+  }
+  free(p);
+}
+
+void *tsi_bump_k(size_t n, [[maybe_unused]] enum TsAllocKind k) {
+  n = (n + 15) & ~(size_t)15;
+  void *p = raw_alloc(n);
+  tsi_stat_req_k(n, k);
+  return p;
+}
+
+// Paired with tsi_bump_k: releases an allocation back to its size class.
+void tsi_bump_free(void *p, size_t n) {
+  n = (n + 15) & ~(size_t)15;
+  tsi_stat_release(n);
+  raw_free(p, n);
+}
+
+
+
+void *ts_alloc(int64_t size) {
+  char *raw = tsi_bump_k((size_t)size + TS_HDR, TS_K_OBJECT);
+  memset(raw, 0, (size_t)size + TS_HDR);
+  TsHeader *h = ts_header(raw + TS_HDR);
+  h->rc = 1;
+  h->kind = TS_OBJ_PLAIN;
+  return raw + TS_HDR;
+}
+
+void ts_obj_dup(void *p) {
+  if (!p) return;
+  TsHeader *h = ts_header(p);
+  if (h->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (h->rc < 0) rc_fail("dup of an object whose count is already negative", p);
+  if ((h->kind & TS_KIND_MASK) != TS_OBJ_PLAIN)
+    rc_fail("dup of an object with a corrupt kind, probably already freed", p);
+#endif
+  h->rc++;
+}
+
+/// Drops one reference and answers whether that was the last one. The fields a
+/// layout has to release before it goes back are emitted by the compiler,
+/// which knows them; only the count lives here.
+int32_t ts_obj_release(void *p) {
+  if (!p) return 0;
+  TsHeader *h = ts_header(p);
+  if (h->rc == TS_RC_PERSISTENT) return 0;
+#ifdef TS_RC_CHECK
+  if (h->rc < 0) rc_fail("drop of an object whose count is already negative", p);
+  if ((h->kind & TS_KIND_MASK) != TS_OBJ_PLAIN)
+    rc_fail("drop of an object with a corrupt kind, probably already freed", p);
+#endif
+  return --h->rc == 0;
+}
+
+void ts_free(void *p, int64_t size) {
+  if (!p) return;
+  tsi_bump_free((char *)p - TS_HDR, (size_t)size + TS_HDR);
+}
+
+
+// Closure environments and boxed cells are counted like any other object; the
+// compiler emits their layout and only the count lives here.
+void ts_closure_drop(void *p) {
+  if (!ts_obj_release(p)) return;
+  TsClosureRef *c = p;
+  if (c->edrop) c->edrop(c->env);
+  ts_free(p, (int64_t)sizeof(TsClosureRef));
+}
+
+TS_ELEM_OPS(ts_elem_closure, void, ts_obj_dup, ts_closure_drop);
+
+/// `number | undefined` is a pointer to a boxed double. There is nothing
+/// inside it to release, but the block itself is an allocation like any other.
+void ts_box_drop(void *p) {
+  if (!ts_obj_release(p)) return;
+  ts_free(p, 8);
+}
+
+TS_ELEM_OPS(ts_elem_box, void, ts_obj_dup, ts_box_drop);
+
+/// A closure value built by the runtime rather than laid out by the compiler,
+/// which is what `new Promise` needs: its `resolve` is a runtime function
+/// whose environment is the promise itself.
+void *ts_closure_new(void *code, void *env) {
+  TsClosureRef *c = ts_alloc(sizeof(TsClosureRef));
+  c->code = code;
+  c->env = env;
+  c->edrop = NULL;
+  return c;
+}

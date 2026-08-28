@@ -18,7 +18,7 @@ impl Flag {
     pub const NORETURN: Flag = Flag(2);
     pub const RETURNS_TWICE: Flag = Flag(4);
     pub const COLD: Flag = Flag(8);
-    /// Provided by libc rather than by `runtime.c`, so the ABI check has
+    /// Provided by libc rather than by the runtime, so the ABI check has
     /// nothing of ours to compare it against.
     pub const LIBC: Flag = Flag(16);
 
@@ -87,6 +87,10 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_oob", "void", &["i64", "i64"], f3(Flag::NORETURN, Flag::COLD, Flag::NOUNWIND)),
     rt("ts_now_ms", "i64", &[], Flag::NOUNWIND),
     rt("ts_current_exc", "ptr", &[], Flag::NOUNWIND),
+    // `String(e)`, which for an error is its name and its message. It reads
+    // the message through the offset `ts_set_error_layout` installed, so it
+    // works for a subclass without knowing the layout.
+    rt("ts_error_to_str", "ptr", &["ptr"], Flag::NOUNWIND),
     // It raises, so it is the one helper that must not be `nounwind`: LLVM
     // deletes the unwind edge of an `invoke` whose callee cannot unwind, and
     // deleting this one takes every cleanup pad in the program with it.

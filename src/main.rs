@@ -289,7 +289,7 @@ fn main() {
     }
     let status = cc
         .arg(&ll)
-        .arg(&runtime)
+        .args(&runtime)
         .arg("-lm")
         // `__gxx_personality_v0` is the personality the landing pads name, and
         // it lives here rather than in libSystem. Nothing else of C++'s is
@@ -352,20 +352,26 @@ fn dump_repr(a: &infer::Analysis, graph: &loader::Graph<'_>) {
 /// IR that verifies and then miscompiles, so this is the one place both halves
 /// are looked at together.
 fn abi_check() {
-    let runtime = locate_runtime();
-    let out = Command::new(clang())
-        .args(["-std=c23", "-S", "-emit-llvm", "-O0", "-o", "-"])
-        .arg(&runtime)
-        .output();
-    let out = match out {
-        Ok(o) if o.status.success() => o,
-        Ok(o) => fail(&format!(
-            "could not compile the runtime:\n{}",
-            String::from_utf8_lossy(&o.stderr)
-        )),
-        Err(e) => fail(&format!("could not run clang: {e}")),
-    };
-    let ir = String::from_utf8_lossy(&out.stdout);
+    // One unit at a time, because `-o -` cannot hold more than one output. A
+    // helper and the layout it takes need not live in the same file, so the
+    // table is checked against the runtime's IR as a whole rather than per
+    // unit, and the pieces are concatenated first.
+    let mut ir = String::new();
+    for unit in locate_runtime() {
+        let out = Command::new(clang())
+            .args(["-std=c23", "-S", "-emit-llvm", "-O0", "-o", "-"])
+            .arg(&unit)
+            .output();
+        match out {
+            Ok(o) if o.status.success() => ir.push_str(&String::from_utf8_lossy(&o.stdout)),
+            Ok(o) => fail(&format!(
+                "could not compile {}:\n{}",
+                unit.display(),
+                String::from_utf8_lossy(&o.stderr)
+            )),
+            Err(e) => fail(&format!("could not run clang: {e}")),
+        }
+    }
     let mut problems = rt::check_abi(&ir);
     problems.extend(rt::check_layouts(&ir, emit::PRELUDE));
     if problems.is_empty() {
@@ -386,12 +392,19 @@ fn clang() -> String {
     std::env::var("TSLLVM_CLANG").unwrap_or_else(|_| "clang".into())
 }
 
-fn locate_runtime() -> PathBuf {
-    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/runtime.c");
-    if here.exists() {
-        return here;
-    }
-    PathBuf::from("runtime/runtime.c")
+/// The runtime's translation units, in the order a reader should meet them.
+///
+/// `core` holds the counts and the allocator every other one calls into, so it
+/// is compiled with the program rather than prebuilt: `-flto` is what lets a
+/// dup and a drop inline into the code the emitter wrote, and that only works
+/// while the runtime is bitcode at link time.
+const RUNTIME_UNITS: [&str; 6] =
+    ["core.c", "text.c", "collections.c", "except.c", "sys.c", "async.c"];
+
+fn locate_runtime() -> Vec<PathBuf> {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime");
+    let dir = if here.exists() { here } else { PathBuf::from("runtime") };
+    RUNTIME_UNITS.iter().map(|u| dir.join(u)).collect()
 }
 
 fn line_col(src: &str, offset: usize) -> (usize, usize) {

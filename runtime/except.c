@@ -1,0 +1,126 @@
+// Throwing, and the table-driven unwind that carries a value out through the
+// frames between the throw and the catch.
+#include "rt.h"
+#include "except.h"
+#include "text.h"
+
+#include <unwind.h>
+
+// --------------------------------------------------------------- exceptions
+//
+// Table driven, the way clang, gcc, rustc and swiftc all do it. `throw` raises
+// an `_Unwind_Exception` carrying our own class word; the unwinder walks DWARF
+// CFI, runs the cleanup pads `emit.rs` puts on every frame that owns a counted
+// value, and stops at the first catch-all. Nothing is written before a call
+// and there is no handler stack, so a `try` that never throws costs nothing.
+//
+// `__gxx_personality_v0` does the walking. A foreign exception needs no LSDA
+// parsed and no type matching, because JavaScript's `catch` takes everything;
+// `runtime/probes/foreign_unwind.sh` is the proof and wants re-running on any
+// new platform.
+
+typedef struct TsExc {
+  struct _Unwind_Exception hdr;
+} TsExc;
+
+// "TSLLVM\0\0": not C++'s class word, so the personality treats it as foreign.
+#define TS_EXC_CLASS 0x54534C4C564D0000ULL
+
+// The thrown value itself never lives in the header. A catch reads it here
+// before anything else can raise, which is what lets the header be freed the
+// moment a handler takes control.
+void *tsi_exc = NULL;
+// How to count what was thrown, from the type at the `throw` site. A value
+// thrown once and caught once needs none of this, and neither does a value
+// that is not counted. It exists because a rejected promise hands the same
+// value to every `await` of it, and each of those takes ownership of it.
+const TsElemOps *tsi_exc_ops = NULL;
+
+static void exc_cleanup(_Unwind_Reason_Code r, struct _Unwind_Exception *e) {
+  (void)r;
+  tsi_bump_free(e, sizeof(TsExc));
+}
+
+void *ts_current_exc(void) { return tsi_exc; }
+
+// A catch pad's first act, and the reason libc++abi's own handler stack is
+// deliberately not involved. `__cxa_begin_catch` held across a handler body
+// calls `std::terminate` as soon as that body raises again, and
+// `catch (e) { throw e }` does exactly that. Deleting the exception here
+// keeps the accounting ours and costs one call.
+// `runtime/probes/nested_foreign_catch.sh` is the measurement.
+void ts_exc_release(void *hdr) {
+  _Unwind_DeleteException((struct _Unwind_Exception *)hdr);
+}
+
+// Where `message` sits inside an Error, in bytes. Subclassing `Error` makes it
+// polymorphic and puts the vtable pointer in slot zero, moving the message
+// along; only the compiler knows which, so it says so once at startup. Reading
+// offset zero unconditionally printed the vtable pointer as a string, which on
+// a thrown subclass wrote whatever followed it in memory to stderr.
+size_t tsi_error_msg_off = 0;
+size_t tsi_error_size = 0;
+void *tsi_error_vtable = NULL;
+const TsElemOps *tsi_error_ops = NULL;
+
+void ts_set_error_layout(int64_t off, int64_t size, void *vtable,
+                         const TsElemOps *ops) {
+  tsi_error_msg_off = (size_t)off;
+  tsi_error_size = (size_t)size;
+  tsi_error_vtable = vtable;
+  tsi_error_ops = ops;
+}
+
+// The message of a thrown Error, or NULL when there is none to print. Read
+// through memcpy: the offset is a multiple of eight and the object is aligned,
+// but nothing in the types says so and a cast asserts an alignment the
+// compiler cannot check.
+static TsString *error_message(void *exc) {
+  if (!exc) return NULL;
+  TsString *msg;
+  memcpy(&msg, (const char *)exc + tsi_error_msg_off, sizeof msg);
+  return msg;
+}
+
+// `String(e)` is `e.toString()`, which for an Error is its name and its
+// message. Nothing here declares a `name`, so the prefix is the one node uses
+// for every error whose `name` was never assigned, including a subclass.
+TsString *ts_error_to_str(void *exc) {
+  TsString *head = ts_str_new_lit("Error");
+  // The message belongs to the error, and `ts_str_concat` borrows what it is
+  // given and takes its own references, so only what is built here is dropped.
+  TsString *msg = error_message(exc);
+  if (!msg || msg->len == 0) return head;
+  TsString *colon = ts_str_new_lit(": ");
+  TsString *pre = ts_str_concat(head, colon);
+  ts_str_drop(head);
+  ts_str_drop(colon);
+  TsString *out = ts_str_concat(pre, msg);
+  ts_str_drop(pre);
+  return out;
+}
+
+void tsi_print_error(const char *what, void *exc) {
+  TsString *msg = error_message(exc);
+  fputs(what, stderr);
+  if (msg) {
+    fputs(": ", stderr);
+    fwrite(ts_str_flatten(msg), 1, (size_t)msg->len, stderr);
+  }
+  fputc('\n', stderr);
+}
+
+[[noreturn]] void ts_throw(void *exc, const TsElemOps *ops) {
+  tsi_exc = exc;
+  tsi_exc_ops = ops;
+  TsExc *e = tsi_bump_k(sizeof(TsExc), TS_K_MISC);
+  e->hdr.exception_class = TS_EXC_CLASS;
+  e->hdr.exception_cleanup = exc_cleanup;
+  _Unwind_RaiseException(&e->hdr);
+  // Phase one found no catch-all anywhere on the stack, so nothing has been
+  // unwound yet and this is still the throwing frame. That makes it the one
+  // place an uncaught throw can be reported from.
+  tsi_print_error("Uncaught Error", exc);
+  exit(1);
+}
+
