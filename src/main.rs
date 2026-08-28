@@ -239,51 +239,66 @@ fn main() {
         fail(&format!("writing {}: {e}", ll.display()));
     }
 
-    let runtime = locate_runtime();
-    let mut cc = Command::new(clang());
-    cc.arg(&opt)
+    // Everything that reaches the C. These are the cache key as well as the
+    // command, so a flag added here and not passed to `runtime_objects` would
+    // hand back objects built for a different program.
+    let mut cflags: Vec<String> = vec![
+        opt.clone(),
         // The runtime is compiled with the C standard pinned and every warning
         // that has ever caught something here turned on. Without `-std` it was
         // whatever the toolchain happened to default to, so a compiler upgrade
         // could change the language under it.
-        .arg("-std=c23")
-        .args(C_WARNINGS)
-        .arg("-Wno-override-module")
-        // C has no exceptions, so clang marks every function in the runtime
-        // `nounwind`. Under LTO that is fatal rather than untidy: `ts_throw`
-        // inlines into its caller, the caller inherits the claim, and LLVM
-        // deletes the unwind edge of every `invoke` reaching it, which deletes
-        // the cleanup pads and the releases in them. The throw then reports
-        // itself uncaught. This says what is true, that an exception passes
-        // through the runtime.
-        .arg("-fexceptions")
-        .arg("-fno-math-errno");
+        "-std=c23".into(),
+    ];
+    cflags.extend(C_WARNINGS.iter().map(|s| (*s).to_string()));
+    // C has no exceptions, so clang marks every function in the runtime
+    // `nounwind`. Under LTO that is fatal rather than untidy: `ts_throw`
+    // inlines into its caller, the caller inherits the claim, and LLVM deletes
+    // the unwind edge of every `invoke` reaching it, which deletes the cleanup
+    // pads and the releases in them. The throw then reports itself uncaught.
+    // This says what is true, that an exception passes through the runtime.
+    cflags.push("-fexceptions".into());
+    cflags.push("-fno-math-errno".into());
     if stats {
-        cc.arg("-DTS_STATS");
+        cflags.push("-DTS_STATS".into());
     }
     // Poison a block before it returns to the free list and trap on a count
     // that has gone wrong, so a mistake in the release pass is a crash at the
     // point of the mistake rather than a plausible wrong answer later.
     if rc_check {
-        cc.arg("-DTS_RC_CHECK");
+        cflags.push("-DTS_RC_CHECK".into());
     }
     // Undefined behaviour is the one thing the warning set cannot see, because
     // it is about values rather than about shapes. `-fno-sanitize-recover`
     // makes the first one fatal rather than a line on stderr nobody reads.
+    let sanitize_flags: &[&str] = &[
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all",
+        "-fno-omit-frame-pointer",
+        // The bump allocator hands out slices of a `malloc`ed chunk, so the
+        // sanitiser sees one live block and cannot tell one value from the
+        // next inside it. Leaks it can still see, and those are what the
+        // counting is for.
+        "-g",
+    ];
     if sanitize {
-        cc.arg("-fsanitize=address,undefined")
-            .arg("-fno-sanitize-recover=all")
-            .arg("-fno-omit-frame-pointer")
-            // The bump allocator hands out slices of a `malloc`ed chunk, so
-            // the sanitiser sees one live block and cannot tell one value from
-            // the next inside it. Leaks it can still see, and those are what
-            // the counting is for.
-            .arg("-g");
+        cflags.extend(sanitize_flags.iter().map(|s| (*s).to_string()));
     }
     // The runtime is a separate translation unit, so without this every call
     // into it survives as a call. That costs nothing today, where the calls
     // left are large ones like ts_str_replace, but refcounting puts a
     // two-instruction dup and drop on the hot path and those have to inline.
+    // Under `-flto` the cached objects are bitcode, so this holds either way.
+    if lto {
+        cflags.push("-flto".into());
+    }
+    let runtime = runtime_objects(&cflags);
+
+    let mut cc = Command::new(clang());
+    cc.arg(&opt).arg("-Wno-override-module");
+    if sanitize {
+        cc.args(sanitize_flags);
+    }
     if lto {
         cc.arg("-flto");
     }
@@ -390,6 +405,118 @@ fn abi_check() {
 
 fn clang() -> String {
     std::env::var("TSLLVM_CLANG").unwrap_or_else(|_| "clang".into())
+}
+
+/// Where the compiler actually is, so a toolchain upgrade invalidates the
+/// cached runtime objects.
+///
+/// A bare name is resolved the way the shell resolves it. Hashing the name
+/// alone would leave a build linking objects an older clang produced, which is
+/// a miscompile rather than a stale timestamp.
+fn clang_path() -> PathBuf {
+    let name = clang();
+    let p = PathBuf::from(&name);
+    if p.components().count() > 1 {
+        return p;
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|d| d.join(&name))
+        .find(|c| c.is_file())
+        .unwrap_or(p)
+}
+
+/// The runtime, compiled once per distinct set of flags and reused after that.
+///
+/// Two thirds of every build used to be recompiling four thousand lines of C
+/// that had not changed, which the test suites pay several hundred times over.
+/// Under `-flto` an object is a bitcode wrapper, so the optimiser is handed
+/// exactly what it was handed when the sources went in directly and the output
+/// is byte for byte the same.
+///
+/// The key is the whole correctness argument. It covers the compiler binary,
+/// every flag that reaches the C, and the bytes of every runtime source and
+/// header. Miss one of those and a build links a stale runtime against fresh
+/// IR, which is a wrong answer rather than a slow build.
+fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
+    use std::hash::{Hash, Hasher};
+
+    let sources = locate_runtime();
+    let dir = sources
+        .first()
+        .and_then(|p| p.parent())
+        .map_or_else(|| PathBuf::from("runtime"), Path::to_path_buf);
+
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let cc = clang_path();
+    cc.hash(&mut h);
+    if let Ok(m) = std::fs::metadata(&cc) {
+        m.len().hash(&mut h);
+        if let Ok(t) = m.modified() {
+            t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).ok().hash(&mut h);
+        }
+    }
+    cflags.hash(&mut h);
+
+    // Every source and every header, by content. A header changes the objects
+    // of each unit that includes it, and nothing here tracks which.
+    let mut inputs: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            matches!(p.extension().and_then(|e| e.to_str()), Some("c") | Some("h"))
+        })
+        .collect();
+    inputs.sort();
+    for p in &inputs {
+        p.file_name().hash(&mut h);
+        match std::fs::read(p) {
+            Ok(bytes) => {
+                bytes.len().hash(&mut h);
+                bytes.hash(&mut h);
+            }
+            Err(e) => fail(&format!("reading {}: {e}", p.display())),
+        }
+    }
+    let key = format!("{:016x}", h.finish());
+
+    let cache = std::env::temp_dir().join("tsllvm-rt").join(&key);
+    let objects: Vec<PathBuf> =
+        RUNTIME_UNITS.iter().map(|u| cache.join(format!("{u}.o"))).collect();
+    if objects.iter().all(|o| o.is_file()) {
+        return objects;
+    }
+
+    // Built beside the destination and moved into place, so a half-written set
+    // is never the one another build picks up.
+    let staging = cache.with_extension(format!("{}", std::process::id()));
+    if let Err(e) = std::fs::create_dir_all(&staging) {
+        fail(&format!("creating {}: {e}", staging.display()));
+    }
+    for (unit, src) in RUNTIME_UNITS.iter().zip(&sources) {
+        let out = staging.join(format!("{unit}.o"));
+        let status = Command::new(clang())
+            .args(cflags)
+            .arg("-c")
+            .arg(src)
+            .arg("-o")
+            .arg(&out)
+            .status();
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(_) => fail(&format!("clang failed to compile {}", src.display())),
+            Err(e) => fail(&format!("could not run clang: {e}")),
+        }
+    }
+    let _ = std::fs::create_dir_all(cache.parent().unwrap_or(&cache));
+    // Another build may have won the race, in which case its set is as good as
+    // this one: the key is the content.
+    if std::fs::rename(&staging, &cache).is_err() && !objects.iter().all(|o| o.is_file()) {
+        return RUNTIME_UNITS.iter().map(|u| staging.join(format!("{u}.o"))).collect();
+    }
+    objects
 }
 
 /// The runtime's translation units, in the order a reader should meet them.
