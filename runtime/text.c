@@ -12,6 +12,9 @@
 
 // ---------------------------------------------------------------- strings
 
+#define TS_STR_INLINE_BLOCK (sizeof(TsString) + TS_NUM_BUF)
+static_assert(TS_NUM_BUF >= 32, "an inline block has to hold the longest number");
+
 TsString *tsi_str_alloc(char *data, int64_t len) {
   TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
   s->rc = 1;
@@ -21,6 +24,39 @@ TsString *tsi_str_alloc(char *data, int64_t len) {
   s->left = NULL;
   s->right = NULL;
   s->u16len = u16_len_of(data, len);
+  return s;
+}
+
+// A flat string over a buffer whose UTF-16 length the caller already worked
+// out. `tsi_str_alloc` scans the bytes for it, and at nearly every call site
+// here the answer is arithmetic on the inputs: changing the case of ASCII
+// leaves it ASCII, a repetition multiplies, and a replacement adds up what it
+// put in and takes away what it took out.
+TsString *tsi_str_known(char *data, int64_t len, int64_t u16len) {
+  TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+  s->rc = 1;
+  s->kind = TS_STR_FLAT;
+  s->len = len;
+  s->data = data;
+  s->left = NULL;
+  s->right = NULL;
+  s->u16len = u16len;
+  return s;
+}
+
+// A string whose bytes live in the block that holds it, filled by the caller.
+//
+// The size is fixed rather than derived from the length, which is what lets
+// `ts_str_drop` hand the block back knowing only the kind, and what lets a
+// caller write into it before it knows how much it is about to write.
+static TsString *tsi_str_inline(char **bytes) {
+  TsString *s = tsi_bump_k(TS_STR_INLINE_BLOCK, TS_K_STR_HDR);
+  s->rc = 1;
+  s->kind = TS_STR_INLINE;
+  s->left = NULL;
+  s->right = NULL;
+  *bytes = (char *)(s + 1);
+  s->data = *bytes;
   return s;
 }
 
@@ -230,11 +266,12 @@ void ts_str_drop(TsString *s) {
     if (s->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
     if (s->rc < 0) rc_fail("drop of a string whose count is already negative", s);
-    if (s->kind < TS_STR_FLAT || s->kind > TS_STR_OWNED)
+    if (s->kind < TS_STR_FLAT || s->kind > TS_STR_INLINE)
       rc_fail("drop of a string with a corrupt kind, probably already freed", s);
 #endif
     if (--s->rc > 0) return;
     TsString *next = NULL;
+    size_t block = sizeof(TsString);
     switch (s->kind) {
       case TS_STR_VIEW:
         next = s->left;
@@ -251,11 +288,16 @@ void ts_str_drop(TsString *s) {
           tsi_stat_release((size_t)s->len + 1);
         }
         break;
+      // The bytes are inside the block, so there is nothing else to give back
+      // and the length has no say in how big it was.
+      case TS_STR_INLINE:
+        block = TS_STR_INLINE_BLOCK;
+        break;
       default:  // TS_STR_FLAT owns its buffer
         if (s->data) tsi_bump_free(ts_owned(s->data), (size_t)s->len + 1);
         break;
     }
-    tsi_bump_free(s, sizeof(TsString));
+    tsi_bump_free(s, block);
     s = next;
   }
 }
@@ -264,16 +306,17 @@ void ts_str_dup(TsString *s) {
   if (!s || s->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if (s->rc < 0) rc_fail("dup of a string whose count is already negative", s);
-  if (s->kind < TS_STR_FLAT || s->kind > TS_STR_OWNED)
+  if (s->kind < TS_STR_FLAT || s->kind > TS_STR_INLINE)
     rc_fail("dup of a string with a corrupt kind, probably already freed", s);
 #endif
   s->rc++;
 }
 
-int64_t ts_str_u16_len(TsString *s) {
-  ts_str_flatten(s);
-  return s->u16len;
-}
+// Every way a string is built records its UTF-16 length as it goes, a rope
+// included: a concatenation is the sum of its children's. So `.length` is a
+// load, where flattening first made asking a hundred-thousand-piece rope how
+// long it is copy the whole thing.
+int64_t ts_str_u16_len(TsString *s) { return s->u16len; }
 
 // Copy a rope into `out` without recursing. `s = s + x` in a loop builds a
 // left-leaning tree whose depth is the iteration count, so the stack has to
@@ -322,8 +365,11 @@ const char *ts_str_flatten(TsString *s) {
   return buf;
 }
 
-// Short results are flattened eagerly: a rope node costs more than the copy.
+// Short results are flattened eagerly: a rope node costs more than the copy,
+// and one that fits an inline block costs one allocation rather than two.
 #define TS_ROPE_MIN 32
+static_assert(TS_ROPE_MIN <= TS_NUM_BUF,
+              "a flattened concatenation has to fit the block it is written into");
 
 // The convention every string helper follows: arguments are borrowed, the
 // returned string is owned by the caller, and anything kept past the call is
@@ -335,6 +381,48 @@ const char *ts_str_flatten(TsString *s) {
 // has to take one first. replaceAll on a string with no match and padStart on a
 // string already long enough both looked like they were returning the argument
 // untouched, and were in fact giving away a reference they did not have.
+// A rope node over two strings the caller has already taken a reference to.
+static TsString *tsi_rope(TsString *a, TsString *b) {
+  TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+  s->rc = 1;
+  s->kind = TS_STR_ROPE;
+  s->len = a->len + b->len;
+  s->data = NULL;
+  s->left = a;
+  s->right = b;
+  s->u16len = a->u16len + b->u16len;
+  return s;
+}
+
+// The bytes of `n` pieces, in order, as one flat string.
+static TsString *tsi_str_flat_of(TsString **parts, int64_t n, int64_t total) {
+  char *buf;
+  TsString *s;
+  if (total < TS_ROPE_MIN) {
+    s = tsi_str_inline(&buf);
+  } else {
+    buf = tsi_bump_k((size_t)total + 1, TS_K_STR_DATA);
+    s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+    s->rc = 1;
+    s->kind = TS_STR_FLAT;
+    s->data = buf;
+    s->left = NULL;
+    s->right = NULL;
+  }
+  char *o = buf;
+  int64_t u16 = 0;
+  for (int64_t i = 0; i < n; i++) {
+    TsString *p = parts[i];
+    memcpy(o, ts_str_flatten(p), (size_t)p->len);
+    o += p->len;
+    u16 += p->u16len;
+  }
+  *o = 0;
+  s->len = total;
+  s->u16len = u16;
+  return s;
+}
+
 TsString *ts_str_concat(TsString *a, TsString *b) {
   int64_t n = a->len + b->len;
   if (n == a->len) {
@@ -345,23 +433,82 @@ TsString *ts_str_concat(TsString *a, TsString *b) {
     ts_str_dup(b);
     return b;
   }
+  // A short result is one block with its bytes inside it, and its UTF-16
+  // length is the sum of the two it came from. `tsi_str_alloc` would scan the
+  // bytes to work that out, which is a pass over a string whose answer both
+  // operands are already carrying.
   if (n < TS_ROPE_MIN) {
-    char *buf = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
+    char *buf;
+    TsString *s = tsi_str_inline(&buf);
     memcpy(buf, ts_str_flatten(a), (size_t)a->len);
     memcpy(buf + a->len, ts_str_flatten(b), (size_t)b->len);
     buf[n] = 0;
-    return tsi_str_alloc(buf, n);
+    s->len = n;
+    s->u16len = a->u16len + b->u16len;
+    return s;
   }
-  TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
-  s->rc = 1;
-  s->len = n;
-  s->data = NULL;
-  s->kind = TS_STR_ROPE;
-  s->left = a;
-  s->right = b;
   ts_str_dup(a);
   ts_str_dup(b);
-  s->u16len = a->u16len + b->u16len;
+  return tsi_rope(a, b);
+}
+
+// The pieces of one concatenation, in the order they were written.
+//
+// A template literal and an `a + b + c` chain are k pieces the compiler holds
+// at once, and folding them pairwise builds k-2 strings nobody asked for: each
+// allocates, is copied out of again and is dropped, and each rescans for a
+// UTF-16 length its operands were already carrying. Summing the lengths first
+// makes a short result one block and one pass.
+//
+// The rope is what stops `s = s + x` in a loop being quadratic and it survives
+// this. Pieces are gathered into runs small enough to be worth copying, and a
+// piece too big for a run is joined on as a node exactly as the pairwise form
+// would have joined it, so `acc = acc + w + ","` still costs a node and six
+// bytes rather than a copy of the accumulator.
+#define TS_CONCAT_CHUNK 256
+
+TsString *ts_str_concat_n(TsString **parts, int64_t n) {
+  int64_t total = 0;
+  for (int64_t i = 0; i < n; i++) total += parts[i]->len;
+  if (total < TS_ROPE_MIN) return tsi_str_flat_of(parts, n, total);
+
+  TsString *acc = NULL;
+  int64_t i = 0;
+  while (i < n) {
+    TsString *piece = parts[i];
+    // An empty piece contributes nothing and would otherwise cost a node.
+    if (piece->len == 0) {
+      i++;
+      continue;
+    }
+    // Three pieces that fit one chunk between them are worth one copy: it
+    // trades two nodes for one block. Two are not, because a node costs about
+    // what a block does and the copy is then all that changes hands.
+    // `acc = acc + w + ","` is the shape that decides this, and coalescing its
+    // tail measured 50% slower than joining the pair as nodes.
+    if (n - i >= 3 && piece->len <= TS_CONCAT_CHUNK) {
+      int64_t run = piece->len, j = i + 1;
+      while (j < n && run + parts[j]->len <= TS_CONCAT_CHUNK) {
+        run += parts[j]->len;
+        j++;
+      }
+      if (j >= i + 3) {
+        TsString *chunk = tsi_str_flat_of(parts + i, j - i, run);
+        acc = acc ? tsi_rope(acc, chunk) : chunk;
+        i = j;
+        continue;
+      }
+    }
+    ts_str_dup(piece);
+    acc = acc ? tsi_rope(acc, piece) : piece;
+    i++;
+  }
+  if (acc) return acc;
+  char *buf;
+  TsString *s = tsi_str_inline(&buf);
+  *buf = 0;
+  s->len = 0;
+  s->u16len = 0;
   return s;
 }
 
@@ -605,37 +752,51 @@ int64_t tsi_num_to_buf(double x, char *out) {
   return o - out;
 }
 
+// The digits go straight into the block the string is in. Formatting into a
+// buffer and copying out of it was a call to `memmove` per number, which on a
+// twenty-byte copy costs more than the digits it moves.
+//
+// Every byte of a number's spelling is ASCII, so the UTF-16 length is the byte
+// length. `tsi_str_alloc` would scan the bytes to find that out, which is a
+// pass over the string with a known answer.
 TsString *ts_num_to_str(double x) {
-  char out[40];
-  int64_t len = tsi_num_to_buf(x, out);
-  char *b = memcpy(tsi_bump_k((size_t)len + 1, TS_K_STR_DATA), out, (size_t)len + 1);
-  // Every byte of a number's spelling is ASCII, so the UTF-16 length is the
-  // byte length. `tsi_str_alloc` would scan the bytes to find that out, which
-  // is a pass over the string with a known answer.
-  TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
-  s->rc = 1;
-  s->kind = TS_STR_FLAT;
-  s->len = len;
-  s->data = b;
-  s->left = NULL;
-  s->right = NULL;
-  s->u16len = len;
+  char *b;
+  TsString *s = tsi_str_inline(&b);
+  s->len = tsi_num_to_buf(x, b);
+  s->u16len = s->len;
   return s;
 }
 
-// Integers skip the shortest-round-trip search entirely.
+// Integers skip the shortest-round-trip search entirely, and `snprintf` with
+// it: a `%lld` through the C formatter is about forty nanoseconds of locale
+// lookup, output-buffer machinery and a digit at a time, where the table below
+// is a handful of multiplies. This is `String(n)` for every integer a program
+// prints, not a JSON path.
 TsString *ts_int_to_str(int64_t v) {
-  char buf[24];
-  int n = snprintf(buf, sizeof buf, "%lld", (long long)v);
-  return tsi_str_alloc(
-      memcpy(tsi_bump_k((size_t)n + 1, TS_K_STR_DATA), buf, (size_t)n + 1), n);
+  char *b;
+  TsString *s = tsi_str_inline(&b);
+  char *o = b;
+  // Negating the most negative int64 is undefined; complementing it is not,
+  // and on two's complement it is the same magnitude.
+  uint64_t mag = (uint64_t)v;
+  if (v < 0) {
+    *o++ = '-';
+    mag = ~mag + 1;
+  }
+  o += decimal_digits(mag, o);
+  *o = 0;
+  s->len = o - b;
+  s->u16len = s->len;
+  return s;
 }
 
 TsString *ts_bool_to_str(int32_t b) {
-  const char *s = b ? "true" : "false";
-  int64_t n = (int64_t)strlen(s);
-  return tsi_str_alloc(
-      memcpy(tsi_bump_k((size_t)n + 1, TS_K_STR_DATA), s, (size_t)n + 1), n);
+  char *out;
+  TsString *s = tsi_str_inline(&out);
+  memcpy(out, b ? "true" : "false", b ? 5u : 6u);
+  s->len = b ? 4 : 5;
+  s->u16len = s->len;
+  return s;
 }
 
 // ------------------------------------------------------- string methods
@@ -743,11 +904,21 @@ double ts_str_index_of(TsString *s, TsString *n, double from) {
   return at < 0 ? -1 : (double)u16_at(s, at);
 }
 
+// Anchored on the needle's first byte, the way `tsi_find_sub` anchors going
+// forwards. What was here called `memcmp` at every position, so searching a
+// hundred-byte header for a one-byte needle was a hundred calls into the C
+// library to compare one byte each; it was 19% of the string benchmark.
 double ts_str_last_index_of(TsString *s, TsString *n) {
   const char *h = ts_str_flatten(s);
   const char *nd = ts_str_flatten(n);
-  for (int64_t i = s->len - n->len; i >= 0; i--)
-    if (memcmp(h + i, nd, (size_t)n->len) == 0) return (double)u16_at(s, i);
+  if (n->len == 0) return (double)s->u16len;
+  if (n->len > s->len) return -1;
+  char first = nd[0];
+  for (int64_t i = s->len - n->len; i >= 0; i--) {
+    if (h[i] != first) continue;
+    if (n->len == 1 || memcmp(h + i + 1, nd + 1, (size_t)n->len - 1) == 0)
+      return (double)u16_at(s, i);
+  }
   return -1;
 }
 
@@ -842,6 +1013,28 @@ static const uint32_t *special_upper_of(uint32_t cp) {
   return NULL;
 }
 
+// Case in ASCII is one bit, and which bytes own it is arithmetic: a byte is a
+// letter of the wrong case when it is at or above the low end of the range and
+// below the high end, and both comparisons are a carry out of bit seven. So a
+// word of eight goes over at once with no table and no branch.
+//
+// The C library's `toupper` is what was here, and on a string that is already
+// known to be ASCII it is a call through the dynamic linker into locale tables
+// per byte. It was 29% of the string benchmark.
+#define TS_SWAR_ONES 0x0101010101010101ULL
+#define TS_SWAR_HIGH 0x8080808080808080ULL
+
+static inline uint64_t swar_case(uint64_t w, int up) {
+  // `lo` is 0x80 minus the first character of the range, `hi` 0x80 minus one
+  // past its last, so the two additions put bit seven of a lane at one exactly
+  // when the byte is inside.
+  uint64_t lo = (up ? 0x1FULL : 0x3FULL) * TS_SWAR_ONES;   // 0x80 - 'a' / 'A'
+  uint64_t hi = (up ? 0x05ULL : 0x25ULL) * TS_SWAR_ONES;   // 0x80 - 'z' - 1
+  uint64_t in = (w + lo) & ~(w + hi) & TS_SWAR_HIGH;
+  // Bit seven down to bit five is the 0x20 that separates the two cases.
+  return up ? w - (in >> 2) : w + (in >> 2);
+}
+
 /// Case mapping goes through the C library's wide-character tables, so
 /// accented Latin, Greek and Cyrillic map the way JavaScript maps them rather
 /// than being left alone by a byte-wise `toupper`.
@@ -849,12 +1042,20 @@ static TsString *map_case(TsString *s, int up) {
   const char *d = ts_str_flatten(s);
   if (s->u16len == s->len) {  // ASCII fast path
     char *buf = bump((size_t)s->len + 1);
-    for (int64_t i = 0; i < s->len; i++) {
+    int64_t i = 0;
+    for (; s->len - i >= 8; i += 8) {
+      uint64_t w;
+      memcpy(&w, d + i, 8);
+      w = swar_case(w, up);
+      memcpy(buf + i, &w, 8);
+    }
+    for (; i < s->len; i++) {
       unsigned char c = (unsigned char)d[i];
-      buf[i] = (char)(up ? toupper(c) : tolower(c));
+      unsigned char lo = up ? 'a' : 'A', hi = up ? 'z' : 'Z';
+      buf[i] = (char)(c >= lo && c <= hi ? (up ? c - 32 : c + 32) : c);
     }
     buf[s->len] = 0;
-    return tsi_str_alloc(buf, s->len);
+    return tsi_str_known(buf, s->len, s->len);
   }
   char *buf = bump((size_t)s->len * 4 + 8);
   int64_t n = 0;
@@ -902,7 +1103,7 @@ TsString *ts_str_repeat(TsString *s, double n) {
   const char *d = ts_str_flatten(s);
   for (int64_t i = 0; i < k; i++) memcpy(buf + i * s->len, d, (size_t)s->len);
   buf[total] = 0;
-  return tsi_str_alloc(buf, total);
+  return tsi_str_known(buf, total, s->u16len * k);
 }
 
 /// Pads to a target measured in UTF-16 code units, repeating whole code
@@ -954,12 +1155,25 @@ TsString *ts_str_replace(TsString *s, TsString *from, TsString *to, int32_t all)
     return s;
   }
 
+  // Where the matches are, found once. The count has to be known before the
+  // result can be sized, and searching again to copy meant every occurrence
+  // was located twice. Past what the frame holds the positions spill to the
+  // allocator rather than the search running a second time.
+  int64_t small[32];
+  int64_t *at = small;
+  int64_t cap = (int64_t)(sizeof small / sizeof small[0]);
   int64_t hits = 0;
   for (int64_t i = 0; i + from->len <= s->len;) {
-    int64_t at = tsi_find_sub(h, s->len, f, from->len, i);
-    if (at < 0) break;
-    hits++;
-    i = at + from->len;
+    int64_t k = tsi_find_sub(h, s->len, f, from->len, i);
+    if (k < 0) break;
+    if (hits == cap) {
+      int64_t *grown = bump((size_t)cap * 2 * sizeof(int64_t));
+      memcpy(grown, at, (size_t)cap * sizeof(int64_t));
+      at = grown;
+      cap *= 2;
+    }
+    at[hits++] = k;
+    i = k + from->len;
     if (!all) break;
   }
   if (hits == 0) {
@@ -969,23 +1183,19 @@ TsString *ts_str_replace(TsString *s, TsString *from, TsString *to, int32_t all)
 
   int64_t total = s->len + hits * (to->len - from->len);
   char *buf = bump((size_t)total + 1);
-  int64_t n = 0, i = 0, left = hits;
-  while (i < s->len) {
-    int64_t at = left > 0 ? tsi_find_sub(h, s->len, f, from->len, i) : -1;
-    if (at < 0) {
-      memcpy(buf + n, h + i, (size_t)(s->len - i));
-      n += s->len - i;
-      break;
-    }
-    memcpy(buf + n, h + i, (size_t)(at - i));
-    n += at - i;
+  int64_t n = 0, i = 0;
+  for (int64_t k = 0; k < hits; k++) {
+    memcpy(buf + n, h + i, (size_t)(at[k] - i));
+    n += at[k] - i;
     memcpy(buf + n, t, (size_t)to->len);
     n += to->len;
-    i = at + from->len;
-    left--;
+    i = at[k] + from->len;
   }
+  memcpy(buf + n, h + i, (size_t)(s->len - i));
+  n += s->len - i;
   buf[n] = 0;
-  return tsi_str_alloc(buf, n);
+  // What went in less what came out, so the result needs no scan of its own.
+  return tsi_str_known(buf, n, s->u16len + hits * (to->u16len - from->u16len));
 }
 
 /// The UTF-16 code unit at `i`, including the surrogate halves of an

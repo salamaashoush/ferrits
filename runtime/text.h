@@ -5,6 +5,9 @@
 #include "rt.h"
 
 TsString *tsi_str_alloc(char *data, int64_t len);
+// The same, where the caller has already worked out the UTF-16 length; the
+// scan `tsi_str_alloc` does is a pass whose answer is usually arithmetic.
+TsString *tsi_str_known(char *data, int64_t len, int64_t u16len);
 // A string over a buffer that came from `malloc`, with the UTF-16 length
 // already counted. Both halves matter to a file read: the buffer is what a
 // pool thread filled, and the count is what it did while the bytes were still
@@ -13,6 +16,10 @@ TsString *tsi_str_own(char *data, int64_t len, int64_t u16len);
 TsString *tsi_str_sub(TsString *s, int64_t from, int64_t to);
 TsString *ts_str_new_lit(const char *lit);
 TsString *ts_str_concat(TsString *a, TsString *b);
+// The same, for the k pieces of a template literal or an `a + b + c` chain,
+// which the compiler has in hand at once and folding pairwise turns into k-2
+// strings nobody asked for.
+TsString *ts_str_concat_n(TsString **parts, int64_t n);
 TsString *ts_num_to_str(double x);
 // The same, into a caller's buffer and without allocating. 32 bytes is enough
 // for every double; `JSON.stringify` writes straight into the document it is

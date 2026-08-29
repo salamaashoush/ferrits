@@ -142,11 +142,29 @@ static inline void *ts_owned(const char *p) {
 // then adopts. Without it a file read has to copy its bytes a second time on
 // the loop thread, because that is the only thread the bump allocator is safe
 // on. Everything else treats it exactly as `FLAT`; only the release differs.
-enum { TS_STR_FLAT = 0, TS_STR_VIEW = 1, TS_STR_ROPE = 2, TS_STR_OWNED = 3 };
+//
+// `INLINE` is a flat string whose bytes sit in the same block as the header,
+// which is what a number's spelling gets: two allocations per string is two
+// free-list pops and two pushes at the drop, and that costs more than the
+// digits do. The block is one fixed size so the drop can return it without
+// knowing how many of the bytes were used, and so the formatter can write
+// straight into it rather than into a buffer it then copies out of.
+enum {
+  TS_STR_FLAT = 0,
+  TS_STR_VIEW = 1,
+  TS_STR_ROPE = 2,
+  TS_STR_OWNED = 3,
+  TS_STR_INLINE = 4
+};
+
+// Enough for the longest thing `tsi_num_to_buf` writes, which is a number just
+// under one in millionths: `0.` and six zeros and seventeen digits, with a
+// sign and a terminator.
+#define TS_NUM_BUF 32
 
 typedef struct TsString {
   int32_t rc;
-  int32_t kind;  // TS_STR_FLAT, TS_STR_VIEW, TS_STR_ROPE or TS_STR_OWNED
+  int32_t kind;  // one of TS_STR_FLAT .. TS_STR_INLINE
   int64_t len;  // bytes
   const char *data;
   struct TsString *left;   // ROPE: left child.  VIEW: the string owning `data`.
