@@ -171,36 +171,80 @@ void *ts_array_push_slot(TsArray *a) {
 // element type: 0 = double, 1 = string, 2 = pointer, 3 = bool, 4 = i64.
 enum { K_F64 = 0, K_STR = 1, K_PTR = 2, K_BOOL = 3, K_I64 = 4 };
 
-static TsString *elem_to_str(const char *p, int32_t kind) {
-  switch (kind) {
-    case K_F64: {
-      double v;
-      memcpy(&v, p, sizeof v);
-      return ts_num_to_str(v);
-    }
-    case K_STR: return ts_load_ptr(p);
-    case K_BOOL: return ts_bool_to_str(*(const int8_t *)p);
-    case K_I64: {
-      int64_t v;
-      memcpy(&v, p, sizeof v);
-      return ts_int_to_str(v);
-    }
-    default: return ts_str_new_lit("[object]");
-  }
-}
+// One allocation for the whole result.
+//
+// This was two concatenations an element, so joining twenty thousand words
+// built forty thousand rope nodes and threw away an intermediate string per
+// element before flattening the lot. None of that is needed: for strings the
+// length is a sum of what is already there, and for everything else each
+// element's spelling is ASCII and fits `TS_NUM_BUF`, so the bound is
+// arithmetic and the buffer keeps whatever it does not use.
 TsString *ts_array_join(TsArray *a, TsString *sep, int32_t kind) {
   if (a->len == 0) return ts_str_new_lit("");
-  TsString *acc = elem_to_str(a->data, kind);
-  if (kind == K_STR) ts_str_dup(acc);
-  for (int64_t i = 1; i < a->len; i++) {
-    TsString *joined = ts_str_concat(acc, sep);
-    ts_str_drop(acc);
-    TsString *e = elem_to_str(a->data + i * a->elem_size, kind);
-    acc = ts_str_concat(joined, e);
-    ts_str_drop(joined);
-    if (kind != K_STR) ts_str_drop(e);
+  const char *sd = ts_str_flatten(sep);
+  int64_t gaps = a->len - 1;
+
+  if (kind == K_STR) {
+    int64_t total = gaps * sep->len, u16 = gaps * sep->u16len;
+    for (int64_t i = 0; i < a->len; i++) {
+      const TsString *e = ts_load_ptr(a->data + i * a->elem_size);
+      total += e->len;
+      u16 += e->u16len;
+    }
+    char *buf = tsi_bump_k((size_t)total + 1, TS_K_STR_DATA);
+    char *o = buf;
+    for (int64_t i = 0; i < a->len; i++) {
+      if (i) o = tsi_copy_small(o, sd, (size_t)sep->len);
+      TsString *e = ts_load_ptr(a->data + i * a->elem_size);
+      o = tsi_copy_small(o, ts_str_flatten(e), (size_t)e->len);
+    }
+    *o = 0;
+    return tsi_str_known(buf, total, u16);
   }
-  return acc;
+
+  // `false` is the longest of the fixed spellings and `[object]` is eight, so
+  // `TS_NUM_BUF` bounds every one of them.
+  if (a->len > (INT64_MAX - 1) / (TS_NUM_BUF + sep->len + 1)) {
+    trap("joined string is too long");
+  }
+  char *data;
+  TsString *s = tsi_str_grow(a->len * (TS_NUM_BUF + sep->len) + 1, &data);
+  char *o = data;
+  for (int64_t i = 0; i < a->len; i++) {
+    if (i) o = tsi_copy_small(o, sd, (size_t)sep->len);
+    const char *p = a->data + i * a->elem_size;
+    switch (kind) {
+      case K_F64: {
+        double v;
+        memcpy(&v, p, sizeof v);
+        o += tsi_num_to_buf(v, o);
+        break;
+      }
+      case K_I64: {
+        int64_t v;
+        memcpy(&v, p, sizeof v);
+        o += tsi_int_to_buf(v, o);
+        break;
+      }
+      case K_BOOL: {
+        const char *t = *(const int8_t *)p ? "true" : "false";
+        size_t n = *(const int8_t *)p ? 4u : 5u;
+        memcpy(o, t, n);
+        o += n;
+        break;
+      }
+      default:
+        memcpy(o, "[object]", 8);
+        o += 8;
+        break;
+    }
+  }
+  *o = 0;
+  // Every spelling written above is ASCII, so the only place the two lengths
+  // can differ is a separator that is not.
+  s->len = o - data;
+  s->u16len = s->len - gaps * (sep->len - sep->u16len);
+  return s;
 }
 
 TsArray *ts_array_slice(TsArray *a, double from, double to, int32_t has_to) {

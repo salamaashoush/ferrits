@@ -495,6 +495,28 @@ TsString *ts_str_concat(TsString *a, TsString *b) {
 // what then rules out a view or a rope holding the same bytes.
 #define TS_BUILD_MIN 64
 
+#define TS_BUILD_MIN 64
+
+// A string with room past its length, for a caller that knows an upper bound
+// but not yet the answer. The capacity goes in the eight bytes in front of the
+// buffer, which is what `ts_str_drop` reads to give the block back, so nothing
+// else has to grow a field to carry it.
+TsString *tsi_str_grow(int64_t cap, char **bytes) {
+  if (cap < TS_BUILD_MIN) cap = TS_BUILD_MIN;
+  char *base = tsi_bump_k((size_t)cap + 8, TS_K_STR_DATA);
+  memcpy(base, &cap, sizeof cap);
+  *bytes = base + 8;
+  TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+  s->rc = 1;
+  s->kind = TS_STR_BUILD;
+  s->len = 0;
+  s->data = *bytes;
+  s->left = NULL;
+  s->right = NULL;
+  s->u16len = 0;
+  return s;
+}
+
 TsString *ts_str_append_n(TsString **parts, int64_t n) {
   TsString *acc = parts[0];
   int64_t add = 0, add_u16 = 0;
@@ -528,11 +550,8 @@ TsString *ts_str_append_n(TsString **parts, int64_t n) {
   // needed, so the copy this pays for is one the next appends do not.
   int64_t want = acc->len + add + 1;
   if (want > INT64_MAX / 2) trap("string is too long");
-  int64_t cap = want * 2;
-  if (cap < TS_BUILD_MIN) cap = TS_BUILD_MIN;
-  char *base = tsi_bump_k((size_t)cap + 8, TS_K_STR_DATA);
-  memcpy(base, &cap, sizeof cap);
-  char *data = base + 8;
+  char *data;
+  TsString *s = tsi_str_grow(want * 2, &data);
   char *o = data;
   memcpy(o, ts_str_flatten(acc), (size_t)acc->len);
   o += acc->len;
@@ -540,13 +559,7 @@ TsString *ts_str_append_n(TsString **parts, int64_t n) {
     o = tsi_copy_small(o, ts_str_flatten(parts[i]), (size_t)parts[i]->len);
   }
   *o = 0;
-  TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
-  s->rc = 1;
-  s->kind = TS_STR_BUILD;
   s->len = acc->len + add;
-  s->data = data;
-  s->left = NULL;
-  s->right = NULL;
   s->u16len = acc->u16len + add_u16;
   return s;
 }
@@ -871,10 +884,8 @@ TsString *ts_num_to_str(double x) {
 // lookup, output-buffer machinery and a digit at a time, where the table below
 // is a handful of multiplies. This is `String(n)` for every integer a program
 // prints, not a JSON path.
-TsString *ts_int_to_str(int64_t v) {
-  char *b;
-  TsString *s = tsi_str_inline(&b);
-  char *o = b;
+int64_t tsi_int_to_buf(int64_t v, char *out) {
+  char *o = out;
   // Negating the most negative int64 is undefined; complementing it is not,
   // and on two's complement it is the same magnitude.
   uint64_t mag = (uint64_t)v;
@@ -884,7 +895,13 @@ TsString *ts_int_to_str(int64_t v) {
   }
   o += decimal_digits(mag, o);
   *o = 0;
-  s->len = o - b;
+  return o - out;
+}
+
+TsString *ts_int_to_str(int64_t v) {
+  char *b;
+  TsString *s = tsi_str_inline(&b);
+  s->len = tsi_int_to_buf(v, b);
   s->u16len = s->len;
   return s;
 }
@@ -1465,9 +1482,3 @@ TsString *ts_str_new_lit(const char *lit) {
   memcpy(b, lit, (size_t)n + 1);
   return tsi_str_alloc(b, n);
 }
-
-/// `elem_to_str` hands back the array's own element for a string array and a
-/// freshly built one for every other kind, so which of the two the fold owns
-/// depends on `kind`. Both have to end up owned here, because the fold drops
-/// each intermediate it produces: without that the whole left spine of the
-

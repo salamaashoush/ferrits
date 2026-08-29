@@ -24,6 +24,11 @@ TsString *ts_str_concat_n(TsString **parts, int64_t n);
 // bytes can be appended to rather than copied past. The compiler is what
 // establishes that; see the note in `text.c`.
 TsString *ts_str_append_n(TsString **parts, int64_t n);
+// A string with room past its length, for a caller with an upper bound rather
+// than an answer. It fills `bytes`, then sets `len` and `u16len` itself.
+TsString *tsi_str_grow(int64_t cap, char **bytes);
+// The decimal of an integer, into a caller's buffer. 24 bytes is enough.
+int64_t tsi_int_to_buf(int64_t v, char *out);
 TsString *ts_num_to_str(double x);
 // The same, into a caller's buffer and without allocating. 32 bytes is enough
 // for every double; `JSON.stringify` writes straight into the document it is
