@@ -1,0 +1,402 @@
+// `URL` and `URLSearchParams`.
+//
+// Everything that parses is `ada`, reached through its C header. What this
+// file is, is the two counted objects, the copies out of ada's storage that a
+// program can keep, and the one link between them that the standard makes
+// observable.
+//
+// **Every string ada hands back points into the URL it came from and is
+// invalidated by the next mutation.** So a getter copies. That is not a cost
+// worth avoiding: a borrowed component would be a use-after-free the first
+// time a program read `u.pathname`, set `u.host`, and then printed what it
+// read.
+#include "url.h"
+
+#include "collections.h"
+#include "except.h"
+#include "rt.h"
+#include "text.h"
+
+#include "ada_c.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+struct TsUrl {
+  int32_t rc;
+  int32_t kind;
+  ada_url u;
+  // Borrowed. The params holds a reference to this URL and clears this on its
+  // way out, so two reads of `searchParams` are one object and the pointer
+  // cannot outlive what it points at.
+  TsParams *params;
+};
+
+struct TsParams {
+  int32_t rc;
+  int32_t kind;
+  ada_url_search_params p;
+  // A reference, or NULL for a free-standing `new URLSearchParams`. Mutating
+  // the params rewrites the URL's query, which is why this direction is the
+  // counted one.
+  TsUrl *url;
+};
+
+// A copy of what ada handed back. The bytes are ASCII for every URL component,
+// because that is what the serialisation is; a search parameter is
+// percent-decoded and can be anything, so it goes past the validator the same
+// way a request body does.
+static TsString *str_of(const char *p, size_t n) {
+  if (!p || n == 0) return ts_str_new_lit("");
+  if (tsi_utf8_measure(p, n) >= 0) {
+    char *b = tsi_bump_k(n + 1, TS_K_STR_DATA);
+    memcpy(b, p, n);
+    b[n] = '\0';
+    return tsi_str_alloc(b, (int64_t)n);
+  }
+  size_t fixed_n = 0;
+  int64_t u16 = 0;
+  char *fixed = tsi_utf8_repair(p, n, &fixed_n, &u16);
+  if (!fixed) return ts_str_new_lit("");
+  return tsi_str_own(fixed, (int64_t)fixed_n, u16);
+}
+
+static TsString *str_of_ada(ada_string s) { return str_of(s.data, s.length); }
+
+static TsString *str_of_owned(ada_owned_string s) {
+  TsString *out = str_of(s.data, s.length);
+  ada_free_owned_string(s);
+  return out;
+}
+
+// ------------------------------------------------------------------ the URL
+
+void ts_url_dup(void *v) {
+  TsUrl *u = v;
+  if (!u || u->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (u->rc < 0) rc_fail("dup of a URL whose count is already negative", u);
+  if (u->kind != TS_OBJ_URL)
+    rc_fail("dup of a URL with a corrupt kind, probably already freed", u);
+#endif
+  u->rc++;
+}
+
+void ts_url_drop(void *v) {
+  TsUrl *u = v;
+  if (!u || u->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (u->rc < 0) rc_fail("drop of a URL whose count is already negative", u);
+  if (u->kind != TS_OBJ_URL)
+    rc_fail("drop of a URL with a corrupt kind, probably already freed", u);
+#endif
+  if (--u->rc > 0) return;
+  // A live params holds a reference to this, so reaching here means there is
+  // none: the borrowed pointer cannot be stale.
+  if (u->u) ada_free(u->u);
+  ts_free(u, (int64_t)sizeof(TsUrl));
+}
+
+TS_ELEM_OPS(ts_elem_url, void, ts_url_dup, ts_url_drop);
+
+static TsUrl *url_wrap(ada_url raw) {
+  TsUrl *u = ts_alloc((int64_t)sizeof(TsUrl));
+  memset(u, 0, sizeof *u);
+  u->rc = 1;
+  u->kind = TS_OBJ_URL;
+  u->u = raw;
+  return u;
+}
+
+static ada_url url_parse(TsString *input, TsString *base) {
+  const char *in = input ? tsi_cstr(input) : "";
+  size_t in_n = input ? (size_t)input->len : 0;
+  if (!base) return ada_parse(in, in_n);
+  return ada_parse_with_base(in, in_n, tsi_cstr(base), (size_t)base->len);
+}
+
+// `new URL(input, base)`. The message is node's, which is node's because it is
+// ada's: a URL that will not parse is a `TypeError` reading `Invalid URL`.
+TsUrl *ts_url_new(TsString *input, TsString *base) {
+  ada_url raw = url_parse(input, base);
+  if (!ada_is_valid(raw)) {
+    ada_free(raw);
+    tsi_throw_message("Invalid URL");
+  }
+  return url_wrap(raw);
+}
+
+int32_t ts_url_can_parse(TsString *input, TsString *base) {
+  const char *in = input ? tsi_cstr(input) : "";
+  size_t in_n = input ? (size_t)input->len : 0;
+  if (!base) return ada_can_parse(in, in_n) ? 1 : 0;
+  return ada_can_parse_with_base(in, in_n, tsi_cstr(base), (size_t)base->len) ? 1 : 0;
+}
+
+// `URL.parse`, which answers `null` rather than throwing. The null is the
+// program's own singleton, because a null pointer already means `undefined`
+// and the two are distinguishable in the source.
+void *ts_url_parse(TsString *input, TsString *base) {
+  ada_url raw = url_parse(input, base);
+  if (!ada_is_valid(raw)) {
+    ada_free(raw);
+    return tsi_null;
+  }
+  return url_wrap(raw);
+}
+
+#define URL_GETTER(name, call)                    \
+  TsString *ts_url_##name(TsUrl *u) {             \
+    if (!u) return ts_str_new_lit("");            \
+    return str_of_ada(call(u->u));                \
+  }
+
+URL_GETTER(href, ada_get_href)
+URL_GETTER(protocol, ada_get_protocol)
+URL_GETTER(username, ada_get_username)
+URL_GETTER(password, ada_get_password)
+URL_GETTER(host, ada_get_host)
+URL_GETTER(hostname, ada_get_hostname)
+URL_GETTER(port, ada_get_port)
+URL_GETTER(pathname, ada_get_pathname)
+URL_GETTER(search, ada_get_search)
+URL_GETTER(hash, ada_get_hash)
+
+// The one that allocates rather than pointing into the URL, because an origin
+// is assembled rather than stored. A scheme with no origin serialises as the
+// string "null", which is the standard's opaque origin and is a string like
+// any other.
+TsString *ts_url_origin(TsUrl *u) {
+  if (!u) return ts_str_new_lit("");
+  return str_of_owned(ada_get_origin(u->u));
+}
+
+// A params taken off this URL is stale the moment the query changes, so the
+// setters that can change it reset what it holds. `href`, `search` and
+// `protocol` are the three: the first two obviously, and a protocol change can
+// re-serialise the query with a different special-scheme rule.
+static void url_resync(TsUrl *u) {
+  if (!u->params) return;
+  ada_string s = ada_get_search(u->u);
+  const char *at = s.data;
+  size_t n = s.length;
+  if (n && at[0] == '?') {
+    at++;
+    n--;
+  }
+  ada_search_params_reset(u->params->p, at, n);
+}
+
+#define URL_SETTER(name, call)                              \
+  void ts_url_set_##name(TsUrl *u, TsString *v) {           \
+    if (!u) return;                                         \
+    call(u->u, v ? tsi_cstr(v) : "", v ? (size_t)v->len : 0); \
+    url_resync(u);                                          \
+  }
+
+// Every one of these ignores a value the standard says cannot be set, which is
+// what both engines do: `u.protocol = "nope"` leaves the URL as it was rather
+// than throwing.
+URL_SETTER(href, (void)ada_set_href)
+URL_SETTER(protocol, (void)ada_set_protocol)
+URL_SETTER(username, (void)ada_set_username)
+URL_SETTER(password, (void)ada_set_password)
+URL_SETTER(host, (void)ada_set_host)
+URL_SETTER(hostname, (void)ada_set_hostname)
+URL_SETTER(port, (void)ada_set_port)
+URL_SETTER(pathname, (void)ada_set_pathname)
+URL_SETTER(search, ada_set_search)
+URL_SETTER(hash, ada_set_hash)
+
+// ------------------------------------------------------- the search params
+
+void ts_params_dup(void *v) {
+  TsParams *p = v;
+  if (!p || p->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (p->rc < 0) rc_fail("dup of a search params whose count is already negative", p);
+  if (p->kind != TS_OBJ_PARAMS)
+    rc_fail("dup of a search params with a corrupt kind, probably already freed", p);
+#endif
+  p->rc++;
+}
+
+void ts_params_drop(void *v) {
+  TsParams *p = v;
+  if (!p || p->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (p->rc < 0) rc_fail("drop of a search params whose count is already negative", p);
+  if (p->kind != TS_OBJ_PARAMS)
+    rc_fail("drop of a search params with a corrupt kind, probably already freed", p);
+#endif
+  if (--p->rc > 0) return;
+  if (p->p) ada_free_search_params(p->p);
+  if (p->url) {
+    // The URL's pointer back here is borrowed, so it is cleared before the
+    // reference that kept the URL alive is given up.
+    p->url->params = NULL;
+    ts_url_drop(p->url);
+  }
+  ts_free(p, (int64_t)sizeof(TsParams));
+}
+
+TS_ELEM_OPS(ts_elem_params, void, ts_params_dup, ts_params_drop);
+
+static TsParams *params_wrap(ada_url_search_params raw, TsUrl *owner) {
+  TsParams *p = ts_alloc((int64_t)sizeof(TsParams));
+  memset(p, 0, sizeof *p);
+  p->rc = 1;
+  p->kind = TS_OBJ_PARAMS;
+  p->p = raw;
+  p->url = owner;
+  return p;
+}
+
+// `new URLSearchParams(init)`, where the init is the query text with or
+// without its leading `?`. The record and the array-of-pairs forms are the
+// other two the standard has and neither is an argument the table can spell.
+TsParams *ts_params_new(TsString *init) {
+  const char *at = init ? tsi_cstr(init) : "";
+  size_t n = init ? (size_t)init->len : 0;
+  if (n && at[0] == '?') {
+    at++;
+    n--;
+  }
+  return params_wrap(ada_parse_search_params(at, n), NULL);
+}
+
+// `url.searchParams`, which is one object per URL for as long as anything
+// holds it. The standard makes that observable: `u.searchParams ===
+// u.searchParams` is true, and mutating what comes back rewrites the URL.
+TsParams *ts_url_search_params(TsUrl *u) {
+  if (!u) return ts_params_new(NULL);
+  if (u->params) {
+    ts_params_dup(u->params);
+    return u->params;
+  }
+  ada_string s = ada_get_search(u->u);
+  const char *at = s.data;
+  size_t n = s.length;
+  if (n && at[0] == '?') {
+    at++;
+    n--;
+  }
+  TsParams *p = params_wrap(ada_parse_search_params(at, n), u);
+  ts_url_dup(u);
+  u->params = p;
+  return p;
+}
+
+// What a mutation owes the URL it came from. An empty serialisation clears the
+// query rather than leaving a bare `?`, which is what both engines print.
+static void params_writeback(TsParams *p) {
+  if (!p->url) return;
+  ada_owned_string s = ada_search_params_to_string(p->p);
+  if (s.length == 0) ada_clear_search(p->url->u);
+  else ada_set_search(p->url->u, s.data, s.length);
+  ada_free_owned_string(s);
+}
+
+void ts_params_append(TsParams *p, TsString *k, TsString *v) {
+  if (!p) return;
+  ada_search_params_append(p->p, k ? tsi_cstr(k) : "", k ? (size_t)k->len : 0,
+                           v ? tsi_cstr(v) : "", v ? (size_t)v->len : 0);
+  params_writeback(p);
+}
+
+void ts_params_set(TsParams *p, TsString *k, TsString *v) {
+  if (!p) return;
+  ada_search_params_set(p->p, k ? tsi_cstr(k) : "", k ? (size_t)k->len : 0,
+                        v ? tsi_cstr(v) : "", v ? (size_t)v->len : 0);
+  params_writeback(p);
+}
+
+// The one-argument form removes every value under the name and the
+// two-argument form removes only the pairs that match both, which is the
+// revision of the standard node and bun both have.
+void ts_params_delete(TsParams *p, TsString *k, TsString *v, int32_t given) {
+  if (!p) return;
+  if (given > 1) {
+    ada_search_params_remove_value(p->p, k ? tsi_cstr(k) : "", k ? (size_t)k->len : 0,
+                                   v ? tsi_cstr(v) : "", v ? (size_t)v->len : 0);
+  } else {
+    ada_search_params_remove(p->p, k ? tsi_cstr(k) : "", k ? (size_t)k->len : 0);
+  }
+  params_writeback(p);
+}
+
+void *ts_params_get(TsParams *p, TsString *k) {
+  if (!p) return tsi_null;
+  if (!ada_search_params_has(p->p, k ? tsi_cstr(k) : "", k ? (size_t)k->len : 0)) {
+    return tsi_null;
+  }
+  return str_of_ada(
+      ada_search_params_get(p->p, k ? tsi_cstr(k) : "", k ? (size_t)k->len : 0));
+}
+
+TsArray *ts_params_get_all(TsParams *p, TsString *k) {
+  if (!p) return ts_array_new(8, 0, &ts_elem_str);
+  ada_strings all =
+      ada_search_params_get_all(p->p, k ? tsi_cstr(k) : "", k ? (size_t)k->len : 0);
+  size_t n = ada_strings_size(all);
+  TsArray *out = ts_array_new(8, (int64_t)n, &ts_elem_str);
+  for (size_t i = 0; i < n; i++) {
+    ts_store_ptr(out->data + i * 8, str_of_ada(ada_strings_get(all, i)));
+  }
+  ada_free_strings(all);
+  return out;
+}
+
+int32_t ts_params_has(TsParams *p, TsString *k, TsString *v, int32_t given) {
+  if (!p) return 0;
+  if (given > 1) {
+    return ada_search_params_has_value(p->p, k ? tsi_cstr(k) : "", k ? (size_t)k->len : 0,
+                                       v ? tsi_cstr(v) : "", v ? (size_t)v->len : 0)
+               ? 1
+               : 0;
+  }
+  return ada_search_params_has(p->p, k ? tsi_cstr(k) : "", k ? (size_t)k->len : 0) ? 1 : 0;
+}
+
+void ts_params_sort(TsParams *p) {
+  if (!p) return;
+  ada_search_params_sort(p->p);
+  params_writeback(p);
+}
+
+double ts_params_size(TsParams *p) {
+  return p ? (double)ada_search_params_size(p->p) : 0;
+}
+
+TsString *ts_params_to_string(TsParams *p) {
+  if (!p) return ts_str_new_lit("");
+  return str_of_owned(ada_search_params_to_string(p->p));
+}
+
+// The two halves, as dense snapshots. A tuple is a layout the compiler lays
+// out and this knows nothing about, so `for (const [k, v] of params)` and
+// `entries()` are the two arrays zipped where the layout is known, which is
+// the same answer `map.entries()` already gets.
+TsArray *ts_params_keys(TsParams *p) {
+  if (!p) return ts_array_new(8, 0, &ts_elem_str);
+  ada_url_search_params_keys_iter it = ada_search_params_get_keys(p->p);
+  size_t n = ada_search_params_size(p->p);
+  TsArray *out = ts_array_new(8, (int64_t)n, &ts_elem_str);
+  for (size_t i = 0; i < n && ada_search_params_keys_iter_has_next(it); i++) {
+    ts_store_ptr(out->data + i * 8, str_of_ada(ada_search_params_keys_iter_next(it)));
+  }
+  ada_free_search_params_keys_iter(it);
+  return out;
+}
+
+TsArray *ts_params_values(TsParams *p) {
+  if (!p) return ts_array_new(8, 0, &ts_elem_str);
+  ada_url_search_params_values_iter it = ada_search_params_get_values(p->p);
+  size_t n = ada_search_params_size(p->p);
+  TsArray *out = ts_array_new(8, (int64_t)n, &ts_elem_str);
+  for (size_t i = 0; i < n && ada_search_params_values_iter_has_next(it); i++) {
+    ts_store_ptr(out->data + i * 8, str_of_ada(ada_search_params_values_iter_next(it)));
+  }
+  ada_free_search_params_values_iter(it);
+  return out;
+}

@@ -59,6 +59,8 @@ enum {
   TS_OBJ_WRITABLE = 0x55,
   TS_OBJ_WRITER = 0x56,
   TS_OBJ_TRANSFORM = 0x58,
+  TS_OBJ_URL = 0x59,
+  TS_OBJ_PARAMS = 0x5A,
   TS_OBJ_PLAIN = 0x4F,
 };
 
