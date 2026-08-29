@@ -1507,9 +1507,12 @@ JSON.stringify, 27 KB doc      307 ms   39 ms   37 ms  39 ms
 String(n) in a concat loop     200 ms   24 ms   10 ms  12 ms
 ```
 
-The second row is still two and a half times node and the reason is not the
-digits: it is the string a concatenation allocates and the rope it builds,
-which is a different problem in a different file.
+The second row is still two and a half times node, and the guess written here
+about why was wrong. It said the allocation and the rope. The profile said
+`snprintf`: `ts_int_to_str` was still `"%lld"` through the C formatter,
+because only the double path had been looked at, and it was 43% of that
+benchmark on its own. The two guesses in this paragraph cost a session each;
+the rule that produced the four fixes above is the one that holds.
 
 **Key order is observable and the layout does not hold it.** Two literals
 spelling the same fields in different orders share one set of offsets, which is
@@ -1554,6 +1557,82 @@ its own forwards to its base, and the condition for that was whether the base
 took parameters. A base whose only constructor is its field initialisers has
 one and takes none, so `class Kid extends Base {}` skipped the base entirely.
 `examples/conformance/json.ts` prints both, which is what would have caught it.
+
+### What the strings underneath cost, and the two benchmarks that found it
+
+`json.ts` and `numstr.ts` covered documents and digits. Nothing covered the
+string methods a handler calls between them, so `strbuild.ts` and `strops.ts`
+were written first and both were slower than node the first time they ran.
+Every number below is what a profile said, and in four places it contradicted
+what the code's own comment claimed.
+
+**Nothing here wanted a library.** The question was asked, because a vendored
+parser is what Stage 5 and the URL work each came down to. The answer from the
+profile was that the three biggest costs were all this project's own code
+being naive: `toUpperCase` called the C library's locale-aware `tolower` per
+byte through the dynamic linker, on a string it had already proved was ASCII,
+for 29% of `strops`. `lastIndexOf` called `memcmp` at every position rather
+than anchoring the way `tsi_find_sub` already does, for 19%. And `ts_int_to_str`
+was the `snprintf` above. SIMD UTF-8 would have bought nothing: `u16_len_of` is
+already a SWAR scan running at memory bandwidth, and the strings a server
+handles are ASCII, where it never decodes at all.
+
+Six things, each measured:
+
+- **A short string and its bytes are one allocation.** Two was two free-list
+  pops and two pushes for a number's spelling, which is more than the digits
+  cost. `TS_STR_INLINE` is a block of one fixed size, so the release needs no
+  length and the formatter writes straight into it.
+- **A concatenation goes over in one call.** A template literal was a fold of
+  binary concatenations, so `${w}=${i};` built three strings where one was
+  asked for, and each rescanned for a UTF-16 length both its operands already
+  carried. `ConcatN` carries the chain to a stack array. The rope survives it,
+  because a run of three short pieces is worth one copy and a run of two is
+  not: coalescing the pair measured 50% slower.
+- **`acc = acc + x` appends.** Two rope nodes and ninety-six bytes for the six
+  characters a step adds meant a 120 KB line cost nearly four megabytes of
+  nodes. Twenty thousand appends is now thirty-four allocations and a peak of
+  221 KB. The runtime cannot tell that from a count of one, because
+  `const b = acc; acc = acc + "x"` has one too, so the compiler says: `AppendN`
+  is emitted only where the target of the assignment is the first operand.
+- **`join` is one allocation.** It was two concatenations an element, so
+  twenty thousand words built forty thousand nodes and threw away an
+  intermediate per element. The length is a sum for strings and arithmetic for
+  everything else, because every other spelling fits `TS_NUM_BUF`.
+- **The compact form's separators are compile-time.** Whether a property owes
+  a comma is which field it is in the layout, and that is what the emitter is
+  walking, so `,"name":` goes over as one literal and the writer decides
+  nothing. The indented form still has to work the depth out per value, so the
+  call site picks between two strategies, and the first optional field ends the
+  static one because whether the next is the first then depends on the run.
+- **A short copy is not a call.** `memcpy` of a length the compiler cannot see
+  is a call into the C library that costs more than the four bytes of a
+  property name: a fifth of the JSON benchmark and a quarter of the
+  concatenation one. `tsi_copy_small` is two overlapping loads and stores.
+
+Medians on this machine, `RUNS=7 ./benchmarks/micro/run.sh`:
+
+```
+                          before   after    node    bun
+json     (27 KB doc)        39 ms   25 ms   37 ms  40 ms
+numstr   (600k numbers)     24 ms    5 ms   10 ms  12 ms
+strbuild (concat, template, join)
+                            73 ms   33 ms   40 ms  34 ms
+strops   (15 methods)       53 ms   27 ms   41 ms  31 ms
+```
+
+**Where it did not reach twice node, and why.** `numstr` did, at two times
+node and two and a half times bun. The others are one and a half. What is left
+in all three is the same thing: a short-lived string is an allocation and a
+release, where V8 bump-allocates and frees nothing until a scavenge.
+
+The temporary in `("" + i)` or `s.toUpperCase().length` provably does not
+escape its expression. The escape analysis that already puts a `new` on the
+frame is what would answer it. What stopped it here is that a frame slot must
+never reach a rope node, and never be handed back by an early-out that returns
+its argument. That is three guards in the concatenation path, and a mistake in
+any of them is a dangling pointer rather than a failing test. It wants its own
+change and its own gate.
 
 ### Stage 10: `fetch`
 
