@@ -1,0 +1,25 @@
+picohttpparser/ is copied verbatim from h2o/picohttpparser at f4d94b4 (6 April
+2026), MIT licensed; the notice is beside the sources. It is the parser h2o
+ships and the one several other servers have taken for the same reason: it
+allocates nothing, keeps no state, and hands back pointers into the buffer it
+was given rather than copies out of it.
+
+It is here rather than llhttp, which `NEXT-IO.md` originally named, because the
+two were measured against each other on the same 142-byte keep-alive GET:
+
+    llhttp           246.1 ms    8.13 M req/s
+    picohttpparser   102.4 ms   19.53 M req/s     2.40x
+
+llhttp is a state machine that dispatches per byte and reports through
+callbacks, which is what node needs and what makes it resumable across reads.
+picohttpparser wants the whole header block at once and answers -2 when it does
+not have it, which costs a copy on the rare request that straddles two reads
+and nothing at all on the ones that do not.
+
+The SIMD path is SSE4.2, so the figure above is the scalar one: this is an
+Apple Silicon machine and the Linux half of the gate is where the vector code
+actually runs.
+
+These files are compiled with the standard pinned and this project's warning
+set off. The warnings are ours, and turning them on someone else's code reports
+nothing anyone here can act on.

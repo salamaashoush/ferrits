@@ -7,22 +7,35 @@ CC=${TSLLVM_CLANG:-clang}
 # Every unit, because a test reaching one of them links the whole runtime the
 # way a compiled program does. `RUNTIME_UNITS` in `src/main.rs` is the same
 # list; a unit added there and not here fails at the link rather than silently.
-UNITS=(runtime/core.c runtime/text.c runtime/collections.c runtime/bytes.c
-       runtime/except.c runtime/poll.c runtime/pool.c runtime/sys.c
-       runtime/async.c)
+UNITS=(runtime/core.c runtime/text.c runtime/encoding.c runtime/collections.c
+       runtime/bytes.c runtime/except.c runtime/poll.c runtime/pool.c
+       runtime/sys.c runtime/fs.c runtime/net.c runtime/stream.c
+       runtime/http.c runtime/async.c)
+# Somebody else's code, compiled without this project's warnings, exactly as
+# `src/main.rs` compiles it. Turning `-Werror` on a vendored parser reports
+# things nobody here can act on, and it did: every test above failed to build
+# over a signedness conversion in a file this repository does not edit.
+VENDOR=(runtime/vendor/picohttpparser/picohttpparser.c)
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 fail=0
+
+if ! $CC -O2 -std=c23 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE \
+     -D_DEFAULT_SOURCE -c "${VENDOR[@]}" -o "$out/vendor.o" 2>"$out/verr"; then
+  echo "FAIL  the vendored parser"; sed -n 1,3p "$out/verr"; exit 1
+fi
 for t in runtime/tests/*_test.c; do
   n=$(basename "$t" .c)
   # The same standard and the same warnings the compiler builds the runtime
   # with, so a test cannot pass under a laxer setting than the real build.
   if ! $CC -O2 -std=c23 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE \
+        -D_DEFAULT_SOURCE \
         -DTS_STATS -DTS_RC_CHECK \
         -Wall -Wextra -Wpedantic -Wcast-align -Wcast-qual -Wdouble-promotion \
         -Wsign-conversion -Wshadow -Wstrict-prototypes -Wvla -Wformat=2 \
         -Wcast-function-type-strict -Wmissing-variable-declarations \
         -Wmissing-noreturn -Werror \
-        "$t" "${UNITS[@]}" -lm -o "$out/$n" 2>"$out/err"; then
+        -Iruntime/vendor/picohttpparser \
+        "$t" "${UNITS[@]}" "$out/vendor.o" -lm -o "$out/$n" 2>"$out/err"; then
     echo "FAIL  $n (compile)"; sed -n 1,3p "$out/err"; fail=1; continue
   fi
   "$out/$n" 2>/dev/null || fail=1
@@ -41,7 +54,7 @@ else
   other="kqueue"; undef=(-D__FreeBSD__=1)
 fi
 if ! $CC -fsyntax-only -O2 -std=c23 -D_POSIX_C_SOURCE=200809L \
-      -D_DARWIN_C_SOURCE -DTS_STATS -DTS_RC_CHECK \
+      -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -DTS_STATS -DTS_RC_CHECK \
       -Wall -Wextra -Wpedantic -Wcast-align -Wcast-qual -Wdouble-promotion \
       -Wsign-conversion -Wshadow -Wstrict-prototypes -Wvla -Wformat=2 \
       -Wcast-function-type-strict -Wmissing-variable-declarations \

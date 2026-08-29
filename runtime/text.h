@@ -5,6 +5,11 @@
 #include "rt.h"
 
 TsString *tsi_str_alloc(char *data, int64_t len);
+// A string over a buffer that came from `malloc`, with the UTF-16 length
+// already counted. Both halves matter to a file read: the buffer is what a
+// pool thread filled, and the count is what it did while the bytes were still
+// in cache.
+TsString *tsi_str_own(char *data, int64_t len, int64_t u16len);
 TsString *tsi_str_sub(TsString *s, int64_t from, int64_t to);
 TsString *ts_str_new_lit(const char *lit);
 TsString *ts_str_concat(TsString *a, TsString *b);
@@ -22,5 +27,26 @@ int64_t tsi_find_sub(const char *h, int64_t hn, const char *n, int64_t nn,
                      int64_t from);
 uint32_t tsi_utf8_decode(const char *d, int adv);
 int tsi_utf8_encode(uint32_t cp, char *out);
+
+// Decoding a buffer of bytes as UTF-8, which is what reading a file with an
+// encoding is. Neither touches a counted value, so a pool thread may call
+// both: the first only reads, and the second allocates through the large
+// buffer cache, which is the one allocator here that takes a lock.
+//
+// `tsi_utf8_measure` answers the UTF-16 length of valid UTF-8 and -1 for
+// anything else. `tsi_utf8_repair` then rebuilds the bytes with one U+FFFD per
+// maximal invalid subpart, which is what node produces, and answers the new
+// buffer with its length and UTF-16 length. NULL means out of memory.
+int64_t tsi_utf8_measure(const char *data, size_t n);
+
+// One UTF-8 sequence, or as much of one as is there. Answers how many bytes it
+// consumed, whether they were a well-formed code point, how many UTF-16 code
+// units that is, and — where the caller asks — whether what stopped it was the
+// end of the buffer rather than a byte that could not have followed. The
+// maximal-subpart rules live here and nowhere else, so the decoder and the file
+// reader cannot disagree about how many U+FFFD a broken run produces.
+size_t tsi_utf8_step(const unsigned char *d, size_t n, int *ok, int *units,
+                     int *incomplete);
+char *tsi_utf8_repair(const char *data, size_t n, size_t *out_n, int64_t *u16);
 
 #endif

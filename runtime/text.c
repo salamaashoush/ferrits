@@ -2,6 +2,7 @@
 // subset exposes on one.
 #include "rt.h"
 #include "collections.h"
+#include "except.h"
 #include "text.h"
 
 #include <ctype.h>
@@ -21,6 +22,180 @@ TsString *tsi_str_alloc(char *data, int64_t len) {
   s->right = NULL;
   s->u16len = u16_len_of(data, len);
   return s;
+}
+
+// The bytes are adopted rather than copied: the caller mallocs, this owns, and
+// the release frees. `--stats` is told about the block here so that `live=`
+// still answers for a string whose buffer the bump allocator never saw.
+TsString *tsi_str_own(char *data, int64_t len, int64_t u16len) {
+  TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+  s->rc = 1;
+  s->kind = TS_STR_OWNED;
+  s->len = len;
+  s->data = data;
+  s->left = NULL;
+  s->right = NULL;
+  s->u16len = u16len;
+  tsi_stat_req_k((size_t)len + 1, TS_K_STR_DATA);
+  tsi_stat_reserve((size_t)len + 1);
+  return s;
+}
+
+// ------------------------------------------------------------ UTF-8 decode
+//
+// Reading a file with an encoding is a decode, and bytes that are not valid
+// UTF-8 do not simply pass through: node replaces each maximal invalid subpart
+// with U+FFFD, so `c0 af` becomes two replacements, `e4 b8` at the end of a
+// file becomes one, and a lone `ed a0 80` becomes three. Passing the bytes
+// through unchanged answered a different string and a different `.length`.
+//
+// The ranges are the ones that make a sequence valid rather than merely
+// well-shaped: `C0` and `C1` are overlong and never leads, `E0` needs a second
+// byte of `A0..BF`, `ED` needs `80..9F` so no surrogate can be spelled, `F0`
+// needs `90..BF` and `F4` needs `80..8F` so nothing above U+10FFFF can be.
+//
+// How much of a broken sequence is consumed is what decides how many
+// replacements come out, and it is the lead plus whatever continuations
+// matched: `c3 62` consumes one byte, so the `62` survives.
+size_t tsi_utf8_step(const unsigned char *d, size_t n, int *ok, int *units,
+                     int *incomplete) {
+  unsigned char c = d[0];
+  *ok = 1;
+  *units = 1;
+  if (incomplete) *incomplete = 0;
+  if (c < 0x80) return 1;
+  unsigned char lo;
+  unsigned char hi;
+  size_t need;
+  if (c >= 0xC2 && c <= 0xDF) {
+    need = 1, lo = 0x80, hi = 0xBF;
+  } else if (c == 0xE0) {
+    need = 2, lo = 0xA0, hi = 0xBF;
+  } else if (c >= 0xE1 && c <= 0xEC) {
+    need = 2, lo = 0x80, hi = 0xBF;
+  } else if (c == 0xED) {
+    need = 2, lo = 0x80, hi = 0x9F;
+  } else if (c >= 0xEE && c <= 0xEF) {
+    need = 2, lo = 0x80, hi = 0xBF;
+  } else if (c == 0xF0) {
+    need = 3, lo = 0x90, hi = 0xBF, *units = 2;
+  } else if (c >= 0xF1 && c <= 0xF3) {
+    need = 3, lo = 0x80, hi = 0xBF, *units = 2;
+  } else if (c == 0xF4) {
+    need = 3, lo = 0x80, hi = 0x8F, *units = 2;
+  } else {
+    // A stray continuation byte, an overlong lead, or one above U+10FFFF.
+    *ok = 0;
+    return 1;
+  }
+  size_t got = 1;
+  for (size_t i = 0; i < need; i++) {
+    if (got >= n) {
+      // Every byte so far was in range and the buffer ran out, which is a
+      // different answer from a byte that could never have followed: a
+      // streaming decoder holds this back for the next chunk and a
+      // non-streaming one replaces it.
+      *ok = 0;
+      *units = 1;
+      if (incomplete) *incomplete = 1;
+      return got;
+    }
+    if (d[got] < lo || d[got] > hi) {
+      *ok = 0;
+      *units = 1;
+      return got;
+    }
+    got++;
+    lo = 0x80;
+    hi = 0xBF;
+  }
+  return got;
+}
+
+// The three callers below predate the distinction and do not need it.
+static inline size_t utf8_step(const unsigned char *d, size_t n, int *ok,
+                               int *units) {
+  return tsi_utf8_step(d, n, ok, units, NULL);
+}
+
+int64_t tsi_utf8_measure(const char *data, size_t n) {
+  const unsigned char *d = (const unsigned char *)data;
+  int64_t u = 0;
+  size_t i = 0;
+  while (i < n) {
+    // The same wide ASCII scan `u16_len_of` uses, and for the same reason:
+    // almost every file is ASCII and needs no decoding at all.
+    while (n - i >= 32) {
+      uint64_t a, b, c, e;
+      memcpy(&a, data + i, 8);
+      memcpy(&b, data + i + 8, 8);
+      memcpy(&c, data + i + 16, 8);
+      memcpy(&e, data + i + 24, 8);
+      if ((a | b | c | e) & 0x8080808080808080ULL) break;
+      i += 32;
+      u += 32;
+    }
+    while (n - i >= 8) {
+      uint64_t w;
+      memcpy(&w, data + i, 8);
+      if (w & 0x8080808080808080ULL) break;
+      i += 8;
+      u += 8;
+    }
+    if (i >= n) break;
+    if (d[i] < 0x80) {
+      i++;
+      u++;
+      continue;
+    }
+    int ok;
+    int units;
+    size_t adv = utf8_step(d + i, n - i, &ok, &units);
+    if (!ok) return -1;
+    i += adv;
+    u += units;
+  }
+  return u;
+}
+
+char *tsi_utf8_repair(const char *data, size_t n, size_t *out_n, int64_t *u16) {
+  const unsigned char *d = (const unsigned char *)data;
+  // Counted first and built second, so the result is allocated at exactly its
+  // size. Only bytes that are already known to be broken reach here, so the
+  // second pass costs nothing that matters.
+  size_t need = 0;
+  int64_t u = 0;
+  for (size_t i = 0; i < n;) {
+    int ok;
+    int units;
+    size_t adv = utf8_step(d + i, n - i, &ok, &units);
+    need += ok ? adv : 3;
+    u += units;
+    i += adv;
+  }
+  char *out = tsi_big_alloc(need + 1);
+  if (!out) return NULL;
+  size_t o = 0;
+  for (size_t i = 0; i < n;) {
+    int ok;
+    int units;
+    size_t adv = utf8_step(d + i, n - i, &ok, &units);
+    (void)units;
+    if (ok) {
+      memcpy(out + o, d + i, adv);
+      o += adv;
+    } else {
+      out[o] = (char)0xEF;
+      out[o + 1] = (char)0xBF;
+      out[o + 2] = (char)0xBD;
+      o += 3;
+    }
+    i += adv;
+  }
+  out[o] = 0;
+  *out_n = o;
+  *u16 = u;
+  return out;
 }
 
 /// Byte offset of a UTF-16 index. Landing inside a surrogate pair yields the
@@ -55,7 +230,7 @@ void ts_str_drop(TsString *s) {
     if (s->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
     if (s->rc < 0) rc_fail("drop of a string whose count is already negative", s);
-    if (s->kind < TS_STR_FLAT || s->kind > TS_STR_ROPE)
+    if (s->kind < TS_STR_FLAT || s->kind > TS_STR_OWNED)
       rc_fail("drop of a string with a corrupt kind, probably already freed", s);
 #endif
     if (--s->rc > 0) return;
@@ -67,6 +242,14 @@ void ts_str_drop(TsString *s) {
       case TS_STR_ROPE:
         ts_str_drop(s->right);
         next = s->left;
+        break;
+      // Adopted from `malloc` rather than taken from the bump allocator, so it
+      // goes back the way it came.
+      case TS_STR_OWNED:
+        if (s->data) {
+          tsi_big_free(ts_owned(s->data), (size_t)s->len + 1);
+          tsi_stat_release((size_t)s->len + 1);
+        }
         break;
       default:  // TS_STR_FLAT owns its buffer
         if (s->data) tsi_bump_free(ts_owned(s->data), (size_t)s->len + 1);
@@ -81,7 +264,7 @@ void ts_str_dup(TsString *s) {
   if (!s || s->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if (s->rc < 0) rc_fail("dup of a string whose count is already negative", s);
-  if (s->kind < TS_STR_FLAT || s->kind > TS_STR_ROPE)
+  if (s->kind < TS_STR_FLAT || s->kind > TS_STR_OWNED)
     rc_fail("dup of a string with a corrupt kind, probably already freed", s);
 #endif
   s->rc++;
@@ -185,6 +368,97 @@ TsString *ts_str_concat(TsString *a, TsString *b) {
 int32_t ts_str_eq(TsString *a, TsString *b) {
   if (a->len != b->len) return 0;
   return memcmp(ts_str_flatten(a), ts_str_flatten(b), (size_t)a->len) == 0;
+}
+
+// `Number.prototype.toString(radix)`, which for any radix but ten is not a
+// `printf` away.
+//
+// V8's `DoubleToRadixCString` is what a node program prints, and the fraction
+// half of it is not the obvious loop. It stops when what is left of the
+// fraction is smaller than the gap between this double and the next, so the
+// digits it emits are the ones the value actually distinguishes; and it rounds
+// the last one up with a carry that can run off the front of the fraction and
+// into the integer part.
+TsString *ts_num_to_radix(double value, double radix_arg) {
+  int radix = (int)radix_arg;
+  if ((double)radix != radix_arg || radix < 2 || radix > 36)
+    tsi_throw_message("toString() radix must be between 2 and 36");
+  if (radix == 10) return ts_num_to_str(value);
+  if (isnan(value)) return ts_str_new_lit("NaN");
+  if (isinf(value)) return ts_str_new_lit(value > 0 ? "Infinity" : "-Infinity");
+  if (value == 0) return ts_str_new_lit("0");
+
+  static const char digits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+  // Grown from the middle: the integer part runs backwards from here and the
+  // fraction forwards. A binary expansion of the smallest and largest doubles
+  // is what decides the size.
+  char buffer[2200];
+  int integer_cursor = 1100;
+  int fraction_cursor = integer_cursor;
+
+  int negative = value < 0;
+  if (negative) value = -value;
+  double integer = floor(value);
+  double fraction = value - integer;
+  // Half the distance to the next representable double, which is how far the
+  // digits are worth carrying: below it the expansion is describing noise.
+  // `INFINITY` is a `float` and this file is built with
+  // `-Wdouble-promotion`, so the limit is spelled as a double.
+  double delta = 0.5 * (nextafter(value, HUGE_VAL) - value);
+  double tiny = nextafter(0.0, 1.0);
+  if (delta < tiny) delta = tiny;
+
+  if (fraction >= delta) {
+    buffer[fraction_cursor++] = '.';
+    for (;;) {
+      fraction *= radix;
+      delta *= radix;
+      int digit = (int)fraction;
+      buffer[fraction_cursor++] = digits[digit];
+      fraction -= digit;
+      // Round half to even, and only where rounding up would not overshoot
+      // what the double could have meant.
+      if ((fraction > 0.5 || (fraction == 0.5 && (digit & 1))) &&
+          fraction + delta > 1) {
+        // The carry walks back through the digits already written, and can
+        // reach the point, in which case it lands on the integer part.
+        for (;;) {
+          fraction_cursor--;
+          if (fraction_cursor == integer_cursor) {
+            integer += 1;
+            break;
+          }
+          char c = buffer[fraction_cursor];
+          int back = c > '9' ? (c - 'a' + 10) : (c - '0');
+          if (back + 1 < radix) {
+            buffer[fraction_cursor++] = digits[back + 1];
+            break;
+          }
+        }
+        break;
+      }
+      if (fraction < delta) break;
+    }
+  }
+
+  // Above 2^53 a double cannot tell consecutive integers apart, so the digits
+  // below that point are not there to be printed: they are zeros.
+  while (integer / radix >= 9007199254740992.0) {
+    integer /= radix;
+    buffer[--integer_cursor] = '0';
+  }
+  do {
+    double remainder = fmod(integer, radix);
+    buffer[--integer_cursor] = digits[(int)remainder];
+    integer = (integer - remainder) / radix;
+  } while (integer > 0);
+  if (negative) buffer[--integer_cursor] = '-';
+
+  int64_t n = fraction_cursor - integer_cursor;
+  char *out = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
+  memcpy(out, buffer + integer_cursor, (size_t)n);
+  out[n] = 0;
+  return tsi_str_alloc(out, n);
 }
 
 // ECMAScript Number::toString(10), spec section "Number::toString".
@@ -620,6 +894,51 @@ TsString *ts_str_replace(TsString *s, TsString *from, TsString *to, int32_t all)
 
 /// The UTF-16 code unit at `i`, including the surrogate halves of an
 /// astral code point.
+// The code point covering UTF-16 index `k`, and which half of a surrogate pair
+// `k` names. `pair` is 0 for a code point that is one unit, 1 for the first
+// unit of a pair and 2 for the second, which is the whole difference between
+// `charCodeAt` and `codePointAt`: one wants the unit and the other wants the
+// code point, and they only disagree outside the basic plane.
+//
+// Answers zero when `k` is outside the string.
+static int code_point_at(TsString *s, int64_t k, uint32_t *cp, int *pair) {
+  ts_str_flatten(s);
+  *pair = 0;
+  if (k < 0 || k >= s->u16len) return 0;
+  const char *d = s->data;
+  if (s->u16len == s->len) {
+    *cp = (unsigned char)d[k];
+    return 1;
+  }
+  int64_t u = 0;
+  for (int64_t b = 0; b < s->len;) {
+    int adv = utf8_adv((unsigned char)d[b]);
+    int64_t units = adv == 4 ? 2 : 1;
+    if (k < u + units) {
+      *cp = tsi_utf8_decode(d + b, adv);
+      if (units == 2) *pair = k == u ? 1 : 2;
+      return 1;
+    }
+    u += units;
+    b += adv;
+  }
+  return 0;
+}
+
+// `undefined` outside the string, which is what the lib types it as and what
+// makes it different from `charCodeAt`, whose answer there is NaN.
+void *ts_str_code_point_at(TsString *s, double i) {
+  uint32_t cp;
+  int pair;
+  if (!code_point_at(s, to_integer(i), &cp, &pair)) return NULL;
+  // Landing on the second half of a pair answers that half, exactly as
+  // `charCodeAt` would: only the first half names the whole code point.
+  double v = pair == 2 ? (double)(0xDC00u + ((cp - 0x10000u) & 0x3FFu)) : (double)cp;
+  double *box = ts_alloc(8);
+  memcpy(box, &v, sizeof v);
+  return box;
+}
+
 double ts_str_char_code_at(TsString *s, double i) {
   ts_str_flatten(s);
   int64_t k = to_integer(i);
@@ -746,3 +1065,4 @@ TsString *ts_str_new_lit(const char *lit) {
 /// freshly built one for every other kind, so which of the two the fold owns
 /// depends on `kind`. Both have to end up owned here, because the fold drops
 /// each intermediate it produces: without that the whole left spine of the
+

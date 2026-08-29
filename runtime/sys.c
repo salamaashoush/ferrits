@@ -79,6 +79,19 @@ extern char **environ;
 
 void ts_init_argv(int argc, char **argv) {
   setlocale(LC_ALL, "");
+  // A program that keeps running has to have already printed what it printed.
+  //
+  // libc block-buffers anything that is not a terminal, so a server that wrote
+  // its port and then served for an hour showed nothing for that hour: the
+  // line sat in a buffer nothing was going to flush. Every example here exits
+  // promptly, which flushes, so this was invisible until something did not.
+  //
+  // Node writes stdout through on every `console.log`, to a pipe and to a file
+  // alike, so a line is on the other side by the time the next statement runs.
+  // Matching that costs a write syscall per line where the destination is not
+  // a terminal, which is the same thing node pays, and the alternative is
+  // output whose arrival depends on how much of it there has been.
+  setvbuf(stdout, NULL, _IOLBF, 0);
   argv_cache = ts_array_new(8, 0, &ts_elem_str);
   argv_cache->rc = TS_RC_PERSISTENT;
   // process.argv[0] is the executable and [1] is the script; a compiled
@@ -173,6 +186,16 @@ void ts_write_file(TsString *path, TsString *data, int32_t append) {
 
 int32_t ts_exists(TsString *path) { return access(tsi_cstr(path), F_OK) == 0; }
 
+// Node's order, which is not the directory's: libuv reads a directory through
+// `scandir` and sorts the names with `strcmp`. Handing back the order the
+// filesystem happened to store them in is a divergence that shows up as a
+// different line on another machine.
+static int readdir_name_cmp(const void *a, const void *b) {
+  TsString *const *x = a;
+  TsString *const *y = b;
+  return strcmp(tsi_cstr(*x), tsi_cstr(*y));
+}
+
 TsArray *ts_readdir(TsString *path) {
   DIR *d = opendir(tsi_cstr(path));
   if (!d) throw_errno("ENOENT: cannot read directory", path);
@@ -184,6 +207,7 @@ TsArray *ts_readdir(TsString *path) {
     memcpy(ts_array_push_slot(out), &s, 8);
   }
   closedir(d);
+  qsort(out->data, (size_t)out->len, 8, readdir_name_cmp);
   return out;
 }
 
@@ -265,90 +289,3 @@ TsString *ts_platform(void) {
 }
 
 
-
-// `fs/promises.readFile`, which is the first thing to use the threadpool.
-//
-// POSIX has no portable asynchronous file read, so this is a blocking one on
-// another thread. Nothing `read_run` touches is counted: the bump allocator is
-// a single unlocked global, so the bytes cross as plain memory and the string
-// is built in `read_done`, back on the loop thread.
-typedef struct {
-  TsWork w;
-  TsPromise *promise;
-  char *path;
-  char *data;
-  int64_t len;
-  int err;
-} ReadWork;
-
-static void read_run(TsWork *w) {
-  ReadWork *r = (ReadWork *)w;
-  FILE *f = fopen(r->path, "rb");
-  if (!f) {
-    r->err = errno ? errno : ENOENT;
-    return;
-  }
-  if (fseek(f, 0, SEEK_END) != 0) {
-    r->err = errno ? errno : EIO;
-    fclose(f);
-    return;
-  }
-  long n = ftell(f);
-  if (n < 0) {
-    r->err = errno ? errno : EIO;
-    fclose(f);
-    return;
-  }
-  rewind(f);
-  char *buf = malloc((size_t)n + 1);
-  if (!buf) {
-    r->err = ENOMEM;
-    fclose(f);
-    return;
-  }
-  size_t got = fread(buf, 1, (size_t)n, f);
-  buf[got] = 0;
-  r->data = buf;
-  r->len = (int64_t)got;
-  fclose(f);
-}
-
-static void read_done(TsWork *w) {
-  ReadWork *r = (ReadWork *)w;
-  if (r->err) {
-    char msg[1024];
-    // node's wording, because a program that prints `e.message` prints this.
-    snprintf(msg, sizeof msg, "ENOENT: no such file or directory, open \'%s\'",
-             r->path);
-    tsi_promise_settle_error(r->promise, msg);
-  } else {
-    // The bytes came from malloc on another thread, so they are copied into a
-    // block this allocator owns before a string can point at them.
-    char *owned = tsi_bump_k((size_t)r->len + 1, TS_K_STR_DATA);
-    memcpy(owned, r->data, (size_t)r->len + 1);
-    tsi_promise_settle_str(r->promise, tsi_str_alloc(owned, r->len));
-  }
-  ts_promise_drop(r->promise);
-  free(r->path);
-  free(r->data);
-  free(r);
-}
-
-TsPromise *ts_read_file_async(TsString *path) {
-  ReadWork *r = calloc(1, sizeof *r);
-  if (!r) trap("out of memory starting a file read");
-  r->w.run = read_run;
-  r->w.done = read_done;
-  r->promise = tsi_promise_for_str();
-  const char *p = tsi_cstr(path);
-  r->path = strdup(p ? p : "");
-  // One reference for the work and one for whoever awaits it.
-  ts_promise_dup(r->promise);
-  if (!tsi_loop_submit(&r->w)) {
-    tsi_promise_settle_error(r->promise, "could not start a file read");
-    ts_promise_drop(r->promise);
-    free(r->path);
-    free(r);
-  }
-  return r->promise;
-}

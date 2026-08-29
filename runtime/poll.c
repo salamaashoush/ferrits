@@ -91,35 +91,49 @@ static int kq_change(TsPoll *p, int fd, int mask, void *tag, uint16_t flags) {
     EV_SET(&ch[n++], (uintptr_t)fd, EVFILT_WRITE, flags, 0, 0, tag);
   }
   if (!n) return 1;
-  // A failed change comes back as an event rather than as a return code, so
-  // the event list is what has to be read to notice one.
-  struct kevent got[2];
-  struct timespec zero = {0, 0};
-  int r = kevent(p->fd, ch, n, got, n, &zero);
-  if (r < 0) return 0;
-  for (int i = 0; i < r; i++) {
-    if ((got[i].flags & EV_ERROR) && got[i].data) {
-      errno = (int)got[i].data;
-      return 0;
-    }
-  }
+  // No event list, which is the whole point of the shape.
+  //
+  // A failed change is reported through the event list when there is room for
+  // it and through `errno` when there is not, and passing one meant this call
+  // also collected whatever was *ready* and threw it away. Nothing noticed
+  // while only the timer path existed and nothing registered. It became a hang
+  // the moment a completion registered a descriptor: the pool thread's wake
+  // was pending, the `kevent` that armed the listening socket consumed it, and
+  // the loop then slept on a promise that had already been settled.
+  //
+  // With room for none, a failed change is `-1` with `errno` set, which is
+  // what `runtime/tests/poll_test.c` checks against a closed descriptor.
+  if (kevent(p->fd, ch, n, NULL, 0, NULL) < 0) return 0;
+  return 1;
+}
+
+int tsi_poll_set(TsPoll *p, int fd, int was, int mask, void *tag) {
+  if (was == mask) return 1;
+  // Only a removal can reach a poller that was never opened, and there is then
+  // nothing registered to remove.
+  if (!mask && !p->opened) return 1;
+  if (!tsi_poll_ensure(p)) return 0;
+  // A filter is added and deleted separately here, so the change is the
+  // difference in each direction rather than one call carrying a mask. The add
+  // goes first: a failure then leaves the registration exactly as it was,
+  // where deleting first would leave half a change behind.
+  int add = mask & ~was;
+  int del = was & ~mask;
+  if (add && !kq_change(p, fd, add, tag, EV_ADD)) return 0;
+  // Deleting a filter that was never added answers ENOENT, which is not a
+  // failure: the caller is giving a descriptor up and wants it gone.
+  if (del) kq_change(p, fd, del, NULL, EV_DELETE);
+  if (!was) p->watched++;
+  else if (!mask && p->watched > 0) p->watched--;
   return 1;
 }
 
 int tsi_poll_add(TsPoll *p, int fd, int mask, void *tag) {
-  if (!tsi_poll_ensure(p)) return 0;
-  if (!kq_change(p, fd, mask, tag, EV_ADD)) return 0;
-  p->watched++;
-  return 1;
+  return tsi_poll_set(p, fd, 0, mask, tag);
 }
 
 int tsi_poll_del(TsPoll *p, int fd, int mask) {
-  if (!p->opened) return 1;
-  // Deleting a filter that was never added answers ENOENT, which is not a
-  // failure here: the caller is closing a descriptor and wants it gone.
-  kq_change(p, fd, mask, NULL, EV_DELETE);
-  if (p->watched > 0) p->watched--;
-  return 1;
+  return tsi_poll_set(p, fd, mask, 0, NULL);
 }
 
 int tsi_poll_wake(TsPoll *p) {
@@ -221,23 +235,34 @@ static uint32_t ep_mask(int mask) {
   return e;
 }
 
-int tsi_poll_add(TsPoll *p, int fd, int mask, void *tag) {
+int tsi_poll_set(TsPoll *p, int fd, int was, int mask, void *tag) {
+  if (was == mask) return 1;
+  // Only a removal can reach a poller that was never opened, and there is then
+  // nothing registered to remove.
+  if (!mask && !p->opened) return 1;
   if (!tsi_poll_ensure(p)) return 0;
+  // Closing a descriptor removes it only when the last one referring to the
+  // same open file description closes, so a duplicated descriptor stays
+  // registered. Deleting before the close is what makes that not matter.
+  if (!mask) {
+    epoll_ctl(p->fd, EPOLL_CTL_DEL, fd, NULL);
+    if (p->watched > 0) p->watched--;
+    return 1;
+  }
   struct epoll_event e = {.events = ep_mask(mask), .data = {.ptr = tag}};
-  if (epoll_ctl(p->fd, EPOLL_CTL_ADD, fd, &e) != 0) return 0;
-  p->watched++;
+  // One descriptor is one registration here, unlike kqueue, so widening or
+  // narrowing the interest is a modification rather than a second add.
+  if (epoll_ctl(p->fd, was ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, fd, &e) != 0) return 0;
+  if (!was) p->watched++;
   return 1;
 }
 
+int tsi_poll_add(TsPoll *p, int fd, int mask, void *tag) {
+  return tsi_poll_set(p, fd, 0, mask, tag);
+}
+
 int tsi_poll_del(TsPoll *p, int fd, int mask) {
-  (void)mask;
-  if (!p->opened) return 1;
-  // Closing a descriptor removes it only when the last one referring to the
-  // same open file description closes, so a duplicated descriptor stays
-  // registered. Deleting first is what makes that not matter.
-  epoll_ctl(p->fd, EPOLL_CTL_DEL, fd, NULL);
-  if (p->watched > 0) p->watched--;
-  return 1;
+  return tsi_poll_set(p, fd, mask, 0, NULL);
 }
 
 int tsi_poll_wake(TsPoll *p) {

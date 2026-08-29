@@ -50,6 +50,21 @@ int tsi_pool_submit(TsQueue *q, TsWork *w);
 // and the caller runs `done` and frees the work itself.
 TsWork *tsi_pool_take(TsQueue *q);
 
+// The loop thread taking back work it submitted, for when it has nothing else
+// it could be doing.
+//
+// Handing a file read to another thread and sleeping until it answers costs
+// two thread wake-ups, which is around fifty microseconds and is most of what
+// a small read costs at all. Where the loop has no timer pending and no
+// descriptor registered, a completion is the only thing that could have woken
+// it, so running the work here delays nothing that could otherwise have
+// happened. `pump_once` is what decides that; this only hands the item over.
+//
+// The caller runs `run` and then `done`, both on its own thread, and the item
+// never reaches the completion queue. Answers NULL when the queue is empty or
+// its head belongs to another loop.
+TsWork *tsi_pool_steal(TsQueue *q);
+
 int64_t tsi_pool_outstanding(TsQueue *q);
 
 #endif

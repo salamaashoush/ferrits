@@ -1,0 +1,1378 @@
+// `node:fs/promises`: the syscall on a pool thread, the counted value on the
+// loop thread.
+//
+// Every function here is the same three pieces, and the sameness is the point.
+// `ts_*_async` allocates a work item, copies its arguments into plain memory
+// and hands it to the pool. `*_run` does the syscall on a pool thread and
+// records an errno. `*_done` runs back on the loop thread, where the bump
+// allocator is safe, and builds whatever the promise settles with.
+//
+// The rule in `pool.h` is not advisory. The bump allocator is one unlocked
+// global, so a `TsString` built on a pool thread is a data race that
+// `--rc-check` cannot see and the sanitiser will not reliably catch either.
+// Nothing below `*_run` touches a counted value.
+#include "async.h"
+#include "collections.h"
+#include "fs.h"
+#include "pool.h"
+#include "rt.h"
+#include "text.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// ------------------------------------------------------------ error text
+//
+// The text of an error a program can print is node's, and node's is libuv's
+// rather than `strerror`'s. They disagree: `EEXIST` is "file already exists"
+// there and "File exists" here, `EPERM` is lower case there and capitalised
+// here. `util.getSystemErrorMap()` is where these came from.
+//
+// The socket errors are in the table too, because the message a failed connect
+// prints is decided the same way.
+typedef struct {
+  int err;
+  const char *code;
+  const char *text;
+} UvError;
+
+static const UvError uv_errors[] = {
+    {EACCES, "EACCES", "permission denied"},
+    {EADDRINUSE, "EADDRINUSE", "address already in use"},
+    {EADDRNOTAVAIL, "EADDRNOTAVAIL", "address not available"},
+    {EAFNOSUPPORT, "EAFNOSUPPORT", "address family not supported"},
+    {EAGAIN, "EAGAIN", "resource temporarily unavailable"},
+    {EALREADY, "EALREADY", "connection already in progress"},
+    {EBADF, "EBADF", "bad file descriptor"},
+    {EBUSY, "EBUSY", "resource busy or locked"},
+    {ECANCELED, "ECANCELED", "operation canceled"},
+    {ECONNABORTED, "ECONNABORTED", "software caused connection abort"},
+    {ECONNREFUSED, "ECONNREFUSED", "connection refused"},
+    {ECONNRESET, "ECONNRESET", "connection reset by peer"},
+    {EDESTADDRREQ, "EDESTADDRREQ", "destination address required"},
+    {EEXIST, "EEXIST", "file already exists"},
+    {EFBIG, "EFBIG", "file too large"},
+    {EHOSTUNREACH, "EHOSTUNREACH", "host is unreachable"},
+    {EINTR, "EINTR", "interrupted system call"},
+    {EINVAL, "EINVAL", "invalid argument"},
+    {EIO, "EIO", "i/o error"},
+    {EISDIR, "EISDIR", "illegal operation on a directory"},
+    {ELOOP, "ELOOP", "too many symbolic links encountered"},
+    {EMFILE, "EMFILE", "too many open files"},
+    {EMLINK, "EMLINK", "too many links"},
+    {EMSGSIZE, "EMSGSIZE", "message too long"},
+    {ENAMETOOLONG, "ENAMETOOLONG", "name too long"},
+    {ENETUNREACH, "ENETUNREACH", "network is unreachable"},
+    {ENFILE, "ENFILE", "file table overflow"},
+    {ENOBUFS, "ENOBUFS", "no buffer space available"},
+    {ENODEV, "ENODEV", "no such device"},
+    {ENOENT, "ENOENT", "no such file or directory"},
+    {ENOMEM, "ENOMEM", "not enough memory"},
+    {ENOSPC, "ENOSPC", "no space left on device"},
+    {ENOSYS, "ENOSYS", "function not implemented"},
+    {ENOTCONN, "ENOTCONN", "socket is not connected"},
+    {ENOTDIR, "ENOTDIR", "not a directory"},
+    {ENOTEMPTY, "ENOTEMPTY", "directory not empty"},
+    {ENOTSOCK, "ENOTSOCK", "socket operation on non-socket"},
+    {ENXIO, "ENXIO", "no such device or address"},
+    {EOVERFLOW, "EOVERFLOW", "value too large for defined data type"},
+    {EPERM, "EPERM", "operation not permitted"},
+    {EPIPE, "EPIPE", "broken pipe"},
+    {EPROTONOSUPPORT, "EPROTONOSUPPORT", "protocol not supported"},
+    {EROFS, "EROFS", "read-only file system"},
+    {ESPIPE, "ESPIPE", "invalid seek"},
+    {ESRCH, "ESRCH", "no such process"},
+    {ETIMEDOUT, "ETIMEDOUT", "connection timed out"},
+    {ETXTBSY, "ETXTBSY", "text file is busy"},
+    {EXDEV, "EXDEV", "cross-device link not permitted"},
+};
+
+void tsi_uv_error(int err, const char **code, const char **text) {
+  for (size_t i = 0; i < sizeof uv_errors / sizeof *uv_errors; i++) {
+    if (uv_errors[i].err != err) continue;
+    *code = uv_errors[i].code;
+    *text = uv_errors[i].text;
+    return;
+  }
+  *code = "UNKNOWN";
+  *text = "unknown error";
+}
+
+// -------------------------------------------------------------------- stat
+//
+// The order `src/api/stats.rs` names them. That file and this one are the two
+// halves of one list and the index is all that ties them, so a field added to
+// either has to be added to both, in the same place.
+enum {
+  TS_STAT_DEV,
+  TS_STAT_INO,
+  TS_STAT_MODE,
+  TS_STAT_NLINK,
+  TS_STAT_UID,
+  TS_STAT_GID,
+  TS_STAT_RDEV,
+  TS_STAT_SIZE,
+  TS_STAT_BLKSIZE,
+  TS_STAT_BLOCKS,
+  TS_STAT_ATIME_MS,
+  TS_STAT_MTIME_MS,
+  TS_STAT_CTIME_MS,
+  TS_STAT_BIRTHTIME_MS,
+  TS_STAT_N
+};
+
+typedef struct TsStats {
+  int32_t rc;
+  int32_t kind;
+  // Numbers, because that is what node exposes: `size` is a `number` there and
+  // not a `bigint` unless `bigint: true` was asked for.
+  double f[TS_STAT_N];
+} TsStats;
+
+// Milliseconds since the epoch with the fractional part the timespec carries,
+// which is what node's `*Ms` fields hold.
+static double ts_ms(time_t sec, long nsec) {
+  return (double)sec * 1000.0 + (double)nsec / 1e6;
+}
+
+static TsStats *stats_new(const struct stat *st) {
+  TsStats *s = ts_alloc((int64_t)sizeof(TsStats));
+  s->rc = 1;
+  s->kind = TS_OBJ_STATS;
+  s->f[TS_STAT_DEV] = (double)st->st_dev;
+  s->f[TS_STAT_INO] = (double)st->st_ino;
+  s->f[TS_STAT_MODE] = (double)st->st_mode;
+  s->f[TS_STAT_NLINK] = (double)st->st_nlink;
+  s->f[TS_STAT_UID] = (double)st->st_uid;
+  s->f[TS_STAT_GID] = (double)st->st_gid;
+  s->f[TS_STAT_RDEV] = (double)st->st_rdev;
+  s->f[TS_STAT_SIZE] = (double)st->st_size;
+  s->f[TS_STAT_BLKSIZE] = (double)st->st_blksize;
+  s->f[TS_STAT_BLOCKS] = (double)st->st_blocks;
+#if defined(__APPLE__)
+  s->f[TS_STAT_ATIME_MS] = ts_ms(st->st_atimespec.tv_sec, st->st_atimespec.tv_nsec);
+  s->f[TS_STAT_MTIME_MS] = ts_ms(st->st_mtimespec.tv_sec, st->st_mtimespec.tv_nsec);
+  s->f[TS_STAT_CTIME_MS] = ts_ms(st->st_ctimespec.tv_sec, st->st_ctimespec.tv_nsec);
+  s->f[TS_STAT_BIRTHTIME_MS] =
+      ts_ms(st->st_birthtimespec.tv_sec, st->st_birthtimespec.tv_nsec);
+#else
+  s->f[TS_STAT_ATIME_MS] = ts_ms(st->st_atim.tv_sec, st->st_atim.tv_nsec);
+  s->f[TS_STAT_MTIME_MS] = ts_ms(st->st_mtim.tv_sec, st->st_mtim.tv_nsec);
+  s->f[TS_STAT_CTIME_MS] = ts_ms(st->st_ctim.tv_sec, st->st_ctim.tv_nsec);
+  // `struct stat` has no birth time on Linux; `statx` does, and libuv falls
+  // back to the change time where it cannot ask. So does this.
+  s->f[TS_STAT_BIRTHTIME_MS] = ts_ms(st->st_ctim.tv_sec, st->st_ctim.tv_nsec);
+#endif
+  return s;
+}
+
+double ts_stats_field(TsStats *s, int64_t index) {
+  if (index < 0 || index >= TS_STAT_N) trap("stat field out of range");
+  return s->f[index];
+}
+
+// `(mode & S_IFMT) == kind`, with the kind a constant the table passes.
+int32_t ts_stats_mode_is(TsStats *s, int64_t kind) {
+  unsigned mode = (unsigned)s->f[TS_STAT_MODE];
+  return (mode & (unsigned)S_IFMT) == (unsigned)kind;
+}
+
+void ts_stats_dup(TsStats *s) {
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("dup of a Stats whose count is already negative", s);
+  if (s->kind != TS_OBJ_STATS)
+    rc_fail("dup of a Stats with a corrupt kind, probably already freed", s);
+#endif
+  s->rc++;
+}
+
+void ts_stats_drop(TsStats *s) {
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("drop of a Stats whose count is already negative", s);
+  if (s->kind != TS_OBJ_STATS)
+    rc_fail("drop of a Stats with a corrupt kind, probably already freed", s);
+#endif
+  if (--s->rc > 0) return;
+  ts_free(s, (int64_t)sizeof(TsStats));
+}
+
+TS_ELEM_OPS(ts_elem_stats, TsStats, ts_stats_dup, ts_stats_drop);
+
+// -------------------------------------------------------------- FileHandle
+
+typedef struct TsFileHandle {
+  int32_t rc;
+  int32_t kind;
+  // -1 once closed. Closing twice is not an error under node and the second
+  // one resolves, which is what this is for.
+  int32_t fd;
+} TsFileHandle;
+
+static TsFileHandle *fh_new(int fd) {
+  TsFileHandle *h = ts_alloc((int64_t)sizeof(TsFileHandle));
+  h->rc = 1;
+  h->kind = TS_OBJ_FH;
+  h->fd = fd;
+  return h;
+}
+
+double ts_fh_fd(TsFileHandle *h) { return (double)h->fd; }
+
+void ts_fh_dup(TsFileHandle *h) {
+  if (!h || h->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (h->rc < 0) rc_fail("dup of a FileHandle whose count is already negative", h);
+  if (h->kind != TS_OBJ_FH)
+    rc_fail("dup of a FileHandle with a corrupt kind, probably already freed", h);
+#endif
+  h->rc++;
+}
+
+// The descriptor goes back here if `close` did not take it, which is what
+// makes a handle owned rather than a number that happens to be open: a program
+// that forgets to close one does not leak a descriptor per call.
+void ts_fh_drop(TsFileHandle *h) {
+  if (!h || h->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (h->rc < 0) rc_fail("drop of a FileHandle whose count is already negative", h);
+  if (h->kind != TS_OBJ_FH)
+    rc_fail("drop of a FileHandle with a corrupt kind, probably already freed", h);
+#endif
+  if (--h->rc > 0) return;
+  if (h->fd >= 0) close(h->fd);
+  ts_free(h, (int64_t)sizeof(TsFileHandle));
+}
+
+TS_ELEM_OPS(ts_elem_fh, TsFileHandle, ts_fh_dup, ts_fh_drop);
+
+// ------------------------------------------------------------- work items
+
+// How an error message names what it was doing. Node prints the path for most
+// syscalls, both paths for the two that take two, and no path at all for a
+// failed `read`, which is the shape a directory hits.
+enum FsForm { FS_ONE_PATH, FS_TWO_PATHS, FS_BARE, FS_RM_DIR, FS_CP_DIR, FS_CLOSED };
+
+// Which of those two, as `src/api/fs_promises.rs` numbers them.
+enum { TS_ON_DIR_RM = 1, TS_ON_DIR_CP = 2 };
+
+typedef struct {
+  TsWork w;
+  TsPromise *promise;
+  // Everything from here down is plain memory this owns and frees. A pool
+  // thread reads and writes it; nothing here is counted.
+  char *path;
+  char *dest;
+  char *data;
+  int64_t len;
+  char **names;
+  int64_t count;
+  // The one counted value a pool thread may see, and only ever by reading its
+  // bytes. See `ts_write_file_async` for why that is safe and why nothing else
+  // here does it.
+  TsString *payload;
+  // The handle a descriptor-based call belongs to. A reference is held across
+  // the work so the descriptor cannot be closed underneath the pool thread,
+  // and given back in `fs_free` on the loop thread.
+  TsFileHandle *handle;
+  // What the completion has to build, filled by the work.
+  struct stat st;
+  int descriptor;
+  // The numbers a call takes: a mode, a pair of ids, a pair of times, a
+  // length. Which two are used is the call's own business.
+  double a;
+  double b;
+  double c;
+  // Follows the link or does not: `stat` against `lstat`, `link` against
+  // `symlink`, `utimes` against `lutimes`.
+  int32_t nofollow;
+  // Which of node's own errors this call raises when handed a directory.
+  int32_t on_dir;
+  // The UTF-16 length of `data`, counted on the pool thread while the bytes
+  // were still in cache. The loop thread would otherwise walk the whole buffer
+  // again to answer `.length`.
+  int64_t u16;
+  int32_t append;
+  int err;
+  const char *call;
+  enum FsForm form;
+} FsWork;
+
+// Called on the loop thread, which is where the payload's reference has to go
+// back.
+static void fs_free(FsWork *f) {
+  for (int64_t i = 0; i < f->count; i++) free(f->names[i]);
+  free(f->names);
+  free(f->path);
+  free(f->dest);
+  if (f->data) tsi_big_free(f->data, (size_t)f->len + 1);
+  if (f->payload) ts_str_drop(f->payload);
+  if (f->handle) ts_fh_drop(f->handle);
+  free(f);
+}
+
+static void fs_fail(FsWork *f, const char *call, enum FsForm form) {
+  f->err = errno ? errno : EIO;
+  f->call = call;
+  f->form = form;
+}
+
+// True when the work failed, in which case the promise has been rejected with
+// the message node would have printed and there is nothing left to build.
+static int fs_rejected(FsWork *f) {
+  if (!f->err) return 0;
+  const char *code;
+  const char *text;
+  tsi_uv_error(f->err, &code, &text);
+  char msg[4096];
+  switch (f->form) {
+    case FS_TWO_PATHS:
+      snprintf(msg, sizeof msg, "%s: %s, %s '%s' -> '%s'", code, text, f->call,
+               f->path, f->dest ? f->dest : "");
+      break;
+    case FS_BARE:
+      snprintf(msg, sizeof msg, "%s: %s, %s", code, text, f->call);
+      break;
+    // The two messages that are not built this way: node raises its own error
+    // for a directory rather than passing the syscall's through, and the two
+    // are not worded alike.
+    case FS_RM_DIR:
+      snprintf(msg, sizeof msg,
+               "Path is a directory: rm returned EISDIR (is a directory) %s",
+               f->path);
+      break;
+    // Every operation on a handle whose `close` already ran. Node answers its
+    // own two words rather than the syscall's, with EBADF behind them.
+    case FS_CLOSED:
+      snprintf(msg, sizeof msg, "file closed");
+      break;
+    case FS_CP_DIR:
+      snprintf(msg, sizeof msg,
+               "Path is a directory: cp returned EISDIR (%s is a directory "
+               "(not copied)) %s",
+               f->path, f->path);
+      break;
+    default:
+      snprintf(msg, sizeof msg, "%s: %s, %s '%s'", code, text, f->call, f->path);
+      break;
+  }
+  tsi_promise_settle_error(f->promise, msg);
+  return 1;
+}
+
+static char *fs_dup(TsString *s) {
+  const char *p = s ? tsi_cstr(s) : "";
+  char *out = strdup(p ? p : "");
+  if (!out) trap("out of memory starting a file operation");
+  return out;
+}
+
+// The work item, its promise, and the reference the awaiter gets. One
+// reference is the work's and one is the caller's, exactly as a settled
+// promise expects.
+static FsWork *fs_new(TsPromise *promise) {
+  FsWork *f = calloc(1, sizeof *f);
+  if (!f) trap("out of memory starting a file operation");
+  f->promise = promise;
+  ts_promise_dup(promise);
+  return f;
+}
+
+static TsPromise *fs_start(FsWork *f, void (*run)(TsWork *),
+                           void (*done)(TsWork *)) {
+  f->w.run = run;
+  f->w.done = done;
+  TsPromise *p = f->promise;
+  if (!tsi_loop_submit(&f->w)) {
+    tsi_promise_settle_error(p, "could not start a file operation");
+    ts_promise_drop(p);
+    fs_free(f);
+  }
+  return p;
+}
+
+// The completion every call that answers `Promise<void>` shares: there is
+// nothing to build, so all that is left is which way it settles.
+static void void_done(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (!fs_rejected(f)) tsi_promise_settle_void(f->promise);
+  ts_promise_drop(f->promise);
+  fs_free(f);
+}
+
+// ---------------------------------------------------------------- readFile
+
+static void read_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  int fd = open(f->path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    fs_fail(f, "open", FS_ONE_PATH);
+    return;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    fs_fail(f, "fstat", FS_ONE_PATH);
+    close(fd);
+    return;
+  }
+  // Read start to end, which on Linux is worth telling the kernel: it is one
+  // cheap call and the readahead it turns on is measurable on a cold file.
+  // macOS spells the same thing `F_RDAHEAD`, and there it is not worth it: no
+  // measurable gain, against a syscall that costs as much as the read.
+#if defined(POSIX_FADV_SEQUENTIAL)
+  posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+  // A regular file with a size is read in one call and believed. Anything
+  // else has no size to believe: a pipe reports none, and a Linux `/proc`
+  // entry reports zero and then hands over kilobytes, so those grow instead.
+  //
+  // Believing it is worth two syscalls and two copies of the file, which is
+  // not a figure of speech. Reading until `read` answers zero means one more
+  // `read` than there were bytes to get, and making room for that read grows
+  // the buffer to twice the file and then trims it back, copying the whole
+  // thing each way. `fstat` is what buys all of that back.
+  //
+  // One `read` for the whole of it rather than a chunk at a time, too:
+  // chunking to keep the scan that follows in cache was measured and is
+  // slower, because the scan runs at 400 GB/s against the read's 9 and has
+  // nothing to buy back.
+  int sized = S_ISREG(st.st_mode) && st.st_size > 0;
+  size_t cap = sized ? (size_t)st.st_size : 4096;
+  char *buf = tsi_big_alloc(cap + 1);
+  if (!buf) {
+    f->err = ENOMEM;
+    f->call = "read";
+    f->form = FS_BARE;
+    close(fd);
+    return;
+  }
+  size_t got = 0;
+  for (;;) {
+    if (got == cap) {
+      // The size was authoritative and has been read, so the `read` that would
+      // only confirm the end is skipped.
+      if (sized) break;
+      size_t next = cap * 2;
+      char *bigger = realloc(buf, next + 1);
+      if (!bigger) {
+        tsi_big_free(buf, cap + 1);
+        f->err = ENOMEM;
+        f->call = "read";
+        f->form = FS_BARE;
+        close(fd);
+        return;
+      }
+      buf = bigger;
+      cap = next;
+    }
+    ssize_t n = read(fd, buf + got, cap - got);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      // Named, which is the shape reading a directory takes:
+      // `EISDIR: illegal operation on a directory, read 'dir'`. Node printed
+      // that one without the path until 26, and the same failure through a
+      // `FileHandle` still has none, because there a descriptor is all there
+      // is to name.
+      fs_fail(f, "read", FS_ONE_PATH);
+      tsi_big_free(buf, cap + 1);
+      close(fd);
+      return;
+    }
+    if (n == 0) break;
+    got += (size_t)n;
+  }
+  // Only the grown path can be holding more than it filled, and it is trimmed
+  // to what was actually read. Every owned string's buffer is exactly its
+  // length plus a terminator, which is what lets the release give back what
+  // was taken without carrying a second size around.
+  if (cap != got) {
+    char *fitted = realloc(buf, got + 1);
+    if (fitted) buf = fitted;
+    cap = got;
+  }
+  buf[got] = 0;
+  close(fd);
+  // Decoded here rather than on the loop thread. It is plain memory, so it
+  // belongs on this thread exactly as the read does, and it leaves the loop
+  // thread with nothing to do but wrap a pointer.
+  //
+  // The measure is also the validation: bytes that are not UTF-8 have to
+  // become U+FFFD the way node's do, and the pass that would have counted the
+  // UTF-16 length is the pass that finds out. A file that is valid, which is
+  // almost all of them, pays nothing for the check.
+  int64_t u16 = tsi_utf8_measure(buf, got);
+  if (u16 < 0) {
+    size_t fixed_n = 0;
+    int64_t fixed_u = 0;
+    char *fixed = tsi_utf8_repair(buf, got, &fixed_n, &fixed_u);
+    tsi_big_free(buf, cap + 1);
+    if (!fixed) {
+      f->err = ENOMEM;
+      f->call = "read";
+      f->form = FS_BARE;
+      return;
+    }
+    buf = fixed;
+    cap = got = fixed_n;
+    u16 = fixed_u;
+  }
+  f->u16 = u16;
+  f->data = buf;
+  f->len = (int64_t)got;
+}
+
+static void read_done(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (!fs_rejected(f)) {
+    // Adopted rather than copied. The bytes are already in a block of their
+    // own and the string can own that block directly, so the loop thread does
+    // no work here at all beyond wrapping a pointer.
+    TsString *s = tsi_str_own(f->data, f->len, f->u16);
+    f->data = NULL;
+    tsi_promise_settle_str(f->promise, s);
+  }
+  ts_promise_drop(f->promise);
+  fs_free(f);
+}
+
+TsPromise *ts_read_file_async(TsString *path) {
+  FsWork *f = fs_new(tsi_promise_for_str());
+  f->path = fs_dup(path);
+  return fs_start(f, read_run, read_done);
+}
+
+// ------------------------------------------------- writeFile / appendFile
+
+// Overwritten in place and shortened only if there is something to shorten,
+// rather than emptied first by `O_TRUNC`.
+//
+// `O_TRUNC` frees every page the file had before a single byte is written, and
+// the write then allocates them all again. Overwriting touches each page once,
+// and the old length says whether anything is left over to cut. Measured at
+// 4 MB a write, a hundred writes: 95 ms for `O_TRUNC`, 58 for truncating
+// afterwards unconditionally, 52 for asking first. The file that results is
+// byte for byte the same, and none of the three is atomic against another
+// process reading, which node does not promise either.
+static void write_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (f->append ? O_APPEND : 0);
+  int fd = open(f->path, flags, 0666);
+  if (fd < 0) {
+    fs_fail(f, "open", FS_ONE_PATH);
+    return;
+  }
+  // Appending never shortens anything, so it is the one form with no tail to
+  // think about.
+  off_t before = 0;
+  if (!f->append) {
+    struct stat st;
+    if (fstat(fd, &st) == 0) before = st.st_size;
+  }
+  const char *bytes = f->payload ? f->payload->data : "";
+  size_t off = 0;
+  while (off < (size_t)f->len) {
+    ssize_t n = write(fd, bytes + off, (size_t)f->len - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      fs_fail(f, "write", FS_BARE);
+      close(fd);
+      return;
+    }
+    off += (size_t)n;
+  }
+  if (before > (off_t)f->len && ftruncate(fd, (off_t)f->len) != 0) {
+    fs_fail(f, "ftruncate", FS_ONE_PATH);
+  }
+  close(fd);
+}
+
+// The one place a pool thread reads through a counted pointer, and the reason
+// it is allowed here and nowhere else: the string is flattened and its count
+// raised on this thread, before the work is handed over, so the pool thread
+// only ever loads bytes from a buffer that cannot move or be freed underneath
+// it. The reference goes back in `fs_free`, on the loop thread.
+//
+// What the rule in `pool.h` forbids is *allocating* off the loop thread, the
+// bump allocator being one unlocked global. Copying the payload to obey the
+// letter of it would double the cost of every large write.
+TsPromise *ts_write_file_async(TsString *path, TsString *data, int32_t append) {
+  FsWork *f = fs_new(tsi_promise_for_void());
+  f->path = fs_dup(path);
+  f->append = append;
+  f->len = data ? data->len : 0;
+  if (data) {
+    // Flattened here: a rope has no bytes to point at until it is, and
+    // flattening allocates.
+    ts_str_flatten(data);
+    ts_str_dup(data);
+    f->payload = data;
+  }
+  return fs_start(f, write_run, void_done);
+}
+
+// --------------------------------------------- unlink / rm / rmdir / mkdir
+
+static void unlink_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (unlink(f->path) != 0) fs_fail(f, "unlink", FS_ONE_PATH);
+}
+
+TsPromise *ts_unlink_async(TsString *path) {
+  FsWork *f = fs_new(tsi_promise_for_void());
+  f->path = fs_dup(path);
+  return fs_start(f, unlink_run, void_done);
+}
+
+// `rm` is not `unlink` with another name: node stats first, so a missing path
+// is reported against `lstat`, and a directory without `recursive` is an error
+// of node's own rather than the one the syscall would have given.
+static void rm_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  struct stat st;
+  if (lstat(f->path, &st) != 0) {
+    fs_fail(f, "lstat", FS_ONE_PATH);
+    return;
+  }
+  if (S_ISDIR(st.st_mode)) {
+    f->err = EISDIR;
+    f->call = "rm";
+    f->form = FS_RM_DIR;
+    return;
+  }
+  if (unlink(f->path) != 0) fs_fail(f, "unlink", FS_ONE_PATH);
+}
+
+TsPromise *ts_rm_async(TsString *path, int64_t on_dir) {
+  FsWork *f = fs_new(tsi_promise_for_void());
+  f->path = fs_dup(path);
+  f->on_dir = (int32_t)on_dir;
+  return fs_start(f, rm_run, void_done);
+}
+
+static void rmdir_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (rmdir(f->path) != 0) fs_fail(f, "rmdir", FS_ONE_PATH);
+}
+
+TsPromise *ts_rmdir_async(TsString *path) {
+  FsWork *f = fs_new(tsi_promise_for_void());
+  f->path = fs_dup(path);
+  return fs_start(f, rmdir_run, void_done);
+}
+
+// Node's `mkdir` without `recursive` reports EEXIST rather than swallowing it,
+// so this does not take the flag `mkdirSync` does.
+static void mkdir_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (mkdir(f->path, 0777) != 0) fs_fail(f, "mkdir", FS_ONE_PATH);
+}
+
+TsPromise *ts_mkdir_async(TsString *path) {
+  FsWork *f = fs_new(tsi_promise_for_void());
+  f->path = fs_dup(path);
+  return fs_start(f, mkdir_run, void_done);
+}
+
+static void access_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (access(f->path, F_OK) != 0) fs_fail(f, "access", FS_ONE_PATH);
+}
+
+TsPromise *ts_access_async(TsString *path) {
+  FsWork *f = fs_new(tsi_promise_for_void());
+  f->path = fs_dup(path);
+  return fs_start(f, access_run, void_done);
+}
+
+// ------------------------------------------------------- rename / copyFile
+
+static void rename_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (rename(f->path, f->dest) != 0) fs_fail(f, "rename", FS_TWO_PATHS);
+}
+
+TsPromise *ts_rename_async(TsString *from, TsString *to) {
+  FsWork *f = fs_new(tsi_promise_for_void());
+  f->path = fs_dup(from);
+  f->dest = fs_dup(to);
+  return fs_start(f, rename_run, void_done);
+}
+
+static void copy_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  int in = open(f->path, O_RDONLY | O_CLOEXEC);
+  if (in < 0) {
+    fs_fail(f, "copyfile", FS_TWO_PATHS);
+    return;
+  }
+  int out = open(f->dest, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+  if (out < 0) {
+    fs_fail(f, "copyfile", FS_TWO_PATHS);
+    close(in);
+    return;
+  }
+  char buf[65536];
+  for (;;) {
+    ssize_t n = read(in, buf, sizeof buf);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      fs_fail(f, "copyfile", FS_TWO_PATHS);
+      break;
+    }
+    if (n == 0) break;
+    ssize_t off = 0;
+    while (off < n) {
+      ssize_t k = write(out, buf + off, (size_t)(n - off));
+      if (k < 0) {
+        if (errno == EINTR) continue;
+        fs_fail(f, "copyfile", FS_TWO_PATHS);
+        off = n;
+        n = 0;
+        break;
+      }
+      off += k;
+    }
+    if (f->err) break;
+  }
+  close(in);
+  close(out);
+}
+
+TsPromise *ts_copy_file_async(TsString *from, TsString *to) {
+  FsWork *f = fs_new(tsi_promise_for_void());
+  f->path = fs_dup(from);
+  f->dest = fs_dup(to);
+  return fs_start(f, copy_run, void_done);
+}
+
+// ----------------------------------------------------------------- readdir
+
+// Node's order, which is not the directory's: libuv reads a directory through
+// `scandir` and sorts with `strcmp`, and that sort is why the error names
+// `scandir` rather than `readdir`.
+static int name_cmp(const void *a, const void *b) {
+  const char *const *x = a;
+  const char *const *y = b;
+  return strcmp(*x, *y);
+}
+
+static void readdir_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  DIR *d = opendir(f->path);
+  if (!d) {
+    fs_fail(f, "scandir", FS_ONE_PATH);
+    return;
+  }
+  size_t cap = 16;
+  char **names = malloc(cap * sizeof *names);
+  if (!names) {
+    f->err = ENOMEM;
+    f->call = "scandir";
+    f->form = FS_ONE_PATH;
+    closedir(d);
+    return;
+  }
+  size_t n = 0;
+  struct dirent *e;
+  errno = 0;
+  while ((e = readdir(d))) {
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    if (n == cap) {
+      size_t next = cap * 2;
+      char **bigger = realloc(names, next * sizeof *names);
+      if (!bigger) {
+        f->err = ENOMEM;
+        f->call = "scandir";
+        f->form = FS_ONE_PATH;
+        break;
+      }
+      names = bigger;
+      cap = next;
+    }
+    names[n] = strdup(e->d_name);
+    if (!names[n]) {
+      f->err = ENOMEM;
+      f->call = "scandir";
+      f->form = FS_ONE_PATH;
+      break;
+    }
+    n++;
+    errno = 0;
+  }
+  if (!f->err && errno) fs_fail(f, "scandir", FS_ONE_PATH);
+  closedir(d);
+  qsort(names, n, sizeof *names, name_cmp);
+  f->names = names;
+  f->count = (int64_t)n;
+}
+
+static void readdir_done(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (!fs_rejected(f)) {
+    TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+    for (int64_t i = 0; i < f->count; i++) {
+      TsString *s = ts_str_new_lit(f->names[i]);
+      memcpy(ts_array_push_slot(out), &s, 8);
+    }
+    tsi_promise_settle_array(f->promise, out);
+  }
+  ts_promise_drop(f->promise);
+  fs_free(f);
+}
+
+TsPromise *ts_readdir_async(TsString *path) {
+  FsWork *f = fs_new(tsi_promise_for_array());
+  f->path = fs_dup(path);
+  return fs_start(f, readdir_run, readdir_done);
+}
+
+// ------------------------------------------------------- the metadata half
+
+static void stat_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  int ok = f->nofollow ? lstat(f->path, &f->st) : stat(f->path, &f->st);
+  if (ok != 0) fs_fail(f, f->nofollow ? "lstat" : "stat", FS_ONE_PATH);
+}
+
+static void stats_done(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (!fs_rejected(f)) tsi_promise_settle_ptr(f->promise, stats_new(&f->st));
+  ts_promise_drop(f->promise);
+  fs_free(f);
+}
+
+TsPromise *ts_stat_async(TsString *path, int32_t nofollow) {
+  FsWork *f = fs_new(tsi_promise_for(&ts_elem_stats));
+  f->path = fs_dup(path);
+  f->nofollow = nofollow;
+  return fs_start(f, stat_run, stats_done);
+}
+
+// ------------------------------------------------------------------ open
+//
+// Node's own flag spellings, which are what a program writes. An unknown one
+// is its own error rather than whatever `open` would have made of it.
+static int open_flags(const char *flag, int *out) {
+  if (!strcmp(flag, "r")) return *out = O_RDONLY, 1;
+  if (!strcmp(flag, "r+")) return *out = O_RDWR, 1;
+  if (!strcmp(flag, "rs") || !strcmp(flag, "sr"))
+    return *out = O_RDONLY | O_SYNC, 1;
+  if (!strcmp(flag, "rs+") || !strcmp(flag, "sr+"))
+    return *out = O_RDWR | O_SYNC, 1;
+  if (!strcmp(flag, "w")) return *out = O_TRUNC | O_CREAT | O_WRONLY, 1;
+  if (!strcmp(flag, "wx") || !strcmp(flag, "xw"))
+    return *out = O_TRUNC | O_CREAT | O_WRONLY | O_EXCL, 1;
+  if (!strcmp(flag, "w+")) return *out = O_TRUNC | O_CREAT | O_RDWR, 1;
+  if (!strcmp(flag, "wx+") || !strcmp(flag, "xw+"))
+    return *out = O_TRUNC | O_CREAT | O_RDWR | O_EXCL, 1;
+  if (!strcmp(flag, "a")) return *out = O_APPEND | O_CREAT | O_WRONLY, 1;
+  if (!strcmp(flag, "ax") || !strcmp(flag, "xa"))
+    return *out = O_APPEND | O_CREAT | O_WRONLY | O_EXCL, 1;
+  if (!strcmp(flag, "a+")) return *out = O_APPEND | O_CREAT | O_RDWR, 1;
+  if (!strcmp(flag, "ax+") || !strcmp(flag, "xa+"))
+    return *out = O_APPEND | O_CREAT | O_RDWR | O_EXCL, 1;
+  return 0;
+}
+
+static void open_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  int fd = open(f->path, (int)f->a | O_CLOEXEC, 0666);
+  if (fd < 0) {
+    fs_fail(f, "open", FS_ONE_PATH);
+    return;
+  }
+  f->descriptor = fd;
+}
+
+static void handle_done(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (!fs_rejected(f)) {
+    tsi_promise_settle_ptr(f->promise, fh_new(f->descriptor));
+  } else if (f->descriptor >= 0) {
+    close(f->descriptor);
+  }
+  ts_promise_drop(f->promise);
+  fs_free(f);
+}
+
+TsPromise *ts_open_async(TsString *path, TsString *flag) {
+  FsWork *f = fs_new(tsi_promise_for(&ts_elem_fh));
+  f->path = fs_dup(path);
+  f->descriptor = -1;
+  int flags = 0;
+  const char *spelling = flag ? tsi_cstr(flag) : "r";
+  if (!open_flags(spelling ? spelling : "r", &flags)) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "Unknown file open flag: %s",
+             spelling ? spelling : "");
+    TsPromise *p = f->promise;
+    tsi_promise_settle_error(p, msg);
+    ts_promise_drop(p);
+    fs_free(f);
+    return p;
+  }
+  f->a = (double)flags;
+  return fs_start(f, open_run, handle_done);
+}
+
+// -------------------------------------------------- the rest of the surface
+
+static void chmod_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (chmod(f->path, (mode_t)f->a) != 0) fs_fail(f, "chmod", FS_ONE_PATH);
+}
+
+TsPromise *ts_chmod_async(TsString *path, double mode) {
+  FsWork *f = fs_new(tsi_promise_for_void());
+  f->path = fs_dup(path);
+  f->a = mode;
+  return fs_start(f, chmod_run, void_done);
+}
+
+static void chown_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  int ok = f->nofollow ? lchown(f->path, (uid_t)f->a, (gid_t)f->b)
+                       : chown(f->path, (uid_t)f->a, (gid_t)f->b);
+  if (ok != 0) fs_fail(f, f->nofollow ? "lchown" : "chown", FS_ONE_PATH);
+}
+
+TsPromise *ts_chown_async(TsString *path, double uid, double gid,
+                          int32_t nofollow) {
+  FsWork *f = fs_new(tsi_promise_for_void());
+  f->path = fs_dup(path);
+  f->a = uid;
+  f->b = gid;
+  f->nofollow = nofollow;
+  return fs_start(f, chown_run, void_done);
+}
+
+// `link(existing, new)` and `symlink(target, path)` take their two arguments
+// in the same order, so one work item serves both.
+static void link_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  int ok = f->nofollow ? symlink(f->path, f->dest) : link(f->path, f->dest);
+  if (ok != 0) fs_fail(f, f->nofollow ? "symlink" : "link", FS_TWO_PATHS);
+}
+
+TsPromise *ts_link_async(TsString *from, TsString *to, int32_t symbolic) {
+  FsWork *f = fs_new(tsi_promise_for_void());
+  f->path = fs_dup(from);
+  f->dest = fs_dup(to);
+  f->nofollow = symbolic;
+  return fs_start(f, link_run, void_done);
+}
+
+// The completion for the two that answer a path: `readlink` and `realpath`.
+// The bytes crossed as plain memory and become a string here.
+static void path_done(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (!fs_rejected(f)) {
+    tsi_promise_settle_str(f->promise, ts_str_new_lit(f->data ? f->data : ""));
+  }
+  ts_promise_drop(f->promise);
+  fs_free(f);
+}
+
+static void readlink_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  size_t cap = 256;
+  for (;;) {
+    char *buf = malloc(cap + 1);
+    if (!buf) {
+      f->err = ENOMEM;
+      f->call = "readlink";
+      f->form = FS_ONE_PATH;
+      return;
+    }
+    ssize_t n = readlink(f->path, buf, cap);
+    if (n < 0) {
+      free(buf);
+      fs_fail(f, "readlink", FS_ONE_PATH);
+      return;
+    }
+    // A result that exactly fills the buffer may have been truncated, and
+    // `readlink` has no way to say which, so it is read again with room.
+    if ((size_t)n < cap) {
+      buf[n] = 0;
+      f->data = buf;
+      f->len = n;
+      return;
+    }
+    free(buf);
+    cap *= 2;
+  }
+}
+
+TsPromise *ts_readlink_async(TsString *path) {
+  FsWork *f = fs_new(tsi_promise_for_str());
+  f->path = fs_dup(path);
+  return fs_start(f, readlink_run, path_done);
+}
+
+static void realpath_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  char *resolved = realpath(f->path, NULL);
+  if (!resolved) {
+    fs_fail(f, "realpath", FS_ONE_PATH);
+    return;
+  }
+  f->data = resolved;
+  f->len = (int64_t)strlen(resolved);
+}
+
+TsPromise *ts_realpath_async(TsString *path) {
+  FsWork *f = fs_new(tsi_promise_for_str());
+  f->path = fs_dup(path);
+  return fs_start(f, realpath_run, path_done);
+}
+
+// Node opens the path and truncates the descriptor, so a failure to reach the
+// file is reported against `open` rather than against `truncate`.
+static void truncate_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  int fd = open(f->path, O_WRONLY | O_CLOEXEC);
+  if (fd < 0) {
+    fs_fail(f, "open", FS_ONE_PATH);
+    return;
+  }
+  if (ftruncate(fd, (off_t)f->a) != 0) fs_fail(f, "ftruncate", FS_ONE_PATH);
+  close(fd);
+}
+
+TsPromise *ts_truncate_async(TsString *path, double length) {
+  FsWork *f = fs_new(tsi_promise_for_void());
+  f->path = fs_dup(path);
+  f->a = length;
+  return fs_start(f, truncate_run, void_done);
+}
+
+// Seconds since the epoch, which is what node takes when it is handed numbers.
+// `utimensat` covers both forms, which `utimes` and `lutimes` do not: the
+// second of those is not POSIX and is missing on some platforms.
+static void utimes_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  struct timespec times[2];
+  times[0].tv_sec = (time_t)f->a;
+  times[0].tv_nsec = (long)((f->a - (double)(time_t)f->a) * 1e9);
+  times[1].tv_sec = (time_t)f->b;
+  times[1].tv_nsec = (long)((f->b - (double)(time_t)f->b) * 1e9);
+  int flags = f->nofollow ? AT_SYMLINK_NOFOLLOW : 0;
+  if (utimensat(AT_FDCWD, f->path, times, flags) != 0)
+    fs_fail(f, f->nofollow ? "lutime" : "utime", FS_ONE_PATH);
+}
+
+TsPromise *ts_utimes_async(TsString *path, double atime, double mtime,
+                           int32_t nofollow) {
+  FsWork *f = fs_new(tsi_promise_for_void());
+  f->path = fs_dup(path);
+  f->a = atime;
+  f->b = mtime;
+  f->nofollow = nofollow;
+  return fs_start(f, utimes_run, void_done);
+}
+
+// Six `X`s are what `mkdtemp` replaces, and the directory that was made is
+// what comes back. The error names the generated path rather than the prefix,
+// which is what node prints too.
+static void mkdtemp_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  size_t n = strlen(f->path);
+  char *tpl = malloc(n + 7);
+  if (!tpl) {
+    f->err = ENOMEM;
+    f->call = "mkdtemp";
+    f->form = FS_ONE_PATH;
+    return;
+  }
+  memcpy(tpl, f->path, n);
+  memcpy(tpl + n, "XXXXXX", 7);
+  if (!mkdtemp(tpl)) {
+    // The template has been overwritten with the name that was tried, which is
+    // the one node names in the message.
+    free(f->path);
+    f->path = tpl;
+    fs_fail(f, "mkdtemp", FS_ONE_PATH);
+    return;
+  }
+  f->data = tpl;
+  f->len = (int64_t)strlen(tpl);
+}
+
+TsPromise *ts_mkdtemp_async(TsString *prefix) {
+  FsWork *f = fs_new(tsi_promise_for_str());
+  f->path = fs_dup(prefix);
+  return fs_start(f, mkdtemp_run, path_done);
+}
+
+// `cp` is `copyFile` that stats first, so a directory is refused the way node
+// refuses it rather than however `open` happens to fail, and a missing source
+// is reported against `lstat`.
+static void cp_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  struct stat st;
+  if (lstat(f->path, &st) != 0) {
+    fs_fail(f, "lstat", FS_ONE_PATH);
+    return;
+  }
+  if (S_ISDIR(st.st_mode)) {
+    f->err = EISDIR;
+    f->call = "cp";
+    f->form = FS_CP_DIR;
+    return;
+  }
+  copy_run(w);
+}
+
+TsPromise *ts_cp_async(TsString *from, TsString *to, int64_t on_dir) {
+  FsWork *f = fs_new(tsi_promise_for_void());
+  f->path = fs_dup(from);
+  f->dest = fs_dup(to);
+  f->on_dir = (int32_t)on_dir;
+  return fs_start(f, cp_run, void_done);
+}
+
+// ---------------------------------------------------- the descriptor half
+//
+// The same operations against an open descriptor rather than a path. A
+// reference to the handle is held across the work, so the descriptor cannot be
+// closed underneath the pool thread, and given back on the loop thread.
+
+static FsWork *fh_work(TsFileHandle *h, TsPromise *promise) {
+  FsWork *f = fs_new(promise);
+  ts_fh_dup(h);
+  f->handle = h;
+  f->descriptor = h->fd;
+  return f;
+}
+
+// Every one of these reports against a closed handle the way node does, which
+// is not the way a syscall would: the message is two words of node's own.
+static int fh_closed(FsWork *f) {
+  if (f->descriptor >= 0) return 0;
+  f->err = EBADF;
+  f->call = "read";
+  f->form = FS_CLOSED;
+  return 1;
+}
+
+static void fh_close_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (f->descriptor < 0) return;
+  if (close(f->descriptor) != 0) fs_fail(f, "close", FS_BARE);
+}
+
+static void fh_close_done(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  // Taken here rather than in the work: the handle is a counted value and the
+  // loop thread is the only one that may touch one.
+  if (f->handle) f->handle->fd = -1;
+  void_done(w);
+}
+
+// Closing twice is not an error under node and the second one resolves.
+TsPromise *ts_fh_close(TsFileHandle *h) {
+  FsWork *f = fh_work(h, tsi_promise_for_void());
+  return fs_start(f, fh_close_run, fh_close_done);
+}
+
+static void fh_read_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (fh_closed(f)) return;
+  struct stat st;
+  if (fstat(f->descriptor, &st) != 0) {
+    fs_fail(f, "fstat", FS_BARE);
+    return;
+  }
+  size_t cap = S_ISREG(st.st_mode) && st.st_size > 0 ? (size_t)st.st_size : 4096;
+  char *buf = tsi_big_alloc(cap + 1);
+  if (!buf) {
+    f->err = ENOMEM;
+    f->call = "read";
+    f->form = FS_BARE;
+    return;
+  }
+  size_t got = 0;
+  for (;;) {
+    if (got == cap) {
+      size_t next = cap * 2;
+      char *bigger = realloc(buf, next + 1);
+      if (!bigger) {
+        tsi_big_free(buf, cap + 1);
+        f->err = ENOMEM;
+        f->call = "read";
+        f->form = FS_BARE;
+        return;
+      }
+      buf = bigger;
+      cap = next;
+    }
+    ssize_t n = read(f->descriptor, buf + got, cap - got);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      fs_fail(f, "read", FS_BARE);
+      tsi_big_free(buf, cap + 1);
+      return;
+    }
+    if (n == 0) break;
+    got += (size_t)n;
+  }
+  if (cap != got) {
+    char *fitted = realloc(buf, got + 1);
+    if (fitted) buf = fitted;
+    cap = got;
+  }
+  buf[got] = 0;
+  int64_t u16 = tsi_utf8_measure(buf, got);
+  if (u16 < 0) {
+    size_t fixed_n = 0;
+    int64_t fixed_u = 0;
+    char *fixed = tsi_utf8_repair(buf, got, &fixed_n, &fixed_u);
+    tsi_big_free(buf, cap + 1);
+    if (!fixed) {
+      f->err = ENOMEM;
+      f->call = "read";
+      f->form = FS_BARE;
+      return;
+    }
+    buf = fixed;
+    got = fixed_n;
+    u16 = fixed_u;
+  }
+  f->u16 = u16;
+  f->data = buf;
+  f->len = (int64_t)got;
+}
+
+TsPromise *ts_fh_read_file(TsFileHandle *h) {
+  FsWork *f = fh_work(h, tsi_promise_for_str());
+  return fs_start(f, fh_read_run, read_done);
+}
+
+static void fh_write_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (fh_closed(f)) return;
+  // An append writes where the file ends now; a write puts the bytes where the
+  // handle is and leaves whatever follows, which is what node does with a
+  // descriptor rather than a path.
+  if (f->append && lseek(f->descriptor, 0, SEEK_END) < 0) {
+    fs_fail(f, "write", FS_BARE);
+    return;
+  }
+  const char *bytes = f->payload ? f->payload->data : "";
+  size_t off = 0;
+  while (off < (size_t)f->len) {
+    ssize_t n = write(f->descriptor, bytes + off, (size_t)f->len - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      fs_fail(f, "write", FS_BARE);
+      return;
+    }
+    off += (size_t)n;
+  }
+}
+
+TsPromise *ts_fh_write_file(TsFileHandle *h, TsString *data, int32_t append) {
+  FsWork *f = fh_work(h, tsi_promise_for_void());
+  f->append = append;
+  f->len = data ? data->len : 0;
+  if (data) {
+    ts_str_flatten(data);
+    ts_str_dup(data);
+    f->payload = data;
+  }
+  return fs_start(f, fh_write_run, void_done);
+}
+
+static void fh_stat_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (fh_closed(f)) return;
+  if (fstat(f->descriptor, &f->st) != 0) fs_fail(f, "fstat", FS_BARE);
+}
+
+TsPromise *ts_fh_stat(TsFileHandle *h) {
+  FsWork *f = fh_work(h, tsi_promise_for(&ts_elem_stats));
+  return fs_start(f, fh_stat_run, stats_done);
+}
+
+static void fh_truncate_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (fh_closed(f)) return;
+  if (ftruncate(f->descriptor, (off_t)f->a) != 0)
+    fs_fail(f, "ftruncate", FS_BARE);
+}
+
+TsPromise *ts_fh_truncate(TsFileHandle *h, double length) {
+  FsWork *f = fh_work(h, tsi_promise_for_void());
+  f->a = length;
+  return fs_start(f, fh_truncate_run, void_done);
+}
+
+static void fh_chmod_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (fh_closed(f)) return;
+  if (fchmod(f->descriptor, (mode_t)f->a) != 0) fs_fail(f, "fchmod", FS_BARE);
+}
+
+TsPromise *ts_fh_chmod(TsFileHandle *h, double mode) {
+  FsWork *f = fh_work(h, tsi_promise_for_void());
+  f->a = mode;
+  return fs_start(f, fh_chmod_run, void_done);
+}
+
+static void fh_chown_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (fh_closed(f)) return;
+  if (fchown(f->descriptor, (uid_t)f->a, (gid_t)f->b) != 0)
+    fs_fail(f, "fchown", FS_BARE);
+}
+
+TsPromise *ts_fh_chown(TsFileHandle *h, double uid, double gid) {
+  FsWork *f = fh_work(h, tsi_promise_for_void());
+  f->a = uid;
+  f->b = gid;
+  return fs_start(f, fh_chown_run, void_done);
+}
+
+static void fh_utimes_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (fh_closed(f)) return;
+  struct timespec times[2];
+  times[0].tv_sec = (time_t)f->a;
+  times[0].tv_nsec = (long)((f->a - (double)(time_t)f->a) * 1e9);
+  times[1].tv_sec = (time_t)f->b;
+  times[1].tv_nsec = (long)((f->b - (double)(time_t)f->b) * 1e9);
+  if (futimens(f->descriptor, times) != 0) fs_fail(f, "futime", FS_BARE);
+}
+
+TsPromise *ts_fh_utimes(TsFileHandle *h, double atime, double mtime) {
+  FsWork *f = fh_work(h, tsi_promise_for_void());
+  f->a = atime;
+  f->b = mtime;
+  return fs_start(f, fh_utimes_run, void_done);
+}
+
+static void fh_sync_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (fh_closed(f)) return;
+  // `fdatasync` writes the data without the metadata that only describes when
+  // it was written. macOS spells it `F_FULLFSYNC` or not at all, so the plain
+  // one stands in there.
+#if defined(__linux__)
+  int ok = f->append ? fdatasync(f->descriptor) : fsync(f->descriptor);
+#else
+  int ok = fsync(f->descriptor);
+#endif
+  if (ok != 0) fs_fail(f, f->append ? "fdatasync" : "fsync", FS_BARE);
+}
+
+TsPromise *ts_fh_sync(TsFileHandle *h, int32_t data_only) {
+  FsWork *f = fh_work(h, tsi_promise_for_void());
+  f->append = data_only;
+  return fs_start(f, fh_sync_run, void_done);
+}

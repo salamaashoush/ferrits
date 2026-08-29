@@ -7,6 +7,8 @@
 #include "rt.h"
 #include "collections.h"
 #include "except.h"
+#include "http.h"
+#include "net.h"
 #include "text.h"
 
 #include <stdatomic.h>
@@ -105,6 +107,11 @@ struct TsTask {
   // which of that task's children are the group's rather than its own.
   struct TsGroup *group;
   TsTask *next;
+  // The promise this task was parked on before its body ever ran, which is
+  // what `then` does: the turn a reaction owes is spent at registration, so
+  // the `await` its body starts with has already been paid for and takes the
+  // value rather than yielding again. Cleared the first time it is used.
+  TsPromise *reaction_src;
 };
 
 typedef struct TsGroup TsGroup;
@@ -224,6 +231,11 @@ typedef struct TsLoop {
   // Work finished on a pool thread and posted back here. The third thing that
   // can make a stalled loop move, alongside a timer and a descriptor.
   TsQueue pool;
+  // Whether the task now running was resumed by the scheduler rather than
+  // entered by a caller that is still on the stack. It decides whether an
+  // `await` may skip its turn: a caller waiting below is something that would
+  // have run in that turn, and the ready queue does not know about it.
+  int32_t from_scheduler;
 } TsLoop;
 
 static TsLoop the_loop;
@@ -443,6 +455,42 @@ void tsi_promise_settle_str(TsPromise *p, TsString *s) {
   settle(p, 1, bits, NULL, NULL);
 }
 
+TsPromise *tsi_promise_for_void(void) { return ts_promise_new_of(NULL); }
+
+// Nothing crosses, so there is nothing to hand over: the completion has
+// already done whatever the promise was waiting for.
+void tsi_promise_settle_void(TsPromise *p) { settle(p, 1, 0, NULL, NULL); }
+
+TsPromise *tsi_promise_for_array(void) { return ts_promise_new_of(&ts_elem_array); }
+
+void tsi_promise_settle_array(TsPromise *p, TsArray *a) {
+  uint64_t bits = 0;
+  memcpy(&bits, &a, sizeof a);
+  // Handed over rather than lent, exactly as the string case is.
+  settle(p, 1, bits, NULL, NULL);
+}
+
+// A number is not counted, so the promise needs no operations for it. What it
+// does need is the representation: a promise carries a `number` as the bits of
+// a double, whether or not the code awaiting it holds numbers as integers, and
+// `build.rs` unpacks it that way at every await.
+TsPromise *tsi_promise_for_num(void) { return ts_promise_new_of(NULL); }
+
+void tsi_promise_settle_num(TsPromise *p, double v) {
+  uint64_t bits = 0;
+  memcpy(&bits, &v, sizeof v);
+  settle(p, 1, bits, NULL, NULL);
+}
+
+TsPromise *tsi_promise_for(const TsElemOps *ops) { return ts_promise_new_of(ops); }
+
+// Handed over rather than lent, exactly as the string and array cases are.
+void tsi_promise_settle_ptr(TsPromise *p, void *v) {
+  uint64_t bits = 0;
+  memcpy(&bits, &v, sizeof v);
+  settle(p, 1, bits, NULL, NULL);
+}
+
 // A failure that has to reach a `catch`, laid out as the program's own `Error`
 // so `instanceof` and `.message` both answer on it. The layout comes from
 // `ts_set_error_layout`, exactly as a synthesised CancellationError's does.
@@ -523,20 +571,30 @@ static void agen_after_step(TsAsyncGen *g);
 // An async generator has a third way out: it reached a `yield`, which neither
 // parks nor finishes. Its task is entered once per `next()` rather than once,
 // so what happens afterwards is its own.
-static void enter(TsTask *t) {
+// `scheduled` is whether this is the loop resuming a parked task, as against a
+// spawner running a body up to its first `await`. Only the first kind may skip
+// an empty turn: the second has a caller on the stack waiting to carry on, and
+// carrying on is what the turn is for.
+static void enter_as(TsTask *t, int scheduled) {
   TsLoop *lp = cur_loop();
   TsTask *prev = lp->cur_task;
+  int32_t was = lp->from_scheduler;
+  lp->from_scheduler = scheduled;
   lp->cur_task = t;
   t->parked = 0;
   if (t->agen) t->agen->yielded = 0;
   t->resume(t->frame);
   lp->cur_task = prev;
+  lp->from_scheduler = was;
   if (t->agen) {
     agen_after_step(t->agen);
     return;
   }
   if (!t->parked) finish_task(t);
 }
+
+// Everything but the scheduler enters a body with a caller behind it.
+static void enter(TsTask *t) { enter_as(t, 0); }
 
 // JavaScript runs an async body synchronously up to its first `await`, so the
 // spawner enters it here rather than queueing it.
@@ -556,6 +614,37 @@ TsPromise *ts_spawn(void (*entry)(void *), void *frame, void (*drop_frame)(void 
   TsPromise *p = t->promise;
   enter(t);
   return p;
+}
+
+// A continuation the runtime itself owns, entered when `p` settles.
+//
+// Everything that waits in this loop is either compiled code with a resume
+// point or a completion posted from a pool thread. This is the third kind, and
+// it exists because the HTTP server calls a handler that may answer a promise:
+// there was no way for C to say "carry on when this settles" without one.
+//
+// A task is the right shape for it. `resume` is a C function rather than a
+// body the compiler split at an `await`, and the scheduler cannot tell the
+// difference: it enters the task when the promise settles, and `finish_task`
+// releases `ctx` through `drop` afterwards. So `resume` reads what it needs and
+// leaves the freeing alone.
+void tsi_promise_continue(TsPromise *p, void (*resume)(void *), void *ctx,
+                          void (*drop)(void *)) {
+  TsTask *t = tsi_bump_k(sizeof(TsTask), TS_K_TASK);
+  memset(t, 0, sizeof(TsTask));
+  t->resume = resume;
+  t->frame = ctx;
+  t->drop_frame = drop;
+  task_register(t);
+  cur_loop()->live_tasks++;
+  // This is what takes the outcome, so a rejection it is about to look at is
+  // not also reported as one nobody did.
+  p->handled = 1;
+  t->parked = 1;
+  // A promise that has already settled readied its waiters when it did, so
+  // there is no list left to join.
+  if (p->state) ready_push(t);
+  else wait_on(p, t);
 }
 
 // `ts_spawn` for a `then` reaction.
@@ -587,6 +676,10 @@ TsPromise *ts_spawn_reaction(void (*entry)(void *), void *frame,
   task_register(t);
   cur_loop()->live_tasks++;
   TsPromise *p = t->promise;
+  // Either way the task has now spent the turn a reaction owes, which is what
+  // `ts_await_ready` reads: its body starts with an `await` of this promise
+  // and that `await` must not yield a second time.
+  t->reaction_src = src;
   if (src->state) {
     // Already settled, so there is no list to join: it runs next turn.
     src->handled = 1;
@@ -620,10 +713,6 @@ void ts_task_park(TsPromise *p) {
   // with no unwind edge, so the exception would walk past the frame's
   // cleanups and out of `enter` into the event loop, which has no handler.
   //
-  // The check is here rather than in `ts_promise_settled` because this is the
-  // slow half. An `await` of a promise that has already settled never reaches
-  // this line, and that is what `benchmarks/micro/await.ts` measures a million
-  // of; the cost of cancellation there is the one load in `ts_await_value`.
   if (lp->cancel_armed
       && atomic_load_explicit(&lp->cur_task->cancelled, memory_order_relaxed)) {
     // Nothing is going to take this outcome, and the task did ask for it, so
@@ -633,8 +722,56 @@ void ts_task_park(TsPromise *p) {
     ready_push(lp->cur_task);
     return;
   }
+  // A promise that has already settled has no waiter list left to join: it
+  // readied everyone at the moment it settled. The task goes straight back on
+  // the ready queue instead, which is what makes `await` of a settled promise
+  // still cost a turn.
+  //
+  // It has to cost one. `await` yields whatever it is given, so
+  // `f(); console.log(2)` where `f` awaits a resolved promise prints 2 before
+  // whatever follows the await, and taking the value inline printed it after.
+  // That is promise ordering, which the contract says is node's, and it was
+  // wrong here for the sake of a fast path that skipped the turn.
+  if (p->state) {
+    lp->cur_task->parked = 1;
+    ready_push(lp->cur_task);
+    return;
+  }
   wait_on(p, lp->cur_task);
   lp->cur_task->parked = 1;
+}
+
+// Whether this `await` may take its value without yielding.
+//
+// Only one shape may: a `then` reaction, whose body is an `await` of the
+// promise it was registered on. `ts_spawn_reaction` parked it on that promise
+// before the body ever ran, so the turn the reaction owes has already been
+// spent and entering the body *is* the resumption. Yielding again would put it
+// behind an `await` of the same promise written after the `then`, which is the
+// opposite of the order node produces.
+//
+// Every other `await` yields, settled or not. That is what `await` means.
+int32_t ts_await_ready(TsPromise *p) {
+  TsLoop *lp = cur_loop();
+  if (!p->state) return 0;
+  if (lp->cur_task && lp->cur_task->reaction_src == p) {
+    lp->cur_task->reaction_src = NULL;
+    return 1;
+  }
+  // The other case, and the one that costs nothing to be right about: a turn
+  // is observable only if something else could run in it. Two things could.
+  // The ready queue is the microtask queue, and node drains that before it
+  // looks at a timer or a completed read, so an empty one means no other task
+  // may run first. And a body entered by a spawner has that spawner waiting on
+  // the stack below it, which is what `from_scheduler` asks about: yielding
+  // there returns to a caller that goes on to do observable things, and
+  // `resolved(); log("after")` prints them the wrong way round without it.
+  //
+  // With both answered, yielding to an empty queue and being resumed by the
+  // loop is the same program as carrying on, and carrying on is a third
+  // faster. `examples/conformance/await_ordering.ts` holds every line of this
+  // paragraph, one section each.
+  return lp->from_scheduler && !lp->ready_head;
 }
 
 // The fast half, and the only half a settled promise ever reaches.
@@ -830,33 +967,131 @@ int tsi_loop_submit(TsWork *w) {
   return tsi_pool_submit(&lp->pool, w);
 }
 
+int tsi_loop_watch(int fd, int was, int mask, void *tag) {
+  return tsi_poll_set(&cur_loop()->poll, fd, was, mask, tag);
+}
+
+// One batch of events, handed to whoever the tags belong to.
+//
+// The hazard this shape exists for: an event can name a watcher that an
+// earlier event in the same batch freed, and reading its tag then is a
+// use-after-free that appears under load and nowhere else. Holding a reference
+// on every tag before any of them is handled is what removes it. Deferring
+// closes would do the same job and is subtler, because it needs a second list
+// and a point in the turn at which draining it is safe.
+//
+// A tag of NULL is the wake, which belongs to no watcher.
+//
+// Two things own watched descriptors, a socket and an HTTP connection, and the
+// poller has one kind of tag for both. The `kind` in the first eight bytes of
+// every value the runtime lays out is what tells them apart, which is why the
+// routing is here rather than in either of them: the loop owns the poller, so
+// the loop is what knows the list.
+static void tag_dup(void *t) {
+  if (((const TsCounted *)t)->kind == TS_OBJ_HTTP) ts_http_dup(t);
+  else ts_watch_dup(t);
+}
+
+static void tag_drop(void *t) {
+  if (((const TsCounted *)t)->kind == TS_OBJ_HTTP) ts_http_drop(t);
+  else ts_watch_drop(t);
+}
+
+static void deliver(TsPollEvent *evs, int n) {
+  for (int i = 0; i < n; i++) {
+    if (evs[i].tag) tag_dup(evs[i].tag);
+  }
+  for (int i = 0; i < n; i++) {
+    if (!evs[i].tag) continue;
+    if (((const TsCounted *)evs[i].tag)->kind == TS_OBJ_HTTP) {
+      tsi_http_event(evs[i].tag, evs[i].what, evs[i].err);
+    } else {
+      tsi_watch_event(evs[i].tag, evs[i].what, evs[i].err);
+    }
+  }
+  for (int i = 0; i < n; i++) {
+    if (evs[i].tag) tag_drop(evs[i].tag);
+  }
+}
+
 static void pump_once(int block) {
   TsLoop *lp = cur_loop();
   // Completions first, on this thread. A `done` settles a promise, which puts
   // its waiters on the ready queue; like an event, it never resumes a task
   // from here, which is what keeps one task per pump.
+  int ran = 0;
   for (TsWork *w = tsi_pool_take(&lp->pool); w; w = tsi_pool_take(&lp->pool)) {
     w->done(w);
+    ran = 1;
   }
+  // Having run one is progress, and what it settled may be exactly what the
+  // caller is waiting on, so the caller gets to look before this waits again.
+  //
+  // Without it, a completion that registers a descriptor is followed by a wait
+  // on that descriptor in the same call, with the answer already in hand.
+  // `await serve(...)` at a module's top level hung on precisely that: the
+  // listening socket was armed by the completion and the loop then slept on it
+  // for ever, holding a settled promise nobody was going to look at. It
+  // happened only sometimes, because a loop that stole the work instead ran
+  // `done` and returned before it could reach the wait, and it could not
+  // happen at all while the only thing a completion did was settle.
+  if (ran) return;
   if (lp->ready_head) {
     TsTask *t = lp->ready_head;
     lp->ready_head = t->next;
     if (!lp->ready_head) lp->ready_tail = NULL;
-    enter(t);
+    enter_as(t, 1);
     return;
   }
   if (!lp->ntimers && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool)) return;
   // The root of the heap is the earliest. With no timer at all the wait is
   // open-ended, which only happens once something is registered.
+  //
+  // `ntimers` rather than `timers`, which is the heap's storage and stays
+  // allocated after the last timer has fired. Asking the array whether a timer
+  // is pending answered yes for the rest of the process, so a loop that had
+  // ever used `setTimeout` and was then waiting on a descriptor alone skipped
+  // the wait, fired no timer, and returned having done nothing: a spin on a
+  // core with the event sitting in the poller unread. A second request on a
+  // kept-alive connection is what walks that path, because every program here
+  // wrote its requests in one go and read the answers back without a timer in
+  // between.
   double wait = lp->ntimers ? lp->timers[0]->due_ms - now_ms_f() : -1;
-  if (wait != 0 && (wait > 0 || !lp->timers)) {
+  if (wait != 0 && (wait > 0 || !lp->ntimers)) {
     if (!block) return;
-    // An event never resumes a task from here: a handler pushes onto the
-    // ready queue and returns, which is what keeps one task per pump and so
-    // puts the microtask drain between two timer callbacks the way node does.
-    // Nothing registers yet, so the count is always zero.
+    // With no timer pending and no descriptor registered, a pool completion is
+    // the only thing that could wake this loop. Running one of them here, on
+    // this thread, therefore delays nothing: there is no other work this
+    // thread could have done while it slept. What it saves is both thread
+    // hand-offs, which is around fifty microseconds a call and is most of what
+    // a small file operation costs.
+    //
+    // A loop with a socket registered or a timer pending does not take this
+    // path, and neither does one whose work another thread has already
+    // started, so a server keeps its guarantee that the loop never blocks in a
+    // syscall.
+    if (!lp->ntimers && !lp->poll.watched) {
+      TsWork *mine = tsi_pool_steal(&lp->pool);
+      if (mine) {
+        mine->run(mine);
+        mine->done(mine);
+        return;
+      }
+    }
+    // Anything a connection rendered and held back goes out here, because
+    // this is the moment holding it stops being free: everything that could
+    // have added to the batch has run, and the next thing this thread does is
+    // sleep. Answers to one batch therefore leave in one `send` whether the
+    // handlers parked or not, and a handler that turns out to be slow costs
+    // the answers ahead of it nothing.
+    tsi_http_flush_held();
+    // An event never resumes a task from here: a handler settles a promise,
+    // which pushes its waiters onto the ready queue and returns. That is what
+    // keeps one task per pump and so puts the microtask drain between two
+    // timer callbacks the way node does.
     TsPollEvent evs[32];
-    (void)tsi_poll_wait(&lp->poll, wait, evs, 32);
+    int n = tsi_poll_wait(&lp->poll, wait, evs, 32);
+    deliver(evs, n);
   }
   fire_one_timer();
 }
@@ -1772,6 +2007,13 @@ TsPromise *ts_agen_step(TsAsyncGen *g) {
 
 // Whether the step this promise settled was the one that ended the body.
 int32_t ts_agen_step_done(TsPromise *p) { return p->agen_done; }
+
+void tsi_promise_end(TsPromise *p) {
+  p->agen_done = 1;
+  ts_promise_resolve(p, 0);
+}
+
+int32_t tsi_promise_ended(TsPromise *p) { return p->agen_done; }
 
 void ts_agen_yield(uint64_t bits) {
   TsAsyncGen *g = cur_agen_of(cur_loop()->cur_task);

@@ -10,6 +10,11 @@
 // work could not be started, in which case the caller still owns it.
 int tsi_loop_submit(TsWork *w);
 
+// Sets what this loop watches `fd` for, given what it watches it for today.
+// The socket layer is the only caller and holds `was` itself, which is what
+// keeps the loop free of a table keyed on descriptors.
+int tsi_loop_watch(int fd, int was, int mask, void *tag);
+
 typedef struct TsPromise TsPromise;
 
 // A pending promise that will hold a string, and the two ways to settle one
@@ -18,7 +23,54 @@ typedef struct TsPromise TsPromise;
 TsPromise *tsi_promise_for_str(void);
 void tsi_promise_settle_str(TsPromise *p, TsString *s);
 void tsi_promise_settle_error(TsPromise *p, const char *message);
+
+// The same pair for the other two things a completion settles with. A
+// `Promise<void>` carries no value and so needs no counting operations; an
+// array carries its own, because the promise owns what it holds until it is
+// dropped.
+TsPromise *tsi_promise_for_void(void);
+void tsi_promise_settle_void(TsPromise *p);
+TsPromise *tsi_promise_for_array(void);
+void tsi_promise_settle_array(TsPromise *p, TsArray *a);
+
+// The same pair for a number, which a socket read and a socket write both
+// answer. A promise carries a `number` as the bits of a double whatever the
+// representation the receiving code chose, so this is the one place that
+// conversion is written down.
+TsPromise *tsi_promise_for_num(void);
+void tsi_promise_settle_num(TsPromise *p, double v);
+
+// The same pair for any counted pointer, given the operations that release it.
+// A completion that builds a `Stats` or a `FileHandle` needs no helper of its
+// own, only the element table for what it built.
+TsPromise *tsi_promise_for(const TsElemOps *ops);
+void tsi_promise_settle_ptr(TsPromise *p, void *v);
 void ts_promise_dup(TsPromise *p);
 void ts_promise_drop(TsPromise *p);
+
+// A step that ended the sequence it stepped, and the question `for await` asks
+// after every one. The flag is one flag because an async generator and a
+// `ReadableStream` are the same pair from this side: a promise per step and a
+// question about whether it was the last, which is why a stream reuses the
+// lowering written for a generator rather than needing one of its own.
+void tsi_promise_end(TsPromise *p);
+int32_t tsi_promise_ended(TsPromise *p);
+
+// Carrying on in C when a promise settles.
+//
+// `resume(ctx)` is entered by the scheduler once `p` has an outcome, in a turn
+// of its own, and `drop(ctx)` runs after it. Reading the outcome is
+// `ts_promise_settled`, `ts_promise_take_value` and `ts_promise_take_error`,
+// each of which hands over a reference already taken.
+void tsi_promise_continue(TsPromise *p, void (*resume)(void *), void *ctx,
+                          void (*drop)(void *));
+
+// A promise with no value, and whether one has settled. The HTTP server holds
+// one that settles only when it is closed, which is what a program awaits to
+// stay up.
+TsPromise *ts_promise_new_of(const TsElemOps *value_ops);
+int32_t ts_promise_settled(TsPromise *p);
+uint64_t ts_promise_take_value(TsPromise *p);
+void *ts_promise_take_error(TsPromise *p);
 
 #endif

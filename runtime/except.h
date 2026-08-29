@@ -15,4 +15,12 @@ extern const TsElemOps *tsi_error_ops;
 void tsi_print_error(const char *what, void *exc);
 [[noreturn]] void ts_throw(void *exc, const TsElemOps *ops);
 
+// Throws the program's own `Error` carrying this message, which is how the
+// runtime reports a failure a `try` is meant to catch. The layout comes from
+// `ts_set_error_layout`: extending `Error` puts a vtable pointer in front of
+// the message, so filling one in by hand rather than asking would make every
+// offset wrong. A program that declares no `Error` has nothing to catch, so
+// this reports and stops instead.
+[[noreturn]] void tsi_throw_message(const char *message);
+
 #endif

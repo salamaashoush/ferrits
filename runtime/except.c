@@ -124,3 +124,16 @@ void tsi_print_error(const char *what, void *exc) {
   exit(1);
 }
 
+[[noreturn]] void tsi_throw_message(const char *message) {
+  if (!tsi_error_size) {
+    fputs("Uncaught Error: ", stderr);
+    fputs(message, stderr);
+    fputc('\n', stderr);
+    exit(1);
+  }
+  TsString *msg = ts_str_new_lit(message);
+  void *err = ts_alloc((int64_t)tsi_error_size);
+  if (tsi_error_vtable) memcpy(err, &tsi_error_vtable, sizeof tsi_error_vtable);
+  memcpy((char *)err + tsi_error_msg_off, &msg, sizeof msg);
+  ts_throw(err, tsi_error_ops);
+}

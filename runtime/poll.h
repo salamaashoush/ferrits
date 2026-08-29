@@ -50,9 +50,11 @@ typedef struct TsPoll {
   // The descriptor a wake writes to. kqueue wakes through EVFILT_USER and
   // needs none, so it stays -1 there.
   int wake_fd;
-  // Registrations outstanding. A loop with nothing ready, no timer and none of
-  // these is deadlocked rather than idle, which is the difference `ts_await`
-  // exits 13 on.
+  // Descriptors whose interest is not empty. A loop with nothing ready, no
+  // timer and none of these is deadlocked rather than idle, which is the
+  // difference `ts_await` exits 13 on. Counted per descriptor rather than per
+  // call, because kqueue registers a read and a write separately and a socket
+  // that is watched both ways is still one thing that can wake the loop.
   int64_t watched;
 } TsPoll;
 
@@ -65,10 +67,27 @@ typedef struct TsPoll {
 int tsi_poll_ensure(TsPoll *p);
 void tsi_poll_close(TsPoll *p);
 
-// `mask` is TS_POLL_READ, TS_POLL_WRITE or both. A registration that cannot
-// succeed answers zero with errno set: kqueue reports that inside the event
-// list rather than from the call, so a caller that only checks the return
-// value of `kevent` registers nothing and then waits for ever.
+// Sets what `fd` is watched for to exactly `mask`, given that it is watched
+// for `was` today. Zero for either end is "not registered", so this is the
+// registration, the change and the removal in one call.
+//
+// The caller passes `was` rather than the poller remembering it because the
+// caller already knows: a watcher holds its own interest and is the only thing
+// that changes it. That keeps the poller free of a table keyed on descriptors,
+// which is a second lifetime to get wrong beside the one that already exists.
+//
+// A registration that cannot succeed answers zero with errno set: kqueue
+// reports that inside the event list rather than from the call, so a caller
+// that only checks the return value of `kevent` registers nothing and then
+// waits for ever.
+//
+// Level-triggered, so a descriptor left registered with nothing waiting on it
+// reports ready on every pass and spins the loop. Dropping to a mask of zero
+// the moment an operation finishes is what a caller owes for that.
+int tsi_poll_set(TsPoll *p, int fd, int was, int mask, void *tag);
+
+// `mask` is TS_POLL_READ, TS_POLL_WRITE or both, on a descriptor the poller
+// does not hold yet, and the removal of one it does.
 int tsi_poll_add(TsPoll *p, int fd, int mask, void *tag);
 int tsi_poll_del(TsPoll *p, int fd, int mask);
 

@@ -90,6 +90,29 @@ int tsi_pool_submit(TsQueue *q, TsWork *w) {
   return 1;
 }
 
+TsWork *tsi_pool_steal(TsQueue *q) {
+  if (!q->ready) return NULL;
+  pthread_mutex_lock(&pool_lock);
+  TsWork *w = pool_head;
+  // Only this loop's own work. Another loop's completion has to go back to the
+  // thread that asked for it, and running it here would post it there from the
+  // wrong side.
+  if (!w || w->home != q) {
+    pthread_mutex_unlock(&pool_lock);
+    return NULL;
+  }
+  pool_head = w->next;
+  if (!pool_head) pool_tail = NULL;
+  pthread_mutex_unlock(&pool_lock);
+  w->next = NULL;
+  // Taken out of flight here rather than in the completion, because the
+  // completion this one gets is the caller running `done` directly.
+  pthread_mutex_lock(&q->lock);
+  q->outstanding--;
+  pthread_mutex_unlock(&q->lock);
+  return w;
+}
+
 TsWork *tsi_pool_take(TsQueue *q) {
   if (!q->ready) return NULL;
   pthread_mutex_lock(&q->lock);

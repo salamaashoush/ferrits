@@ -132,6 +132,85 @@ static void registrations_are_counted(TsPoll *p) {
   close(sv[1]);
 }
 
+// Widening and narrowing what one descriptor is watched for.
+//
+// A socket asks for one direction at a time and changes its mind between
+// operations, so this is the ordinary path rather than an edge. The two
+// backends do it differently, which is the reason it is behind one call:
+// kqueue adds and deletes a filter each, epoll modifies a single registration,
+// and only one of the two answers EEXIST if it is asked to add twice.
+//
+// The count is per descriptor either way. A socket watched both ways is still
+// one thing that can wake the loop, so a count that went up twice would leave
+// a closed socket looking like a reason to keep waiting.
+static void interest_changes(TsPoll *p) {
+  int sv[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+    check("interest changes", 0, "socketpair failed");
+    return;
+  }
+  int64_t before = p->watched;
+  int ok = tsi_poll_set(p, sv[0], 0, TS_POLL_READ, sv);
+  int64_t one = p->watched;
+  // Widened while it is already registered, which is the add-twice case.
+  ok = ok && tsi_poll_set(p, sv[0], TS_POLL_READ, TS_POLL_READ | TS_POLL_WRITE, sv);
+  int64_t both = p->watched;
+  // The other half is writable and nothing has been sent, so exactly one event
+  // should be here: a change that registered nothing would report none.
+  TsPollEvent ev[4];
+  int n = tsi_poll_wait(p, 50.0, ev, 4);
+  int writable = n == 1 && ev[0].tag == sv && (ev[0].what & TS_EV_WRITE);
+  ok = ok && tsi_poll_set(p, sv[0], TS_POLL_READ | TS_POLL_WRITE, TS_POLL_READ, sv);
+  // Narrowed back, so the writable side is gone and nothing is ready.
+  int quiet = tsi_poll_wait(p, 10.0, ev, 4) == 0;
+  ok = ok && tsi_poll_set(p, sv[0], TS_POLL_READ, 0, NULL);
+  char detail[128];
+  snprintf(detail, sizeof detail,
+           "(%lld, %lld, %lld, %lld; writable %d, quiet after narrowing %d)",
+           (long long)before, (long long)one, (long long)both,
+           (long long)p->watched, writable, quiet);
+  check("one descriptor, an interest that changes",
+        ok && one == before + 1 && both == one && p->watched == before && writable
+            && quiet,
+        detail);
+  close(sv[0]);
+  close(sv[1]);
+}
+
+// A change must not eat an event that is already pending.
+//
+// The change call used to pass an event list, because that is how kqueue
+// reports a registration that failed. It also collects whatever is *ready*, and
+// what was ready went in the bin: a pool thread's wake, triggered while the
+// loop was busy, was consumed by the very `kevent` that armed a socket, and the
+// loop then slept on a promise that had already been settled. Nothing could
+// reach it while the only thing a completion did was settle a promise, so it
+// arrived with the first one that registered a descriptor.
+static void a_change_keeps_a_pending_wake(TsPoll *p) {
+  int sv[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+    check("a change keeps a pending wake", 0, "socketpair failed");
+    return;
+  }
+  // Triggered with nothing waiting, so it is pending rather than delivered.
+  tsi_poll_wake(p);
+  // Neither half has been written to, so this descriptor is not ready and the
+  // wake is the only thing that can come back.
+  int added = tsi_poll_add(p, sv[0], TS_POLL_READ, sv);
+  TsPollEvent ev[4];
+  int n = tsi_poll_wait(p, 500, ev, 4);
+  int woke = 0;
+  for (int i = 0; i < n; i++) {
+    if (ev[i].what & TS_EV_WAKE) woke = 1;
+  }
+  char detail[96];
+  snprintf(detail, sizeof detail, "(added %d, %d events, woke %d)", added, n, woke);
+  check("a change keeps a pending wake", added && woke, detail);
+  tsi_poll_del(p, sv[0], TS_POLL_READ);
+  close(sv[0]);
+  close(sv[1]);
+}
+
 // A zeroed poller is a valid unopened one, and nothing opens it until a
 // descriptor is registered. A program that never touches one waits through the
 // sleep it always did, and this is what says so.
@@ -154,6 +233,8 @@ int main(void) {
   bad_registration_is_reported(&p);
   wake_from_another_thread(&p);
   registrations_are_counted(&p);
+  interest_changes(&p);
+  a_change_keeps_a_pending_wake(&p);
   tsi_poll_close(&p);
   if (!failed) puts("poll tests pass");
   return failed;

@@ -2,6 +2,8 @@
 // the allocation statistics `--stats` reads.
 #include "rt.h"
 
+#include <pthread.h>
+
 [[noreturn]] void ts_oob(int64_t index, int64_t len) {
   fprintf(stderr, "tsllvm: array index %lld out of range (length %lld)\n",
           (long long)index, (long long)len);
@@ -180,7 +182,85 @@ void tsi_bump_free(void *p, size_t n) {
   raw_free(p, n);
 }
 
+// ------------------------------------------------------- large buffers
+//
+// A buffer big enough to hold a file, kept rather than given back.
+//
+// `malloc` of a few megabytes is a fresh anonymous mapping, and every page of
+// it is zero-filled by the kernel the first time it is touched. Reading an
+// eight megabyte file therefore pays for eight megabytes of zeroing that the
+// read is about to overwrite, and pays it again on the next read because the
+// mapping went back to the OS in between. Measured on this machine, the same
+// read into a buffer that was already faulted in is a third faster:
+// `runtime/probes/read_strategies.c` is the measurement.
+//
+// So blocks of that size go through a small cache instead. It is guarded by a
+// lock because a pool thread allocates the buffer and the loop thread releases
+// it, and it is bounded both ways: nothing above the block cap is cached at
+// all, and the total is capped so a program that reads one enormous file does
+// not hold onto it for ever.
+#define TS_BIG_MIN ((size_t)1 << 16)
+#define TS_BIG_BLOCK_MAX ((size_t)32 << 20)
+#define TS_BIG_TOTAL_MAX ((size_t)64 << 20)
+#define TS_BIG_SLOTS 8
 
+static pthread_mutex_t big_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+  void *p;
+  size_t n;
+} big_cache[TS_BIG_SLOTS];
+static size_t big_held;
+
+void *tsi_big_alloc(size_t n) {
+  if (n >= TS_BIG_MIN) {
+    pthread_mutex_lock(&big_lock);
+    // Close enough to reuse rather than exactly right: reading a directory of
+    // similar files would otherwise miss on every one of them. A quarter over
+    // is the most that is worth holding for a caller that asked for less.
+    // Exactly the size asked for, not merely big enough. A block handed out
+    // as smaller than it is would be recorded smaller when it came back, and
+    // the record is what bounds how much this holds.
+    for (int i = 0; i < TS_BIG_SLOTS; i++) {
+      if (!big_cache[i].p || big_cache[i].n != n) continue;
+      void *p = big_cache[i].p;
+      big_held -= big_cache[i].n;
+      big_cache[i].p = NULL;
+      big_cache[i].n = 0;
+      pthread_mutex_unlock(&big_lock);
+      return p;
+    }
+    pthread_mutex_unlock(&big_lock);
+  }
+  return malloc(n);
+}
+
+void tsi_big_free(void *p, size_t n) {
+  if (!p) return;
+  if (n >= TS_BIG_MIN && n <= TS_BIG_BLOCK_MAX) {
+    pthread_mutex_lock(&big_lock);
+    if (big_held + n <= TS_BIG_TOTAL_MAX) {
+      for (int i = 0; i < TS_BIG_SLOTS; i++) {
+        if (big_cache[i].p) continue;
+        big_cache[i].p = p;
+        big_cache[i].n = n;
+        big_held += n;
+        pthread_mutex_unlock(&big_lock);
+        return;
+      }
+    }
+    pthread_mutex_unlock(&big_lock);
+  }
+  free(p);
+}
+
+
+
+// The program's `null`. See `rt.h`: a runtime helper cannot spell it any other
+// way, because the singleton is a global of the emitted module rather than
+// something this side could define.
+void *tsi_null = NULL;
+
+void ts_set_null(void *singleton) { tsi_null = singleton; }
 
 void *ts_alloc(int64_t size) {
   char *raw = tsi_bump_k((size_t)size + TS_HDR, TS_K_OBJECT);
