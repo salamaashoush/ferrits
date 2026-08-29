@@ -788,6 +788,8 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::TransformController(_)
         | Ty::TextDecoderStream
         | Ty::TextEncoderStream
+        | Ty::Url
+        | Ty::SearchParams
         | Ty::Group(_)
         | Ty::Tuple(_) => true,
         // `number | undefined` is a pointer to a boxed double, so it is

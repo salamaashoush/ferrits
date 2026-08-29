@@ -871,6 +871,8 @@ impl<'a> Emitter<'a> {
             Ty::TransformStream(..) | Ty::TextDecoderStream | Ty::TextEncoderStream => {
                 self.rt_eops("@ts_elem_transform")
             }
+            Ty::Url => self.rt_eops("@ts_elem_url"),
+            Ty::SearchParams => self.rt_eops("@ts_elem_params"),
             Ty::Server => self.rt_eops("@ts_elem_http"),
             Ty::Request | Ty::Response => self.rt_eops("@ts_elem_msg"),
             Ty::Headers => self.rt_eops("@ts_elem_headers"),

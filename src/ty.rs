@@ -158,6 +158,15 @@ pub enum Ty {
     /// `encoding`, `fatal` and `ignoreBOM`, which are the decoder's own.
     TextDecoderStream,
     TextEncoderStream,
+    /// The WHATWG `URL` and the query it carries, which WinterTC requires and
+    /// which a handler cannot route without.
+    ///
+    /// The two are one object each and the link between them is observable:
+    /// `u.searchParams` is the same object every time and mutating it rewrites
+    /// the URL's query, so they are not two types over one value the way
+    /// `Socket` and `Listener` are.
+    Url,
+    SearchParams,
     /// `T` or a promise of it, which is what a handler may answer.
     ///
     /// It exists only in `src/api/`, as the return of a callback the table
@@ -324,6 +333,8 @@ impl Ty {
                 | Ty::TransformController(_)
                 | Ty::TextDecoderStream
                 | Ty::TextEncoderStream
+                | Ty::Url
+                | Ty::SearchParams
                 | Ty::Awaitable(_)
                 | Ty::Group(_)
                 | Ty::Tuple(_)
@@ -499,6 +510,8 @@ impl std::fmt::Display for Ty {
             Ty::TransformController(e) => write!(f, "TransformStreamDefaultController<{e}>"),
             Ty::TextDecoderStream => f.write_str("TextDecoderStream"),
             Ty::TextEncoderStream => f.write_str("TextEncoderStream"),
+            Ty::Url => f.write_str("URL"),
+            Ty::SearchParams => f.write_str("URLSearchParams"),
             Ty::Headers => f.write_str("Headers"),
             Ty::TextDecoder => f.write_str("TextDecoder"),
             Ty::TextEncoder => f.write_str("TextEncoder"),

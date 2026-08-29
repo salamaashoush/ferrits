@@ -112,6 +112,11 @@ pub struct Member {
     /// True for a property such as `process.argv`, which is read rather than
     /// called.
     pub is_property: bool,
+    /// True for the write half of a property, which is a call the assignment
+    /// lowers to rather than a store: `url.hash = "x"` has no field to store
+    /// into, and a component the standard says cannot hold that value is left
+    /// as it was.
+    pub is_setter: bool,
     pub lower: Lower,
 }
 
@@ -215,6 +220,8 @@ macro_rules! t {
     ($r:expr, Headers) => { Ty::Headers };
     ($r:expr, TextDecoder) => { Ty::TextDecoder };
     ($r:expr, TextEncoder) => { Ty::TextEncoder };
+    ($r:expr, Url) => { Ty::Url };
+    ($r:expr, SearchParams) => { Ty::SearchParams };
     ($r:expr, Stream<$inner:tt>) => { Ty::ReadableStream(Box::new(t!($r, $inner))) };
     ($r:expr, Reader<$inner:tt>) => { Ty::StreamReader(Box::new(t!($r, $inner))) };
     ($r:expr, Controller<$inner:tt>) => {
@@ -292,6 +299,7 @@ macro_rules! members {
                     min: min_of(stringify!($kind), &[$(stringify!($ptype)),*]),
                     is_variadic: is_variadic(stringify!($kind)),
                     is_property: is_property(stringify!($kind)),
+                    is_setter: is_setter(stringify!($kind)),
                     lower: $lower,
                 },
             )*)*
@@ -311,9 +319,14 @@ const fn is_variadic(kind: &str) -> bool {
     matches!(kind.as_bytes(), b"rest")
 }
 
+const fn is_setter(kind: &str) -> bool {
+    matches!(kind.as_bytes(), b"set")
+}
+
 const fn min_of(kind: &str, params: &[&str]) -> usize {
     match kind.as_bytes() {
         b"rest" => 0,
+        b"set" => 1,
         b"opt0" => 0,
         b"opt1" => 1,
         b"opt2" => 2,
@@ -322,7 +335,7 @@ const fn min_of(kind: &str, params: &[&str]) -> usize {
     }
 }
 
-use Arg::{At, AtOr, AtOrLen, Const, Have, Recv};
+use Arg::{At, AtOr, AtOrLen, Const, Given, Have, Recv};
 use Lit::Bool as B;
 use Lit::F64 as F;
 use Lit::Int as I;
@@ -483,6 +496,8 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         Ty::TransformController(_) => Some("TransformStreamDefaultController.prototype"),
         Ty::TextDecoderStream => Some("TextDecoderStream.prototype"),
         Ty::TextEncoderStream => Some("TextEncoderStream.prototype"),
+        Ty::Url => Some("URL.prototype"),
+        Ty::SearchParams => Some("URLSearchParams.prototype"),
         Ty::Headers => Some("Headers.prototype"),
         Ty::TextDecoder => Some("TextDecoder.prototype"),
         Ty::TextEncoder => Some("TextEncoder.prototype"),
@@ -497,8 +512,17 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
 /// this exists for: fourteen numbers that would otherwise be fourteen
 /// hand-written arms in two files.
 pub fn property_on(recv: &Ty, name: &str) -> Option<&'static Member> {
-    let m = find(surface_of(recv)?, name)?;
-    if m.is_property { Some(m) } else { None }
+    let s = surface_of(recv)?;
+    all().find(|m| m.surface == s && m.name == name && m.is_property)
+}
+
+/// The write half of a property, where the surface has one.
+///
+/// A getter and a setter share a name, so this cannot go through `find`: that
+/// answers whichever of the two the table happens to list first.
+pub fn setter_on(recv: &Ty, name: &str) -> Option<&'static Member> {
+    let s = surface_of(recv)?;
+    all().find(|m| m.surface == s && m.name == name && m.is_setter)
 }
 
 /// Whether the table names this surface at all.
@@ -530,7 +554,8 @@ pub fn property(module: &str, name: &str) -> Option<Ty> {
 
 /// The member a method call names, where the table has it.
 pub fn method(recv: &Ty, name: &str) -> Option<&'static Member> {
-    find(surface_of(recv)?, name)
+    let s = surface_of(recv)?;
+    all().find(|m| m.surface == s && m.name == name && !m.is_property && !m.is_setter)
 }
 
 pub fn find(module: &str, name: &str) -> Option<&'static Member> {

@@ -69,6 +69,8 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::TransformController(_)
             | Ty::TextDecoderStream
             | Ty::TextEncoderStream
+            | Ty::Url
+            | Ty::SearchParams
             | Ty::Group(_)
             | Ty::Map(..)
             | Ty::Set(_)
@@ -141,6 +143,10 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         Ty::TransformStream(..) | Ty::TextDecoderStream | Ty::TextEncoderStream => {
             Some(("ts_transform_dup", "ts_transform_drop"))
         }
+        // Two objects rather than one under two names, because the link
+        // between them is counted in one direction: the params holds the URL.
+        Ty::Url => Some(("ts_url_dup", "ts_url_drop")),
+        Ty::SearchParams => Some(("ts_params_dup", "ts_params_drop")),
         Ty::Group(_) => Some(("ts_group_dup", "ts_group_drop")),
         Ty::Map(..) | Ty::Set(_) => Some(("ts_map_dup", "ts_map_drop")),
         Ty::Fn(_) => Some(("ts_obj_dup", "ts_closure_drop")),

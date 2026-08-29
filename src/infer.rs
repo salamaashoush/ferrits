@@ -1441,10 +1441,18 @@ impl<'a> Infer<'a> {
                     Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) | Ty::Promise(e) | Ty::Opt(e, _) => {
                         walk(e, out)
                     }
+                    // The pair a `Map` walks as, which is a layout nothing
+                    // else registers: `entries()` mentions the tuple in its
+                    // own type and `for (const [k, v] of m)` does not, so
+                    // without this the second was a layout the builder could
+                    // not find.
                     Ty::Map(k, v) => {
                         walk(k, out);
                         walk(v, out);
+                        out.push(Ty::Tuple(vec![(**k).clone(), (**v).clone()]));
                     }
+                    // The same for a query, whose pairs are always strings.
+                    Ty::SearchParams => out.push(Ty::Tuple(vec![Ty::Str, Ty::Str])),
                     Ty::Fn(f) => {
                         for p in &f.params {
                             walk(p, out);
@@ -1685,6 +1693,8 @@ impl<'a> Infer<'a> {
                     }
                     "TextDecoderStream" => return Ty::TextDecoderStream,
                     "TextEncoderStream" => return Ty::TextEncoderStream,
+                    "URL" => return Ty::Url,
+                    "URLSearchParams" => return Ty::SearchParams,
                     "Headers" => return Ty::Headers,
                     "TextDecoder" => return Ty::TextDecoder,
                     "TextEncoder" => return Ty::TextEncoder,
@@ -2915,6 +2925,9 @@ impl<'a> Infer<'a> {
                     }
                     Ty::Str => Ty::Str,
                     Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
+                    // The same pairs a `Map` walks, and for the same reason:
+                    // a query is a list of name and value.
+                    Ty::SearchParams => Ty::Tuple(vec![Ty::Str, Ty::Str]),
                     other => {
                         self.err(
                             s.right.span(),
@@ -3982,6 +3995,18 @@ impl<'a> Infer<'a> {
                         self.err(m.span, format!("`{prop}` is read-only: it has no setter"));
                         return Ty::Num;
                     }
+                }
+                // A property the table declares a write half for. `url.hash =
+                // "x"` has no field to store into: it is a call, and what it
+                // takes is the setter's parameter rather than the getter's
+                // answer, which for `URL` happens to be the same type and need
+                // not be.
+                if let Some(st) = crate::api::setter_on(obj.inner(), prop) {
+                    return st.sig(obj.inner()).params.first().cloned().unwrap_or(Ty::Str);
+                }
+                if crate::api::property_on(obj.inner(), prop).is_some() {
+                    self.err(m.span, format!("`{obj}`'s `{prop}` is read-only: it has no setter"));
+                    return Ty::Num;
                 }
                 self.tc_member_of(obj.inner().clone(), prop, m.span)
             }
@@ -5160,6 +5185,34 @@ impl<'a> Infer<'a> {
             }
             return Ty::TextDecoderStream;
         }
+        // `new URL(input, base)`, and the free-standing query it carries.
+        // Both take strings and nothing else: the record and array-of-pairs
+        // forms of a `URLSearchParams` init are arguments the table cannot
+        // spell, and each says so by name.
+        if cname == "URL" || cname == "URLSearchParams" {
+            let most = if cname == "URL" { 2 } else { 1 };
+            for i in 0..most {
+                if let Some(e) = n.arguments.get(i).and_then(|a| a.as_expression()) {
+                    let got = self.tc_expr(e, Some(&Ty::Str));
+                    if got.inner() != &Ty::Str {
+                        self.err(
+                            e.span(),
+                            format!("`new {cname}` takes a string here; this is a {got}"),
+                        );
+                    }
+                }
+            }
+            if cname == "URL" && n.arguments.is_empty() {
+                self.err(n.span, "`new URL` needs a URL to parse");
+            }
+            if n.arguments.len() > most {
+                self.err(
+                    n.span,
+                    format!("`new {cname}` takes {most} argument(s) here and was given {}", n.arguments.len()),
+                );
+            }
+            return if cname == "URL" { Ty::Url } else { Ty::SearchParams };
+        }
         if cname == "TextEncoderStream" {
             if !n.arguments.is_empty() {
                 self.err(n.span, "`new TextEncoderStream` takes no arguments; it is always UTF-8");
@@ -5490,6 +5543,28 @@ impl<'a> Infer<'a> {
                             "`ReadableStream.from` is not built yet; `new ReadableStream({ start(c) { ... } })` is what enqueues a known sequence",
                         );
                         return Ty::ReadableStream(Box::new(Ty::TypedArray(crate::ty::Prim::U8)));
+                    }
+                    // `URL.canParse` and `URL.parse`, which are the two ways
+                    // to ask without a `try`. The second answers `null` rather
+                    // than throwing, which is what makes it worth having.
+                    "URL" if prop == "canParse" || prop == "parse" => {
+                        for i in 0..2 {
+                            if let Some(e) = c.arguments.get(i).and_then(|a| a.as_expression()) {
+                                let got = self.tc_expr(e, Some(&Ty::Str));
+                                self.check(e.span(), &got, &Ty::Str);
+                            }
+                        }
+                        if c.arguments.is_empty() {
+                            self.err(m.span, format!("`URL.{prop}` needs a URL"));
+                        }
+                        if c.arguments.len() > 2 {
+                            self.err(m.span, format!("`URL.{prop}` takes a URL and a base"));
+                        }
+                        return if prop == "canParse" {
+                            Ty::Bool
+                        } else {
+                            Ty::Url.opt_with(crate::ty::Nullish::NULL)
+                        };
                     }
                     "Date" if prop == "now" => return Ty::Num,
                     "Promise" => {

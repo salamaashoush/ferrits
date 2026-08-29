@@ -2001,6 +2001,22 @@ impl<'a> Builder<'a> {
                 let val = self.materialise(rv, arr_ty.clone(), Repr::F64);
                 (val, arr_ty)
             }
+            // A query walks as its pairs, which is the same zip a `Map` gets
+            // over a different pair of helpers.
+            Ty::SearchParams => {
+                let pair = Ty::Tuple(vec![Ty::Str, Ty::Str]);
+                let arr_ty = Ty::Array(Box::new(pair));
+                let rv = self.zip_entries(
+                    subject,
+                    "ts_params_keys",
+                    "ts_params_values",
+                    &Ty::Str,
+                    &Ty::Str,
+                    s.span,
+                )?;
+                let val = self.materialise(rv, arr_ty.clone(), Repr::F64);
+                (val, arr_ty)
+            }
             _ => (subject, subject_ty),
         };
         let elem = match subject_ty.inner().clone() {
@@ -4448,6 +4464,31 @@ impl<'a> Builder<'a> {
                             let rv = self.rt_call("ts_now_ms", vec![], Ty::Num, Repr::Int);
                             return Ok((rv, Ty::Num, Repr::Int));
                         }
+                        // The two ways to ask a URL without a `try`. Both take
+                        // the same pair of arguments the constructor does, and
+                        // `parse` answers the program's own null rather than
+                        // throwing.
+                        "URL" if prop == "canParse" || prop == "parse" => {
+                            let mut args = Vec::new();
+                            for i in 0..2 {
+                                args.push(
+                                    match c.arguments.get(i).and_then(|a| a.as_expression()) {
+                                        Some(e) => {
+                                            let (rv, at, ar) = self.expr(e)?;
+                                            self.materialise(rv, at, ar)
+                                        }
+                                        None => Operand::Const(Const::Undef),
+                                    },
+                                );
+                            }
+                            let helper = if prop == "canParse" {
+                                "ts_url_can_parse"
+                            } else {
+                                "ts_url_parse"
+                            };
+                            let rv = self.rt_call(helper, args, ty.clone(), repr);
+                            return Ok((rv, ty, repr));
+                        }
                         "Math" => return self.math_call(c, &prop, ty, repr),
                         "Number" => return self.number_static(c, &prop, ty, repr),
                         "Array" if prop == "from" => {
@@ -5766,6 +5807,22 @@ impl<'a> Builder<'a> {
     /// pairs. The runtime builds the two snapshots but knows nothing of tuple
     /// layouts, so the pairs are zipped here.
     fn map_entries(&mut self, map: Operand, k: &Ty, v: &Ty, span: Span) -> R<RValue> {
+        self.zip_entries(map, "ts_map_keys", "ts_map_values", k, v, span)
+    }
+
+    /// The same, over whichever pair of helpers answers the two halves. A
+    /// `URLSearchParams` is the second caller: its keys and values are two
+    /// dense snapshots too, and what it takes to make pairs of them is the
+    /// tuple layout, which only the compiler has.
+    fn zip_entries(
+        &mut self,
+        map: Operand,
+        keys_of: &'static str,
+        values_of: &'static str,
+        k: &Ty,
+        v: &Ty,
+        span: Span,
+    ) -> R<RValue> {
         let items = vec![k.clone(), v.clone()];
         let Some(&shape) = self.a.tuple_shape.get(&items) else {
             return err(self.file, span, "this tuple type has no layout");
@@ -5777,9 +5834,9 @@ impl<'a> Builder<'a> {
 
         self.runtime_array(k, "iterating a Map", span)?;
         self.runtime_array(v, "iterating a Map", span)?;
-        let krv = self.rt_call("ts_map_keys", vec![map.clone()], kt.clone(), Repr::F64);
+        let krv = self.rt_call(keys_of, vec![map.clone()], kt.clone(), Repr::F64);
         let keys = self.materialise(krv, kt, Repr::F64);
-        let vrv = self.rt_call("ts_map_values", vec![map], vt.clone(), Repr::F64);
+        let vrv = self.rt_call(values_of, vec![map], vt.clone(), Repr::F64);
         let vals = self.materialise(vrv, vt, Repr::F64);
         let (Some(kbase), Some(vbase)) = (keys.local(), vals.local()) else {
             return err(self.file, span, "this map is not supported yet in the MIR builder");
@@ -7753,6 +7810,101 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
+            // The value and the name of every pair, in order, which is the
+            // two snapshots walked together. The callback takes them that way
+            // round, which is the standard's order and the opposite of the
+            // one a reader expects.
+            Ty::SearchParams if prop == "forEach" => {
+                let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                    return err(self.file, m_span, "`forEach` needs a callback");
+                };
+                let (frv, fty, fr) = self.expr(arg)?;
+                let cb = self.materialise(frv, fty, fr);
+                let arr_ty = Ty::Array(Box::new(Ty::Str));
+                let krv =
+                    self.rt_call("ts_params_keys", vec![recv.clone()], arr_ty.clone(), Repr::F64);
+                let keys = self.materialise(krv, arr_ty.clone(), Repr::F64);
+                let vrv = self.rt_call("ts_params_values", vec![recv], arr_ty.clone(), Repr::F64);
+                let vals = self.materialise(vrv, arr_ty, Repr::F64);
+                let (Some(kbase), Some(vbase)) = (keys.local(), vals.local()) else {
+                    return err(self.file, m_span, "`forEach` on this expression is not supported yet in the MIR builder");
+                };
+                let len = self.into_temp(RValue::Len(keys.clone()), Ty::Num, Repr::Int);
+                let idx = self.body.new_temp(Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(
+                    Place::Local(idx),
+                    RValue::Use(Operand::Const(Const::Int(0))),
+                ));
+                let head = self.fresh();
+                let body_b = self.fresh();
+                let exit = self.fresh();
+                self.terminate(Term::Goto(head));
+                self.start(head);
+                let more = self.into_temp(
+                    RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+                self.start(body_b);
+                let at = || Box::new(Operand::Copy(Place::Local(idx)));
+                let kv = self.into_temp(
+                    RValue::Load(Place::Index { base: kbase, index: at() }),
+                    Ty::Str,
+                    Repr::F64,
+                );
+                let vv = self.into_temp(
+                    RValue::Load(Place::Index { base: vbase, index: at() }),
+                    Ty::Str,
+                    Repr::F64,
+                );
+                let call = self.indirect_call(
+                    Callee::Closure(cb.clone()),
+                    vec![vv, kv],
+                    Ty::Void,
+                    Repr::F64,
+                );
+                self.emit(StmtKind::Eval(call));
+                self.emit(StmtKind::Assign(
+                    Place::Local(idx),
+                    RValue::Binary(
+                        BinOp::Add,
+                        Operand::Copy(Place::Local(idx)),
+                        Operand::Const(Const::Int(1)),
+                    ),
+                ));
+                self.terminate(Term::Goto(head));
+                self.start(exit);
+                return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+            }
+            // The three snapshots of a query, which are two arrays and the
+            // zip of them: `entries` needs the tuple layout and the other two
+            // are the arrays behind an iterator.
+            Ty::SearchParams
+                if matches!(prop.as_str(), "keys" | "values" | "entries") =>
+            {
+                let arr = if prop == "entries" {
+                    let pair = Ty::Tuple(vec![Ty::Str, Ty::Str]);
+                    let arr_ty = Ty::Array(Box::new(pair));
+                    let rv = self.zip_entries(
+                        recv,
+                        "ts_params_keys",
+                        "ts_params_values",
+                        &Ty::Str,
+                        &Ty::Str,
+                        m_span,
+                    )?;
+                    self.materialise(rv, arr_ty, Repr::F64)
+                } else {
+                    let helper =
+                        if prop == "keys" { "ts_params_keys" } else { "ts_params_values" };
+                    let arr_ty = Ty::Array(Box::new(Ty::Str));
+                    let rv = self.rt_call(helper, vec![recv], arr_ty.clone(), Repr::F64);
+                    self.materialise(rv, arr_ty, Repr::F64)
+                };
+                let rv = self.rt_call("ts_iter_new", vec![arr], ty.clone(), repr);
+                return Ok((rv, ty, repr));
+            }
             Ty::StreamReader(elem) if prop == "read" => {
                 let e = (**elem).clone();
                 return self.agen_next(recv, e, ty, repr, m_span, StepPair::READER);
@@ -8858,6 +9010,23 @@ impl<'a> Builder<'a> {
                 Repr::F64,
             );
             return Ok((rv, Ty::TextDecoderStream, Repr::F64));
+        }
+        if cname == "URL" || cname == "URLSearchParams" {
+            let ty = if cname == "URL" { Ty::Url } else { Ty::SearchParams };
+            let most = if cname == "URL" { 2 } else { 1 };
+            let mut args = Vec::new();
+            for i in 0..most {
+                args.push(match n.arguments.get(i).and_then(|a| a.as_expression()) {
+                    Some(e) => {
+                        let (rv, aty, arepr) = self.expr(e)?;
+                        self.materialise(rv, aty, arepr)
+                    }
+                    None => Operand::Const(Const::Undef),
+                });
+            }
+            let helper = if cname == "URL" { "ts_url_new" } else { "ts_params_new" };
+            let rv = self.rt_call(helper, args, ty.clone(), Repr::F64);
+            return Ok((rv, ty, Repr::F64));
         }
         if cname == "TextEncoderStream" {
             let rv = self.rt_call_pure("ts_encoder_stream_new");
@@ -10151,6 +10320,32 @@ impl<'a> Builder<'a> {
                     );
                     self.emit(StmtKind::Eval(rv));
                     return Ok((RValue::Use(v), want, wr));
+                }
+            }
+            // The same shape for a property the table declares a write half
+            // for, which is a call rather than a store for the same reason: a
+            // `URL`'s components are held by the parser and not as fields.
+            let recv_ty = self.a.ty.get(&m.object.node_id()).cloned();
+            if let Some(t) = recv_ty {
+                let prop = m.property.name.as_str();
+                if let Some(st) = crate::api::setter_on(t.inner(), prop) {
+                    if a.operator != AssignmentOperator::Assign {
+                        return err(self.file, a.span,
+                            "compound assignment through a setter is not supported yet in the MIR builder");
+                    }
+                    let sig = st.sig(t.inner());
+                    let want = sig.params.first().cloned().unwrap_or(Ty::Str);
+                    let (orv, ot, or_) = self.expr(&m.object)?;
+                    let recv = self.materialise(orv, ot, or_);
+                    let (vrv, vt, vr) = self.expr_as(&a.right, &want, Repr::F64)?;
+                    let v = self.materialise(vrv, vt, vr);
+                    let crate::api::Lower::Rt(name, _) = st.lower else {
+                        return err(self.file, a.span,
+                            format!("`{prop}` is declared but not implemented yet"));
+                    };
+                    let rv = self.rt_call(name, vec![recv, v.clone()], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(rv));
+                    return Ok((RValue::Use(v), want, Repr::F64));
                 }
             }
         }
