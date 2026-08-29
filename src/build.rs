@@ -6022,6 +6022,11 @@ impl<'a> Builder<'a> {
 
     /// `Math` maps onto LLVM intrinsics, which fold at compile time for
     /// constant arguments and become a single instruction otherwise.
+    /// `Math`, from the table rather than from a list beside it.
+    ///
+    /// The two used to be separate and disagreed: `log10` was declared as an
+    /// intrinsic here and refused by the checker, and `sign` was the other way
+    /// round. What a member lowers to is now one line in `src/api/math.rs`.
     fn math_call(
         &mut self,
         c: &'a CallExpression<'a>,
@@ -6029,124 +6034,210 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
     ) -> R<(RValue, Ty, Repr)> {
-        let params = vec![Ty::Num; c.arguments.len()];
-        let reprs = vec![Repr::F64; c.arguments.len()];
+        let Some(m) = crate::api::find("Math", prop) else {
+            return err(self.file, c.span, format!("`Math.{prop}` is not supported"));
+        };
+        let sig = m.sig(&Ty::Void);
+        // A variadic member takes every argument as a number; a fixed one takes
+        // what the table says, which for `sumPrecise` is an array.
+        let params: Vec<Ty> = if m.is_variadic {
+            vec![Ty::Num; c.arguments.len()]
+        } else {
+            sig.params.clone()
+        };
+        let reprs = vec![Repr::F64; params.len()];
         let args = self.args_as(c, &params, &reprs)?;
-        if let Some((_, intr)) = crate::infer::MATH_UNARY.iter().find(|(n, _)| *n == prop) {
-            if args.len() != 1 {
-                return err(self.file, c.span, format!("`Math.{prop}` takes one argument"));
-            }
-            return Ok((
+        let given = c.arguments.len();
+
+        match m.lower {
+            crate::api::Lower::Intrinsic(name) => Ok(self.convert(
                 RValue::Call {
-                    func: Callee::Intrinsic(format!("llvm.{intr}.f64"), "double"),
+                    func: Callee::Intrinsic(format!("llvm.{name}.f64"), "double"),
                     args,
                 },
-                ty,
+                Ty::Num,
+                Repr::F64,
+                &ty,
                 repr,
-            ));
-        }
-        // min and max are in MATH_BINARY as llvm.minnum and llvm.maxnum, which
-        // return the operand that is not NaN. JavaScript returns the NaN, and
-        // they take any number of arguments, so they are folded below instead.
-        if let Some((_, intr)) = crate::infer::MATH_BINARY
-            .iter()
-            .filter(|(n, _)| !matches!(*n, "min" | "max"))
-            .find(|(n, _)| *n == prop)
-        {
-            if args.len() != 2 {
-                return err(self.file, c.span, format!("`Math.{prop}` takes two arguments"));
+            )),
+            crate::api::Lower::Rt(name, spec) => {
+                let Some(rt) = crate::rt::find(name) else {
+                    return err(self.file, c.span, format!("the runtime has no `{name}`"));
+                };
+                let what = format!("Math.{prop}");
+                let args =
+                    self.table_args(spec, &args, given, None, None, c.span, &what)?;
+                let rv = self.rt_call(rt.name, args, Ty::Num, Repr::F64);
+                Ok(self.convert(rv, Ty::Num, Repr::F64, &ty, repr))
             }
-            return Ok((
-                RValue::Call {
-                    func: Callee::Intrinsic(format!("llvm.{intr}.f64"), "double"),
-                    args,
-                },
-                ty,
-                repr,
-            ));
+            crate::api::Lower::Custom => self.math_custom(c, prop, args, ty, repr),
+            crate::api::Lower::Value(_) | crate::api::Lower::Todo => err(
+                self.file,
+                c.span,
+                format!("`Math.{prop}` is declared and not built yet"),
+            ),
         }
+    }
+
+    /// The members whose lowering is not a call: an ordering, a fold, or
+    /// arithmetic that would be wrong as one.
+    fn math_custom(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        prop: &str,
+        args: Vec<Operand>,
+        ty: Ty,
+        repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        let f64c = |v: f64| Operand::Const(Const::F64(v.to_bits()));
         match prop {
-            "min" | "max" if args.len() >= 2 => {
-                let op = if prop == "min" { BinOp::Lt } else { BinOp::Gt };
-                // Every comparison against NaN is false, so a plain fold would
-                // keep the other side and Math.min(1, NaN) would answer 1.
-                // JavaScript propagates the NaN, so it is taken explicitly.
-                let float = args.iter().any(|a| self.operand_repr(a) == Repr::F64);
-                let mut acc = args[0].clone();
-                for next in &args[1..] {
-                    let mut better = self.into_temp(
-                        RValue::Binary(op, next.clone(), acc.clone()),
-                        Ty::Bool,
-                        Repr::Int,
+            // `llvm.minimum` and `llvm.maximum` are IEEE 754-2019's, which is
+            // what JavaScript asks for: a NaN operand wins, and -0 is below
+            // +0. `minnum` and `maxnum`, which were here, do neither, so
+            // `Math.min(0, -0)` answered +0 where node answers -0.
+            "min" | "max" => {
+                let intr = if prop == "min" { "minimum" } else { "maximum" };
+                let empty = if prop == "min" { f64::INFINITY } else { f64::NEG_INFINITY };
+                let mut it = args.into_iter();
+                let Some(first) = it.next() else {
+                    return Ok(self.convert(
+                        RValue::Use(f64c(empty)),
+                        Ty::Num,
+                        Repr::F64,
+                        &ty,
+                        repr,
+                    ));
+                };
+                let mut acc = first;
+                for next in it {
+                    acc = self.into_temp(
+                        RValue::Call {
+                            func: Callee::Intrinsic(format!("llvm.{intr}.f64"), "double"),
+                            args: vec![acc, next],
+                        },
+                        Ty::Num,
+                        Repr::F64,
                     );
-                    if float {
-                        let is_nan = self.into_temp(
-                            RValue::Binary(BinOp::Ne, next.clone(), next.clone()),
-                            Ty::Bool,
-                            Repr::Int,
-                        );
-                        better = self.into_temp(
-                            RValue::Binary(BinOp::BitOr, better, is_nan),
-                            Ty::Bool,
-                            Repr::Int,
-                        );
-                    }
-                    let out = self.temp(Ty::Num, Repr::F64);
-                    let take = self.fresh();
-                    let keep = self.fresh();
-                    let join = self.fresh();
-                    self.terminate(Term::If { cond: better, then: take, else_: keep });
-                    self.start(take);
-                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(next.clone())));
-                    self.terminate(Term::Goto(join));
-                    self.start(keep);
-                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(acc.clone())));
-                    self.terminate(Term::Goto(join));
-                    self.start(join);
-                    acc = Operand::Copy(Place::Local(out));
                 }
-                let out = self.coerce(acc, Ty::Num, Repr::F64, repr);
-                Ok((RValue::Use(out), ty, repr))
+                Ok(self.convert(RValue::Use(acc), Ty::Num, Repr::F64, &ty, repr))
             }
-            // Math.imul is a 32-bit multiply, which is a truncate, a multiply
-            // and a sign extension rather than anything floating point.
+            // node does not call anything for a squaring: `Math.pow(x, 2)` is
+            // lowered to `x * x`, and for a value like 24.000000000000004 that
+            // is a different answer from this machine's `pow`. Every other
+            // exponent agreed with node over three hundred values, so the
+            // intrinsic stands for them.
+            "pow" => {
+                if args.len() != 2 {
+                    return err(self.file, c.span, "`Math.pow` takes two arguments");
+                }
+                let squares = matches!(
+                    c.arguments.get(1).and_then(|a| a.as_expression()),
+                    Some(Expression::NumericLiteral(n)) if n.value == 2.0
+                );
+                let call = if squares {
+                    RValue::Binary(BinOp::Mul, args[0].clone(), args[0].clone())
+                } else {
+                    RValue::Call {
+                        func: Callee::Intrinsic("llvm.pow.f64".into(), "double"),
+                        args,
+                    }
+                };
+                Ok(self.convert(call, Ty::Num, Repr::F64, &ty, repr))
+            }
+            // The arity decides the answer and not only the work: V8 has one
+            // reduction for up to three arguments and a compensated sum for
+            // more, and the two do not agree to the last bit.
+            "hypot" => {
+                let rv = match args.len() {
+                    0 => RValue::Use(f64c(0.0)),
+                    1 => RValue::Call {
+                        func: Callee::Intrinsic("llvm.fabs.f64".into(), "double"),
+                        args,
+                    },
+                    2 => self.rt_call("ts_math_hypot2", args, Ty::Num, Repr::F64),
+                    3 => self.rt_call("ts_math_hypot3", args, Ty::Num, Repr::F64),
+                    _ => {
+                        let arr = self.into_temp(
+                            RValue::Array {
+                                elem: Ty::Num,
+                                elem_repr: Repr::F64,
+                                items: args,
+                            },
+                            Ty::Array(Box::new(Ty::Num)),
+                            Repr::F64,
+                        );
+                        self.rt_call("ts_math_hypot", vec![arr], Ty::Num, Repr::F64)
+                    }
+                };
+                Ok(self.convert(rv, Ty::Num, Repr::F64, &ty, repr))
+            }
+            // NaN and both zeros answer themselves, so the sign of the result
+            // is the sign of the argument and only the magnitude changes.
+            "sign" => {
+                if args.len() != 1 {
+                    return err(self.file, c.span, "`Math.sign` takes one argument");
+                }
+                let x = args[0].clone();
+                let one = self.into_temp(
+                    RValue::Call {
+                        func: Callee::Intrinsic("llvm.copysign.f64".into(), "double"),
+                        args: vec![f64c(1.0), x.clone()],
+                    },
+                    Ty::Num,
+                    Repr::F64,
+                );
+                // `x != x` is NaN and `x == 0` is either zero; both keep `x`.
+                let is_nan = self.into_temp(
+                    RValue::Binary(BinOp::Ne, x.clone(), x.clone()),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let is_zero = self.into_temp(
+                    RValue::Binary(BinOp::Eq, x.clone(), f64c(0.0)),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let keep = self.into_temp(
+                    RValue::Binary(BinOp::BitOr, is_nan, is_zero),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let out = self.temp(Ty::Num, Repr::F64);
+                let (as_is, scaled, join) = (self.fresh(), self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: keep, then: as_is, else_: scaled });
+                self.start(as_is);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(x)));
+                self.terminate(Term::Goto(join));
+                self.start(scaled);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(one)));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                Ok(self.convert(
+                    RValue::Use(Operand::Copy(Place::Local(out))),
+                    Ty::Num,
+                    Repr::F64,
+                    &ty,
+                    repr,
+                ))
+            }
+            // A 32-bit multiply, which is a truncate, a multiply and a sign
+            // extension rather than anything floating point.
             "imul" => {
                 if args.len() != 2 {
                     return err(self.file, c.span, "`Math.imul` takes two arguments");
                 }
                 let a = self.coerce(args[0].clone(), Ty::Num, Repr::F64, Repr::Int);
                 let b = self.coerce(args[1].clone(), Ty::Num, Repr::F64, Repr::Int);
-                let prod =
-                    self.into_temp(RValue::Binary(BinOp::Mul, a, b), Ty::Num, Repr::Int);
-                let wrapped = self.into_temp(
-                    RValue::Unary(UnOp::Trunc32, prod),
-                    Ty::Num,
-                    Repr::Int,
-                );
+                let prod = self.into_temp(RValue::Binary(BinOp::Mul, a, b), Ty::Num, Repr::Int);
+                let wrapped =
+                    self.into_temp(RValue::Unary(UnOp::Trunc32, prod), Ty::Num, Repr::Int);
                 Ok(self.convert(RValue::Use(wrapped), Ty::Num, Repr::Int, &ty, repr))
             }
-            "round" => {
-                if args.len() != 1 {
-                    return err(self.file, c.span, "`Math.round` takes one argument");
-                }
-                // JavaScript rounds halves up, towards positive infinity, which
-                // llvm.round does not: it rounds away from zero.
-                let half = Operand::Const(Const::F64(0.5f64.to_bits()));
-                let sum = self.into_temp(
-                    RValue::Binary(BinOp::Add, args[0].clone(), half),
-                    Ty::Num,
-                    Repr::F64,
-                );
-                Ok((
-                    RValue::Call {
-                        func: Callee::Intrinsic("llvm.floor.f64".into(), "double"),
-                        args: vec![sum],
-                    },
-                    ty,
-                    repr,
-                ))
+            "random" => {
+                let rv = self.rt_call("ts_math_random", vec![], Ty::Num, Repr::F64);
+                Ok(self.convert(rv, Ty::Num, Repr::F64, &ty, repr))
             }
-            _ => err(self.file, c.span, format!("`Math.{prop}` is not supported yet in the MIR builder")),
+            _ => err(self.file, c.span, format!("`Math.{prop}` is declared and not built yet")),
         }
     }
 

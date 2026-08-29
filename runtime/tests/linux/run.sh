@@ -27,11 +27,14 @@ CASES="hello stdlib exceptions closures control objects"
 # by epoll as EPOLLERR alone, with no writable event, and by kqueue as writable
 # with EV_EOF. A connect that waited only for writable passes on the host and
 # hangs here, which is the shape this whole container exists to catch.
-# `url.ts` is here for the C++ half rather than for the URLs: it is the only
-# thing that reaches the vendored parser, so without it the one unit that is
-# not C is compiled here and never run.
+# `url.ts` and `math.ts` are here for the C++ half rather than for what they
+# test: they are the only things that reach the vendored parser and the
+# vendored fdlibm, so without them those units are compiled here and never
+# run. `math.ts` is also the one case whose answers are bits rather than
+# behaviour, which is what a different libm on the other platform would move.
 ASYNC="examples/async/basic.ts examples/conformance/fs_promises.ts
        examples/conformance/encoding.ts examples/conformance/url.ts
+       examples/conformance/math.ts
        examples/extensions/echo.ts examples/extensions/serve.ts"
 
 stage=runtime/tests/linux/stage
@@ -62,10 +65,12 @@ UNITS=$(sed -n '/^const RUNTIME_UNITS/,/^];/p' src/main.rs \
 VENDOR=$(sed -n '/^const VENDOR_UNITS/,/;$/p' src/main.rs \
          | grep -o '"[a-z_/.]*\.c"' | tr -d '"' | tr '\n' ' ')
 [ -n "$VENDOR" ] || { echo "cannot read VENDOR_UNITS from src/main.rs" >&2; exit 1; }
-# The vendored C++ one, read the same way. It is the URL parser and it is the
-# reason the link line here asks for the C++ standard library.
+# The C++ ones, read the same way. They are why the link line here asks for
+# the C++ standard library. Both extensions, because the vendored fdlibm is a
+# `.cc`: matching only `.cpp` compiled everything except it and the link then
+# failed on `ts_math_acos`, a container away from the change that added it.
 VENDOR_CXX=$(sed -n '/^const VENDOR_CXX_UNITS/,/;$/p' src/main.rs \
-             | grep -o '"[a-z_/.]*\.cpp"' | tr -d '"' | tr '\n' ' ')
+             | grep -oE '"[a-z_/.0-9]*\.(cpp|cc)"' | tr -d '"' | tr '\n' ' ')
 [ -n "$VENDOR_CXX" ] || { echo "cannot read VENDOR_CXX_UNITS from src/main.rs" >&2; exit 1; }
 
 docker build -q -t tsllvm-linux runtime/tests/linux >/dev/null || exit 1

@@ -3372,20 +3372,14 @@ fn has_break(s: &Statement<'_>) -> bool {
 
 // --------------------------------------------------- pass A: expressions
 
-pub const MATH_UNARY: &[(&str, &str)] = &[
-    ("floor", "floor"),
-    ("ceil", "ceil"),
-    ("sqrt", "sqrt"),
-    ("abs", "fabs"),
-    ("trunc", "trunc"),
-    ("sin", "sin"),
-    ("cos", "cos"),
-    ("exp", "exp"),
-    ("log", "log"),
-];
-pub const MATH_BINARY: &[(&str, &str)] = &[("pow", "pow"), ("min", "minnum"), ("max", "maxnum")];
-/// `Math` calls whose result is always integral, so the value can stay in i64.
-pub const MATH_INTEGRAL: &[&str] = &["floor", "ceil", "trunc", "round", "imul", "sign"];
+/// `Math` calls whose result is a whole number when their argument is one.
+///
+/// Not the same as "always integral", which is what this used to say and what
+/// made `Math.floor(NaN)` answer 0 and `Math.floor(Infinity)` answer
+/// 9223372036854775807: NaN, the infinities and negative zero are all whole
+/// numbers by that reading and none of them fits an i64. An argument already
+/// held as an integer is what rules them out, so the argument decides.
+pub const MATH_INTEGRAL: &[&str] = &["floor", "ceil", "trunc", "round", "sign", "abs"];
 
 impl<'a> Infer<'a> {
     fn tc_expr(&mut self, e: &'a Expression<'a>, hint: Option<&Ty>) -> Ty {
@@ -5912,26 +5906,56 @@ impl<'a> Infer<'a> {
                             }
                         };
                     }
+                    // The table is the whole of what `Math` is, arity and
+                    // lowering together. It used to be two lists that did not
+                    // agree: `Math.log10` was declared as an intrinsic and
+                    // refused here, because this one had never heard of it.
                     "Math" => {
-                        let known = MATH_UNARY.iter().any(|(n, _)| *n == prop)
-                            || MATH_BINARY.iter().any(|(n, _)| *n == prop)
-                            || matches!(prop.as_str(), "round" | "imul" | "sign");
-                        let want = if MATH_BINARY.iter().any(|(n, _)| *n == prop) || prop == "imul"
-                        { 2 } else { 1 };
-                        if !known {
+                        let Some(member) = crate::api::find("Math", &prop) else {
                             self.err(m.span, format!("`Math.{prop}` is not supported"));
-                        } else if c.arguments.len() != want {
+                            return Ty::Num;
+                        };
+                        if matches!(member.lower, crate::api::Lower::Todo) {
+                            self.err(m.span, format!("`Math.{prop}` is declared and not built yet"));
+                        }
+                        let sig = member.sig(&Ty::Void);
+                        let n = c.arguments.len();
+                        let ok = if member.is_variadic {
+                            n >= sig.min
+                        } else {
+                            n >= sig.min && n <= sig.params.len()
+                        };
+                        if !ok {
+                            let want = if member.is_variadic {
+                                format!("at least {}", sig.min)
+                            } else if sig.min == sig.params.len() {
+                                format!("{}", sig.min)
+                            } else {
+                                format!("{} to {}", sig.min, sig.params.len())
+                            };
                             self.err(c.span, format!("`Math.{prop}` takes {want} argument(s)"));
                         }
-                        for arg in &c.arguments {
+                        // Every parameter here is a number, and the variadic
+                        // ones repeat the last, so one check serves them all.
+                        for (i, arg) in c.arguments.iter().enumerate() {
                             if let Some(e) = arg.as_expression() {
-                                let t = self.tc_expr(e, Some(&Ty::Num));
-                                if !t.is_num() {
-                                    self.err(e.span(), format!("expected `number`, found `{t}`"));
+                                let want = sig
+                                    .params
+                                    .get(i)
+                                    .or_else(|| sig.params.last())
+                                    .cloned()
+                                    .unwrap_or(Ty::Num);
+                                let t = self.tc_expr(e, Some(&want));
+                                let fits = match &want {
+                                    Ty::Array(_) => matches!(t.inner(), Ty::Array(_)),
+                                    _ => t.is_num(),
+                                };
+                                if !fits {
+                                    self.err(e.span(), format!("expected `{want}`, found `{t}`"));
                                 }
                             }
                         }
-                        return Ty::Num;
+                        return sig.ret;
                     }
                     _ => {}
                 }
@@ -7553,17 +7577,27 @@ impl<'a> Infer<'a> {
                     }
                     "Date" => return Repr::Int,
                     "Math" => {
-                        let mut all_int = true;
+                        // No arguments at all is not "every argument is an
+                        // integer": `Math.min()` is +Infinity, which is the one
+                        // answer an i64 cannot hold.
+                        let mut all_int = !c.arguments.is_empty();
                         for arg in &c.arguments {
                             if let Some(e) = arg.as_expression() {
                                 all_int &= self.rp_expr(e) == Repr::Int;
                             }
                         }
-                        if MATH_INTEGRAL.contains(&prop.as_str()) {
+                        // A 32-bit multiply is an integer whatever it was
+                        // given, because the truncation is part of the answer.
+                        if prop == "imul" {
                             return Repr::Int;
                         }
                         return match prop.as_str() {
-                            "abs" | "min" | "max" if all_int => Repr::Int,
+                            p if all_int
+                                && (MATH_INTEGRAL.contains(&p)
+                                    || matches!(p, "min" | "max")) =>
+                            {
+                                Repr::Int
+                            }
                             _ => Repr::F64,
                         };
                     }
