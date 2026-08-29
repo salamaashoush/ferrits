@@ -91,6 +91,11 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       one object per URL and writing to it rewrites the query, and the query
       walks as its pairs. It is not the fastest of the three, which
       `runtime/vendor/NOTICE` measures and says why it is here anyway
+- [x] AE. `JSON.stringify`, as a walk the compiler emits over the layout it
+      was handed: the field names are constants, the order is the one the
+      literal was written in, and nothing at run time asks a value what it is.
+      A type the walk cannot write is a compile error naming it rather than the
+      `{}` the standard would answer for a `Map`
 - [x] AA. A request body, buffered. `req.text()` and `req.bytes()` answer it and
       `new Response(bytes)` sends one; a body that arrived with its headers is
       borrowed where it lies and one that did not is collected across as many
@@ -108,7 +113,8 @@ These are compile errors with a specific message, never silent divergence:
 - unions other than `T | null`, `T | undefined`, string literals, and
   discriminated unions of object shapes. Each rejection names the member that
   made it one
-- `JSON.parse` / `JSON.stringify`
+- `JSON.parse`, which answers a value whose type is not known ahead of time.
+  `JSON.stringify` is built
 - import cycles, which have no evaluation order that runs each module once
 - importing a value declared only in a `.d.ts`, there being no code behind it
 - `delete`, there being no property a fixed layout could remove
@@ -137,13 +143,12 @@ here.
 `NEXT-IO.md` carries the decisions each of these rests on, as its stages 9 to
 12. This is the order and the reason for it.
 
-**1. What a request is still for.** `JSON.parse` and `JSON.stringify`, which
-`req.json()` and `Response.json` need and which are a named gap already:
-`stringify` over the types this compiler has is a walk over a known layout, and
-`parse` answers a value whose type is not known ahead of time, which wants
-deciding before the code. And `node:http`'s `createServer` as an adapter over
-`serve`, which is what makes an existing program run. `URL`, `URLSearchParams`
-and the options object are done.
+**1. What a request is still for.** `JSON.parse`, which `req.json()` needs and
+which answers a value whose type is not known ahead of time: the honest version
+answers a declared shape and refuses anything else, and that wants deciding
+before the code. And `node:http`'s `createServer` as an adapter over `serve`,
+which is what makes an existing program run. `URL`, `URLSearchParams`, the
+options object and `JSON.stringify` are done.
 
 **2. `fetch`.** Last, because it needs all three: a client, `URL`, streams for
 the body, and connection pooling.

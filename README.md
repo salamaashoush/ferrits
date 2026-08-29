@@ -51,7 +51,9 @@ what the columns mean.
 
 A handler can route, because `URL` and `URLSearchParams` are there over the
 parser node itself ships: every component reads and writes, and the query is
-one object per URL that rewrites it when a program changes it.
+one object per URL that rewrites it when a program changes it. And it can
+answer, because `JSON.stringify` is a walk the compiler emits over the layout
+it was handed rather than a document built at run time.
 
 ## Using it
 

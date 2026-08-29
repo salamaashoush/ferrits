@@ -1391,12 +1391,11 @@ roughly in value order and can be done in any.
 what it came to is below. `URLPattern` is on the required list too and is a
 regular expression engine in disguise, so it waits on one.
 
-**`JSON.parse` and `JSON.stringify`.** Already a named gap in `ROADMAP.md`, and
-now also what `req.json()` and `Response.json(data)` need. `stringify` over the
-types this compiler has is a walk over a known layout, which is the easy half.
-`parse` answers a value whose type is not known ahead of time, which is exactly
-what this compiler refuses to have; the honest version answers a declared shape
-and refuses anything else, and that wants deciding before the code.
+**`JSON.stringify`.** **Done**, in `runtime/json.c`, and what it came to is
+below. **`JSON.parse` is not**: it answers a value whose type is not known
+ahead of time, which is exactly what this compiler refuses to have. The honest
+version answers a declared shape and refuses anything else, and that wants
+deciding before the code.
 
 **The options object.** `new Response(body, { status, headers })` is the
 standard shape and is refused today. Stage 8 needs the same mechanism for
@@ -1465,6 +1464,50 @@ tuple layout.** `entries()` mentions the pair in its own type, so the walker
 that gives every tuple a layout saw it; destructuring in a `for...of` does not,
 so the builder asked for a layout nothing had interned. It is a `Map` bug that
 a query walked into on its first line.
+
+### What `JSON.stringify` came to, and two bugs under it
+
+**The runtime never walks a value.** The checker knows the layout of what it
+was handed, so the call lowers to a flat sequence of appends: the field names
+are constants, the order is the layout's, and there is no document built first
+and no dispatch per value. `runtime/json.c` owns the punctuation and nothing
+else, which is what the type information buys and what this file's own note
+predicted it would.
+
+**Key order is observable and the layout does not hold it.** Two literals
+spelling the same fields in different orders share one set of offsets, which is
+what makes a structural type have a fixed offset at all. What JSON needs is the
+order each was written in, and the checker already recorded that per spelling
+for `for...in`: `Shape::keys`, with `key_conflict` where two spellings disagree.
+So the walk reads `keys` and a layout written two ways is refused by name.
+
+That flag had to get slightly more forgiving on the way. An annotation names
+every property and a literal names the ones it wrote, so `{ a: 1 }` against
+`{ a: number; b?: string }` is `[a]` against `[a, b]` and those do not
+conflict: one is the other with an optional left out. What conflicts is two
+orders disagreeing about a property they both have. `merge_keys` is that, and
+it loosens nothing for `for...in`, which refuses a layout with an optional in
+it either way.
+
+**A type the walk cannot write is refused by name.** A `Map` and a `Set` are
+`{}` there, a function and `undefined` disappear, and a promise is its own
+empty object. Each of those is what the standard says and none of them is what
+a program meant, so each is a compile error rather than a quiet answer. So is a
+layout that contains itself, because the walk is emitted where the call is and
+has nowhere to stop.
+
+**Two bugs, and neither was in what was being built.** A class with field
+initialisers and no `constructor` never ran them: the body was emitted and
+nothing called it, because both call sites asked whether a constructor was
+*declared* rather than whether there was one to run. Every field stayed at the
+zero the allocation gave it, so reading a string field was a null pointer and a
+segfault. `ClassInfo::has_ctor` is the question they ask now.
+
+The same question again one level up: a derived class with no constructor of
+its own forwards to its base, and the condition for that was whether the base
+took parameters. A base whose only constructor is its field initialisers has
+one and takes none, so `class Kid extends Base {}` skipped the base entirely.
+`examples/conformance/json.ts` prints both, which is what would have caught it.
 
 ### Stage 10: `fetch`
 
@@ -1618,6 +1661,14 @@ allows it, so `write(chunk)` satisfies a sink whose `write` takes a chunk and a
 controller. Where the compiler is the caller it can pass what the callee
 declared; where the runtime is the caller it cannot look, so the lifted
 function takes them all and leaves the extras unnamed.
+
+**A class with field initialisers and no `constructor` still has one.** Both
+the routing in `build.rs` and the call in `emit.rs` asked whether a constructor
+was declared, and the body that runs the initialisers is emitted whenever there
+are any. So the initialisers were compiled and never called, every field stayed
+at the zero the allocation gave it, and reading a string field was a null
+pointer. `ClassInfo::has_ctor` is the question, and a derived class forwards to
+its base on the same one rather than on whether the base takes parameters.
 
 **The runtime object cache is keyed on content.** The compiler binary, every
 flag reaching the C, and the bytes of every source and header. Add a flag that
