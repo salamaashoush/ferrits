@@ -390,10 +390,22 @@ fn abi_check() {
     // helper and the layout it takes need not live in the same file, so the
     // table is checked against the runtime's IR as a whole rather than per
     // unit, and the pieces are concatenated first.
+    //
+    // The C++ units this project wrote are in it too. `math.cpp` exports
+    // `ts_math_*`, which the table declares like any other helper, and without
+    // them here the check passed while the link failed: the whole point of it
+    // is that the two halves cannot disagree.
     let mut ir = String::new();
-    for unit in locate_runtime() {
+    let cxx: Vec<PathBuf> = locate_vendor_cxx()
+        .into_iter()
+        .filter(|p| !p.components().any(|c| c.as_os_str() == "vendor"))
+        .collect();
+    let c_units = locate_runtime();
+    let c_end = c_units.len();
+    for (i, unit) in c_units.into_iter().chain(cxx).enumerate() {
+        let std_flag = if i < c_end { "-std=c23" } else { "-std=c++20" };
         let out = Command::new(clang())
-            .args(["-std=c23", "-S", "-emit-llvm", "-O0", "-o", "-"])
+            .args([std_flag, "-S", "-emit-llvm", "-O0", "-o", "-"])
             .args(vendor_include())
             .arg(&unit)
             .output();
@@ -591,10 +603,10 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 16] = [
+const RUNTIME_UNITS: [&str; 17] = [
     "core.c", "text.c", "encoding.c", "collections.c", "bytes.c", "except.c",
     "poll.c", "pool.c", "sys.c", "fs.c", "net.c", "stream.c", "http.c",
-    "url.c", "json.c", "async.c",
+    "url.c", "json.c", "async.c", "math.c",
 ];
 
 /// The vendored ones, which are somebody else's code and are compiled without
@@ -606,11 +618,14 @@ const RUNTIME_UNITS: [&str; 16] = [
 /// object is the same kind of object every other unit produces.
 const VENDOR_UNITS: [&str; 1] = ["vendor/picohttpparser/picohttpparser.c"];
 
-/// The C++ units, which are two and which are why the link line asks for the
+/// The C++ units, which are why the link line asks for the
 /// C++ standard library rather than for the unwinder alone.
 ///
 /// `ada` is the URL parser node itself uses, so what this answers for a URL is
 /// what node answers by construction rather than by chasing its edge cases.
+/// `ieee754.cc` is the same argument for `Math`, and `math.cpp` the C surface
+/// over it: the machine's own `libm` disagrees with node on a quarter of the
+/// values tried, and a last-ulp difference is still a different answer.
 /// `dtoa.cpp` is thirty lines of ours over Dragonbox, which is the shortest
 /// round-trip digits of a double: what was there before ran `snprintf` and
 /// `strtod` up to eighteen times each and cost about 1050 nanoseconds a
@@ -618,7 +633,8 @@ const VENDOR_UNITS: [&str; 1] = ["vendor/picohttpparser/picohttpparser.c"];
 ///
 /// Both are compiled with the standard swapped and this project's warning set
 /// off, because the set is C's.
-const VENDOR_CXX_UNITS: [&str; 2] = ["vendor/ada/ada.cpp", "dtoa.cpp"];
+const VENDOR_CXX_UNITS: [&str; 4] =
+    ["vendor/ada/ada.cpp", "vendor/fdlibm/ieee754.cc", "dtoa.cpp", "math.cpp"];
 
 fn runtime_dir() -> PathBuf {
     let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime");

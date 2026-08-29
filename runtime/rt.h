@@ -131,6 +131,7 @@ static inline void *ts_owned(const char *p) {
 // promotes. The value is the same; keeping the warning on is what would catch
 // a real `float` creeping into an arithmetic path.
 #define TS_NAN ((double)NAN)
+#define TS_INF ((double)INFINITY)
 
 // Which of a TsString's pointer fields are live. A view borrows another
 // string's buffer instead of copying it, which is what makes split() cheap,

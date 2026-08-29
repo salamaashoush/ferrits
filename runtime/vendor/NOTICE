@@ -45,3 +45,25 @@ Core brings WebKit's own parser, and that one is not extractable as a library.
 It is the only C++ here, which is what put the C++ standard library on the link
 line: `-lc++` on macOS and `-lstdc++` on Linux, where the personality symbol
 alone used to be enough.
+
+fdlibm/ieee754.cc is copied verbatim from v8/v8 at e04c3a1 (branch 14.6.202),
+which is the V8 the pinned node ships. It carries Sun Microsystems' 1993 fdlibm
+notice at the top and Google's modifications under V8's BSD licence; both texts
+are in the file.
+
+It is here for the reason ada is, and not for speed: `Math` has to answer what
+node answers, and the machine's own `libm` does not. Measured as raw bits over
+the same values, macOS `libm` disagrees with node on 62 of 225 for the
+functions that were missing, and on `cos`, `exp` and `log10` for three that
+were already shipping through `llvm.*` intrinsics.
+
+    macOS libm       62 of 225 values differ from node
+    V8 ieee754.cc     0 of 8400 values differ from node
+
+Twenty functions, all of acos through tanh. `pow` is not one of them: node does
+not reach this file for it, and `Math.pow(x, 2)` is lowered to `x * x`, which
+answers differently from `pow(x, 2.0)` for a value like 24.000000000000004.
+
+`fdlibm.h` beside it is the six names the file reaches for outside itself, so
+the copy needs no edit. It compiles with this project's warning set off, for
+the reason the other three do.
