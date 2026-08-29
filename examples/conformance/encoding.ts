@@ -77,4 +77,25 @@ try {
 // An empty decode is the empty string rather than an error.
 console.log(dec.decode(new Uint8Array(0)) === "", enc.encode("").length);
 
+// `{ stream: true }` keeps an incomplete sequence for the next chunk, which is
+// the whole difference between decoding a file and decoding a socket: three
+// bytes of a code point split across two reads is one character rather than
+// four replacements. The option is read off the literal at the call, exactly
+// as the constructor's two are, so a misspelling is an error naming it.
+const chunked = new TextDecoder();
+const head = new Uint8Array(2);
+head[0] = 0xe2;
+head[1] = 0x82;
+const tail = new Uint8Array(2);
+tail[0] = 0xac;
+tail[1] = 0x41;
+const first = chunked.decode(head, { stream: true });
+const second = chunked.decode(tail, { stream: true });
+console.log("held back:", first === "", "then:", second);
+
+// The last call is not streaming, and what it does with a sequence that never
+// completed is what the end of a stream means.
+console.log("unfinished:", chunked.decode(head, { stream: true }) === "",
+            chunked.decode() === "\uFFFD");
+
 export {};

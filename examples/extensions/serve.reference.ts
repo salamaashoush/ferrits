@@ -21,6 +21,7 @@
 // socket, and node has no body cap at all.
 import http from "node:http";
 import net from "node:net";
+import { Transform } from "node:stream";
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
@@ -194,6 +195,20 @@ async function streamed(req: http.IncomingMessage, res: http.ServerResponse): Pr
     req.pipe(res);
     return;
   }
+  // What piping a body through a transform is here. There it is a web
+  // `TransformStream` and a `Response` built from its readable half; the bytes
+  // and the framing both come out the same, because neither end knows a length
+  // to declare.
+  if (req.url === "/through") {
+    req.pipe(
+      new Transform({
+        transform(chunk: Buffer, _enc: BufferEncoding, done: (e?: Error | null, out?: Buffer) => void): void {
+          done(null, Buffer.from(chunk.toString().toUpperCase()));
+        },
+      }),
+    ).pipe(res);
+    return;
+  }
   if (req.url === "/first") {
     const first = await new Promise<Buffer>((got) => {
       req.once("data", (chunk: Buffer) => got(chunk));
@@ -224,7 +239,8 @@ function listenBodies(): Promise<http.Server> {
         res.end();
         return;
       }
-      if (req.url === "/first" || req.url === "/stream" || req.url === "/pipe") {
+      if (req.url === "/first" || req.url === "/stream" || req.url === "/pipe"
+          || req.url === "/through") {
         void streamed(req, res);
         return;
       }
@@ -480,6 +496,23 @@ console.log("piped in order:",
 // finished being said, and not before: the answers go out in the order they
 // were asked for.
 console.log("after the stream:", piped.indexOf("echo[]") > 0);
+
+// The same body through a transform on the way out, which is the two halves of
+// a stream meeting: `pipeThrough` reads the request as it arrives and the
+// answer goes out chunk by chunk as the transform produces them.
+const through = await exchangeStreamed(
+  bodyPort,
+  "POST /through HTTP/1.1\r\nHost: h\r\nContent-Length: 11\r\n\r\n",
+  ["one", "two", "three"],
+  "GET /echo HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+);
+console.log("through chunked:",
+  through.toLowerCase().indexOf("transfer-encoding: chunked") > 0);
+console.log("through transformed:",
+  through.indexOf("ONE") > 0,
+  through.indexOf("THREE") > 0,
+  through.indexOf("one\r\n") < 0,
+  through.indexOf("echo[]") > 0);
 
 console.log("byte response:", summarise(await exchange(
   bodyPort,

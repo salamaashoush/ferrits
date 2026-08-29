@@ -232,6 +232,19 @@ const bodies = await serve(0, async (req: Request): Promise<Response> => {
     if (body === null) return new Response("no body");
     return new Response(body);
   }
+  // The request's body through a transform and out again, which is what a
+  // stream is for on a server: nothing here holds more than one chunk in
+  // either direction, and the socket taking a chunk is what asks for the next.
+  if (req.url === "/through") {
+    const body = req.body;
+    if (body === null) return new Response("no body");
+    const shout = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, c): void {
+        c.enqueue(encoder.encode(decoder.decode(chunk).toUpperCase()));
+      },
+    });
+    return new Response(body.pipeThrough(shout));
+  }
   if (req.url === "/stream" || req.url === "/first") {
     const stream = req.body;
     if (stream === null) return new Response("no body");
@@ -467,6 +480,23 @@ console.log("piped in order:",
 // finished being said, and not before: the answers go out in the order they
 // were asked for.
 console.log("after the stream:", piped.indexOf("echo[]") > 0);
+
+// The same body through a transform on the way out, which is the two halves of
+// a stream meeting: `pipeThrough` reads the request as it arrives and the
+// answer goes out chunk by chunk as the transform produces them.
+const through = await exchangeStreamed(
+  bodyPort,
+  "POST /through HTTP/1.1\r\nHost: h\r\nContent-Length: 11\r\n\r\n",
+  ["one", "two", "three"],
+  "GET /echo HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+);
+console.log("through chunked:",
+  through.toLowerCase().indexOf("transfer-encoding: chunked") > 0);
+console.log("through transformed:",
+  through.indexOf("ONE") > 0,
+  through.indexOf("THREE") > 0,
+  through.indexOf("one\r\n") < 0,
+  through.indexOf("echo[]") > 0);
 
 // A byte body on the way back, which is the same rule read the other way: no
 // media type, because the standard gives one to a string and not to bytes.

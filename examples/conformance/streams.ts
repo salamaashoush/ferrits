@@ -182,6 +182,55 @@ console.log("asked:", made);
 // what `Awaitable` gets away with for `serve`'s handler, where both arms
 // answer a pointer, and what it cannot get away with here.
 
+// `closed` settles when the stream does, which is what a consumer holding a
+// reader waits on rather than reading until the end itself.
+const finishing = new ReadableStream({
+  start(c): void {
+    c.enqueue(bytesOf("all of it"));
+    c.close();
+  },
+});
+const watcher = finishing.getReader();
+await watcher.read();
+await watcher.closed;
+console.log("closed settled");
+
+// How much the consumer has room for. The default strategy counts chunks and
+// its mark is one, so a source that has enqueued one is told to stop; a
+// strategy written out at the call is how a program asks for more.
+const paced = new ReadableStream({
+  start(c): void {
+    console.log("room at the start:", c.desiredSize);
+    c.enqueue(bytesOf("a"));
+    console.log("room after one:", c.desiredSize);
+  },
+}, { highWaterMark: 3 });
+const pacedReader = paced.getReader();
+await pacedReader.read();
+pacedReader.releaseLock();
+
+// A source that has closed its stream and then enqueues is a `TypeError`
+// rather than a chunk quietly dropped: the source has got its own state wrong
+// and the standard says to stop.
+const shut = new ReadableStream({
+  start(c): void {
+    c.close();
+    try {
+      c.enqueue(bytesOf("late"));
+      console.log("enqueue after close: unreachable");
+    } catch (e) {
+      console.log("enqueue after close refused:", e instanceof Error);
+    }
+    try {
+      c.close();
+      console.log("second close: unreachable");
+    } catch (e) {
+      console.log("second close refused:", e instanceof Error);
+    }
+  },
+});
+console.log("shut:", await text(shut));
+
 // Giving up on a stream reaches the source, which is what lets one that was
 // producing something stop.
 let stopped = false;
