@@ -319,14 +319,17 @@ fn main() {
         .args(&runtime)
         .arg("-lm")
         // `__gxx_personality_v0` is the personality the landing pads name, and
-        // it is not in libc. Nothing else of C++'s is linked in: a foreign
-        // exception needs no LSDA read and no type matched, which is what
-        // `runtime/probes/foreign_unwind.sh` proves.
+        // it is not in libc. It used to be the only thing of C++'s that was
+        // linked in, which `runtime/probes/foreign_unwind.sh` proves is enough
+        // for a foreign exception: no LSDA read and no type matched.
         //
-        // Which library holds it differs. macOS has libc++abi beside libSystem;
-        // on Linux libstdc++ is what clang already depends on, and libc++abi is
-        // a package a user would have to install for no other reason.
-        .arg(if cfg!(target_os = "macos") { "-lc++abi" } else { "-lstdc++" })
+        // `ada` is why that is no longer the whole story. It is C++ and it uses
+        // the standard library, so the whole of it is linked now rather than
+        // the personality alone. Which library that is still differs: macOS has
+        // libc++ beside libSystem, and on Linux libstdc++ is what clang already
+        // depends on and libc++abi is a package a user would have to install
+        // for no other reason.
+        .arg(if cfg!(target_os = "macos") { "-lc++" } else { "-lstdc++" })
         .arg("-o")
         .arg(&exe)
         .status();
@@ -391,7 +394,7 @@ fn abi_check() {
     for unit in locate_runtime() {
         let out = Command::new(clang())
             .args(["-std=c23", "-S", "-emit-llvm", "-O0", "-o", "-"])
-            .arg(vendor_include())
+            .args(vendor_include())
             .arg(&unit)
             .output();
         match out {
@@ -460,6 +463,7 @@ fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
 
     let sources = locate_runtime();
     let vendored = locate_vendor();
+    let vendored_cxx = locate_vendor_cxx();
     let dir = sources
         .first()
         .and_then(|p| p.parent())
@@ -499,6 +503,7 @@ fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
     let names: Vec<String> = RUNTIME_UNITS
         .iter()
         .chain(VENDOR_UNITS.iter())
+        .chain(VENDOR_CXX_UNITS.iter())
         .map(|u| format!("{}.o", u.replace('/', "_")))
         .collect();
     let objects: Vec<PathBuf> = names.iter().map(|n| cache.join(n)).collect();
@@ -516,12 +521,34 @@ fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
     // warnings taken back out, which is the only difference between them.
     let vendor_flags: Vec<String> =
         cflags.iter().filter(|f| !C_WARNINGS.contains(&f.as_str())).cloned().collect();
-    for (i, src) in sources.iter().chain(vendored.iter()).enumerate() {
-        let flags = if i < sources.len() { cflags } else { &vendor_flags[..] };
+    // The C++ one takes the same set again with the standard swapped and the
+    // three feature macros dropped. Those narrow what libc's headers declare,
+    // which is what the C half wants and what libc++'s own headers are not
+    // written against; `ada` asks nothing of POSIX either way.
+    let cxx_flags: Vec<String> = vendor_flags
+        .iter()
+        .filter(|f| {
+            f.as_str() != "-std=c23"
+                && !f.starts_with("-D_POSIX_C_SOURCE")
+                && f.as_str() != "-D_DARWIN_C_SOURCE"
+                && f.as_str() != "-D_DEFAULT_SOURCE"
+        })
+        .cloned()
+        .chain(["-std=c++20".to_string()])
+        .collect();
+    let c_end = sources.len() + vendored.len();
+    for (i, src) in sources.iter().chain(vendored.iter()).chain(vendored_cxx.iter()).enumerate() {
+        let flags = if i < sources.len() {
+            cflags
+        } else if i < c_end {
+            &vendor_flags[..]
+        } else {
+            &cxx_flags[..]
+        };
         let out = staging.join(&names[i]);
         let status = Command::new(clang())
             .args(flags)
-            .arg(vendor_include())
+            .args(vendor_include())
             .arg("-c")
             .arg(src)
             .arg("-o")
@@ -549,7 +576,10 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
         let p = e.path();
         if p.is_dir() {
             collect_sources(&p, out);
-        } else if matches!(p.extension().and_then(|x| x.to_str()), Some("c") | Some("h")) {
+        } else if matches!(
+            p.extension().and_then(|x| x.to_str()),
+            Some("c") | Some("h") | Some("cpp")
+        ) {
             out.push(p);
         }
     }
@@ -561,10 +591,10 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 14] = [
+const RUNTIME_UNITS: [&str; 15] = [
     "core.c", "text.c", "encoding.c", "collections.c", "bytes.c", "except.c",
     "poll.c", "pool.c", "sys.c", "fs.c", "net.c", "stream.c", "http.c",
-    "async.c",
+    "url.c", "async.c",
 ];
 
 /// The vendored ones, which are somebody else's code and are compiled without
@@ -576,6 +606,13 @@ const RUNTIME_UNITS: [&str; 14] = [
 /// object is the same kind of object every other unit produces.
 const VENDOR_UNITS: [&str; 1] = ["vendor/picohttpparser/picohttpparser.c"];
 
+/// The vendored C++ one, which is `ada`: the URL parser node itself uses, so
+/// that what this answers for a URL is what node answers by construction
+/// rather than by chasing its edge cases. It is the one thing here that is not
+/// C, and it is why the link line asks for the C++ standard library rather
+/// than for the unwinder alone.
+const VENDOR_CXX_UNITS: [&str; 1] = ["vendor/ada/ada.cpp"];
+
 fn runtime_dir() -> PathBuf {
     let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime");
     if here.exists() { here } else { PathBuf::from("runtime") }
@@ -586,14 +623,23 @@ fn locate_runtime() -> Vec<PathBuf> {
     RUNTIME_UNITS.iter().map(|u| dir.join(u)).collect()
 }
 
+fn locate_vendor_cxx() -> Vec<PathBuf> {
+    let dir = runtime_dir();
+    VENDOR_CXX_UNITS.iter().map(|u| dir.join(u)).collect()
+}
+
 fn locate_vendor() -> Vec<PathBuf> {
     let dir = runtime_dir();
     VENDOR_UNITS.iter().map(|u| dir.join(u)).collect()
 }
 
-/// Where `picohttpparser.h` is, for the units that include it.
-fn vendor_include() -> String {
-    format!("-I{}", runtime_dir().join("vendor/picohttpparser").display())
+/// Where the vendored headers are, for the units that include them.
+fn vendor_include() -> Vec<String> {
+    let dir = runtime_dir();
+    vec![
+        format!("-I{}", dir.join("vendor/picohttpparser").display()),
+        format!("-I{}", dir.join("vendor/ada").display()),
+    ]
 }
 
 fn line_col(src: &str, offset: usize) -> (usize, usize) {

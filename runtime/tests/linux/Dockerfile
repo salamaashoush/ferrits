@@ -10,8 +10,13 @@
 # Trixie rather than Bookworm: clang 14 there predates `-std=c23`, which the
 # runtime is pinned to.
 FROM debian:trixie-slim
+# `g++` rather than a `libstdc++-N-dev`, and that is the same trap the clang
+# note above is about: Debian names the headers after the compiler version, so
+# pinning one dates the image. The metapackage always pulls whichever is
+# current. clang is what compiles here and it reads those headers, which the
+# URL parser needs: it is the one vendored unit that is C++.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      clang lld ca-certificates \
+      clang lld ca-certificates g++ \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /work

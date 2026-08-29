@@ -23,3 +23,25 @@ actually runs.
 These files are compiled with the standard pinned and this project's warning
 set off. The warnings are ours, and turning them on someone else's code reports
 nothing anyone here can act on.
+
+ada/ is the single-header build of ada-url/ada v4.0.0 (Apache-2.0 or MIT; the
+MIT text is beside the sources). It is here for one reason and it is not speed:
+node ships this exact version, so what a URL answers here is what node answers
+by construction rather than by chasing its edge cases. IPv4 shorthand radix
+rules, the six percent-encoding sets, `file:` URLs and IDNA are the tail that
+costs.
+
+Its own README compares it against curl. Against the other engine this project
+is held to it is not the fastest, measured over 200 thousand distinct URLs so
+nothing can cache, checksums equal across all three:
+
+    bun   (WebKit's WTF::URLParser)   205 ns/parse
+    ada   (plain C, no wrapper)       271 ns/parse
+    node  (ada, through its wrapper)  366 ns/parse
+
+bun has no ada in it at all, which is why it is the row that wins: JavaScript
+Core brings WebKit's own parser, and that one is not extractable as a library.
+
+It is the only C++ here, which is what put the C++ standard library on the link
+line: `-lc++` on macOS and `-lstdc++` on Linux, where the personality symbol
+alone used to be enough.

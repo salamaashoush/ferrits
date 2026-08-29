@@ -27,9 +27,12 @@ CASES="hello stdlib exceptions closures control objects"
 # by epoll as EPOLLERR alone, with no writable event, and by kqueue as writable
 # with EV_EOF. A connect that waited only for writable passes on the host and
 # hangs here, which is the shape this whole container exists to catch.
+# `url.ts` is here for the C++ half rather than for the URLs: it is the only
+# thing that reaches the vendored parser, so without it the one unit that is
+# not C is compiled here and never run.
 ASYNC="examples/async/basic.ts examples/conformance/fs_promises.ts
-       examples/conformance/encoding.ts examples/extensions/echo.ts
-       examples/extensions/serve.ts"
+       examples/conformance/encoding.ts examples/conformance/url.ts
+       examples/extensions/echo.ts examples/extensions/serve.ts"
 
 stage=runtime/tests/linux/stage
 rm -rf "$stage"; mkdir -p "$stage"
@@ -59,13 +62,19 @@ UNITS=$(sed -n '/^const RUNTIME_UNITS/,/^];/p' src/main.rs \
 VENDOR=$(sed -n '/^const VENDOR_UNITS/,/;$/p' src/main.rs \
          | grep -o '"[a-z_/.]*\.c"' | tr -d '"' | tr '\n' ' ')
 [ -n "$VENDOR" ] || { echo "cannot read VENDOR_UNITS from src/main.rs" >&2; exit 1; }
+# The vendored C++ one, read the same way. It is the URL parser and it is the
+# reason the link line here asks for the C++ standard library.
+VENDOR_CXX=$(sed -n '/^const VENDOR_CXX_UNITS/,/;$/p' src/main.rs \
+             | grep -o '"[a-z_/.]*\.cpp"' | tr -d '"' | tr '\n' ' ')
+[ -n "$VENDOR_CXX" ] || { echo "cannot read VENDOR_CXX_UNITS from src/main.rs" >&2; exit 1; }
 
 docker build -q -t tsllvm-linux runtime/tests/linux >/dev/null || exit 1
-docker run --rm -i -v "$PWD:/src:ro" tsllvm-linux bash -s "$CASES" "$UNITS" "$VENDOR" <<'SH'
+docker run --rm -i -v "$PWD:/src:ro" tsllvm-linux bash -s "$CASES" "$UNITS" "$VENDOR" "$VENDOR_CXX" <<'SH'
 set -u
 cases="$1"
 units="$2"
 vendor="$3"
+vendor_cxx="$4"
 cp -r /src/runtime /work/runtime
 cd /work
 W="-Wall -Wextra -Wpedantic -Wcast-align -Wcast-qual -Wdouble-promotion
@@ -81,19 +90,29 @@ fail=0
 
 # Somebody else's code first, with the warnings off. `-Werror` over a generated
 # parser reports things nobody here can act on.
+INC="-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada"
 VOBJ=""
 for f in $vendor; do
   o="/tmp/$(basename "$f").o"
-  if ! clang $STD -O2 -Iruntime/vendor/picohttpparser -c "runtime/$f" -o "$o" 2>/tmp/ve; then
+  if ! clang $STD -O2 $INC -c "runtime/$f" -o "$o" 2>/tmp/ve; then
     echo "FAIL  runtime/$f"; head -4 /tmp/ve; fail=1
   fi
   VOBJ="$VOBJ $o"
 done
-[ $fail -eq 0 ] && echo "ok    the vendored parser compiles"
+# The C++ one, with the standard swapped and the feature macros dropped, which
+# is what `src/main.rs` does with the same list.
+for f in $vendor_cxx; do
+  o="/tmp/$(basename "$f").o"
+  if ! clang -std=c++20 -O2 -c "runtime/$f" -o "$o" 2>/tmp/ve; then
+    echo "FAIL  runtime/$f"; head -4 /tmp/ve; fail=1
+  fi
+  VOBJ="$VOBJ $o"
+done
+[ $fail -eq 0 ] && echo "ok    the vendored parsers compile"
 
 for f in $units; do
   UNITS="$UNITS runtime/$f"
-  if ! clang $STD -O2 $W -Iruntime -Iruntime/vendor/picohttpparser \
+  if ! clang $STD -O2 $W -Iruntime $INC \
        -fexceptions -fno-math-errno \
        -c "runtime/$f" -o "/tmp/$f.o" 2>/tmp/e; then
     echo "FAIL  runtime/$f"; head -4 /tmp/e; fail=1
@@ -109,9 +128,8 @@ bash runtime/probes/readiness.sh >/tmp/probe 2>&1 \
 # does on the host. Naming the two units a test happens to need instead left a
 # new test out of the Linux half without anything saying so.
 for t in poll pool utf8 encoding; do
-  if clang $STD -O2 -DTS_STATS -DTS_RC_CHECK $W -Iruntime \
-     -Iruntime/vendor/picohttpparser \
-     "runtime/tests/${t}_test.c" $UNITS $VOBJ -lm -o "/tmp/$t" 2>/tmp/te; then
+  if clang $STD -O2 -DTS_STATS -DTS_RC_CHECK $W -Iruntime $INC \
+     "runtime/tests/${t}_test.c" $UNITS $VOBJ -lm -lstdc++ -o "/tmp/$t" 2>/tmp/te; then
     "/tmp/$t" >/tmp/to 2>&1 && echo "ok    the $t tests" \
       || { echo "FAIL  the $t tests"; cat /tmp/to; fail=1; }
   else
@@ -125,7 +143,7 @@ cd /src/runtime/tests/linux/stage 2>/dev/null || { echo "FAIL  nothing staged"; 
 cp *.ll /work/; cd /work
 for c in $cases; do
   if ! clang -O3 $STD -Wno-override-module -fexceptions -fno-math-errno -flto \
-       -Iruntime/vendor/picohttpparser \
+       $INC \
        "$c.ll" $UNITS $VOBJ -lm -lstdc++ -o "/tmp/$c" 2>/tmp/le; then
     echo "FAIL  $c did not link"; head -3 /tmp/le; fail=1; continue
   fi

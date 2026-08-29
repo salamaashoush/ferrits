@@ -10,12 +10,17 @@ CC=${TSLLVM_CLANG:-clang}
 UNITS=(runtime/core.c runtime/text.c runtime/encoding.c runtime/collections.c
        runtime/bytes.c runtime/except.c runtime/poll.c runtime/pool.c
        runtime/sys.c runtime/fs.c runtime/net.c runtime/stream.c
-       runtime/http.c runtime/async.c)
+       runtime/http.c runtime/url.c runtime/async.c)
 # Somebody else's code, compiled without this project's warnings, exactly as
 # `src/main.rs` compiles it. Turning `-Werror` on a vendored parser reports
 # things nobody here can act on, and it did: every test above failed to build
 # over a signedness conversion in a file this repository does not edit.
 VENDOR=(runtime/vendor/picohttpparser/picohttpparser.c)
+# The vendored C++ one, which is the URL parser. It takes the standard rather
+# than the C one and none of the feature macros: those narrow what libc
+# declares, which is the C half's business and not libc++'s.
+VENDOR_CXX=(runtime/vendor/ada/ada.cpp)
+INC=(-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada)
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 fail=0
 
@@ -23,6 +28,10 @@ if ! $CC -O2 -std=c23 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE \
      -D_DEFAULT_SOURCE -c "${VENDOR[@]}" -o "$out/vendor.o" 2>"$out/verr"; then
   echo "FAIL  the vendored parser"; sed -n 1,3p "$out/verr"; exit 1
 fi
+if ! $CC -O2 -std=c++20 -c "${VENDOR_CXX[@]}" -o "$out/ada.o" 2>"$out/verr"; then
+  echo "FAIL  the vendored URL parser"; sed -n 1,3p "$out/verr"; exit 1
+fi
+case "$(uname -s)" in Darwin) CXXLIB=-lc++ ;; *) CXXLIB=-lstdc++ ;; esac
 for t in runtime/tests/*_test.c; do
   n=$(basename "$t" .c)
   # The same standard and the same warnings the compiler builds the runtime
@@ -34,8 +43,9 @@ for t in runtime/tests/*_test.c; do
         -Wsign-conversion -Wshadow -Wstrict-prototypes -Wvla -Wformat=2 \
         -Wcast-function-type-strict -Wmissing-variable-declarations \
         -Wmissing-noreturn -Werror \
-        -Iruntime/vendor/picohttpparser \
-        "$t" "${UNITS[@]}" "$out/vendor.o" -lm -o "$out/$n" 2>"$out/err"; then
+        "${INC[@]}" \
+        "$t" "${UNITS[@]}" "$out/vendor.o" "$out/ada.o" -lm $CXXLIB \
+        -o "$out/$n" 2>"$out/err"; then
     echo "FAIL  $n (compile)"; sed -n 1,3p "$out/err"; fail=1; continue
   fi
   "$out/$n" 2>/dev/null || fail=1
