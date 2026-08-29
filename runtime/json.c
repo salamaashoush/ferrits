@@ -32,52 +32,99 @@ typedef struct {
   int32_t fresh;
   // A name was just written, so the value after it pays no separator.
   int32_t pending;
+  // Whether the buffer is the one the loop keeps rather than this call's own.
+  int32_t shared;
+  // What a separator can cost at this depth, kept rather than computed. Every
+  // call reserves room for one, and working it out was a multiply on a path
+  // that is otherwise two loads and a compare.
+  size_t sep_cost;
 } Json;
 
-static void grow(Json *j, size_t need) {
-  if (j->len + need <= j->cap) return;
-  size_t want = j->cap ? j->cap * 2 : 256;
+// One buffer for the whole loop, borrowed by whichever `stringify` is running.
+//
+// A document is built and then copied once into the string that is its answer,
+// so the buffer it was built in is scratch and there is no reason to allocate
+// a new one per call: after the first few calls it is already the size the
+// next document needs, and the growth stops happening at all. That is the same
+// argument the HTTP server's write buffer makes, and it is worth as much here:
+// a handler answering JSON does this once per request.
+//
+// `stringify` inside a `stringify` argument is what the flag is for. The
+// nested one gets a buffer of its own rather than scribbling on the outer
+// one's, which is rare enough to cost nothing and wrong enough to matter.
+static char *shared_buf;
+static size_t shared_cap;
+static int shared_busy;
+
+// Room for `need` more bytes, and the cursor to write them through.
+//
+// Every entry point below reserves once for its own worst case and then writes
+// through a local pointer, storing the length back at the end. What it had
+// before was a `put` per piece, each of which reloaded the buffer, the length
+// and the capacity through a pointer the compiler could not keep in a
+// register: four memory operations to write one byte. That, and not the
+// walk and not the counting, was where `stringify` spent its time.
+static void grow_slow(Json *j, size_t need);
+static void close_at(Json *j, char c);
+// The decimal of an unsigned, written where it belongs. `text.c` has the same
+// two-digit table for the same reason and neither wants the other's header.
+int64_t decimal_of(char *out, uint64_t v);
+
+static inline char *reserve(Json *j, size_t need) {
+  if (j->len + need > j->cap) grow_slow(j, need);
+  return j->buf + j->len;
+}
+
+static void grow_slow(Json *j, size_t need) {
+  size_t want = j->cap ? j->cap * 2 : 4096;
   while (want < j->len + need) want *= 2;
   char *b = realloc(j->buf, want);
   if (!b) trap("out of memory building JSON");
   j->buf = b;
   j->cap = want;
+  if (j->shared) {
+    shared_buf = b;
+    shared_cap = want;
+  }
 }
 
-static void put(Json *j, const char *p, size_t n) {
-  if (!n) return;
-  grow(j, n);
-  memcpy(j->buf + j->len, p, n);
-  j->len += n;
+static inline size_t sep_room(const Json *j) { return j->sep_cost; }
+
+static inline void depth_moved(Json *j) {
+  j->sep_cost = 2 + (size_t)j->indent_n * (size_t)j->depth;
 }
 
-static void put1(Json *j, char c) {
-  grow(j, 1);
-  j->buf[j->len++] = c;
-}
-
-#define LIT(j, s) put((j), (s), sizeof(s) - 1)
-
-// The comma, the newline and the indent, which every value and every name owes
-// unless it is the first thing in its container or a name has already paid.
-static void sep(Json *j) {
+// The comma, the newline and the indent, written through the caller's cursor.
+// Every value and every name owes these unless it is the first thing in its
+// container or a name has already paid.
+static inline char *sep_at(Json *j, char *p) {
   if (j->pending) {
     j->pending = 0;
-    return;
+    return p;
   }
-  if (!j->fresh) put1(j, ',');
+  if (!j->fresh) *p++ = ',';
   j->fresh = 0;
   // Indentation is what a container puts before the things inside it, so the
   // outermost value gets none: a document does not start with a newline.
-  if (!j->indent_n || j->depth == 0) return;
-  put1(j, '\n');
-  for (int32_t i = 0; i < j->depth; i++) put(j, j->indent, (size_t)j->indent_n);
+  if (!j->indent_n || j->depth == 0) return p;
+  *p++ = '\n';
+  for (int32_t i = 0; i < j->depth; i++) {
+    memcpy(p, j->indent, (size_t)j->indent_n);
+    p += j->indent_n;
+  }
+  return p;
 }
 
 void *ts_json_begin(double space, TsString *text) {
   Json *j = calloc(1, sizeof *j);
   if (!j) trap("out of memory building JSON");
   j->fresh = 1;
+  if (!shared_busy) {
+    shared_busy = 1;
+    j->shared = 1;
+    j->buf = shared_buf;
+    j->cap = shared_cap;
+  }
   if (text) {
     // The first ten characters, which for a multi-byte one is the standard's
     // count in code units and this one's in bytes. Nobody indents with an
@@ -91,118 +138,363 @@ void *ts_json_begin(double space, TsString *text) {
     memset(j->indent, ' ', (size_t)n);
     j->indent_n = n;
   }
+  depth_moved(j);
   return j;
 }
 
-// A string, escaped the way the standard says and no further: the quote, the
-// backslash, the five short forms, and everything below a space as `\u00xx`.
-// A byte at or above one is passed through, so UTF-8 travels as itself and
-// DEL is not escaped, which is what both engines print.
-static void write_string(Json *j, TsString *s) {
-  put1(j, '"');
-  if (!s) {
-    put1(j, '"');
-    return;
-  }
-  const char *p = tsi_cstr(s);
-  size_t n = (size_t)s->len;
+// What each byte becomes, or nothing where it travels as itself. The set is
+// the quote, the backslash and everything below a space; a byte at or above
+// one is passed through, so UTF-8 goes whole and DEL is not escaped, which is
+// what both engines print.
+static const char ESCAPES[32][8] = {
+    "\\u0000", "\\u0001", "\\u0002", "\\u0003", "\\u0004", "\\u0005", "\\u0006", "\\u0007",
+    "\\b",     "\\t",     "\\n",     "\\u000b", "\\f",     "\\r",     "\\u000e", "\\u000f",
+    "\\u0010", "\\u0011", "\\u0012", "\\u0013", "\\u0014", "\\u0015", "\\u0016", "\\u0017",
+    "\\u0018", "\\u0019", "\\u001a", "\\u001b", "\\u001c", "\\u001d", "\\u001e", "\\u001f",
+};
+static const unsigned char ESCAPE_LEN[32] = {
+    6, 6, 6, 6, 6, 6, 6, 6, 2, 2, 2, 6, 2, 2, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+};
+
+// Eight bytes at a time, and the whole of the trick is that the answer is
+// almost always no. The three tests are the standard word tricks: a byte below
+// 0x20 anywhere, a byte equal to the quote, and one equal to the backslash,
+// where `x ^ mask` turns the last two into the first's zero test.
+#define ONES 0x0101010101010101ull
+#define HIGHS 0x8080808080808080ull
+static inline uint64_t has_zero(uint64_t x) { return (x - ONES) & ~x & HIGHS; }
+static inline uint64_t needs_escape_word(uint64_t w) {
+  return ((w - (ONES * 0x20)) & ~w & HIGHS) | has_zero(w ^ (ONES * '"')) |
+         has_zero(w ^ (ONES * '\\'));
+}
+
+static inline int needs_escape_byte(unsigned char c) {
+  return c < 0x20 || c == '"' || c == '\\';
+}
+
+// The bytes that have to be escaped, which is the path a string with any in it
+// takes and no other. It is out of line and unhurried on purpose: a document
+// where this runs often is a document of escapes.
+static void write_escaped_slow(Json *j, const char *p, size_t n, size_t at) {
   size_t run = 0;
-  for (size_t i = 0; i < n; i++) {
+  for (size_t i = at; i < n; i++) {
     unsigned char c = (unsigned char)p[i];
-    const char *esc = NULL;
-    char u[7];
-    switch (c) {
-      case '"': esc = "\\\""; break;
-      case '\\': esc = "\\\\"; break;
-      case '\b': esc = "\\b"; break;
-      case '\f': esc = "\\f"; break;
-      case '\n': esc = "\\n"; break;
-      case '\r': esc = "\\r"; break;
-      case '\t': esc = "\\t"; break;
-      default:
-        if (c < 0x20) {
-          static const char *hex = "0123456789abcdef";
-          u[0] = '\\';
-          u[1] = 'u';
-          u[2] = '0';
-          u[3] = '0';
-          u[4] = hex[(c >> 4) & 15];
-          u[5] = hex[c & 15];
-          u[6] = 0;
-          esc = u;
-        }
-        break;
-    }
-    if (!esc) {
+    if (!needs_escape_byte(c)) {
       run++;
       continue;
     }
-    put(j, p + i - run, run);
+    char *o = reserve(j, run + 8);
+    memcpy(o, p + i - run, run);
+    o += run;
     run = 0;
-    put(j, esc, strlen(esc));
+    if (c < 0x20) {
+      memcpy(o, ESCAPES[c], 8);
+      o += ESCAPE_LEN[c];
+    } else {
+      *o++ = '\\';
+      *o++ = (char)c;
+    }
+    j->len = (size_t)(o - j->buf);
   }
-  put(j, p + n - run, run);
-  put1(j, '"');
+  char *o = reserve(j, run + 1);
+  memcpy(o, p + n - run, run);
+  o += run;
+  *o++ = '"';
+  j->len = (size_t)(o - j->buf);
+}
+
+static void write_bytes(Json *j, const char *p, size_t n) {
+  char *o = reserve(j, sep_room(j) + n + 2);
+  o = sep_at(j, o);
+  *o++ = '"';
+  size_t i = 0;
+  while (i + 8 <= n) {
+    uint64_t w;
+    memcpy(&w, p + i, 8);
+    if (needs_escape_word(w)) break;
+    memcpy(o, p + i, 8);
+    o += 8;
+    i += 8;
+  }
+  size_t plain = i;
+  while (plain < n && !needs_escape_byte((unsigned char)p[plain])) plain++;
+  memcpy(o, p + i, plain - i);
+  o += plain - i;
+  j->len = (size_t)(o - j->buf);
+  if (plain == n) {
+    o = reserve(j, 1);
+    *o++ = '"';
+    j->len = (size_t)(o - j->buf);
+    return;
+  }
+  write_escaped_slow(j, p, n, plain);
 }
 
 void ts_json_str(void *w, TsString *s) {
   Json *j = w;
-  sep(j);
-  write_string(j, s);
-}
-
-// A number is what `String(n)` answers, which is already written down once in
-// `ts_num_to_str` and must not be written down twice. What JSON adds is that
-// anything not finite is `null`, which is the one place the two disagree.
-void ts_json_num(void *w, double v) {
-  Json *j = w;
-  sep(j);
-  if (!isfinite(v)) {
-    LIT(j, "null");
+  if (!s) {
+    char *o = reserve(j, sep_room(j) + 2);
+    o = sep_at(j, o);
+    *o++ = '"';
+    *o++ = '"';
+    j->len = (size_t)(o - j->buf);
     return;
   }
-  TsString *s = ts_num_to_str(v);
-  put(j, tsi_cstr(s), (size_t)s->len);
-  ts_str_drop(s);
+  write_bytes(j, ts_str_flatten(s), (size_t)s->len);
+}
+
+// A number is what `String(n)` answers, which is written down once in
+// `tsi_num_to_buf` and goes straight into the document here rather than
+// through a string that would be allocated, copied out of and dropped. What
+// JSON adds is that anything not finite is `null`.
+void ts_json_num(void *w, double v) {
+  Json *j = w;
+  char *o = reserve(j, sep_room(j) + 40);
+  o = sep_at(j, o);
+  if (!isfinite(v)) {
+    memcpy(o, "null", 4);
+    o += 4;
+  } else {
+    o += tsi_num_to_buf(v, o);
+  }
+  j->len = (size_t)(o - j->buf);
 }
 
 void ts_json_bool(void *w, int32_t v) {
   Json *j = w;
-  sep(j);
-  if (v) LIT(j, "true");
-  else LIT(j, "false");
+  char *o = reserve(j, sep_room(j) + 5);
+  o = sep_at(j, o);
+  if (v) {
+    memcpy(o, "true", 4);
+    o += 4;
+  } else {
+    memcpy(o, "false", 5);
+    o += 5;
+  }
+  j->len = (size_t)(o - j->buf);
 }
 
 void ts_json_null(void *w) {
   Json *j = w;
-  sep(j);
-  LIT(j, "null");
+  char *o = reserve(j, sep_room(j) + 4);
+  o = sep_at(j, o);
+  memcpy(o, "null", 4);
+  j->len = (size_t)(o - j->buf) + 4;
 }
 
+// A name, which arrives already quoted and already escaped.
+//
+// Every name a layout has is a constant the compiler wrote, so quoting and
+// escaping it is work done once at compile time rather than once per value.
+// What was here before ran the escape scan over `"id"` and `"name"` on every
+// object of every document, which on a list of two hundred rows is two hundred
+// scans of the same four bytes.
 void ts_json_key(void *w, TsString *k) {
   Json *j = w;
-  sep(j);
-  write_string(j, k);
-  put1(j, ':');
-  if (j->indent_n) put1(j, ' ');
+  size_t n = k ? (size_t)k->len : 0;
+  char *o = reserve(j, sep_room(j) + n + 2);
+  o = sep_at(j, o);
+  if (n) {
+    memcpy(o, ts_str_flatten(k), n);
+    o += n;
+  }
+  *o++ = ':';
+  if (j->indent_n) *o++ = ' ';
+  j->len = (size_t)(o - j->buf);
   j->pending = 1;
 }
 
-// The name a typed array's element has, which is its index as decimal. That is
-// what makes `JSON.stringify(bytes)` an object rather than an array, which
-// surprises people and is what both engines do.
-void ts_json_index(void *w, double i) {
-  Json *j = w;
-  TsString *s = ts_num_to_str(i);
-  ts_json_key(w, s);
-  ts_str_drop(s);
-  (void)j;
+// A name and its value in one call, which is what a layout's field is.
+//
+// The compiler knows both at once, so splitting them into two calls was two
+// separators computed, two reservations and two stores of the length for one
+// property. These three cover what a field usually holds; anything else, and
+// anything optional, still goes through `ts_json_key` and a value of its own.
+static inline char *key_at(Json *j, char *o, TsString *k) {
+  o = sep_at(j, o);
+  size_t n = k ? (size_t)k->len : 0;
+  if (n) {
+    memcpy(o, ts_str_flatten(k), n);
+    o += n;
+  }
+  *o++ = ':';
+  if (j->indent_n) *o++ = ' ';
+  return o;
 }
 
-static void open(Json *j, char c) {
-  sep(j);
-  put1(j, c);
+void ts_json_field_num(void *w, TsString *k, double v) {
+  Json *j = w;
+  char *o = reserve(j, sep_room(j) + (size_t)(k ? k->len : 0) + 42);
+  o = key_at(j, o, k);
+  if (!isfinite(v)) {
+    memcpy(o, "null", 4);
+    o += 4;
+  } else {
+    o += tsi_num_to_buf(v, o);
+  }
+  j->len = (size_t)(o - j->buf);
+}
+
+void ts_json_field_bool(void *w, TsString *k, int32_t v) {
+  Json *j = w;
+  char *o = reserve(j, sep_room(j) + (size_t)(k ? k->len : 0) + 7);
+  o = key_at(j, o, k);
+  if (v) {
+    memcpy(o, "true", 4);
+    o += 4;
+  } else {
+    memcpy(o, "false", 5);
+    o += 5;
+  }
+  j->len = (size_t)(o - j->buf);
+}
+
+void ts_json_field_str(void *w, TsString *k, TsString *v) {
+  Json *j = w;
+  size_t n = v ? (size_t)v->len : 0;
+  char *o = reserve(j, sep_room(j) + (size_t)(k ? k->len : 0) + n + 4);
+  o = key_at(j, o, k);
+  *o++ = '"';
+  if (n) {
+    const char *p = ts_str_flatten(v);
+    size_t i = 0;
+    while (i + 8 <= n) {
+      uint64_t word;
+      memcpy(&word, p + i, 8);
+      if (needs_escape_word(word)) break;
+      memcpy(o, p + i, 8);
+      o += 8;
+      i += 8;
+    }
+    size_t plain = i;
+    while (plain < n && !needs_escape_byte((unsigned char)p[plain])) plain++;
+    memcpy(o, p + i, plain - i);
+    o += plain - i;
+    j->len = (size_t)(o - j->buf);
+    if (plain != n) {
+      write_escaped_slow(j, p, n, plain);
+      return;
+    }
+    o = reserve(j, 1);
+  }
+  *o++ = '"';
+  j->len = (size_t)(o - j->buf);
+}
+
+// A whole array of scalars in one call.
+//
+// The compiler knows the element type, so a list of numbers or of strings is
+// one call rather than an open, a call per element and a close. On a document
+// whose rows carry a handful of tags that is most of the calls it makes, and
+// the reservation happens once for the lot rather than once per element.
+void ts_json_arr_f64(void *w, TsArray *a) {
+  Json *j = w;
+  int64_t n = a ? a->len : 0;
+  char *o = reserve(j, sep_room(j) + 2 + (size_t)n * 42);
+  o = sep_at(j, o);
+  *o++ = '[';
   j->depth++;
+  depth_moved(j);
+  for (int64_t i = 0; i < n; i++) {
+    if (i) *o++ = ',';
+    if (j->indent_n) {
+      *o++ = '\n';
+      for (int32_t d = 0; d < j->depth; d++) {
+        memcpy(o, j->indent, (size_t)j->indent_n);
+        o += j->indent_n;
+      }
+    }
+    double v;
+    memcpy(&v, a->data + i * 8, sizeof v);
+    if (!isfinite(v)) {
+      memcpy(o, "null", 4);
+      o += 4;
+    } else {
+      o += tsi_num_to_buf(v, o);
+    }
+  }
+  j->len = (size_t)(o - j->buf);
+  j->fresh = n == 0;
+  close_at(j, ']');
+}
+
+void ts_json_arr_i64(void *w, TsArray *a) {
+  Json *j = w;
+  int64_t n = a ? a->len : 0;
+  char *o = reserve(j, sep_room(j) + 2 + (size_t)n * 42);
+  o = sep_at(j, o);
+  *o++ = '[';
+  j->depth++;
+  depth_moved(j);
+  for (int64_t i = 0; i < n; i++) {
+    if (i) *o++ = ',';
+    if (j->indent_n) {
+      *o++ = '\n';
+      for (int32_t d = 0; d < j->depth; d++) {
+        memcpy(o, j->indent, (size_t)j->indent_n);
+        o += j->indent_n;
+      }
+    }
+    int64_t v;
+    memcpy(&v, a->data + i * 8, sizeof v);
+    if (v < 0) {
+      *o++ = '-';
+      o += decimal_of(o, (uint64_t)-v);
+    } else {
+      o += decimal_of(o, (uint64_t)v);
+    }
+  }
+  j->len = (size_t)(o - j->buf);
+  j->fresh = n == 0;
+  close_at(j, ']');
+}
+
+void ts_json_arr_str(void *w, TsArray *a) {
+  Json *j = w;
+  int64_t n = a ? a->len : 0;
+  char *o = reserve(j, sep_room(j) + 2);
+  o = sep_at(j, o);
+  *o++ = '[';
+  j->len = (size_t)(o - j->buf);
+  j->depth++;
+  depth_moved(j);
+  j->fresh = 1;
+  for (int64_t i = 0; i < n; i++) {
+    TsString *s;
+    memcpy(&s, a->data + i * 8, sizeof s);
+    ts_json_str(j, s);
+  }
+  close_at(j, ']');
+}
+
+// The name a typed array's element has, which is its index as decimal and the
+// one name the compiler cannot have written down. That is what makes
+// `JSON.stringify(bytes)` an object rather than an array, which surprises
+// people and is what both engines do.
+void ts_json_index(void *w, double i) {
+  Json *j = w;
+  char name[40];
+  int64_t n = tsi_num_to_buf(i, name);
+  char *o = reserve(j, sep_room(j) + (size_t)n + 4);
+  o = sep_at(j, o);
+  *o++ = '"';
+  memcpy(o, name, (size_t)n);
+  o += n;
+  *o++ = '"';
+  *o++ = ':';
+  if (j->indent_n) *o++ = ' ';
+  j->len = (size_t)(o - j->buf);
+  j->pending = 1;
+}
+
+static void open_at(Json *j, char c) {
+  char *o = reserve(j, sep_room(j) + 1);
+  o = sep_at(j, o);
+  *o++ = c;
+  j->len = (size_t)(o - j->buf);
+  j->depth++;
+  depth_moved(j);
   j->fresh = 1;
 }
 
@@ -210,17 +502,23 @@ static void open(Json *j, char c) {
 // indentation is: the newline is owed by a first element that never came.
 static void close_at(Json *j, char c) {
   j->depth--;
+  depth_moved(j);
+  char *o = reserve(j, sep_room(j) + 1);
   if (!j->fresh && j->indent_n) {
-    put1(j, '\n');
-    for (int32_t i = 0; i < j->depth; i++) put(j, j->indent, (size_t)j->indent_n);
+    *o++ = '\n';
+    for (int32_t i = 0; i < j->depth; i++) {
+      memcpy(o, j->indent, (size_t)j->indent_n);
+      o += j->indent_n;
+    }
   }
-  put1(j, c);
+  *o++ = c;
+  j->len = (size_t)(o - j->buf);
   j->fresh = 0;
 }
 
-void ts_json_obj_open(void *w) { open(w, '{'); }
+void ts_json_obj_open(void *w) { open_at(w, '{'); }
 void ts_json_obj_close(void *w) { close_at(w, '}'); }
-void ts_json_arr_open(void *w) { open(w, '['); }
+void ts_json_arr_open(void *w) { open_at(w, '['); }
 void ts_json_arr_close(void *w) { close_at(w, ']'); }
 
 TsString *ts_json_end(void *w) {
@@ -229,7 +527,8 @@ TsString *ts_json_end(void *w) {
   memcpy(b, j->buf, j->len);
   b[j->len] = '\0';
   TsString *out = tsi_str_alloc(b, (int64_t)j->len);
-  free(j->buf);
+  if (j->shared) shared_busy = 0;
+  else free(j->buf);
   free(j);
   return out;
 }

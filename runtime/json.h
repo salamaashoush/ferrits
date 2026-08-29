@@ -33,6 +33,18 @@ void ts_json_key(void *w, TsString *k);
 // of a layout and every index of a typed array.
 void ts_json_index(void *w, double i);
 
+// A name and its value in one call, which is what a layout's field is: two
+// calls meant two separators computed and two reservations for one property.
+void ts_json_field_num(void *w, TsString *k, double v);
+void ts_json_field_bool(void *w, TsString *k, int32_t v);
+void ts_json_field_str(void *w, TsString *k, TsString *v);
+
+// A whole array of scalars in one call, which is what the element type buys:
+// the open, every element and the close, with one reservation for the lot.
+void ts_json_arr_f64(void *w, TsArray *a);
+void ts_json_arr_i64(void *w, TsArray *a);
+void ts_json_arr_str(void *w, TsArray *a);
+
 void ts_json_obj_open(void *w);
 void ts_json_obj_close(void *w);
 void ts_json_arr_open(void *w);
