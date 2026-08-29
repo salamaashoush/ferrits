@@ -27,21 +27,62 @@ Work in `/Users/sashoush/Workspace/tsllvm`.
 ## Where this stands
 
 `benchmarks/micro/`, inner-loop milliseconds, lower is better, at a load
-average of 2.3. `was` is the same machine before any of this:
+average of 2.5, against **node 26.8.1**, which is the version `mise.toml` pins.
+`was` is the same machine before any of this:
 
 ```
 case        tsllvm     bun    node     was
-chain            3      34     191     178     map/filter/reduce with `x % 3`
-manual           4       9      33     180     the same loop written by hand
-nomod            2      61     269      13     map/filter/reduce, no modulo
-heavy            3       9     124       3     map then reduce
-rw               6      29      45      14     read and write one array
-fields           9      28      35      54     read and write a field in a loop
-push            52      71     138      71     twenty million pushes
-twoarr          22      17      17      30     b[i] = a[i] * 2
+chain            3      32     178     178     map/filter/reduce with `x % 3`
+manual           3       9      35     180     the same loop written by hand
+nomod            1      51     252      13     map/filter/reduce, no modulo
+heavy            3       9     123       3     map then reduce
+rw               6      29      82      14     read and write one array
+fields           9      27      32      54     read and write a field in a loop
+push            54      78     170      71     twenty million pushes
+twoarr           7      16      15      30     b[i] = a[i] * 2
+await           16      20      27       -     a million awaits of a settled promise
+spawn            3       5       8       -     spawning a task per turn
+timers           2       2       4       -     twenty thousand timers created
+readfile        60     126     106       -     a hundred reads of 8 MB
+readmany        95     118     116       -     two thousand reads of 2 KB
+writefile       61      64     134       -     a hundred writes of 4 MB
 ```
 
-`twoarr` is the only one still behind, and section 2 is why.
+**The file rows were measured against node 22 before and the margin was much
+larger, which was node's version rather than anything here.** node 26 reads the
+same eight megabytes in 106 ms where 22 took 200, and the two thousand small
+reads in 116 where 22 took 175. Our own figures moved by a millisecond or two
+across the same period, so what changed is entirely the engine on the other
+side of the column. Any comparison in this repository written before the pin
+in `mise.toml` should be read as being against a slower node than the one the
+gate now uses.
+
+`twoarr` is the one row where node is now ahead, by two milliseconds on a
+fifteen millisecond loop. It was 17 against 4 against node 22.
+
+Nothing here is behind bun, and one row is behind node by two milliseconds.
+`twoarr` was the last one section 2 explained, which was not what that section
+used to say; node has since caught up on it.
+
+The server has a table of its own, in `benchmarks/server/run.sh`, and it is not
+in the same units: a server does nothing on its own, so the number comes from a
+load generator on the outside rather than from the program's own clock. At the
+same load average, plaintext, thirty-two connections:
+
+```
+server        req/s d=1   req/s d=16    p99 ms      CPU per request
+tsllvm            52248       841690     0.727            1.11 us
+node:http         49789        66556     1.188           16.26 us
+Bun.serve         49000         6945     1.323          157.95 us
+a bare C server   53140       848107        --            0.92 us
+```
+
+Read `NEXT-IO.md`'s Stage 5 before drawing anything from it. Two things there
+decide what the columns mean: `d=1` is bounded by the loopback on one machine
+and cannot separate servers that reach it, and `d=16` is where bun's lack of
+pipelining shows rather than its speed. The last row is a hand-written C server
+that only parses and copies a constant, and it is the only honest ceiling in
+the table.
 
 What landed, in the order it mattered:
 
@@ -95,36 +136,44 @@ and how a function called both ways is compiled. The same change removes a
 release from every call site whose argument dies there, not only the recursive
 ones.
 
-## 2. `twoarr`, and the vectoriser
+## 2. `twoarr`, and the pages the allocator did not give us
 
-`b[i] = a[i] * 2` over twenty million elements: 22 ms against node's 17, down
-from 30. `for_stmt` splits the loop on `b.length >= a.length` and the copy
-behind that test has no growth check in it, so both payload pointers hoist. The
-body is now four instructions:
+**Done, and the answer was not the vectoriser.** `b[i] = a[i] * 2` over twenty
+million elements: 8 ms against bun's 18 and node's 18, down from 22.
+
+The note this replaces said LLVM declined to vectorise the copy and the
+remaining gap was width. It does vectorise it, and has for a while: the body is
+`ldp q0, q1` / `add.2d` / `stp q0, q1`, four vectors of two elements a turn.
+That was never the problem, which is why nothing tried against the cost model
+moved the number.
+
+What it was: **growing a large allocation does not copy it.** The old pages are
+remapped into the new block and the copy of each one is deferred until it is
+written. A fill loop only ever writes the region that was just added, so the
+carried prefix stays shared, and it is whatever touches the array *next* that
+pays, one fault per page, in the middle of a loop that should have been
+bandwidth-bound.
+
+The measurement that settles it, in plain C on two arrays of twenty million
+`int64_t`, timing only the copy loop:
 
 ```
-LBB1_9:
-  ldr  x12, [x9, x11, lsl #3]
-  lsl  x12, x12, #1
-  str  x12, [x10, x11, lsl #3]
-  add  x11, x11, #1
-  cmp  x11, x8
-  b.lo LBB1_9
+grown by realloc doubling                 39 ms
+   the same, one byte per page touched first   17 ms, and 6 ms to touch them
+allocated once at the final size          18 ms
+allocated once with the same 67% slack    13 ms
 ```
 
-There is nothing left to remove, so the remaining gap is width. LLVM declines
-to vectorise it and does not say why in its remarks: the loop is countable,
-single-exit, and has no calls. `noalias` on `ts_array_new` changes nothing,
-which rules out the obvious answer that it cannot tell the two arrays apart.
-320 MB of traffic in 22 ms is 14.5 GB/s where node gets 18.8, so there is
-perhaps a third to be had and it is all in the cost model.
+So it is neither the loop nor the slack: it is which pages the process owns.
+`claim_pages` in `collections.c` walks the carried prefix a byte per page after
+a large growth, which settles it in one sweep. Measured against the same
+benchmark with the threshold raised out of reach, `push` and `rw` do not move,
+because the pages they claim are ones their own loops were about to fault in
+anyway.
 
-Two things to try before concluding the cost model is right. Emit the fast copy
-with `llvm.loop.vectorize.enable` metadata and measure whether forcing it
-actually helps, since a copy loop that already issues a load and a store per
-cycle may not care. And check whether the elements being 8 bytes is what makes
-it not worth it: a 32-bit element type doubles the lane count, which is what
-stage 4 of `NEXT-ES2026.md` would give.
+This was found chasing bun, which beat every C formulation of the loop until
+the allocation was taken out of the comparison. It is worth remembering as a
+shape: a number that no codegen change moves is often not about the code.
 
 **Do not go back to growing `b` in the preheader.** It is the obvious shortcut
 and it is observably wrong: a loop that breaks, throws, or never runs would

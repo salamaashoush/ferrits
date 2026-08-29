@@ -1,8 +1,10 @@
 # Status
 
-`./test.sh`, `./conformance.sh`, `./benchmarks/verify.sh` and `./rc-test.sh`
-all pass. Everything compiles through the MIR, with reference counting always
-on; the direct-from-AST path is gone.
+`just ready` passes: the differential tests, the conformance suite against bun
+and node, the reference-counting gate, the C tests, the same runtime and the
+same compiled programs on Linux in a container, the benchmark outputs, and the
+address and undefined-behaviour sanitisers. Everything compiles through the
+MIR, with reference counting always on; the direct-from-AST path is gone.
 
 - [x] A. Closures and function types (lambda lifting, boxed captured cells)
 - [x] B. Object literals, interfaces, `null`/`undefined`, `try`/`catch`/`throw`
@@ -40,6 +42,47 @@ on; the direct-from-AST path is gone.
       `AggregateError`, `withResolvers`, and `then`/`catch`/`finally`. A
       reaction is a task whose only `await` is of the source promise, so there
       is one suspension mechanism rather than two
+- [x] U. A poller beside the timer heap, kqueue and epoll behind one interface,
+      and a threadpool for the syscalls POSIX has no asynchronous form of. The
+      Linux half is built and run in a container as part of `just ready`,
+      because everything here is written on macOS and the other branch rots
+- [x] V. `node:fs/promises` against node 26: every export either built or
+      declared and named, with `Stats` and `FileHandle` as counted types and
+      the rejection text taken from libuv's table rather than `strerror`'s
+- [x] W. `Uint8Array`: indexing, iteration, spread, compound assignment, and
+      the methods that are a `memset`, a `memcpy` or a `memchr` with the range
+      clamped the way `Array.prototype.slice` clamps it
+- [x] X. Sockets, as `node:net/promises`. A watched descriptor is a counted
+      object the poller holds a reference to, and an event batch takes one on
+      every tag before it handles any of them, so a watcher freed by an earlier
+      event in the same batch is still there when a later one names it
+- [x] Y. `TextEncoder` and `TextDecoder` to the Encoding Standard: the label
+      table, the byte-order marks, `fatal`, `ignoreBOM`, and a chunked decode
+      that carries its state. UTF-8, UTF-16 both ways and windows-1252 are
+      decoded and any other label the standard has is refused by name
+- [x] Z. An HTTP server, as the Web-standard `serve(port, handler)`. One read
+      buffer and one write buffer for the whole loop, every response of a batch
+      in one `send`, and nothing built for a request nobody reads. 841 thousand
+      requests a second against node's 67 and bun's 7 with sixteen pipelined,
+      and 1.11 microseconds of CPU a request against a bare C server's 0.92
+- [x] AB. `ReadableStream`, as `req.body` and `Response.body`, filled from the
+      connection as the bytes arrive and consumed with `for await` or through a
+      reader. `for await` reuses the lowering written for an async generator,
+      because from the loop's side the two are the same pair. Backpressure is
+      the poller's interest rather than a queue: a handler that stops reading
+      stops the reads, and eight megabytes cannot go anywhere until it starts
+      again. `new Response(stream)` answers with one, chunked and a chunk at a
+      time, so a handler can hand the request's own body straight back out, and
+      `new ReadableStream({ pull })` is one it makes rather than one it was
+      given: nothing is built until the socket has taken the chunk before it
+- [x] AA. A request body, buffered. `req.text()` and `req.bytes()` answer it and
+      `new Response(bytes)` sends one; a body that arrived with its headers is
+      borrowed where it lies and one that did not is collected across as many
+      reads as it takes. Chunked is decoded rather than answered 501, framing
+      that cannot be trusted is a 400 rather than a guess, and 16 MB is the cap.
+      758 thousand requests a second reading a 64-byte body against bun's 77
+      and node's 61, which took holding a batch's answers until the loop would
+      otherwise sleep and parsing the rest of a batch where it lies
 
 ## Not implemented
 
@@ -69,31 +112,46 @@ These are compile errors with a specific message, never silent divergence:
 
 Written here rather than in a file of its own. One tracker.
 
-**1. Async generators and `yield*`.** `coro.rs` already splits at both
-`Term::Await` and `Term::Yield`; what is new is that `next()` returns a promise,
-so the generator needs the task machinery underneath it. `yield*` done properly
-is not a loop around `next()`, because `return` and `throw` pass through, but a
-loop is the right first version if the difference is a compile error rather than
-a silent one. `next(v)` and `return v` need the other two type parameters of
-`Generator`.
+Async generators, cancellation and structured concurrency were the first three
+here and are done; `NEXT-CONCURRENCY.md` is what they left behind. Sockets, HTTP
+and the request body were `NEXT-IO.md`'s stages four, five and seven and are
+done too. What is left of that file is at the end of it and is not repeated
+here.
 
-**2. Cancellation.** `TsTask` grows a cancelled flag and a parent, checked at
-suspension points; an already-cancelled task resumes into a throw rather than
-parking. The thrown value is a synthesised `CancellationError`, built the way
-`builtin_aggregate_error` builds its class, including the part that marks
-`Error` polymorphic itself. `AbortController` and `AbortSignal` are the surface,
-which keeps the examples runnable under node. Build the flag knowing another
-thread will set it.
+`NEXT-IO.md` carries the decisions each of these rests on, as its stages 8 to
+12. This is the order and the reason for it.
 
-**3. Structured concurrency.** A task group is a counted object holding its
-children; leaving the scope waits, and dropping it cancels them. That waiting
-belongs in the group's release, where the unwinder already runs a `finally`,
-rather than on a special path. A group abandoned mid-flight holds every frame
-of every child, so it needs a file in `examples/leaks/`. Decide what a
-deadlocked group does before building it: `ts_await` already answers the same
-question by exiting 13 when nothing is ready and no timer is pending.
+**1. The rest of `ReadableStream`.** A body streams in and out, pushes back
+both ways, and reads through a reader. What is left is `WritableStream`,
+`TransformStream`, `pipeTo`, `pipeThrough` and `tee`, out of which
+`TextDecoderStream` falls, the decoder already carrying the state a chunked
+decode needs. BYOB is not on this list: `read(view)` answers a view over the
+caller's own buffer, which is the aliasing decision below and waits on it.
 
-**4. Parallelism.** The decision was yes, so this is the one that needs the rc
+**2. What a request is for.** `URL` and `URLSearchParams`, because a handler
+cannot route without one. `JSON.parse` and `JSON.stringify`, which `req.json()`
+and `Response.json` need and which are a named gap already. And `node:http`'s
+`createServer` as an adapter over `serve`, which is what makes an existing
+program run. The options object is done, as `new Response(body, { status,
+headers })`: the names are read at the call so a misspelling is an error naming
+it, and the values are ordinary expressions.
+
+**3. `fetch`.** Last, because it needs all three: a client, `URL`, streams for
+the body, and connection pooling.
+
+**4. `subarray`, and the aliasing decision behind it.** Independent of every
+one of those. Two views over one buffer is the first aliasing this runtime has,
+and the TBAA tags in `emit.rs` claim an array's payload is unaliased. Decide
+that before writing it, not during. `ArrayBuffer` and `DataView` wait on the
+same answer, and so do the ES2026 base64 and hex pairs and the other typed
+array widths.
+
+**5. HTTP/2.** `nghttp2` is a pure byte-in, byte-out state machine with no I/O
+and no event loop of its own, which is exactly the shape this loop can take. It
+is MIT and it is what node uses. HTTP/3 is the same argument with quicly or
+ngtcp2 and picotls, plus a UDP path in the poller.
+
+**6. Parallelism.** The decision was yes, so this is the one that needs the rc
 encoding's negative half. Shared values get atomic counts and the positive path
 stays a plain increment. Which values are shared is a compiler question, not a
 runtime one: something like Rust's `Send`, computed over the whole-program field
@@ -113,9 +171,10 @@ rayon and against bun, not a microbenchmark.
 - `--rc-check` both ways, and `--stats` flat in the iteration count. `test.sh`
   runs every file in `examples/leaks/` at two sizes, so a new leak is caught by
   adding the case rather than by remembering to measure.
-- `benchmarks/micro/run.sh` holds `await` at 14 ms and `spawn` at 3 ms, and
-  `benchmarks/run.sh` does not move. Check `uptime` first; both are worthless
-  above a load average of three.
+- `benchmarks/micro/run.sh` holds `await` at 16 ms, `spawn` at 3 and `timers`
+  at 2, and `benchmarks/run.sh` does not move. `benchmarks/server/run.sh` holds
+  the server. Check `uptime` first; all three are worthless above a load
+  average of three, and the server one is the worst of them for it.
 
 ## Traps that have already cost a day
 
@@ -136,3 +195,14 @@ rayon and against bun, not a microbenchmark.
 - The `tsc` half of the conformance gate is only real if `@types/node`
   resolves. Without it tsc stops at `TS2688`, says nothing about the file, and
   that counts as a pass.
+- A runtime helper that keeps a closure has to take a reference on it; the
+  convention is that a helper borrows its arguments. `ts_set_timeout` is the
+  one to copy. Copying the `TsClosureRef` out by value takes the environment
+  without counting it and the release pass then frees it underneath.
+- A promise is given the counting pair for what it will settle with when it is
+  created, so a helper that settles with a different type than the one its
+  factory named releases through the wrong destructor.
+- Measuring a server needs a client that can saturate it. `oha` cannot on one
+  machine: it burns 147% of a core keeping a server at 74% of one, and every
+  server then measures the same. `benchmarks/server/load.c` pipelines for that
+  reason.

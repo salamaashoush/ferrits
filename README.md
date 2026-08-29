@@ -30,8 +30,21 @@ No VM, no JIT, no bytecode: the output is an ordinary Mach-O/ELF binary.
 That is the same shape as rustc (`Rust -> HIR -> MIR -> LLVM IR -> object`).
 "IR" is an intermediate *representation*, not an intermediate *machine*:
 nothing in it survives to runtime. The only thing linked in beside your code is
-a ~260 line C runtime for strings, arrays and printing, which occupies the
-position libc does for a C program.
+a C runtime, which occupies the position libc does for a C program: strings,
+arrays and printing to begin with, and now also an event loop, a threadpool,
+sockets and an HTTP server.
+
+It serves HTTP. `serve(port, handler)` takes a handler from a `Request` to a
+`Response`, the handler may answer either a response or a promise of one, and
+`req.text()` and `req.bytes()` answer the body, chunked or declared, and
+`req.body` is a `ReadableStream` a handler reads with `for await` as the bytes
+arrive, one that stops the reads when the handler stops reading. On the
+machine this was written on it answers 851 thousand plaintext requests a second
+against node's 68 thousand and bun's 7, sixteen pipelined, at 1.11 microseconds
+of CPU a request against a hand-written C server's 0.92, and 758 thousand
+reading a 64-byte body against node's 61 thousand and bun's 77.
+`benchmarks/server/` is where that comes from and `NEXT-IO.md` is what decides
+what the columns mean.
 
 ## Using it
 
@@ -378,6 +391,17 @@ src/rc.rs      reference counting, placed by liveness
 src/verify.rs  invariants checked between passes
 src/emit.rs    MIR to LLVM IR; contains no type inference
 src/main.rs    driver
-runtime/       strings (ropes), arrays, bump allocator, printing
-benchmarks/    Perry's suite, vendored; run.sh and verify.sh
+src/api/       the API surface, one file per service; infer and build read it
+runtime/       strings (ropes), arrays, bump allocator, printing,
+               the loop and its poller, the threadpool, files, sockets, HTTP,
+               and the Encoding Standard's decoder
+runtime/vendor/  picohttpparser, which is h2o's, and nothing else
+benchmarks/    Perry's suite, vendored; run.sh and verify.sh,
+               micro/ for what the suite does not reach,
+               server/ for requests a second against node and bun
 ```
+
+The `NEXT-*.md` files are per-area prompts carrying decisions already made and
+traps already paid for. `NEXT-IO.md` covers the loop, files, sockets, HTTP and what
+is left after them; `NEXT-PERF.md` the optimiser and its numbers;
+`NEXT-CONCURRENCY.md` tasks, cancellation and structured concurrency.
