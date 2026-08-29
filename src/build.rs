@@ -5562,7 +5562,27 @@ impl<'a> Builder<'a> {
                 self.rt_call("ts_json_str", vec![w.clone(), v], Ty::Void, Repr::Int)
             }
             Ty::Null => self.rt_call("ts_json_null", vec![w.clone()], Ty::Void, Repr::Int),
-            Ty::Array(elem) => return self.json_list(w, v, elem, false, span),
+            // An array of scalars goes over whole: the runtime writes the
+            // open, every element and the close with one reservation, which is
+            // what knowing the element type is worth.
+            Ty::Array(elem) => {
+                let whole = match elem.as_ref() {
+                    Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Some("ts_json_arr_str"),
+                    Ty::Num => Some(if self.elem_r(elem) == Repr::Int {
+                        "ts_json_arr_i64"
+                    } else {
+                        "ts_json_arr_f64"
+                    }),
+                    _ => None,
+                };
+                if let Some(helper) = whole {
+                    let call =
+                        self.rt_call(helper, vec![w.clone(), v], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(call));
+                    return Ok(());
+                }
+                return self.json_list(w, v, elem, false, span);
+            }
             // An object with the indices as names, which surprises people and
             // is what both engines print.
             Ty::TypedArray(_) => return self.json_list(w, v, &Ty::Num, true, span),
@@ -5583,7 +5603,7 @@ impl<'a> Builder<'a> {
                         index: i as u32,
                         owner: FieldOwner::Tuple(shape),
                     });
-                    let f = self.into_temp(load, it.clone(), Repr::F64);
+                    let f = self.borrow_temp(load, it.clone(), Repr::F64, base);
                     self.json_write(w, f, it, Repr::F64, span)?;
                 }
                 self.rt_call("ts_json_arr_close", vec![w.clone()], Ty::Void, Repr::Int)
@@ -5652,6 +5672,29 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// A value the walk only reads.
+    ///
+    /// Nothing in the walk keeps a reference past the call it hands one to,
+    /// and nothing in it can mutate the object a value came out of: the calls
+    /// are all `ts_json_*` and a replacer, which is the only way a program's
+    /// own code could run in the middle, is refused. So counting these is an
+    /// increment and a release per value that buys nothing, and on a list of
+    /// rows it was four of them per row.
+    ///
+    /// `rc.rs` elides the same thing for a straight run with no call in it,
+    /// which this is the opposite of. What makes it sound here is that the
+    /// walk is emitted rather than written: the container is a local that
+    /// outlives every use of what came out of it, and this is the code that
+    /// knows so.
+    fn borrow_temp(&mut self, rv: RValue, ty: Ty, repr: Repr, from: LocalId) -> Operand {
+        let o = self.into_temp(rv, ty, repr);
+        if let Some(l) = o.local() {
+            self.body.locals[l as usize].borrowed = true;
+            self.body.locals[l as usize].borrows = Some(from);
+        }
+        o
+    }
+
     /// Whether a value is `null` or `undefined`, which JSON does not tell
     /// apart in a value position.
     fn json_is_nullish(&mut self, v: &Operand) -> Operand {
@@ -5680,7 +5723,7 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<()> {
         let load = RValue::Load(Place::Field { base, index, owner });
-        let v = self.into_temp(load, f.ty.clone(), f.repr);
+        let v = self.borrow_temp(load, f.ty.clone(), f.repr, base);
         let skips = f.ty.nullish().is_some_and(|n| n.undef);
         let after = if skips {
             let missing = self.into_temp(
@@ -5695,15 +5738,41 @@ impl<'a> Builder<'a> {
         } else {
             None
         };
-        let name = self.intern(&f.name);
-        let key = self.rt_call(
-            "ts_json_key",
-            vec![w.clone(), Operand::Const(Const::Str(name))],
-            Ty::Void,
-            Repr::Int,
-        );
-        self.emit(StmtKind::Eval(key));
-        self.json_write(w, v, &f.ty, f.repr, span)?;
+        // Quoted and escaped here rather than at run time. A layout's names
+        // are constants the compiler wrote, so the escape scan over `"id"` on
+        // every object of every document is work that never has to happen.
+        let name = self.intern(&json_quoted(&f.name));
+        let key = Operand::Const(Const::Str(name));
+        // A name and a scalar go over together. That is most of a document and
+        // it is the one thing the runtime cannot work out for itself: it sees
+        // one call where it used to see two, each computing a separator and
+        // reserving room for one property.
+        let together = match &f.ty {
+            Ty::Num => Some(("ts_json_field_num", Repr::F64)),
+            Ty::Bool => Some(("ts_json_field_bool", Repr::Int)),
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Some(("ts_json_field_str", Repr::F64)),
+            _ => None,
+        };
+        if let Some((helper, want)) = together {
+            let value = if f.ty == Ty::Num {
+                self.coerce(v, Ty::Num, f.repr, Repr::F64)
+            } else {
+                let _ = want;
+                v
+            };
+            let call =
+                self.rt_call(helper, vec![w.clone(), key, value], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+        } else {
+            let call = self.rt_call(
+                "ts_json_key",
+                vec![w.clone(), key],
+                Ty::Void,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Eval(call));
+            self.json_write(w, v, &f.ty, f.repr, span)?;
+        }
         if let Some(skip) = after {
             self.terminate(Term::Goto(skip));
             self.start(skip);
@@ -5758,7 +5827,7 @@ impl<'a> Builder<'a> {
             base,
             index: Box::new(Operand::Copy(Place::Local(idx))),
         });
-        let item = self.into_temp(load, elem.clone(), er);
+        let item = self.borrow_temp(load, elem.clone(), er, base);
         self.json_write(w, item, elem, er, span)?;
         self.emit(StmtKind::Assign(
             Place::Local(idx),
@@ -11063,6 +11132,28 @@ fn single_return<'a>(stmts: &'a [Statement<'a>]) -> Option<&'a Expression<'a>> {
 /// the same fields differently share one set of offsets. `keys` is what the
 /// checker recorded per spelling, and a layout written more than one way is
 /// refused rather than answered in whichever order the offsets came out.
+/// A property name as it appears in the document: quoted, and escaped by the
+/// same rules the runtime uses for a value.
+fn json_quoted(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 2);
+    out.push('"');
+    for c in name.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn json_key_order(sh: &crate::infer::Shape) -> Vec<String> {
     if sh.keys.is_empty() {
         return sh.fields.iter().map(|f| f.name.clone()).collect();

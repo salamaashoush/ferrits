@@ -459,7 +459,17 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_json_bool", "void", &["ptr", "i32"], Flag::NOUNWIND),
     rt("ts_json_null", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_json_key", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    // A name and its value together, which is what a layout's field is and
+    // what two calls made into two of everything.
+    rt("ts_json_field_num", "void", &["ptr", "ptr", "double"], Flag::NOUNWIND),
+    rt("ts_json_field_bool", "void", &["ptr", "ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_json_field_str", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_json_index", "void", &["ptr", "double"], Flag::NOUNWIND),
+    // A whole array of scalars in one call, which is what knowing the element
+    // type buys: the open, every element and the close together.
+    rt("ts_json_arr_f64", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_json_arr_i64", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_json_arr_str", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_json_obj_open", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_json_obj_close", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_json_arr_open", "void", &["ptr"], Flag::NOUNWIND),

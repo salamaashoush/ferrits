@@ -406,6 +406,13 @@ impl Export<'_> {
 
 pub struct Infer<'a> {
     graph: &'a Graph<'a>,
+    /// Whether a diagnostic is being dropped rather than reported.
+    ///
+    /// One pass looks at a function body before the pass that checks it, to
+    /// find out what it returns. Anything wrong in there is reported by the
+    /// second look, and reporting it twice would be worse than not reporting
+    /// it at all.
+    quiet: bool,
     /// The file whose statements are being walked. Every name-keyed scope and
     /// every error reads it, so it is set once per file by each pass rather
     /// than threaded through the walk.
@@ -523,6 +530,7 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
     let n = graph.units.len();
     let mut inf = Infer {
         graph,
+        quiet: false,
         file: 0,
         code: Vec::new(),
         aliases: vec![HashMap::new(); n],
@@ -573,6 +581,17 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
     // here, where there is nothing to point at.
     inf.code = graph.order.iter().copied().filter(|f| !graph.unit(*f).declaration).collect();
     inf.resolve_hierarchy();
+    // Twice, because one unannotated function may call another: the first
+    // round leaves a caller reading the callee's `void` and the second sees
+    // what the callee settled on. Two is not a fixpoint and it is not meant to
+    // be; a chain deeper than that says what it returns.
+    for _ in 0..2 {
+        for f in inf.code.clone() {
+            inf.file = f;
+            let body = &graph.unit(f).program.body;
+            inf.infer_returns(body);
+        }
+    }
     inf.a.exports = inf
         .exports
         .iter()
@@ -648,6 +667,9 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
 
 impl<'a> Infer<'a> {
     fn err(&mut self, span: Span, msg: impl Into<String>) {
+        if self.quiet {
+            return;
+        }
         if self.errors.len() < 20 {
             let file = self.file;
             self.errors.push(Error { file, span, msg: msg.into() });
@@ -2675,6 +2697,54 @@ impl<'a> Infer<'a> {
                 crate::loader::Top::Fn(f) => self.tc_function(f),
                 crate::loader::Top::Class(c, name) => self.tc_class(c, name),
                 crate::loader::Top::Stmt(other) => self.tc_stmt(other),
+            }
+        }
+    }
+
+    /// What a named function answers, where it did not say.
+    ///
+    /// A lambda has had this since it was written: the position it is written
+    /// in names the type, or the first `return` does. A named function had
+    /// neither and was `void` whatever it answered, so
+    /// `function row(n: number) { return { n, sq: n * n }; }` could not be
+    /// used at all. What that made awkward is exactly the thing this compiler
+    /// is best at: an object with no interface declared for it and none
+    /// needed, which is what every `JSON.stringify` of a result wants.
+    ///
+    /// The first `return` decides, which is the rule a lambda already follows.
+    /// A second one of a different type is caught where the body is checked,
+    /// against the type this settled on.
+    fn infer_returns(&mut self, body: &'a [Statement<'a>]) {
+        let fns: Vec<&'a Function<'a>> =
+            crate::loader::top_level(body).iter().filter_map(|t| t.as_fn()).collect();
+        for f in fns {
+            // A generator says what it yields in its annotation and answers
+            // nothing, so there is nothing here to find.
+            if f.return_type.is_some() || f.generator {
+                continue;
+            }
+            let Some(id) = &f.id else { continue };
+            let Some(name) = self.fn_key(id.name.as_str()).cloned() else { continue };
+            let Some(sig) = self.a.fns.get(&name).cloned() else { continue };
+            if sig.ret != Ty::Void {
+                continue;
+            }
+            let Some(fb) = &f.body else { continue };
+            let quiet = std::mem::replace(&mut self.quiet, true);
+            self.bind_params(&f.params, &sig.params);
+            let prev = self.cur_fn.replace(FnKey::Free(name.clone()));
+            let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
+            let found = self.first_return_ty(&fb.statements);
+            self.in_async = prev_async;
+            self.cur_fn = prev;
+            self.quiet = quiet;
+            match found {
+                Some(t) if t != Ty::Void && t != Ty::Never => {
+                    if let Some(e) = self.a.fns.get_mut(&name) {
+                        e.ret = t;
+                    }
+                }
+                _ => {}
             }
         }
     }
