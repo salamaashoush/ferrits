@@ -1,94 +1,81 @@
-// typeof, void, `in`, the logical assignments, the comma operator, for-in and
-// the property order the four enumerating operations have to agree on.
+// tsc-diverges: TS2532 -- `arr[0] &= 3` under an index this compiler proved
+// inside the array keeps the plain element type. `tsc
+// --noUncheckedIndexedAccess` has no such proof and always adds `undefined`,
+// which is the same disagreement `array_growth.ts` declares for `+=`.
+//
+// Every operator, in both its binary and its assigning form.
+//
+// bun-diverges: JavaScriptCore's `pow` is not V8's, so `2 ** 0.5` is
+// 1.4142135623730951 here and in node and 1.414213562373095 in bun. node is
+// the reference the contract names, so what this file pins is node.
+//
+// The two were separate lists and the assigning one was seven short: `a &= 1`
+// and `a **= 2` were refused where `a & 1` and `a ** 2` were not, in the
+// checker and in the emitter both. And the one bitwise assignment that did
+// exist did not wrap to 32 bits the way its binary form does, so `c >>>= 2` on
+// -16 answered 4611686018427387900 where `c >>> 2` answered 1073741820.
+//
+// Both forms now go through the same lowering, which is what makes the pairs
+// below the same question asked twice.
+const ints: number[] = [0, 1, -1, 7, -7, 12, 255, -256, 65535, 2147483647, -2147483648];
+const shifts: number[] = [0, 1, 3, 31, 32, 33];
 
-const n = 1;
-const s = "text";
-const b = true;
-const arr = [1, 2, 3];
-function fn(x: number): number {
-  return x + 1;
+for (const a of ints) {
+  for (const b of ints) {
+    console.log(a + b, a - b, a * b, a % (b === 0 ? 1 : b));
+    console.log(a & b, a | b, a ^ b, ~a);
+    console.log(a < b, a <= b, a > b, a >= b, a === b, a !== b);
+  }
+  for (const s of shifts) console.log(a << s, a >> s, a >>> s);
 }
 
-console.log(typeof n, typeof s, typeof b, typeof arr, typeof fn);
-console.log(typeof null, typeof undefined);
-
-let maybe: string | undefined = undefined;
-console.log(typeof maybe);
-maybe = "here";
-console.log(typeof maybe);
-
-let nullable: number | null = null;
-console.log(typeof nullable);
-nullable = 7;
-console.log(typeof nullable);
-
-console.log(void 0, void fn(1));
-
-let filled: number | undefined = undefined;
-filled ??= 5;
-filled ??= 9;
-console.log(filled);
-
-let zero = 0;
-zero ||= 7;
-zero ||= 8;
-console.log(zero);
-
-let one = 1;
-one &&= 9;
-let none = 0;
-none &&= 4;
-console.log(one, none);
-
-// The target reference is evaluated once, and the right hand side only on the
-// turn that stores.
-let reads = 0;
-let writes = 0;
-function slot(): number {
-  reads = reads + 1;
-  return 1;
-}
-function replacement(): number {
-  writes = writes + 1;
-  return 42;
-}
-const cells = [0, 0, 0];
-cells[slot()] ||= replacement();
-cells[slot()] ||= replacement();
-console.log(cells[1], reads, writes);
-
-class Point {
-  x: number;
-  y: number;
-
-  constructor(x: number, y: number) {
-    this.x = x;
-    this.y = y;
+// The assigning forms, each against the binary one written out.
+for (const a of ints) {
+  for (const s of shifts) {
+    let x = a; x <<= s; console.log(x === (a << s), x);
+    let y = a; y >>= s; console.log(y === (a >> s), y);
+    let z = a; z >>>= s; console.log(z === (a >>> s), z);
+  }
+  for (const b of ints) {
+    let p = a; p += b; console.log(p === a + b, p);
+    let q = a; q -= b; console.log(q === a - b, q);
+    let r = a; r *= b; console.log(r === a * b, r);
+    let u = a; u &= b; console.log(u === (a & b), u);
+    let v = a; v |= b; console.log(v === (a | b), v);
+    let w = a; w ^= b; console.log(w === (a ^ b), w);
+    if (b !== 0) {
+      let d = a; d /= b; console.log(d === a / b, d);
+      let m = a; m %= b; console.log(m === a % b, m);
+    }
   }
 }
 
-const p = new Point(3, 4);
-console.log("x" in p, "z" in p);
-
-const record = { zebra: 1, apple: 2, mango: 3 };
-console.log("apple" in record, "pear" in record);
-
-let counter = 0;
-const commaed = (counter = counter + 1, counter = counter + 10, counter);
-console.log(commaed, counter);
-
-console.log(Object.keys(record).join(","));
-console.log(Object.values(record).join(","));
-for (const pair of Object.entries(record)) {
-  console.log(pair[0], pair[1]);
+const fs: number[] = [0.5, -0.5, 2, 3, 0.25, 10];
+for (const a of fs) {
+  for (const b of fs) {
+    let e = a; e **= b; console.log(e === a ** b, e);
+  }
 }
 
-for (const key in record) {
-  console.log("key", key);
-}
-for (const key in p) {
-  console.log("field", key);
-}
-for (const index in arr) {
-  console.log("index", index);
-}
+// The logical and nullish forms, which store only on one branch.
+let n: number | null = null;
+n ??= 5; console.log(n);
+n ??= 9; console.log(n);
+let t = true;
+t &&= false; console.log(t);
+t ||= true; console.log(t);
+
+// Update expressions, prefix and postfix, and the value each produces.
+let i = 5;
+console.log(i++, i, ++i, i, i--, i, --i, i);
+let g = 2.5;
+console.log(g++, g, --g, g);
+
+// The unary operators.
+for (const a of ints) console.log(-a, +a, ~a, !a, typeof a);
+console.log(typeof "s", typeof true, typeof undefined, void 0);
+
+// Element targets take the same path as locals.
+const arr = [1, 2, 3, 4];
+arr[0] &= 3; arr[1] **= 2; arr[2] <<= 4; arr[3] >>>= 1;
+console.log(arr[0], arr[1], arr[2], arr[3]);

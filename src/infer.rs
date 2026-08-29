@@ -3701,11 +3701,22 @@ impl<'a> Infer<'a> {
                         let got = self.tc_expr(&a.right, Some(&target));
                         self.check(a.right.span(), &got, &target);
                     }
+                    // Every arithmetic and bitwise operator the binary form
+                    // has, because `x op= y` is `x = x op y`. Seven were
+                    // missing here and in the emitter, so `a &= 1` was refused
+                    // where `a & 1` was not.
                     AssignmentOperator::Addition
                     | AssignmentOperator::Subtraction
                     | AssignmentOperator::Multiplication
                     | AssignmentOperator::Division
-                    | AssignmentOperator::Remainder => {
+                    | AssignmentOperator::Remainder
+                    | AssignmentOperator::Exponential
+                    | AssignmentOperator::BitwiseAnd
+                    | AssignmentOperator::BitwiseOR
+                    | AssignmentOperator::BitwiseXOR
+                    | AssignmentOperator::ShiftLeft
+                    | AssignmentOperator::ShiftRight
+                    | AssignmentOperator::ShiftRightZeroFill => {
                         let got = self.tc_expr(&a.right, Some(&target));
                         let ok = (target.is_num() && got.is_num())
                             || (target == Ty::Str
@@ -3736,7 +3747,6 @@ impl<'a> Infer<'a> {
                         }
                         return want;
                     }
-                    op => self.err(a.span, format!("`{}` is not supported", op.as_str())),
                 }
                 target
             }
@@ -7319,7 +7329,18 @@ impl<'a> Infer<'a> {
                 let rhs = self.rp_expr(&a.right);
                 let target_repr = self.target_repr(&a.left);
                 let effective = match a.operator {
-                    AssignmentOperator::Division => Repr::F64,
+                    // Division answers a fraction whatever it was given, and
+                    // exponentiation goes through `llvm.pow`, which is a
+                    // double either way.
+                    AssignmentOperator::Division | AssignmentOperator::Exponential => Repr::F64,
+                    // A bitwise assignment truncates to 32 bits, so its answer
+                    // is an integer however the right hand side was held.
+                    AssignmentOperator::BitwiseAnd
+                    | AssignmentOperator::BitwiseOR
+                    | AssignmentOperator::BitwiseXOR
+                    | AssignmentOperator::ShiftLeft
+                    | AssignmentOperator::ShiftRight
+                    | AssignmentOperator::ShiftRightZeroFill => Repr::Int,
                     _ => rhs,
                 };
                 self.demote_target(&a.left, effective);

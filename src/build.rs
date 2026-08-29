@@ -3534,6 +3534,35 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// A place read taken now rather than where it is used.
+    ///
+    /// JavaScript evaluates a list left to right, so `f(i++, i)` passes 5 and
+    /// 6. A bare local reads through its place, and the place is read where the
+    /// call is rather than where the source wrote it, so both arguments saw the
+    /// same value: `f(i++, i, ++i)` answered "5,7,7" against node's "5,6,7".
+    ///
+    /// Only a list with something impure still to come pays for the temporary.
+    /// Everywhere else nothing can move the read, which is every argument list
+    /// in the benchmarks.
+    fn snapshot(&mut self, o: Operand, ty: &Ty, repr: Repr, rest_impure: bool) -> Operand {
+        if !rest_impure || o.place().is_none() {
+            return o;
+        }
+        self.into_temp(RValue::Use(o), ty.clone(), repr)
+    }
+
+    /// Whether anything left in a list can write to a place an earlier element
+    /// read.
+    fn rest_impure(&self, rest: impl Iterator<Item = Option<&'a Expression<'a>>>) -> bool {
+        for e in rest {
+            match e {
+                Some(e) if self.pure_expr(e) => {}
+                _ => return true,
+            }
+        }
+        false
+    }
+
     /// An operand for a position that takes ownership of what it is given: a
     /// `return`, or a `throw`.
     ///
@@ -3608,9 +3637,10 @@ impl<'a> Builder<'a> {
         // the result type says. A chain of them is one concatenation rather
         // than one per operator, which is what `concat_parts` gathers.
         if b.operator == BinaryOperator::Addition && ty == Ty::Str {
-            let mut parts = Vec::new();
-            self.concat_parts(&b.left, &mut parts)?;
-            self.concat_parts(&b.right, &mut parts)?;
+            let mut leaves = Vec::new();
+            self.concat_leaves(&b.left, &mut leaves);
+            self.concat_leaves(&b.right, &mut leaves);
+            let parts = self.concat_operands(&leaves)?;
             return Ok(self.join_parts(parts));
         }
 
@@ -3807,39 +3837,53 @@ impl<'a> Builder<'a> {
             }
         }
 
-        // The bitwise operators work on 32-bit integers whatever the operands
-        // were, and `>>>` produces an unsigned one, which is why -1 >>> 0 is
-        // 4294967295 rather than -1.
-        if matches!(
-            op,
-            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr
-        ) {
-            let li = self.coerce(l, lt, lr, Repr::Int);
-            let ri = self.coerce(r, rt, rr, Repr::Int);
-            let wrap = if op == BinOp::UShr { UnOp::ToUint32 } else { UnOp::Trunc32 };
-            let a = self.into_temp(RValue::Unary(wrap, li), Ty::Num, Repr::Int);
-            // Only the low five bits of a shift count are used.
-            let b_op = if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::UShr) {
-                self.into_temp(
-                    RValue::Binary(BinOp::BitAnd, ri, Operand::Const(Const::Int(31))),
-                    Ty::Num,
-                    Repr::Int,
-                )
-            } else {
-                self.into_temp(RValue::Unary(UnOp::Trunc32, ri), Ty::Num, Repr::Int)
-            };
-            let raw = self.into_temp(RValue::Binary(op, a, b_op), Ty::Num, Repr::Int);
-            let out = if op == BinOp::UShr {
-                RValue::Unary(UnOp::ToUint32, raw)
-            } else {
-                RValue::Unary(UnOp::Trunc32, raw)
-            };
-            return Ok(self.convert(out, Ty::Num, Repr::Int, &ty, repr));
+        if is_bitwise(op) {
+            return Ok(self.bitwise(op, (l, lt, lr), (r, rt, rr), ty, repr));
         }
 
         let l = self.coerce(l, lt, lr, want_repr);
         let r = self.coerce(r, rt, rr, want_repr);
         Ok((RValue::Binary(op, l, r), ty, repr))
+    }
+
+    /// The bitwise operators, which work on 32-bit integers whatever the
+    /// operands were. `>>>` produces an unsigned one, which is why `-1 >>> 0`
+    /// is 4294967295 rather than -1.
+    ///
+    /// `a &= b` needs every bit of this and had none of it: it was emitted as
+    /// a plain `BinOp` and `c >>>= 2` on -16 answered 4611686018427387900
+    /// where the same expression written out answered 1073741820.
+    fn bitwise(
+        &mut self,
+        op: BinOp,
+        left: (Operand, Ty, Repr),
+        right: (Operand, Ty, Repr),
+        ty: Ty,
+        repr: Repr,
+    ) -> (RValue, Ty, Repr) {
+        let (l, lt, lr) = left;
+        let (r, rt, rr) = right;
+        let li = self.coerce(l, lt, lr, Repr::Int);
+        let ri = self.coerce(r, rt, rr, Repr::Int);
+        let wrap = if op == BinOp::UShr { UnOp::ToUint32 } else { UnOp::Trunc32 };
+        let a = self.into_temp(RValue::Unary(wrap, li), Ty::Num, Repr::Int);
+        // Only the low five bits of a shift count are used.
+        let b_op = if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::UShr) {
+            self.into_temp(
+                RValue::Binary(BinOp::BitAnd, ri, Operand::Const(Const::Int(31))),
+                Ty::Num,
+                Repr::Int,
+            )
+        } else {
+            self.into_temp(RValue::Unary(UnOp::Trunc32, ri), Ty::Num, Repr::Int)
+        };
+        let raw = self.into_temp(RValue::Binary(op, a, b_op), Ty::Num, Repr::Int);
+        let out = if op == BinOp::UShr {
+            RValue::Unary(UnOp::ToUint32, raw)
+        } else {
+            RValue::Unary(UnOp::Trunc32, raw)
+        };
+        self.convert(out, Ty::Num, Repr::Int, &ty, repr)
     }
 
     /// An index is an integer regardless of how the expression that produced
@@ -3925,6 +3969,14 @@ impl<'a> Builder<'a> {
                 &ty,
                 repr,
             ));
+        }
+        // `!x` is the negation of what `x` is worth as a condition, not of
+        // its bits: a number, a string and a reference are each falsy in their
+        // own way. Complementing the operand directly emitted an `xor i1` over
+        // a double, which the verifier rejects.
+        if matches!(op, UnOp::Not) {
+            let b = self.truthy(v, &t);
+            return Ok(self.convert(RValue::Unary(UnOp::Not, b), Ty::Bool, Repr::Int, &ty, repr));
         }
         // Negation keeps the operand's representation, so the operand has to be
         // brought to the one the result is held in first.
@@ -4312,11 +4364,14 @@ impl<'a> Builder<'a> {
     fn args_for(&mut self, c: &'a CallExpression<'a>, sig: &FnSig) -> R<Vec<Operand>> {
         let flat = self.flat_args(c)?;
         let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
+        // An argument list is evaluated left to right, so a bare local read
+        // early has to be taken before anything later can write to it.
+        let impure_from = arg_impure_from(&flat, |e| self.pure_expr(e));
         let mut out = Vec::new();
         for (i, src) in flat.iter().enumerate().take(fixed) {
             let want = sig.params[i].clone();
             let wr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            out.push(self.arg_value(src, &want, wr)?);
+            out.push(self.arg_value(src, &want, wr, i + 1 < impure_from)?);
         }
         if !sig.rest {
             return Ok(out);
@@ -4327,8 +4382,8 @@ impl<'a> Builder<'a> {
         let elem = (*elem).clone();
         let elem_repr = self.elem_r(&elem);
         let mut items = Vec::new();
-        for src in flat.iter().skip(fixed) {
-            items.push(self.arg_value(src, &elem, elem_repr)?);
+        for (i, src) in flat.iter().enumerate().skip(fixed) {
+            items.push(self.arg_value(src, &elem, elem_repr, i + 1 < impure_from)?);
         }
         let arr_ty = Ty::Array(Box::new(elem.clone()));
         let arr = self.into_temp(
@@ -4374,12 +4429,15 @@ impl<'a> Builder<'a> {
         Ok(out)
     }
 
-    fn arg_value(&mut self, src: &ArgSrc<'a>, want: &Ty, wr: Repr) -> R<Operand> {
+    fn arg_value(&mut self, src: &ArgSrc<'a>, want: &Ty, wr: Repr, later: bool) -> R<Operand> {
         match src {
             ArgSrc::Expr(e) => {
                 let (rv, t, r) = self.expr_as(e, want, wr)?;
-                Ok(self.materialise(rv, t, r))
+                let o = self.materialise(rv, t.clone(), r);
+                Ok(self.snapshot(o, &t, r, later))
             }
+            // A spread reads out of a tuple already built, so nothing later
+            // in the list can move it.
             ArgSrc::Field(base, index, shape, ty) => {
                 let load = RValue::Load(Place::Field {
                     base: *base,
@@ -4406,7 +4464,9 @@ impl<'a> Builder<'a> {
             let want = params.get(i).cloned().unwrap_or(Ty::Void);
             let wr = reprs.get(i).copied().unwrap_or(Repr::F64);
             let (rv, t, r) = self.expr_as(e, &want, wr)?;
-            let o = self.materialise(rv, t, r);
+            let o = self.materialise(rv, t.clone(), r);
+            let later = self.rest_impure(c.arguments[i + 1..].iter().map(|a| a.as_expression()));
+            let o = self.snapshot(o, &t, r, later);
             out.push(o);
         }
         Ok(out)
@@ -6023,6 +6083,10 @@ impl<'a> Builder<'a> {
             };
             let (rv, t, r) = self.expr(e)?;
             let o = self.materialise(rv, t.clone(), r);
+            let seen = values.len();
+            let later =
+                self.rest_impure(c.arguments[seen + 1..].iter().map(|a| a.as_expression()));
+            let o = self.snapshot(o, &t, r, later);
             values.push((o, t, r));
         }
 
@@ -10534,7 +10598,10 @@ impl<'a> Builder<'a> {
                 };
                 let want = items.get(i).cloned().unwrap_or(Ty::Void);
                 let (rv, t, r) = self.expr_as(e, &want, Repr::F64)?;
-                fields.push(self.materialise(rv, t, r));
+                let o = self.materialise(rv, t.clone(), r);
+                let later =
+                    self.rest_impure(a.elements[i + 1..].iter().map(|x| x.as_expression()));
+                fields.push(self.snapshot(o, &t, r, later));
             }
             return Ok((RValue::Tuple { shape, items: fields }, ty, Repr::F64));
         }
@@ -10554,8 +10621,11 @@ impl<'a> Builder<'a> {
                     );
                 };
                 let (rv, t, r) = self.elem_as(e, &elem, elem_repr)?;
-                let o = self.materialise(rv, t, r);
-                items.push(o);
+                let o = self.materialise(rv, t.clone(), r);
+                let seen = items.len();
+                let later =
+                    self.rest_impure(a.elements[seen + 1..].iter().map(|x| x.as_expression()));
+                items.push(self.snapshot(o, &t, r, later));
             }
             return Ok((RValue::Array { elem: (*elem).clone(), elem_repr, items }, ty, Repr::F64));
         }
@@ -10663,6 +10733,7 @@ impl<'a> Builder<'a> {
     fn template(&mut self, t: &'a TemplateLiteral<'a>) -> R<(RValue, Ty, Repr)> {
         let mut parts: Vec<Operand> = Vec::new();
         let mut exprs = t.expressions.iter();
+        let mut seen = 0usize;
         for (i, q) in t.quasis.iter().enumerate() {
             let raw = q.value.cooked.as_ref().map(|c| c.to_string()).unwrap_or_default();
             if !raw.is_empty() || (i == 0 && t.quasis.len() == 1) {
@@ -10672,7 +10743,12 @@ impl<'a> Builder<'a> {
             if let Some(e) = exprs.next() {
                 let (rv, ety, er) = self.expr(e)?;
                 let o = self.materialise(rv, ety.clone(), er);
+                // The quasis are constants, so only a later hole can move this
+                // read: `${i++}${i}` is two values and not one twice.
+                let later = self.rest_impure(t.expressions[seen + 1..].iter().map(Some));
+                let o = self.snapshot(o, &ety, er, later);
                 parts.push(self.to_string_op(o, &ety, er, e.span())?);
+                seen += 1;
             }
         }
         Ok(self.join_parts(parts))
@@ -10738,26 +10814,36 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The operands of a left-leaning `+` chain that concatenates, in the
-    /// order the source wrote them.
+    /// The leaves of a left-leaning `+` chain that concatenates, in the order
+    /// the source wrote them.
     ///
     /// Only a sub-expression that is itself a string concatenation is
     /// descended into: `1 + 2 + "x"` adds before it concatenates, and the
     /// checker's type for the inner node is what says so.
-    fn concat_parts(&mut self, e: &'a Expression<'a>, out: &mut Vec<Operand>) -> R<()> {
+    fn concat_leaves(&mut self, e: &'a Expression<'a>, out: &mut Vec<&'a Expression<'a>>) {
         if let Expression::BinaryExpression(b) = e {
             if b.operator == BinaryOperator::Addition
                 && self.node_ty(node_id_of_binary(b)) == Ty::Str
             {
-                self.concat_parts(&b.left, out)?;
-                self.concat_parts(&b.right, out)?;
-                return Ok(());
+                self.concat_leaves(&b.left, out);
+                self.concat_leaves(&b.right, out);
+                return;
             }
         }
-        let (rv, ty, r) = self.expr(e)?;
-        let o = self.materialise(rv, ty.clone(), r);
-        out.push(self.to_string_op(o, &ty, r, e.span())?);
-        Ok(())
+        out.push(e);
+    }
+
+    /// Those leaves as string operands, evaluated left to right.
+    fn concat_operands(&mut self, leaves: &[&'a Expression<'a>]) -> R<Vec<Operand>> {
+        let mut out = Vec::new();
+        for (i, leaf) in leaves.iter().enumerate() {
+            let (rv, ty, r) = self.expr(leaf)?;
+            let o = self.materialise(rv, ty.clone(), r);
+            let later = self.rest_impure(leaves[i + 1..].iter().map(|x| Some(*x)));
+            let o = self.snapshot(o, &ty, r, later);
+            out.push(self.to_string_op(o, &ty, r, leaf.span())?);
+        }
+        Ok(out)
     }
 
     /// The string form of a value.
@@ -11132,8 +11218,9 @@ impl<'a> Builder<'a> {
             // node over it, because the value being read is the one this
             // statement is about to overwrite.
             AssignmentOperator::Assign if ty == Ty::Str && self.appends_to(&place, &a.right) => {
-                let mut parts = Vec::new();
-                self.concat_parts(&a.right, &mut parts)?;
+                let mut leaves = Vec::new();
+                self.concat_leaves(&a.right, &mut leaves);
+                let parts = self.concat_operands(&leaves)?;
                 RValue::AppendN(parts)
             }
             AssignmentOperator::Assign => self.expr_as(&a.right, &ty, repr)?.0,
@@ -11168,6 +11255,10 @@ impl<'a> Builder<'a> {
                 return Ok(self.convert(RValue::Load(place), ty, repr, &want, wr));
             }
             op => {
+                // `x op= y` is `x = x op y`, so every operator the binary
+                // form has belongs here. Five of the twelve were missing, so
+                // `a &= 1` and `a **= 2` were refused where `a & 1` and
+                // `a ** 2` were not.
                 let bin = match op {
                     AssignmentOperator::Addition if ty == Ty::Str => BinOp::Concat,
                     AssignmentOperator::Addition => BinOp::Add,
@@ -11175,6 +11266,28 @@ impl<'a> Builder<'a> {
                     AssignmentOperator::Multiplication => BinOp::Mul,
                     AssignmentOperator::Division => BinOp::Div,
                     AssignmentOperator::Remainder => BinOp::Rem,
+                    AssignmentOperator::BitwiseAnd => BinOp::BitAnd,
+                    AssignmentOperator::BitwiseOR => BinOp::BitOr,
+                    AssignmentOperator::BitwiseXOR => BinOp::BitXor,
+                    AssignmentOperator::ShiftLeft => BinOp::Shl,
+                    AssignmentOperator::ShiftRight => BinOp::Shr,
+                    AssignmentOperator::ShiftRightZeroFill => BinOp::UShr,
+                    // Exponentiation is an intrinsic rather than a `BinOp`,
+                    // and `Math.pow` is the same call with the same reduction
+                    // for a squaring.
+                    AssignmentOperator::Exponential => {
+                        let old = self.into_temp(RValue::Load(place.clone()), ty.clone(), repr);
+                        let old = self.coerce(old, Ty::Num, repr, Repr::F64);
+                        let (rrv, rt, rr) = self.expr_as(&a.right, &Ty::Num, Repr::F64)?;
+                        let r = self.materialise(rrv, rt, rr);
+                        let call = RValue::Call {
+                            func: Callee::Intrinsic("llvm.pow.f64".into(), "double"),
+                            args: vec![old, r],
+                        };
+                        let (rv, _, _) = self.convert(call, Ty::Num, Repr::F64, &ty, repr);
+                        self.emit(StmtKind::Assign(place.clone(), rv));
+                        return Ok((RValue::Use(Operand::Copy(place)), ty, repr));
+                    }
                     other => {
                         return err(self.file, a.span, format!("`{}` is not supported yet in the MIR builder", other.as_str()))
                     }
@@ -11211,7 +11324,13 @@ impl<'a> Builder<'a> {
                 } else {
                     r
                 };
-                RValue::Binary(bin, old, r)
+                if is_bitwise(bin) {
+                    let (rv, _, _) =
+                        self.bitwise(bin, (old, ty.clone(), repr), (r, rt, rr), ty.clone(), repr);
+                    rv
+                } else {
+                    RValue::Binary(bin, old, r)
+                }
             }
         };
         self.emit(StmtKind::Assign(place.clone(), rv));
@@ -11411,6 +11530,34 @@ fn single_return<'a>(stmts: &'a [Statement<'a>]) -> Option<&'a Expression<'a>> {
 /// refused rather than answered in whichever order the offsets came out.
 /// A property name as it appears in the document: quoted, and escaped by the
 /// same rules the runtime uses for a value.
+/// One past the last argument that can write to something an earlier one read,
+/// so an argument at a lower index has to be taken where it is written.
+fn arg_impure_from<'x>(
+    flat: &[ArgSrc<'x>],
+    pure: impl Fn(&Expression<'x>) -> bool,
+) -> usize {
+    let mut last = 0;
+    for (i, src) in flat.iter().enumerate() {
+        let clean = match src {
+            ArgSrc::Expr(e) => pure(e),
+            // Already read out of a tuple the spread built.
+            ArgSrc::Field(..) => true,
+        };
+        if !clean {
+            last = i + 1;
+        }
+    }
+    last
+}
+
+/// The operators that work on 32-bit integers rather than on doubles.
+fn is_bitwise(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr
+    )
+}
+
 fn json_quoted(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 2);
     out.push('"');
