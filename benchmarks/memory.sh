@@ -20,6 +20,20 @@
 #   RUNS=3 ./benchmarks/memory.sh
 set -u
 cd "$(dirname "$0")/.."
+# The node the benchmarks compare against is pinned in `mise.toml`, and a shell
+# without mise activated would use whatever is on PATH instead. Resolving it
+# here is what keeps a number comparable with the last one.
+node_bin() {
+  if command -v mise >/dev/null 2>&1; then
+    local pinned
+    pinned=$(mise which node 2>/dev/null) && [ -x "$pinned" ] && {
+      echo "$pinned"
+      return 0
+    }
+  fi
+  command -v node
+}
+NODE=$(node_bin) || NODE=node
 cargo build --release --quiet || exit 1
 T=./target/release/tsllvm
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
@@ -64,7 +78,7 @@ report() {           # report <label> <ts-exe> <ts-stats-exe> <src> <args...>
     row bun "$(human "$(rss_of bun "$src" "$@")")" - -
   # node 22.18 and later strip types from a .ts file directly, so the
   # comparison needs no transpile step.
-  row node "$(human "$(rss_of node "$src" "$@")")" - -
+  row node "$(human "$(rss_of "$NODE" "$src" "$@")")" - -
   echo
 }
 

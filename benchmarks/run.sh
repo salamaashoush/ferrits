@@ -8,6 +8,20 @@
 #   RUNS=7 ./benchmarks/run.sh
 set -u
 cd "$(dirname "$0")/.."
+# The node the benchmarks compare against is pinned in `mise.toml`, and a shell
+# without mise activated would use whatever is on PATH instead. Resolving it
+# here is what keeps a number comparable with the last one.
+node_bin() {
+  if command -v mise >/dev/null 2>&1; then
+    local pinned
+    pinned=$(mise which node 2>/dev/null) && [ -x "$pinned" ] && {
+      echo "$pinned"
+      return 0
+    }
+  fi
+  command -v node
+}
+NODE=$(node_bin) || NODE=node
 RUNS=${RUNS:-7}
 T=./target/release/tsllvm
 IDX=--unchecked-index
@@ -31,7 +45,7 @@ for f in benchmarks/suite/*.ts; do
   $T $IDX --fast-math "$f" -o "$work/c" >/dev/null 2>&1 && c=$(runN "$work/c")
   have perry   && ./node_modules/.bin/perry compile "$f" -o "$work/p" >/dev/null 2>&1 && p=$(runN "$work/p")
   have scriptc && ./node_modules/.bin/scriptc build  "$f" -o "$work/s" >/dev/null 2>&1 && s=$(runN "$work/s")
-  [ -f "$work/$b.js" ] && n=$(runN node "$work/$b.js")
+  [ -f "$work/$b.js" ] && n=$(runN "$NODE" "$work/$b.js")
   command -v bun >/dev/null && u=$(runN bun "$f")
   printf "%-22s %8s %10s %8s %8s %8s %8s\n" "${b#*_}" "$a" "$c" "$p" "$s" "$n" "$u"
 done

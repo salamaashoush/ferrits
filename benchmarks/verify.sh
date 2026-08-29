@@ -2,6 +2,20 @@
 # Every benchmark must produce byte-identical output under tsllvm and node.
 set -u
 cd "$(dirname "$0")/.."
+# The node the benchmarks compare against is pinned in `mise.toml`, and a shell
+# without mise activated would use whatever is on PATH instead. Resolving it
+# here is what keeps a number comparable with the last one.
+node_bin() {
+  if command -v mise >/dev/null 2>&1; then
+    local pinned
+    pinned=$(mise which node 2>/dev/null) && [ -x "$pinned" ] && {
+      echo "$pinned"
+      return 0
+    }
+  fi
+  command -v node
+}
+NODE=$(node_bin) || NODE=node
 cargo build --release --quiet || exit 1
 
 # Runs a command with a wall-clock limit; a hang is a failure, not a hang.
@@ -29,7 +43,7 @@ if command -v bun >/dev/null; then
   ref() { bun "$1"; }
 elif npx --no-install tsc --version >/dev/null 2>&1; then
   ref() { npx --no-install tsc --target es2022 --module esnext --outDir "$work" "$1" 2>/dev/null
-          node "$work/$(basename "$1" .ts).js"; }
+          "$NODE" "$work/$(basename "$1" .ts).js"; }
 else
   echo "need bun, or typescript installed, to produce reference output" >&2; exit 1
 fi

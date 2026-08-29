@@ -3,6 +3,20 @@
 # Subtract the /usr/bin/true row: that is this shell's fork+exec overhead.
 set -u
 cd "$(dirname "$0")/.."
+# The node the benchmarks compare against is pinned in `mise.toml`, and a shell
+# without mise activated would use whatever is on PATH instead. Resolving it
+# here is what keeps a number comparable with the last one.
+node_bin() {
+  if command -v mise >/dev/null 2>&1; then
+    local pinned
+    pinned=$(mise which node 2>/dev/null) && [ -x "$pinned" ] && {
+      echo "$pinned"
+      return 0
+    }
+  fi
+  command -v node
+}
+NODE=$(node_bin) || NODE=node
 cargo build --release --quiet || exit 1
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 APP=${APP:-examples/cli/wc.ts}
@@ -23,5 +37,5 @@ for input in "$@"; do
   printf "   exec baseline  "; t 15 /usr/bin/true
   printf "   tsllvm         "; t 7 "$work/app" "$input"
   command -v bun >/dev/null && { printf "   bun            "; t 7 bun "$APP" "$input"; }
-  [ -f "$JS" ] && { printf "   node           "; t 7 node "$JS" "$input"; }
+  [ -f "$JS" ] && { printf "   node           "; t 7 "$NODE" "$JS" "$input"; }
 done

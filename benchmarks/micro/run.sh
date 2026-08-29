@@ -9,6 +9,20 @@
 #   RUNS=5 ./benchmarks/micro/run.sh
 set -u
 cd "$(dirname "$0")/../.."
+# The node the benchmarks compare against is pinned in `mise.toml`, and a shell
+# without mise activated would use whatever is on PATH instead. Resolving it
+# here is what keeps a number comparable with the last one.
+node_bin() {
+  if command -v mise >/dev/null 2>&1; then
+    local pinned
+    pinned=$(mise which node 2>/dev/null) && [ -x "$pinned" ] && {
+      echo "$pinned"
+      return 0
+    }
+  fi
+  command -v node
+}
+NODE=$(node_bin) || NODE=node
 cargo build --release --quiet || exit 1
 T=./target/release/tsllvm
 RUNS=${RUNS:-5}
@@ -24,10 +38,10 @@ for f in benchmarks/micro/*.ts; do
   $T --unchecked-index "$f" -o "$work/e" >/dev/null 2>&1 || { printf "%-10s %10s\n" "$b" "COMPILE"; continue; }
   n="-"; u="-"
   command -v bun >/dev/null && u=$(runN bun "$f")
-  command -v node >/dev/null && n=$(runN node "$f")
+  command -v "$NODE" >/dev/null && n=$(runN "$NODE" "$f")
   # The second line is a checksum: every engine has to agree on it.
   mine=$("$work/e" | tail -1)
-  ref=$(node "$f" 2>/dev/null | tail -1)
+  ref=$("$NODE" "$f" 2>/dev/null | tail -1)
   ok=$([ "$mine" = "$ref" ] && echo ok || echo "DIFFERS $mine vs $ref")
   printf "%-10s %10s %10s %10s   %s\n" "$b" "$(runN "$work/e")" "$u" "$n" "$ok"
 done
