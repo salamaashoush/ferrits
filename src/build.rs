@@ -725,7 +725,7 @@ impl<'a> Builder<'a> {
                 out.push(self.build_one(&sig, &m.value.params, fbody, m.span)?);
             }
 
-            if info.ctor.is_some() || has_field_inits(class) {
+            if info.has_ctor {
                 out.push(self.build_ctor(&cname, class, declared_ctor)?);
             }
         }
@@ -769,7 +769,17 @@ impl<'a> Builder<'a> {
         // inherited from the base, so every call site already passes the
         // base's arguments; without this the body took none of them, dropped
         // them on the floor and never ran the base at all.
-        let forwards = declared.is_none() && info.base.is_some() && info.ctor.is_some();
+        //
+        // What decides it is whether the base has a body to run rather than
+        // whether it takes parameters. A base whose only constructor is its
+        // field initialisers has one and takes none, and asking the second
+        // question left those fields at the zero the allocation gave them.
+        let base_has_ctor = info
+            .base
+            .as_ref()
+            .and_then(|b| self.a.classes.get(b))
+            .is_some_and(|b| b.has_ctor);
+        let forwards = declared.is_none() && base_has_ctor;
         let mut forwarded: Vec<LocalId> = Vec::new();
         if forwards {
             let params = info.ctor.clone().unwrap_or_default();
@@ -4489,6 +4499,10 @@ impl<'a> Builder<'a> {
                             let rv = self.rt_call(helper, args, ty.clone(), repr);
                             return Ok((rv, ty, repr));
                         }
+                        // The layout is the compiler's, so what this lowers
+                        // to is a flat sequence of appends: no enumeration, no
+                        // document built first, and no dispatch per value.
+                        "JSON" if prop == "stringify" => return self.json_stringify(c, m.span),
                         "Math" => return self.math_call(c, &prop, ty, repr),
                         "Number" => return self.number_static(c, &prop, ty, repr),
                         "Array" if prop == "from" => {
@@ -5458,6 +5472,308 @@ impl<'a> Builder<'a> {
             return Ok(self.materialise(rv, Ty::Num, Repr::F64));
         }
         Ok(zero)
+    }
+
+    /// `JSON.stringify(value, null, space)`, as the walk over the value's type.
+    ///
+    /// The writer is the only thing the runtime holds. Everything about what
+    /// goes into it is decided here, where the layout is known, which is the
+    /// whole of what the type information buys: a field name is a constant, an
+    /// order is the layout's, and nothing at run time asks a value what it is.
+    fn json_stringify(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+            return err(self.file, span, "`JSON.stringify` needs a value");
+        };
+        let (rv, vty, vrepr) = self.expr(e)?;
+        let v = self.materialise(rv, vty.clone(), vrepr);
+        // The spacing, which is a number or a string and goes over as both so
+        // the runtime needs no tag for which it was.
+        let (num, text) = match c.arguments.get(2).and_then(|a| a.as_expression()) {
+            Some(sp) => {
+                let (srv, sty, srepr) = self.expr(sp)?;
+                let s = self.materialise(srv, sty.clone(), srepr);
+                match sty.inner() {
+                    Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                        (Operand::Const(Const::F64(0f64.to_bits())), s)
+                    }
+                    _ => {
+                        let n = self.coerce(s, Ty::Num, srepr, Repr::F64);
+                        (n, Operand::Const(Const::Undef))
+                    }
+                }
+            }
+            None => (
+                Operand::Const(Const::F64(0f64.to_bits())),
+                Operand::Const(Const::Undef),
+            ),
+        };
+        let w = self.rt_call("ts_json_begin", vec![num, text], Ty::Undef, Repr::F64);
+        let w = self.into_temp(w, Ty::Undef, Repr::F64);
+        self.json_write(&w, v, &vty, vrepr, span)?;
+        let out = self.rt_call("ts_json_end", vec![w], Ty::Str, Repr::F64);
+        Ok((out, Ty::Str, Repr::F64))
+    }
+
+    /// One value, in whatever shape its type says.
+    fn json_write(
+        &mut self,
+        w: &Operand,
+        v: Operand,
+        ty: &Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<()> {
+        // Nullish is one answer whichever of the two it is: JSON writes `null`
+        // for both in a value position, and the difference only matters for a
+        // property, where `undefined` is what makes the name disappear.
+        if let Ty::Opt(inner, _) = ty {
+            let nullish = self.json_is_nullish(&v);
+            let (as_null, as_value, after) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: nullish, then: as_null, else_: as_value });
+            self.start(as_null);
+            let call = self.rt_call("ts_json_null", vec![w.clone()], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+            self.terminate(Term::Goto(after));
+            self.start(as_value);
+            let inner = (**inner).clone();
+            // A number or a boolean under an option is a box rather than the
+            // value, so the branch that has one reads through it.
+            let held = if inner.is_ptr() {
+                v
+            } else {
+                self.into_temp(RValue::Unbox(v), inner.clone(), Repr::F64)
+            };
+            self.json_write(w, held, &inner, Repr::F64, span)?;
+            self.terminate(Term::Goto(after));
+            self.start(after);
+            return Ok(());
+        }
+        let call = match ty {
+            Ty::Num => {
+                let d = self.coerce(v, Ty::Num, repr, Repr::F64);
+                self.rt_call("ts_json_num", vec![w.clone(), d], Ty::Void, Repr::Int)
+            }
+            Ty::Bool => self.rt_call("ts_json_bool", vec![w.clone(), v], Ty::Void, Repr::Int),
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                self.rt_call("ts_json_str", vec![w.clone(), v], Ty::Void, Repr::Int)
+            }
+            Ty::Null => self.rt_call("ts_json_null", vec![w.clone()], Ty::Void, Repr::Int),
+            Ty::Array(elem) => return self.json_list(w, v, elem, false, span),
+            // An object with the indices as names, which surprises people and
+            // is what both engines print.
+            Ty::TypedArray(_) => return self.json_list(w, v, &Ty::Num, true, span),
+            Ty::Tuple(items) => {
+                let items = items.clone();
+                let Some(&shape) = self.a.tuple_shape.get(&items) else {
+                    return err(self.file, span, "this tuple type has no layout");
+                };
+                let Some(base) = v.local() else {
+                    return err(self.file, span, "writing this tuple is not supported yet in the MIR builder");
+                };
+                let open =
+                    self.rt_call("ts_json_arr_open", vec![w.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(open));
+                for (i, it) in items.iter().enumerate() {
+                    let load = RValue::Load(Place::Field {
+                        base,
+                        index: i as u32,
+                        owner: FieldOwner::Tuple(shape),
+                    });
+                    let f = self.into_temp(load, it.clone(), Repr::F64);
+                    self.json_write(w, f, it, Repr::F64, span)?;
+                }
+                self.rt_call("ts_json_arr_close", vec![w.clone()], Ty::Void, Repr::Int)
+            }
+            // The order is the one the literal was written in rather than the
+            // one the layout holds. Those differ because a layout is shared
+            // between every spelling of the same fields, and JSON key order is
+            // observable, so `sh.keys` is what this reads and a layout written
+            // two ways is refused by name.
+            Ty::Shape(idx) => {
+                let Some(sh) = self.a.shapes.get(*idx as usize).cloned() else {
+                    return err(self.file, span, "unknown object layout");
+                };
+                let Some(base) = v.local() else {
+                    return err(self.file, span, "writing this object is not supported yet in the MIR builder");
+                };
+                let open =
+                    self.rt_call("ts_json_obj_open", vec![w.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(open));
+                for name in json_key_order(&sh) {
+                    let Some(i) = sh.fields.iter().position(|f| f.name == name) else { continue };
+                    let f = sh.fields[i].clone();
+                    self.json_field(w, base, i as u32, FieldOwner::Shape(*idx), &f, span)?;
+                }
+                self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int)
+            }
+            // A class declares its properties once and in one order, and a
+            // base's come first because that is the order the constructors
+            // assign them in. A `#private` field is not a property, so nothing
+            // writes it.
+            Ty::Class(cname) => {
+                let Some(ci) = self.a.classes.get(cname).cloned() else {
+                    return err(self.file, span, format!("unknown class `{cname}`"));
+                };
+                let Some(base) = v.local() else {
+                    return err(self.file, span, "writing this object is not supported yet in the MIR builder");
+                };
+                let open =
+                    self.rt_call("ts_json_obj_open", vec![w.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(open));
+                for (i, f) in ci.fields.iter().enumerate() {
+                    if f.name.starts_with('#') {
+                        continue;
+                    }
+                    let f = f.clone();
+                    self.json_field(
+                        w,
+                        base,
+                        i as u32,
+                        FieldOwner::Class(cname.clone()),
+                        &f,
+                        span,
+                    )?;
+                }
+                self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int)
+            }
+            other => {
+                return err(
+                    self.file,
+                    span,
+                    format!("writing a {other} as JSON is not supported yet in the MIR builder"),
+                )
+            }
+        };
+        self.emit(StmtKind::Eval(call));
+        Ok(())
+    }
+
+    /// Whether a value is `null` or `undefined`, which JSON does not tell
+    /// apart in a value position.
+    fn json_is_nullish(&mut self, v: &Operand) -> Operand {
+        let a = self.into_temp(
+            RValue::Binary(BinOp::Eq, v.clone(), Operand::Const(Const::Undef)),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let b = self.into_temp(
+            RValue::Binary(BinOp::Eq, v.clone(), Operand::Const(Const::Null)),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.into_temp(RValue::Binary(BinOp::BitOr, a, b), Ty::Bool, Repr::Int)
+    }
+
+    /// One property of a layout. A field holding `undefined` takes its name
+    /// with it, which is the one place the two nullish values differ.
+    fn json_field(
+        &mut self,
+        w: &Operand,
+        base: LocalId,
+        index: u32,
+        owner: FieldOwner,
+        f: &crate::infer::Field,
+        span: Span,
+    ) -> R<()> {
+        let load = RValue::Load(Place::Field { base, index, owner });
+        let v = self.into_temp(load, f.ty.clone(), f.repr);
+        let skips = f.ty.nullish().is_some_and(|n| n.undef);
+        let after = if skips {
+            let missing = self.into_temp(
+                RValue::Binary(BinOp::Eq, v.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let (skip, write) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: missing, then: skip, else_: write });
+            self.start(write);
+            Some(skip)
+        } else {
+            None
+        };
+        let name = self.intern(&f.name);
+        let key = self.rt_call(
+            "ts_json_key",
+            vec![w.clone(), Operand::Const(Const::Str(name))],
+            Ty::Void,
+            Repr::Int,
+        );
+        self.emit(StmtKind::Eval(key));
+        self.json_write(w, v, &f.ty, f.repr, span)?;
+        if let Some(skip) = after {
+            self.terminate(Term::Goto(skip));
+            self.start(skip);
+        }
+        Ok(())
+    }
+
+    /// Every element of an array, as a list or as an object keyed by index.
+    fn json_list(
+        &mut self,
+        w: &Operand,
+        v: Operand,
+        elem: &Ty,
+        keyed: bool,
+        span: Span,
+    ) -> R<()> {
+        let Some(base) = v.local() else {
+            return err(self.file, span, "writing this array is not supported yet in the MIR builder");
+        };
+        let open = if keyed { "ts_json_obj_open" } else { "ts_json_arr_open" };
+        let call = self.rt_call(open, vec![w.clone()], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+
+        let len = self.into_temp(RValue::Len(v.clone()), Ty::Num, Repr::Int);
+        let idx = self.body.new_temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Use(Operand::Const(Const::Int(0))),
+        ));
+        let (head, body_b, exit) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::Goto(head));
+        self.start(head);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+        self.start(body_b);
+        if keyed {
+            let at = self.coerce(
+                Operand::Copy(Place::Local(idx)),
+                Ty::Num,
+                Repr::Int,
+                Repr::F64,
+            );
+            let key = self.rt_call("ts_json_index", vec![w.clone(), at], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(key));
+        }
+        let er = self.elem_r(elem);
+        let load = RValue::Load(Place::Index {
+            base,
+            index: Box::new(Operand::Copy(Place::Local(idx))),
+        });
+        let item = self.into_temp(load, elem.clone(), er);
+        self.json_write(w, item, elem, er, span)?;
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(idx)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+        self.start(exit);
+        let close = if keyed { "ts_json_obj_close" } else { "ts_json_arr_close" };
+        let call = self.rt_call(close, vec![w.clone()], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        Ok(())
     }
 
     fn literal_flag(
@@ -9210,7 +9526,7 @@ impl<'a> Builder<'a> {
         }
         let on_stack = self.a.stack_new.contains(&n.node_id());
         let ty = Ty::Class(cname.clone());
-        if info.ctor.is_none() {
+        if !info.has_ctor {
             return Ok((
                 RValue::New { class: cname, args, on_stack, ctor: true },
                 ty,
@@ -10589,12 +10905,6 @@ fn sanitise(name: &str) -> String {
 
 /// Whether any field carries an initialiser, which means a constructor has to
 /// exist even where the class declared none.
-fn has_field_inits(class: &Class<'_>) -> bool {
-    class.body.body.iter().any(|el| {
-        matches!(el, ClassElement::PropertyDefinition(pd) if pd.value.is_some())
-    })
-}
-
 /// Names the construct in a diagnostic, so "not supported yet" says what.
 fn expr_kind(e: &Expression<'_>) -> &'static str {
     match e {
@@ -10748,6 +11058,18 @@ fn single_return<'a>(stmts: &'a [Statement<'a>]) -> Option<&'a Expression<'a>> {
 /// third argument to `ts_array_new`. The emitter resolves it to a constant, or
 /// to null where the elements are not counted, which is also where nothing
 /// retained them.
+/// The order a layout's properties were written in, which is what JSON key
+/// order is and what the layout itself does not hold: two literals spelling
+/// the same fields differently share one set of offsets. `keys` is what the
+/// checker recorded per spelling, and a layout written more than one way is
+/// refused rather than answered in whichever order the offsets came out.
+fn json_key_order(sh: &crate::infer::Shape) -> Vec<String> {
+    if sh.keys.is_empty() {
+        return sh.fields.iter().map(|f| f.name.clone()).collect();
+    }
+    sh.keys.clone()
+}
+
 fn elem_ops_operand(elem: &Ty) -> Operand {
     Operand::Const(Const::ElemOps(elem.clone()))
 }

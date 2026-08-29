@@ -1935,7 +1935,7 @@ impl<'a> Emitter<'a> {
             ));
             self.line(format!("store ptr @vt.{class}, ptr {vp}"));
         }
-        if ctor && info.as_ref().is_some_and(|i| i.ctor.is_some()) {
+        if ctor && info.as_ref().is_some_and(|i| i.has_ctor) {
             let mut parts = vec![format!("ptr {obj}")];
             for a in args {
                 let (v, ll) = self.operand(b, a);

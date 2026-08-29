@@ -87,6 +87,14 @@ pub struct ClassInfo {
     pub ctor: Option<Vec<Ty>>,
     pub ctor_repr: Vec<Repr>,
     pub ctor_min: usize,
+    /// Whether `new` has a constructor function to call at all.
+    ///
+    /// Not the same question as `ctor.is_some()`, which is only about a
+    /// declared one. A class with field initialisers and no `constructor` has
+    /// a body to run and no parameters, and reading the wrong question left
+    /// those initialisers uncalled: every field stayed at the zero the
+    /// allocation gave it, so a string field was a null pointer.
+    pub has_ctor: bool,
     pub size: u64,
 }
 
@@ -1403,8 +1411,9 @@ impl<'a> Infer<'a> {
             fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
         if let Some(i) = self.shape_intern.get(&key) {
             let sh = &mut self.a.shapes[*i as usize];
-            if sh.keys != keys {
-                sh.key_conflict = true;
+            match merge_keys(&sh.keys, &keys) {
+                Some(merged) => sh.keys = merged,
+                None => sh.key_conflict = true,
             }
             return *i;
         }
@@ -1421,8 +1430,11 @@ impl<'a> Infer<'a> {
         let sh = &mut self.a.shapes[shape as usize];
         if sh.keys.is_empty() {
             sh.keys = keys;
-        } else if sh.keys != keys {
-            sh.key_conflict = true;
+            return;
+        }
+        match merge_keys(&sh.keys, &keys) {
+            Some(merged) => sh.keys = merged,
+            None => sh.key_conflict = true,
         }
     }
 
@@ -1846,6 +1858,7 @@ impl<'a> Infer<'a> {
                 fields: vec![Field { name: "message".into(), ty: Ty::Str, repr: Repr::F64 }],
                 methods: HashMap::new(),
                 ctor: Some(vec![Ty::Str]),
+                has_ctor: true,
                 ctor_repr: vec![Repr::F64],
                 ctor_min: 1,
                 size: 8,
@@ -1906,6 +1919,7 @@ impl<'a> Infer<'a> {
                 }],
                 methods: HashMap::new(),
                 ctor: None,
+                has_ctor: false,
                 ctor_repr: vec![],
                 ctor_min: 0,
                 size: 8,
@@ -1960,6 +1974,7 @@ impl<'a> Infer<'a> {
                 fields: vec![],
                 methods: HashMap::new(),
                 ctor: None,
+                has_ctor: false,
                 ctor_repr: vec![],
                 ctor_min: 0,
                 size: 8,
@@ -2054,6 +2069,7 @@ impl<'a> Infer<'a> {
                     fields: vec![],
                     methods: HashMap::new(),
                     ctor: None,
+                    has_ctor: false,
                     ctor_repr: vec![],
                     ctor_min: 0,
                     size: 0,
@@ -2258,6 +2274,7 @@ impl<'a> Infer<'a> {
             c.methods = methods;
             c.getters = getters;
             c.setters = setters;
+            c.has_ctor = ctor.is_some() || has_field_inits(class);
             c.ctor = ctor;
             c.ctor_repr = ctor_repr;
             c.ctor_min = ctor_min;
@@ -2325,6 +2342,10 @@ impl<'a> Infer<'a> {
         for (k, v) in &b.setters {
             c.setters.entry(k.clone()).or_insert_with(|| v.clone());
         }
+        // A base with a constructor gives one to a derived class that declares
+        // none, and a base with field initialisers alone gives it a body to
+        // call even though there are no parameters to inherit.
+        c.has_ctor = c.has_ctor || b.has_ctor;
         if c.ctor.is_none() {
             c.ctor = b.ctor.clone();
             c.ctor_repr = b.ctor_repr.clone();
@@ -2463,6 +2484,45 @@ fn key_index(s: &str) -> Option<u64> {
 
 /// JavaScript's own property order: an integer-like key comes first and in
 /// ascending numeric order, everything else in the order it was written.
+/// The three shapes `JSON.stringify` refuses, written out rather than built
+/// inline so the wrapping does not change what a program reads.
+const RECURSIVE_JSON: &str = "a layout that contains itself is not written yet: the walk is emitted where the call is, so it has nowhere to stop";
+const CONFLICTING_JSON: &str = "this layout was written with more than one property order, so it has no single order to write it as JSON in";
+const UNDEFINED_JSON: &str = "`JSON.stringify` of `undefined` answers `undefined` rather than a string, which is not a value this can hold";
+
+/// Two spellings of one layout's property order, merged where they agree.
+///
+/// An annotation names every property and a literal names the ones it wrote,
+/// so `{ a: 1 }` against `{ a: number; b?: string }` is `[a]` against `[a, b]`
+/// and the two do not conflict: one is the other with an optional left out.
+/// What conflicts is two orders that disagree about a property they both have,
+/// and that is what has no single answer.
+fn merge_keys(a: &[String], b: &[String]) -> Option<Vec<String>> {
+    if a == b {
+        return Some(a.to_vec());
+    }
+    if subsequence(b, a) {
+        return Some(a.to_vec());
+    }
+    if subsequence(a, b) {
+        return Some(b.to_vec());
+    }
+    None
+}
+
+fn subsequence(small: &[String], big: &[String]) -> bool {
+    let mut it = big.iter();
+    small.iter().all(|n| it.any(|m| m == n))
+}
+
+/// Whether a class body writes a value beside a field, which is a constructor
+/// body whether or not one was declared.
+pub fn has_field_inits(class: &Class<'_>) -> bool {
+    class.body.body.iter().any(|el| {
+        matches!(el, ClassElement::PropertyDefinition(pd) if pd.value.is_some())
+    })
+}
+
 fn js_key_order(names: Vec<String>) -> Vec<String> {
     let mut indices: Vec<String> =
         names.iter().filter(|n| key_index(n).is_some()).cloned().collect();
@@ -4153,6 +4213,93 @@ impl<'a> Infer<'a> {
         Ty::Num
     }
 
+    /// `JSON.stringify(value, replacer, space)`, checked at the call.
+    ///
+    /// The value's type is what decides whether this can be written at all, so
+    /// the check is a walk over it rather than an assignability test. A
+    /// replacer is a function or a list of names, and neither is built: what
+    /// goes there is `null`, which is what a program writes anyway to reach
+    /// the third argument.
+    fn json_stringify(&mut self, c: &'a CallExpression<'a>, span: Span) -> Ty {
+        let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+            self.err(span, "`JSON.stringify` needs a value");
+            return Ty::Str;
+        };
+        let got = self.tc_expr(e, None);
+        let mut seen = Vec::new();
+        if let Some(why) = self.json_unwritable(&got, &mut seen) {
+            self.err(e.span(), why);
+        }
+        if let Some(r) = c.arguments.get(1).and_then(|a| a.as_expression()) {
+            if !matches!(r, Expression::NullLiteral(_)) {
+                self.err(
+                    r.span(),
+                    "a `JSON.stringify` replacer is not built yet; `null` is what goes here",
+                );
+            }
+        }
+        if let Some(sp) = c.arguments.get(2).and_then(|a| a.as_expression()) {
+            let t = self.tc_expr(sp, None);
+            if !matches!(t.inner(), Ty::Num | Ty::Str | Ty::StrLit(_)) {
+                self.err(
+                    sp.span(),
+                    format!("`JSON.stringify`'s spacing is a number or a string; this is a {t}"),
+                );
+            }
+        }
+        if c.arguments.len() > 3 {
+            self.err(span, "`JSON.stringify` takes a value, a replacer and a spacing");
+        }
+        Ty::Str
+    }
+
+    /// Why this type cannot be written as JSON, or `None`.
+    ///
+    /// Everything the standard defines and nobody means is refused by name: a
+    /// `Map` and a `Set` are `{}` there, a function and `undefined` disappear,
+    /// and a promise is its own empty object. Answering those quietly is the
+    /// kind of divergence that is discovered in production.
+    fn json_unwritable(&self, t: &Ty, seen: &mut Vec<u32>) -> Option<String> {
+        match t.inner() {
+            Ty::Num | Ty::Bool | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Null
+            | Ty::TypedArray(_) => None,
+            Ty::Array(e) => self.json_unwritable(e, seen),
+            Ty::Tuple(es) => es.iter().find_map(|e| self.json_unwritable(e, seen)),
+            Ty::Shape(i) => {
+                if seen.contains(i) {
+                    return Some(RECURSIVE_JSON.into());
+                }
+                let sh = self.a.shapes.get(*i as usize)?;
+                // Key order is observable and a layout is shared between every
+                // spelling of the same fields, so one written two ways has no
+                // single order to write it in.
+                if sh.key_conflict {
+                    return Some(CONFLICTING_JSON.into());
+                }
+                let fields = sh.fields.clone();
+                seen.push(*i);
+                let bad = fields.iter().find_map(|f| self.json_unwritable(&f.ty, seen));
+                seen.pop();
+                bad
+            }
+            // A class declares its properties once and in one order, and a
+            // base's come first because that is the order the constructors
+            // assign them in. A `#private` field is not a property.
+            Ty::Class(c) => {
+                let ci = self.a.classes.get(c)?;
+                let fields = ci.fields.clone();
+                fields
+                    .iter()
+                    .filter(|f| !f.name.starts_with('#'))
+                    .find_map(|f| self.json_unwritable(&f.ty, seen))
+            }
+            Ty::Undef => Some(UNDEFINED_JSON.into()),
+            other => Some(format!(
+                "`JSON.stringify` of a {other} is not written yet; the standard makes it `{{}}` or drops it, which is never what a program meant"
+            )),
+        }
+    }
+
     fn global_name(&self, e: &'a Expression<'a>) -> Option<String> {
         let Expression::Identifier(id) = e else { return None };
         if self.sym_of(id).is_some() {
@@ -5435,6 +5582,11 @@ impl<'a> Infer<'a> {
                     }
                 }
                 match g.as_str() {
+                    // What `stringify` takes is any type at all and what it
+                    // answers depends on which, so neither half is a line of
+                    // table: this checks the argument is a type the walk can
+                    // write, and `build.rs` emits the walk.
+                    "JSON" if prop == "stringify" => return self.json_stringify(c, m.span),
                     "console" if prop == "log" || prop == "error" || prop == "warn" || prop == "info" => {
                         for arg in &c.arguments {
                             if let Some(e) = arg.as_expression() {
