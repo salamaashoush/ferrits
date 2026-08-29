@@ -464,34 +464,115 @@ TsString *ts_num_to_radix(double value, double radix_arg) {
 // ECMAScript Number::toString(10), spec section "Number::toString".
 // Step 1 finds the shortest decimal that round-trips; steps 2+ apply the
 // spec's fixed-vs-exponential formatting rules, which %g does not match.
-TsString *ts_num_to_str(double x) {
-  char buf[64], out[64];
-  if (isnan(x))
-    return tsi_str_alloc(strcpy(tsi_bump_k(4, TS_K_STR_DATA), "NaN"), 3);
+// The digits, which are `runtime/dtoa.cpp` and the one part of this with an
+// algorithm behind it. Everything below is ECMAScript's own formatting, which
+// is arithmetic on the digit string and the exponent.
+void tsi_shortest_digits(double x, uint64_t *significand, int32_t *exponent);
+
+// Two digits at a time, which is the standard table every fast integer
+// formatter uses. A digit at a time is a division by ten each, and a division
+// is twenty cycles where a division by a hundred the compiler turns into a
+// multiply is three; on a seventeen-digit significand that is the difference
+// between seventeen of them and nine.
+static const char DIGIT_PAIRS[201] =
+    "00010203040506070809"
+    "10111213141516171819"
+    "20212223242526272829"
+    "30313233343536373839"
+    "40414243444546474849"
+    "50515253545556575859"
+    "60616263646566676869"
+    "70717273747576777879"
+    "80818283848586878889"
+    "90919293949596979899";
+
+// How many decimal digits `v` has, so the digits can be written backwards
+// straight into where they belong rather than into a buffer and out again.
+static int decimal_len(uint64_t v) {
+  int n = 1;
+  for (;;) {
+    if (v < 10) return n;
+    if (v < 100) return n + 1;
+    if (v < 1000) return n + 2;
+    if (v < 10000) return n + 3;
+    v /= 10000;
+    n += 4;
+  }
+}
+
+// The decimal of `v`, most significant digit first, answering how many.
+static int decimal_digits(uint64_t v, char *out) {
+  int k = decimal_len(v);
+  char *e = out + k;
+  while (v >= 100) {
+    uint32_t r = (uint32_t)(v % 100);
+    v /= 100;
+    e -= 2;
+    memcpy(e, DIGIT_PAIRS + r * 2, 2);
+  }
+  if (v >= 10) memcpy(e - 2, DIGIT_PAIRS + v * 2, 2);
+  else e[-1] = (char)('0' + (int)v);
+  return k;
+}
+
+// The same, for `json.c`, which writes an array of integers without going
+// through a double at all.
+int64_t decimal_of(char *out, uint64_t v);
+int64_t decimal_of(char *out, uint64_t v) { return decimal_digits(v, out); }
+
+// `String(x)`, written into a caller's buffer and answering its length. The
+// buffer needs 32 bytes: the longest of the four shapes below is a number just
+// under one in millionths, which is `0.` and six zeros and seventeen digits.
+//
+// No allocation, because the two callers want different ones. A string wants
+// a `TsString` and `JSON.stringify` wants the bytes straight into the document
+// it is building, and the old shape gave the second one a string to copy out
+// of and throw away once per number.
+int64_t tsi_num_to_buf(double x, char *out) {
+  if (isnan(x)) {
+    memcpy(out, "NaN", 4);
+    return 3;
+  }
   if (isinf(x)) {
     const char *s = x > 0 ? "Infinity" : "-Infinity";
-    int64_t n = (int64_t)strlen(s);
-    return tsi_str_alloc(
-        memcpy(tsi_bump_k((size_t)n + 1, TS_K_STR_DATA), s, (size_t)n + 1), n);
+    size_t n = strlen(s);
+    memcpy(out, s, n + 1);
+    return (int64_t)n;
   }
-  if (x == 0)
-    return tsi_str_alloc(strcpy(tsi_bump_k(2, TS_K_STR_DATA), "0"), 1);
-
-  for (int prec = 0; prec <= 17; prec++) {
-    snprintf(buf, sizeof buf, "%.*e", prec, x);
-    if (strtod(buf, NULL) == x) break;
+  // Negative zero prints as zero, which is the one place the sign of a double
+  // is not the sign of what it prints.
+  if (x == 0) {
+    memcpy(out, "0", 2);
+    return 1;
   }
 
-  const char *p = buf;
-  int neg = 0;
-  if (*p == '-') { neg = 1; p++; }
+  int neg = signbit(x);
+  double mag = neg ? -x : x;
+
+  // An integer small enough to be exact is most of what a document holds: an
+  // identifier, a count, a length. Its own digits are the answer, so it needs
+  // no shortest-round-trip search and none of the four shapes below: the
+  // digits go straight where they belong and that is the whole of it.
+  if (mag < 1e15 && mag == (double)(int64_t)mag) {
+    char *o = out;
+    if (neg) *o++ = '-';
+    o += decimal_digits((uint64_t)(int64_t)mag, o);
+    *o = 0;
+    return o - out;
+  }
+
   char digits[32];
-  int k = 0;
-  for (; *p && *p != 'e'; p++)
-    if (*p != '.') digits[k++] = *p;
-  int n = atoi(p + 1) + 1;  // value == 0.digits * 10^n
-  while (k > 1 && digits[k - 1] == '0') k--;
-  digits[k] = 0;
+  uint64_t sig = 0;
+  int32_t e10 = 0;
+  tsi_shortest_digits(mag, &sig, &e10);
+  int k = decimal_digits(sig, digits);
+  // Trailing zeros belong to the exponent rather than to the digits, which is
+  // what makes `k` the count the four shapes below are written against.
+  while (k > 1 && digits[k - 1] == '0') {
+    k--;
+    e10++;
+  }
+  int n = k + e10;
 
   char *o = out;
   if (neg) *o++ = '-';
@@ -521,10 +602,25 @@ TsString *ts_num_to_str(double x) {
     o += snprintf(o, 12, "e%c%d", n - 1 >= 0 ? '+' : '-', abs(n - 1));
   }
   *o = 0;
-  int64_t len = o - out;
-  return tsi_str_alloc(
-      memcpy(tsi_bump_k((size_t)len + 1, TS_K_STR_DATA), out, (size_t)len + 1),
-      len);
+  return o - out;
+}
+
+TsString *ts_num_to_str(double x) {
+  char out[40];
+  int64_t len = tsi_num_to_buf(x, out);
+  char *b = memcpy(tsi_bump_k((size_t)len + 1, TS_K_STR_DATA), out, (size_t)len + 1);
+  // Every byte of a number's spelling is ASCII, so the UTF-16 length is the
+  // byte length. `tsi_str_alloc` would scan the bytes to find that out, which
+  // is a pass over the string with a known answer.
+  TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+  s->rc = 1;
+  s->kind = TS_STR_FLAT;
+  s->len = len;
+  s->data = b;
+  s->left = NULL;
+  s->right = NULL;
+  s->u16len = len;
+  return s;
 }
 
 // Integers skip the shortest-round-trip search entirely.

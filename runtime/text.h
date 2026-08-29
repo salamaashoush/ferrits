@@ -14,6 +14,10 @@ TsString *tsi_str_sub(TsString *s, int64_t from, int64_t to);
 TsString *ts_str_new_lit(const char *lit);
 TsString *ts_str_concat(TsString *a, TsString *b);
 TsString *ts_num_to_str(double x);
+// The same, into a caller's buffer and without allocating. 32 bytes is enough
+// for every double; `JSON.stringify` writes straight into the document it is
+// building rather than through a string it would throw away.
+int64_t tsi_num_to_buf(double x, char *out);
 TsString *ts_int_to_str(int64_t v);
 TsString *ts_bool_to_str(int32_t b);
 const char *ts_str_flatten(TsString *s);

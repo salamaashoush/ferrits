@@ -19,7 +19,7 @@ VENDOR=(runtime/vendor/picohttpparser/picohttpparser.c)
 # The vendored C++ one, which is the URL parser. It takes the standard rather
 # than the C one and none of the feature macros: those narrow what libc
 # declares, which is the C half's business and not libc++'s.
-VENDOR_CXX=(runtime/vendor/ada/ada.cpp)
+VENDOR_CXX=(runtime/vendor/ada/ada.cpp runtime/dtoa.cpp)
 INC=(-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada)
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 fail=0
@@ -28,9 +28,14 @@ if ! $CC -O2 -std=c23 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE \
      -D_DEFAULT_SOURCE -c "${VENDOR[@]}" -o "$out/vendor.o" 2>"$out/verr"; then
   echo "FAIL  the vendored parser"; sed -n 1,3p "$out/verr"; exit 1
 fi
-if ! $CC -O2 -std=c++20 -c "${VENDOR_CXX[@]}" -o "$out/ada.o" 2>"$out/verr"; then
-  echo "FAIL  the vendored URL parser"; sed -n 1,3p "$out/verr"; exit 1
-fi
+CXXOBJ=()
+for f in "${VENDOR_CXX[@]}"; do
+  o="$out/$(basename "$f").o"
+  if ! $CC -O2 -std=c++20 -c "$f" -o "$o" 2>"$out/verr"; then
+    echo "FAIL  $f"; sed -n 1,3p "$out/verr"; exit 1
+  fi
+  CXXOBJ+=("$o")
+done
 case "$(uname -s)" in Darwin) CXXLIB=-lc++ ;; *) CXXLIB=-lstdc++ ;; esac
 for t in runtime/tests/*_test.c; do
   n=$(basename "$t" .c)
@@ -44,7 +49,7 @@ for t in runtime/tests/*_test.c; do
         -Wcast-function-type-strict -Wmissing-variable-declarations \
         -Wmissing-noreturn -Werror \
         "${INC[@]}" \
-        "$t" "${UNITS[@]}" "$out/vendor.o" "$out/ada.o" -lm $CXXLIB \
+        "$t" "${UNITS[@]}" "$out/vendor.o" "${CXXOBJ[@]}" -lm $CXXLIB \
         -o "$out/$n" 2>"$out/err"; then
     echo "FAIL  $n (compile)"; sed -n 1,3p "$out/err"; fail=1; continue
   fi

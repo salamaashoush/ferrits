@@ -606,12 +606,19 @@ const RUNTIME_UNITS: [&str; 16] = [
 /// object is the same kind of object every other unit produces.
 const VENDOR_UNITS: [&str; 1] = ["vendor/picohttpparser/picohttpparser.c"];
 
-/// The vendored C++ one, which is `ada`: the URL parser node itself uses, so
-/// that what this answers for a URL is what node answers by construction
-/// rather than by chasing its edge cases. It is the one thing here that is not
-/// C, and it is why the link line asks for the C++ standard library rather
-/// than for the unwinder alone.
-const VENDOR_CXX_UNITS: [&str; 1] = ["vendor/ada/ada.cpp"];
+/// The C++ units, which are two and which are why the link line asks for the
+/// C++ standard library rather than for the unwinder alone.
+///
+/// `ada` is the URL parser node itself uses, so what this answers for a URL is
+/// what node answers by construction rather than by chasing its edge cases.
+/// `dtoa.cpp` is thirty lines of ours over Dragonbox, which is the shortest
+/// round-trip digits of a double: what was there before ran `snprintf` and
+/// `strtod` up to eighteen times each and cost about 1050 nanoseconds a
+/// number against Dragonbox's 7.
+///
+/// Both are compiled with the standard swapped and this project's warning set
+/// off, because the set is C's.
+const VENDOR_CXX_UNITS: [&str; 2] = ["vendor/ada/ada.cpp", "dtoa.cpp"];
 
 fn runtime_dir() -> PathBuf {
     let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime");
