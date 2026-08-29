@@ -86,17 +86,70 @@ check_tsc() { # <file>  -> 0 clean, 1 not
   return $bad
 }
 
+# The node the gate compares against is pinned in `mise.toml`. A shell without
+# mise activated would use whatever is on PATH instead, so which node this is
+# would depend on where it was run from, and the gate would pass or fail by
+# that. Resolving it here is what makes a terminal and CI agree.
+node_bin() {
+  if command -v mise >/dev/null 2>&1; then
+    local pinned
+    pinned=$(mise which node 2>/dev/null) && [ -x "$pinned" ] && {
+      echo "$pinned"
+      return 0
+    }
+  fi
+  command -v node
+}
+NODE=$(node_bin) || NODE=node
+
+# How this node runs a TypeScript file, which is not one answer.
+#
+# Before 23 it needed `--experimental-transform-types`. From 23 it strips types
+# by default, and 26 removed the flag altogether, so asking for it there is an
+# error rather than a no-op. Stripping is not transforming: an `enum` needs
+# code generated for it and a stripping-only node refuses the file outright, so
+# which of the two this is has to be known as well.
+#
+# The shape this replaces asked for the flag and dropped node from the engine
+# list when the ask failed, so a newer node meant the whole suite quietly ran
+# against bun alone and still said "all identical".
+
+NODE_TS=""
+NODE_ENUMS=0
+probe_node() {
+  [ -x "$NODE" ] || command -v "$NODE" >/dev/null || return 1
+  if "$NODE" --experimental-transform-types -e '' >/dev/null 2>&1; then
+    NODE_TS="--experimental-transform-types"
+    NODE_ENUMS=1
+    return 0
+  fi
+  local dir probe
+  dir=$(mktemp -d)
+  probe="$dir/probe.ts"
+  printf 'const x: number = 1;\nif (x !== 1) process.exit(1);\n' > "$probe"
+  if ! "$NODE" "$probe" >/dev/null 2>&1; then
+    rm -rf "$dir"
+    echo "node is on PATH and cannot run a TypeScript file at all" >&2
+    return 1
+  fi
+  printf 'enum E { a }\nif (E.a !== 0) process.exit(1);\n' > "$probe"
+  "$NODE" "$probe" >/dev/null 2>&1 && NODE_ENUMS=1
+  rm -rf "$dir"
+  return 0
+}
+
 engines=()
 command -v bun >/dev/null && engines+=("bun")
-node --experimental-transform-types -e '' >/dev/null 2>&1 && engines+=("node")
+if [ -n "$NODE" ]; then
+  probe_node || exit 1
+  engines+=("node")
+fi
 [ ${#engines[@]} -eq 0 ] && { echo "no JS engine available" >&2; exit 1; }
 
 run_engine() { # <engine> <file>
   case $1 in
     bun) bun "$2" 2>&1 ;;
-    # Transform rather than strip: an enum needs code generated for it, and
-    # strip-only refuses the file rather than running it.
-    node) node --no-warnings --experimental-transform-types "$2" 2>&1 ;;
+    node) "$NODE" --no-warnings $NODE_TS "$2" 2>&1 ;;
   esac
 }
 
@@ -113,22 +166,66 @@ for f in examples/*.ts examples/conformance/*.ts examples/async/*.ts \
     echo "skip  $f ($(sed -n 's|^// not-in-conformance: *||p' "$f" | head -1))"
     continue
   fi
-  if ! $BIN "$f" -o "$work/exe" >/dev/null 2>"$work/err"; then
+  # The mirror image: a program the engines run and this compiler declines,
+  # which is what an extension's reference is once the construct it stands in
+  # for is a syscall rather than something a library can do by hand. There is
+  # nothing to compare against tsllvm here, so what is left is the two engines
+  # against each other and `tsc` against both, and `test.sh` is where the
+  # extension beside it is compared to this one.
+  native=1
+  if grep -q '^// engines-only:' "$f"; then
+    native=0
+    rm -f "$work/mine"
+  elif ! $BIN "$f" -o "$work/exe" >/dev/null 2>"$work/err"; then
     echo "FAIL  $f (compile): $(sed -n 1p "$work/err")"; fail=1; continue
   fi
-  if ! with_timeout "$work/exe" > "$work/mine" 2>&1; then
-    [ $? -eq 124 ] && { echo "FAIL  $f: timed out after ${TIMEOUT_S}s"; fail=1; continue; }
+  if [ $native -eq 1 ]; then
+    if ! with_timeout "$work/exe" > "$work/mine" 2>&1; then
+      [ $? -eq 124 ] && { echo "FAIL  $f: timed out after ${TIMEOUT_S}s"; fail=1; continue; }
+    fi
   fi
+  # A file may declare that bun and node disagree with each other, with the
+  # reason. node is the reference the contract names, so the comparison against
+  # it stays exact; bun is only required to still differ, which is what stops
+  # the declaration rotting into a blanket exemption after bun is fixed.
+  bun_diverges=$(grep -c '^// bun-diverges:' "$f")
+  note=""
+  compared=()
   for e in "${engines[@]}"; do
+    # A node that only strips types cannot run an `enum` at all: it needs code
+    # generated for it and the flag that did that was removed in 26. The file
+    # is still checked against every other engine, and against this one as
+    # soon as it can run it.
+    if [ "$e" = node ] && [ "$NODE_ENUMS" -eq 0 ] \
+       && grep -qE '(^|[^A-Za-z])enum [A-Za-z]' "$f"; then
+      note="$note, node $("$NODE" --version) strips types and cannot run an enum"
+      continue
+    fi
+    compared+=("$e")
     run_engine "$e" "$f" > "$work/$e"
+    # Nothing native to compare against, so the first engine to run stands in
+    # for it and the rest have to agree with that.
+    [ $native -eq 0 ] && [ ! -e "$work/mine" ] && cp "$work/$e" "$work/mine"
+    if [ "$e" = bun ] && [ "$bun_diverges" -gt 0 ]; then
+      if diff -q "$work/mine" "$work/$e" >/dev/null; then
+        echo "FAIL  $f: declares bun-diverges and bun now agrees"; fail=1
+      else
+        note=", bun diverges as declared"
+      fi
+      continue
+    fi
     if ! diff -q "$work/mine" "$work/$e" >/dev/null; then
       echo "FAIL  $f vs $e"; diff "$work/mine" "$work/$e" | head -8; fail=1
     fi
   done
   check_tsc "$f" || fail=1
   checked=$((checked+1))
-  echo "ok    $f (vs ${engines[*]}${TSC:+, tsc --strict})"
+  if [ $native -eq 1 ]; then
+    echo "ok    $f (vs ${compared[*]}${TSC:+, tsc --strict}$note)"
+  else
+    echo "ok    $f (${compared[*]} agree${TSC:+, tsc --strict}$note, not compiled here)"
+  fi
 done
-echo "$checked programs, engines: ${engines[*]}"
+echo "$checked programs, engines: ${engines[*]}${NODE:+ ($("$NODE" --version))}"
 [ $fail -eq 0 ] && echo "all identical"
 exit $fail

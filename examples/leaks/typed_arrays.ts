@@ -47,3 +47,45 @@ for (let i = 0; i < N; i++) {
   bytes += t.slice(2, 6).length + (t.includes(i) ? 1 : 0);
 }
 console.log(bytes);
+
+// A result nobody wanted. `b.fill(0);` as a statement answers the array it was
+// given with a reference taken, and `b.slice(0, 2);` builds one, and both used
+// to leak: everything above binds what it calls, so nothing here caught it.
+// A call that can unwind is a terminator with a destination and lands in a
+// local the release pass watches; one that cannot stayed an rvalue evaluated in
+// place, with nowhere for the reference to go.
+let discarded = 0;
+for (let i = 0; i < N; i++) {
+  const t = new Uint8Array(8);
+  t.fill(i);
+  t.slice(2, 6);
+  discarded = (discarded + (t[0] ?? 0)) % 251;
+}
+console.log(discarded);
+
+// `at` is the one method that allocates something other than an array: it
+// answers `number | undefined`, and a `number` with an `undefined` beside it
+// has no spare bit pattern, so the value goes in a box on the heap. A box that
+// nothing releases is invisible in the output and shows up only here.
+let boxed = 0;
+for (let i = 0; i < N; i++) {
+  const t = new Uint8Array(4).fill(i);
+  // The hit and the miss are different branches, and only one of them
+  // allocates. Both have to leave nothing behind.
+  boxed = (boxed + (t.at(1) ?? 0) + (t.at(9) ?? 0)) % 251;
+  // Bound to a name rather than consumed in place, so the release is the
+  // binding going out of scope rather than the temporary dying at the call.
+  const held = t.at(-1);
+  if (held !== undefined) boxed = (boxed + held) % 251;
+}
+console.log(boxed);
+
+// Iterating and spreading: the first allocates nothing per turn and the second
+// allocates one array, both of which have to come back.
+let iterated = 0;
+for (let i = 0; i < N; i++) {
+  const t = new Uint8Array(4).fill(i);
+  for (const v of t) iterated = (iterated + v) % 251;
+  iterated = (iterated + [...t].length) % 251;
+}
+console.log(iterated);

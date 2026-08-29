@@ -1,3 +1,7 @@
+// tsc-diverges: TS2532 -- `b[i] += 1` under an index this compiler proved
+// inside the array keeps the plain element type. `tsc
+// --noUncheckedIndexedAccess` has no such proof and always adds `undefined`,
+// so it asks for a check that cannot fail.
 // `Uint8Array`, the first typed array.
 //
 // Every byte-oriented API wants one in its signature: sockets, hashing,
@@ -103,3 +107,49 @@ console.log("includes:", m.includes(9), m.includes(200));
 
 // `fill` answers the array it filled, so it chains.
 console.log("chained:", new Uint8Array(3).fill(4).slice(1).length);
+
+// `at` is the one method here that is not a memset, a memcpy or a memchr: it
+// answers `number | undefined`, so the range test is a branch and the answer
+// is boxed on the branch that has one. A negative index counts back from the
+// end, which is the whole difference from `m[i]`.
+console.log("at:", m.at(0), m.at(5), m.at(-1), m.at(-6));
+
+// Outside the array either way is undefined, and a fractional index truncates
+// towards zero before the test, so `at(-1.9)` is `at(-1)`.
+console.log("at out:", m.at(6), m.at(-7), m.at(1.9), m.at(-1.9));
+console.log("at empty:", new Uint8Array(0).at(0), new Uint8Array(0).at(-1));
+
+// `??` on the result reads as it does on any other `T | undefined`.
+console.log("at coalesced:", (m.at(2) ?? -1) + (m.at(99) ?? -1));
+
+// A typed array is iterable, and its element is a `number` whatever the width
+// of the payload it came out of.
+let walked = 0;
+for (const v of m) walked = walked * 2 + v;
+console.log("for-of:", walked);
+
+for (const v of new Uint8Array(0)) console.log("unreachable", v);
+
+// Spreading one builds a `number[]`, which is a different container with
+// different elements rather than a view over the same bytes.
+const spread: number[] = [...m];
+console.log("spread:", spread.length, spread.join(","));
+console.log("spread mixed:", [1, ...new Uint8Array(2), 2].join(","));
+
+// Read, modify, write. The read is what makes this more than a store: outside
+// the array it is `undefined`, so the arithmetic is on a NaN and the answer is
+// one, and the store is dropped as any other out-of-range store is.
+const rmw = new Uint8Array(4);
+rmw[0] = 250;
+rmw[1] = 1;
+console.log("rmw:", rmw[0] += 1, rmw[0]);
+console.log("wrapped:", rmw[0] += 10, rmw[0]);
+console.log("minus:", rmw[1] -= 3, rmw[1]);
+console.log("outside:", rmw[9] += 1, rmw[9], rmw.length);
+
+for (let i = 0; i < rmw.length; i++) rmw[i] += 2;
+console.log("stepped:", rmw.at(0), rmw.at(1), rmw.at(2), rmw.at(3));
+
+// The value of a store is what was assigned, not what the payload kept: the
+// store truncates and the expression does not.
+console.log("fraction:", rmw[2] = 3.7, rmw[2]);

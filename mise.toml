@@ -1,0 +1,15 @@
+# The engines the gate compares against, pinned.
+#
+# `conformance.sh` calls a program identical when it matches node, so which
+# node decides what "identical" means, and the answer moved between releases:
+# 26 names the path in a failed `read` and 22 does not. A machine's own default
+# would make the gate pass or fail by which node happened to be installed,
+# which is the kind of difference that is discovered late and blamed on the
+# compiler.
+#
+# 26 is also the first that cannot run an `enum` at all. It strips types rather
+# than transforming them and `--experimental-transform-types`, which generated
+# the code an enum needs, was removed. `conformance.sh` says so per file rather
+# than dropping node from the comparison quietly, which is what it used to do.
+[tools]
+node = "26.8.1"

@@ -5,9 +5,62 @@ set -u
 cd "$(dirname "$0")"
 cargo build --release --quiet || exit 1
 BIN=./target/release/tsllvm
-# `--experimental-transform-types` rather than strip-only, because an enum
-# needs code generated for it and strip-only refuses the file outright.
-ENGINE=${ENGINE:-"node --no-warnings --experimental-transform-types"}
+# The node the gate compares against is pinned in `mise.toml`. A shell without
+# mise activated would use whatever is on PATH instead, so which node this is
+# would depend on where it was run from, and the gate would pass or fail by
+# that. Resolving it here is what makes a terminal and CI agree.
+node_bin() {
+  if command -v mise >/dev/null 2>&1; then
+    local pinned
+    pinned=$(mise which node 2>/dev/null) && [ -x "$pinned" ] && {
+      echo "$pinned"
+      return 0
+    }
+  fi
+  command -v node
+}
+NODE=$(node_bin) || NODE=node
+
+# How this node runs a TypeScript file, which is not one answer.
+#
+# Before 23 it needed `--experimental-transform-types`. From 23 it strips types
+# by default, and 26 removed the flag altogether, so asking for it there is an
+# error rather than a no-op. Stripping is not transforming: an `enum` needs
+# code generated for it and a stripping-only node refuses the file outright, so
+# which of the two this is has to be known as well.
+#
+# The shape this replaces asked for the flag and dropped node from the engine
+# list when the ask failed, so a newer node meant the whole suite quietly ran
+# against bun alone and still said "all identical".
+
+NODE_TS=""
+NODE_ENUMS=0
+probe_node() {
+  [ -x "$NODE" ] || command -v "$NODE" >/dev/null || return 1
+  if "$NODE" --experimental-transform-types -e '' >/dev/null 2>&1; then
+    NODE_TS="--experimental-transform-types"
+    NODE_ENUMS=1
+    return 0
+  fi
+  local dir probe
+  dir=$(mktemp -d)
+  probe="$dir/probe.ts"
+  printf 'const x: number = 1;\nif (x !== 1) process.exit(1);\n' > "$probe"
+  if ! "$NODE" "$probe" >/dev/null 2>&1; then
+    rm -rf "$dir"
+    echo "node is on PATH and cannot run a TypeScript file at all" >&2
+    return 1
+  fi
+  printf 'enum E { a }\nif (E.a !== 0) process.exit(1);\n' > "$probe"
+  "$NODE" "$probe" >/dev/null 2>&1 && NODE_ENUMS=1
+  rm -rf "$dir"
+  return 0
+}
+
+if [ -z "${ENGINE:-}" ]; then
+  probe_node || exit 1
+  ENGINE="$NODE --no-warnings $NODE_TS"
+fi
 OPT=$(command -v opt || echo /opt/homebrew/opt/llvm/bin/opt)
 
 # Runs a command with a wall-clock limit; a hang is a failure, not a hang.
@@ -87,10 +140,21 @@ for f in examples/leaks/*.ts; do
   if ! $BIN --stats "$f" -o "$tmp/exe" 2>"$tmp/err"; then
     echo "FAIL  $f (compile)"; head -3 "$tmp/err"; fail=1; continue
   fi
-  small=$("$tmp/exe" 500 2>&1 >/dev/null | sed -n '1s/.*live=\([0-9]*\).*/\1/p')
-  large=$("$tmp/exe" 1000 2>&1 >/dev/null | sed -n '1s/.*live=\([0-9]*\).*/\1/p')
+  # Anywhere in the output rather than on its first line. What can get above it
+  # is the program saying why it stopped early, and a machine that has been
+  # benchmarking says `connect EADDRNOTAVAIL` here: fifteen hundred short-lived
+  # connections to one port is what running a socket example at five hundred
+  # turns and then at a thousand costs, and the loopback tuples take half a
+  # minute each to come back. Reading only the first line reported that as
+  # missing statistics, which is what sent this looking for a leak that was not
+  # there.
+  "$tmp/exe" 500 2>"$tmp/leak" >/dev/null
+  small=$(sed -n 's/.*live=\([0-9]*\).*/\1/p' "$tmp/leak" | head -1)
+  "$tmp/exe" 1000 2>"$tmp/leak2" >/dev/null
+  large=$(sed -n 's/.*live=\([0-9]*\).*/\1/p' "$tmp/leak2" | head -1)
   if [ -z "$small" ] || [ -z "$large" ]; then
-    echo "FAIL  $f (--stats printed no live=)"; fail=1
+    echo "FAIL  $f (--stats printed no live=): $(sed -n 1p "$tmp/leak"; sed -n 1p "$tmp/leak2")"
+    fail=1
   elif [ "$small" != "$large" ]; then
     echo "FAIL  $f: live=$small at 500 turns and $large at 1000, so it leaks"
     fail=1
@@ -98,6 +162,41 @@ for f in examples/leaks/*.ts; do
     echo "ok    $f (live=$small, flat in the turn count)"
   fi
 done
+
+# What a program has printed has to be on the other side before it exits.
+#
+# libc block-buffers anything that is not a terminal, so a server that wrote its
+# port and then served for an hour showed nothing for that hour: the line sat in
+# a buffer nothing was going to flush. Every other program here exits promptly,
+# and exiting flushes, so no other check in this file can see it. This one reads
+# the output of a program that is still running and then kills it.
+cat > "$tmp/still_running.ts" <<'TS'
+import { listen } from "node:net/promises";
+console.log("first");
+console.log("second");
+const l = await listen(0);
+await l.accept();
+TS
+if ! $BIN "$tmp/still_running.ts" -o "$tmp/running" 2>"$tmp/err"; then
+  echo "FAIL  a running program's output (compile)"; head -3 "$tmp/err"; fail=1
+else
+  "$tmp/running" > "$tmp/running.out" 2>&1 &
+  rp=$!
+  # Long enough that a flushed line has certainly arrived and short enough that
+  # a wedged one has not turned into a slow suite.
+  sleep 2
+  if ! kill -0 $rp 2>/dev/null; then
+    echo "FAIL  a running program's output: it exited, so this proves nothing"; fail=1
+  elif [ "$(cat "$tmp/running.out")" = "first
+second" ]; then
+    echo "ok    a running program's output is readable before it exits"
+  else
+    echo "FAIL  a running program's output: read [$(tr '\n' '|' < "$tmp/running.out")], wanted both lines"
+    fail=1
+  fi
+  kill -9 $rp 2>/dev/null
+  wait $rp 2>/dev/null
+fi
 
 # Constructs JavaScript does not have, so no engine can run the file at all.
 # Each one is paired with a `.reference.ts` next to it: the same program in

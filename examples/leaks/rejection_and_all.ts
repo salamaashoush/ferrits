@@ -93,3 +93,29 @@ async function run(n: number): Promise<number> {
 const turns = Number(process.argv[2] ?? "1000");
 console.log("sum:", await run(turns));
 export {};
+
+// `Promise.resolve` of a value the expression just built, and `await` of one.
+//
+// The promise carries its value as raw bits, and converting a pointer to bits
+// makes that conversion the value's last read: the release pass then puts the
+// release there, before the promise it was on its way to has taken its own
+// reference. Only a heap value shows it. A string literal's count is zero and
+// releasing one does nothing, so `await Promise.resolve("x")` was fine and
+// `await Promise.resolve("a" + b)` freed the string and resolved with it.
+async function through(tag: string): Promise<string> {
+  const once = await Promise.resolve("one" + tag);
+  const twice = await Promise.resolve(once + "two");
+  // An array is the other pointer shape, and a number is the one that has to
+  // keep going over as bits because that is the only way a double fits.
+  const items = await Promise.resolve([once, twice]);
+  const n = await Promise.resolve(items.length);
+  return twice + n;
+}
+
+async function resolved(): Promise<void> {
+  let last = "";
+  for (let i = 0; i < turns; i++) last = await through("" + i);
+  console.log("resolved:", last.length > 0);
+}
+
+await resolved();

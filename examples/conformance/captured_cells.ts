@@ -61,3 +61,24 @@ function shared(): string {
   return first + "/" + read();
 }
 console.log(shared());
+
+// `++` on a binding from an enclosing scope, which is not the same code path
+// as `n = n + 1` and used to refuse it: the update looked only at the
+// function's own locals and a module-level `let` is a global, so it answered
+// "not in scope" for something the ordinary assignment beside it handled.
+let ticks = 0;
+function tick(): number {
+  ticks++;
+  return ticks;
+}
+const before = ticks;
+tick();
+tick();
+console.log(before, ticks, tick());
+
+// The same from inside a lambda, and both forms of it: the postfix answers
+// what it was and the prefix what it became.
+let inner = 10;
+const bump = (): number => inner++;
+const raise = (): number => ++inner;
+console.log(bump(), raise(), inner);

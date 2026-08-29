@@ -32,6 +32,10 @@ for f in examples/*.ts examples/conformance/*.ts examples/cli/*.ts examples/asyn
          examples/timing/*.ts examples/divergent/*.ts examples/leaks/*.ts \
          examples/extensions/*.ts examples/modules/*/main.ts benchmarks/suite/*.ts; do
   [ -f "$f" ] || continue
+  # A file this compiler declines on purpose, which is what an extension's
+  # reference is once the construct it stands in for is a syscall. There is
+  # nothing of ours in it to count; `conformance.sh` runs it under the engines.
+  grep -q '^// engines-only:' "$f" && continue
   b=$(basename "$f" .ts)
   # Every multi-file program is entered through a `main.ts`, so the directory
   # is what names it.

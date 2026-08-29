@@ -62,14 +62,23 @@ sanitize: build
     #!/usr/bin/env bash
     set -uo pipefail
     bad=0
+    # A directory of its own, because a fixed path makes this recipe collide
+    # with another run of itself: the second build overwrites the binary the
+    # first is about to run, and what comes out is a missing file or a program
+    # from the wrong source, both of which read as a regression in whatever
+    # example was unlucky.
+    work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
     for f in examples/*.ts examples/conformance/*.ts examples/async/*.ts \
              examples/extensions/*.ts examples/modules/*/main.ts \
              examples/timing/*.ts; do
       [ -f "$f" ] || continue
-      if ! ./target/release/tsllvm build --sanitize "$f" -o /tmp/tsllvm-san 2>/tmp/tsllvm-san.err; then
-        echo "FAIL  $f (compile)"; head -3 /tmp/tsllvm-san.err; bad=1; continue
+      # A file this compiler declines on purpose. The engines run it, and
+      # `conformance.sh` is where that is checked.
+      grep -q '^// engines-only:' "$f" && continue
+      if ! ./target/release/tsllvm build --sanitize "$f" -o "$work/san" 2>"$work/err"; then
+        echo "FAIL  $f (compile)"; head -3 "$work/err"; bad=1; continue
       fi
-      out=$(/tmp/tsllvm-san 2>&1); got=$?
+      out=$("$work/san" 2>&1); got=$?
       # A program whose observable is a non-zero exit says so at the top of the
       # file. What is being looked for here is a sanitiser report, which is on
       # stderr either way; the status is only how the ordinary programs say
