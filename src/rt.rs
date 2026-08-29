@@ -101,6 +101,8 @@ pub static RUNTIME: &[Rt] = &[
     // The pieces of a template literal or an `a + b + c` chain, as a stack
     // array the emitter fills. One call where folding pairwise was k-1.
     rt("ts_str_concat_n", "ptr", &["ptr", "i64"], Flag::NOUNWIND),
+    // `acc = acc + x`, where the first piece is the target being written.
+    rt("ts_str_append_n", "ptr", &["ptr", "i64"], Flag::NONE),
     rt("ts_str_eq", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_num_to_str", "ptr", &["double"], Flag::NOUNWIND),
     // Throws a RangeError for a radix outside 2..36, exactly as node does, so

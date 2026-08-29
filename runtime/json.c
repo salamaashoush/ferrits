@@ -179,49 +179,6 @@ static inline int needs_escape_byte(unsigned char c) {
   return c < 0x20 || c == '"' || c == '\\';
 }
 
-// A short copy, without a call.
-//
-// A property name is four to eight bytes and most values are not much more,
-// and `memcpy` of a length the compiler cannot see is a call into the C
-// library that costs more than the bytes it moves: it was a fifth of this
-// benchmark. Two overlapping loads and stores cover everything up to sixteen,
-// which is what the fast path here copies.
-//
-// The overlap is what makes it branchless for the common width. The caller has
-// already reserved `n` bytes, so writing the last eight from `o + n - 8` stays
-// inside them.
-static inline char *copy_small(char *o, const char *p, size_t n) {
-  if (n >= 8) {
-    if (n > 16) {
-      memcpy(o, p, n);
-      return o + n;
-    }
-    uint64_t a, b;
-    memcpy(&a, p, 8);
-    memcpy(&b, p + n - 8, 8);
-    memcpy(o, &a, 8);
-    memcpy(o + n - 8, &b, 8);
-    return o + n;
-  }
-  if (n >= 4) {
-    uint32_t a, b;
-    memcpy(&a, p, 4);
-    memcpy(&b, p + n - 4, 4);
-    memcpy(o, &a, 4);
-    memcpy(o + n - 4, &b, 4);
-    return o + n;
-  }
-  if (n >= 1) {
-    o[0] = p[0];
-    o[n >> 1] = p[n >> 1];
-    o[n - 1] = p[n - 1];
-  }
-  return o + n;
-}
-
-// The bytes that have to be escaped, which is the path a string with any in it
-// takes and no other. It is out of line and unhurried on purpose: a document
-// where this runs often is a document of escapes.
 static void write_escaped_slow(Json *j, const char *p, size_t n, size_t at) {
   size_t run = 0;
   for (size_t i = at; i < n; i++) {
@@ -265,7 +222,7 @@ static void write_bytes(Json *j, const char *p, size_t n) {
   }
   size_t plain = i;
   while (plain < n && !needs_escape_byte((unsigned char)p[plain])) plain++;
-  o = copy_small(o, p + i, plain - i);
+  o = tsi_copy_small(o, p + i, plain - i);
   j->len = (size_t)(o - j->buf);
   if (plain == n) {
     o = reserve(j, 1);
@@ -342,7 +299,7 @@ void ts_json_key(void *w, TsString *k) {
   char *o = reserve(j, sep_room(j) + n + 2);
   o = sep_at(j, o);
   if (n) {
-    o = copy_small(o, ts_str_flatten(k), n);
+    o = tsi_copy_small(o, ts_str_flatten(k), n);
     j->ascii &= k->u16len == k->len;
   }
   *o++ = ':';
@@ -361,7 +318,7 @@ static inline char *key_at(Json *j, char *o, TsString *k) {
   o = sep_at(j, o);
   size_t n = k ? (size_t)k->len : 0;
   if (n) {
-    o = copy_small(o, ts_str_flatten(k), n);
+    o = tsi_copy_small(o, ts_str_flatten(k), n);
     j->ascii &= k->u16len == k->len;
   }
   *o++ = ':';
@@ -416,7 +373,7 @@ void ts_json_field_str(void *w, TsString *k, TsString *v) {
     }
     size_t plain = i;
     while (plain < n && !needs_escape_byte((unsigned char)p[plain])) plain++;
-    o = copy_small(o, p + i, plain - i);
+    o = tsi_copy_small(o, p + i, plain - i);
     j->len = (size_t)(o - j->buf);
     if (plain != n) {
       write_escaped_slow(j, p, n, plain);
@@ -545,7 +502,7 @@ void ts_json_arr_str(void *w, TsArray *a) {
       }
       size_t plain = k;
       while (plain < m && !needs_escape_byte((unsigned char)p[plain])) plain++;
-      o = copy_small(o, p + k, plain - k);
+      o = tsi_copy_small(o, p + k, plain - k);
       if (plain != m) {
         // The slow writer reserves for itself and closes the quote, so the
         // cursor and what is left to reserve both have to be taken again.

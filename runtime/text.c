@@ -27,6 +27,15 @@ TsString *tsi_str_alloc(char *data, int64_t len) {
   return s;
 }
 
+// How much room a growable buffer has, from the eight bytes in front of it.
+// A load through a `char *` the compiler cannot prove aligned is what `memcpy`
+// is for here, exactly as `ts_load_ptr` does it for a pointer.
+static inline int64_t tsi_build_cap(const char *data) {
+  int64_t c;
+  memcpy(&c, data - 8, sizeof c);
+  return c;
+}
+
 // A flat string over a buffer whose UTF-16 length the caller already worked
 // out. `tsi_str_alloc` scans the bytes for it, and at nearly every call site
 // here the answer is arithmetic on the inputs: changing the case of ASCII
@@ -266,7 +275,7 @@ void ts_str_drop(TsString *s) {
     if (s->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
     if (s->rc < 0) rc_fail("drop of a string whose count is already negative", s);
-    if (s->kind < TS_STR_FLAT || s->kind > TS_STR_INLINE)
+    if (s->kind < TS_STR_FLAT || s->kind > TS_STR_BUILD)
       rc_fail("drop of a string with a corrupt kind, probably already freed", s);
 #endif
     if (--s->rc > 0) return;
@@ -276,10 +285,21 @@ void ts_str_drop(TsString *s) {
       case TS_STR_VIEW:
         next = s->left;
         break;
-      case TS_STR_ROPE:
-        ts_str_drop(s->right);
+      case TS_STR_ROPE: {
+        // A rope's right child is usually a literal or a piece something else
+        // is still holding, and for both of those the whole of the release is
+        // a count that does not reach zero. Testing it here rather than in the
+        // callee's prologue is what stops a hundred-thousand-node accumulator
+        // paying a call per node to do nothing: the drop was 40% of the
+        // concatenation benchmark and most of it was that.
+        TsString *r = s->right;
+        if (r->rc != TS_RC_PERSISTENT && --r->rc <= 0) {
+          r->rc = 1;  // the recursive drop takes it from one to zero
+          ts_str_drop(r);
+        }
         next = s->left;
         break;
+      }
       // Adopted from `malloc` rather than taken from the bump allocator, so it
       // goes back the way it came.
       case TS_STR_OWNED:
@@ -292,6 +312,14 @@ void ts_str_drop(TsString *s) {
       // and the length has no say in how big it was.
       case TS_STR_INLINE:
         block = TS_STR_INLINE_BLOCK;
+        break;
+      // The buffer is bigger than the length: how much bigger is written in
+      // the eight bytes in front of it, which is what goes back.
+      case TS_STR_BUILD:
+        if (s->data) {
+          char *base = (char *)ts_owned(s->data) - 8;
+          tsi_bump_free(base, (size_t)tsi_build_cap(s->data) + 8);
+        }
         break;
       default:  // TS_STR_FLAT owns its buffer
         if (s->data) tsi_bump_free(ts_owned(s->data), (size_t)s->len + 1);
@@ -306,7 +334,7 @@ void ts_str_dup(TsString *s) {
   if (!s || s->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if (s->rc < 0) rc_fail("dup of a string whose count is already negative", s);
-  if (s->kind < TS_STR_FLAT || s->kind > TS_STR_INLINE)
+  if (s->kind < TS_STR_FLAT || s->kind > TS_STR_BUILD)
     rc_fail("dup of a string with a corrupt kind, probably already freed", s);
 #endif
   s->rc++;
@@ -413,8 +441,7 @@ static TsString *tsi_str_flat_of(TsString **parts, int64_t n, int64_t total) {
   int64_t u16 = 0;
   for (int64_t i = 0; i < n; i++) {
     TsString *p = parts[i];
-    memcpy(o, ts_str_flatten(p), (size_t)p->len);
-    o += p->len;
+    o = tsi_copy_small(o, ts_str_flatten(p), (size_t)p->len);
     u16 += p->u16len;
   }
   *o = 0;
@@ -440,8 +467,8 @@ TsString *ts_str_concat(TsString *a, TsString *b) {
   if (n < TS_ROPE_MIN) {
     char *buf;
     TsString *s = tsi_str_inline(&buf);
-    memcpy(buf, ts_str_flatten(a), (size_t)a->len);
-    memcpy(buf + a->len, ts_str_flatten(b), (size_t)b->len);
+    char *o = tsi_copy_small(buf, ts_str_flatten(a), (size_t)a->len);
+    tsi_copy_small(o, ts_str_flatten(b), (size_t)b->len);
     buf[n] = 0;
     s->len = n;
     s->u16len = a->u16len + b->u16len;
@@ -450,6 +477,78 @@ TsString *ts_str_concat(TsString *a, TsString *b) {
   ts_str_dup(a);
   ts_str_dup(b);
   return tsi_rope(a, b);
+}
+
+// `acc = acc + x`, where the value being read is the one being overwritten.
+//
+// The rope makes that O(1) a step, and it costs two nodes and ninety-six bytes
+// for the six characters a step usually adds: the hundred-and-twenty kilobyte
+// line the benchmark builds was nearly four megabytes of nodes. Appending into
+// a buffer that doubles is the same amortised cost in a fraction of the
+// memory, and it is what CPython, V8 and the JVM each do for this statement.
+//
+// Whether it is safe is not something the runtime can work out. A count of one
+// says this local is the only reference, but `const b = acc; acc = acc + "x"`
+// has a count of one at the concatenation too and `b` must not change under
+// it. So the compiler is what decides: it emits this only where the target of
+// the assignment is the first operand of the concatenation, and the count is
+// what then rules out a view or a rope holding the same bytes.
+#define TS_BUILD_MIN 64
+
+TsString *ts_str_append_n(TsString **parts, int64_t n) {
+  TsString *acc = parts[0];
+  int64_t add = 0, add_u16 = 0;
+  int aliased = 0;
+  for (int64_t i = 1; i < n; i++) {
+    add += parts[i]->len;
+    add_u16 += parts[i]->u16len;
+    // `acc = acc + acc` reads the buffer it is about to grow, and growing it
+    // moves the bytes out from under the read.
+    aliased |= parts[i] == acc;
+  }
+  if (add == 0) {
+    ts_str_dup(acc);
+    return acc;
+  }
+
+  if (acc->kind == TS_STR_BUILD && acc->rc == 1 && !aliased &&
+      acc->len + add < tsi_build_cap(acc->data)) {
+    char *o = (char *)ts_owned(acc->data) + acc->len;
+    for (int64_t i = 1; i < n; i++) {
+      o = tsi_copy_small(o, ts_str_flatten(parts[i]), (size_t)parts[i]->len);
+    }
+    *o = 0;
+    acc->len += add;
+    acc->u16len += add_u16;
+    ts_str_dup(acc);
+    return acc;
+  }
+
+  // No room, or something else can see these bytes. A buffer twice what is
+  // needed, so the copy this pays for is one the next appends do not.
+  int64_t want = acc->len + add + 1;
+  if (want > INT64_MAX / 2) trap("string is too long");
+  int64_t cap = want * 2;
+  if (cap < TS_BUILD_MIN) cap = TS_BUILD_MIN;
+  char *base = tsi_bump_k((size_t)cap + 8, TS_K_STR_DATA);
+  memcpy(base, &cap, sizeof cap);
+  char *data = base + 8;
+  char *o = data;
+  memcpy(o, ts_str_flatten(acc), (size_t)acc->len);
+  o += acc->len;
+  for (int64_t i = 1; i < n; i++) {
+    o = tsi_copy_small(o, ts_str_flatten(parts[i]), (size_t)parts[i]->len);
+  }
+  *o = 0;
+  TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+  s->rc = 1;
+  s->kind = TS_STR_BUILD;
+  s->len = acc->len + add;
+  s->data = data;
+  s->left = NULL;
+  s->right = NULL;
+  s->u16len = acc->u16len + add_u16;
+  return s;
 }
 
 // The pieces of one concatenation, in the order they were written.

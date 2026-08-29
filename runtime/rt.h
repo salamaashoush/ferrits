@@ -149,12 +149,18 @@ static inline void *ts_owned(const char *p) {
 // digits do. The block is one fixed size so the drop can return it without
 // knowing how many of the bytes were used, and so the formatter can write
 // straight into it rather than into a buffer it then copies out of.
+//
+// `BUILD` is a flat string whose buffer has room past its length, which is
+// what `acc = acc + x` in a loop leaves behind. Its capacity lives in the
+// eight bytes before the buffer, the same shape the object header uses, so
+// nothing else grows a field to carry it.
 enum {
   TS_STR_FLAT = 0,
   TS_STR_VIEW = 1,
   TS_STR_ROPE = 2,
   TS_STR_OWNED = 3,
-  TS_STR_INLINE = 4
+  TS_STR_INLINE = 4,
+  TS_STR_BUILD = 5
 };
 
 // Enough for the longest thing `tsi_num_to_buf` writes, which is a number just
@@ -174,6 +180,50 @@ typedef struct TsString {
   // indexing operation checks first.
   int64_t u16len;
 } TsString;
+
+// A short copy, without a call.
+//
+// A property name is four to eight bytes, a word in a line is five, and
+// `memcpy` of a length the compiler cannot see is a call into the C library
+// that costs more than the bytes it moves. It was a fifth of the JSON
+// benchmark and a quarter of the concatenation one. Two overlapping loads and
+// stores cover everything up to sixteen, which is what both fast paths copy.
+//
+// The overlap is what makes it branchless for the common width, and it is why
+// the caller has to have room for all `n` bytes: the last eight are written
+// from `o + n - 8` whatever `n` is.
+static inline char *tsi_copy_small(char *o, const char *p, size_t n) {
+  if (n >= 8) {
+    if (n > 16) {
+      memcpy(o, p, n);
+      return o + n;
+    }
+    uint64_t a, b;
+    memcpy(&a, p, 8);
+    memcpy(&b, p + n - 8, 8);
+    memcpy(o, &a, 8);
+    memcpy(o + n - 8, &b, 8);
+    return o + n;
+  }
+  if (n >= 4) {
+    uint32_t a, b;
+    memcpy(&a, p, 4);
+    memcpy(&b, p + n - 4, 4);
+    memcpy(o, &a, 4);
+    memcpy(o + n - 4, &b, 4);
+    return o + n;
+  }
+  if (n >= 1) {
+    o[0] = p[0];
+    o[n >> 1] = p[n >> 1];
+    o[n - 1] = p[n - 1];
+  }
+  return o + n;
+}
+
+// The bytes that have to be escaped, which is the path a string with any in it
+// takes and no other. It is out of line and unhurried on purpose: a document
+// where this runs often is a document of escapes.
 
 static inline int utf8_adv(unsigned char c) {
   return c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));

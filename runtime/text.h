@@ -20,6 +20,10 @@ TsString *ts_str_concat(TsString *a, TsString *b);
 // which the compiler has in hand at once and folding pairwise turns into k-2
 // strings nobody asked for.
 TsString *ts_str_concat_n(TsString **parts, int64_t n);
+// The same where the first piece is the target of the assignment, so the
+// bytes can be appended to rather than copied past. The compiler is what
+// establishes that; see the note in `text.c`.
+TsString *ts_str_append_n(TsString **parts, int64_t n);
 TsString *ts_num_to_str(double x);
 // The same, into a caller's buffer and without allocating. 32 bytes is enough
 // for every double; `JSON.stringify` writes straight into the document it is
