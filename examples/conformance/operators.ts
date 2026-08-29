@@ -75,6 +75,51 @@ console.log(g++, g, --g, g);
 for (const a of ints) console.log(-a, +a, ~a, !a, typeof a);
 console.log(typeof "s", typeof true, typeof undefined, void 0);
 
+// `satisfies` checks and changes nothing; `as const` asks for the narrowest
+// type, which for everything here is the one it already had.
+const cfg = { retries: 3, name: "svc" } satisfies { retries: number; name: string };
+console.log(cfg.retries, cfg.name);
+const frozen = [10, 20] as const;
+console.log(frozen[0], frozen[1], (5 as const), ("lit" as const));
+
+// A spread is the source's fields written out, because both layouts are known
+// here: nothing enumerates anything at run time. A later property wins.
+const base = { x: 1, y: "two" };
+const wider = { ...base, z: true };
+console.log(wider.x, wider.y, wider.z);
+const over = { ...base, x: 9 };
+console.log(over.x, over.y);
+const under = { w: 0, ...base };
+console.log(under.w, under.x, under.y);
+
+// A rest binding is `slice` from where the named elements stopped.
+const five = [1, 2, 3, 4, 5];
+const [one, two, ...more] = five;
+console.log(one, two, more.length, more[0], more[2]);
+const [, skipped, ...after] = five;
+console.log(skipped, after.length);
+
+// `delete` on a property whose type admits `undefined` stores one, which is
+// what reading it afterwards has to say. On one that does not, it is refused.
+const opt: { a?: number; b: string } = { a: 1, b: "keep" };
+console.log(opt.a, opt.b);
+console.log(delete opt.a);
+console.log(opt.a, opt.b, opt.a === undefined);
+
+// `f?.()` puts the link on the callee, and `o.m?.()` on the property. The
+// value comes out of a call so that neither compiler narrows the union away
+// before the `?.` is reached.
+function pick(on: boolean): ((x: number) => number) | undefined {
+  if (on) return (x: number) => x * 2;
+  return undefined;
+}
+console.log(pick(false)?.(1));
+console.log(pick(true)?.(21));
+const holder: { run?: () => string } = {};
+console.log(holder.run?.());
+const holder2: { run?: () => string } = { run: () => "ran" };
+console.log(holder2.run?.());
+
 // Element targets take the same path as locals.
 const arr = [1, 2, 3, 4];
 arr[0] &= 3; arr[1] **= 2; arr[2] <<= 4; arr[3] >>>= 1;

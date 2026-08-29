@@ -3248,8 +3248,21 @@ impl<'a> Infer<'a> {
                 }
             }
             BindingPattern::ArrayPattern(ap) => {
-                if ap.rest.is_some() {
-                    self.err(ap.span, "rest elements are not supported");
+                // `const [a, ...r] = xs` binds `r` to the rest as an array,
+                // which is `xs.slice(n)`. A tuple source would give each of
+                // the remaining elements its own type and there is nowhere to
+                // put them, so that one is named rather than approximated.
+                if let Some(rest) = &ap.rest {
+                    match ty.inner() {
+                        Ty::Array(e) => {
+                            let t = Ty::Array(e.clone());
+                            self.bind_pattern(&rest.argument, t, mutable);
+                        }
+                        other => self.err(
+                            rest.span,
+                            format!("a rest element of `{other}` is not supported"),
+                        ),
+                    }
                 }
                 if let Ty::Tuple(ts) = ty.inner() {
                     let ts = ts.clone();
@@ -3379,6 +3392,29 @@ fn has_break(s: &Statement<'_>) -> bool {
 /// 9223372036854775807: NaN, the infinities and negative zero are all whole
 /// numbers by that reading and none of them fits an i64. An argument already
 /// held as an integer is what rules them out, so the argument decides.
+/// Whether a type annotation is the `const` of `as const`.
+///
+/// It is spelled as a type reference named `const`, which is not a type: it
+/// asks for the narrowest type the expression can have. Everything this
+/// compiler holds already has that type, so the assertion is the identity and
+/// the only thing it must not do is look `const` up and fail.
+fn is_const_assertion(t: &TSType<'_>) -> bool {
+    matches!(t, TSType::TSTypeReference(r)
+        if matches!(&r.type_name, TSTypeName::IdentifierReference(i) if i.name == "const"))
+}
+
+/// What `delete` was applied to, which decides whether it can mean anything.
+enum DeleteTarget {
+    /// A declared property whose type admits `undefined`, so a store of
+    /// `undefined` is observably the same as removing it.
+    Optional,
+    /// A declared property that does not, named with its type.
+    Fixed(String, Ty),
+    /// A `Map` index, which has its own method.
+    MapEntry,
+    Other,
+}
+
 pub const MATH_INTEGRAL: &[&str] = &["floor", "ceil", "trunc", "round", "sign", "abs"];
 
 impl<'a> Infer<'a> {
@@ -3419,12 +3455,26 @@ impl<'a> Infer<'a> {
                 t.inner().clone()
             }
             Expression::TSAsExpression(a) => {
+                // `as const` is not a type to reinterpret to: it asks for the
+                // narrowest type the expression can have, which for everything
+                // this compiler holds is the one it already has.
+                if is_const_assertion(&a.type_annotation) {
+                    return self.tc_expr(&a.expression, hint);
+                }
                 let want = self.resolve(&a.type_annotation);
                 let got = self.tc_expr(&a.expression, Some(&want));
                 if got != want && !(got.is_num() && want.is_num()) {
                     self.err(a.span, format!("cannot reinterpret `{got}` as `{want}`"));
                 }
                 want
+            }
+            // `satisfies` checks and changes nothing: the expression keeps its
+            // own type, which is the whole difference from `as`.
+            Expression::TSSatisfiesExpression(a) => {
+                let want = self.resolve(&a.type_annotation);
+                let got = self.tc_expr(&a.expression, Some(&want));
+                self.check(a.expression.span(), &got, &want);
+                got
             }
             Expression::Identifier(id) => match self.sym_of(id) {
                 Some(s) => {
@@ -3590,23 +3640,34 @@ impl<'a> Infer<'a> {
                     UnaryOperator::Typeof => Ty::Str,
                     UnaryOperator::Void => Ty::Undef,
                     // A declared field has a fixed offset and cannot go away,
-                    // so `delete` is only defined where the container is one.
-                    // Every property in this subset has a fixed offset, so
-                    // there is nothing `delete` could remove. A `Map` entry
-                    // goes through `.delete(k)`, which is a different thing
-                    // from removing a property.
+                    // so there is nothing to remove. What a program means by
+                    // `delete o.a` is that reading it afterwards gives
+                    // `undefined`, and where the field's type admits that, a
+                    // store says the same thing and is observable the same
+                    // way. Where it does not, the property is not optional and
+                    // deleting it would leave the layout describing a value
+                    // that is not there.
+                    //
+                    // A `Map` entry goes through `.delete(k)`, which is a
+                    // different operation and not this one.
                     UnaryOperator::Delete => {
-                        let hint = match &u.argument {
-                            Expression::ComputedMemberExpression(m) => {
-                                let obj = self.a.ty.get(&m.object.node_id()).cloned();
-                                matches!(obj.as_ref().map(Ty::inner), Some(Ty::Map(..)))
-                            }
-                            _ => false,
-                        };
-                        if hint {
-                            self.err(u.span, "`delete` removes a property, not an entry; use `.delete(k)`");
-                        } else {
-                            self.err(u.span, "`delete` is not supported: a declared property has a fixed offset");
+                        let field = self.delete_target(&u.argument);
+                        match field {
+                            DeleteTarget::Optional => {}
+                            DeleteTarget::MapEntry => self.err(
+                                u.span,
+                                "`delete` removes a property, not an entry; use `.delete(k)`",
+                            ),
+                            DeleteTarget::Fixed(name, ty) => self.err(
+                                u.span,
+                                format!(
+                                    "`delete` needs `{name}` to admit `undefined`, and it is `{ty}`"
+                                ),
+                            ),
+                            DeleteTarget::Other => self.err(
+                                u.span,
+                                "`delete` is only defined on a declared property here",
+                            ),
                         }
                         Ty::Bool
                     }
@@ -3898,8 +3959,28 @@ impl<'a> Infer<'a> {
                 let want = want_shape.map(|i| self.a.shapes[i as usize].clone());
                 let mut fields: Vec<Field> = Vec::new();
                 for prop in &o.properties {
+                    // `{ ...a, y: 2 }`. Every layout here is known at compile
+                    // time, so a spread is the source's fields written out in
+                    // place and nothing at run time enumerates anything. A
+                    // later property of the same name replaces an earlier one,
+                    // which is the order the standard gives.
                     let ObjectPropertyKind::ObjectProperty(pr) = prop else {
-                        self.err(o.span, "spread in object literals is not supported");
+                        let ObjectPropertyKind::SpreadProperty(sp) = prop else { continue };
+                        let from = self.tc_expr(&sp.argument, None);
+                        let Ty::Shape(i) = from.inner() else {
+                            self.err(
+                                sp.span,
+                                format!("spreading `{from}` needs an object with a declared layout"),
+                            );
+                            continue;
+                        };
+                        let Some(src) = self.a.shapes.get(*i as usize).cloned() else { continue };
+                        for f in src.fields {
+                            match fields.iter_mut().find(|g| g.name == f.name) {
+                                Some(g) => g.ty = f.ty,
+                                None => fields.push(f),
+                            }
+                        }
                         continue;
                     };
                     if pr.computed {
@@ -4380,6 +4461,41 @@ impl<'a> Infer<'a> {
             return None;
         }
         Some(id.name.as_str().to_string())
+    }
+
+    /// Which of the four shapes `delete x` was written on.
+    ///
+    /// The object is type-checked here rather than by the caller, so the error
+    /// this produces names the property rather than the expression.
+    fn delete_target(&mut self, e: &'a Expression<'a>) -> DeleteTarget {
+        match e {
+            Expression::ComputedMemberExpression(m) => {
+                let obj = self.tc_expr(&m.object, None);
+                if matches!(obj.inner(), Ty::Map(..)) {
+                    return DeleteTarget::MapEntry;
+                }
+                DeleteTarget::Other
+            }
+            Expression::StaticMemberExpression(m) => {
+                let obj = self.tc_expr(&m.object, None);
+                let name = m.property.name.as_str();
+                let Ty::Shape(idx) = obj.inner() else {
+                    return DeleteTarget::Other;
+                };
+                let Some(sh) = self.a.shapes.get(*idx as usize) else {
+                    return DeleteTarget::Other;
+                };
+                let Some(f) = sh.fields.iter().find(|f| f.name == name) else {
+                    return DeleteTarget::Other;
+                };
+                if f.ty.nullish().is_some_and(|n| n.undef) {
+                    DeleteTarget::Optional
+                } else {
+                    DeleteTarget::Fixed(name.to_string(), f.ty.clone())
+                }
+            }
+            _ => DeleteTarget::Other,
+        }
     }
 
     fn tc_static_member(&mut self, m: &'a StaticMemberExpression<'a>) -> Ty {
@@ -5106,14 +5222,19 @@ impl<'a> Infer<'a> {
 
     /// The function type of a field named `prop` on this receiver, when it has
     /// one. This is what makes `box.callback(x)` a call rather than an error.
-    fn callable_field(&self, recv: &Ty, prop: &str) -> Option<Box<crate::ty::FnTy>> {
+    /// A field holding a function, and whether the field itself is optional.
+    ///
+    /// `o.m?.()` needs the second half: the type is `(() => T) | undefined`,
+    /// which matching `Ty::Fn` exactly does not see, so the property looked
+    /// like it was not there at all.
+    fn callable_field(&self, recv: &Ty, prop: &str) -> Option<(Box<crate::ty::FnTy>, bool)> {
         let ty = match recv {
             Ty::Shape(i) => self.a.shapes.get(*i as usize)?.field(prop).map(|(_, f)| &f.ty),
             Ty::Class(c) => self.a.classes.get(c)?.field(prop).map(|(_, f)| &f.ty),
             _ => None,
         }?;
-        match ty {
-            Ty::Fn(f) => Some(f.clone()),
+        match ty.inner() {
+            Ty::Fn(f) => Some((f.clone(), ty.is_opt())),
             _ => None,
         }
     }
@@ -6328,7 +6449,7 @@ impl<'a> Infer<'a> {
             // A field holding a function is callable through the property that
             // names it. It is not a method: there is no receiver, and the call
             // goes through the closure the field holds.
-            if let Some(ft) = self.callable_field(&recv, &prop) {
+            if let Some((ft, optional)) = self.callable_field(&recv, &prop) {
                 for (arg, want) in c.arguments.iter().zip(&ft.params) {
                     if let Some(e) = arg.as_expression() {
                         let got = self.tc_expr(e, Some(want));
@@ -6345,7 +6466,12 @@ impl<'a> Infer<'a> {
                         ),
                     );
                 }
-                return ft.ret.clone();
+                // A field that may not hold a function has to be called with
+                // `?.()`, and then the answer may be `undefined` too.
+                if optional && !c.optional {
+                    self.err(c.span, format!("`{prop}` may be undefined; call it with `?.()`"));
+                }
+                return if optional || make_opt { ft.ret.clone().opt() } else { ft.ret.clone() };
             }
 
             let Ty::Class(cname) = &recv else {
@@ -6429,10 +6555,14 @@ impl<'a> Infer<'a> {
             self.err(c.span, format!("`{callee}` is not callable"));
             return Ty::Num;
         };
-        if callee.is_opt() {
+        // `f?.(x)` is the callee itself being the optional link, so a nullish
+        // one is the answer rather than an error, and the answer is then
+        // `undefined` on that branch.
+        if callee.is_opt() && !c.optional {
             self.err(c.span, "this value may be null; narrow it before calling");
         }
-        self.tc_call_args(c, &ft.params, ft.ret.clone(), "this function")
+        let ret = self.tc_call_args(c, &ft.params, ft.ret.clone(), "this function");
+        if c.optional && callee.is_opt() { ret.opt() } else { ret }
     }
 
     /// Checks a call against a signature. Everything past the fixed parameters
@@ -7223,6 +7353,7 @@ impl<'a> Infer<'a> {
             Expression::ParenthesizedExpression(p) => self.rp_expr(&p.expression),
             Expression::TSNonNullExpression(p) => self.rp_expr(&p.expression),
             Expression::TSAsExpression(a) => self.rp_expr(&a.expression),
+            Expression::TSSatisfiesExpression(a) => self.rp_expr(&a.expression),
             Expression::TemplateLiteral(t) => {
                 for x in &t.expressions {
                     self.rp_expr(x);
@@ -8285,6 +8416,7 @@ impl<'a> Infer<'a> {
             // vectoriser.
             Expression::TSNonNullExpression(t) => self.bce_expr(&t.expression),
             Expression::TSAsExpression(t) => self.bce_expr(&t.expression),
+            Expression::TSSatisfiesExpression(t) => self.bce_expr(&t.expression),
             Expression::SequenceExpression(sq) => {
                 for x in &sq.expressions {
                     self.bce_expr(x);
@@ -8555,6 +8687,7 @@ impl<'a> Infer<'a> {
             Expression::UpdateExpression(_) => {}
             Expression::ParenthesizedExpression(p) => self.esc_expr(&p.expression, cands, out),
             Expression::TSAsExpression(p) => self.esc_expr(&p.expression, cands, out),
+            Expression::TSSatisfiesExpression(p) => self.esc_expr(&p.expression, cands, out),
             Expression::TSNonNullExpression(p) => self.esc_expr(&p.expression, cands, out),
             Expression::ComputedMemberExpression(m) => {
                 self.esc_expr(&m.object, cands, out);

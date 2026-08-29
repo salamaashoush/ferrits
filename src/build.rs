@@ -1222,8 +1222,22 @@ impl<'a> Builder<'a> {
                     let v = self.materialise(rv, ety.clone(), er);
                     self.bind_pattern(el, v, &ety, er)?;
                 }
-                if a.rest.is_some() {
-                    return err(self.file, a.span, "a rest binding is not supported yet in the MIR builder");
+                // The rest is what `slice` answers from where the named
+                // elements stopped, which is one call rather than a loop.
+                if let Some(rest) = &a.rest {
+                    let Ty::Array(elem) = src_ty.inner().clone() else {
+                        return err(self.file, rest.span, format!("a rest element of `{src_ty}` is not supported"));
+                    };
+                    let from = Operand::Const(Const::F64((a.elements.len() as f64).to_bits()));
+                    let arr_ty = Ty::Array(elem);
+                    let rv = self.rt_call(
+                        "ts_array_slice",
+                        vec![src, from, Operand::Const(Const::F64(0f64.to_bits())), Operand::Const(Const::Bool(false))],
+                        arr_ty.clone(),
+                        Repr::F64,
+                    );
+                    let v = self.into_temp(rv, arr_ty.clone(), Repr::F64);
+                    self.bind_pattern(&rest.argument, v, &arr_ty, Repr::F64)?;
                 }
                 Ok(())
             }
@@ -2445,7 +2459,10 @@ impl<'a> Builder<'a> {
                 Ok((RValue::Use(Operand::Const(Const::Null)), Ty::Null, Repr::Int))
             }
             Expression::ParenthesizedExpression(p) => self.expr(&p.expression),
+            // `as`, `as const` and `satisfies` are all checks: what they lower
+            // to is what they were applied to.
             Expression::TSAsExpression(t) => self.expr(&t.expression),
+            Expression::TSSatisfiesExpression(t) => self.expr(&t.expression),
             // `x!` strips the nullish part, which for a payload that is not a
             // pointer means reading the value back out of its box. Forwarding
             // the inner expression unchanged left the box in hand and used it
@@ -3951,8 +3968,30 @@ impl<'a> Builder<'a> {
                 let _ = self.materialise(rv, t, r);
                 return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64));
             }
+            // The checker has already established that the property admits
+            // `undefined`, so this is the store that says so. `delete` answers
+            // true for a property it removed, and every one that reaches here
+            // is one.
             UnaryOperator::Delete => {
-                return err(self.file, u.span, "`delete` is not supported yet in the MIR builder")
+                let Expression::StaticMemberExpression(m) = &u.argument else {
+                    return err(self.file, u.span, "`delete` is only defined on a declared property here");
+                };
+                let (place, fty, frepr) = self.member_place(m)?;
+                let undef = self.convert(
+                    RValue::Use(Operand::Const(Const::Undef)),
+                    Ty::Undef,
+                    Repr::F64,
+                    &fty,
+                    frepr,
+                );
+                self.emit(StmtKind::Assign(place, undef.0));
+                return Ok(self.convert(
+                    RValue::Use(Operand::Const(Const::Bool(true))),
+                    Ty::Bool,
+                    Repr::Int,
+                    &ty,
+                    repr,
+                ));
             }
         };
         let (rv, t, r) = self.expr(&u.argument)?;
@@ -8259,6 +8298,7 @@ impl<'a> Builder<'a> {
                     pure_expr(&m.object) && pure_expr(&m.expression)
                 }
                 Expression::TSAsExpression(a) => pure_expr(&a.expression),
+                Expression::TSSatisfiesExpression(a) => pure_expr(&a.expression),
                 Expression::TSNonNullExpression(a) => pure_expr(&a.expression),
                 Expression::CallExpression(c) => {
                     self.pure_call(c) && c.arguments.iter().all(|a| {
@@ -8663,12 +8703,16 @@ impl<'a> Builder<'a> {
         ty: &Ty,
         repr: Repr,
     ) -> R<Option<RValue>> {
+        // A field the checker has established holds a function. It may be
+        // optional, in which case the call arrived as `o.m?.()` and the chain
+        // above has already tested it; what is left here is the call.
+        let callable = |t: &Ty| matches!(t.inner(), Ty::Fn(_));
         let (index, owner, fty) = match &base {
             Ty::Shape(i) => {
                 let sh = &self.a.shapes[*i as usize];
                 match sh.field(prop) {
-                    Some((n, f)) if matches!(f.ty, Ty::Fn(_)) => {
-                        (n, FieldOwner::Shape(*i), f.ty.clone())
+                    Some((n, f)) if callable(&f.ty) => {
+                        (n, FieldOwner::Shape(*i), f.ty.inner().clone())
                     }
                     _ => return Ok(None),
                 }
@@ -8676,8 +8720,8 @@ impl<'a> Builder<'a> {
             Ty::Class(name) => {
                 let Some(info) = self.a.classes.get(name) else { return Ok(None) };
                 match info.field(prop) {
-                    Some((n, f)) if matches!(f.ty, Ty::Fn(_)) => {
-                        (n, FieldOwner::Class(name.clone()), f.ty.clone())
+                    Some((n, f)) if callable(&f.ty) => {
+                        (n, FieldOwner::Class(name.clone()), f.ty.inner().clone())
                     }
                     _ => return Ok(None),
                 }
@@ -9044,15 +9088,96 @@ impl<'a> Builder<'a> {
             ChainElement::CallExpression(call) => {
                 if let Expression::StaticMemberExpression(m) = &call.callee {
                     let base = self.chain_base(&m.object, m.optional, bail)?;
+                    // `o.m?.()` puts the link on the property rather than on
+                    // the object in front of it, so what is tested is the
+                    // function the field holds and not `o`.
+                    if call.optional {
+                        if let Some(r) = self.optional_field_call(&base, m, call, bail)? {
+                            return Ok(r);
+                        }
+                    }
                     let node = call.node_id();
                     let ty = self.node_ty(node);
                     let repr = self.node_repr(node);
                     return self.method_on(base, m.property.name.as_str(), call, ty, repr, m.span);
                 }
+                // `f?.(x)`, where the callee is the optional link rather than
+                // an object in front of it. The value is tested and the call
+                // is on the branch where it is there.
+                if call.optional {
+                    let (callee, cty, _) = self.chain_base(&call.callee, true, bail)?;
+                    let Ty::Fn(f) = cty.inner().clone() else {
+                        return err(self.file, call.span, format!("`{cty}` is not callable"));
+                    };
+                    let args = self.args_as(call, &f.params, &vec![Repr::F64; f.params.len()])?;
+                    let Some(place) = callee.place().cloned() else {
+                        return err(self.file, call.span, "this call form is not supported yet in the MIR builder");
+                    };
+                    let rv = self.indirect_call(
+                        Callee::Closure(Operand::Copy(place)),
+                        args,
+                        f.ret.clone(),
+                        Repr::F64,
+                    );
+                    return Ok((rv, f.ret.clone(), Repr::F64));
+                }
                 self.call(call)
             }
             other => err(self.file, other.span(), "this optional chain is not supported yet in the MIR builder"),
         }
+    }
+
+    /// `o.m?.()`, where the property holds a function that may be absent.
+    ///
+    /// Answers `None` where the property is not an optional function, which is
+    /// every other shape of optional call and leaves them to the paths that
+    /// already handle them.
+    fn optional_field_call(
+        &mut self,
+        base: &(Operand, Ty, Repr),
+        m: &'a StaticMemberExpression<'a>,
+        call: &'a CallExpression<'a>,
+        bail: BlockId,
+    ) -> R<Option<(RValue, Ty, Repr)>> {
+        let (recv, bty, _) = base;
+        let prop = m.property.name.as_str();
+        let field = match bty.inner() {
+            Ty::Shape(i) => self
+                .a
+                .shapes
+                .get(*i as usize)
+                .and_then(|sh| sh.field(prop))
+                .map(|(n, f)| (n as u32, FieldOwner::Shape(*i), f.ty.clone())),
+            Ty::Class(name) => self
+                .a
+                .classes
+                .get(name)
+                .and_then(|ci| ci.field(prop))
+                .map(|(n, f)| (n as u32, FieldOwner::Class(name.clone()), f.ty.clone())),
+            _ => None,
+        };
+        let Some((index, owner, fty)) = field else { return Ok(None) };
+        if !fty.is_opt() || !matches!(fty.inner(), Ty::Fn(_)) {
+            return Ok(None);
+        }
+        let Some(l) = recv.local() else {
+            return err(self.file, m.span, "this optional call is not supported yet in the MIR builder");
+        };
+        let held = self.into_temp(
+            RValue::Load(Place::Field { base: l, index, owner }),
+            fty.clone(),
+            Repr::F64,
+        );
+        let nullish = self.is_nullish(held.clone(), &fty);
+        let present = self.fresh();
+        self.terminate(Term::If { cond: nullish, then: bail, else_: present });
+        self.start(present);
+        let Ty::Fn(f) = fty.inner().clone() else {
+            return err(self.file, m.span, "an optional call needs a function");
+        };
+        let args = self.args_as(call, &f.params, &vec![Repr::F64; f.params.len()])?;
+        let rv = self.indirect_call(Callee::Closure(held), args, f.ret.clone(), Repr::F64);
+        Ok(Some((rv, f.ret.clone(), Repr::F64)))
     }
 
     /// Evaluate the object a link is applied to, jumping to `bail` when the
@@ -10560,8 +10685,38 @@ impl<'a> Builder<'a> {
         // that lists them the other way round still lands in the right slots.
         let mut values: Vec<Option<Operand>> = vec![None; shape.fields.len()];
         for prop in &o.properties {
+            // A spread is the source's fields read out one by one, because
+            // both layouts are known here. Nothing enumerates at run time and
+            // a later property of the same name simply overwrites the slot.
             let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                return err(self.file, o.span, "spread in an object literal is not supported yet in the MIR builder");
+                let ObjectPropertyKind::SpreadProperty(sp) = prop else {
+                    return err(self.file, o.span, "this object literal entry is not supported yet in the MIR builder");
+                };
+                let (rv, sty, sr) = self.expr(&sp.argument)?;
+                let src = self.materialise(rv, sty.clone(), sr);
+                let Ty::Shape(si) = sty.inner().clone() else {
+                    return err(self.file, sp.span, format!("spreading `{sty}` needs a declared layout"));
+                };
+                let Some(sshape) = self.a.shapes.get(si as usize).cloned() else {
+                    return err(self.file, sp.span, "unknown object layout");
+                };
+                let Some(base) = src.local() else {
+                    return err(self.file, sp.span, "a spread source has to be in a local");
+                };
+                for (j, f) in sshape.fields.iter().enumerate() {
+                    let Some(at) = shape.fields.iter().position(|g| g.name == f.name) else {
+                        continue;
+                    };
+                    let load = RValue::Load(Place::Field {
+                        base,
+                        index: j as u32,
+                        owner: FieldOwner::Shape(si),
+                    });
+                    let want = shape.fields[at].clone();
+                    let (rv, t, r) = self.convert(load, f.ty.clone(), f.repr, &want.ty, want.repr);
+                    values[at] = Some(self.materialise(rv, t, r));
+                }
+                continue;
             };
             let Some(name) = crate::infer::prop_name(&p.key) else {
                 return err(self.file, o.span, "a computed key is not supported yet in the MIR builder");
@@ -10880,6 +11035,70 @@ impl<'a> Builder<'a> {
 
     /// Resolve an assignment target to the place it writes and the type that
     /// place holds.
+    /// The place a `o.p` names, for an assignment and for `delete`.
+    ///
+    /// Both need the same field lookup and the same errors, and having it
+    /// twice is how the two would come to disagree about which properties
+    /// exist.
+    fn member_place(&mut self, m: &'a StaticMemberExpression<'a>) -> R<(Place, Ty, Repr)> {
+            let prop = m.property.name.as_str().to_string();
+            if let Some(c) = self.class_value(&m.object) {
+                let Some((owner, f)) = self.a.static_field(&c, &prop) else {
+                    return err(self.file, m.span, format!("`{c}` has no static `{prop}`"));
+                };
+                let g = Analysis::static_global(&owner, &prop);
+                return Ok((Place::Global(g), f.ty, f.repr));
+            }
+            let (orv, ot, or_) = self.expr(&m.object)?;
+            let o = self.materialise(orv, ot.clone(), or_);
+            let Some(base_local) = o.local() else {
+                return err(self.file, m.span, "this assignment target is not supported yet in the MIR builder");
+            };
+            match ot.inner() {
+                Ty::Shape(idx) => {
+                    let Some(shape) = self.a.shapes.get(*idx as usize).cloned() else {
+                        return err(self.file, m.span, "unknown object layout");
+                    };
+                    let Some(index) = shape.fields.iter().position(|f| f.name == prop)
+                    else {
+                        return err(self.file, m.span, format!("this object has no field `{prop}`"));
+                    };
+                    let f = shape.fields[index].clone();
+                    Ok((
+                        Place::Field {
+                            base: base_local,
+                            index: index as u32,
+                            owner: FieldOwner::Shape(*idx),
+                        },
+                        f.ty,
+                        f.repr,
+                    ))
+                }
+                Ty::Class(name) => {
+                    let Some(info) = self.a.classes.get(name) else {
+                        return err(self.file, m.span, format!("unknown class `{name}`"));
+                    };
+                    let Some(index) = info.fields.iter().position(|f| f.name == prop) else {
+                        return err(self.file, m.span, format!("`{name}` has no field `{prop}`"));
+                    };
+                    let f = info.fields[index].clone();
+                    Ok((
+                        Place::Field {
+                            base: base_local,
+                            index: index as u32,
+                            owner: FieldOwner::Class(name.clone()),
+                        },
+                        f.ty,
+                        f.repr,
+                    ))
+                }
+                other => err(self.file, 
+                    m.span,
+                    format!("assigning to a field of {other} is not supported yet in the MIR builder"),
+                ),
+            }
+    }
+
     fn target_place(&mut self, t: &'a AssignmentTarget<'a>) -> R<(Place, Ty, Repr)> {
         match t {
             AssignmentTarget::AssignmentTargetIdentifier(id) => self.ident_place(id),
@@ -10910,64 +11129,7 @@ impl<'a> Builder<'a> {
                     frepr,
                 ))
             }
-            AssignmentTarget::StaticMemberExpression(m) => {
-                let prop = m.property.name.as_str().to_string();
-                if let Some(c) = self.class_value(&m.object) {
-                    let Some((owner, f)) = self.a.static_field(&c, &prop) else {
-                        return err(self.file, m.span, format!("`{c}` has no static `{prop}`"));
-                    };
-                    let g = Analysis::static_global(&owner, &prop);
-                    return Ok((Place::Global(g), f.ty, f.repr));
-                }
-                let (orv, ot, or_) = self.expr(&m.object)?;
-                let o = self.materialise(orv, ot.clone(), or_);
-                let Some(base_local) = o.local() else {
-                    return err(self.file, m.span, "this assignment target is not supported yet in the MIR builder");
-                };
-                match ot.inner() {
-                    Ty::Shape(idx) => {
-                        let Some(shape) = self.a.shapes.get(*idx as usize).cloned() else {
-                            return err(self.file, m.span, "unknown object layout");
-                        };
-                        let Some(index) = shape.fields.iter().position(|f| f.name == prop)
-                        else {
-                            return err(self.file, m.span, format!("this object has no field `{prop}`"));
-                        };
-                        let f = shape.fields[index].clone();
-                        Ok((
-                            Place::Field {
-                                base: base_local,
-                                index: index as u32,
-                                owner: FieldOwner::Shape(*idx),
-                            },
-                            f.ty,
-                            f.repr,
-                        ))
-                    }
-                    Ty::Class(name) => {
-                        let Some(info) = self.a.classes.get(name) else {
-                            return err(self.file, m.span, format!("unknown class `{name}`"));
-                        };
-                        let Some(index) = info.fields.iter().position(|f| f.name == prop) else {
-                            return err(self.file, m.span, format!("`{name}` has no field `{prop}`"));
-                        };
-                        let f = info.fields[index].clone();
-                        Ok((
-                            Place::Field {
-                                base: base_local,
-                                index: index as u32,
-                                owner: FieldOwner::Class(name.clone()),
-                            },
-                            f.ty,
-                            f.repr,
-                        ))
-                    }
-                    other => err(self.file, 
-                        m.span,
-                        format!("assigning to a field of {other} is not supported yet in the MIR builder"),
-                    ),
-                }
-            }
+            AssignmentTarget::StaticMemberExpression(m) => self.member_place(m),
             AssignmentTarget::ComputedMemberExpression(m) => {
                 let (orv, ot, or_) = self.expr(&m.object)?;
                 let o = self.materialise(orv, ot.clone(), or_);
