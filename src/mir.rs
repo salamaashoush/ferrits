@@ -608,6 +608,11 @@ pub enum RValue {
     /// stack array. The operands are borrowed, exactly as `Concat`'s are, and
     /// the string that comes back belongs to the caller.
     ConcatN(Vec<Operand>),
+    /// `acc = acc + x`, where the first operand is the local the result is
+    /// stored back into. The runtime appends into the buffer rather than
+    /// building a node over it; `text.c` carries why that is safe only when
+    /// the compiler says so.
+    AppendN(Vec<Operand>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -918,6 +923,7 @@ impl std::fmt::Display for RValue {
             RValue::FromBits(o, t) => write!(f, "{t}::from_bits({o})"),
             RValue::Call { func, args } => write!(f, "call {func:?}({})", join(args)),
             RValue::ConcatN(xs) => write!(f, "concat({})", join(xs)),
+            RValue::AppendN(xs) => write!(f, "append({})", join(xs)),
         }
     }
 }

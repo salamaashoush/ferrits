@@ -10512,6 +10512,38 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Whether `place = <right>` is `x = x + ...`, which the runtime can
+    /// append to rather than copy past.
+    ///
+    /// Three things have to hold. The target is a plain local, so no closure
+    /// and no cell holds the same string. The leftmost operand of the chain is
+    /// that same local, so the value being read is the one being overwritten.
+    /// And everything else in the chain is pure, because these operands are
+    /// read where the call is rather than where the source wrote them, and
+    /// `acc += f()` with an `f` that assigns to `acc` would otherwise take the
+    /// value from the wrong side of the call.
+    fn appends_to(&mut self, place: &Place, right: &'a Expression<'a>) -> bool {
+        let Place::Local(target) = place else { return false };
+        let mut e = right.without_parentheses();
+        loop {
+            match e {
+                Expression::BinaryExpression(b)
+                    if b.operator == BinaryOperator::Addition
+                        && self.node_ty(node_id_of_binary(b)) == Ty::Str =>
+                {
+                    if !self.pure_expr(&b.right) {
+                        return false;
+                    }
+                    e = b.left.without_parentheses();
+                }
+                Expression::Identifier(id) => {
+                    return matches!(self.ident_place(id), Ok((Place::Local(l), Ty::Str, _)) if l == *target);
+                }
+                _ => return false,
+            }
+        }
+    }
+
     /// The operands of a left-leaning `+` chain that concatenates, in the
     /// order the source wrote them.
     ///
@@ -10901,6 +10933,15 @@ impl<'a> Builder<'a> {
             AssignmentOperator::Assign if elem_store => {
                 self.elem_as(&a.right, &ty, repr)?.0
             }
+            // `acc = acc + x` is what a string built in a loop looks like, and
+            // the runtime can append to the buffer rather than build a rope
+            // node over it, because the value being read is the one this
+            // statement is about to overwrite.
+            AssignmentOperator::Assign if ty == Ty::Str && self.appends_to(&place, &a.right) => {
+                let mut parts = Vec::new();
+                self.concat_parts(&a.right, &mut parts)?;
+                RValue::AppendN(parts)
+            }
             AssignmentOperator::Assign => self.expr_as(&a.right, &ty, repr)?.0,
             // The target is read once, and the right hand side is evaluated
             // only on the branch that stores, so `a[f()] ??= g()` calls `f`
@@ -10944,6 +10985,20 @@ impl<'a> Builder<'a> {
                         return err(self.file, a.span, format!("`{}` is not supported yet in the MIR builder", other.as_str()))
                     }
                 };
+                // `acc += x` is the same append as `acc = acc + x`, and it
+                // needs the target read once rather than into a temporary the
+                // append would then see a second reference through.
+                if bin == BinOp::Concat
+                    && matches!(place, Place::Local(_))
+                    && self.pure_expr(&a.right)
+                {
+                    let (rrv, rt, rr) = self.expr(&a.right)?;
+                    let r = self.materialise(rrv, rt.clone(), rr);
+                    let r = self.to_string_op(r, &rt, rr, a.right.span())?;
+                    let rv = RValue::AppendN(vec![Operand::Copy(place.clone()), r]);
+                    self.emit(StmtKind::Assign(place.clone(), rv));
+                    return Ok((RValue::Use(Operand::Copy(place)), ty, repr));
+                }
                 // JavaScript reads the target before it evaluates the right
                 // hand side, so `acc += f()` uses the value `acc` had on the
                 // way in even when `f` assigns to it. Reading it in the

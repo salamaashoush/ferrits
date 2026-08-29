@@ -1496,7 +1496,8 @@ impl<'a> Emitter<'a> {
                 (t, out)
             }
             RValue::Binary(op, x, y) => self.binary(b, *op, x, y),
-            RValue::ConcatN(xs) => self.concat_n(b, xs),
+            RValue::ConcatN(xs) => self.concat_n(b, xs, "ts_str_concat_n"),
+            RValue::AppendN(xs) => self.concat_n(b, xs, "ts_str_append_n"),
             RValue::Call { func, args } => self.call(b, func, args, want),
             RValue::Array { elem, elem_repr, items } => {
                 self.array(b, elem, *elem_repr, items)
@@ -1780,7 +1781,7 @@ impl<'a> Emitter<'a> {
     /// template literal inside a loop reserves it once rather than growing the
     /// stack per iteration. The runtime borrows what it reads, so nothing is
     /// counted into the array and nothing is released out of it.
-    fn concat_n(&mut self, b: &Body, xs: &[Operand]) -> (String, String) {
+    fn concat_n(&mut self, b: &Body, xs: &[Operand], helper: &'static str) -> (String, String) {
         let vals: Vec<String> = xs.iter().map(|x| self.operand(b, x).0).collect();
         let n = vals.len();
         let arr = self.t();
@@ -1797,9 +1798,9 @@ impl<'a> Emitter<'a> {
             };
             self.line(format!("store ptr {v}, ptr {slot}, align 8"));
         }
-        self.rt_used("ts_str_concat_n");
+        self.rt_used(helper);
         let t = self.t();
-        self.line(format!("{t} = call ptr @ts_str_concat_n(ptr {arr}, i64 {n})"));
+        self.line(format!("{t} = call ptr @{helper}(ptr {arr}, i64 {n})"));
         (t, "ptr".into())
     }
 
