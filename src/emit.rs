@@ -1496,6 +1496,7 @@ impl<'a> Emitter<'a> {
                 (t, out)
             }
             RValue::Binary(op, x, y) => self.binary(b, *op, x, y),
+            RValue::ConcatN(xs) => self.concat_n(b, xs),
             RValue::Call { func, args } => self.call(b, func, args, want),
             RValue::Array { elem, elem_repr, items } => {
                 self.array(b, elem, *elem_repr, items)
@@ -1771,6 +1772,35 @@ impl<'a> Emitter<'a> {
     /// The flags `--fast-math` puts on every floating point instruction.
     fn ffast(&self) -> &'static str {
         if self.fast_math { "reassoc nsz contract arcp " } else { "" }
+    }
+
+    /// The pieces of one concatenation, through a stack array.
+    ///
+    /// The array is an entry-block `alloca` like every other slot here, so a
+    /// template literal inside a loop reserves it once rather than growing the
+    /// stack per iteration. The runtime borrows what it reads, so nothing is
+    /// counted into the array and nothing is released out of it.
+    fn concat_n(&mut self, b: &Body, xs: &[Operand]) -> (String, String) {
+        let vals: Vec<String> = xs.iter().map(|x| self.operand(b, x).0).collect();
+        let n = vals.len();
+        let arr = self.t();
+        self.frame_allocas.push(format!("{arr} = alloca [{n} x ptr], align 8"));
+        for (i, v) in vals.iter().enumerate() {
+            let slot = if i == 0 {
+                arr.clone()
+            } else {
+                let p = self.t();
+                self.line(format!(
+                    "{p} = getelementptr inbounds [{n} x ptr], ptr {arr}, i64 0, i64 {i}"
+                ));
+                p
+            };
+            self.line(format!("store ptr {v}, ptr {slot}, align 8"));
+        }
+        self.rt_used("ts_str_concat_n");
+        let t = self.t();
+        self.line(format!("{t} = call ptr @ts_str_concat_n(ptr {arr}, i64 {n})"));
+        (t, "ptr".into())
     }
 
     fn binary(&mut self, b: &Body, op: BinOp, x: &Operand, y: &Operand) -> (String, String) {

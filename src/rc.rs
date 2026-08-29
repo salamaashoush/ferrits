@@ -195,6 +195,7 @@ fn produces_owned(rv: &RValue) -> bool {
         // Concatenation allocates; the other operators do not produce
         // references at all.
         RValue::Binary(op, ..) => *op == BinOp::Concat,
+        RValue::ConcatN(_) => true,
         RValue::Use(o) => o.is_move(),
         // Reading a value back out of the raw bits a promise or a generator
         // handed over. Those come with a reference already taken, because the
@@ -342,7 +343,8 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::Array { items: xs, .. }
         | RValue::Object { fields: xs, .. }
         | RValue::Tuple { items: xs, .. }
-        | RValue::Closure { env: xs, .. } => {
+        | RValue::Closure { env: xs, .. }
+        | RValue::ConcatN(xs) => {
             for x in xs {
                 op(x);
             }

@@ -602,6 +602,12 @@ pub enum RValue {
     /// `Term::Call` instead, because a release has to be able to run on the
     /// path where it does.
     Call { func: Callee, args: Vec<Operand> },
+    /// The pieces of one concatenation, which a template literal and an
+    /// `a + b + c` chain both are. Folding them pairwise builds a string per
+    /// operator that nothing reads, so they go over in one call through a
+    /// stack array. The operands are borrowed, exactly as `Concat`'s are, and
+    /// the string that comes back belongs to the caller.
+    ConcatN(Vec<Operand>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -911,6 +917,7 @@ impl std::fmt::Display for RValue {
             RValue::ToBits(o) => write!(f, "bits {o}"),
             RValue::FromBits(o, t) => write!(f, "{t}::from_bits({o})"),
             RValue::Call { func, args } => write!(f, "call {func:?}({})", join(args)),
+            RValue::ConcatN(xs) => write!(f, "concat({})", join(xs)),
         }
     }
 }

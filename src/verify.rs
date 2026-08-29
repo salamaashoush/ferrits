@@ -219,7 +219,8 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Prob
         | RValue::Array { items: xs, .. }
         | RValue::Object { fields: xs, .. }
         | RValue::Tuple { items: xs, .. }
-        | RValue::Closure { env: xs, .. } => {
+        | RValue::Closure { env: xs, .. }
+        | RValue::ConcatN(xs) => {
             for x in xs {
                 check_operand(body, x, n, at, p);
             }
@@ -365,7 +366,8 @@ fn reads_of_rvalue(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::Array { items: xs, .. }
         | RValue::Object { fields: xs, .. }
         | RValue::Tuple { items: xs, .. }
-        | RValue::Closure { env: xs, .. } => {
+        | RValue::Closure { env: xs, .. }
+        | RValue::ConcatN(xs) => {
             for x in xs {
                 op(x);
             }

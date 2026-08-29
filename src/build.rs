@@ -3598,17 +3598,15 @@ impl<'a> Builder<'a> {
 
         // `+` on strings concatenates and allocates; it is not the same
         // operation as numeric addition and the release pass has to see that.
+        // Either side may be a number or a boolean, which has to become a
+        // string before the concatenation, by what it is rather than by what
+        // the result type says. A chain of them is one concatenation rather
+        // than one per operator, which is what `concat_parts` gathers.
         if b.operator == BinaryOperator::Addition && ty == Ty::Str {
-            let (lrv, lt, lr) = self.expr(&b.left)?;
-            let l = self.materialise(lrv, lt.clone(), lr);
-            // Either side may be a number or a boolean, which has to become a
-            // string before the concatenation, by what it is rather than by
-            // what the result type says.
-            let l = self.to_string_op(l, &lt, lr, b.left.span())?;
-            let (rrv, rt, rr) = self.expr(&b.right)?;
-            let r = self.materialise(rrv, rt.clone(), rr);
-            let r = self.to_string_op(r, &rt, rr, b.right.span())?;
-            return Ok((RValue::Binary(BinOp::Concat, l, r), Ty::Str, Repr::F64));
+            let mut parts = Vec::new();
+            self.concat_parts(&b.left, &mut parts)?;
+            self.concat_parts(&b.right, &mut parts)?;
+            return Ok(self.join_parts(parts));
         }
 
         // `x instanceof C`. The hierarchy answers most of these outright: a
@@ -10476,34 +10474,64 @@ impl<'a> Builder<'a> {
     /// A template literal is a left-to-right fold of concatenations, with each
     /// interpolation converted by what it is.
     fn template(&mut self, t: &'a TemplateLiteral<'a>) -> R<(RValue, Ty, Repr)> {
-        let mut acc: Option<Operand> = None;
-        let push = |b: &mut Self, o: Operand, acc: &mut Option<Operand>| {
-            *acc = Some(match acc.take() {
-                None => o,
-                Some(prev) => {
-                    b.into_temp(RValue::Binary(BinOp::Concat, prev, o), Ty::Str, Repr::F64)
-                }
-            });
-        };
+        let mut parts: Vec<Operand> = Vec::new();
         let mut exprs = t.expressions.iter();
         for (i, q) in t.quasis.iter().enumerate() {
             let raw = q.value.cooked.as_ref().map(|c| c.to_string()).unwrap_or_default();
             if !raw.is_empty() || (i == 0 && t.quasis.len() == 1) {
                 let s = self.intern(&raw);
-                push(self, Operand::Const(Const::Str(s)), &mut acc);
+                parts.push(Operand::Const(Const::Str(s)));
             }
             if let Some(e) = exprs.next() {
                 let (rv, ety, er) = self.expr(e)?;
                 let o = self.materialise(rv, ety.clone(), er);
-                let o = self.to_string_op(o, &ety, er, e.span())?;
-                push(self, o, &mut acc);
+                parts.push(self.to_string_op(o, &ety, er, e.span())?);
             }
         }
-        let out = acc.unwrap_or_else(|| {
-            let s = self.intern("");
-            Operand::Const(Const::Str(s))
-        });
-        Ok((RValue::Use(out), Ty::Str, Repr::F64))
+        Ok(self.join_parts(parts))
+    }
+
+    /// The pieces of a concatenation as one value.
+    ///
+    /// Three or more go over together: folding them pairwise allocates a
+    /// string per operator that nothing but the next operator reads, and each
+    /// one rescans for a UTF-16 length both its operands already carry.
+    fn join_parts(&mut self, mut parts: Vec<Operand>) -> (RValue, Ty, Repr) {
+        match parts.len() {
+            0 => {
+                let s = self.intern("");
+                (RValue::Use(Operand::Const(Const::Str(s))), Ty::Str, Repr::F64)
+            }
+            1 => (RValue::Use(parts.pop().expect("one part")), Ty::Str, Repr::F64),
+            2 => {
+                let r = parts.pop().expect("two parts");
+                let l = parts.pop().expect("two parts");
+                (RValue::Binary(BinOp::Concat, l, r), Ty::Str, Repr::F64)
+            }
+            _ => (RValue::ConcatN(parts), Ty::Str, Repr::F64),
+        }
+    }
+
+    /// The operands of a left-leaning `+` chain that concatenates, in the
+    /// order the source wrote them.
+    ///
+    /// Only a sub-expression that is itself a string concatenation is
+    /// descended into: `1 + 2 + "x"` adds before it concatenates, and the
+    /// checker's type for the inner node is what says so.
+    fn concat_parts(&mut self, e: &'a Expression<'a>, out: &mut Vec<Operand>) -> R<()> {
+        if let Expression::BinaryExpression(b) = e {
+            if b.operator == BinaryOperator::Addition
+                && self.node_ty(node_id_of_binary(b)) == Ty::Str
+            {
+                self.concat_parts(&b.left, out)?;
+                self.concat_parts(&b.right, out)?;
+                return Ok(());
+            }
+        }
+        let (rv, ty, r) = self.expr(e)?;
+        let o = self.materialise(rv, ty.clone(), r);
+        out.push(self.to_string_op(o, &ty, r, e.span())?);
+        Ok(())
     }
 
     /// The string form of a value.
