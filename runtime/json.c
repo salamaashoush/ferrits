@@ -34,6 +34,11 @@ typedef struct {
   int32_t pending;
   // Whether the buffer is the one the loop keeps rather than this call's own.
   int32_t shared;
+  // Whether every string that has gone in was ASCII. Everything this file
+  // writes itself is, and a string's bytes are the only way anything else
+  // gets in, so the answer decides whether the document's UTF-16 length is
+  // its byte length or has to be scanned for.
+  int32_t ascii;
   // What a separator can cost at this depth, kept rather than computed. Every
   // call reserves room for one, and working it out was a multiply on a path
   // that is otherwise two loads and a compare.
@@ -119,6 +124,7 @@ void *ts_json_begin(double space, TsString *text) {
   Json *j = calloc(1, sizeof *j);
   if (!j) trap("out of memory building JSON");
   j->fresh = 1;
+  j->ascii = 1;
   if (!shared_busy) {
     shared_busy = 1;
     j->shared = 1;
@@ -173,6 +179,46 @@ static inline int needs_escape_byte(unsigned char c) {
   return c < 0x20 || c == '"' || c == '\\';
 }
 
+// A short copy, without a call.
+//
+// A property name is four to eight bytes and most values are not much more,
+// and `memcpy` of a length the compiler cannot see is a call into the C
+// library that costs more than the bytes it moves: it was a fifth of this
+// benchmark. Two overlapping loads and stores cover everything up to sixteen,
+// which is what the fast path here copies.
+//
+// The overlap is what makes it branchless for the common width. The caller has
+// already reserved `n` bytes, so writing the last eight from `o + n - 8` stays
+// inside them.
+static inline char *copy_small(char *o, const char *p, size_t n) {
+  if (n >= 8) {
+    if (n > 16) {
+      memcpy(o, p, n);
+      return o + n;
+    }
+    uint64_t a, b;
+    memcpy(&a, p, 8);
+    memcpy(&b, p + n - 8, 8);
+    memcpy(o, &a, 8);
+    memcpy(o + n - 8, &b, 8);
+    return o + n;
+  }
+  if (n >= 4) {
+    uint32_t a, b;
+    memcpy(&a, p, 4);
+    memcpy(&b, p + n - 4, 4);
+    memcpy(o, &a, 4);
+    memcpy(o + n - 4, &b, 4);
+    return o + n;
+  }
+  if (n >= 1) {
+    o[0] = p[0];
+    o[n >> 1] = p[n >> 1];
+    o[n - 1] = p[n - 1];
+  }
+  return o + n;
+}
+
 // The bytes that have to be escaped, which is the path a string with any in it
 // takes and no other. It is out of line and unhurried on purpose: a document
 // where this runs often is a document of escapes.
@@ -219,8 +265,7 @@ static void write_bytes(Json *j, const char *p, size_t n) {
   }
   size_t plain = i;
   while (plain < n && !needs_escape_byte((unsigned char)p[plain])) plain++;
-  memcpy(o, p + i, plain - i);
-  o += plain - i;
+  o = copy_small(o, p + i, plain - i);
   j->len = (size_t)(o - j->buf);
   if (plain == n) {
     o = reserve(j, 1);
@@ -241,6 +286,7 @@ void ts_json_str(void *w, TsString *s) {
     j->len = (size_t)(o - j->buf);
     return;
   }
+  j->ascii &= s->u16len == s->len;
   write_bytes(j, ts_str_flatten(s), (size_t)s->len);
 }
 
@@ -296,8 +342,8 @@ void ts_json_key(void *w, TsString *k) {
   char *o = reserve(j, sep_room(j) + n + 2);
   o = sep_at(j, o);
   if (n) {
-    memcpy(o, ts_str_flatten(k), n);
-    o += n;
+    o = copy_small(o, ts_str_flatten(k), n);
+    j->ascii &= k->u16len == k->len;
   }
   *o++ = ':';
   if (j->indent_n) *o++ = ' ';
@@ -315,8 +361,8 @@ static inline char *key_at(Json *j, char *o, TsString *k) {
   o = sep_at(j, o);
   size_t n = k ? (size_t)k->len : 0;
   if (n) {
-    memcpy(o, ts_str_flatten(k), n);
-    o += n;
+    o = copy_small(o, ts_str_flatten(k), n);
+    j->ascii &= k->u16len == k->len;
   }
   *o++ = ':';
   if (j->indent_n) *o++ = ' ';
@@ -353,6 +399,7 @@ void ts_json_field_bool(void *w, TsString *k, int32_t v) {
 void ts_json_field_str(void *w, TsString *k, TsString *v) {
   Json *j = w;
   size_t n = v ? (size_t)v->len : 0;
+  if (v) j->ascii &= v->u16len == v->len;
   char *o = reserve(j, sep_room(j) + (size_t)(k ? k->len : 0) + n + 4);
   o = key_at(j, o, k);
   *o++ = '"';
@@ -369,8 +416,7 @@ void ts_json_field_str(void *w, TsString *k, TsString *v) {
     }
     size_t plain = i;
     while (plain < n && !needs_escape_byte((unsigned char)p[plain])) plain++;
-    memcpy(o, p + i, plain - i);
-    o += plain - i;
+    o = copy_small(o, p + i, plain - i);
     j->len = (size_t)(o - j->buf);
     if (plain != n) {
       write_escaped_slow(j, p, n, plain);
@@ -450,21 +496,69 @@ void ts_json_arr_i64(void *w, TsArray *a) {
   close_at(j, ']');
 }
 
+// A whole array of strings in one call, the way the numeric ones already go.
+//
+// This dispatched into `ts_json_str` per element, so every tag in every row
+// paid its own reservation, its own separator decision and its own store of
+// the length. On the benchmark document that array was a quarter of the run.
 void ts_json_arr_str(void *w, TsArray *a) {
   Json *j = w;
   int64_t n = a ? a->len : 0;
-  char *o = reserve(j, sep_room(j) + 2);
-  o = sep_at(j, o);
-  *o++ = '[';
-  j->len = (size_t)(o - j->buf);
-  j->depth++;
-  depth_moved(j);
-  j->fresh = 1;
+  size_t bytes = 0;
   for (int64_t i = 0; i < n; i++) {
     TsString *s;
     memcpy(&s, a->data + i * 8, sizeof s);
-    ts_json_str(j, s);
+    if (s) bytes += (size_t)s->len;
   }
+  // What one element can owe: its separator at the depth inside this array,
+  // its two quotes and its comma.
+  size_t per = (size_t)j->indent_n * (size_t)(j->depth + 1) + 4;
+  char *o = reserve(j, sep_room(j) + 2 + (size_t)n * per + bytes);
+  o = sep_at(j, o);
+  *o++ = '[';
+  j->depth++;
+  depth_moved(j);
+  for (int64_t i = 0; i < n; i++) {
+    TsString *s;
+    memcpy(&s, a->data + i * 8, sizeof s);
+    if (i) *o++ = ',';
+    if (j->indent_n) {
+      *o++ = '\n';
+      for (int32_t d = 0; d < j->depth; d++) {
+        memcpy(o, j->indent, (size_t)j->indent_n);
+        o += j->indent_n;
+      }
+    }
+    *o++ = '"';
+    size_t m = s ? (size_t)s->len : 0;
+    if (m) {
+      j->ascii &= s->u16len == s->len;
+      const char *p = ts_str_flatten(s);
+      size_t k = 0;
+      while (k + 8 <= m) {
+        uint64_t word;
+        memcpy(&word, p + k, 8);
+        if (needs_escape_word(word)) break;
+        memcpy(o, p + k, 8);
+        o += 8;
+        k += 8;
+      }
+      size_t plain = k;
+      while (plain < m && !needs_escape_byte((unsigned char)p[plain])) plain++;
+      o = copy_small(o, p + k, plain - k);
+      if (plain != m) {
+        // The slow writer reserves for itself and closes the quote, so the
+        // cursor and what is left to reserve both have to be taken again.
+        j->len = (size_t)(o - j->buf);
+        write_escaped_slow(j, p, m, plain);
+        o = reserve(j, (size_t)(n - i) * per + bytes + 1);
+        continue;
+      }
+    }
+    *o++ = '"';
+  }
+  j->len = (size_t)(o - j->buf);
+  j->fresh = n == 0;
   close_at(j, ']');
 }
 
@@ -526,7 +620,11 @@ TsString *ts_json_end(void *w) {
   char *b = tsi_bump_k(j->len + 1, TS_K_STR_DATA);
   memcpy(b, j->buf, j->len);
   b[j->len] = '\0';
-  TsString *out = tsi_str_alloc(b, (int64_t)j->len);
+  // A document of ASCII has a UTF-16 length equal to its byte length, and
+  // `tsi_str_alloc` would prove that by reading all twenty-seven kilobytes of
+  // it again. Only a string that went in carrying non-ASCII can make it false.
+  TsString *out = j->ascii ? tsi_str_known(b, (int64_t)j->len, (int64_t)j->len)
+                           : tsi_str_alloc(b, (int64_t)j->len);
   if (j->shared) shared_busy = 0;
   else free(j->buf);
   free(j);
