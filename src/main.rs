@@ -591,10 +591,10 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 15] = [
+const RUNTIME_UNITS: [&str; 16] = [
     "core.c", "text.c", "encoding.c", "collections.c", "bytes.c", "except.c",
     "poll.c", "pool.c", "sys.c", "fs.c", "net.c", "stream.c", "http.c",
-    "url.c", "async.c",
+    "url.c", "json.c", "async.c",
 ];
 
 /// The vendored ones, which are somebody else's code and are compiled without

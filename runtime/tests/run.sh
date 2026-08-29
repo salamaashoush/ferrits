@@ -10,7 +10,7 @@ CC=${TSLLVM_CLANG:-clang}
 UNITS=(runtime/core.c runtime/text.c runtime/encoding.c runtime/collections.c
        runtime/bytes.c runtime/except.c runtime/poll.c runtime/pool.c
        runtime/sys.c runtime/fs.c runtime/net.c runtime/stream.c
-       runtime/http.c runtime/url.c runtime/async.c)
+       runtime/http.c runtime/url.c runtime/json.c runtime/async.c)
 # Somebody else's code, compiled without this project's warnings, exactly as
 # `src/main.rs` compiles it. Turning `-Werror` on a vendored parser reports
 # things nobody here can act on, and it did: every test above failed to build
