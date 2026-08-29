@@ -1471,8 +1471,45 @@ a query walked into on its first line.
 was handed, so the call lowers to a flat sequence of appends: the field names
 are constants, the order is the layout's, and there is no document built first
 and no dispatch per value. `runtime/json.c` owns the punctuation and nothing
-else, which is what the type information buys and what this file's own note
-predicted it would.
+else.
+
+**That architecture was right and the first implementation of it was eight
+times slower than node**, which is worth writing down because the note above it
+claimed the opposite and nothing had been measured. 307 milliseconds against
+node's 37 on two hundred rows of six fields, written two thousand times.
+`benchmarks/micro/json.ts` is that document and it is in the repository now, so
+the next claim has something to be wrong against.
+
+Four things, each found by measuring rather than by reading:
+
+- **The digits of a double were `snprintf` and `strtod` at rising precision
+  until the answer read back.** About 1050 nanoseconds a number, and not a
+  JSON problem at all: it is `String(n)`, every concatenation and every log
+  line. Three ways were measured against each other over the same half million
+  values, agreeing with each other and with the old loop on every one:
+  `snprintf` at 1052 nanoseconds, Ryū at 18, Dragonbox at 7. `runtime/dtoa.cpp`
+  is thirty lines over Dragonbox. An integer small enough to be exact skips
+  even that, because its own digits are the answer.
+- **Every property name was escaped at run time**, though a layout's names are
+  constants. They are quoted and escaped at compile time now.
+- **Every byte written reloaded the buffer, the length and the capacity**
+  through a pointer the compiler could not keep in a register. Each entry point
+  reserves once for its own worst case and writes through a local cursor.
+- **A name and its value were two calls** where the compiler knows both at
+  once, and an array of scalars was a call per element. Both go over together
+  now, which is the one thing the runtime cannot work out for itself.
+
+What that came to, medians on this machine at a load average under three:
+
+```
+                              before   after    node    bun
+JSON.stringify, 27 KB doc      307 ms   39 ms   37 ms  39 ms
+String(n) in a concat loop     200 ms   24 ms   10 ms  12 ms
+```
+
+The second row is still two and a half times node and the reason is not the
+digits: it is the string a concatenation allocates and the rope it builds,
+which is a different problem in a different file.
 
 **Key order is observable and the layout does not hold it.** Two literals
 spelling the same fields in different orders share one set of offsets, which is
@@ -1495,6 +1532,15 @@ empty object. Each of those is what the standard says and none of them is what
 a program meant, so each is a compile error rather than a quiet answer. So is a
 layout that contains itself, because the walk is emitted where the call is and
 has nowhere to stop.
+
+**A named function answers what its body answers.** A lambda has had this
+since it was written and a named function was `void` whatever it returned, so
+`function row(n: number) { return { n, sq: n * n }; }` could not be used at
+all. What that made awkward is the thing this compiler is best at: an object
+with no interface declared for it and none needed, which is what every
+`JSON.stringify` of a helper's result wants. The first `return` decides, which
+is the rule a lambda already follows, and the pass runs twice so one
+unannotated function calling another settles.
 
 **Two bugs, and neither was in what was being built.** A class with field
 initialisers and no `constructor` never ran them: the body was emitted and

@@ -92,10 +92,21 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       walks as its pairs. It is not the fastest of the three, which
       `runtime/vendor/NOTICE` measures and says why it is here anyway
 - [x] AE. `JSON.stringify`, as a walk the compiler emits over the layout it
-      was handed: the field names are constants, the order is the one the
-      literal was written in, and nothing at run time asks a value what it is.
-      A type the walk cannot write is a compile error naming it rather than the
-      `{}` the standard would answer for a `Map`
+      was handed: the field names are constants and quoted at compile time, a
+      name and its value go over in one call, and nothing at run time asks a
+      value what it is. 39 ms on a 27 KB document against node's 37 and bun's
+      39, from 307 before it was measured. A type the walk cannot write is a
+      compile error naming it rather than the `{}` the standard would answer
+      for a `Map`
+- [x] AF. The shortest digits of a double, over Dragonbox rather than
+      `snprintf` at rising precision until the answer read back: 7 nanoseconds
+      against 1052, measured beside Ryū's 18 and agreeing with both on 2.6
+      million values. That is `String(n)`, every concatenation and every log
+      line, not only JSON
+- [x] AG. A named function answers what its body answers. It was `void`
+      whatever it returned, so a helper making an object had to declare an
+      interface for it; the first `return` decides now, which is the rule a
+      lambda already followed
 - [x] AA. A request body, buffered. `req.text()` and `req.bytes()` answer it and
       `new Response(bytes)` sends one; a body that arrived with its headers is
       borrowed where it lies and one that did not is collected across as many
