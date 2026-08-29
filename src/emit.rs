@@ -846,7 +846,12 @@ impl<'a> Emitter<'a> {
         }
         match elem.inner() {
             Ty::Str => self.rt_eops("@ts_elem_str"),
-            Ty::Array(_) => self.rt_eops("@ts_elem_array"),
+            // A typed array is a `TsArray` whose own element operations are
+            // null, so the pair that releases one is the array pair. Without
+            // this arm a `Uint8Array[]` had null element operations and
+            // released nothing it held, which is what `counting_ops` has always
+            // said and this did not.
+            Ty::Array(_) | Ty::TypedArray(_) => self.rt_eops("@ts_elem_array"),
             Ty::Iter(_) => self.rt_eops("@ts_elem_iter"),
             Ty::Gen(_) => self.rt_eops("@ts_elem_gen"),
             Ty::AsyncGen(_) => self.rt_eops("@ts_elem_agen"),
@@ -856,7 +861,16 @@ impl<'a> Emitter<'a> {
             Ty::Socket | Ty::Listener => self.rt_eops("@ts_elem_watch"),
             Ty::ReadableStream(_) => self.rt_eops("@ts_elem_stream"),
             Ty::StreamReader(_) => self.rt_eops("@ts_elem_reader"),
-            Ty::StreamController(_) => self.rt_eops("@ts_elem_stream"),
+            Ty::StreamController(_) | Ty::TransformController(_) => {
+                self.rt_eops("@ts_elem_stream")
+            }
+            Ty::WritableStream(_) | Ty::WritableController => {
+                self.rt_eops("@ts_elem_writable")
+            }
+            Ty::StreamWriter(_) => self.rt_eops("@ts_elem_writer"),
+            Ty::TransformStream(..) | Ty::TextDecoderStream | Ty::TextEncoderStream => {
+                self.rt_eops("@ts_elem_transform")
+            }
             Ty::Server => self.rt_eops("@ts_elem_http"),
             Ty::Request | Ty::Response => self.rt_eops("@ts_elem_msg"),
             Ty::Headers => self.rt_eops("@ts_elem_headers"),
@@ -1233,13 +1247,13 @@ impl<'a> Emitter<'a> {
                 self.line(format!("store {ll} {v}, ptr {cell}"));
             }
             Place::Field { base, index, owner } => {
-                let obj = self.load_local(b, *base);
+                let obj = self.load_base(b, *base);
                 let p = self.field_ptr(&obj, *index, owner);
                 let tag = self.field_tbaa(owner, *index);
                 self.line(format!("store {ll} {v}, ptr {p}{tag}"));
             }
             Place::Index { base, index } => {
-                let arr = self.load_local(b, *base);
+                let arr = self.load_base(b, *base);
                 let (idx, ill) = self.operand(b, index);
                 let idx = self.to_i64(&idx, &ill);
                 let sll = self.elem_store_ll(b, *base);
@@ -1256,6 +1270,25 @@ impl<'a> Emitter<'a> {
             }
             Place::Global(g) => self.line(format!("store {ll} {v}, ptr @{g}")),
         }
+    }
+
+    /// The object a field read or an element read hangs off.
+    ///
+    /// A boxed local holds the cell rather than the value, and `Place::Local`
+    /// on one of those is the cell by design: that is what the release pass
+    /// counts and what a closure shares. A base is never the cell, so this is
+    /// the one read that goes through it. Without it, indexing a captured
+    /// array read the cell pointer as a `TsArray` and the program died on the
+    /// payload pointer it found there; `.length` was fine, because a variable
+    /// read already goes through `Place::Cell`.
+    fn load_base(&mut self, b: &Body, l: LocalId) -> String {
+        let v = self.load_local(b, l);
+        if !b.locals[l as usize].boxed {
+            return v;
+        }
+        let t = self.t();
+        self.line(format!("{t} = load ptr, ptr {v}"));
+        t
     }
 
     fn load_local(&mut self, b: &Body, l: LocalId) -> String {
@@ -1612,7 +1645,7 @@ impl<'a> Emitter<'a> {
                 (t, ll.into())
             }
             Place::Field { base, index, owner } => {
-                let obj = self.load_local(b, *base);
+                let obj = self.load_base(b, *base);
                 let ll = self.field_ll(owner, *index);
                 let fp = self.field_ptr(&obj, *index, owner);
                 let tag = self.field_tbaa(owner, *index);
@@ -1621,7 +1654,7 @@ impl<'a> Emitter<'a> {
                 (t, ll)
             }
             Place::Index { base, index } => {
-                let arr = self.load_local(b, *base);
+                let arr = self.load_base(b, *base);
                 let (idx, ill) = self.operand(b, index);
                 let idx = self.to_i64(&idx, &ill);
                 let ll = self.elem_ll(b, *base);
@@ -1803,7 +1836,21 @@ impl<'a> Emitter<'a> {
                     (BinOp::Ne, true) => "fcmp une",
                     _ => unreachable!("not a comparison"),
                 };
-                let opnd_ll = if f { "double" } else if ptr { "ptr" } else { "i64" };
+                // Two booleans compare as booleans. Without this arm the
+                // operands were named `i64` while both were `i1`, so
+                // `b === false` did not assemble at all; nothing had written
+                // one, because every other comparison here is between numbers,
+                // strings or pointers.
+                let bl = all == "i1" && cll == "i1";
+                let opnd_ll = if f {
+                    "double"
+                } else if ptr {
+                    "ptr"
+                } else if bl {
+                    "i1"
+                } else {
+                    "i64"
+                };
                 self.line(format!("{t} = {pred} {opnd_ll} {a}, {c}"));
                 return (t, "i1".into());
             }

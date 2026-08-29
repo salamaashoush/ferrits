@@ -1664,6 +1664,27 @@ impl<'a> Infer<'a> {
                     "Request" => return Ty::Request,
                     "Response" => return Ty::Response,
                     "ReadableStream" => return Ty::ReadableStream(Box::new(arg(self, 0))),
+                    "ReadableStreamDefaultReader" => {
+                        return Ty::StreamReader(Box::new(arg(self, 0)))
+                    }
+                    "ReadableStreamDefaultController" => {
+                        return Ty::StreamController(Box::new(arg(self, 0)))
+                    }
+                    "WritableStream" => return Ty::WritableStream(Box::new(arg(self, 0))),
+                    "WritableStreamDefaultWriter" => {
+                        return Ty::StreamWriter(Box::new(arg(self, 0)))
+                    }
+                    "WritableStreamDefaultController" => return Ty::WritableController,
+                    "TransformStream" => {
+                        let i = arg(self, 0);
+                        let o = arg(self, 1);
+                        return Ty::TransformStream(Box::new(i), Box::new(o));
+                    }
+                    "TransformStreamDefaultController" => {
+                        return Ty::TransformController(Box::new(arg(self, 0)))
+                    }
+                    "TextDecoderStream" => return Ty::TextDecoderStream,
+                    "TextEncoderStream" => return Ty::TextEncoderStream,
                     "Headers" => return Ty::Headers,
                     "TextDecoder" => return Ty::TextDecoder,
                     "TextEncoder" => return Ty::TextEncoder,
@@ -4408,81 +4429,223 @@ impl<'a> Infer<'a> {
         self.narrowed = saved;
     }
 
+    /// A literal of callbacks at a call site, checked against the names the
+    /// standard gives it.
+    ///
+    /// The object has to be written out here rather than passed in, which is
+    /// what lets the names be read now: a field this does not have is an error
+    /// naming it, where a runtime lookup would have been a default nobody
+    /// asked for. It is one function because a source, a sink and a
+    /// transformer are the same shape with different names in them.
+    ///
+    /// Each callback answers nothing rather than `Awaitable<Void>`, which is
+    /// the type `serve`'s handler uses and which works there because both its
+    /// arms answer a pointer. `void` and `Promise<void>` do not agree about
+    /// even that, so a callback written one way and called the other reads a
+    /// return register nobody wrote; an `async` one is refused below rather
+    /// than called and hoped about.
+    fn callback_literal(
+        &mut self,
+        e: &'a Expression<'a>,
+        what: &str,
+        example: &str,
+        fields: &[(&str, Ty)],
+        unbuilt: &[(&str, &str)],
+    ) {
+        let Expression::ObjectExpression(o) = e else {
+            self.err(
+                e.span(),
+                format!("the {what} has to be written out at the call here, as `{example}`"),
+            );
+            return;
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                self.err(e.span(), format!("spreading into a {what} is not supported"));
+                continue;
+            };
+            let Some(name) = p.key.static_name() else {
+                self.err(e.span(), format!("a computed key in a {what} is not supported"));
+                continue;
+            };
+            if let Some((_, why)) = unbuilt.iter().find(|(k, _)| *k == name.as_ref()) {
+                self.err(p.value.span(), (*why).to_string());
+                continue;
+            }
+            let Some((_, want)) = fields.iter().find(|(k, _)| *k == name.as_ref()) else {
+                self.err(
+                    p.value.span(),
+                    format!("`{name}` is not a field of a {what}"),
+                );
+                continue;
+            };
+            let is_async = match &p.value {
+                Expression::ArrowFunctionExpression(a) => a.r#async,
+                Expression::FunctionExpression(f) => f.r#async,
+                _ => false,
+            };
+            if is_async {
+                self.err(
+                    p.value.span(),
+                    format!("an `async {name}` is not built yet: a callback that may or may not answer a promise has no one calling convention, so this one answers nothing"),
+                );
+                continue;
+            }
+            let got = self.tc_expr(&p.value, Some(want));
+            self.check(p.value.span(), &got, want);
+        }
+    }
+
+    /// A function of no arguments answering nothing, which is what `cancel`,
+    /// `close` and `abort` all are here.
+    fn takes_nothing(&self) -> Ty {
+        Ty::Fn(Box::new(crate::ty::FnTy { params: Vec::new(), ret: Ty::Void }))
+    }
+
+    fn takes(&self, params: Vec<Ty>) -> Ty {
+        Ty::Fn(Box::new(crate::ty::FnTy { params, ret: Ty::Void }))
+    }
+
+    /// What a stream carries, off the type argument where one is written.
+    ///
+    /// Bytes by default, because that is what a body is. A chunk has to be a
+    /// counted pointer, since it travels through a promise and the promise is
+    /// given the pair that releases it, so a stream of numbers is refused by
+    /// name rather than answered wrongly.
+    fn chunk_arg(&mut self, n: &'a NewExpression<'a>, at: usize, what: &str) -> Ty {
+        let Some(a) = &n.type_arguments else {
+            return Ty::TypedArray(crate::ty::Prim::U8);
+        };
+        let Some(p) = a.params.get(at) else {
+            return Ty::TypedArray(crate::ty::Prim::U8);
+        };
+        let t = self.resolve(p);
+        match t {
+            Ty::Str | Ty::TypedArray(_) => t,
+            other => {
+                self.err(
+                    n.span,
+                    format!("a `{what}` carries `Uint8Array` or `string` chunks here; this one says {other}"),
+                );
+                Ty::TypedArray(crate::ty::Prim::U8)
+            }
+        }
+    }
+
     /// The underlying source of `new ReadableStream`, checked at the call.
     ///
     /// Three functions, each with the signature the standard gives it, and
     /// nothing else: `type: "bytes"` is the BYOB reader, which waits on the
-    /// aliasing decision, and a strategy is a shape nothing here reads yet.
-    /// Both say so by name rather than being taken and ignored.
+    /// aliasing decision, and it says so by name rather than being taken and
+    /// ignored.
     fn stream_source(&mut self, e: &'a Expression<'a>, ctl: &Ty) {
+        let takes_ctl = self.takes(vec![ctl.clone()]);
+        let none = self.takes_nothing();
+        self.callback_literal(
+            e,
+            "`ReadableStream` source",
+            "{ pull(c) { ... } }",
+            &[
+                ("start", takes_ctl.clone()),
+                ("pull", takes_ctl),
+                ("cancel", none),
+            ],
+            &[(
+                "type",
+                "`type: \"bytes\"` is the BYOB reader, which is not built yet",
+            )],
+        );
+    }
+
+    /// The underlying sink of `new WritableStream`. `write` is handed the chunk
+    /// and the controller, which is the writable under a second type.
+    fn stream_sink(&mut self, e: &'a Expression<'a>, chunk: &Ty, ctl: &Ty) {
+        let takes_ctl = self.takes(vec![ctl.clone()]);
+        let takes_chunk = self.takes(vec![chunk.clone(), ctl.clone()]);
+        let none = self.takes_nothing();
+        self.callback_literal(
+            e,
+            "`WritableStream` sink",
+            "{ write(chunk) { ... } }",
+            &[
+                ("start", takes_ctl),
+                ("write", takes_chunk),
+                ("close", none.clone()),
+                ("abort", none),
+            ],
+            &[(
+                "type",
+                "a `WritableStream` has no `type`; the standard reserves the field and defines no value for it",
+            )],
+        );
+    }
+
+    /// The transformer of `new TransformStream`. `transform` is handed a chunk
+    /// and the controller it enqueues the result through.
+    fn stream_transformer(&mut self, e: &'a Expression<'a>, chunk: &Ty, ctl: &Ty) {
+        let takes_ctl = self.takes(vec![ctl.clone()]);
+        let takes_chunk = self.takes(vec![chunk.clone(), ctl.clone()]);
+        self.callback_literal(
+            e,
+            "transformer",
+            "{ transform(chunk, c) { ... } }",
+            &[
+                ("start", takes_ctl.clone()),
+                ("transform", takes_chunk),
+                ("flush", takes_ctl),
+            ],
+            &[
+                (
+                    "readableType",
+                    "`readableType` is reserved by the standard and defines no value",
+                ),
+                (
+                    "writableType",
+                    "`writableType` is reserved by the standard and defines no value",
+                ),
+                (
+                    "cancel",
+                    "a transformer's `cancel` is not built yet; the readable half's own is what a consumer reaches",
+                ),
+            ],
+        );
+    }
+
+    /// `{ highWaterMark }`, which is the half of a queuing strategy that means
+    /// anything here. A `size` function would let a program count a chunk as
+    /// something other than one, and nothing reads that yet, so it is refused
+    /// by name rather than accepted and ignored.
+    fn queuing_strategy(&mut self, e: &'a Expression<'a>) {
         let Expression::ObjectExpression(o) = e else {
             self.err(
                 e.span(),
-                "the source has to be written out at the call here, as `{ pull(c) { ... } }`",
+                "the strategy has to be written out at the call here, as `{ highWaterMark: 4 }`",
             );
             return;
         };
-        // Answering nothing rather than `Awaitable<Void>`, which is the type
-        // `serve`'s handler uses and which works there because both its arms
-        // answer a pointer. `void` and `Promise<void>` do not agree about even
-        // that, so a source written one way and called the other reads a
-        // return register nobody wrote; an `async` one is refused below rather
-        // than called and hoped about.
-        let takes_ctl = Ty::Fn(Box::new(crate::ty::FnTy {
-            params: vec![ctl.clone()],
-            ret: Ty::Void,
-        }));
-        let takes_none = Ty::Fn(Box::new(crate::ty::FnTy {
-            params: Vec::new(),
-            ret: Ty::Void,
-        }));
         for p in &o.properties {
             let ObjectPropertyKind::ObjectProperty(p) = p else {
-                self.err(e.span(), "spreading into a stream source is not supported");
+                self.err(e.span(), "spreading into a strategy is not supported");
                 continue;
             };
             let Some(name) = p.key.static_name() else {
-                self.err(e.span(), "a computed key in a stream source is not supported");
+                self.err(e.span(), "a computed key in a strategy is not supported");
                 continue;
             };
-            let want = match name.as_ref() {
-                "start" | "pull" => &takes_ctl,
-                "cancel" => &takes_none,
-                "type" => {
-                    self.err(
-                        p.value.span(),
-                        "`type: \"bytes\"` is the BYOB reader, which is not built yet",
-                    );
-                    continue;
+            match name.as_ref() {
+                "highWaterMark" => {
+                    let got = self.tc_expr(&p.value, Some(&Ty::Num));
+                    self.check(p.value.span(), &got, &Ty::Num);
                 }
-                other => {
-                    self.err(
-                        p.value.span(),
-                        format!("`{other}` is not a field of a `ReadableStream` source"),
-                    );
-                    continue;
-                }
-            };
-            if let Expression::ArrowFunctionExpression(a) = &p.value {
-                if a.r#async {
-                    self.err(
-                        p.value.span(),
-                        format!("an `async {name}` is not built yet: a source that may or may not answer a promise has no one calling convention, so this one answers nothing"),
-                    );
-                    continue;
-                }
+                "size" => self.err(
+                    p.value.span(),
+                    "a `size` of a strategy is not built yet: a chunk counts as one, which is the default strategy the standard gives",
+                ),
+                other => self.err(
+                    p.value.span(),
+                    format!("`{other}` is not a field of a queuing strategy"),
+                ),
             }
-            if let Expression::FunctionExpression(f) = &p.value {
-                if f.r#async {
-                    self.err(
-                        p.value.span(),
-                        format!("an `async {name}` is not built yet: a source that may or may not answer a promise has no one calling convention, so this one answers nothing"),
-                    );
-                    continue;
-                }
-            }
-            let got = self.tc_expr(&p.value, Some(want));
-            self.check(p.value.span(), &got, want);
         }
     }
 
@@ -4885,7 +5048,7 @@ impl<'a> Infer<'a> {
         // stream of anything else would have to infer its element from the
         // source, which is a different question and not one anything asks yet.
         if cname == "ReadableStream" {
-            let elem = Ty::TypedArray(crate::ty::Prim::U8);
+            let elem = self.chunk_arg(n, 0, "ReadableStream");
             let ctl = Ty::StreamController(Box::new(elem.clone()));
             match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => self.stream_source(e, &ctl),
@@ -4894,10 +5057,114 @@ impl<'a> Infer<'a> {
                     "`new ReadableStream` needs a source here, as `{ pull(c) { ... } }`",
                 ),
             }
-            if n.arguments.len() > 1 {
-                self.err(n.span, "`new ReadableStream` takes a source and a strategy, and the strategy is not built yet");
+            if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                self.queuing_strategy(e);
+            }
+            if n.arguments.len() > 2 {
+                self.err(n.span, "`new ReadableStream` takes a source and a strategy, and nothing after them");
             }
             return Ty::ReadableStream(Box::new(elem));
+        }
+        // The writable half, and the same shape: a literal of callbacks read at
+        // the call, and a strategy whose high-water mark is what `desiredSize`
+        // answers.
+        if cname == "WritableStream" {
+            let elem = self.chunk_arg(n, 0, "WritableStream");
+            let ctl = Ty::WritableController;
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => self.stream_sink(e, &elem, &ctl),
+                None => self.err(
+                    n.span,
+                    "`new WritableStream` needs a sink here, as `{ write(chunk) { ... } }`",
+                ),
+            }
+            if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                self.queuing_strategy(e);
+            }
+            if n.arguments.len() > 2 {
+                self.err(n.span, "`new WritableStream` takes a sink and a strategy, and nothing after them");
+            }
+            return Ty::WritableStream(Box::new(elem));
+        }
+        // Bytes in and bytes out, for the same reason a `ReadableStream` is
+        // bytes: a transform of anything else would have to infer both halves
+        // from the transformer, which is a different question and not one
+        // anything asks yet. The encoding streams are where a transform whose
+        // halves differ comes from, and each of those is its own name.
+        if cname == "TransformStream" {
+            let takes = self.chunk_arg(n, 0, "TransformStream");
+            let gives = self.chunk_arg(n, 1, "TransformStream");
+            let ctl = Ty::TransformController(Box::new(gives.clone()));
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => self.stream_transformer(e, &takes, &ctl),
+                None => self.err(
+                    n.span,
+                    "`new TransformStream` needs a transformer here, as `{ transform(chunk, c) { ... } }`",
+                ),
+            }
+            for i in 1..3 {
+                if let Some(e) = n.arguments.get(i).and_then(|a| a.as_expression()) {
+                    self.queuing_strategy(e);
+                }
+            }
+            if n.arguments.len() > 3 {
+                self.err(n.span, "`new TransformStream` takes a transformer and two strategies, and nothing after them");
+            }
+            return Ty::TransformStream(Box::new(takes), Box::new(gives));
+        }
+        // The decoder already in `runtime/encoding.c` with the chunked path
+        // turned on, so the label and the two flags are checked exactly as
+        // `new TextDecoder`'s are.
+        // `new ReadableStreamDefaultReader(stream)` and its writable twin,
+        // which the standard has beside `getReader` and `getWriter` and which
+        // are the same call: taking one locks the stream either way.
+        if cname == "ReadableStreamDefaultReader" || cname == "WritableStreamDefaultWriter" {
+            let readable = cname == "ReadableStreamDefaultReader";
+            let what = if readable { "ReadableStream" } else { "WritableStream" };
+            let mut elem = Ty::TypedArray(crate::ty::Prim::U8);
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, None);
+                    let ok = match (readable, got.inner()) {
+                        (true, Ty::ReadableStream(t)) | (false, Ty::WritableStream(t)) => {
+                            elem = (**t).clone();
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        self.err(e.span(), format!("`new {cname}` takes a `{what}`; this is a {got}"));
+                    }
+                }
+                None => self.err(n.span, format!("`new {cname}` needs a `{what}` to lock")),
+            }
+            if n.arguments.len() > 1 {
+                self.err(n.span, format!("`new {cname}` takes a stream and nothing else"));
+            }
+            return if readable {
+                Ty::StreamReader(Box::new(elem))
+            } else {
+                Ty::StreamWriter(Box::new(elem))
+            };
+        }
+        if cname == "TextDecoderStream" {
+            if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
+                let got = self.tc_expr(e, Some(&Ty::Str));
+                self.check(e.span(), &got, &Ty::Str);
+            }
+            if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                self.check_flag_options(e, &["fatal", "ignoreBOM"], "TextDecoderStream");
+            }
+            if n.arguments.len() > 2 {
+                self.err(n.span, "`new TextDecoderStream` takes a label and its options, and nothing after them");
+            }
+            return Ty::TextDecoderStream;
+        }
+        if cname == "TextEncoderStream" {
+            if !n.arguments.is_empty() {
+                self.err(n.span, "`new TextEncoderStream` takes no arguments; it is always UTF-8");
+            }
+            return Ty::TextEncoderStream;
         }
         if cname == "Response" {
             // A string body or a byte one, which are the two forms the
@@ -4997,6 +5264,13 @@ impl<'a> Infer<'a> {
                 }
             }
             return Ty::Array(Box::new(elem));
+        }
+        // The rest of the Streams Standard, named rather than unknown. A
+        // program reaching for one is told what it is waiting on, which is the
+        // difference between a gap and a typo.
+        if let Some(why) = stream_not_built(&cname) {
+            self.err(n.span, why.to_string());
+            return Ty::Num;
         }
         let Some(info) = self.a.classes.get(&cname) else {
             if crate::api::has_surface(&cname) {
@@ -5205,6 +5479,17 @@ impl<'a> Infer<'a> {
                                 Ty::Num
                             }
                         };
+                    }
+                    // `ReadableStream.from(iterable)` takes an iterable of
+                    // anything and answers a stream of it, which is a chunk
+                    // type this compiler would have to be given rather than
+                    // read off a source.
+                    "ReadableStream" if prop == "from" => {
+                        self.err(
+                            m.span,
+                            "`ReadableStream.from` is not built yet; `new ReadableStream({ start(c) { ... } })` is what enqueues a known sequence",
+                        );
+                        return Ty::ReadableStream(Box::new(Ty::TypedArray(crate::ty::Prim::U8)));
                     }
                     "Date" if prop == "now" => return Ty::Num,
                     "Promise" => {
@@ -5567,6 +5852,73 @@ impl<'a> Infer<'a> {
                     let step = Ty::Shape(self.intern_shape(fields));
                     return Ty::Promise(Box::new(step));
                 }
+            }
+
+            if let Ty::ReadableStream(t) = &recv {
+                if prop == "getReader" && !c.arguments.is_empty() {
+                    self.err(
+                        m.span,
+                        "`getReader({ mode: \"byob\" })` is the BYOB reader, which is not built yet: `read(view)` answers a view over the caller's own buffer, and that is the aliasing question `subarray` also waits on",
+                    );
+                    return Ty::StreamReader(t.clone());
+                }
+            }
+
+            // `pipeThrough` is the one member of a stream whose answer depends
+            // on its argument rather than on its receiver, so the table cannot
+            // spell it: `ReadableStream<In>` through a `TransformStream<In,
+            // Out>` is a `ReadableStream<Out>`, and the encoding streams are
+            // transforms whose two halves differ.
+            if let Ty::ReadableStream(t) = &recv {
+                if prop == "pipeThrough" {
+                    let elem = (**t).clone();
+                    let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                        self.err(m.span, "`pipeThrough` needs a transform to pipe through");
+                        return Ty::ReadableStream(Box::new(elem));
+                    };
+                    let got = self.tc_expr(e, None);
+                    let (takes, gives) = match got.inner() {
+                        Ty::TransformStream(..) | Ty::TextDecoderStream | Ty::TextEncoderStream => {
+                            (crate::api::in_of(&got), crate::api::out_of(&got))
+                        }
+                        other => {
+                            self.err(
+                                e.span(),
+                                format!("`pipeThrough` takes a `TransformStream`, a `TextDecoderStream` or a `TextEncoderStream`; this is a {other}"),
+                            );
+                            return Ty::ReadableStream(Box::new(elem));
+                        }
+                    };
+                    if takes != elem {
+                        self.err(
+                            e.span(),
+                            format!("this transform takes a {takes} and the stream carries a {elem}"),
+                        );
+                    }
+                    if c.arguments.len() > 1 {
+                        self.err(m.span, "`pipeThrough` takes a transform and its options, and the options are not built yet");
+                    }
+                    return Ty::ReadableStream(Box::new(gives));
+                }
+            }
+
+            // `decode(bytes, { stream: true })`. The option is read off the
+            // literal at the call site, exactly as the constructor's two are,
+            // so the second argument is an object here rather than the flag it
+            // becomes.
+            if recv == Ty::TextDecoder && prop == "decode" {
+                if let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) {
+                    let want = Ty::TypedArray(crate::ty::Prim::U8);
+                    let got = self.tc_expr(e, Some(&want));
+                    self.check(e.span(), &got, &want);
+                }
+                if let Some(e) = c.arguments.get(1).and_then(|a| a.as_expression()) {
+                    self.check_flag_options(e, &["stream"], "decode");
+                }
+                if c.arguments.len() > 2 {
+                    self.err(m.span, "`decode` takes bytes and its options, and nothing after them");
+                }
+                return Ty::Str;
             }
 
             if let Ty::AsyncGen(t) = &recv {
@@ -8227,6 +8579,33 @@ fn erase_literal_types(a: &mut Analysis) {
 
 /// The string a literal writes for a given property, when it writes one
 /// directly. This is how an object literal says which member of a union it is.
+/// The Streams Standard's remaining constructors, each with what it is waiting
+/// on rather than a shrug.
+///
+/// Declaring the whole surface is what makes a gap countable, and the two
+/// queuing strategies are the case that would otherwise be silently wrong: a
+/// program writing `new CountQueuingStrategy({ highWaterMark: 4 })` and being
+/// told the class is unknown learns nothing about `{ highWaterMark: 4 }` being
+/// the thing to write instead.
+fn stream_not_built(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "ReadableStreamBYOBReader" | "ReadableByteStreamController"
+        | "ReadableStreamBYOBRequest" => {
+            "the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on"
+        }
+        "CountQueuingStrategy" => {
+            "`CountQueuingStrategy` is not built yet; write the strategy out as `{ highWaterMark: n }`, which is what a chunk counting as one already means here"
+        }
+        "ByteLengthQueuingStrategy" => {
+            "`ByteLengthQueuingStrategy` is not built yet: a chunk counts as one here, and counting its bytes instead is the `size` a strategy would carry"
+        }
+        "CompressionStream" | "DecompressionStream" => {
+            "the compression streams are not built yet; they need a deflate implementation this runtime does not have"
+        }
+        _ => return None,
+    })
+}
+
 fn object_literal_str(o: &ObjectExpression<'_>, name: &str) -> Option<String> {
     for prop in &o.properties {
         let ObjectPropertyKind::ObjectProperty(pr) = prop else { continue };

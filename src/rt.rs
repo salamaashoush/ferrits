@@ -341,9 +341,11 @@ pub static RUNTIME: &[Rt] = &[
     // A stream the program produces, and the controller it fills it through.
     // `new_from` and `read` both call back into compiled code, so neither can
     // claim not to unwind: a `pull` that throws passes through them.
-    rt("ts_stream_new_from", "ptr", &["ptr", "ptr", "ptr"], Flag::NONE),
-    rt("ts_controller_enqueue", "void", &["ptr", "ptr"], Flag::NOUNWIND),
-    rt("ts_controller_close", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stream_new_from", "ptr", &["ptr", "ptr", "ptr", "double", "ptr"], Flag::NONE),
+    // Enqueueing into a stream that is closed and closing one twice are both
+    // `TypeError`s the standard names, so neither can claim not to unwind.
+    rt("ts_controller_enqueue", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_controller_close", "void", &["ptr"], Flag::NONE),
     rt("ts_controller_error", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_controller_desired", "double", &["ptr"], Flag::NOUNWIND),
     rt("ts_reader_dup", "void", &["ptr"], Flag::NOUNWIND),
@@ -352,6 +354,54 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_reader_read_done", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_reader_release", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_reader_cancel", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_reader_closed", "ptr", &["ptr"], Flag::NOUNWIND),
+    // `tee`, which is the one member of the readable side that needs no type
+    // of its own: two branches over one source, handed back in an array of two
+    // because a tuple is a layout the compiler lays out and the runtime does
+    // not know. Locking the source is what makes it throw.
+    rt("ts_stream_tee", "ptr", &["ptr"], Flag::NONE),
+    // Both ends of a pipe are locked, so both of these throw for a stream
+    // somebody else is already reading or writing.
+    rt("ts_stream_pipe_to", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_stream_pipe_through", "ptr", &["ptr", "ptr"], Flag::NONE),
+    // The writable side. `new_from` calls a `start` the program wrote and the
+    // two locking helpers refuse a stream a writer already holds, so those are
+    // the three that unwind.
+    rt("ts_writable_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_writable_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_writable_new_from", "ptr", &["ptr", "ptr", "ptr", "ptr", "double", "ptr"], Flag::NONE),
+    rt("ts_writable_locked", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_writable_lock", "void", &["ptr"], Flag::NONE),
+    rt("ts_writable_unlock", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_writable_close", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_writable_abort", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_writable_get_writer", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_wcontroller_error", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    // A write calls the sink, which is code the program wrote, so it unwinds.
+    rt("ts_writer_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_writer_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_writer_write", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_writer_close", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_writer_abort", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_writer_release", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_writer_desired", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_writer_ready", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_writer_closed", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The transform, which is one of each back to back. The two accessors hand
+    // back the halves it holds; the encoding streams are the same object with
+    // a decoder in place of the program's own transformer.
+    rt("ts_transform_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_transform_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_transform_new_from", "ptr", &["ptr", "ptr", "ptr", "double", "ptr", "ptr"], Flag::NONE),
+    rt("ts_transform_readable", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_transform_writable", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_transform_encoding", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_transform_fatal", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_transform_ignore_bom", "i32", &["ptr"], Flag::NOUNWIND),
+    // Only the label can be wrong, and it is wrong in exactly the way
+    // `new TextDecoder` is wrong.
+    rt("ts_decoder_stream_new", "ptr", &["ptr", "i32", "i32"], Flag::NONE),
+    rt("ts_encoder_stream_new", "ptr", &[], Flag::NOUNWIND),
     rt("ts_headers_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_headers_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_headers_get", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),

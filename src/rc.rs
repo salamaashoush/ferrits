@@ -62,6 +62,13 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::ReadableStream(_)
             | Ty::StreamReader(_)
             | Ty::StreamController(_)
+            | Ty::WritableStream(_)
+            | Ty::StreamWriter(_)
+            | Ty::WritableController
+            | Ty::TransformStream(..)
+            | Ty::TransformController(_)
+            | Ty::TextDecoderStream
+            | Ty::TextEncoderStream
             | Ty::Group(_)
             | Ty::Map(..)
             | Ty::Set(_)
@@ -118,8 +125,22 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         // letting go of the lock.
         Ty::StreamReader(_) => Some(("ts_reader_dup", "ts_reader_drop")),
         // One object under two names, so one pair: a controller is the stream
-        // it fills.
-        Ty::StreamController(_) => Some(("ts_stream_dup", "ts_stream_drop")),
+        // it fills, and a transformer's controller is the readable half of the
+        // transform it feeds.
+        Ty::StreamController(_) | Ty::TransformController(_) => {
+            Some(("ts_stream_dup", "ts_stream_drop"))
+        }
+        // The same shape on the writable side: the controller a sink is handed
+        // is the writable it writes into.
+        Ty::WritableStream(_) | Ty::WritableController => {
+            Some(("ts_writable_dup", "ts_writable_drop"))
+        }
+        Ty::StreamWriter(_) => Some(("ts_writer_dup", "ts_writer_drop")),
+        // A `TextDecoderStream` is a transform whose transformer is a decoder,
+        // so all three are one object and one pair.
+        Ty::TransformStream(..) | Ty::TextDecoderStream | Ty::TextEncoderStream => {
+            Some(("ts_transform_dup", "ts_transform_drop"))
+        }
         Ty::Group(_) => Some(("ts_group_dup", "ts_group_drop")),
         Ty::Map(..) | Ty::Set(_) => Some(("ts_map_dup", "ts_map_drop")),
         Ty::Fn(_) => Some(("ts_obj_dup", "ts_closure_drop")),

@@ -781,6 +781,13 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::ReadableStream(_)
         | Ty::StreamReader(_)
         | Ty::StreamController(_)
+        | Ty::WritableStream(_)
+        | Ty::StreamWriter(_)
+        | Ty::WritableController
+        | Ty::TransformStream(..)
+        | Ty::TransformController(_)
+        | Ty::TextDecoderStream
+        | Ty::TextEncoderStream
         | Ty::Group(_)
         | Ty::Tuple(_) => true,
         // `number | undefined` is a pointer to a boxed double, so it is

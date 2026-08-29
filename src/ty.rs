@@ -126,6 +126,38 @@ pub enum Ty {
     /// at run time tells them apart, and what the split buys is that
     /// `controller.getReader()` does not compile.
     StreamController(Box<Ty>),
+    /// A `WritableStream<T>`, and the writer that holds its lock. The same
+    /// argument from the other end of a pipe: a sink is asked for one chunk at
+    /// a time and `desiredSize` is what says whether it wants another.
+    ///
+    /// The writer is an object of its own for the reason the reader is: one
+    /// that has given its lock back is finished with, and using it again is a
+    /// `TypeError` rather than a write that happens to work.
+    WritableStream(Box<Ty>),
+    StreamWriter(Box<Ty>),
+    /// The controller a sink is handed, which is the writable under a second
+    /// type exactly as a readable's controller is the readable.
+    ///
+    /// It carries no chunk type because the standard's own does not: `error`
+    /// and `signal` are the whole of it, and neither mentions what is written.
+    WritableController,
+    /// A `TransformStream<In, Out>`: a writable half whose chunks come out of a
+    /// readable half, whatever the transformer did with them on the way.
+    ///
+    /// Its two type arguments are what `pipeThrough` reads: a
+    /// `ReadableStream<In>` piped through one answers a `ReadableStream<Out>`,
+    /// which is a return type that depends on an argument and so is the one
+    /// stream member the table cannot spell.
+    TransformStream(Box<Ty>, Box<Ty>),
+    /// What a transformer enqueues through, which is the readable half under a
+    /// second type. `terminate` is that half's `close` and the other three
+    /// members are its controller's, so there is no object here of its own.
+    TransformController(Box<Ty>),
+    /// The Encoding Standard's two streams, which are a `TransformStream` at
+    /// run time and not one by name: `TextDecoderStream` also answers
+    /// `encoding`, `fatal` and `ignoreBOM`, which are the decoder's own.
+    TextDecoderStream,
+    TextEncoderStream,
     /// `T` or a promise of it, which is what a handler may answer.
     ///
     /// It exists only in `src/api/`, as the return of a callback the table
@@ -285,6 +317,13 @@ impl Ty {
                 | Ty::ReadableStream(_)
                 | Ty::StreamReader(_)
                 | Ty::StreamController(_)
+                | Ty::WritableStream(_)
+                | Ty::StreamWriter(_)
+                | Ty::WritableController
+                | Ty::TransformStream(..)
+                | Ty::TransformController(_)
+                | Ty::TextDecoderStream
+                | Ty::TextEncoderStream
                 | Ty::Awaitable(_)
                 | Ty::Group(_)
                 | Ty::Tuple(_)
@@ -453,6 +492,13 @@ impl std::fmt::Display for Ty {
             Ty::ReadableStream(e) => write!(f, "ReadableStream<{e}>"),
             Ty::StreamReader(e) => write!(f, "ReadableStreamDefaultReader<{e}>"),
             Ty::StreamController(e) => write!(f, "ReadableStreamDefaultController<{e}>"),
+            Ty::WritableStream(e) => write!(f, "WritableStream<{e}>"),
+            Ty::StreamWriter(e) => write!(f, "WritableStreamDefaultWriter<{e}>"),
+            Ty::WritableController => f.write_str("WritableStreamDefaultController"),
+            Ty::TransformStream(i, o) => write!(f, "TransformStream<{i}, {o}>"),
+            Ty::TransformController(e) => write!(f, "TransformStreamDefaultController<{e}>"),
+            Ty::TextDecoderStream => f.write_str("TextDecoderStream"),
+            Ty::TextEncoderStream => f.write_str("TextEncoderStream"),
             Ty::Headers => f.write_str("Headers"),
             Ty::TextDecoder => f.write_str("TextDecoder"),
             Ty::TextEncoder => f.write_str("TextEncoder"),

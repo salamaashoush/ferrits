@@ -137,11 +137,37 @@ pub fn elem_of(t: &Ty) -> Ty {
         | Ty::Promise(e)
         | Ty::ReadableStream(e)
         | Ty::StreamReader(e)
-        | Ty::StreamController(e) => (**e).clone(),
+        | Ty::StreamController(e)
+        | Ty::WritableStream(e)
+        | Ty::StreamWriter(e)
+        | Ty::TransformController(e) => (**e).clone(),
         // A typed array's element is a number whatever its width, which is
         // storage rather than type.
         Ty::TypedArray(_) => Ty::Num,
         Ty::Str => Ty::Str,
+        _ => Ty::Num,
+    }
+}
+
+/// The two halves of a `TransformStream`, for the table's `In` and `Out`.
+///
+/// The encoding streams are transforms by every other measure, so they answer
+/// here too: what a `TextDecoderStream` takes is bytes and what it gives back
+/// is strings, which is the whole of what `readable` and `writable` need.
+pub fn in_of(t: &Ty) -> Ty {
+    match t.inner() {
+        Ty::TransformStream(i, _) => (**i).clone(),
+        Ty::TextDecoderStream => Ty::TypedArray(crate::ty::Prim::U8),
+        Ty::TextEncoderStream => Ty::Str,
+        _ => Ty::Num,
+    }
+}
+
+pub fn out_of(t: &Ty) -> Ty {
+    match t.inner() {
+        Ty::TransformStream(_, o) => (**o).clone(),
+        Ty::TextDecoderStream => Ty::Str,
+        Ty::TextEncoderStream => Ty::TypedArray(crate::ty::Prim::U8),
         _ => Ty::Num,
     }
 }
@@ -194,6 +220,20 @@ macro_rules! t {
     ($r:expr, Controller<$inner:tt>) => {
         Ty::StreamController(Box::new(t!($r, $inner)))
     };
+    ($r:expr, Sink<$inner:tt>) => { Ty::WritableStream(Box::new(t!($r, $inner))) };
+    ($r:expr, Writer<$inner:tt>) => { Ty::StreamWriter(Box::new(t!($r, $inner))) };
+    ($r:expr, SinkController) => { Ty::WritableController };
+    ($r:expr, Transform<$i:tt, $o:tt>) => {
+        Ty::TransformStream(Box::new(t!($r, $i)), Box::new(t!($r, $o)))
+    };
+    ($r:expr, TransformController<$inner:tt>) => {
+        Ty::TransformController(Box::new(t!($r, $inner)))
+    };
+    // The two halves of whatever transform the receiver is, which is how one
+    // line of table serves `TransformStream`, `TextDecoderStream` and
+    // `TextEncoderStream` at once.
+    ($r:expr, In) => { in_of($r) };
+    ($r:expr, Out) => { out_of($r) };
     // The value or a promise of it. Only a callback's return position uses
     // this, and it is what lets one line accept a handler either way.
     ($r:expr, Await<$inner:tt>) => { Ty::Awaitable(Box::new(t!($r, $inner))) };
@@ -287,7 +327,6 @@ use Lit::Bool as B;
 use Lit::F64 as F;
 use Lit::Int as I;
 use Lit::Str as S;
-use Lit::Undef as U;
 
 mod array;
 mod arraybuffer;
@@ -437,6 +476,13 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         Ty::ReadableStream(_) => Some("ReadableStream.prototype"),
         Ty::StreamReader(_) => Some("ReadableStreamDefaultReader.prototype"),
         Ty::StreamController(_) => Some("ReadableStreamDefaultController.prototype"),
+        Ty::WritableStream(_) => Some("WritableStream.prototype"),
+        Ty::StreamWriter(_) => Some("WritableStreamDefaultWriter.prototype"),
+        Ty::WritableController => Some("WritableStreamDefaultController.prototype"),
+        Ty::TransformStream(..) => Some("TransformStream.prototype"),
+        Ty::TransformController(_) => Some("TransformStreamDefaultController.prototype"),
+        Ty::TextDecoderStream => Some("TextDecoderStream.prototype"),
+        Ty::TextEncoderStream => Some("TextEncoderStream.prototype"),
         Ty::Headers => Some("Headers.prototype"),
         Ty::TextDecoder => Some("TextDecoder.prototype"),
         Ty::TextEncoder => Some("TextEncoder.prototype"),

@@ -5372,6 +5372,53 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// A literal of callbacks at a call site, lowered to one closure per name
+    /// in the order the runtime helper takes them.
+    ///
+    /// The names were read by `infer.rs` and are read again here rather than
+    /// carried, because the two halves of a member are meant to be able to
+    /// disagree about nothing: what this walks is the same literal. A field
+    /// this does not have was already an error there, so it is skipped here.
+    fn callback_literal(
+        &mut self,
+        arg: Option<&'a Argument<'a>>,
+        names: &[&str],
+    ) -> R<Vec<Operand>> {
+        let mut parts = vec![Operand::Const(Const::Undef); names.len()];
+        let Some(Expression::ObjectExpression(o)) = arg.and_then(|a| a.as_expression()) else {
+            return Ok(parts);
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+            let Some(name) = p.key.static_name() else { continue };
+            let Some(at) = names.iter().position(|n| *n == name.as_ref()) else { continue };
+            let (rv, fty, repr) = self.expr(&p.value)?;
+            parts[at] = self.materialise(rv, fty, repr);
+        }
+        Ok(parts)
+    }
+
+    /// One number off an options literal, or zero where it was not written.
+    /// The runtime is what turns zero into the standard's default of one, so
+    /// there is one place that decides it rather than two.
+    fn literal_num(&mut self, arg: Option<&'a Argument<'a>>, key: &str) -> R<Operand> {
+        let zero = Operand::Const(Const::F64(0f64.to_bits()));
+        let Some(Expression::ObjectExpression(o)) = arg.and_then(|a| a.as_expression()) else {
+            return Ok(zero);
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+            let Some(name) = p.key.static_name() else { continue };
+            if name != key {
+                continue;
+            }
+            let (rv, ty, repr) = self.expr(&p.value)?;
+            let (rv, _, _) = self.convert(rv, ty, repr, &Ty::Num, Repr::F64);
+            return Ok(self.materialise(rv, Ty::Num, Repr::F64));
+        }
+        Ok(zero)
+    }
+
     fn literal_flag(
         &mut self,
         arg: Option<&'a Expression<'a>>,
@@ -7710,6 +7757,66 @@ impl<'a> Builder<'a> {
                 let e = (**elem).clone();
                 return self.agen_next(recv, e, ty, repr, m_span, StepPair::READER);
             }
+            // Two branches over one source. The runtime answers an array of
+            // two because a tuple is a layout the compiler lays out and it
+            // knows nothing about; the pair the signature promises is built
+            // here, out of that array.
+            Ty::ReadableStream(elem) if prop == "tee" => {
+                let branch = Ty::ReadableStream(elem.clone());
+                let arr_ty = Ty::Array(Box::new(branch.clone()));
+                let rv = self.rt_call("ts_stream_tee", vec![recv], arr_ty.clone(), Repr::F64);
+                let arr = self.into_temp(rv, arr_ty, Repr::F64);
+                let Some(base) = arr.local() else {
+                    return err(self.file, m_span, "teeing this expression is not supported yet in the MIR builder");
+                };
+                let items = vec![branch.clone(), branch.clone()];
+                let Some(&shape) = self.a.tuple_shape.get(&items) else {
+                    return err(self.file, m_span, "this tuple type has no layout");
+                };
+                let mut fields = Vec::new();
+                for i in 0..2 {
+                    let load = RValue::Load(Place::Index {
+                        base,
+                        index: Box::new(Operand::Const(Const::Int(i))),
+                    });
+                    fields.push(self.into_temp(load, branch.clone(), Repr::F64));
+                }
+                let pair = Ty::Tuple(items);
+                return Ok((RValue::Tuple { shape, items: fields }, pair, Repr::F64));
+            }
+            // What this answers depends on its argument rather than on its
+            // receiver, so `infer.rs` decided the type and this only makes the
+            // call.
+            Ty::ReadableStream(_) if prop == "pipeThrough" => {
+                let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                    return err(self.file, m_span, "`pipeThrough` needs a transform");
+                };
+                let (rv, aty, arepr) = self.expr(e)?;
+                let t = self.materialise(rv, aty, arepr);
+                let rv = self.rt_call("ts_stream_pipe_through", vec![recv, t], ty.clone(), Repr::F64);
+                return Ok((rv, ty, repr));
+            }
+            // `decode(bytes, { stream: true })`. The option is read off the
+            // literal here, which is what makes a misspelling an error naming
+            // it rather than a default nobody asked for.
+            Ty::TextDecoder if prop == "decode" => {
+                let bytes = match c.arguments.first().and_then(|a| a.as_expression()) {
+                    Some(e) => {
+                        let (rv, bty, brepr) = self.expr(e)?;
+                        self.materialise(rv, bty, brepr)
+                    }
+                    None => Operand::Const(Const::Undef),
+                };
+                let opts = c.arguments.get(1).and_then(|a| a.as_expression());
+                let stream = self.literal_flag(opts, "stream", m_span)?;
+                let rv = self.rt_call(
+                    "ts_decoder_decode",
+                    vec![recv, bytes, Operand::Const(Const::Bool(stream))],
+                    Ty::Str,
+                    Repr::F64,
+                );
+                return Ok((rv, Ty::Str, Repr::F64));
+            }
             Ty::AsyncGen(elem) => {
                 if prop != "next" {
                     return err(self.file, m_span, format!("`{base}` has no method `{prop}`"));
@@ -8681,39 +8788,81 @@ impl<'a> Builder<'a> {
         // to a closure here and handed over by position, so nothing at run
         // time looks anything up by name: the literal is read where it was
         // written, which is the same rule the response init follows.
+        // The three constructors that take a literal of callbacks. What each
+        // stream carries came off the type argument in `infer.rs`, and the
+        // element operations for it go over as a constant: the promise a read
+        // answers is given the pair that releases a chunk, so a stream of
+        // strings and a stream of bytes differ by nothing else.
         if cname == "ReadableStream" {
-            let elem = Ty::TypedArray(crate::ty::Prim::U8);
-            let ty = Ty::ReadableStream(Box::new(elem.clone()));
-            let ctl = Ty::StreamController(Box::new(elem));
-            let mut parts: [Operand; 3] = [
-                Operand::Const(Const::Undef),
-                Operand::Const(Const::Undef),
-                Operand::Const(Const::Undef),
-            ];
-            if let Some(Expression::ObjectExpression(o)) =
-                n.arguments.first().and_then(|a| a.as_expression())
-            {
-                for p in &o.properties {
-                    let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
-                    let Some(name) = p.key.static_name() else { continue };
-                    let at = match name.as_ref() {
-                        "start" => 0,
-                        "pull" => 1,
-                        "cancel" => 2,
-                        _ => continue,
-                    };
-                    let (rv, fty, repr) = self.expr(&p.value)?;
-                    parts[at] = self.materialise(rv, fty, repr);
+            let ty = self.node_ty(n.node_id()).inner().clone();
+            let elem = crate::api::elem_of(&ty);
+            let mut parts =
+                self.callback_literal(n.arguments.first(), &["start", "pull", "cancel"])?;
+            parts.push(self.literal_num(n.arguments.get(1), "highWaterMark")?);
+            parts.push(Operand::Const(Const::ElemOps(elem)));
+            let rv = self.rt_call("ts_stream_new_from", parts, ty.clone(), Repr::F64);
+            return Ok((rv, ty, Repr::F64));
+        }
+        if cname == "WritableStream" {
+            let ty = self.node_ty(n.node_id()).inner().clone();
+            let elem = crate::api::elem_of(&ty);
+            let mut parts = self
+                .callback_literal(n.arguments.first(), &["start", "write", "close", "abort"])?;
+            parts.push(self.literal_num(n.arguments.get(1), "highWaterMark")?);
+            parts.push(Operand::Const(Const::ElemOps(elem)));
+            let rv = self.rt_call("ts_writable_new_from", parts, ty.clone(), Repr::F64);
+            return Ok((rv, ty, Repr::F64));
+        }
+        if cname == "TransformStream" {
+            let ty = self.node_ty(n.node_id()).inner().clone();
+            let mut parts =
+                self.callback_literal(n.arguments.first(), &["start", "transform", "flush"])?;
+            // The readable half's mark, which is what the writable half's
+            // backpressure is read off: the second strategy the standard takes
+            // is the writable's, and a synchronous sink never queues.
+            parts.push(self.literal_num(n.arguments.get(1), "highWaterMark")?);
+            parts.push(Operand::Const(Const::ElemOps(crate::api::in_of(&ty))));
+            parts.push(Operand::Const(Const::ElemOps(crate::api::out_of(&ty))));
+            let rv = self.rt_call("ts_transform_new_from", parts, ty.clone(), Repr::F64);
+            return Ok((rv, ty, Repr::F64));
+        }
+        if cname == "ReadableStreamDefaultReader" || cname == "WritableStreamDefaultWriter" {
+            let ty = self.node_ty(n.node_id()).inner().clone();
+            let readable = matches!(ty, Ty::StreamReader(_));
+            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(self.file, n.span, format!("`new {cname}` needs a stream"));
+            };
+            let (rv, sty, srepr) = self.expr(e)?;
+            let s = self.materialise(rv, sty, srepr);
+            let helper =
+                if readable { "ts_stream_get_reader" } else { "ts_writable_get_writer" };
+            let rv = self.rt_call(helper, vec![s], ty.clone(), Repr::F64);
+            return Ok((rv, ty, Repr::F64));
+        }
+        if cname == "TextDecoderStream" {
+            let label = match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let (rv, ty, repr) = self.expr(e)?;
+                    self.materialise(rv, ty, repr)
                 }
-            }
-            let _ = &ctl;
+                None => Operand::Const(Const::Undef),
+            };
+            let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+            let fatal = self.literal_flag(opts, "fatal", n.span)?;
+            let ignore = self.literal_flag(opts, "ignoreBOM", n.span)?;
             let rv = self.rt_call(
-                "ts_stream_new_from",
-                parts.to_vec(),
-                ty.clone(),
+                "ts_decoder_stream_new",
+                vec![label, Operand::Const(Const::Bool(fatal)),
+                     Operand::Const(Const::Bool(ignore))],
+                Ty::TextDecoderStream,
                 Repr::F64,
             );
-            return Ok((rv, ty, Repr::F64));
+            return Ok((rv, Ty::TextDecoderStream, Repr::F64));
+        }
+        if cname == "TextEncoderStream" {
+            let rv = self.rt_call_pure("ts_encoder_stream_new");
+            self.used_rt.insert("ts_encoder_stream_new");
+            return Ok((rv, Ty::TextEncoderStream, Repr::F64));
         }
         // `new Response(body)`. The status is the specification's default and
         // the serialiser supplies it, so nothing is passed for it. Which of
@@ -9150,6 +9299,21 @@ impl<'a> Builder<'a> {
                     let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
                     let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
                     self.bind_param(&p.pattern, ty, repr);
+                }
+                // A callback routinely ignores trailing parameters and the
+                // type it was checked against keeps them, so the lifted
+                // function takes them too and gives them no name. The caller
+                // and the callee have to agree about the signature, and here
+                // the caller is often the runtime, which cannot look at what
+                // the source wrote: `write(chunk)` against a sink whose
+                // `write` is handed a chunk and a controller is the shape that
+                // walks it. The coroutine half was already right, because a
+                // spawner's arity comes from the same list this now reads.
+                for i in params.items.len()..lam.params.len() {
+                    let ty = lam.params[i].clone();
+                    let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
+                    let l = self.body.new_local(ty, repr, Some(format!("unnamed{i}")));
+                    self.body.params.push(l);
                 }
 
                 let entry = self.fresh();
