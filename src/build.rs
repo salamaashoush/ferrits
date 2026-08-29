@@ -64,6 +64,49 @@ enum Cleanup<'x> {
     Finally(&'x BlockStatement<'x>),
 }
 
+/// The runtime helpers one stepping loop is written against.
+///
+/// `for await` is one lowering over two surfaces: an async generator and a
+/// `ReadableStream` both answer a promise per step and a question about
+/// whether that promise ended the sequence, which is the whole of what the
+/// loop needs. What a stream adds is the lock the specification requires and
+/// the cancel a `break` owes it, and a generator has neither.
+#[derive(Clone, Copy)]
+struct StepPair {
+    next: &'static str,
+    done: &'static str,
+    lock: Option<&'static str>,
+    unlock: Option<&'static str>,
+    cancel: Option<&'static str>,
+}
+
+impl StepPair {
+    const AGEN: StepPair = StepPair {
+        next: "ts_agen_step",
+        done: "ts_agen_step_done",
+        lock: None,
+        unlock: None,
+        cancel: None,
+    };
+    const STREAM: StepPair = StepPair {
+        next: "ts_stream_read",
+        done: "ts_stream_read_done",
+        lock: Some("ts_stream_lock"),
+        unlock: Some("ts_stream_unlock"),
+        cancel: Some("ts_stream_cancel"),
+    };
+    /// A reader steps its stream through its own lock, so it takes none of its
+    /// own: `read()` is one step rather than a loop, and the lock it needs is
+    /// the one `getReader` already took.
+    const READER: StepPair = StepPair {
+        next: "ts_reader_read",
+        done: "ts_reader_read_done",
+        lock: None,
+        unlock: None,
+        cancel: None,
+    };
+}
+
 /// Where `break` and `continue` go for one enclosing loop or switch.
 #[derive(Clone)]
 struct LoopTargets {
@@ -968,8 +1011,21 @@ impl<'a> Builder<'a> {
         match stmt {
             Statement::VariableDeclaration(d) => self.var_decl(d),
             Statement::ExpressionStatement(e) => {
-                let rv = self.expr(&e.expression)?;
-                self.emit(StmtKind::Eval(rv.0));
+                let (rv, ty, repr) = self.expr(&e.expression)?;
+                // A discarded value is still a value, and a counted one has to
+                // be released. A call that can unwind is already a terminator
+                // with a destination, so it lands in a local and the release
+                // pass sees it die; one that cannot unwind stays an rvalue, and
+                // evaluating it in place gave the reference it produced nowhere
+                // to go. `b.fill(0);` as a statement leaked the array it
+                // answers, once per call, and `b.slice(0, 2);` leaked the one
+                // it built.
+                if crate::mir::rc_managed(&ty) {
+                    let o = self.into_temp(rv, ty, repr);
+                    self.emit(StmtKind::Eval(RValue::Use(o)));
+                } else {
+                    self.emit(StmtKind::Eval(rv));
+                }
                 Ok(())
             }
             Statement::BlockStatement(b) => {
@@ -1650,20 +1706,29 @@ impl<'a> Builder<'a> {
         d: &'a VariableDeclarator<'a>,
         subject: Operand,
         elem: Ty,
+        step: StepPair,
     ) -> R<()> {
         let head = self.fresh();
         let body_b = self.fresh();
         let end = self.fresh();
+        // The lock the specification requires, held for the length of the
+        // loop. Two consumers reading alternate chunks is a wrong answer
+        // rather than a missing feature, and a second one is refused by name.
+        if let Some(lock) = step.lock {
+            let rv = self.rt_call_args(lock, vec![subject.clone()]);
+            self.emit(StmtKind::Eval(rv));
+            self.used_rt.insert(lock);
+        }
         self.terminate(Term::Goto(head));
 
         self.start(head);
-        let (p, bits) = self.agen_step(subject, &elem, s.span)?;
+        let (p, bits) = self.agen_step(subject.clone(), &elem, s.span, step.next)?;
         let done = self.into_temp(
-            self.rt_call_args("ts_agen_step_done", vec![p]),
+            self.rt_call_args(step.done, vec![p]),
             Ty::Bool,
             Repr::Int,
         );
-        self.used_rt.insert("ts_agen_step_done");
+        self.used_rt.insert(step.done);
         self.terminate(Term::If { cond: done, then: end, else_: body_b });
 
         self.start(body_b);
@@ -1683,6 +1748,21 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
 
         self.start(end);
+        // Both ways out of the loop land here, which is what makes one pair of
+        // calls enough. Unlocking is unconditional; cancelling is not, and it
+        // does not have to be tested for: a loop that ran to the end left the
+        // stream closed and cancelling one of those does nothing, while a
+        // `break` left it open and this is what stops the source.
+        if let Some(unlock) = step.unlock {
+            let rv = self.rt_call_args(unlock, vec![subject.clone()]);
+            self.emit(StmtKind::Eval(rv));
+            self.used_rt.insert(unlock);
+        }
+        if let Some(cancel) = step.cancel {
+            let rv = self.rt_call(cancel, vec![subject], Ty::Promise(Box::new(Ty::Void)), Repr::F64);
+            let _ = self.into_temp(rv, Ty::Promise(Box::new(Ty::Void)), Repr::F64);
+            self.used_rt.insert(cancel);
+        }
         Ok(())
     }
 
@@ -1691,11 +1771,17 @@ impl<'a> Builder<'a> {
     /// Answers with the step promise, still live, and the raw bits the await
     /// produced. The promise is what says whether the step ended the body, so
     /// it is read again after the `await` and stays live across it.
-    fn agen_step(&mut self, subject: Operand, elem: &Ty, span: Span) -> R<(Operand, Operand)> {
+    fn agen_step(
+        &mut self,
+        subject: Operand,
+        elem: &Ty,
+        span: Span,
+        next: &'static str,
+    ) -> R<(Operand, Operand)> {
         let pty = Ty::Promise(Box::new(elem.clone()));
-        let rv = self.rt_call("ts_agen_step", vec![subject], pty.clone(), Repr::F64);
+        let rv = self.rt_call(next, vec![subject], pty.clone(), Repr::F64);
         let p = self.into_temp(rv, pty, Repr::F64);
-        self.used_rt.insert("ts_agen_step");
+        self.used_rt.insert(next);
         let Some(p_l) = p.local() else {
             return err(self.file, span, "an async generator step needs its promise in a local");
         };
@@ -1830,7 +1916,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
 
         self.start(head);
-        let (p, bits) = self.agen_step(subject, &elem, span)?;
+        let (p, bits) = self.agen_step(subject, &elem, span, "ts_agen_step")?;
         let done = self.into_temp(
             self.rt_call_args("ts_agen_step_done", vec![p]),
             Ty::Bool,
@@ -1877,7 +1963,13 @@ impl<'a> Builder<'a> {
             return self.for_of_generator(s, d, subject, *e);
         }
         if let Ty::AsyncGen(e) = subject_ty.inner().clone() {
-            return self.for_of_async_generator(s, d, subject, *e);
+            return self.for_of_async_generator(s, d, subject, *e, StepPair::AGEN);
+        }
+        // The same loop, against a different pair of helpers. From the loop's
+        // side an async generator and a stream are the same thing: a promise
+        // per step and a question about whether it was the last.
+        if let Ty::ReadableStream(e) = subject_ty.inner().clone() {
+            return self.for_of_async_generator(s, d, subject, *e, StepPair::STREAM);
         }
         let (subject, subject_ty) = match subject_ty.inner().clone() {
             Ty::Iter(e) => {
@@ -1911,13 +2003,16 @@ impl<'a> Builder<'a> {
             }
             _ => (subject, subject_ty),
         };
-        let Ty::Array(elem) = subject_ty.inner().clone() else {
-            return err(self.file, 
-                s.span,
-                format!("iterating {subject_ty} is not supported yet in the MIR builder"),
-            );
+        let elem = match subject_ty.inner().clone() {
+            Ty::Array(elem) => (*elem).clone(),
+            Ty::TypedArray(_) => Ty::Num,
+            other => {
+                return err(self.file, 
+                    s.span,
+                    format!("iterating {other} is not supported yet in the MIR builder"),
+                )
+            }
         };
-        let elem = (*elem).clone();
         self.iterate_array(subject, elem, &d.id, &s.body, s.span, s.r#await)
     }
 
@@ -2138,7 +2233,13 @@ impl<'a> Builder<'a> {
             (rv, t, r)
         } else {
             let got = if elem.is_num() { Ty::Num } else { elem.clone() };
-            let er = self.elem_r(&got);
+            // A typed array holds bytes and the load widens them, so its
+            // element arrives as an integer whatever the whole program settled
+            // on for a `number` element elsewhere.
+            let er = match self.body.locals[base as usize].ty.inner() {
+                Ty::TypedArray(_) => Repr::Int,
+                _ => self.elem_r(&got),
+            };
             (load, got, er)
         };
         match &bound {
@@ -2428,6 +2529,20 @@ impl<'a> Builder<'a> {
                 let repr = self.node_repr(node);
                 let (rv, pt, pr) = self.expr(&aw.argument)?;
                 let p = self.materialise(rv, pt.clone(), pr);
+                // `await` of something that is not a promise still suspends.
+                // JavaScript wraps it in a resolved one, so a body that awaits
+                // a plain value comes back on the next turn rather than
+                // running straight through, and `console.log` between the two
+                // lands where node puts it. Handing the value to `ts_await`
+                // unwrapped produced IR that did not verify.
+                let p = if matches!(pt.inner(), Ty::Promise(_)) {
+                    p
+                } else {
+                    let held = Ty::Promise(Box::new(pt.clone()));
+                    let rv =
+                        self.resolved_promise(p, pt.clone(), pr, held.clone(), Repr::F64);
+                    self.materialise(rv, held, Repr::F64)
+                };
                 // A terminator, because `coro.rs` splits the body here: the
                 // half after the `await` becomes a resume target. Awaiting a
                 // rejected promise throws, so it carries an unwind edge like
@@ -3321,6 +3436,38 @@ impl<'a> Builder<'a> {
 
     /// Force an rvalue into an operand, introducing a temporary when it is not
     /// already one.
+    /// A promise already resolved with `value`.
+    ///
+    /// A pointer goes over as a pointer rather than as bits, and that is the
+    /// whole of it. `RValue::ToBits` makes the conversion the value's last
+    /// read, so the release pass puts the release *there*, before the promise
+    /// it was on its way to has taken its own reference: `await
+    /// Promise.resolve("a" + b)` freed the string and then resolved with it,
+    /// and only a heap one showed it, because a literal's count is zero and a
+    /// release of one does nothing. Passing the pointer means the value dies at
+    /// the call, which is a place the pass knows to release after.
+    ///
+    /// A number or a boolean is not counted and has no such problem, and has to
+    /// go over as bits because that is the only way a double fits.
+    fn resolved_promise(
+        &mut self,
+        o: Operand,
+        vt: Ty,
+        vr: Repr,
+        ty: Ty,
+        repr: Repr,
+    ) -> RValue {
+        let ops = Operand::Const(Const::ElemOps(vt.clone()));
+        if vt.ll() == "ptr" {
+            self.used_rt.insert("ts_promise_resolved_obj");
+            return self.rt_call("ts_promise_resolved_obj", vec![o, ops], ty, repr);
+        }
+        let o = self.coerce(o, vt, vr, Repr::F64);
+        let bits = self.into_temp(RValue::ToBits(o), Ty::Num, Repr::Int);
+        self.used_rt.insert("ts_promise_resolved");
+        self.rt_call("ts_promise_resolved", vec![bits, ops], ty, repr)
+    }
+
     /// Awaiting a promise, wherever the `await` came from.
     ///
     /// A terminator, because `coro.rs` splits the body here: the half after it
@@ -3958,22 +4105,42 @@ impl<'a> Builder<'a> {
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
     }
 
+    /// Where a name written on the left of an assignment lives.
+    ///
+    /// A module-level binding is a global rather than a local of the function
+    /// touching it, so the global table has to be asked first; a function's own
+    /// binding is a local, and one a lambda captured is a cell. `n++` used to
+    /// ask only about locals and answered "`n` is not in scope" for a
+    /// module-level `let` that `n = n + 1` assigned to perfectly well. The two
+    /// paths share this now, which is what stops them disagreeing again.
+    fn ident_place(&mut self, id: &IdentifierReference<'a>) -> R<(Place, Ty, Repr)> {
+        let Some(sym) = self.sym_of_ref(id) else {
+            return err(self.file, id.span, format!("`{}` is not a value", id.name));
+        };
+        if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
+            return Ok((Place::Global(name), ty, repr));
+        }
+        let Some(&l) = self.vars.get(&sym) else {
+            return err(
+                self.file,
+                id.span,
+                format!("`{}` is not supported yet in the MIR builder", id.name),
+            );
+        };
+        let ty = self.body.ty_of(l).clone();
+        let repr = self.body.repr_of(l);
+        let place =
+            if self.body.locals[l as usize].boxed { Place::Cell(l) } else { Place::Local(l) };
+        Ok((place, ty, repr))
+    }
+
     /// `x++` and `--x`. The prefix form yields the new value and the postfix
     /// form the old, so the old one is kept in a temporary when it is wanted.
     fn update(&mut self, u: &'a UpdateExpression<'a>) -> R<(RValue, Ty, Repr)> {
         let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument else {
             return err(self.file, u.span, "this update target is not supported yet in the MIR builder");
         };
-        let Some(sym) = self.sym_of_ref(id) else {
-            return err(self.file, id.span, format!("`{}` is not a value", id.name));
-        };
-        let Some(&l) = self.vars.get(&sym) else {
-            return err(self.file, id.span, format!("`{}` is not in scope", id.name));
-        };
-        let ty = self.body.ty_of(l).clone();
-        let repr = self.body.repr_of(l);
-        let place =
-            if self.body.locals[l as usize].boxed { Place::Cell(l) } else { Place::Local(l) };
+        let (place, ty, repr) = self.ident_place(id)?;
 
         let old = if u.prefix {
             None
@@ -4390,30 +4557,27 @@ impl<'a> Builder<'a> {
                                     return self.all_settled(e, &ty, repr, m.span);
                                 }
                                 "resolve" => {
-                                    let v = match c.arguments.first().and_then(|a| a.as_expression())
-                                    {
-                                        Some(e) => {
-                                            // A promise carries its value as
-                                            // raw bits and reads them back as a
-                                            // double, so an integer widens
-                                            // before it is packed.
-                                            let (rv, t, r) = self.expr(e)?;
-                                            let o = self.materialise(rv, t.clone(), r);
-                                            let o = self.coerce(o, t, r, Repr::F64);
-                                            self.into_temp(RValue::ToBits(o), Ty::Num, Repr::Int)
-                                        }
-                                        None => Operand::Const(Const::Int(0)),
-                                    };
                                     let held = match ty.inner() {
                                         Ty::Promise(t) => (**t).clone(),
                                         _ => Ty::Void,
                                     };
-                                    self.rt_call(
-                                        "ts_promise_resolved",
-                                        vec![v, Operand::Const(Const::ElemOps(held))],
-                                        ty.clone(),
-                                        repr,
-                                    )
+                                    match c.arguments.first().and_then(|a| a.as_expression())
+                                    {
+                                        Some(e) => {
+                                            let (rv, t, r) = self.expr(e)?;
+                                            let o = self.materialise(rv, t.clone(), r);
+                                            self.resolved_promise(o, t, r, ty.clone(), repr)
+                                        }
+                                        None => self.rt_call(
+                                            "ts_promise_resolved",
+                                            vec![
+                                                Operand::Const(Const::Int(0)),
+                                                Operand::Const(Const::ElemOps(held)),
+                                            ],
+                                            ty.clone(),
+                                            repr,
+                                        ),
+                                    }
                                 }
                                 "reject" => {
                                     let Some(e) =
@@ -5145,6 +5309,101 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// A boolean field of an options object written out at the call site.
+    ///
+    /// Every one of these in the standard is a small record of flags, and the
+    /// call always writes it as a literal, so reading it here rather than
+    /// building an object costs nothing at run time and hands the runtime the
+    /// flags it actually wants. Anything else is refused: an options object
+    /// computed elsewhere would have to be laid out and read at run time, and
+    /// silently ignoring it is how a `fatal` decoder stops being fatal.
+    /// `{ status, headers }` at the call site, applied to the response.
+    ///
+    /// The names were read by `infer.rs` and are read again here rather than
+    /// carried, because the two halves of a member are meant to be able to
+    /// disagree about nothing: what this walks is the same literal. The values
+    /// are ordinary expressions, so a status computed at run time works and a
+    /// misspelled option still cannot.
+    fn response_init(&mut self, res: &Operand, init: &'a Expression<'a>) -> R<()> {
+        let Expression::ObjectExpression(o) = init else { return Ok(()) };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+            let Some(name) = p.key.static_name() else { continue };
+            match name.as_ref() {
+                "status" => {
+                    let (rv, ty, repr) = self.expr(&p.value)?;
+                    let v = self.convert(rv, ty, repr, &Ty::Num, Repr::F64);
+                    let v = self.materialise(v.0, Ty::Num, Repr::F64);
+                    let call =
+                        self.rt_call("ts_msg_set_status", vec![res.clone(), v], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(call));
+                }
+                "headers" => self.response_init_headers(res, &p.value)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The header set of an init, as one `set` per name. That is the same
+    /// call `response.headers.set` makes, so there is one place the ownership
+    /// of a header's bytes is decided rather than two.
+    fn response_init_headers(&mut self, res: &Operand, init: &'a Expression<'a>) -> R<()> {
+        let Expression::ObjectExpression(o) = init else { return Ok(()) };
+        if o.properties.is_empty() {
+            return Ok(());
+        }
+        let rv = self.rt_call("ts_msg_headers", vec![res.clone()], Ty::Headers, Repr::F64);
+        let hs = self.into_temp(rv, Ty::Headers, Repr::F64);
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+            let Some(name) = p.key.static_name() else { continue };
+            let key = Operand::Const(Const::Str(self.intern(&name)));
+            let (rv, ty, repr) = self.expr(&p.value)?;
+            let v = self.materialise(rv, ty, repr);
+            let call = self.rt_call(
+                "ts_headers_set",
+                vec![hs.clone(), key, v],
+                Ty::Void,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Eval(call));
+        }
+        Ok(())
+    }
+
+    fn literal_flag(
+        &mut self,
+        arg: Option<&'a Expression<'a>>,
+        key: &str,
+        span: Span,
+    ) -> R<bool> {
+        let Some(e) = arg else { return Ok(false) };
+        let Expression::ObjectExpression(o) = e else {
+            return err(
+                self.file,
+                span,
+                "the options have to be written out at the call here, as `{ fatal: true }`",
+            );
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+            let Some(name) = p.key.static_name() else { continue };
+            if name != key {
+                continue;
+            }
+            return match &p.value {
+                Expression::BooleanLiteral(b) => Ok(b.value),
+                _ => err(
+                    self.file,
+                    span,
+                    format!("`{key}` has to be written as `true` or `false` here"),
+                ),
+            };
+        }
+        Ok(false)
+    }
+
     fn lit(&mut self, l: crate::api::Lit) -> Const {
         match l {
             crate::api::Lit::Int(i) => Const::Int(i),
@@ -5625,6 +5884,94 @@ impl<'a> Builder<'a> {
         let l = self.boxed_temp(ty, repr);
         self.body.locals[l as usize].borrows = base.local();
         l
+    }
+
+    /// The typed-array methods whose lowering is control flow rather than a
+    /// call. Everything else on `Uint8Array` is a `memset`, a `memcpy` or a
+    /// `memchr` and is a line of `src/api/bytes.rs`.
+    fn bytes_method(
+        &mut self,
+        prop: &str,
+        recv: Operand,
+        c: &'a CallExpression<'a>,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        if prop != "at" {
+            return err(self.file, span, format!("`Uint8Array` has no method `{prop}`"));
+        }
+        let Some(base) = recv.local() else {
+            return err(self.file, span, "this receiver is not supported yet in the MIR builder");
+        };
+        let args = self.args_as(c, &[Ty::Num], &[Repr::Int])?;
+        let Some(idx) = args.into_iter().next() else {
+            return err(self.file, span, "`at` needs an index");
+        };
+        let idx = self.to_int(idx);
+        let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+
+        // `at(-1)` is the last element, so a negative index is folded back
+        // before the range test rather than failing it. That fold is the whole
+        // difference from `b[i]`, which treats a negative index as outside.
+        let at = self.temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(at), RValue::Use(idx.clone())));
+        let neg = self.into_temp(
+            RValue::Binary(BinOp::Lt, idx, Operand::Const(Const::Int(0))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let wrap = self.fresh();
+        let test = self.fresh();
+        self.terminate(Term::If { cond: neg, then: wrap, else_: test });
+
+        self.start(wrap);
+        self.emit(StmtKind::Assign(
+            Place::Local(at),
+            RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(at)), len.clone()),
+        ));
+        self.terminate(Term::Goto(test));
+
+        self.start(test);
+        let nonneg = self.into_temp(
+            RValue::Binary(BinOp::Ge, Operand::Copy(Place::Local(at)), Operand::Const(Const::Int(0))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let below = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(at)), len),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let in_range =
+            self.into_temp(RValue::Binary(BinOp::BitAnd, nonneg, below), Ty::Bool, Repr::Int);
+        let have = self.fresh();
+        let missing = self.fresh();
+        let join = self.fresh();
+        let out = self.temp(ty.clone(), repr);
+        self.terminate(Term::If { cond: in_range, then: have, else_: missing });
+
+        self.start(have);
+        // The payload holds bytes and the load widens them, so the element
+        // arrives as an integer whatever the whole program decided a `number`
+        // element is; `convert` is what boxes it into the option.
+        let load = RValue::Load(Place::Index {
+            base,
+            index: Box::new(Operand::Copy(Place::Local(at))),
+        });
+        let (boxed, _, _) = self.convert(load, Ty::Num, Repr::Int, &ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), boxed));
+        self.terminate(Term::Goto(join));
+
+        self.start(missing);
+        self.emit(StmtKind::Assign(
+            Place::Local(out),
+            RValue::Use(Operand::Const(Const::Undef)),
+        ));
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
     }
 
     fn array_method(
@@ -7257,6 +7604,9 @@ impl<'a> Builder<'a> {
                 let e = (**elem).clone();
                 return self.array_method(&prop, recv, &e, c, ty, repr, m_span);
             }
+            Ty::TypedArray(_) => {
+                return self.bytes_method(&prop, recv, c, ty, repr, m_span);
+            }
             Ty::Map(..) | Ty::Set(_) => {
                 return self.collection_method(&prop, recv, &base, c, ty, repr, m_span)
             }
@@ -7356,12 +7706,16 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
+            Ty::StreamReader(elem) if prop == "read" => {
+                let e = (**elem).clone();
+                return self.agen_next(recv, e, ty, repr, m_span, StepPair::READER);
+            }
             Ty::AsyncGen(elem) => {
                 if prop != "next" {
                     return err(self.file, m_span, format!("`{base}` has no method `{prop}`"));
                 }
                 let e = (**elem).clone();
-                return self.agen_next(recv, e, ty, repr, m_span);
+                return self.agen_next(recv, e, ty, repr, m_span, StepPair::AGEN);
             }
             Ty::Promise(v) if matches!(prop.as_str(), "then" | "catch" | "finally") => {
                 let value = (**v).clone();
@@ -7538,6 +7892,7 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
         span: Span,
+        step: StepPair,
     ) -> R<(RValue, Ty, Repr)> {
         let Ty::Promise(result) = ty.inner().clone() else {
             return err(self.file, span, "`next` on an async generator answers with a promise");
@@ -7547,16 +7902,16 @@ impl<'a> Builder<'a> {
             return err(self.file, span, "an async generator result needs an object type");
         };
         let step_ty = Ty::Promise(Box::new(elem.clone()));
-        let step = self.rt_call("ts_agen_step", vec![recv], step_ty.clone(), Repr::F64);
-        let step = self.materialise(step, step_ty.clone(), Repr::F64);
-        self.used_rt.insert("ts_agen_step");
+        let next = self.rt_call(step.next, vec![recv], step_ty.clone(), Repr::F64);
+        let next = self.materialise(next, step_ty.clone(), Repr::F64);
+        self.used_rt.insert(step.next);
 
         let frame_idx = self.frames.len() as u32;
         self.frames.push(vec![FrameSlot { ll: "ptr", ty: step_ty.clone(), cell: false }]);
         let name = format!("ts.agen.step.{frame_idx}");
 
         let saved = self.swap_out();
-        let built = self.agen_next_body(&name, frame_idx, &step_ty, &elem, &result, idx);
+        let built = self.agen_next_body(&name, frame_idx, &step_ty, &elem, &result, idx, step);
         self.swap_in(saved);
         self.extra.push(built?);
 
@@ -7574,7 +7929,7 @@ impl<'a> Builder<'a> {
         };
         self.emit(StmtKind::Assign(
             Place::Field { base: fr_l, index: 0, owner: FieldOwner::Frame(frame_idx) },
-            RValue::Use(step),
+            RValue::Use(next),
         ));
         let src = self.into_temp(
             RValue::Load(Place::Field { base: fr_l, index: 0, owner: FieldOwner::Frame(frame_idx) }),
@@ -7606,6 +7961,7 @@ impl<'a> Builder<'a> {
         elem: &Ty,
         result: &Ty,
         shape_idx: u32,
+        step: StepPair,
     ) -> R<Body> {
         let Some(shape) = self.a.shapes.get(shape_idx as usize).cloned() else {
             return err(self.file, Span::default(), "unknown object layout");
@@ -7644,11 +8000,11 @@ impl<'a> Builder<'a> {
 
         self.start(after);
         let done = self.into_temp(
-            self.rt_call_args("ts_agen_step_done", vec![Operand::Copy(Place::Local(p))]),
+            self.rt_call_args(step.done, vec![Operand::Copy(Place::Local(p))]),
             Ty::Bool,
             Repr::Int,
         );
-        self.used_rt.insert("ts_agen_step_done");
+        self.used_rt.insert(step.done);
         let vty = elem.clone().opt();
         let value = self.temp(vty.clone(), Repr::F64);
         let some = self.fresh();
@@ -7901,6 +8257,41 @@ impl<'a> Builder<'a> {
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
         let base = ot.inner().clone();
+
+        // A property the table declares, which is how a `Stats` answers its
+        // fourteen numbers and a `FileHandle` its descriptor. The same table
+        // the methods come from, so the two halves of a type cannot disagree
+        // about which surface they belong to.
+        if let Some(m) = crate::api::property_on(&base, prop) {
+            let what = format!("{}.{}", m.surface, m.name);
+            match m.lower {
+                crate::api::Lower::Rt(name, spec) => {
+                    let Some(rt) = crate::rt::find(name) else {
+                        return err(self.file, span, format!("the runtime has no `{name}`"));
+                    };
+                    let args =
+                        self.table_args(spec, &[], 0, Some(&o), Some(&base), span, &what)?;
+                    let out_repr = if rt.ret == "i64" { Repr::Int } else { Repr::F64 };
+                    let out = (m.ret)(&base);
+                    let rv = self.rt_call(rt.name, args, out.clone(), out_repr);
+                    return Ok(self.convert(rv, out, out_repr, &ty, repr));
+                }
+                crate::api::Lower::Todo => {
+                    return err(
+                        self.file,
+                        span,
+                        format!("`{what}` is declared but not implemented yet"),
+                    )
+                }
+                _ => {
+                    return err(
+                        self.file,
+                        span,
+                        format!("`{what}` needs a lowering the table cannot spell"),
+                    )
+                }
+            }
+        }
 
         if matches!(base, Ty::Controller | Ty::Signal) {
             match prop {
@@ -8248,6 +8639,115 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call_pure("ts_signal_new");
             self.used_rt.insert("ts_signal_new");
             return Ok((rv, Ty::Controller, Repr::F64));
+        }
+        // `new TextDecoder(label, { fatal, ignoreBOM })`. The options are read
+        // off the literal here and passed as the two flags they are, so the
+        // runtime is never handed an object whose layout it would have to be
+        // told. A non-literal options argument is refused rather than ignored.
+        if cname == "TextDecoder" {
+            let label = match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let (rv, ty, repr) = self.expr(e)?;
+                    self.materialise(rv, ty, repr)
+                }
+                None => {
+                    let i = self.intern("utf-8");
+                    Operand::Const(Const::Str(i))
+                }
+            };
+            let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+            let fatal = self.literal_flag(opts, "fatal", n.span)?;
+            let ignore = self.literal_flag(opts, "ignoreBOM", n.span)?;
+            let rv = self.rt_call(
+                "ts_decoder_new",
+                vec![label, Operand::Const(Const::Bool(fatal)),
+                     Operand::Const(Const::Bool(ignore))],
+                Ty::TextDecoder,
+                Repr::F64,
+            );
+            return Ok((rv, Ty::TextDecoder, Repr::F64));
+        }
+        if cname == "TextEncoder" {
+            let rv = self.rt_call_pure("ts_encoder_new");
+            self.used_rt.insert("ts_encoder_new");
+            return Ok((rv, Ty::TextEncoder, Repr::F64));
+        }
+        if cname == "Headers" {
+            let rv = self.rt_call_pure("ts_headers_new");
+            self.used_rt.insert("ts_headers_new");
+            return Ok((rv, Ty::Headers, Repr::F64));
+        }
+        // `new ReadableStream({ start, pull, cancel })`. Each field is lowered
+        // to a closure here and handed over by position, so nothing at run
+        // time looks anything up by name: the literal is read where it was
+        // written, which is the same rule the response init follows.
+        if cname == "ReadableStream" {
+            let elem = Ty::TypedArray(crate::ty::Prim::U8);
+            let ty = Ty::ReadableStream(Box::new(elem.clone()));
+            let ctl = Ty::StreamController(Box::new(elem));
+            let mut parts: [Operand; 3] = [
+                Operand::Const(Const::Undef),
+                Operand::Const(Const::Undef),
+                Operand::Const(Const::Undef),
+            ];
+            if let Some(Expression::ObjectExpression(o)) =
+                n.arguments.first().and_then(|a| a.as_expression())
+            {
+                for p in &o.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+                    let Some(name) = p.key.static_name() else { continue };
+                    let at = match name.as_ref() {
+                        "start" => 0,
+                        "pull" => 1,
+                        "cancel" => 2,
+                        _ => continue,
+                    };
+                    let (rv, fty, repr) = self.expr(&p.value)?;
+                    parts[at] = self.materialise(rv, fty, repr);
+                }
+            }
+            let _ = &ctl;
+            let rv = self.rt_call(
+                "ts_stream_new_from",
+                parts.to_vec(),
+                ty.clone(),
+                Repr::F64,
+            );
+            return Ok((rv, ty, Repr::F64));
+        }
+        // `new Response(body)`. The status is the specification's default and
+        // the serialiser supplies it, so nothing is passed for it. Which of
+        // the two helpers is called is what decides the media type: a string
+        // body gets `text/plain;charset=UTF-8` and a byte body gets none,
+        // which is the same rule the standard's body extraction states.
+        if cname == "Response" {
+            let mut which = "ts_response_new";
+            let body = match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let (rv, ty, repr) = self.expr(e)?;
+                    which = match ty.inner() {
+                        Ty::TypedArray(_) => "ts_response_new_bytes",
+                        // A body with no length to declare, so it goes out
+                        // chunked and a chunk at a time. That is what makes a
+                        // large answer not a large allocation.
+                        Ty::ReadableStream(_) => "ts_response_new_stream",
+                        _ => "ts_response_new",
+                    };
+                    self.materialise(rv, ty, repr)
+                }
+                None => Operand::Const(Const::Undef),
+            };
+            let f = which;
+            let rv = self.rt_call(f, vec![body], Ty::Response, Repr::F64);
+            let Some(init) = n.arguments.get(1).and_then(|a| a.as_expression()) else {
+                return Ok((rv, Ty::Response, Repr::F64));
+            };
+            // An init, so the response lands in a local and the options are
+            // applied to it. Nothing here runs for a response built without
+            // one, which is what keeps the answer that reads nothing free.
+            let res = self.into_temp(rv, Ty::Response, Repr::F64);
+            self.response_init(&res, init)?;
+            return Ok((RValue::Use(res), Ty::Response, Repr::F64));
         }
         // A typed array is an ordinary `TsArray` with a one-byte element and
         // no element operations, so it allocates through the same helper. The
@@ -9188,7 +9688,10 @@ impl<'a> Builder<'a> {
                             Repr::F64,
                         );
                         self.materialise(chars, Ty::Array(Box::new(Ty::Str)), Repr::F64)
-                    } else if matches!(st.inner(), Ty::Array(_)) {
+                    } else if matches!(st.inner(), Ty::Array(_) | Ty::TypedArray(_)) {
+                        // A typed array is walked by index like any other, and
+                        // the load out of its payload is what widens a byte
+                        // into the `number` the destination holds.
                         src
                     } else if matches!(st.inner(), Ty::Iter(_)) {
                         self.runtime_array(&elem, "spreading", sp.span)?;
@@ -9321,29 +9824,7 @@ impl<'a> Builder<'a> {
     /// place holds.
     fn target_place(&mut self, t: &'a AssignmentTarget<'a>) -> R<(Place, Ty, Repr)> {
         match t {
-            AssignmentTarget::AssignmentTargetIdentifier(id) => {
-                let Some(sym) = self.sym_of_ref(id)
-                else {
-                    return err(self.file, id.span, format!("`{}` is not a value", id.name));
-                };
-                if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
-                    return Ok((Place::Global(name), ty, repr));
-                }
-                let Some(&l) = self.vars.get(&sym) else {
-                    return err(self.file, 
-                        id.span,
-                        format!("`{}` is not supported yet in the MIR builder", id.name),
-                    );
-                };
-                let ty = self.body.ty_of(l).clone();
-                let repr = self.body.repr_of(l);
-                let place = if self.body.locals[l as usize].boxed {
-                    Place::Cell(l)
-                } else {
-                    Place::Local(l)
-                };
-                Ok((place, ty, repr))
-            }
+            AssignmentTarget::AssignmentTargetIdentifier(id) => self.ident_place(id),
             AssignmentTarget::PrivateFieldExpression(p) => {
                 let prop = format!("#{}", p.field.name);
                 let (orv, ot, or_) = self.expr(&p.object)?;
@@ -9517,20 +9998,11 @@ impl<'a> Builder<'a> {
         if let AssignmentTarget::ComputedMemberExpression(m) = &a.left {
             let obj_ty = self.a.ty.get(&m.object.node_id()).map(|t| t.inner().clone());
             if matches!(obj_ty, Some(Ty::TypedArray(_))) {
-                if a.operator != AssignmentOperator::Assign {
-                    return err(
-                        self.file,
-                        a.span,
-                        "compound assignment into a typed array is not supported yet in the MIR builder",
-                    );
-                }
                 let (orv, ot, or_) = self.expr(&m.object)?;
                 let o = self.materialise(orv, ot, or_);
                 let (irv, it, ir) = self.expr(&m.expression)?;
                 let idx = self.materialise(irv, it, ir);
                 let idx = self.to_int(idx);
-                let (vrv, vt, vr) = self.expr_as(&a.right, &Ty::Num, Repr::Int)?;
-                let v = self.materialise(vrv, vt, vr);
                 let Some(base) = o.local() else {
                     return err(
                         self.file,
@@ -9549,23 +10021,105 @@ impl<'a> Builder<'a> {
                     Ty::Bool,
                     Repr::Int,
                 );
-                let lower_ok = self.fresh();
-                let store = self.fresh();
-                let join = self.fresh();
-                self.terminate(Term::If { cond: nonneg, then: lower_ok, else_: join });
-                self.start(lower_ok);
-                self.terminate(Term::If { cond: below, then: store, else_: join });
-                self.start(store);
-                self.emit(StmtKind::Assign(
-                    Place::Index { base, index: Box::new(idx) },
-                    RValue::Use(v.clone()),
-                ));
-                self.terminate(Term::Goto(join));
-                self.start(join);
+                let in_range = self.into_temp(
+                    RValue::Binary(BinOp::BitAnd, nonneg, below),
+                    Ty::Bool,
+                    Repr::Int,
+                );
                 let node = a.node_id();
                 let want = self.node_ty(node);
                 let wr = self.node_repr(node);
-                return Ok(self.convert(RValue::Use(v), Ty::Num, Repr::Int, &want, wr));
+
+                if a.operator == AssignmentOperator::Assign {
+                    // The value is held the way the source wrote it and
+                    // narrowed only on its way into the payload, so
+                    // `b[0] = 3.7` stores 3 and answers 3.7, which is the
+                    // pair node gives. Narrowing first answered 3 twice.
+                    let rr = self.node_repr(a.right.node_id());
+                    let (vrv, vt, vr) = self.expr_as(&a.right, &Ty::Num, rr)?;
+                    let v = self.materialise(vrv, vt, vr);
+                    let stored = self.to_int(v.clone());
+                    let store = self.fresh();
+                    let join = self.fresh();
+                    self.terminate(Term::If { cond: in_range, then: store, else_: join });
+                    self.start(store);
+                    self.emit(StmtKind::Assign(
+                        Place::Index { base, index: Box::new(idx) },
+                        RValue::Use(stored),
+                    ));
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                    return Ok(self.convert(RValue::Use(v), Ty::Num, vr, &want, wr));
+                }
+
+                let bin = match a.operator {
+                    AssignmentOperator::Addition => BinOp::Add,
+                    AssignmentOperator::Subtraction => BinOp::Sub,
+                    AssignmentOperator::Multiplication => BinOp::Mul,
+                    AssignmentOperator::Division => BinOp::Div,
+                    AssignmentOperator::Remainder => BinOp::Rem,
+                    other => {
+                        return err(
+                            self.file,
+                            a.span,
+                            format!(
+                                "`{}` into a typed array is not supported yet in the MIR builder",
+                                other.as_str()
+                            ),
+                        )
+                    }
+                };
+                // Read, then operate, then store, and the read is what makes
+                // this more than the plain store: outside the array it is
+                // `undefined`, so the arithmetic is on a NaN and the answer is
+                // one, which is what node prints for `b[9] += 1`. The whole
+                // thing runs in doubles for that reason and narrows only on
+                // the branch that stores.
+                let old = self.temp(Ty::Num, Repr::F64);
+                let have = self.fresh();
+                let missing = self.fresh();
+                let read = self.fresh();
+                self.terminate(Term::If { cond: in_range.clone(), then: have, else_: missing });
+
+                self.start(have);
+                let load = RValue::Load(Place::Index {
+                    base,
+                    index: Box::new(idx.clone()),
+                });
+                let (widened, _, _) =
+                    self.convert(load, Ty::Num, Repr::Int, &Ty::Num, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(old), widened));
+                self.terminate(Term::Goto(read));
+
+                self.start(missing);
+                self.emit(StmtKind::Assign(
+                    Place::Local(old),
+                    RValue::Use(Operand::Const(Const::F64(f64::NAN.to_bits()))),
+                ));
+                self.terminate(Term::Goto(read));
+
+                self.start(read);
+                // JavaScript reads the element before it evaluates the right
+                // hand side, so this is where the right hand side goes.
+                let (rrv, rt, rr) = self.expr_as(&a.right, &Ty::Num, Repr::F64)?;
+                let rhs = self.materialise(rrv, rt, rr);
+                let res = self.into_temp(
+                    RValue::Binary(bin, Operand::Copy(Place::Local(old)), rhs),
+                    Ty::Num,
+                    Repr::F64,
+                );
+                let stored = self.to_int(res.clone());
+                let store = self.fresh();
+                let join = self.fresh();
+                self.terminate(Term::If { cond: in_range, then: store, else_: join });
+                self.start(store);
+                self.emit(StmtKind::Assign(
+                    Place::Index { base, index: Box::new(idx) },
+                    RValue::Use(stored),
+                ));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                return Ok(self.convert(RValue::Use(res), Ty::Num, Repr::F64, &want, wr));
             }
         }
         let (place, ty, repr) = self.target_place(&a.left)?;

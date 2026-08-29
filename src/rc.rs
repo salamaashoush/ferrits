@@ -49,6 +49,19 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::AsyncGen(_)
             | Ty::Controller
             | Ty::Signal
+            | Ty::Stats
+            | Ty::FileHandle
+            | Ty::Socket
+            | Ty::Listener
+            | Ty::Server
+            | Ty::Request
+            | Ty::Response
+            | Ty::Headers
+            | Ty::TextDecoder
+            | Ty::TextEncoder
+            | Ty::ReadableStream(_)
+            | Ty::StreamReader(_)
+            | Ty::StreamController(_)
             | Ty::Group(_)
             | Ty::Map(..)
             | Ty::Set(_)
@@ -83,6 +96,30 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         Ty::Gen(_) => Some(("ts_gen_dup", "ts_gen_drop")),
         Ty::AsyncGen(_) => Some(("ts_agen_dup", "ts_agen_drop")),
         Ty::Controller | Ty::Signal => Some(("ts_signal_dup", "ts_signal_drop")),
+        Ty::Stats => Some(("ts_stats_dup", "ts_stats_drop")),
+        // The drop closes the descriptor if `close` did not, which is what
+        // makes a handle owned rather than a number that happens to be open.
+        Ty::FileHandle => Some(("ts_fh_dup", "ts_fh_drop")),
+        // One object under two names, so one pair. The drop deregisters the
+        // descriptor before it closes it, which is what keeps the poller from
+        // holding a tag whose socket has gone.
+        Ty::Socket | Ty::Listener => Some(("ts_watch_dup", "ts_watch_drop")),
+        Ty::Server => Some(("ts_http_dup", "ts_http_drop")),
+        // One object under two names again, and the drop is what frees the
+        // bytes a request copied when a handler kept it past its turn.
+        Ty::Request | Ty::Response => Some(("ts_msg_dup", "ts_msg_drop")),
+        Ty::Headers => Some(("ts_headers_dup", "ts_headers_drop")),
+        Ty::TextDecoder | Ty::TextEncoder => Some(("ts_coder_dup", "ts_coder_drop")),
+        // The drop cancels a stream still being filled, which is what stops a
+        // connection reading a body the program has stopped looking at.
+        Ty::ReadableStream(_) => Some(("ts_stream_dup", "ts_stream_drop")),
+        // The drop does not unlock the stream, because the specification says
+        // the lock belongs to the reader: letting go of the reader is not
+        // letting go of the lock.
+        Ty::StreamReader(_) => Some(("ts_reader_dup", "ts_reader_drop")),
+        // One object under two names, so one pair: a controller is the stream
+        // it fills.
+        Ty::StreamController(_) => Some(("ts_stream_dup", "ts_stream_drop")),
         Ty::Group(_) => Some(("ts_group_dup", "ts_group_drop")),
         Ty::Map(..) | Ty::Set(_) => Some(("ts_map_dup", "ts_map_drop")),
         Ty::Fn(_) => Some(("ts_obj_dup", "ts_closure_drop")),

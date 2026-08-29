@@ -100,6 +100,12 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_str_concat", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_str_eq", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_num_to_str", "ptr", &["double"], Flag::NOUNWIND),
+    // Throws a RangeError for a radix outside 2..36, exactly as node does, so
+    // it is the one string helper that unwinds.
+    rt("ts_num_to_radix", "ptr", &["double", "double"], Flag::NONE),
+    // `undefined` outside the string, so it answers a boxed double or null
+    // rather than a number.
+    rt("ts_str_code_point_at", "ptr", &["ptr", "double"], Flag::NOUNWIND),
     rt("ts_int_to_str", "ptr", &["i64"], Flag::NOUNWIND),
     rt("ts_bool_to_str", "ptr", &["i32"], Flag::NOUNWIND),
     rt("ts_array_new", "ptr", &["i64", "i64", "ptr"], Flag::NOUNWIND),
@@ -218,9 +224,153 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_bytes_index_of", "i64", &["ptr", "double", "double"], Flag::NOUNWIND),
     rt("ts_bytes_includes", "i32", &["ptr", "double", "double"], Flag::NOUNWIND),
     rt("ts_promise_new", "ptr", &[], Flag::NOUNWIND),
-    // Hands the read to the threadpool and answers a pending promise. It
-    // rejects rather than throwing, so nothing unwinds out of it.
+    // `node:fs/promises`. Each hands its syscall to the threadpool and answers
+    // a pending promise, and each rejects rather than throwing, so nothing
+    // unwinds out of one. The message a rejection carries is node's, which is
+    // libuv's error table rather than `strerror`'s.
     rt("ts_read_file_async", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_write_file_async", "ptr", &["ptr", "ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_unlink_async", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_rmdir_async", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_mkdir_async", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_access_async", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_rename_async", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_copy_file_async", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_readdir_async", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_rm_async", "ptr", &["ptr", "i64"], Flag::NOUNWIND),
+    rt("ts_cp_async", "ptr", &["ptr", "ptr", "i64"], Flag::NOUNWIND),
+    rt("ts_stat_async", "ptr", &["ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_open_async", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_chmod_async", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_chown_async", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
+    rt("ts_link_async", "ptr", &["ptr", "ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_readlink_async", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_realpath_async", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_truncate_async", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_utimes_async", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
+    rt("ts_mkdtemp_async", "ptr", &["ptr"], Flag::NOUNWIND),
+    // What `stat` answers: fourteen numbers behind one accessor, and the mode
+    // tests behind another. The index and the `S_IFMT` value are constants the
+    // table passes, which is why neither needs a helper per field.
+    rt("ts_stats_field", "double", &["ptr", "i64"], Flag::NOUNWIND),
+    rt("ts_stats_mode_is", "i32", &["ptr", "i64"], Flag::NOUNWIND),
+    rt("ts_stats_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stats_drop", "void", &["ptr"], Flag::NOUNWIND),
+    // What `open` answers. The drop closes the descriptor if `close` did not.
+    rt("ts_fh_fd", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_fh_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_fh_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_fh_close", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_fh_read_file", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_fh_write_file", "ptr", &["ptr", "ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_fh_stat", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_fh_truncate", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_fh_chmod", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_fh_chown", "ptr", &["ptr", "double", "double"], Flag::NOUNWIND),
+    rt("ts_fh_utimes", "ptr", &["ptr", "double", "double"], Flag::NOUNWIND),
+    rt("ts_fh_sync", "ptr", &["ptr", "i32"], Flag::NOUNWIND),
+    // Sockets. A `Listener` and a `Socket` are one counted object under two
+    // types, so there is one counting pair and the accessors are shared where
+    // the question is the same one asked of either end.
+    rt("ts_set_null", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_watch_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_watch_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_watch_fd", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_watch_port", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_watch_peer_port", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_watch_address", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_watch_peer_address", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The name lookup goes to the pool and everything after it is a
+    // non-blocking syscall on the loop thread, so none of these can throw:
+    // a failure is a rejected promise like any other.
+    rt("ts_listen_async", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_connect_async", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_accept_async", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_socket_read", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_socket_write", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_socket_shutdown", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_socket_close", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The HTTP server. The handler is called from the runtime, so `ts_serve`
+    // is where an exception from one would surface; everything else here is a
+    // read or a settle and none of it throws.
+    rt("ts_serve", "ptr", &["ptr", "double", "ptr"], Flag::NONE),
+    rt("ts_http_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_http_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_http_port", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_http_address", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_http_done", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_http_close", "ptr", &["ptr"], Flag::NOUNWIND),
+    // A `Request` and a `Response` are one object under two types, so one
+    // counting pair and one set of accessors serves both halves.
+    rt("ts_msg_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_msg_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_msg_method", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_msg_url", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_msg_status", "double", &["ptr"], Flag::NOUNWIND),
+    // Both halves of a body, and each answers a promise because that is what
+    // the specification says it answers. A body is buffered by the time a
+    // handler runs, so both settle before they are handed over.
+    rt("ts_msg_text", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_msg_bytes", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_msg_body_used", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_msg_body_stream", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_msg_headers", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_response_new", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_response_new_bytes", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_response_new_stream", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The one member of a `Response` init that is not a header. It throws,
+    // because a status outside the range is a `RangeError` rather than a
+    // response nobody can read.
+    rt("ts_msg_set_status", "void", &["ptr", "double"], Flag::NONE),
+    rt("ts_headers_new", "ptr", &[], Flag::NOUNWIND),
+    // A `ReadableStream`. `read` and `read_done` are the pair `for await`
+    // lowers to, written for an async generator and reused unchanged; `lock`
+    // is the only one that throws, because a second reader is a `TypeError`
+    // rather than a value.
+    rt("ts_stream_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stream_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stream_read", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_stream_read_done", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stream_cancel", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stream_locked", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stream_lock", "void", &["ptr"], Flag::NONE),
+    rt("ts_stream_unlock", "void", &["ptr"], Flag::NOUNWIND),
+    // The reader, which holds the lock. `get_reader` is the only one that
+    // throws: a stream already locked is a `TypeError` rather than a value.
+    rt("ts_stream_get_reader", "ptr", &["ptr"], Flag::NONE),
+    // A stream the program produces, and the controller it fills it through.
+    // `new_from` and `read` both call back into compiled code, so neither can
+    // claim not to unwind: a `pull` that throws passes through them.
+    rt("ts_stream_new_from", "ptr", &["ptr", "ptr", "ptr"], Flag::NONE),
+    rt("ts_controller_enqueue", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_controller_close", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_controller_error", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_controller_desired", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_reader_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_reader_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_reader_read", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_reader_read_done", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_reader_release", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_reader_cancel", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_headers_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_headers_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_headers_get", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_headers_set", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_headers_has", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_headers_delete", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    // `TextDecoder` and `TextEncoder`. Only the constructor throws, and only
+    // for a label the Encoding Standard does not have or this does not decode.
+    rt("ts_decoder_new", "ptr", &["ptr", "i32", "i32"], Flag::NONE),
+    rt("ts_encoder_new", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_coder_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_coder_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_coder_encoding", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_coder_fatal", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_coder_ignore_bom", "i32", &["ptr"], Flag::NOUNWIND),
+    // A `fatal` decoder throws a TypeError on malformed input, so this is not
+    // nounwind either.
+    rt("ts_decoder_decode", "ptr", &["ptr", "ptr", "i32"], Flag::NONE),
+    rt("ts_encode_utf8", "ptr", &["ptr"], Flag::NOUNWIND),
     // The value a promise settles with is the promise's until it is dropped,
     // so it is given the counting operations for that value up front, where
     // the type is known.
@@ -248,6 +398,9 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_spawn", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::NONE),
     rt("ts_await", "i64", &["ptr"], Flag::NONE),
     rt("ts_promise_settled", "i32", &["ptr"], Flag::NOUNWIND),
+    // Whether an `await` may take its value without yielding, which only a
+    // `then` reaction may: it was parked on this promise before its body ran.
+    rt("ts_await_ready", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_promise_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_promise_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_promise_closure", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),

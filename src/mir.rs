@@ -768,11 +768,28 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::AsyncGen(_)
         | Ty::Controller
         | Ty::Signal
+        | Ty::Stats
+        | Ty::FileHandle
+        | Ty::Socket
+        | Ty::Listener
+        | Ty::Server
+        | Ty::Request
+        | Ty::Response
+        | Ty::Headers
+        | Ty::TextDecoder
+        | Ty::TextEncoder
+        | Ty::ReadableStream(_)
+        | Ty::StreamReader(_)
+        | Ty::StreamController(_)
         | Ty::Group(_)
         | Ty::Tuple(_) => true,
         // `number | undefined` is a pointer to a boxed double, so it is
         // allocated even though a bare `number` is not.
         Ty::Opt(inner, _) => rc_managed(inner) || !inner.is_ptr(),
+        // Only a callback's declared return position in `src/api/` has this,
+        // and a value never does: what a body answers is the value or the
+        // promise, and it is counted as whichever it is.
+        Ty::Awaitable(inner) => rc_managed(inner),
         Ty::Num | Ty::Bool | Ty::Void | Ty::Never | Ty::Null | Ty::Undef => false,
     }
 }

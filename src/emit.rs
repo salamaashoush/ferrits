@@ -63,6 +63,8 @@ pub struct Emitter<'a> {
     pending_globals: Vec<String>,
     /// Alias sets, one per distinct kind of location.
     tbaa: std::collections::HashMap<String, u32>,
+    /// Which of the runtime's element-operation tables this module named.
+    rt_eops_used: std::collections::BTreeSet<String>,
     /// Stack slots for objects the escape analysis kept out of the heap. They
     /// belong in the entry block: an `alloca` inside a loop grows the stack
     /// every turn, and a million-iteration loop overflows it.
@@ -128,6 +130,7 @@ impl<'a> Emitter<'a> {
             union_tables: std::collections::BTreeSet::new(),
             pending_globals: Vec::new(),
             tbaa: std::collections::HashMap::new(),
+            rt_eops_used: std::collections::BTreeSet::new(),
             frame_allocas: Vec::new(),
             eops: std::collections::BTreeMap::new(),
             global_ll: std::collections::HashMap::new(),
@@ -382,6 +385,11 @@ impl<'a> Emitter<'a> {
         // expression in this subset produces a pointer that is two of them at
         // once. Telling LLVM that is what lets it hoist an array's length and
         // payload pointer out of a loop that also writes elements.
+        // The runtime's own tables, declared because they were used rather than
+        // because a list somewhere said they might be.
+        for sym in &self.rt_eops_used {
+            let _ = writeln!(m, "@{sym} = external constant %TsElemOps");
+        }
         m.push_str("\n!0 = !{!\"tsllvm\"}\n");
         // A length is never negative and never absurd, which is what the loop
         // machinery needs to compute a trip count.
@@ -488,6 +496,12 @@ impl<'a> Emitter<'a> {
             // followed it in memory. And `throw_errno`, which builds an
             // `Error` for a failed file operation and had been laying it out
             // its own way, so catching one read a field that was not there.
+            // The program's `null`, which is a singleton this module emits
+            // rather than a null pointer, that being `undefined`. A runtime
+            // helper answering `T | null` has no other way to spell it, and
+            // `Headers.get` is the first that has to.
+            self.rt_used("ts_set_null");
+            let _ = writeln!(entry, "  call void @ts_set_null(ptr {NULL_VALUE})");
             self.rt_used("ts_set_error_layout");
             let (off, size, vt, ops) = self.error_layout();
             let _ = writeln!(
@@ -803,6 +817,20 @@ impl<'a> Emitter<'a> {
         self.tbaa(&name)
     }
 
+    /// A table the runtime owns, remembered so the module declares it.
+    ///
+    /// The prelude used to carry a hand-written list of these and it had
+    /// drifted: `ts_elem_stats` and `ts_elem_fh` were referenced and never
+    /// declared, so `async function f(): Promise<Stats>` emitted IR that named
+    /// a symbol the module had not heard of and failed at the link. Nothing
+    /// caught it because a `Promise<Stats>` built by the runtime names no
+    /// symbol here; only one the compiler builds does. Recording what was
+    /// asked for is what stops the list and the uses disagreeing again.
+    fn rt_eops(&mut self, sym: &str) -> String {
+        self.rt_eops_used.insert(sym.trim_start_matches('@').to_string());
+        sym.to_string()
+    }
+
     /// The `TsElemOps` constant an array of this element type walks its
     /// payload with, or `null` where the elements are not counted.
     ///
@@ -814,19 +842,29 @@ impl<'a> Emitter<'a> {
             return "null".into();
         }
         if matches!(elem, Ty::Opt(inner, _) if !inner.is_ptr()) {
-            return "@ts_elem_box".into();
+            return self.rt_eops("@ts_elem_box");
         }
         match elem.inner() {
-            Ty::Str => "@ts_elem_str".into(),
-            Ty::Array(_) => "@ts_elem_array".into(),
-            Ty::Iter(_) => "@ts_elem_iter".into(),
-            Ty::Gen(_) => "@ts_elem_gen".into(),
-            Ty::AsyncGen(_) => "@ts_elem_agen".into(),
-            Ty::Controller | Ty::Signal => "@ts_elem_signal".into(),
-            Ty::Group(_) => "@ts_elem_group".into(),
-            Ty::Promise(_) => "@ts_elem_promise".into(),
-            Ty::Map(..) | Ty::Set(_) => "@ts_elem_map".into(),
-            Ty::Fn(_) => "@ts_elem_closure".into(),
+            Ty::Str => self.rt_eops("@ts_elem_str"),
+            Ty::Array(_) => self.rt_eops("@ts_elem_array"),
+            Ty::Iter(_) => self.rt_eops("@ts_elem_iter"),
+            Ty::Gen(_) => self.rt_eops("@ts_elem_gen"),
+            Ty::AsyncGen(_) => self.rt_eops("@ts_elem_agen"),
+            Ty::Controller | Ty::Signal => self.rt_eops("@ts_elem_signal"),
+            Ty::Stats => self.rt_eops("@ts_elem_stats"),
+            Ty::FileHandle => self.rt_eops("@ts_elem_fh"),
+            Ty::Socket | Ty::Listener => self.rt_eops("@ts_elem_watch"),
+            Ty::ReadableStream(_) => self.rt_eops("@ts_elem_stream"),
+            Ty::StreamReader(_) => self.rt_eops("@ts_elem_reader"),
+            Ty::StreamController(_) => self.rt_eops("@ts_elem_stream"),
+            Ty::Server => self.rt_eops("@ts_elem_http"),
+            Ty::Request | Ty::Response => self.rt_eops("@ts_elem_msg"),
+            Ty::Headers => self.rt_eops("@ts_elem_headers"),
+            Ty::TextDecoder | Ty::TextEncoder => self.rt_eops("@ts_elem_coder"),
+            Ty::Group(_) => self.rt_eops("@ts_elem_group"),
+            Ty::Promise(_) => self.rt_eops("@ts_elem_promise"),
+            Ty::Map(..) | Ty::Set(_) => self.rt_eops("@ts_elem_map"),
+            Ty::Fn(_) => self.rt_eops("@ts_elem_closure"),
             // A union in a container is counted like any other object the
             // compiler laid out. Without this the element operations were
             // null, so an array of them released nothing it held.
@@ -2295,15 +2333,10 @@ pub const PRELUDE: &str = r#"
 ; An array's payload is uniform and not laid out here, so releasing one walks
 ; the elements through the pair of counting operations its element type has.
 ; The runtime defines one constant per type it builds arrays of.
+; Each one is declared where it is used rather than listed here, because a
+; list here drifted from the uses and produced IR naming a symbol the module
+; had never heard of.
 %TsElemOps = type { ptr, ptr }
-@ts_elem_str = external constant %TsElemOps
-@ts_elem_array = external constant %TsElemOps
-@ts_elem_iter = external constant %TsElemOps
-@ts_elem_promise = external constant %TsElemOps
-@ts_elem_gen = external constant %TsElemOps
-@ts_elem_map = external constant %TsElemOps
-@ts_elem_closure = external constant %TsElemOps
-@ts_elem_box = external constant %TsElemOps
 
 ; `undefined` is the null pointer and `null` is this singleton, so the two
 ; compare unequal exactly as they do in JavaScript. It is shaped like a string

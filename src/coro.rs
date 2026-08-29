@@ -13,16 +13,28 @@
 //! Each `Term::Await` becomes four blocks:
 //!
 //! ```text
-//!   at:      has the promise already settled?
+//!   at:      may this await take its value without yielding?
 //!   park:    write the resume index, spill the live set, register as a
 //!            waiter, and return to whoever called this body
 //!   resume:  reached from the dispatch switch; reload the live set
 //!   take:    read the value out, which throws where the promise rejected
 //! ```
 //!
-//! The fast path matters as much as the rest. Awaiting an already-settled
-//! promise is most of what real code does, and it costs a load, a branch and a
-//! call: nothing is spilled and no state is written, because nothing parks.
+//! The question in `at` used to be "has the promise settled", and that is a
+//! different question with the same answer most of the time. `await` yields
+//! whatever it is given, so a body that awaits a resolved promise still comes
+//! back a turn later and whatever its caller does next happens first; taking
+//! the value inline printed those the wrong way round, and every async example
+//! passed while it did.
+//!
+//! `ts_await_ready` asks the real question, which has two yes answers. A
+//! `then` reaction was parked on its source before its body ever ran, so the
+//! turn it owes is already spent. And a task the scheduler resumed, with an
+//! empty ready queue behind it, has nothing that could run in the turn it
+//! would yield, so yielding and being resumed is the same program as carrying
+//! on. Between them they keep the fast path for the shape that had it, at a
+//! load and a branch, and `examples/conformance/await_ordering.ts` holds every
+//! line of that.
 
 use std::collections::{HashMap, HashSet};
 
@@ -199,23 +211,31 @@ fn rewrite_await(
     }
 
     match &suspend {
-        // An already-settled promise is taken without parking at all, which is
-        // the path most `await`s follow.
+        // Every `await` parks but one. Taking the value inline whenever the
+        // promise had settled was a third faster and observably wrong:
+        // `await` yields whatever it is given, so a caller that logs after
+        // starting a task has to print before the task's continuation does,
+        // and that printed after.
+        //
+        // The exception is a `then` reaction, whose body is an `await` of the
+        // promise it was registered on and which was parked on that promise
+        // before the body ever ran. `ts_await_ready` is that question rather
+        // than "has it settled", which is what the test used to ask.
         Suspend::Await { promise, .. } => {
-            let settled = body.new_temp(Ty::Bool, Repr::Int);
+            let ready = body.new_temp(Ty::Bool, Repr::Int);
             let blk = &mut body.blocks[at as usize];
             blk.stmts.push(Stmt::new(
                 StmtKind::Assign(
-                    Place::Local(settled),
+                    Place::Local(ready),
                     RValue::Call {
-                        func: Callee::Runtime("ts_promise_settled"),
+                        func: Callee::Runtime("ts_await_ready"),
                         args: vec![promise.clone()],
                     },
                 ),
                 span,
             ));
             blk.term =
-                Term::If { cond: Operand::Copy(Place::Local(settled)), then: take, else_: park };
+                Term::If { cond: Operand::Copy(Place::Local(ready)), then: take, else_: park };
         }
         // A `yield` has nothing to wait on: it always hands its value over and
         // suspends. The value goes to the generator before the frame is

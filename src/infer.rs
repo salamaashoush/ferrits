@@ -1651,6 +1651,22 @@ impl<'a> Infer<'a> {
                     | "AsyncIterator" => return Ty::AsyncGen(Box::new(arg(self, 0))),
                     "AbortController" => return Ty::Controller,
                     "AbortSignal" => return Ty::Signal,
+                    // Both come out of `fs/promises` rather than a
+                    // constructor, so naming one in an annotation is all a
+                    // program can do with the name.
+                    "Stats" | "BigIntStats" => return Ty::Stats,
+                    "FileHandle" => return Ty::FileHandle,
+                    // Both come out of `net/promises`, so naming one in an
+                    // annotation is all a program can do with the name.
+                    "Socket" => return Ty::Socket,
+                    "Listener" => return Ty::Listener,
+                    "Server" => return Ty::Server,
+                    "Request" => return Ty::Request,
+                    "Response" => return Ty::Response,
+                    "ReadableStream" => return Ty::ReadableStream(Box::new(arg(self, 0))),
+                    "Headers" => return Ty::Headers,
+                    "TextDecoder" => return Ty::TextDecoder,
+                    "TextEncoder" => return Ty::TextEncoder,
                     "TaskGroup" => return Ty::Group(Box::new(arg(self, 0))),
                     "Set" | "ReadonlySet" => return Ty::Set(Box::new(arg(self, 0))),
                     "Map" | "ReadonlyMap" => {
@@ -2584,9 +2600,7 @@ impl<'a> Infer<'a> {
         );
         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
         if let Some(body) = &f.body {
-            for s in &body.statements {
-                self.tc_stmt(s);
-            }
+            self.tc_seq(&body.statements);
             if sig.ret != Ty::Void && !always_returns(&body.statements) {
                 self.err(f.span, "not all code paths return a value");
             }
@@ -2637,9 +2651,7 @@ impl<'a> Infer<'a> {
                 self.bind_params(&f.params, &sig.params);
                 let prev = self.cur_fn.replace(FnKey::Free(key));
                 if let Some(b) = &f.body {
-                    for st in &b.statements {
-                        self.tc_stmt(st);
-                    }
+                    self.tc_seq(&b.statements);
                     if sig.ret != Ty::Void && !always_returns(&b.statements) {
                         self.err(m.span, "not all code paths return a value");
                     }
@@ -2655,9 +2667,7 @@ impl<'a> Infer<'a> {
                     self.bind_params(&f.params, &params);
                     let prev = self.cur_fn.replace(FnKey::Ctor(cname.clone()));
                     if let Some(b) = &f.body {
-                        for s in &b.statements {
-                            self.tc_stmt(s);
-                        }
+                        self.tc_seq(&b.statements);
                     }
                     self.cur_fn = prev;
                 }
@@ -2667,9 +2677,7 @@ impl<'a> Infer<'a> {
                     self.bind_params(&f.params, &sig.params);
                     let prev = self.cur_fn.replace(FnKey::Method(cname.clone(), mname.clone()));
                     if let Some(b) = &f.body {
-                        for s in &b.statements {
-                            self.tc_stmt(s);
-                        }
+                        self.tc_seq(&b.statements);
                         if sig.ret != Ty::Void && !always_returns(&b.statements) {
                             self.err(m.span, "not all code paths return a value");
                         }
@@ -2697,9 +2705,7 @@ impl<'a> Infer<'a> {
                         .cur_fn
                         .replace(FnKey::Method(cname.clone(), format!("$acc.{pname}")));
                     if let Some(b) = &f.body {
-                        for s in &b.statements {
-                            self.tc_stmt(s);
-                        }
+                        self.tc_seq(&b.statements);
                     }
                     self.cur_fn = prev;
                 }
@@ -2813,11 +2819,7 @@ impl<'a> Infer<'a> {
                     }
                 }
             }
-            Statement::BlockStatement(b) => {
-                for s in &b.body {
-                    self.tc_stmt(s);
-                }
-            }
+            Statement::BlockStatement(b) => self.tc_seq(&b.body),
             Statement::IfStatement(s) => {
                 self.tc_cond(&s.test);
                 let saved = self.narrow(&s.test, true);
@@ -2859,14 +2861,29 @@ impl<'a> Infer<'a> {
             }
             Statement::ForOfStatement(s) => {
                 let arr = self.tc_expr(&s.right, None);
+                // Iterating one of these walks a null pointer, and the match
+                // below reads through `inner()`, so without this a nullable
+                // array is iterated as an array and the program dies at the
+                // first element.
+                if arr.nullish().is_some() {
+                    self.err(
+                        s.right.span(),
+                        format!("`{arr}` may be null; use `!` or narrow it before iterating"),
+                    );
+                }
                 let elem = match arr.inner() {
                     Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) | Ty::Gen(e) => (**e).clone(),
+                    // A typed array's element is a `number` whatever its
+                    // width: the width is storage, and the load widens it.
+                    Ty::TypedArray(_) => Ty::Num,
                     // An async generator hands over one promise per step, so
                     // it is reachable only through `for await`. Without the
                     // `await` the binding would be the step rather than the
                     // value, which is a wrong answer rather than a missing
                     // feature, so it is named here.
-                    Ty::AsyncGen(e) => {
+                    // A stream steps the same way and for the same reason:
+                    // the next chunk is a promise, so the loop has to await it.
+                    Ty::AsyncGen(e) | Ty::ReadableStream(e) => {
                         if !s.r#await {
                             self.err(
                                 s.right.span(),
@@ -2880,7 +2897,7 @@ impl<'a> Infer<'a> {
                     other => {
                         self.err(
                             s.right.span(),
-                            format!("`for...of` needs an array, generator, iterator, set or string, got `{other}`"),
+                            format!("`for...of` needs an array, typed array, generator, iterator, set or string, got `{other}`"),
                         );
                         Ty::Num
                     }
@@ -2940,13 +2957,9 @@ impl<'a> Infer<'a> {
                 }
             }
             Statement::TryStatement(t) => {
-                for s in &t.block.body {
-                    self.tc_stmt(s);
-                }
+                self.tc_seq(&t.block.body);
                 if let Some(f) = &t.finalizer {
-                    for s in &f.body {
-                        self.tc_stmt(s);
-                    }
+                    self.tc_seq(&f.body);
                 }
                 if let Some(h) = &t.handler {
                     if let Some(param) = &h.param {
@@ -2963,9 +2976,7 @@ impl<'a> Infer<'a> {
                             self.a.var_mut.insert(sym, false);
                         }
                     }
-                    for s in &h.body.body {
-                        self.tc_stmt(s);
-                    }
+                    self.tc_seq(&h.body.body);
                 }
             }
             Statement::SwitchStatement(s) => {
@@ -3611,6 +3622,7 @@ impl<'a> Infer<'a> {
                         let t = self.tc_expr(&sp.argument, None);
                         let e = match t.inner() {
                             Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => (**x).clone(),
+                            Ty::TypedArray(_) => Ty::Num,
                             Ty::Str => Ty::Str,
                             Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
                             other => {
@@ -4253,6 +4265,18 @@ impl<'a> Infer<'a> {
         let m_span = span;
         // `"one".length` is `string`'s `length`.
         let obj = obj.widen_lits();
+        // A property the table declares. `Stats` is the surface this exists
+        // for: fourteen numbers that would otherwise be fourteen hand-written
+        // arms here and fourteen more in the builder.
+        if let Some(m) = crate::api::property_on(obj.inner(), prop) {
+            if matches!(m.lower, crate::api::Lower::Todo) {
+                self.err(
+                    m_span,
+                    format!("`{}.{}` is declared but not implemented yet", m.surface, m.name),
+                );
+            }
+            return (m.ret)(obj.inner());
+        }
         match (obj.inner(), prop) {
             // A tuple's length is a compile-time constant.
             (Ty::Tuple(_), "length") => Ty::Num,
@@ -4355,6 +4379,174 @@ impl<'a> Infer<'a> {
     fn member_key(&self, m: &StaticMemberExpression<'_>) -> Option<String> {
         let base = self.path_key(&m.object)?;
         Some(format!("{base}.{}", m.property.name))
+    }
+
+    /// A statement list, and the one place flow narrowing outlives the
+    /// statement that produced it.
+    ///
+    /// `if (x === null) return;` proves something about the rest of the list
+    /// rather than about the `if`, and that is the shape every nullable member
+    /// is reached through: `req.body`, `headers.get`, anything the table
+    /// spells `Null<T>`. Without it the early return is the one form that does
+    /// not work, and the error even suggests it.
+    ///
+    /// What makes keeping it safe is that it is kept *here*. The list puts
+    /// back everything it narrowed when it ends, so what an early return
+    /// proved never escapes the block it was written in, and a list that does
+    /// not go through this simply does not get the narrowing rather than
+    /// getting it wrongly.
+    fn tc_seq(&mut self, stmts: &'a [Statement<'a>]) {
+        let saved = self.narrowed.clone();
+        for st in stmts {
+            self.tc_stmt(st);
+            if let Statement::IfStatement(i) = st {
+                if i.alternate.is_none() && stmt_returns(&i.consequent) {
+                    self.narrow(&i.test, false);
+                }
+            }
+        }
+        self.narrowed = saved;
+    }
+
+    /// The underlying source of `new ReadableStream`, checked at the call.
+    ///
+    /// Three functions, each with the signature the standard gives it, and
+    /// nothing else: `type: "bytes"` is the BYOB reader, which waits on the
+    /// aliasing decision, and a strategy is a shape nothing here reads yet.
+    /// Both say so by name rather than being taken and ignored.
+    fn stream_source(&mut self, e: &'a Expression<'a>, ctl: &Ty) {
+        let Expression::ObjectExpression(o) = e else {
+            self.err(
+                e.span(),
+                "the source has to be written out at the call here, as `{ pull(c) { ... } }`",
+            );
+            return;
+        };
+        // Answering nothing rather than `Awaitable<Void>`, which is the type
+        // `serve`'s handler uses and which works there because both its arms
+        // answer a pointer. `void` and `Promise<void>` do not agree about even
+        // that, so a source written one way and called the other reads a
+        // return register nobody wrote; an `async` one is refused below rather
+        // than called and hoped about.
+        let takes_ctl = Ty::Fn(Box::new(crate::ty::FnTy {
+            params: vec![ctl.clone()],
+            ret: Ty::Void,
+        }));
+        let takes_none = Ty::Fn(Box::new(crate::ty::FnTy {
+            params: Vec::new(),
+            ret: Ty::Void,
+        }));
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                self.err(e.span(), "spreading into a stream source is not supported");
+                continue;
+            };
+            let Some(name) = p.key.static_name() else {
+                self.err(e.span(), "a computed key in a stream source is not supported");
+                continue;
+            };
+            let want = match name.as_ref() {
+                "start" | "pull" => &takes_ctl,
+                "cancel" => &takes_none,
+                "type" => {
+                    self.err(
+                        p.value.span(),
+                        "`type: \"bytes\"` is the BYOB reader, which is not built yet",
+                    );
+                    continue;
+                }
+                other => {
+                    self.err(
+                        p.value.span(),
+                        format!("`{other}` is not a field of a `ReadableStream` source"),
+                    );
+                    continue;
+                }
+            };
+            if let Expression::ArrowFunctionExpression(a) = &p.value {
+                if a.r#async {
+                    self.err(
+                        p.value.span(),
+                        format!("an `async {name}` is not built yet: a source that may or may not answer a promise has no one calling convention, so this one answers nothing"),
+                    );
+                    continue;
+                }
+            }
+            if let Expression::FunctionExpression(f) = &p.value {
+                if f.r#async {
+                    self.err(
+                        p.value.span(),
+                        format!("an `async {name}` is not built yet: a source that may or may not answer a promise has no one calling convention, so this one answers nothing"),
+                    );
+                    continue;
+                }
+            }
+            let got = self.tc_expr(&p.value, Some(want));
+            self.check(p.value.span(), &got, want);
+        }
+    }
+
+    /// `new Response(body, { status, headers })`, checked at the call.
+    ///
+    /// The object has to be written out here rather than passed in, which is
+    /// what lets the names be read now: an option this does not have is an
+    /// error naming it, where a runtime read would have been a default nobody
+    /// asked for. What the values are is ordinary type checking.
+    fn response_init(&mut self, e: &'a Expression<'a>) {
+        let Expression::ObjectExpression(o) = e else {
+            self.err(
+                e.span(),
+                "the init has to be written out at the call here, as `{ status: 404 }`",
+            );
+            return;
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                self.err(e.span(), "spreading into a `Response` init is not supported");
+                continue;
+            };
+            let Some(name) = p.key.static_name() else {
+                self.err(e.span(), "a computed key in a `Response` init is not supported");
+                continue;
+            };
+            match name.as_ref() {
+                "status" => {
+                    let got = self.tc_expr(&p.value, Some(&Ty::Num));
+                    self.check(p.value.span(), &got, &Ty::Num);
+                }
+                "headers" => self.response_init_headers(&p.value),
+                "statusText" => self.err(
+                    p.value.span(),
+                    "`statusText` is not built yet; the status line's words come from the code",
+                ),
+                other => self.err(
+                    p.value.span(),
+                    format!("`{other}` is not an option of a `Response` init"),
+                ),
+            }
+        }
+    }
+
+    fn response_init_headers(&mut self, e: &'a Expression<'a>) {
+        let Expression::ObjectExpression(o) = e else {
+            self.err(
+                e.span(),
+                "the headers have to be written out at the call here, as `{ \"content-type\": \"text/html\" }`",
+            );
+            return;
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                self.err(e.span(), "spreading into a header set is not supported");
+                continue;
+            };
+            if p.key.static_name().is_none() {
+                self.err(e.span(), "a computed header name is not supported");
+                continue;
+            }
+            let got = self.tc_expr(&p.value, Some(&Ty::Str));
+            self.check(p.value.span(), &got, &Ty::Str);
+        }
     }
 
     /// Flow narrowing for the shapes that actually appear in code:
@@ -4559,6 +4751,44 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// An options object written out at the call, whose fields are all
+    /// booleans from a known set.
+    ///
+    /// The compiler reads these at the call site rather than laying an object
+    /// out, so what it accepts has to be exactly what it can read: a literal,
+    /// with `true` or `false` against a name the standard has. A misspelled
+    /// option that was quietly ignored is how a `fatal` decoder stops being
+    /// fatal without anything saying so.
+    fn check_flag_options(&mut self, e: &'a Expression<'a>, allowed: &[&str], what: &str) {
+        let Expression::ObjectExpression(o) = e else {
+            self.err(
+                e.span(),
+                format!("`{what}` options have to be written out here, as `{{ fatal: true }}`"),
+            );
+            return;
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                self.err(e.span(), format!("`{what}` options take no spread"));
+                continue;
+            };
+            let Some(name) = p.key.static_name() else {
+                self.err(e.span(), format!("`{what}` options take a plain name"));
+                continue;
+            };
+            if !allowed.contains(&name.as_ref()) {
+                self.err(
+                    e.span(),
+                    format!("`{what}` has no `{name}` option; it takes {}", allowed.join(" and ")),
+                );
+                continue;
+            }
+            if !matches!(p.value, Expression::BooleanLiteral(_)) {
+                self.err(e.span(), format!("`{name}` has to be written as `true` or `false` here"));
+            }
+        }
+    }
+
     fn tc_new(&mut self, n: &'a NewExpression<'a>) -> Ty {
         let Some(cname) = self.new_target(&n.callee, n.span) else { return Ty::Num };
         // The synthesised `AggregateError` inherits `Error`'s constructor,
@@ -4610,6 +4840,99 @@ impl<'a> Infer<'a> {
                 self.err(n.span, "`new AbortController` takes no arguments");
             }
             return Ty::Controller;
+        }
+        // `new TextDecoder(label, { fatal, ignoreBOM })`. The label is checked
+        // at run time against the Encoding Standard's own table, because a
+        // program may compute one; what is checked here is that it is a string
+        // and that the options are the two flags the standard names.
+        if cname == "TextDecoder" {
+            if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
+                let got = self.tc_expr(e, Some(&Ty::Str));
+                if got.inner() != &Ty::Str {
+                    self.err(e.span(), format!("a `TextDecoder` label is a string; this is a {got}"));
+                }
+            }
+            if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                self.check_flag_options(e, &["fatal", "ignoreBOM"], "TextDecoder");
+            }
+            if n.arguments.len() > 2 {
+                self.err(n.span, "`new TextDecoder` takes a label and its options");
+            }
+            return Ty::TextDecoder;
+        }
+        if cname == "TextEncoder" {
+            if !n.arguments.is_empty() {
+                self.err(n.span, "`new TextEncoder` takes no arguments; it is always UTF-8");
+            }
+            return Ty::TextEncoder;
+        }
+        if cname == "Headers" {
+            if !n.arguments.is_empty() {
+                self.err(
+                    n.span,
+                    "`new Headers` takes no arguments here; set the fields you want on it",
+                );
+            }
+            return Ty::Headers;
+        }
+        // `new ReadableStream({ start, pull, cancel })`. The underlying source
+        // is an object literal whose fields are functions, written out at the
+        // call: the names are read here, so a field this does not have is an
+        // error naming it, and each function is checked against the signature
+        // the standard gives it.
+        //
+        // Bytes, because that is what a body is and what `enqueue` takes. A
+        // stream of anything else would have to infer its element from the
+        // source, which is a different question and not one anything asks yet.
+        if cname == "ReadableStream" {
+            let elem = Ty::TypedArray(crate::ty::Prim::U8);
+            let ctl = Ty::StreamController(Box::new(elem.clone()));
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => self.stream_source(e, &ctl),
+                None => self.err(
+                    n.span,
+                    "`new ReadableStream` needs a source here, as `{ pull(c) { ... } }`",
+                ),
+            }
+            if n.arguments.len() > 1 {
+                self.err(n.span, "`new ReadableStream` takes a source and a strategy, and the strategy is not built yet");
+            }
+            return Ty::ReadableStream(Box::new(elem));
+        }
+        if cname == "Response" {
+            // A string body or a byte one, which are the two forms the
+            // standard's own body extraction produces and the two the runtime
+            // can write. The second argument is `{ status, headers }`, which
+            // is an object literal the runtime would have to be handed a
+            // layout for; `response.headers.set(...)` is how a header is added
+            // meanwhile, and it is what the specification's own mutable
+            // `Headers` is for.
+            if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
+                let got = self.tc_expr(e, None);
+                let ok = matches!(
+                    got.inner(),
+                    Ty::Str | Ty::TypedArray(_) | Ty::ReadableStream(_)
+                );
+                if !ok {
+                    self.err(
+                        e.span(),
+                        format!(
+                            "`new Response` takes a string, a `Uint8Array` or a `ReadableStream` body here; this is a {got}"
+                        ),
+                    );
+                }
+            }
+            // `{ status, headers }`, written out at the call. The names are
+            // read here rather than at run time, so a misspelling is an error
+            // naming it rather than a default nobody asked for; the values are
+            // ordinary expressions of the type each option takes.
+            if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                self.response_init(e);
+            }
+            if n.arguments.len() > 2 {
+                self.err(n.span, "`new Response` takes a body and an init, and nothing after them");
+            }
+            return Ty::Response;
         }
         if let Some(p) = crate::ty::Prim::from_name(&cname) {
             // A length, and only a length. The other constructors JavaScript
@@ -5224,6 +5547,25 @@ impl<'a> Infer<'a> {
                         self.err(m.span, format!("`{recv}` has no method `{prop}`"));
                         return Ty::Num;
                     }
+                }
+            }
+
+            // The same `{ value, done }` an async generator's `next()`
+            // answers, because it is the same question: one more or the end.
+            if let Ty::StreamReader(t) = &recv {
+                if prop == "read" {
+                    if !c.arguments.is_empty() {
+                        self.err(
+                            m.span,
+                            "`read` with a view is the BYOB reader, which is not built yet",
+                        );
+                    }
+                    let fields = vec![
+                        Field { name: "value".into(), ty: (**t).clone().opt(), repr: Repr::F64 },
+                        Field { name: "done".into(), ty: Ty::Bool, repr: Repr::F64 },
+                    ];
+                    let step = Ty::Shape(self.intern_shape(fields));
+                    return Ty::Promise(Box::new(step));
                 }
             }
 
@@ -5899,9 +6241,7 @@ impl<'a> Infer<'a> {
                         .cur_fn
                         .replace(FnKey::Method(cname.clone(), format!("$acc.{pname}")));
                     if let Some(b) = &f.body {
-                        for s in &b.statements {
-                            self.tc_stmt(s);
-                        }
+                        self.tc_seq(&b.statements);
                     }
                     self.cur_fn = prev;
                 }
@@ -6133,7 +6473,10 @@ impl<'a> Infer<'a> {
                     self.demote_for_snapshot(&t);
                 }
                 let bound_elem = match arr_ty {
-                    Some(Ty::Array(e)) | Some(Ty::Gen(e)) | Some(Ty::AsyncGen(e)) => Some(e),
+                    Some(Ty::Array(e))
+                    | Some(Ty::Gen(e))
+                    | Some(Ty::AsyncGen(e))
+                    | Some(Ty::ReadableStream(e)) => Some(e),
                     _ => None,
                 };
                 if let (ForStatementLeft::VariableDeclaration(d), Some(e)) = (&s.left, bound_elem) {
@@ -6449,7 +6792,13 @@ impl<'a> Infer<'a> {
                         // agree by construction. Everything else is a dense
                         // snapshot the runtime built out of doubles.
                         let src = self.a.ty.get(&sp.argument.node_id()).cloned();
-                        let from_array = matches!(src.as_ref().map(|t| t.inner()), Some(Ty::Array(_)));
+                        // A typed array's payload widens to an integer, so
+                        // it agrees with an integer element the same way an
+                        // array's own payload does.
+                        let from_array = matches!(
+                            src.as_ref().map(|t| t.inner()),
+                            Some(Ty::Array(_) | Ty::TypedArray(_))
+                        );
                         if num_elems && !from_array {
                             self.demote_elem();
                         }
@@ -7678,8 +8027,15 @@ impl<'a> Infer<'a> {
         let declared_ret = match ret_ann {
             Some(a) => Some(self.resolve(&a.type_annotation)),
             // `Never` in a hint means the caller wants the return type
-            // inferred, which is how `map` gets its element type.
-            None => hint_fn.as_ref().map(|f| f.ret.clone()).filter(|t| *t != Ty::Never),
+            // inferred, which is how `map` gets its element type. So does
+            // `Awaitable`, and for the same reason: the position accepts the
+            // value or a promise of it, so which one this body answers is the
+            // body's to say. Taking the hint literally would give an
+            // unannotated handler a type no expression can have.
+            None => hint_fn
+                .as_ref()
+                .map(|f| f.ret.clone())
+                .filter(|t| *t != Ty::Never && !matches!(t, Ty::Awaitable(_))),
         };
         let ret = match declared_ret {
             Some(t) => t,
@@ -7739,11 +8095,7 @@ impl<'a> Infer<'a> {
         let prev = self.cur_fn.replace(FnKey::Lambda(node));
         let prev_async = std::mem::replace(&mut self.in_async, is_async);
         match &body {
-            LamBody::Block(b) => {
-                for s in &b.statements {
-                    self.tc_stmt(s);
-                }
-            }
+            LamBody::Block(b) => self.tc_seq(&b.statements),
             LamBody::Expr(e) => {
                 let got = self.tc_expr(e, Some(&inner_ret));
                 if inner_ret != Ty::Void {

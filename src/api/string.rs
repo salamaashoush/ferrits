@@ -48,7 +48,12 @@ members! {
         fn charAt(Num) -> Str = Lower::Rt("ts_str_char_at", &[Recv, At(0)]);
         fn at(Num) -> Str = Lower::Rt("ts_str_char_at", &[Recv, At(0)]);
         fn charCodeAt(Num) -> Num = Lower::Rt("ts_str_char_code_at", &[Recv, At(0)]);
-        fn codePointAt(Num) -> Num = Lower::Rt("ts_str_char_code_at", &[Recv, At(0)]);
+        // Not the same helper as `charCodeAt`, which is what it used to be:
+        // outside the basic plane one answers a surrogate and the other the
+        // code point, and outside the string one answers NaN and the other
+        // `undefined`, which is why this one is optional.
+        fn codePointAt(Num) -> (Opt<Num>) =
+            Lower::Rt("ts_str_code_point_at", &[Recv, At(0)]);
 
         fn replace(Str, Str) -> Str =
             Lower::Rt("ts_str_replace", &[Recv, At(0), At(1), Const(B(false))]);

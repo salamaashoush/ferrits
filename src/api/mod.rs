@@ -131,7 +131,13 @@ impl Member {
 /// every other unreachable branch here answers.
 pub fn elem_of(t: &Ty) -> Ty {
     match t.inner() {
-        Ty::Array(e) | Ty::Set(e) | Ty::Iter(e) | Ty::Promise(e) => (**e).clone(),
+        Ty::Array(e)
+        | Ty::Set(e)
+        | Ty::Iter(e)
+        | Ty::Promise(e)
+        | Ty::ReadableStream(e)
+        | Ty::StreamReader(e)
+        | Ty::StreamController(e) => (**e).clone(),
         // A typed array's element is a number whatever its width, which is
         // storage rather than type.
         Ty::TypedArray(_) => Ty::Num,
@@ -163,10 +169,43 @@ pub fn val_of(t: &Ty) -> Ty {
 /// from the surrounding closure.
 macro_rules! t {
     ($r:expr, Str) => { Ty::Str };
+    // The encodings this runtime decodes, as the literal union node's own
+    // types give the parameter. Anything else was being accepted and then
+    // ignored, so `readFile(p, "hex")` answered the UTF-8 reading of the
+    // bytes; naming the set is what turns that into an error naming it.
+    // Sorted, because `StrSet` holds its members that way.
+    ($r:expr, Enc) => { Ty::StrSet(vec!["utf-8".into(), "utf8".into()]) };
     ($r:expr, Num) => { Ty::Num };
     ($r:expr, Bool) => { Ty::Bool };
     ($r:expr, Void) => { Ty::Void };
     ($r:expr, Never) => { Ty::Never };
+    ($r:expr, Stats) => { Ty::Stats };
+    ($r:expr, FileHandle) => { Ty::FileHandle };
+    ($r:expr, Socket) => { Ty::Socket };
+    ($r:expr, Listener) => { Ty::Listener };
+    ($r:expr, Server) => { Ty::Server };
+    ($r:expr, Request) => { Ty::Request };
+    ($r:expr, Response) => { Ty::Response };
+    ($r:expr, Headers) => { Ty::Headers };
+    ($r:expr, TextDecoder) => { Ty::TextDecoder };
+    ($r:expr, TextEncoder) => { Ty::TextEncoder };
+    ($r:expr, Stream<$inner:tt>) => { Ty::ReadableStream(Box::new(t!($r, $inner))) };
+    ($r:expr, Reader<$inner:tt>) => { Ty::StreamReader(Box::new(t!($r, $inner))) };
+    ($r:expr, Controller<$inner:tt>) => {
+        Ty::StreamController(Box::new(t!($r, $inner)))
+    };
+    // The value or a promise of it. Only a callback's return position uses
+    // this, and it is what lets one line accept a handler either way.
+    ($r:expr, Await<$inner:tt>) => { Ty::Awaitable(Box::new(t!($r, $inner))) };
+    // `T | null`, which is not the same as `T | undefined`: `Headers.get`
+    // answers the first and a missing property answers the second, and a
+    // program can tell them apart.
+    ($r:expr, Null<$inner:tt>) => {
+        t!($r, $inner).opt_with(crate::ty::Nullish::NULL)
+    };
+    // The bytes a socket reads into and writes from. A width is storage, so
+    // there is one spelling here and `Prim` is what would grow.
+    ($r:expr, Bytes) => { Ty::TypedArray(crate::ty::Prim::U8) };
     // The receiver itself, for a method that answers the thing it was called
     // on: `fill`, `set`, `sort`, `reverse`.
     ($r:expr, Self) => { $r.clone() };
@@ -248,6 +287,7 @@ use Lit::Bool as B;
 use Lit::F64 as F;
 use Lit::Int as I;
 use Lit::Str as S;
+use Lit::Undef as U;
 
 mod array;
 mod arraybuffer;
@@ -261,6 +301,7 @@ mod crypto;
 mod date;
 mod error;
 mod events;
+mod filehandle;
 mod fs;
 mod fs_promises;
 mod globals;
@@ -271,6 +312,7 @@ mod iterator;
 mod json;
 mod map;
 mod math;
+mod net;
 mod number;
 mod object;
 mod os;
@@ -281,10 +323,12 @@ mod proxy;
 mod reflect;
 mod regexp;
 mod set;
+mod stats;
 mod stream;
 mod string;
 mod symbol;
 mod temporal;
+mod text;
 mod url;
 mod util;
 mod weak;
@@ -305,6 +349,7 @@ static TABLES: &[&[Member]] = &[
     date::MEMBERS,
     error::MEMBERS,
     events::MEMBERS,
+    filehandle::MEMBERS,
     fs::MEMBERS,
     fs_promises::MEMBERS,
     globals::MEMBERS,
@@ -315,6 +360,7 @@ static TABLES: &[&[Member]] = &[
     json::MEMBERS,
     map::MEMBERS,
     math::MEMBERS,
+    net::MEMBERS,
     number::MEMBERS,
     object::MEMBERS,
     os::MEMBERS,
@@ -325,10 +371,12 @@ static TABLES: &[&[Member]] = &[
     reflect::MEMBERS,
     regexp::MEMBERS,
     set::MEMBERS,
+    stats::MEMBERS,
     stream::MEMBERS,
     string::MEMBERS,
     symbol::MEMBERS,
     temporal::MEMBERS,
+    text::MEMBERS,
     url::MEMBERS,
     util::MEMBERS,
     weak::MEMBERS,
@@ -346,6 +394,8 @@ pub static MODULES: &[&str] = &[
     "fs",
     "fs/promises",
     "http",
+    "net",
+    "net/promises",
     "os",
     "path",
     "process",
@@ -377,8 +427,32 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         Ty::Array(_) => Some("Array.prototype"),
         Ty::Map(..) => Some("Map.prototype"),
         Ty::Set(_) => Some("Set.prototype"),
+        Ty::Stats => Some("Stats.prototype"),
+        Ty::FileHandle => Some("FileHandle.prototype"),
+        Ty::Socket => Some("Socket.prototype"),
+        Ty::Listener => Some("Listener.prototype"),
+        Ty::Server => Some("Server.prototype"),
+        Ty::Request => Some("Request.prototype"),
+        Ty::Response => Some("Response.prototype"),
+        Ty::ReadableStream(_) => Some("ReadableStream.prototype"),
+        Ty::StreamReader(_) => Some("ReadableStreamDefaultReader.prototype"),
+        Ty::StreamController(_) => Some("ReadableStreamDefaultController.prototype"),
+        Ty::Headers => Some("Headers.prototype"),
+        Ty::TextDecoder => Some("TextDecoder.prototype"),
+        Ty::TextEncoder => Some("TextEncoder.prototype"),
         _ => None,
     }
+}
+
+/// A property read off a receiver, such as `stats.size`.
+///
+/// The same table the methods come from, so a value's fields and its methods
+/// cannot disagree about which type they belong to. `Stats` is the surface
+/// this exists for: fourteen numbers that would otherwise be fourteen
+/// hand-written arms in two files.
+pub fn property_on(recv: &Ty, name: &str) -> Option<&'static Member> {
+    let m = find(surface_of(recv)?, name)?;
+    if m.is_property { Some(m) } else { None }
 }
 
 /// Whether the table names this surface at all.

@@ -66,6 +66,78 @@ pub enum Ty {
     /// at `await` as well as at `yield`, so a step is a promise rather than a
     /// value and the scheduler drives the gaps between yields.
     AsyncGen(Box<Ty>),
+    /// What `stat` answers: a `struct stat`'s fields as the numbers node
+    /// exposes, and the mode tests over them. Counted, and built by the
+    /// completion on the loop thread like any other value a pool thread's work
+    /// produces.
+    Stats,
+    /// An open descriptor with an owner. `open` answers one, `close` gives the
+    /// descriptor back, and dropping the last reference closes it too, so a
+    /// handle cannot outlive its file the way a bare number can.
+    FileHandle,
+    /// A connected socket, and the listening socket that answers them.
+    ///
+    /// Two types over one runtime object, exactly as `AbortController` and
+    /// `AbortSignal` are: what may be asked of a listener and what may be
+    /// asked of a connection do not overlap, and nothing at run time tells
+    /// them apart. The distinction is the type checker's, which is what makes
+    /// `listener.read()` an error naming it rather than a read of the
+    /// backlog.
+    Socket,
+    Listener,
+    /// The Web-standard HTTP surface: what `serve` answers, what a handler is
+    /// given, what it answers, and the field list either of those carries.
+    ///
+    /// `Request` and `Response` are one runtime object under two types for the
+    /// same reason `Socket` and `Listener` are: a method and a target belong to
+    /// one and a status to the other, and nothing else about them differs
+    /// enough to be worth two layouts. What the split buys is that
+    /// `response.method` does not compile.
+    Server,
+    Request,
+    Response,
+    Headers,
+    /// The Encoding Standard's pair, which WinterTC's Minimum Common API
+    /// requires. One runtime object under two types again: neither holds
+    /// anything a decode does not, and what the split buys is that
+    /// `encoder.decode(b)` does not compile.
+    TextDecoder,
+    TextEncoder,
+    /// A `ReadableStream<T>`, which WinterTC requires and which four surfaces
+    /// are defined in terms of: `Request.body` and `Response.body`, the
+    /// encoding streams, `fetch`, and TC55's `Socket`.
+    ///
+    /// Its own type rather than a reuse of `AsyncGen`, which it steps like and
+    /// is otherwise nothing like: a stream has `getReader`, `cancel`, `locked`,
+    /// `tee` and `pipeTo`, and `Response.body` has to *be* a `ReadableStream`
+    /// by name for a program that asks. What the two do share is the pair
+    /// `for await` lowers to, a promise per step and a question about whether
+    /// it was the last, so the loop is an arm in a match rather than a second
+    /// lowering.
+    ReadableStream(Box<Ty>),
+    /// The reader a stream is locked to. An object of its own rather than the
+    /// stream under a second type, which is what `Socket` and `Listener` are:
+    /// what the second object buys is that a reader which has given its lock
+    /// back is finished, and using it again is a `TypeError` rather than a read
+    /// that happens to work because the stream never stopped being itself.
+    StreamReader(Box<Ty>),
+    /// The controller a program's own stream is filled through, which is the
+    /// stream under a second type the way `Socket` and `Listener` are: nothing
+    /// at run time tells them apart, and what the split buys is that
+    /// `controller.getReader()` does not compile.
+    StreamController(Box<Ty>),
+    /// `T` or a promise of it, which is what a handler may answer.
+    ///
+    /// It exists only in `src/api/`, as the return of a callback the table
+    /// declares, and no source syntax produces one. What it buys is that
+    /// `serve` accepts both `(req) => Response` and the `async` form without
+    /// the table needing two signatures for one name, and without the
+    /// runtime being told: a `Request` and a `Response` carry a kind word, so
+    /// the call site can see which came back.
+    ///
+    /// A general `A | B` would subsume it and is a much larger thing. This is
+    /// the same kind of special-cased union `Opt` and `StrSet` already are.
+    Awaitable(Box<Ty>),
     /// `AbortController` and the `AbortSignal` it owns. Two types and one
     /// object: `.signal` is the identity, and nothing at run time tells them
     /// apart, so the distinction is entirely the type checker's.
@@ -200,6 +272,20 @@ impl Ty {
                 | Ty::AsyncGen(_)
                 | Ty::Controller
                 | Ty::Signal
+                | Ty::Stats
+                | Ty::FileHandle
+                | Ty::Socket
+                | Ty::Listener
+                | Ty::Server
+                | Ty::Request
+                | Ty::Response
+                | Ty::Headers
+                | Ty::TextDecoder
+                | Ty::TextEncoder
+                | Ty::ReadableStream(_)
+                | Ty::StreamReader(_)
+                | Ty::StreamController(_)
+                | Ty::Awaitable(_)
                 | Ty::Group(_)
                 | Ty::Tuple(_)
                 | Ty::Null
@@ -311,6 +397,15 @@ impl Ty {
             (Ty::StrSet(a), Ty::StrSet(w)) => a.iter().all(|m| w.contains(m)),
             (Ty::Opt(s, sn), Ty::Opt(w, wn)) => wn.covers(*sn) && s.assignable_to(w),
             (s, Ty::Opt(w, _)) => s.assignable_to(w),
+            // Either the value or a promise of it, which is the whole of what
+            // the type means.
+            (Ty::Promise(p), Ty::Awaitable(w)) => p.assignable_to(w),
+            (s, Ty::Awaitable(w)) => s.assignable_to(w),
+            // A function may answer something more specific than the position
+            // asks for. That is ordinary return covariance and it is the only
+            // direction that is sound: the parameters have to match exactly,
+            // because a caller passes what the target's type promised.
+            (Ty::Fn(a), Ty::Fn(b)) if a.params == b.params => a.ret.assignable_to(&b.ret),
             _ => false,
         }
     }
@@ -348,6 +443,20 @@ impl std::fmt::Display for Ty {
             Ty::AsyncGen(t) => write!(f, "AsyncGenerator<{t}>"),
             Ty::Controller => f.write_str("AbortController"),
             Ty::Signal => f.write_str("AbortSignal"),
+            Ty::Stats => f.write_str("Stats"),
+            Ty::FileHandle => f.write_str("FileHandle"),
+            Ty::Socket => f.write_str("Socket"),
+            Ty::Listener => f.write_str("Listener"),
+            Ty::Server => f.write_str("Server"),
+            Ty::Request => f.write_str("Request"),
+            Ty::Response => f.write_str("Response"),
+            Ty::ReadableStream(e) => write!(f, "ReadableStream<{e}>"),
+            Ty::StreamReader(e) => write!(f, "ReadableStreamDefaultReader<{e}>"),
+            Ty::StreamController(e) => write!(f, "ReadableStreamDefaultController<{e}>"),
+            Ty::Headers => f.write_str("Headers"),
+            Ty::TextDecoder => f.write_str("TextDecoder"),
+            Ty::TextEncoder => f.write_str("TextEncoder"),
+            Ty::Awaitable(t) => write!(f, "{t} | Promise<{t}>"),
             Ty::Group(t) => write!(f, "TaskGroup<{t}>"),
             Ty::Union(i) => write!(f, "union#{i}"),
             Ty::StrLit(v) => write!(f, "\"{v}\""),

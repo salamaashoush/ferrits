@@ -7,7 +7,7 @@ members! {
         // Node hands back a Buffer when no encoding is given, and there is no
         // Buffer type here yet, so the encoding is required rather than
         // silently returning something else.
-        fn readFileSync(Str, Str) -> Str = Lower::Rt("ts_read_file", &[At(0)]);
+        fn readFileSync(Str, Enc) -> Str = Lower::Rt("ts_read_file", &[At(0)]);
         fn writeFileSync(Str, Str) -> Void =
             Lower::Rt("ts_write_file", &[At(0), At(1), Const(B(false))]);
         fn appendFileSync(Str, Str) -> Void =

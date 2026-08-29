@@ -248,13 +248,19 @@ fn main() {
         // whatever the toolchain happened to default to, so a compiler upgrade
         // could change the language under it.
         "-std=c23".into(),
-        // Pinning the standard also sets `__STRICT_ANSI__`, and musl then
+        // Pinning the standard also sets `__STRICT_ANSI__`, and libc then
         // hides `clock_gettime` behind a feature macro, so the runtime did not
-        // compile on Linux at all. This asks for POSIX 2008, which is what it
-        // actually uses, and the Darwin escape keeps kqueue visible once that
+        // compile on Linux at all. This asks for POSIX 2008, which is most of
+        // what it uses, and the Darwin escape keeps kqueue visible once that
         // narrows the namespace. The second is an unknown macro on Linux.
         "-D_POSIX_C_SOURCE=200809L".into(),
         "-D_DARWIN_C_SOURCE".into(),
+        // Asking for POSIX alone is not enough: glibc guards `realpath` behind
+        // `__USE_XOPEN_EXTENDED`, which POSIX 2008 does not set, so a Linux
+        // build failed to compile `fs.c` while macOS was happy. This is the
+        // Linux counterpart of the Darwin escape and it turns the ordinary
+        // declarations back on without giving up the standard.
+        "-D_DEFAULT_SOURCE".into(),
     ];
     cflags.extend(C_WARNINGS.iter().map(|s| (*s).to_string()));
     // C has no exceptions, so clang marks every function in the runtime
@@ -385,6 +391,7 @@ fn abi_check() {
     for unit in locate_runtime() {
         let out = Command::new(clang())
             .args(["-std=c23", "-S", "-emit-llvm", "-O0", "-o", "-"])
+            .arg(vendor_include())
             .arg(&unit)
             .output();
         match out {
@@ -452,6 +459,7 @@ fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
     use std::hash::{Hash, Hasher};
 
     let sources = locate_runtime();
+    let vendored = locate_vendor();
     let dir = sources
         .first()
         .and_then(|p| p.parent())
@@ -468,20 +476,15 @@ fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
     }
     cflags.hash(&mut h);
 
-    // Every source and every header, by content. A header changes the objects
-    // of each unit that includes it, and nothing here tracks which.
-    let mut inputs: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            matches!(p.extension().and_then(|e| e.to_str()), Some("c") | Some("h"))
-        })
-        .collect();
+    // Every source and every header, by content, `runtime/vendor` included: a
+    // header changes the objects of each unit that includes it and nothing here
+    // tracks which, and a vendored parser left out of the key would leave a
+    // build linking objects from the version before it was updated.
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    collect_sources(&dir, &mut inputs);
     inputs.sort();
     for p in &inputs {
-        p.file_name().hash(&mut h);
+        p.hash(&mut h);
         match std::fs::read(p) {
             Ok(bytes) => {
                 bytes.len().hash(&mut h);
@@ -493,8 +496,12 @@ fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
     let key = format!("{:016x}", h.finish());
 
     let cache = std::env::temp_dir().join("tsllvm-rt").join(&key);
-    let objects: Vec<PathBuf> =
-        RUNTIME_UNITS.iter().map(|u| cache.join(format!("{u}.o"))).collect();
+    let names: Vec<String> = RUNTIME_UNITS
+        .iter()
+        .chain(VENDOR_UNITS.iter())
+        .map(|u| format!("{}.o", u.replace('/', "_")))
+        .collect();
+    let objects: Vec<PathBuf> = names.iter().map(|n| cache.join(n)).collect();
     if objects.iter().all(|o| o.is_file()) {
         return objects;
     }
@@ -505,10 +512,16 @@ fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
     if let Err(e) = std::fs::create_dir_all(&staging) {
         fail(&format!("creating {}: {e}", staging.display()));
     }
-    for (unit, src) in RUNTIME_UNITS.iter().zip(&sources) {
-        let out = staging.join(format!("{unit}.o"));
+    // The vendored ones are compiled from the same flags with this project's
+    // warnings taken back out, which is the only difference between them.
+    let vendor_flags: Vec<String> =
+        cflags.iter().filter(|f| !C_WARNINGS.contains(&f.as_str())).cloned().collect();
+    for (i, src) in sources.iter().chain(vendored.iter()).enumerate() {
+        let flags = if i < sources.len() { cflags } else { &vendor_flags[..] };
+        let out = staging.join(&names[i]);
         let status = Command::new(clang())
-            .args(cflags)
+            .args(flags)
+            .arg(vendor_include())
             .arg("-c")
             .arg(src)
             .arg("-o")
@@ -524,9 +537,22 @@ fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
     // Another build may have won the race, in which case its set is as good as
     // this one: the key is the content.
     if std::fs::rename(&staging, &cache).is_err() && !objects.iter().all(|o| o.is_file()) {
-        return RUNTIME_UNITS.iter().map(|u| staging.join(format!("{u}.o"))).collect();
+        return names.iter().map(|n| staging.join(n)).collect();
     }
     objects
+}
+
+/// Every `.c` and `.h` under the runtime, `vendor` included.
+fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_sources(&p, out);
+        } else if matches!(p.extension().and_then(|x| x.to_str()), Some("c") | Some("h")) {
+            out.push(p);
+        }
+    }
 }
 
 /// The runtime's translation units, in the order a reader should meet them.
@@ -535,15 +561,39 @@ fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 9] = [
-    "core.c", "text.c", "collections.c", "bytes.c", "except.c", "poll.c",
-    "pool.c", "sys.c", "async.c",
+const RUNTIME_UNITS: [&str; 14] = [
+    "core.c", "text.c", "encoding.c", "collections.c", "bytes.c", "except.c",
+    "poll.c", "pool.c", "sys.c", "fs.c", "net.c", "stream.c", "http.c",
+    "async.c",
 ];
 
-fn locate_runtime() -> Vec<PathBuf> {
+/// The vendored ones, which are somebody else's code and are compiled without
+/// this project's warning set.
+///
+/// `-Werror` over generated C reports things nobody here can act on, and
+/// turning a single warning off for everyone to accommodate it would be worse.
+/// The standard, the optimisation level and `-flto` are still the same, so the
+/// object is the same kind of object every other unit produces.
+const VENDOR_UNITS: [&str; 1] = ["vendor/picohttpparser/picohttpparser.c"];
+
+fn runtime_dir() -> PathBuf {
     let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime");
-    let dir = if here.exists() { here } else { PathBuf::from("runtime") };
+    if here.exists() { here } else { PathBuf::from("runtime") }
+}
+
+fn locate_runtime() -> Vec<PathBuf> {
+    let dir = runtime_dir();
     RUNTIME_UNITS.iter().map(|u| dir.join(u)).collect()
+}
+
+fn locate_vendor() -> Vec<PathBuf> {
+    let dir = runtime_dir();
+    VENDOR_UNITS.iter().map(|u| dir.join(u)).collect()
+}
+
+/// Where `picohttpparser.h` is, for the units that include it.
+fn vendor_include() -> String {
+    format!("-I{}", runtime_dir().join("vendor/picohttpparser").display())
 }
 
 fn line_col(src: &str, offset: usize) -> (usize, usize) {

@@ -1,16 +1,125 @@
 //! `node:fs/promises`. Node spells the promise-returning half of fs as its
 //! own module, so this is `import { readFile } from "node:fs/promises"`.
 //!
-//! node spells the promise-returning half of fs as its own module, so this
-//! is `import { readFile } from "node:fs/promises"` and not a property.
+//! Every one of these is the same shape and the sameness is the point: a plain
+//! C struct across the boundary, the syscall on a pool thread, and the counted
+//! value built in the completion on the loop thread. The rule is in `pool.h`
+//! and it is not advisory, so none of them needs anything here beyond a line.
+//!
+//! The message a rejection carries is node's, which is libuv's error table
+//! rather than `strerror`'s, and the syscall it names is node's too: `truncate`
+//! reports against `open`, `readdir` against `scandir`, `utimes` against
+//! `utime`, and `rm` and `cp` raise errors of node's own when handed a
+//! directory. Those are the arguments the table passes that the source never
+//! wrote.
 
 use super::*;
+
+// Which error a failure is reported as, for the two calls that do not simply
+// pass the syscall's through. `runtime/fs.c` names the same two.
+const RM_DIR: i64 = 1;
+const CP_DIR: i64 = 2;
 
 members! {
     "fs/promises" {
         // The encoding is required for the same reason it is on readFileSync:
-        // node hands back a Buffer without one.
-        fn readFile(Str, Str) -> (Promise<Str>) =
+        // node hands back a Buffer without one. It is spelled as the set of
+        // encodings that are actually decoded rather than as `string`, because
+        // the lowering drops the argument: without the set, `readFile(p,
+        // "hex")` would be accepted and answer the UTF-8 reading.
+        fn readFile(Str, Enc) -> (Promise<Str>) =
             Lower::Rt("ts_read_file_async", &[At(0)]);
+
+        // One helper, one flag: whether the descriptor is opened to append or
+        // to truncate.
+        fn writeFile(Str, Str) -> (Promise<Void>) =
+            Lower::Rt("ts_write_file_async", &[At(0), At(1), Const(B(false))]);
+        fn appendFile(Str, Str) -> (Promise<Void>) =
+            Lower::Rt("ts_write_file_async", &[At(0), At(1), Const(B(true))]);
+
+        fn unlink(Str) -> (Promise<Void>) = Lower::Rt("ts_unlink_async", &[At(0)]);
+        // Not `unlink` under another name: node stats first, so a missing path
+        // is reported against `lstat`, and a directory is refused with an
+        // error of node's own rather than the syscall's.
+        fn rm(Str) -> (Promise<Void>) =
+            Lower::Rt("ts_rm_async", &[At(0), Const(I(RM_DIR))]);
+        fn rmdir(Str) -> (Promise<Void>) = Lower::Rt("ts_rmdir_async", &[At(0)]);
+        // Without `recursive` node reports EEXIST rather than swallowing it,
+        // which is where this differs from `mkdirSync` in `fs`.
+        fn mkdir(Str) -> (Promise<Void>) = Lower::Rt("ts_mkdir_async", &[At(0)]);
+        fn access(Str) -> (Promise<Void>) = Lower::Rt("ts_access_async", &[At(0)]);
+        fn rename(Str, Str) -> (Promise<Void>) =
+            Lower::Rt("ts_rename_async", &[At(0), At(1)]);
+        fn copyFile(Str, Str) -> (Promise<Void>) =
+            Lower::Rt("ts_copy_file_async", &[At(0), At(1)]);
+        // `cp` is `copyFile` that stats first, so a directory is refused the
+        // way node refuses it rather than however `open` happens to fail.
+        fn cp(Str, Str) -> (Promise<Void>) =
+            Lower::Rt("ts_cp_async", &[At(0), At(1), Const(I(CP_DIR))]);
+        // Node's order, which is `scandir`'s: the names are sorted with
+        // `strcmp` rather than handed back in the order the directory kept
+        // them, and the error names `scandir` for the same reason.
+        fn readdir(Str) -> (Promise<[Str]>) =
+            Lower::Rt("ts_readdir_async", &[At(0)]);
+
+        // The metadata half. `lstat` is the same call with the link followed
+        // or not, which is one flag.
+        fn stat(Str) -> (Promise<Stats>) =
+            Lower::Rt("ts_stat_async", &[At(0), Const(B(false))]);
+        fn lstat(Str) -> (Promise<Stats>) =
+            Lower::Rt("ts_stat_async", &[At(0), Const(B(true))]);
+
+        // The flags are node's own spelling: "r", "w", "a", "r+", and the rest
+        // of the set `fs.open` takes.
+        fn open(Str, Str) -> (Promise<FileHandle>) =
+            Lower::Rt("ts_open_async", &[At(0), At(1)]);
+
+        fn chmod(Str, Num) -> (Promise<Void>) =
+            Lower::Rt("ts_chmod_async", &[At(0), At(1)]);
+        fn chown(Str, Num, Num) -> (Promise<Void>) =
+            Lower::Rt("ts_chown_async", &[At(0), At(1), At(2), Const(B(false))]);
+        fn lchown(Str, Num, Num) -> (Promise<Void>) =
+            Lower::Rt("ts_chown_async", &[At(0), At(1), At(2), Const(B(true))]);
+        fn link(Str, Str) -> (Promise<Void>) =
+            Lower::Rt("ts_link_async", &[At(0), At(1), Const(B(false))]);
+        fn symlink(Str, Str) -> (Promise<Void>) =
+            Lower::Rt("ts_link_async", &[At(0), At(1), Const(B(true))]);
+        fn readlink(Str) -> (Promise<Str>) =
+            Lower::Rt("ts_readlink_async", &[At(0)]);
+        fn realpath(Str) -> (Promise<Str>) =
+            Lower::Rt("ts_realpath_async", &[At(0)]);
+        // Node opens the path and truncates the descriptor, so a failure here
+        // is reported against `open` rather than against `truncate`.
+        fn truncate(Str, Num) -> (Promise<Void>) =
+            Lower::Rt("ts_truncate_async", &[At(0), AtOr(1, F(0.0))]);
+        // Seconds since the epoch, which is what node takes when it is handed
+        // numbers rather than dates.
+        fn utimes(Str, Num, Num) -> (Promise<Void>) =
+            Lower::Rt("ts_utimes_async", &[At(0), At(1), At(2), Const(B(false))]);
+        fn lutimes(Str, Num, Num) -> (Promise<Void>) =
+            Lower::Rt("ts_utimes_async", &[At(0), At(1), At(2), Const(B(true))]);
+        // Six `X`s are appended to the prefix and the directory that was made
+        // is what comes back.
+        fn mkdtemp(Str) -> (Promise<Str>) = Lower::Rt("ts_mkdtemp_async", &[At(0)]);
+
+        // Declared and not built, each for a reason the compiler would have to
+        // grow something to remove. A program reaching one is told which
+        // member is missing, by name.
+        //
+        // `opendir`, `glob` and `watch` answer async iterators over objects
+        // the compiler would have to lay out. `statfs` answers a `StatFs`,
+        // which is a second `Stats`-shaped type and not yet worth one.
+        // `lchmod` exists on macOS alone and node itself refuses it elsewhere.
+        // `constants` is a namespace of numbers rather than a function.
+        // Node 26's addition. It answers `{ path, remove }` with an
+        // `asyncDispose` beside them, so it needs an object layout the
+        // compiler would have to build and a `using` to be worth having.
+        fn mkdtempDisposable(Str) -> (Promise<Void>) = Lower::Todo;
+        fn opendir(Str) -> (Promise<Void>) = Lower::Todo;
+        fn glob(Str) -> (Promise<Void>) = Lower::Todo;
+        fn watch(Str) -> (Promise<Void>) = Lower::Todo;
+        fn statfs(Str) -> (Promise<Void>) = Lower::Todo;
+        fn lchmod(Str, Num) -> (Promise<Void>) = Lower::Todo;
+        prop constants() -> Num = Lower::Todo;
     }
 }

@@ -20,5 +20,12 @@ members! {
             Lower::Rt("ts_bytes_index_of", &[Recv, At(0), AtOr(1, I(0))]);
         opt1 includes(Num, Num) -> Bool =
             Lower::Rt("ts_bytes_includes", &[Recv, At(0), AtOr(1, I(0))]);
+
+        // The one that is not a call. `at` answers `number | undefined`, which
+        // is a pointer to a boxed double rather than a register, so the range
+        // test is a branch and only the branch that has an element allocates.
+        // A negative index counts back from the end, which is the whole
+        // difference between this and `b[i]`.
+        fn at(Num) -> (Opt<Num>) = Lower::Custom;
     }
 }
