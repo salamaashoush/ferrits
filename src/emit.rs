@@ -36,6 +36,8 @@ pub struct Emitter<'a> {
     body: String,
     tmp: u32,
     used_rt: BTreeSet<&'static str>,
+    /// Whether the entry point has to drain the event loop before it returns.
+    drains_loop: bool,
     /// Types the module needs, emitted once at the top.
     globals: String,
     /// Intrinsic declarations, deduplicated.
@@ -119,6 +121,7 @@ impl<'a> Emitter<'a> {
             unwinding: std::collections::HashSet::new(),
             unwind_attr_used: false,
             used_rt: BTreeSet::new(),
+            drains_loop: true,
             globals: String::new(),
             intrinsics: BTreeSet::new(),
             envs: Vec::new(),
@@ -181,6 +184,7 @@ impl<'a> Emitter<'a> {
     // ------------------------------------------------------------ module
 
     pub fn module(&mut self, bodies: &[Body], module_name: &str) -> String {
+        self.drains_loop = drains_loop(bodies);
         let mut m = String::new();
         let _ = writeln!(m, "; ModuleID = '{module_name}'");
         m.push_str(PRELUDE);
@@ -2204,9 +2208,13 @@ impl<'a> Emitter<'a> {
             Term::Return(None) => {
                 if b.is_entry {
                     // Timers and pending promises still have to run before the
-                    // process exits.
-                    self.rt_used("ts_run_loop");
-                    self.line("call void @ts_run_loop()");
+                    // process exits. A program that can have neither does not
+                    // make the call, and that is what lets the linker drop the
+                    // loop: see `drains_loop`.
+                    if self.drains_loop {
+                        self.rt_used("ts_run_loop");
+                        self.line("call void @ts_run_loop()");
+                    }
                     self.line("ret i32 0");
                 } else if b.ret.0 == Ty::Void {
                     self.line("ret void");
@@ -2389,6 +2397,61 @@ fn const_ll(c: &Const) -> String {
         | Const::Global(_)
         | Const::ElemOps(_) => "ptr".into(),
     }
+}
+
+/// Whether the entry point can still have work outstanding when its last
+/// statement finishes, and so has to drain the event loop before it returns.
+///
+/// That one call is what keeps the poller, the thread pool and every I/O
+/// surface reachable from `main`: a hello world linked forty-one kilobytes of
+/// runtime it never entered, because `ts_run_loop` roots the lot. A program
+/// with no coroutine and no helper that can leave something behind has nothing
+/// to drain, and not making the call is what lets the linker drop it.
+///
+/// The test is inverted deliberately. A helper counts as scheduling unless it
+/// is one of the families named here as pure, so a helper added later keeps
+/// the loop until somebody has looked at it. The cost of being wrong the other
+/// way is a program that exits before its callback runs, which is a divergence
+/// rather than a slow build.
+fn drains_loop(bodies: &[Body]) -> bool {
+    // A coroutine parks and is resumed by the loop, so its presence settles it
+    // whatever the body calls. So does a generator, which is driven the same
+    // way.
+    if bodies.iter().any(|b| b.is_async || b.is_generator || b.coroutine.is_some()) {
+        return true;
+    }
+    for body in bodies {
+        for blk in &body.blocks {
+            let names = blk
+                .stmts
+                .iter()
+                .filter_map(|s| match &s.kind {
+                    StmtKind::Assign(_, RValue::Call { func: Callee::Runtime(n), .. })
+                    | StmtKind::Eval(RValue::Call { func: Callee::Runtime(n), .. }) => Some(*n),
+                    _ => None,
+                })
+                .chain(match &blk.term {
+                    Term::Call { func: Callee::Runtime(n), .. } => Some(*n),
+                    _ => None,
+                });
+            if names.into_iter().any(|n| !is_pure_helper(n)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a helper can leave work on the loop, from the table rather than
+/// from the shape of its name.
+///
+/// A prefix list was the first attempt and it was wrong within the hour:
+/// `ts_set_` was meant for `Set.prototype` and swallowed `ts_set_timeout`, so
+/// a program with a timer dropped the loop and never ran its callback. The
+/// table carries the answer per helper and `abi-check` holds it against which
+/// runtime unit defines each one.
+fn is_pure_helper(name: &str) -> bool {
+    crate::rt::find(name).is_some_and(|r| !r.flags.has(crate::rt::Flag::LOOP))
 }
 
 fn escape(bytes: &[u8]) -> String {
