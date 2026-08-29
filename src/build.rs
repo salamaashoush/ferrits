@@ -181,6 +181,10 @@ pub struct Builder<'a> {
     taken_globals: std::collections::HashSet<String>,
     /// Globals a static field lives in, named by the class that declared it.
     static_globals: std::collections::BTreeMap<String, &'static str>,
+    /// The `JSON.stringify` being lowered writes the compact form, so a
+    /// property's separator is decided here rather than by the writer. Set
+    /// only where the spacing argument is one the checker settled.
+    json_compact: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -217,6 +221,7 @@ impl<'a> Builder<'a> {
             param_patterns: Vec::new(),
             taken_globals: std::collections::HashSet::new(),
             static_globals: std::collections::BTreeMap::new(),
+            json_compact: false,
         }
     }
 
@@ -5509,9 +5514,23 @@ impl<'a> Builder<'a> {
                 Operand::Const(Const::Undef),
             ),
         };
+        // Which of the two strategies the walk uses. Indentation is what makes
+        // a separator depend on the run, so a call that cannot indent has one
+        // the compiler can write down: see `ts_json_lit_key` in `json.c`. A
+        // spacing argument the checker did not settle keeps the dynamic path.
+        let compact = match c.arguments.get(2).and_then(|a| a.as_expression()) {
+            None => true,
+            Some(sp) => matches!(
+                self.a.ty.get(&sp.node_id()),
+                Some(Ty::Undef | Ty::Null)
+            ) || matches!(sp, Expression::NumericLiteral(n) if n.value < 1.0),
+        };
         let w = self.rt_call("ts_json_begin", vec![num, text], Ty::Undef, Repr::F64);
         let w = self.into_temp(w, Ty::Undef, Repr::F64);
-        self.json_write(&w, v, &vty, vrepr, span)?;
+        let outer = std::mem::replace(&mut self.json_compact, compact);
+        let written = self.json_write(&w, v, &vty, vrepr, span);
+        self.json_compact = outer;
+        written?;
         let out = self.rt_call("ts_json_end", vec![w], Ty::Str, Repr::F64);
         Ok((out, Ty::Str, Repr::F64))
     }
@@ -5621,10 +5640,17 @@ impl<'a> Builder<'a> {
                 let open =
                     self.rt_call("ts_json_obj_open", vec![w.clone()], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(open));
+                // A property can say what it owes in front of its name only
+                // while every property before it is certain to have been
+                // written. The first optional one ends that, because whether
+                // the next is the first in the object then depends on the run.
+                let mut lead = self.json_compact.then_some("");
                 for name in json_key_order(&sh) {
                     let Some(i) = sh.fields.iter().position(|f| f.name == name) else { continue };
                     let f = sh.fields[i].clone();
-                    self.json_field(w, base, i as u32, FieldOwner::Shape(*idx), &f, span)?;
+                    let skips = f.ty.nullish().is_some_and(|n| n.undef);
+                    self.json_field(w, base, i as u32, FieldOwner::Shape(*idx), &f, lead, span)?;
+                    lead = if skips { None } else { lead.map(|_| ",") };
                 }
                 self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int)
             }
@@ -5642,19 +5668,23 @@ impl<'a> Builder<'a> {
                 let open =
                     self.rt_call("ts_json_obj_open", vec![w.clone()], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(open));
+                let mut lead = self.json_compact.then_some("");
                 for (i, f) in ci.fields.iter().enumerate() {
                     if f.name.starts_with('#') {
                         continue;
                     }
                     let f = f.clone();
+                    let skips = f.ty.nullish().is_some_and(|n| n.undef);
                     self.json_field(
                         w,
                         base,
                         i as u32,
                         FieldOwner::Class(cname.clone()),
                         &f,
+                        lead,
                         span,
                     )?;
+                    lead = if skips { None } else { lead.map(|_| ",") };
                 }
                 self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int)
             }
@@ -5718,6 +5748,11 @@ impl<'a> Builder<'a> {
         index: u32,
         owner: FieldOwner,
         f: &crate::infer::Field,
+        // What this property owes in front of its name, where that is known
+        // here: `None` leaves the writer to work it out. An optional field
+        // that might not be written is what makes the fields after it unable
+        // to say whether they are the first, so they go back to asking.
+        lead: Option<&str>,
         span: Span,
     ) -> R<()> {
         let load = RValue::Load(Place::Field { base, index, owner });
@@ -5739,35 +5774,38 @@ impl<'a> Builder<'a> {
         // Quoted and escaped here rather than at run time. A layout's names
         // are constants the compiler wrote, so the escape scan over `"id"` on
         // every object of every document is work that never has to happen.
-        let name = self.intern(&json_quoted(&f.name));
+        //
+        // Where the separator is known too, the whole of the punctuation is
+        // one literal and the writer decides nothing about it.
+        let name = match lead {
+            Some(sep) => self.intern(&format!("{sep}{}:", json_quoted(&f.name))),
+            None => self.intern(&json_quoted(&f.name)),
+        };
         let key = Operand::Const(Const::Str(name));
         // A name and a scalar go over together. That is most of a document and
         // it is the one thing the runtime cannot work out for itself: it sees
         // one call where it used to see two, each computing a separator and
         // reserving room for one property.
+        let flat = lead.is_some();
         let together = match &f.ty {
-            Ty::Num => Some(("ts_json_field_num", Repr::F64)),
-            Ty::Bool => Some(("ts_json_field_bool", Repr::Int)),
-            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Some(("ts_json_field_str", Repr::F64)),
+            Ty::Num => Some(if flat { "ts_json_lit_num" } else { "ts_json_field_num" }),
+            Ty::Bool => Some(if flat { "ts_json_lit_bool" } else { "ts_json_field_bool" }),
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                Some(if flat { "ts_json_lit_str" } else { "ts_json_field_str" })
+            }
             _ => None,
         };
-        if let Some((helper, want)) = together {
+        if let Some(helper) = together {
             let value = if f.ty == Ty::Num {
                 self.coerce(v, Ty::Num, f.repr, Repr::F64)
             } else {
-                let _ = want;
                 v
             };
-            let call =
-                self.rt_call(helper, vec![w.clone(), key, value], Ty::Void, Repr::Int);
+            let call = self.rt_call(helper, vec![w.clone(), key, value], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(call));
         } else {
-            let call = self.rt_call(
-                "ts_json_key",
-                vec![w.clone(), key],
-                Ty::Void,
-                Repr::Int,
-            );
+            let helper = if flat { "ts_json_lit_key" } else { "ts_json_key" };
+            let call = self.rt_call(helper, vec![w.clone(), key], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(call));
             self.json_write(w, v, &f.ty, f.repr, span)?;
         }
@@ -10497,6 +10535,13 @@ impl<'a> Builder<'a> {
     /// string per operator that nothing but the next operator reads, and each
     /// one rescans for a UTF-16 length both its operands already carry.
     fn join_parts(&mut self, mut parts: Vec<Operand>) -> (RValue, Ty, Repr) {
+        // An empty literal contributes nothing, and `"" + n` is how a program
+        // spells `String(n)`. Dropping it here is what stops that being a call
+        // whose whole job is to hand back its second argument.
+        if parts.len() > 1 {
+            let empty = self.intern("");
+            parts.retain(|o| !matches!(o, Operand::Const(Const::Str(s)) if *s == empty));
+        }
         match parts.len() {
             0 => {
                 let s = self.intern("");

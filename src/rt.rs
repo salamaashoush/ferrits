@@ -464,6 +464,12 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_json_bool", "void", &["ptr", "i32"], Flag::NOUNWIND),
     rt("ts_json_null", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_json_key", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    // The compact form: the name arrives with its punctuation attached, so
+    // the writer decides no separator at all.
+    rt("ts_json_lit_num", "void", &["ptr", "ptr", "double"], Flag::NOUNWIND),
+    rt("ts_json_lit_bool", "void", &["ptr", "ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_json_lit_str", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_json_lit_key", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     // A name and its value together, which is what a layout's field is and
     // what two calls made into two of everything.
     rt("ts_json_field_num", "void", &["ptr", "ptr", "double"], Flag::NOUNWIND),

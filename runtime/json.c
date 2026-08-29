@@ -179,6 +179,26 @@ static inline int needs_escape_byte(unsigned char c) {
   return c < 0x20 || c == '"' || c == '\\';
 }
 
+// How many bytes at the front of `p` travel as themselves.
+//
+// Testing and copying used to be one loop, so a plain value was copied eight
+// bytes at a time and then its tail again. Answering first and copying once is
+// a single `tsi_copy_small` for the short value a document is made of.
+static inline size_t plain_run(const char *p, size_t n) {
+  size_t i = 0;
+  while (i + 8 <= n) {
+    uint64_t w;
+    memcpy(&w, p + i, 8);
+    if (needs_escape_word(w)) break;
+    i += 8;
+  }
+  while (i < n && !needs_escape_byte((unsigned char)p[i])) i++;
+  return i;
+}
+
+// The bytes that have to be escaped, which is the path a string with any in it
+// takes and no other. It is out of line and unhurried on purpose: a document
+// where this runs often is a document of escapes.
 static void write_escaped_slow(Json *j, const char *p, size_t n, size_t at) {
   size_t run = 0;
   for (size_t i = at; i < n; i++) {
@@ -211,18 +231,8 @@ static void write_bytes(Json *j, const char *p, size_t n) {
   char *o = reserve(j, sep_room(j) + n + 2);
   o = sep_at(j, o);
   *o++ = '"';
-  size_t i = 0;
-  while (i + 8 <= n) {
-    uint64_t w;
-    memcpy(&w, p + i, 8);
-    if (needs_escape_word(w)) break;
-    memcpy(o, p + i, 8);
-    o += 8;
-    i += 8;
-  }
-  size_t plain = i;
-  while (plain < n && !needs_escape_byte((unsigned char)p[plain])) plain++;
-  o = tsi_copy_small(o, p + i, plain - i);
+  size_t plain = plain_run(p, n);
+  o = tsi_copy_small(o, p, plain);
   j->len = (size_t)(o - j->buf);
   if (plain == n) {
     o = reserve(j, 1);
@@ -362,18 +372,8 @@ void ts_json_field_str(void *w, TsString *k, TsString *v) {
   *o++ = '"';
   if (n) {
     const char *p = ts_str_flatten(v);
-    size_t i = 0;
-    while (i + 8 <= n) {
-      uint64_t word;
-      memcpy(&word, p + i, 8);
-      if (needs_escape_word(word)) break;
-      memcpy(o, p + i, 8);
-      o += 8;
-      i += 8;
-    }
-    size_t plain = i;
-    while (plain < n && !needs_escape_byte((unsigned char)p[plain])) plain++;
-    o = tsi_copy_small(o, p + i, plain - i);
+    size_t plain = plain_run(p, n);
+    o = tsi_copy_small(o, p, plain);
     j->len = (size_t)(o - j->buf);
     if (plain != n) {
       write_escaped_slow(j, p, n, plain);
@@ -383,6 +383,85 @@ void ts_json_field_str(void *w, TsString *k, TsString *v) {
   }
   *o++ = '"';
   j->len = (size_t)(o - j->buf);
+}
+
+// A property's name with its punctuation already in front of it.
+//
+// In the compact form nothing about a separator depends on the run. Whether a
+// comma is owed is which field this is in the layout, and the layout is what
+// the compiler is walking, so `,"name":` goes over as one literal that this
+// copies: no `fresh` to consult, no `pending` to clear and no indent to lay
+// out. The indented form has to work the depth out per value and keeps the
+// calls above, so the call site picks between two strategies.
+//
+// The prefix is always a string literal the compiler wrote, which is flat by
+// construction, so its bytes are where the pointer says without flattening.
+static inline char *lit_at(char *o, TsString *pre) {
+  return tsi_copy_small(o, pre->data, (size_t)pre->len);
+}
+
+void ts_json_lit_num(void *w, TsString *pre, double v) {
+  Json *j = w;
+  char *o = reserve(j, (size_t)pre->len + TS_NUM_BUF + 8);
+  o = lit_at(o, pre);
+  if (!isfinite(v)) {
+    memcpy(o, "null", 4);
+    o += 4;
+  } else {
+    o += tsi_num_to_buf(v, o);
+  }
+  j->len = (size_t)(o - j->buf);
+  j->fresh = 0;
+}
+
+void ts_json_lit_bool(void *w, TsString *pre, int32_t v) {
+  Json *j = w;
+  char *o = reserve(j, (size_t)pre->len + 8);
+  o = lit_at(o, pre);
+  if (v) {
+    memcpy(o, "true", 4);
+    o += 4;
+  } else {
+    memcpy(o, "false", 5);
+    o += 5;
+  }
+  j->len = (size_t)(o - j->buf);
+  j->fresh = 0;
+}
+
+void ts_json_lit_str(void *w, TsString *pre, TsString *v) {
+  Json *j = w;
+  size_t n = v ? (size_t)v->len : 0;
+  char *o = reserve(j, (size_t)pre->len + n + 4);
+  o = lit_at(o, pre);
+  *o++ = '"';
+  if (n) {
+    j->ascii &= v->u16len == v->len;
+    const char *p = ts_str_flatten(v);
+    size_t plain = plain_run(p, n);
+    o = tsi_copy_small(o, p, plain);
+    j->len = (size_t)(o - j->buf);
+    if (plain != n) {
+      write_escaped_slow(j, p, n, plain);
+      j->fresh = 0;
+      return;
+    }
+    o = reserve(j, 1);
+  }
+  *o++ = '"';
+  j->len = (size_t)(o - j->buf);
+  j->fresh = 0;
+}
+
+// The name on its own, for a field whose value is not a scalar: an array, a
+// nested object, or an optional that has to be tested first.
+void ts_json_lit_key(void *w, TsString *pre) {
+  Json *j = w;
+  char *o = reserve(j, (size_t)pre->len);
+  o = lit_at(o, pre);
+  j->len = (size_t)(o - j->buf);
+  j->fresh = 0;
+  j->pending = 1;
 }
 
 // A whole array of scalars in one call.
@@ -475,15 +554,18 @@ void ts_json_arr_str(void *w, TsArray *a) {
   *o++ = '[';
   j->depth++;
   depth_moved(j);
+  // Whether there is an indent is fixed for the whole array, so it is tested
+  // here rather than once per element.
+  int32_t wide = j->indent_n;
   for (int64_t i = 0; i < n; i++) {
     TsString *s;
     memcpy(&s, a->data + i * 8, sizeof s);
     if (i) *o++ = ',';
-    if (j->indent_n) {
+    if (wide) {
       *o++ = '\n';
       for (int32_t d = 0; d < j->depth; d++) {
-        memcpy(o, j->indent, (size_t)j->indent_n);
-        o += j->indent_n;
+        memcpy(o, j->indent, (size_t)wide);
+        o += wide;
       }
     }
     *o++ = '"';
@@ -491,18 +573,8 @@ void ts_json_arr_str(void *w, TsArray *a) {
     if (m) {
       j->ascii &= s->u16len == s->len;
       const char *p = ts_str_flatten(s);
-      size_t k = 0;
-      while (k + 8 <= m) {
-        uint64_t word;
-        memcpy(&word, p + k, 8);
-        if (needs_escape_word(word)) break;
-        memcpy(o, p + k, 8);
-        o += 8;
-        k += 8;
-      }
-      size_t plain = k;
-      while (plain < m && !needs_escape_byte((unsigned char)p[plain])) plain++;
-      o = tsi_copy_small(o, p + k, plain - k);
+      size_t plain = plain_run(p, m);
+      o = tsi_copy_small(o, p, plain);
       if (plain != m) {
         // The slow writer reserves for itself and closes the quote, so the
         // cursor and what is left to reserve both have to be taken again.
