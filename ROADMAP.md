@@ -84,6 +84,13 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       teed branch's cancel waits for the other branch the way the standard
       says. What is left is BYOB and the compression streams, and each of them
       names itself
+- [x] AD. `URL` and `URLSearchParams`, over `ada`, which is the parser node
+      itself ships: what a URL answers is what node answers by construction
+      rather than by chasing IPv4 shorthand radix rules, the percent-encoding
+      sets and IDNA. Every component reads and writes, `url.searchParams` is
+      one object per URL and writing to it rewrites the query, and the query
+      walks as its pairs. It is not the fastest of the three, which
+      `runtime/vendor/NOTICE` measures and says why it is here anyway
 - [x] AA. A request body, buffered. `req.text()` and `req.bytes()` answer it and
       `new Response(bytes)` sends one; a body that arrived with its headers is
       borrowed where it lies and one that did not is collected across as many
@@ -130,13 +137,13 @@ here.
 `NEXT-IO.md` carries the decisions each of these rests on, as its stages 9 to
 12. This is the order and the reason for it.
 
-**1. What a request is for.** `URL` and `URLSearchParams`, because a handler
-cannot route without one. `JSON.parse` and `JSON.stringify`, which `req.json()`
-and `Response.json` need and which are a named gap already. And `node:http`'s
-`createServer` as an adapter over `serve`, which is what makes an existing
-program run. The options object is done, as `new Response(body, { status,
-headers })`: the names are read at the call so a misspelling is an error naming
-it, and the values are ordinary expressions.
+**1. What a request is still for.** `JSON.parse` and `JSON.stringify`, which
+`req.json()` and `Response.json` need and which are a named gap already:
+`stringify` over the types this compiler has is a walk over a known layout, and
+`parse` answers a value whose type is not known ahead of time, which wants
+deciding before the code. And `node:http`'s `createServer` as an adapter over
+`serve`, which is what makes an existing program run. `URL`, `URLSearchParams`
+and the options object are done.
 
 **2. `fetch`.** Last, because it needs all three: a client, `URL`, streams for
 the body, and connection pooling.

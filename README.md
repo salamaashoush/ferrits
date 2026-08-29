@@ -49,6 +49,10 @@ reading a 64-byte body against node's 61 thousand and bun's 77.
 `benchmarks/server/` is where that comes from and `NEXT-IO.md` is what decides
 what the columns mean.
 
+A handler can route, because `URL` and `URLSearchParams` are there over the
+parser node itself ships: every component reads and writes, and the query is
+one object per URL that rewrites it when a program changes it.
+
 ## Using it
 
 ```

@@ -1387,10 +1387,9 @@ with node on every run once the payload clears the buffers.
 None of these needs streams and all of them block ordinary programs. They are
 roughly in value order and can be done in any.
 
-**`URL` and `URLSearchParams`.** WinterTC requires both and a handler cannot
-route without one: `req.url` is a target rather than a URL, and parsing it is
-every program's first line. Pure text, no I/O. `URLPattern` is on the required
-list too and is a regular expression engine in disguise, so it waits on one.
+**`URL` and `URLSearchParams`.** **Done**, in `runtime/url.c` over `ada`, and
+what it came to is below. `URLPattern` is on the required list too and is a
+regular expression engine in disguise, so it waits on one.
 
 **`JSON.parse` and `JSON.stringify`.** Already a named gap in `ROADMAP.md`, and
 now also what `req.json()` and `Response.json(data)` need. `stringify` over the
@@ -1407,6 +1406,65 @@ standard shape and is refused today. Stage 8 needs the same mechanism for
 an existing program run. It is an `EventEmitter` and has to behave the way
 node's does, including answering nothing to a malformed request that follows a
 good one, which is the one place `serve` deliberately differs.
+
+### What a URL cost, and the one dependency decision in it
+
+**`ada` is vendored, and it is not the fastest.** That is worth saying plainly
+because the note that chose it said the opposite, citing ada's own README
+against curl. Measured here over 200 thousand distinct URLs so nothing can
+cache, checksums equal across all three:
+
+```
+bun   (WebKit's WTF::URLParser)   205 ns/parse
+ada   (plain C, no wrapper)       271 ns/parse
+node  (ada, through its wrapper)  366 ns/parse
+```
+
+bun has no ada in it at all: JavaScriptCore brings WebKit's own parser, which
+is the row that wins and which is not extractable as a library. So the argument
+for ada is the contract rather than the speed. Node ships this exact version,
+so `new URL(x).href` matching node is true by construction instead of by
+chasing IPv4 shorthand radix rules, the six percent-encoding sets, `file:`
+URLs and IDNA. At 70 nanoseconds against a request that costs 1.1 microseconds
+of CPU, and one URL parsed per route, that is not where a server's time goes.
+
+**It is the only C++ here**, and that is what it cost. The link line asked for
+the personality symbol alone and now asks for the whole standard library:
+`-lc++` on macOS, and `-lstdc++` on Linux where it already did. The object
+cache key had to learn `.cpp` or a change to the parser would have linked stale
+objects, which is the trap this file already names. The Linux image needs
+`g++` for the headers clang reads, named as the metapackage rather than as
+`libstdc++-N-dev`, which dates the same way the clang version did.
+
+**Every string ada hands back points into the URL and dies with the next
+mutation**, so every getter copies. That is not a cost worth avoiding: a
+borrowed component is a use-after-free the first time a program reads
+`u.pathname`, sets `u.host`, and prints what it read.
+
+**The URL and its query point at each other and only one direction is
+counted.** `u.searchParams === u.searchParams` is true and mutating the result
+rewrites the query, so both halves are observable and neither can be dropped.
+The params holds the URL, because it writes through that pointer; the URL holds
+the params borrowed and the params clears it on the way out. Counting both
+would leak every URL a program touched without a single count going wrong.
+
+**A property can be written now, which is the first write half in the table.**
+`url.hash = "x"` is a call rather than a store, because a URL's parts are held
+by the parser and not as fields. `set` is a member kind beside `fn` and `prop`,
+and a getter with no setter is an error naming it rather than a store into
+nothing. A component the standard says cannot hold what it was given is left as
+it was, which is what both engines do.
+
+**`--stats` cannot see the parser's allocations**, because they are `malloc`
+and `new` rather than this runtime's allocator. `examples/leaks/url.ts` is flat
+at `live=368` either way, and what covers the other half is the system leak
+checker run by hand, proved first on a program that leaks on purpose.
+
+And one bug it found, which was nobody's: **`for (const [k, v] of map)` had no
+tuple layout.** `entries()` mentions the pair in its own type, so the walker
+that gives every tuple a layout saw it; destructuring in a `for...of` does not,
+so the builder asked for a layout nothing had interned. It is a `Map` bug that
+a query walked into on its first line.
 
 ### Stage 10: `fetch`
 
