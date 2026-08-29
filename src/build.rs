@@ -4506,7 +4506,12 @@ impl<'a> Builder<'a> {
                         // to is a flat sequence of appends: no enumeration, no
                         // document built first, and no dispatch per value.
                         "JSON" if prop == "stringify" => return self.json_stringify(c, m.span),
-                        "Math" => return self.math_call(c, &prop, ty, repr),
+                        // Both read the table for arity and lowering, so a
+                        // member joins by being declared rather than by
+                        // growing a case here.
+                        "Math" | "String" => {
+                            return self.static_table_call(c, obj.name.as_str(), &prop, ty, repr)
+                        }
                         "Number" => return self.number_static(c, &prop, ty, repr),
                         "Array" if prop == "from" => {
                             let Some(e) = c.arguments.first().and_then(|a| a.as_expression())
@@ -5246,6 +5251,17 @@ impl<'a> Builder<'a> {
                 },
                 crate::api::Arg::Const(lit) => Operand::Const(self.lit(*lit)),
                 crate::api::Arg::Given => Operand::Const(Const::Int(given as i64)),
+                // A variadic helper takes the lot as an array, which is the
+                // one thing every one of them wants and none of them should
+                // spell out at its call site.
+                crate::api::Arg::RestFrom(i) => {
+                    let items: Vec<Operand> = supplied.iter().skip(*i).cloned().collect();
+                    self.into_temp(
+                        RValue::Array { elem: Ty::Num, elem_repr: Repr::F64, items },
+                        Ty::Array(Box::new(Ty::Num)),
+                        Repr::F64,
+                    )
+                }
                 crate::api::Arg::Have(i) => Operand::Const(Const::Bool(*i < given)),
                 crate::api::Arg::Recv => {
                     let Some(o) = recv else {
@@ -6022,26 +6038,29 @@ impl<'a> Builder<'a> {
 
     /// `Math` maps onto LLVM intrinsics, which fold at compile time for
     /// constant arguments and become a single instruction otherwise.
-    /// `Math`, from the table rather than from a list beside it.
+    /// A static surface, from the table rather than from a list beside it.
     ///
-    /// The two used to be separate and disagreed: `log10` was declared as an
+    /// `Math` used to be two lists that disagreed: `log10` was declared as an
     /// intrinsic here and refused by the checker, and `sign` was the other way
-    /// round. What a member lowers to is now one line in `src/api/math.rs`.
-    fn math_call(
+    /// round. What a member lowers to is one line in `src/api/` now, and a
+    /// surface joins this by being declared rather than by growing a case.
+    fn static_table_call(
         &mut self,
         c: &'a CallExpression<'a>,
+        surface: &str,
         prop: &str,
         ty: Ty,
         repr: Repr,
     ) -> R<(RValue, Ty, Repr)> {
-        let Some(m) = crate::api::find("Math", prop) else {
-            return err(self.file, c.span, format!("`Math.{prop}` is not supported"));
+        let Some(m) = crate::api::find(surface, prop) else {
+            return err(self.file, c.span, format!("`{surface}.{prop}` is not supported"));
         };
         let sig = m.sig(&Ty::Void);
-        // A variadic member takes every argument as a number; a fixed one takes
-        // what the table says, which for `sumPrecise` is an array.
+        // A variadic member repeats its last parameter; a fixed one takes what
+        // the table says, which for `sumPrecise` is an array.
+        let last = sig.params.last().cloned().unwrap_or(Ty::Num);
         let params: Vec<Ty> = if m.is_variadic {
-            vec![Ty::Num; c.arguments.len()]
+            vec![last; c.arguments.len()]
         } else {
             sig.params.clone()
         };
@@ -6064,17 +6083,18 @@ impl<'a> Builder<'a> {
                 let Some(rt) = crate::rt::find(name) else {
                     return err(self.file, c.span, format!("the runtime has no `{name}`"));
                 };
-                let what = format!("Math.{prop}");
+                let what = format!("{surface}.{prop}");
                 let args =
                     self.table_args(spec, &args, given, None, None, c.span, &what)?;
-                let rv = self.rt_call(rt.name, args, Ty::Num, Repr::F64);
-                Ok(self.convert(rv, Ty::Num, Repr::F64, &ty, repr))
+                let ret = sig.ret.clone();
+                let rv = self.rt_call(rt.name, args, ret.clone(), Repr::F64);
+                Ok(self.convert(rv, ret, Repr::F64, &ty, repr))
             }
             crate::api::Lower::Custom => self.math_custom(c, prop, args, ty, repr),
             crate::api::Lower::Value(_) | crate::api::Lower::Todo => err(
                 self.file,
                 c.span,
-                format!("`Math.{prop}` is declared and not built yet"),
+                format!("`{surface}.{prop}` is declared and not built yet"),
             ),
         }
     }
@@ -7486,6 +7506,11 @@ impl<'a> Builder<'a> {
         match prop {
             // x is an integer when truncating it changes nothing, and NaN and
             // the infinities fail that test on their own.
+            //
+            // `isSafeInteger` asks one more thing, and sharing this without it
+            // answered true for 2^53: an integer is safe when it is the only
+            // one a double spells, which stops at 2^53 - 1. The two shared an
+            // arm the way `at` and `charAt` shared a helper.
             "isInteger" | "isSafeInteger" => {
                 let t = self.into_temp(
                     RValue::Call {
@@ -7495,7 +7520,29 @@ impl<'a> Builder<'a> {
                     Ty::Num,
                     Repr::F64,
                 );
-                Ok((RValue::Binary(BinOp::Eq, v, t), Ty::Bool, Repr::Int))
+                let whole = self.into_temp(
+                    RValue::Binary(BinOp::Eq, v.clone(), t),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                if prop == "isInteger" {
+                    return Ok((RValue::Use(whole), Ty::Bool, Repr::Int));
+                }
+                let mag = self.into_temp(
+                    RValue::Call {
+                        func: Callee::Intrinsic("llvm.fabs.f64".into(), "double"),
+                        args: vec![v],
+                    },
+                    Ty::Num,
+                    Repr::F64,
+                );
+                let limit = Operand::Const(Const::F64(9007199254740991f64.to_bits()));
+                let small = self.into_temp(
+                    RValue::Binary(BinOp::Le, mag, limit),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                Ok((RValue::Binary(BinOp::BitAnd, whole, small), Ty::Bool, Repr::Int))
             }
             // NaN is the only value that differs from itself.
             "isNaN" => Ok((RValue::Binary(BinOp::Ne, v.clone(), v), Ty::Bool, Repr::Int)),
@@ -8499,6 +8546,17 @@ impl<'a> Builder<'a> {
                     return err(self.file, m_span, format!("`{prop}` takes a callback"));
                 };
                 return self.promise_reaction(recv, &value, e, &ty, repr, m_span, kind);
+            }
+            // A string is already itself. These two are in the table for their
+            // signatures and lower to the receiver, because a helper that took
+            // a reference and handed the same one back would be a call for
+            // nothing.
+            Ty::Str if matches!(prop.as_str(), "valueOf" | "toString") => {
+                return Ok(self.convert(RValue::Use(recv), Ty::Str, Repr::F64, &ty, repr));
+            }
+            Ty::Num if prop == "valueOf" => {
+                let r = self.operand_repr(&recv);
+                return Ok(self.convert(RValue::Use(recv), Ty::Num, r, &ty, repr));
             }
             Ty::Class(name) => {
                 // A field holding a function is reached through the property

@@ -61,7 +61,7 @@ void ts_log_num(double x) {
 
 void ts_log_int(int64_t v) {
   char buf[24];
-  int n = snprintf(buf, sizeof buf, "%lld", (long long)v);
+  int64_t n = tsi_int_to_buf(v, buf);
   sep();
   fwrite(buf, 1, (size_t)n, log_out);
 }

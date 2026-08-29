@@ -14,6 +14,8 @@ TsString *tsi_str_known(char *data, int64_t len, int64_t u16len);
 // in cache.
 TsString *tsi_str_own(char *data, int64_t len, int64_t u16len);
 TsString *tsi_str_sub(TsString *s, int64_t from, int64_t to);
+TsString *ts_str_substr(TsString *s, double from, double count, int32_t has_count);
+TsString *ts_str_at(TsString *s, double i);
 TsString *ts_str_new_lit(const char *lit);
 TsString *ts_str_concat(TsString *a, TsString *b);
 // The same, for the k pieces of a template literal or an `a + b + c` chain,
@@ -27,8 +29,15 @@ TsString *ts_str_append_n(TsString **parts, int64_t n);
 // A string with room past its length, for a caller with an upper bound rather
 // than an answer. It fills `bytes`, then sets `len` and `u16len` itself.
 TsString *tsi_str_grow(int64_t cap, char **bytes);
-// The decimal of an integer, into a caller's buffer. 24 bytes is enough.
+// The decimal of an integer, into a caller's buffer. 24 bytes is enough, and
+// these are the only two ways to write one: a digit-at-a-time loop costs a
+// division each where the table behind these does two digits for one multiply.
 int64_t tsi_int_to_buf(int64_t v, char *out);
+int64_t tsi_uint_to_buf(uint64_t v, char *out);
+// The shortest decimal that reads back as the same double, as
+// `significand * 10^exponent`. Dragonbox, in `dtoa.cpp`; the caller has
+// already dealt with the sign, with zero and with what is not a number.
+void tsi_shortest_digits(double x, uint64_t *significand, int32_t *exponent);
 TsString *ts_num_to_str(double x);
 // The same, into a caller's buffer and without allocating. 32 bytes is enough
 // for every double; `JSON.stringify` writes straight into the document it is
@@ -36,6 +45,10 @@ TsString *ts_num_to_str(double x);
 int64_t tsi_num_to_buf(double x, char *out);
 TsString *ts_int_to_str(int64_t v);
 TsString *ts_bool_to_str(int32_t b);
+TsString *ts_str_from_char_code(TsArray *a);
+TsString *ts_str_from_code_point(TsArray *a);
+int32_t ts_str_is_well_formed(TsString *s);
+TsString *ts_str_to_well_formed(TsString *s);
 const char *ts_str_flatten(TsString *s);
 const char *tsi_cstr(TsString *s);
 void ts_str_dup(TsString *s);

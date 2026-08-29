@@ -71,9 +71,6 @@ static int shared_busy;
 // walk and not the counting, was where `stringify` spent its time.
 static void grow_slow(Json *j, size_t need);
 static void close_at(Json *j, char c);
-// The decimal of an unsigned, written where it belongs. `text.c` has the same
-// two-digit table for the same reason and neither wants the other's header.
-int64_t decimal_of(char *out, uint64_t v);
 
 static inline char *reserve(Json *j, size_t need) {
   if (j->len + need > j->cap) grow_slow(j, need);
@@ -522,9 +519,9 @@ void ts_json_arr_i64(void *w, TsArray *a) {
     memcpy(&v, a->data + i * 8, sizeof v);
     if (v < 0) {
       *o++ = '-';
-      o += decimal_of(o, (uint64_t)-v);
+      o += tsi_uint_to_buf((uint64_t)-v, o);
     } else {
-      o += decimal_of(o, (uint64_t)v);
+      o += tsi_uint_to_buf((uint64_t)v, o);
     }
   }
   j->len = (size_t)(o - j->buf);

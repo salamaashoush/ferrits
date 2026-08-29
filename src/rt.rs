@@ -108,6 +108,8 @@ pub static RUNTIME: &[Rt] = &[
     // Throws a RangeError for a radix outside 2..36, exactly as node does, so
     // it is the one string helper that unwinds.
     rt("ts_num_to_radix", "ptr", &["double", "double"], Flag::NONE),
+    rt("ts_num_to_exponential", "ptr", &["double", "double", "i32"], Flag::NONE),
+    rt("ts_num_to_precision", "ptr", &["double", "double", "i32"], Flag::NONE),
     // `Math`, from the fdlibm V8 ships rather than from the machine's `libm`,
     // which disagrees with node on a quarter of the values tried. See
     // `runtime/math.cpp` and `runtime/vendor/NOTICE`.
@@ -145,6 +147,12 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_str_code_point_at", "ptr", &["ptr", "double"], Flag::NOUNWIND),
     rt("ts_int_to_str", "ptr", &["i64"], Flag::NOUNWIND),
     rt("ts_bool_to_str", "ptr", &["i32"], Flag::NOUNWIND),
+    // The two `String` statics that build a string out of numbers. Both take
+    // any number of arguments, so both take the array the call site builds.
+    rt("ts_str_from_char_code", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_str_from_code_point", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_str_is_well_formed", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_str_to_well_formed", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_array_new", "ptr", &["i64", "i64", "ptr"], Flag::NOUNWIND),
     rt("ts_array_ensure", "ptr", &["ptr", "i64"], Flag::NOUNWIND),
     rt("ts_array_push_slot", "ptr", &["ptr"], Flag::NOUNWIND),
@@ -181,11 +189,13 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_agen_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_str_slice", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
     rt("ts_str_substring", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
+    rt("ts_str_substr", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
+    rt("ts_str_at", "ptr", &["ptr", "double"], Flag::NOUNWIND),
     rt("ts_str_index_of", "double", &["ptr", "ptr", "double"], Flag::NOUNWIND),
-    rt("ts_str_last_index_of", "double", &["ptr", "ptr"], Flag::NOUNWIND),
-    rt("ts_str_starts_with", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
-    rt("ts_str_ends_with", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
-    rt("ts_str_includes", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_str_last_index_of", "double", &["ptr", "ptr", "double"], Flag::NOUNWIND),
+    rt("ts_str_starts_with", "i32", &["ptr", "ptr", "double"], Flag::NOUNWIND),
+    rt("ts_str_ends_with", "i32", &["ptr", "ptr", "double", "i32"], Flag::NOUNWIND),
+    rt("ts_str_includes", "i32", &["ptr", "ptr", "double"], Flag::NOUNWIND),
     rt("ts_str_upper", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_str_lower", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_str_trim", "ptr", &["ptr", "i32", "i32"], Flag::NOUNWIND),
@@ -200,7 +210,7 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_str_to_num", "double", &["ptr"], Flag::NOUNWIND),
     rt("ts_parse_int", "double", &["ptr", "double"], Flag::NOUNWIND),
     rt("ts_parse_float", "double", &["ptr"], Flag::NOUNWIND),
-    rt("ts_str_split", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_str_split", "ptr", &["ptr", "ptr", "double"], Flag::NOUNWIND),
     rt("ts_str_new_lit", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_num_to_fixed", "ptr", &["double", "double"], Flag::NOUNWIND),
     rt("ts_array_join", "ptr", &["ptr", "ptr", "i32"], Flag::NOUNWIND),

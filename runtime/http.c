@@ -128,16 +128,11 @@ static void refresh_date(void) {
 }
 
 // Decimal, into a caller's buffer, answering how many digits it wrote.
-// `snprintf` for a content length is a surprising fraction of a small response.
+// `snprintf` for a content length is a surprising fraction of a small
+// response, and a digit at a time is a division each; `text.c` has the table
+// that does two for one multiply, and it is the only one now.
 static size_t put_uint(char *out, uint64_t v) {
-  char tmp[20];
-  size_t n = 0;
-  do {
-    tmp[n++] = (char)('0' + (v % 10));
-    v /= 10;
-  } while (v);
-  for (size_t i = 0; i < n; i++) out[i] = tmp[n - 1 - i];
-  return n;
+  return (size_t)tsi_uint_to_buf(v, out);
 }
 
 // ----------------------------------------------------------------- headers

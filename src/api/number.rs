@@ -15,5 +15,24 @@ members! {
         // is "ff" and was 255.
         opt0 toString(Num) -> Str =
             Lower::Rt("ts_num_to_radix", &[Recv, AtOr(0, F(10.0))]);
+
+        // Leaving the digits off is not the same as passing zero: without one
+        // `toExponential` uses as many as the value needs and `toPrecision`
+        // answers what `String` does, so `Have` carries which.
+        opt0 toExponential(Num) -> Str =
+            Lower::Rt("ts_num_to_exponential", &[Recv, AtOr(0, F(0.0)), Have(0)]);
+        opt0 toPrecision(Num) -> Str =
+            Lower::Rt("ts_num_to_precision", &[Recv, AtOr(0, F(0.0)), Have(0)]);
+
+        // Not `String`: node's groups by thousands, rounds to three fraction
+        // digits and writes a negative zero with its sign, so `(1234567)`
+        // is "1,234,567" and `(1/3)` is "0.333". That is `Intl.NumberFormat`
+        // over the host's locale, which this has none of, and answering
+        // something close would be a divergence in ordinary digits rather
+        // than in an edge case. Declared so a program asking is told.
+        fn toLocaleString() -> Str = Lower::Todo;
+
+        // A number is already itself.
+        fn valueOf() -> Num = Lower::Custom;
     }
 }

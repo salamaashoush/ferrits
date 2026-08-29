@@ -717,7 +717,8 @@ TsString *ts_num_to_radix(double value, double radix_arg) {
   char *out = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
   memcpy(out, buffer + integer_cursor, (size_t)n);
   out[n] = 0;
-  return tsi_str_alloc(out, n);
+  // Digits, a point and a sign are all ASCII, so there is nothing to count.
+  return tsi_str_known(out, n, n);
 }
 
 // ECMAScript Number::toString(10), spec section "Number::toString".
@@ -774,10 +775,12 @@ static int decimal_digits(uint64_t v, char *out) {
   return k;
 }
 
-// The same, for `json.c`, which writes an array of integers without going
-// through a double at all.
-int64_t decimal_of(char *out, uint64_t v);
-int64_t decimal_of(char *out, uint64_t v) { return decimal_digits(v, out); }
+// The decimal of an unsigned, for everything outside this file that writes
+// one. There were four ways to do this: the table below, a digit-at-a-time
+// loop in `http.c`, a `%lld` through the C formatter in `ts_log_int`, and a
+// forward declaration `json.c` wrote for itself. They are all this now, so
+// what a number looks like and what it costs are decided once.
+int64_t tsi_uint_to_buf(uint64_t v, char *out) { return decimal_digits(v, out); }
 
 // `String(x)`, written into a caller's buffer and answering its length. The
 // buffer needs 32 bytes: the longest of the four shapes below is a number just
@@ -858,7 +861,12 @@ int64_t tsi_num_to_buf(double x, char *out) {
       memcpy(o, digits + 1, (size_t)(k - 1));
       o += k - 1;
     }
-    o += snprintf(o, 12, "e%c%d", n - 1 >= 0 ? '+' : '-', abs(n - 1));
+    // The exponent is two or three digits and went through `snprintf`, which
+    // is the C formatter and a locale lookup for them. `text.c` has the table.
+    int64_t e = (int64_t)n - 1;
+    *o++ = 'e';
+    *o++ = e >= 0 ? '+' : '-';
+    o += tsi_uint_to_buf((uint64_t)(e >= 0 ? e : -e), o);
   }
   *o = 0;
   return o - out;
@@ -984,6 +992,25 @@ TsString *ts_str_slice(TsString *s, double a, double b, int32_t has_b) {
   return tsi_str_sub(s, byte_at(s, from), byte_at(s, to));
 }
 
+// `String.prototype.substr`, which Annex B keeps and which is not `slice`: the
+// second argument is a length rather than an end, and a negative start counts
+// back from the end rather than clamping to it.
+TsString *ts_str_substr(TsString *s, double from, double count, int32_t has_count) {
+  ts_str_flatten(s);
+  int64_t len = s->u16len;
+  int64_t start = to_integer(from);
+  if (start < 0) {
+    start += len;
+    if (start < 0) start = 0;
+  } else if (start > len) {
+    start = len;
+  }
+  int64_t n = has_count ? to_integer(count) : len - start;
+  if (n < 0) n = 0;
+  if (n > len - start) n = len - start;
+  return tsi_str_sub(s, byte_at(s, start), byte_at(s, start + n));
+}
+
 TsString *ts_str_substring(TsString *s, double a, double b, int32_t has_b) {
   ts_str_flatten(s);
   int64_t from = tsi_clamp_index(a < 0 ? 0 : a, s->u16len);
@@ -1024,13 +1051,20 @@ double ts_str_index_of(TsString *s, TsString *n, double from) {
 // forwards. What was here called `memcmp` at every position, so searching a
 // hundred-byte header for a one-byte needle was a hundred calls into the C
 // library to compare one byte each; it was 19% of the string benchmark.
-double ts_str_last_index_of(TsString *s, TsString *n) {
+// The position is where the match may start, so the search begins there and
+// walks back. `NaN` means the end, which is what leaving it off gives too.
+double ts_str_last_index_of(TsString *s, TsString *n, double at) {
   const char *h = ts_str_flatten(s);
   const char *nd = ts_str_flatten(n);
-  if (n->len == 0) return (double)s->u16len;
+  int64_t start = s->len - n->len;
+  if (!isnan(at)) {
+    int64_t from = byte_at(s, tsi_clamp_index(at < 0 ? 0 : at, s->u16len));
+    if (from < start) start = from;
+  }
+  if (n->len == 0) return (double)(isnan(at) ? s->u16len : u16_at(s, start < 0 ? 0 : start));
   if (n->len > s->len) return -1;
   char first = nd[0];
-  for (int64_t i = s->len - n->len; i >= 0; i--) {
+  for (int64_t i = start; i >= 0; i--) {
     if (h[i] != first) continue;
     if (n->len == 1 || memcmp(h + i + 1, nd + 1, (size_t)n->len - 1) == 0)
       return (double)u16_at(s, i);
@@ -1038,18 +1072,29 @@ double ts_str_last_index_of(TsString *s, TsString *n) {
   return -1;
 }
 
-int32_t ts_str_starts_with(TsString *s, TsString *p) {
-  return s->len >= p->len && memcmp(ts_str_flatten(s), ts_str_flatten(p), (size_t)p->len) == 0;
+// The three predicates take a position, which is measured in UTF-16 code
+// units like every other index here. Leaving it off is the start for the first
+// two and the length for `endsWith`, which is what makes `s.endsWith(p)` the
+// same question as `s.endsWith(p, s.length)`.
+int32_t ts_str_starts_with(TsString *s, TsString *p, double at) {
+  ts_str_flatten(s);
+  int64_t from = byte_at(s, tsi_clamp_index(at < 0 ? 0 : at, s->u16len));
+  return s->len - from >= p->len &&
+         memcmp(s->data + from, ts_str_flatten(p), (size_t)p->len) == 0;
 }
 
-int32_t ts_str_ends_with(TsString *s, TsString *p) {
-  return s->len >= p->len &&
-         memcmp(ts_str_flatten(s) + s->len - p->len, ts_str_flatten(p), (size_t)p->len) == 0;
+int32_t ts_str_ends_with(TsString *s, TsString *p, double end, int32_t has_end) {
+  ts_str_flatten(s);
+  int64_t stop =
+      has_end ? byte_at(s, tsi_clamp_index(end < 0 ? 0 : end, s->u16len)) : s->len;
+  return stop >= p->len &&
+         memcmp(s->data + stop - p->len, ts_str_flatten(p), (size_t)p->len) == 0;
 }
 
-int32_t ts_str_includes(TsString *s, TsString *n) {
-  return tsi_find_sub(ts_str_flatten(s), s->len, ts_str_flatten(n), n->len, 0)
-         >= 0;
+int32_t ts_str_includes(TsString *s, TsString *n, double at) {
+  ts_str_flatten(s);
+  int64_t from = byte_at(s, tsi_clamp_index(at < 0 ? 0 : at, s->u16len));
+  return tsi_find_sub(s->data, s->len, ts_str_flatten(n), n->len, from) >= 0;
 }
 
 uint32_t tsi_utf8_decode(const char *d, int adv) {
@@ -1174,21 +1219,28 @@ static TsString *map_case(TsString *s, int up) {
     return tsi_str_known(buf, s->len, s->len);
   }
   char *buf = bump((size_t)s->len * 4 + 8);
-  int64_t n = 0;
+  int64_t n = 0, u16 = 0;
   for (int64_t i = 0; i < s->len;) {
     int adv = utf8_adv((unsigned char)d[i]);
     uint32_t cp = tsi_utf8_decode(d + i, adv);
     const uint32_t *sp = up ? special_upper_of(cp) : NULL;
     if (sp) {
-      for (int k = 0; k < 3 && sp[k]; k++) n += tsi_utf8_encode(sp[k], buf + n);
+      for (int k = 0; k < 3 && sp[k]; k++) {
+        n += tsi_utf8_encode(sp[k], buf + n);
+        u16 += sp[k] > 0xFFFF ? 2 : 1;
+      }
     } else {
       wint_t m = up ? towupper((wint_t)cp) : towlower((wint_t)cp);
       n += tsi_utf8_encode((uint32_t)m, buf + n);
+      u16 += (uint32_t)m > 0xFFFF ? 2 : 1;
     }
     i += adv;
   }
   buf[n] = 0;
-  return tsi_str_alloc(buf, n);
+  // Counted while encoding, because a code point's width in UTF-16 is what
+  // decides where it was written; scanning the result asks the same question
+  // a second time.
+  return tsi_str_known(buf, n, u16);
 }
 
 TsString *ts_str_upper(TsString *s) { return map_case(s, 1); }
@@ -1400,18 +1452,106 @@ double ts_str_char_code_at(TsString *s, double i) {
 TsString *ts_str_char_at(TsString *s, double i) {
   ts_str_flatten(s);
   int64_t k = to_integer(i);
-  if (k < 0 || k >= s->u16len) return tsi_str_alloc(bump(1), 0);
+  if (k < 0 || k >= s->u16len) {
+    // The terminator matters: `tsi_cstr` reads the byte past the length to
+    // decide whether it has to copy, and `bump` does not zero what it hands
+    // back.
+    char *b = bump(1);
+    b[0] = 0;
+    return tsi_str_known(b, 0, 0);
+  }
   return tsi_str_sub(s, byte_at(s, k), byte_at(s, k + 1));
 }
 
-// `String.fromCharCode`, finished but not yet reachable: nothing in
-// `builtins.rs` exposes it, so no emitted call names it. Kept rather than
-// deleted because the code is complete and the missing half is one line.
-[[maybe_unused]] static TsString *ts_str_from_char_code(double c) {
-  char *b = bump(2);
-  b[0] = (char)(int)c;
-  b[1] = 0;
-  return tsi_str_alloc(b, 1);
+// `String.prototype.at`, which is not `charAt`.
+//
+// A negative index counts back from the end, and an index outside the string
+// is `undefined` rather than the empty string. The two shared a helper under a
+// comment saying neither could be reached with a negative index, and
+// `"Hello".at(-1)` is exactly that: it answered "" where node answers "o".
+TsString *ts_str_at(TsString *s, double i) {
+  ts_str_flatten(s);
+  int64_t k = to_integer(i);
+  if (k < 0) k += s->u16len;
+  if (k < 0 || k >= s->u16len) return NULL;
+  return tsi_str_sub(s, byte_at(s, k), byte_at(s, k + 1));
+}
+
+// `String.fromCharCode`, over the UTF-16 code units an array holds.
+//
+// What was here handled one code unit and wrote it as one byte, so anything
+// above U+007F was truncated and a surrogate pair could not be spelled at all.
+// It was also unreachable, under a comment saying the missing half was one
+// line. A code unit is sixteen bits and a pair of surrogates is one code
+// point, which is the whole of what this has to get right.
+TsString *ts_str_from_char_code(TsArray *a) {
+  int64_t n = a ? a->len : 0;
+  // Four bytes is the most any code point takes, and a lone surrogate becomes
+  // the replacement character, which is three.
+  char *buf = bump((size_t)n * 4 + 1);
+  char *o = buf;
+  int64_t u16 = 0;
+  for (int64_t i = 0; i < n; i++) {
+    double d;
+    memcpy(&d, a->data + i * 8, sizeof d);
+    uint32_t unit = (uint32_t)(int64_t)fmod(trunc(isnan(d) ? 0 : d), 65536.0) & 0xFFFFu;
+    uint32_t cp = unit;
+    // A high surrogate followed by a low one is one code point; either alone
+    // is not, and the standard leaves it as an unpaired surrogate, which this
+    // runtime holds as UTF-8 cannot and so writes as U+FFFD.
+    if (unit >= 0xD800 && unit <= 0xDBFF && i + 1 < n) {
+      double nd;
+      memcpy(&nd, a->data + (i + 1) * 8, sizeof nd);
+      uint32_t low = (uint32_t)(int64_t)fmod(trunc(isnan(nd) ? 0 : nd), 65536.0) & 0xFFFFu;
+      if (low >= 0xDC00 && low <= 0xDFFF) {
+        cp = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+        i++;
+        u16++;
+      }
+    }
+    if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+    o += tsi_utf8_encode(cp, o);
+    u16++;
+  }
+  *o = 0;
+  return tsi_str_known(buf, o - buf, u16);
+}
+
+// `String.fromCodePoint`, which takes code points rather than code units, so
+// nothing here pairs and anything outside the range is an error rather than a
+// replacement.
+TsString *ts_str_from_code_point(TsArray *a) {
+  int64_t n = a ? a->len : 0;
+  char *buf = bump((size_t)n * 4 + 1);
+  char *o = buf;
+  int64_t u16 = 0;
+  for (int64_t i = 0; i < n; i++) {
+    double d;
+    memcpy(&d, a->data + i * 8, sizeof d);
+    if (isnan(d) || d != trunc(d) || d < 0 || d > 0x10FFFF) {
+      trap("String.fromCodePoint needs an integer code point");
+    }
+    uint32_t cp = (uint32_t)d;
+    u16 += cp > 0xFFFF ? 2 : 1;
+    if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+    o += tsi_utf8_encode(cp, o);
+  }
+  *o = 0;
+  return tsi_str_known(buf, o - buf, u16);
+}
+
+// `String.prototype.isWellFormed`, which asks whether the string holds a lone
+// surrogate. This runtime keeps strings as UTF-8, which cannot spell one at
+// all, so the answer is always yes and the pair below is the identity. Saying
+// so here is what keeps the two of them from looking unwritten.
+int32_t ts_str_is_well_formed(TsString *s) {
+  (void)s;
+  return 1;
+}
+
+TsString *ts_str_to_well_formed(TsString *s) {
+  ts_str_dup(s);
+  return s;
 }
 
 int32_t ts_str_cmp(TsString *a, TsString *b) {

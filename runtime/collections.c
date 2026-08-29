@@ -595,14 +595,24 @@ TsArray *ts_map_values(TsMap *m) {
 TsArray *ts_str_chars(TsString *s);
 static TsArray *ts_str_units(TsString *s);
 
-TsArray *ts_str_split(TsString *s, TsString *sep) {
+// The limit is a count of pieces rather than of separators, and a limit of
+// zero is an empty array rather than the whole string. Negative means none,
+// which is what the table passes when the caller left it off.
+TsArray *ts_str_split(TsString *s, TsString *sep, double limit) {
   const char *d = ts_str_flatten(s);
-  if (sep->len == 0) return ts_str_units(s);
+  int64_t cap = limit < 0 || isnan(limit) ? INT64_MAX : (int64_t)limit;
+  if (cap == 0) return ts_array_new(8, 0, &ts_elem_str);
+  if (sep->len == 0) {
+    TsArray *units = ts_str_units(s);
+    if (units->len > cap) units->len = cap;
+    return units;
+  }
   const char *sd = ts_str_flatten(sep);
 
   TsArray *out = ts_array_new(8, 0, &ts_elem_str);
   int64_t start = 0;
   for (int64_t i = 0; i + sep->len <= s->len;) {
+    if (out->len >= cap) return out;
     int64_t at = tsi_find_sub(d, s->len, sd, sep->len, i);
     if (at < 0) break;
     TsString *piece = tsi_str_sub(s, start, at);
@@ -610,30 +620,223 @@ TsArray *ts_str_split(TsString *s, TsString *sep) {
     i = at + sep->len;
     start = i;
   }
+  if (out->len >= cap) return out;
   TsString *last = tsi_str_sub(s, start, s->len);
   memcpy(ts_array_push_slot(out), &last, 8);
   return out;
 }
 
+// `Number.prototype.toFixed`.
+//
+// The rounding is the whole of the difference from `printf`, and it has to be
+// against the value rather than against a scaling of it. What was here
+// multiplied by 10^d and looked for a half, and `1.45 * 10` is 14.5 exactly
+// though 1.45 is 1.44999999999999995559: the nudge fired and answered "1.5"
+// where node answers "1.4".
+//
+// So the digits come out exact. Every double's decimal expansion terminates,
+// within 1074 places for the smallest subnormal, so asking `printf` for that
+// many is the value itself and not a rounding of it. Then the digit at the cut
+// decides, and it decides alone: the standard rounds a tie away from zero and
+// anything above a half up, so a five rounds up whatever follows it.
+#define TS_FIXED_BUF 128
+// A double's exact decimal has at most 767 significant digits, which is
+// what the smallest subnormal needs.
+#define TS_SIGNIFICANT 800
+#define TS_EXACT_PLACES 1074
+#define TS_EXACT_BUF (TS_EXACT_PLACES + 64)
+
 TsString *ts_num_to_fixed(double v, double digits) {
-  char buf[64];
   int d = (int)digits;
   if (d < 0 || d > 100) trap("toFixed digits out of range");
   if (isnan(v)) return ts_str_new_lit("NaN");
   if (isinf(v)) return ts_str_new_lit(v > 0 ? "Infinity" : "-Infinity");
-  // ECMAScript rounds ties away from zero; printf rounds ties to even.
-  // Nudge the value onto the correct side of the tie when it sits exactly
-  // halfway at the requested precision.
-  double scale = pow(10, d);
-  double scaled = v * scale;
-  if (fabs(scaled) < 1e15 && fabs(scaled - trunc(scaled)) == 0.5) {
-    scaled = scaled > 0 ? trunc(scaled) + 1 : trunc(scaled) - 1;
-    v = scaled / scale;
+  // At or past 10^21 the standard says `toFixed` answers what `String` does,
+  // so `(1e21).toFixed(3)` is "1e+21" rather than twenty-one zeros and three
+  // more. That is `tsi_num_to_buf`, which is where a number's ordinary
+  // spelling is decided and the only place it is.
+  if (!(fabs(v) < 1e21)) {
+    char out[TS_NUM_BUF];
+    int64_t n = tsi_num_to_buf(v, out);
+    char *b = bump((size_t)n + 1);
+    memcpy(b, out, (size_t)n + 1);
+    return tsi_str_known(b, n, n);
   }
-  int n = snprintf(buf, sizeof buf, "%.*f", d, v);
-  char *b = bump((size_t)n + 1);
-  memcpy(b, buf, (size_t)n + 1);
-  return tsi_str_alloc(b, n);
+
+  // The sign is taken for a negative and not for a negative zero, which is
+  // what makes `(-0).toFixed(1)` "0.0" rather than "-0.0".
+  int neg = v < 0;
+  // `fabs` rather than a negation, because negating a negative zero leaves it
+  // negative and `printf` would then write the sign this line just declined.
+  double mag = fabs(v);
+
+  char exact[TS_EXACT_BUF];
+  int n = snprintf(exact, sizeof exact, "%.*f", TS_EXACT_PLACES, mag);
+  if (n < 0 || (size_t)n >= sizeof exact) trap("toFixed overflowed its buffer");
+  char *dot = memchr(exact, '.', (size_t)n);
+  if (!dot) trap("toFixed produced no decimal point");
+  int64_t int_len = dot - exact;
+
+  // The kept digits, then the carry the cut may push through them.
+  char out[TS_FIXED_BUF];
+  int64_t k = 0;
+  memcpy(out, exact, (size_t)int_len);
+  k = int_len;
+  for (int i = 0; i < d; i++) out[k++] = dot[1 + i];
+  if (dot[1 + d] >= '5') {
+    int64_t i = k - 1;
+    while (i >= 0 && out[i] == '9') out[i--] = '0';
+    if (i < 0) {
+      // Every digit carried, so the number grew a place: 9.99 to two digits
+      // is 10.00 rather than 00.00.
+      memmove(out + 1, out, (size_t)k);
+      out[0] = '1';
+      k++;
+      int_len++;
+    } else {
+      out[i]++;
+    }
+  }
+
+  int64_t len = k + (d > 0 ? 1 : 0) + neg;
+  char *b = bump((size_t)len + 1);
+  char *o = b;
+  if (neg) *o++ = '-';
+  memcpy(o, out, (size_t)int_len);
+  o += int_len;
+  if (d > 0) {
+    *o++ = '.';
+    memcpy(o, out + int_len, (size_t)d);
+    o += d;
+  }
+  *o = 0;
+  // Digits, a sign and a point: nothing here needs counting.
+  return tsi_str_known(b, len, len);
+}
+
+// `Number.prototype.toExponential`, one digit before the point and `d` after.
+//
+// `printf`'s `%e` is the same shape and not the same answer: it writes at
+// least two exponent digits where JavaScript writes as few as one, so 1e+05
+// against 1e+5. The digits are exact for the same reason `toFixed`'s are.
+TsString *ts_num_to_exponential(double v, double digits, int32_t has_digits) {
+  int d = (int)digits;
+  if (has_digits && (d < 0 || d > 100)) trap("toExponential digits out of range");
+  if (isnan(v)) return ts_str_new_lit("NaN");
+  if (isinf(v)) return ts_str_new_lit(v > 0 ? "Infinity" : "-Infinity");
+
+  int neg = v < 0;
+  double mag = fabs(v);
+  char buf[TS_EXACT_BUF];
+  int64_t mant_len;
+  int exp;
+  if (has_digits) {
+    // The exact significant digits, then the cut, for the reason `toFixed`
+    // does the same: `%.*e` rounds a tie to even and the standard rounds it
+    // away from zero, so `(2.5).toExponential(0)` is 3e+0 and not 2e+0. A
+    // double needs at most 767 significant decimal digits to be exact.
+    char ex[TS_EXACT_BUF];
+    int n = snprintf(ex, sizeof ex, "%.*e", TS_SIGNIFICANT, mag);
+    if (n < 0 || (size_t)n >= sizeof ex) trap("toExponential overflowed its buffer");
+    char *e = memchr(ex, 'e', (size_t)n);
+    if (!e) trap("toExponential produced no exponent");
+    exp = (int)strtol(e + 1, NULL, 10);
+    // The significant digits, with the point taken out.
+    char sig[TS_SIGNIFICANT + 2];
+    sig[0] = ex[0];
+    memcpy(sig + 1, ex + 2, (size_t)TS_SIGNIFICANT);
+    int keep = d + 1;
+    if (sig[keep] >= '5') {
+      int i = keep - 1;
+      while (i >= 0 && sig[i] == '9') sig[i--] = '0';
+      if (i < 0) {
+        // Every digit carried, so the value moved up a power of ten: 9.99
+        // to two digits is 1.0e+1 rather than 0.0e+0.
+        sig[0] = '1';
+        exp++;
+      } else {
+        sig[i]++;
+      }
+    }
+    buf[0] = sig[0];
+    mant_len = 1;
+    if (d > 0) {
+      buf[1] = '.';
+      memcpy(buf + 2, sig + 1, (size_t)d);
+      mant_len = d + 2;
+    }
+  } else if (mag == 0) {
+    buf[0] = '0';
+    mant_len = 1;
+    exp = 0;
+  } else {
+    // No argument means as many digits as the value needs to read back, which
+    // is the shortest round-trip spelling: the same Dragonbox digits `String`
+    // uses, laid out differently. Asking `printf` for seventeen and trimming
+    // gave `1e-7` as `9.9999999999999995e-8`.
+    uint64_t sig;
+    int32_t e10;
+    tsi_shortest_digits(mag, &sig, &e10);
+    char ds[32];
+    int64_t k = tsi_uint_to_buf(sig, ds);
+    // A trailing zero belongs to the exponent rather than to the digits.
+    while (k > 1 && ds[k - 1] == '0') {
+      k--;
+      e10++;
+    }
+    buf[0] = ds[0];
+    mant_len = 1;
+    if (k > 1) {
+      buf[1] = '.';
+      memcpy(buf + 2, ds + 1, (size_t)(k - 1));
+      mant_len = k + 1;
+    }
+    exp = (int)(k - 1 + e10);
+  }
+
+  char out[TS_EXACT_BUF];
+  char *o = out;
+  if (neg) *o++ = '-';
+  memcpy(o, buf, (size_t)mant_len);
+  o += mant_len;
+  *o++ = 'e';
+  *o++ = exp < 0 ? '-' : '+';
+  o += tsi_uint_to_buf((uint64_t)(exp < 0 ? -exp : exp), o);
+  int64_t len = o - out;
+  char *b = bump((size_t)len + 1);
+  memcpy(b, out, (size_t)len);
+  b[len] = 0;
+  return tsi_str_known(b, len, len);
+}
+
+// `Number.prototype.toPrecision`, which is `toExponential` or `toFixed`
+// depending on where the exponent lands, and `String` when no argument is
+// given at all.
+TsString *ts_num_to_precision(double v, double digits, int32_t has_digits) {
+  if (!has_digits) {
+    char out[TS_NUM_BUF];
+    int64_t n = tsi_num_to_buf(v, out);
+    char *b = bump((size_t)n + 1);
+    memcpy(b, out, (size_t)n + 1);
+    return tsi_str_known(b, n, n);
+  }
+  int p = (int)digits;
+  if (p < 1 || p > 100) trap("toPrecision digits out of range");
+  if (isnan(v)) return ts_str_new_lit("NaN");
+  if (isinf(v)) return ts_str_new_lit(v > 0 ? "Infinity" : "-Infinity");
+  if (v == 0) return ts_num_to_fixed(v, p - 1);
+
+  // Where the most significant digit sits decides which form the standard
+  // asks for: outside -6 to p it is exponential, and inside it is fixed with
+  // whatever is left of the precision after the integer part.
+  char probe[TS_EXACT_BUF];
+  int n = snprintf(probe, sizeof probe, "%.*e", p - 1, fabs(v));
+  if (n < 0 || (size_t)n >= sizeof probe) trap("toPrecision overflowed its buffer");
+  char *e = memchr(probe, 'e', (size_t)n);
+  if (!e) trap("toPrecision produced no exponent");
+  int exp = (int)strtol(e + 1, NULL, 10);
+  if (exp < -6 || exp >= p) return ts_num_to_exponential(v, p - 1, 1);
+  return ts_num_to_fixed(v, p - 1 - exp);
 }
 
 // ---------------------------------------------------------------- iterators

@@ -48,6 +48,10 @@ pub enum Arg {
     /// Not the same question as what it was: `s.slice(2)` runs to the end and
     /// `s.slice(2, 0)` is empty, so a default of zero cannot stand in for it.
     Have(usize),
+    /// Every argument from the n-th, as an array of the declared parameter
+    /// type. What a variadic member's helper takes, so `fromCharCode` and
+    /// `hypot` each stay one line here rather than a case in the emitter.
+    RestFrom(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -335,7 +339,7 @@ const fn min_of(kind: &str, params: &[&str]) -> usize {
     }
 }
 
-use Arg::{At, AtOr, AtOrLen, Const, Given, Have, Recv};
+use Arg::{At, AtOr, AtOrLen, Const, Given, Have, Recv, RestFrom};
 use Lit::Bool as B;
 use Lit::F64 as F;
 use Lit::Int as I;

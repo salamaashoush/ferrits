@@ -5906,17 +5906,23 @@ impl<'a> Infer<'a> {
                             }
                         };
                     }
-                    // The table is the whole of what `Math` is, arity and
-                    // lowering together. It used to be two lists that did not
-                    // agree: `Math.log10` was declared as an intrinsic and
+                    // The table is the whole of what these are, arity and
+                    // lowering together. `Math` used to be two lists that did
+                    // not agree: `log10` was declared as an intrinsic and
                     // refused here, because this one had never heard of it.
-                    "Math" => {
-                        let Some(member) = crate::api::find("Math", &prop) else {
-                            self.err(m.span, format!("`Math.{prop}` is not supported"));
+                    // Anything else with a static half joins by being declared,
+                    // rather than by growing an arm of its own here.
+                    "Math" | "String" => {
+                        let surface = g.as_str();
+                        let Some(member) = crate::api::find(surface, &prop) else {
+                            self.err(m.span, format!("`{surface}.{prop}` is not supported"));
                             return Ty::Num;
                         };
                         if matches!(member.lower, crate::api::Lower::Todo) {
-                            self.err(m.span, format!("`Math.{prop}` is declared and not built yet"));
+                            self.err(
+                                m.span,
+                                format!("`{surface}.{prop}` is declared and not built yet"),
+                            );
                         }
                         let sig = member.sig(&Ty::Void);
                         let n = c.arguments.len();
@@ -5933,10 +5939,13 @@ impl<'a> Infer<'a> {
                             } else {
                                 format!("{} to {}", sig.min, sig.params.len())
                             };
-                            self.err(c.span, format!("`Math.{prop}` takes {want} argument(s)"));
+                            self.err(
+                                c.span,
+                                format!("`{surface}.{prop}` takes {want} argument(s)"),
+                            );
                         }
-                        // Every parameter here is a number, and the variadic
-                        // ones repeat the last, so one check serves them all.
+                        // A variadic member repeats its last parameter, which
+                        // is what lets one line describe any number of them.
                         for (i, arg) in c.arguments.iter().enumerate() {
                             if let Some(e) = arg.as_expression() {
                                 let want = sig
