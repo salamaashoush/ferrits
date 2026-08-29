@@ -24,6 +24,7 @@
 //     at exactly its size, and both fast-path a run of ASCII eight bytes at a
 //     time rather than one code point at a time.
 #include "collections.h"
+#include "encoding.h"
 #include "except.h"
 #include "rt.h"
 #include "text.h"

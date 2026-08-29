@@ -1,12 +1,17 @@
-// `ReadableStream`, and the queue is not what makes it one.
+// The Streams Standard: what a reader takes out, what a writer puts in, and
+// the transform that is one of each back to back.
 //
-// What makes it a stream rather than a queue with a promise on it is that the
-// source is told to stop. `want(source, 0)` when what is queued reaches the
-// mark and `want(source, 1)` when a reader has taken it back below; for an
-// HTTP body that is `http_arm`, so a consumer that stops reading stops the
-// reads and a client that keeps sending fills a socket buffer rather than this
-// process. Without that a stream over a connection is a buffer that grows
+// What makes a `ReadableStream` a stream rather than a queue with a promise on
+// it is that the source is told to stop. `want(source, 0)` when what is queued
+// reaches the mark and `want(source, 1)` when a reader has taken it back below;
+// for an HTTP body that is `http_arm`, so a consumer that stops reading stops
+// the reads and a client that keeps sending fills a socket buffer rather than
+// this process. Without that a stream over a connection is a buffer that grows
 // until something dies.
+//
+// The writable half is the same argument from the other end. A sink is asked
+// for one chunk at a time and `desiredSize` is what says whether it wants
+// another, which is what `pipeTo` reads between two reads.
 #ifndef TS_STREAM_H
 #define TS_STREAM_H
 
@@ -14,23 +19,40 @@
 
 typedef struct TsStream TsStream;
 typedef struct TsReader TsReader;
+typedef struct TsWritable TsWritable;
+typedef struct TsWriter TsWriter;
+typedef struct TsTransform TsTransform;
 typedef struct TsPromise TsPromise;
 
-// The counting pair, which `rc.rs` names for a `ReadableStream`, and the table
-// a promise settling with one is given.
+// The counting pairs, which `rc.rs` names for each of these types and which a
+// promise settling with one is given.
 void ts_stream_dup(void *s);
 void ts_stream_drop(void *s);
 extern const TsElemOps ts_elem_stream;
 void ts_reader_dup(void *r);
 void ts_reader_drop(void *r);
 extern const TsElemOps ts_elem_reader;
+void ts_writable_dup(void *w);
+void ts_writable_drop(void *w);
+extern const TsElemOps ts_elem_writable;
+void ts_writer_dup(void *w);
+void ts_writer_drop(void *w);
+extern const TsElemOps ts_elem_writer;
+void ts_transform_dup(void *t);
+void ts_transform_drop(void *t);
+extern const TsElemOps ts_elem_transform;
 
 // What a source has to answer. `want` is how the consumer's appetite reaches
 // whatever is producing, and `cancel` is the consumer saying it will not read
 // the rest.
 typedef struct {
   void (*want)(void *source, int on);
-  void (*cancel)(void *source);
+  // Answers the promise the cancel settles with, or NULL where there is
+  // nothing to wait for. A `tee` is the one that needs the option: the
+  // standard settles a branch's cancel only once *both* branches have given
+  // up, because until then the source is still being read on the other one's
+  // behalf, and node hangs on `await branch.cancel()` for exactly that reason.
+  TsPromise *(*cancel)(void *source);
 } TsStreamSource;
 
 // A stream the runtime fills. The source is borrowed rather than counted,
@@ -39,10 +61,30 @@ typedef struct {
 // Counting both ways would be a cycle neither end could break.
 TsStream *tsi_stream_new(void *source, const TsStreamSource *ops, int64_t mark);
 
+// The same, for a stream whose chunks are not bytes. A `TextDecoderStream`
+// reads out as a `ReadableStream<string>`, so the promise a read answers has to
+// be given the counting pair for a string rather than for an array: the value
+// is the promise's until it is dropped, and a promise given the wrong pair
+// releases through the wrong destructor.
+TsStream *tsi_stream_new_of(void *source, const TsStreamSource *ops,
+                            int64_t mark, const TsElemOps *chunk_ops);
+
+// Something the stream keeps alive for as long as it exists, released when it
+// is dropped whatever state it reached. `source` cannot serve: it is borrowed
+// and cleared the moment the source is finished with, and a `tee` needs the
+// machinery reading behind its two branches to outlive both of their closings.
+void tsi_stream_hold(TsStream *s, void *holder, void (*drop)(void *holder));
+
 // More bytes, copied, because the buffer they are in belongs to the loop and
 // the next read overwrites it. Answers zero when the stream will not take
 // them, which is a stream the consumer has cancelled.
 int tsi_stream_push(TsStream *s, const char *p, int64_t n);
+
+// A chunk that is already a counted value, whose reference is handed over
+// rather than lent. `size` is what it counts against the mark: bytes for a
+// byte stream, and one for a stream of anything else.
+int tsi_stream_push_value(TsStream *s, void *v, int64_t size);
+
 void tsi_stream_close(TsStream *s);
 void tsi_stream_fail(TsStream *s, const char *message);
 
@@ -68,5 +110,35 @@ int32_t ts_stream_read_done(TsPromise *p);
 // again, and `want` is how it is told the answer changed while it was not
 // asking.
 int tsi_stream_wants(TsStream *s);
+
+// What a sink has to answer, for a writable the runtime owns rather than one a
+// program wrote. A transform is the only one today: its writable half writes
+// into its readable half.
+//
+// `write` borrows the chunk. Answering zero fails the stream, which is what a
+// transform whose readable has been cancelled does.
+typedef struct {
+  int (*write)(void *sink, void *chunk);
+  void (*close)(void *sink);
+  void (*abort)(void *sink, const char *why);
+  // How much the sink has room for, which is what `desiredSize` and the pause
+  // between two reads of a `pipeTo` both read.
+  int (*wants)(void *sink);
+} TsWritableSink;
+
+TsWritable *tsi_writable_new(void *sink, const TsWritableSink *ops,
+                             const TsElemOps *chunk_ops);
+
+// One chunk into a writable, the reference handed over. Answers zero when the
+// stream would not take it, which is one that is closed, errored or aborted.
+int tsi_writable_write(TsWritable *w, void *chunk);
+void tsi_writable_finish(TsWritable *w);
+void tsi_writable_fail(TsWritable *w, const char *why);
+int tsi_writable_wants(TsWritable *w);
+
+// The two halves of a transform, borrowed. `pipeThrough` hands the readable
+// back and pipes into the writable, which is the whole of what it is.
+TsStream *tsi_transform_readable(TsTransform *t);
+TsWritable *tsi_transform_writable(TsTransform *t);
 
 #endif

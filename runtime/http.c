@@ -946,12 +946,14 @@ static void body_want(void *source, int on) {
 // The consumer will not read the rest of it. The rest is still read, because a
 // server that stopped would parse the body it abandoned as the next request,
 // but it is read past rather than kept.
-static void body_cancel(void *source) {
+static TsPromise *body_cancel(void *source) {
   TsHttp *c = source;
   c->body_dropping = 1;
   c->body_paused = 0;
   c->sink = NULL;
   conn_rearm(c);
+  // Nothing to wait for: the rest is read past whether or not anyone asked.
+  return NULL;
 }
 
 static const TsStreamSource body_source = {body_want, body_cancel};
