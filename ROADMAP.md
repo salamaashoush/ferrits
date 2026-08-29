@@ -75,6 +75,15 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       time, so a handler can hand the request's own body straight back out, and
       `new ReadableStream({ pull })` is one it makes rather than one it was
       given: nothing is built until the socket has taken the chunk before it
+- [x] AC. The rest of the Streams Standard. `WritableStream` and the writer
+      that holds its lock, `TransformStream` and the controller a transformer
+      enqueues through, `pipeTo`, `pipeThrough` and `tee`, and the encoding
+      streams that fall out of the last two. A write waits for the sink to have
+      room, which is what makes `await writer.write(chunk)` into a transform
+      nobody is reading hold still rather than run away with memory, and a
+      teed branch's cancel waits for the other branch the way the standard
+      says. What is left is BYOB and the compression streams, and each of them
+      names itself
 - [x] AA. A request body, buffered. `req.text()` and `req.bytes()` answer it and
       `new Response(bytes)` sends one; a body that arrived with its headers is
       borrowed where it lies and one that did not is collected across as many
@@ -118,17 +127,10 @@ and the request body were `NEXT-IO.md`'s stages four, five and seven and are
 done too. What is left of that file is at the end of it and is not repeated
 here.
 
-`NEXT-IO.md` carries the decisions each of these rests on, as its stages 8 to
+`NEXT-IO.md` carries the decisions each of these rests on, as its stages 9 to
 12. This is the order and the reason for it.
 
-**1. The rest of `ReadableStream`.** A body streams in and out, pushes back
-both ways, and reads through a reader. What is left is `WritableStream`,
-`TransformStream`, `pipeTo`, `pipeThrough` and `tee`, out of which
-`TextDecoderStream` falls, the decoder already carrying the state a chunked
-decode needs. BYOB is not on this list: `read(view)` answers a view over the
-caller's own buffer, which is the aliasing decision below and waits on it.
-
-**2. What a request is for.** `URL` and `URLSearchParams`, because a handler
+**1. What a request is for.** `URL` and `URLSearchParams`, because a handler
 cannot route without one. `JSON.parse` and `JSON.stringify`, which `req.json()`
 and `Response.json` need and which are a named gap already. And `node:http`'s
 `createServer` as an adapter over `serve`, which is what makes an existing
@@ -136,22 +138,22 @@ program run. The options object is done, as `new Response(body, { status,
 headers })`: the names are read at the call so a misspelling is an error naming
 it, and the values are ordinary expressions.
 
-**3. `fetch`.** Last, because it needs all three: a client, `URL`, streams for
+**2. `fetch`.** Last, because it needs all three: a client, `URL`, streams for
 the body, and connection pooling.
 
-**4. `subarray`, and the aliasing decision behind it.** Independent of every
+**3. `subarray`, and the aliasing decision behind it.** Independent of every
 one of those. Two views over one buffer is the first aliasing this runtime has,
 and the TBAA tags in `emit.rs` claim an array's payload is unaliased. Decide
 that before writing it, not during. `ArrayBuffer` and `DataView` wait on the
 same answer, and so do the ES2026 base64 and hex pairs and the other typed
 array widths.
 
-**5. HTTP/2.** `nghttp2` is a pure byte-in, byte-out state machine with no I/O
+**4. HTTP/2.** `nghttp2` is a pure byte-in, byte-out state machine with no I/O
 and no event loop of its own, which is exactly the shape this loop can take. It
 is MIT and it is what node uses. HTTP/3 is the same argument with quicly or
 ngtcp2 and picotls, plus a UDP path in the poller.
 
-**6. Parallelism.** The decision was yes, so this is the one that needs the rc
+**5. Parallelism.** The decision was yes, so this is the one that needs the rc
 encoding's negative half. Shared values get atomic counts and the positive path
 stays a plain increment. Which values are shared is a compiler question, not a
 runtime one: something like Rust's `Send`, computed over the whole-program field

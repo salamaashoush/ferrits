@@ -38,7 +38,10 @@ It serves HTTP. `serve(port, handler)` takes a handler from a `Request` to a
 `Response`, the handler may answer either a response or a promise of one, and
 `req.text()` and `req.bytes()` answer the body, chunked or declared, and
 `req.body` is a `ReadableStream` a handler reads with `for await` as the bytes
-arrive, one that stops the reads when the handler stops reading. On the
+arrive, one that stops the reads when the handler stops reading. The rest of
+the Streams Standard is there too: `WritableStream`, `TransformStream`,
+`pipeTo`, `pipeThrough`, `tee`, and the encoding streams that fall out of them.
+On the
 machine this was written on it answers 851 thousand plaintext requests a second
 against node's 68 thousand and bun's 7, sixteen pipelined, at 1.11 microseconds
 of CPU a request against a hand-written C server's 0.92, and 758 thousand

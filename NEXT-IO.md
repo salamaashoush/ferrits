@@ -36,9 +36,9 @@ whatever else pays.
 
 ## Where this stands
 
-Stages 1 to 7 are done. Stage 8 has five of its seven parts and the two it has
-not are each blocked on a decision another stage owns, which is written where
-each of them is rather than here. Stages 9 to 12 are not started, except the
+Stages 1 to 7 are done. Stage 8 has six of its seven parts and the one it has
+not is blocked on a decision another stage owns, which is written where it is
+rather than here. Stages 9 to 12 are not started, except the
 options object, which Stage 8 needed and which is done. The list of what is
 left is near the end of this file, because it carries the decisions each part
 rests on.
@@ -695,11 +695,16 @@ saying so.
 every one of those, `latin1` mapping to windows-1252 included, which surprises
 people and is what the standard says.
 
-The streaming form is the one gap: `decode(bytes, { stream: true })` wants an
-options object in argument position and the table has no way to spell one, so
-the surface stops at the non-streaming call. `runtime/tests/encoding_test.c`
-holds the behaviour underneath it against node's answers, including a code
-point split across three chunks and a surrogate pair split across two.
+The streaming form is there as well now, both ways round.
+`decode(bytes, { stream: true })` reads the flag off the literal at the call
+site, the way the constructor's two options already did. `TextDecoderStream` is
+that same decoder with the chunked path turned on. A code point split across
+two chunks comes out once and whole rather than as two replacement characters,
+and the last call turns a sequence that never finished into the one replacement
+the standard says.
+`runtime/tests/encoding_test.c` holds the behaviour underneath both against
+node's answers, including a code point split across three chunks and a
+surrogate pair split across two.
 
 ## Ten bugs the stages found in code that already existed
 
@@ -1038,10 +1043,10 @@ The order inside it, and where it has got to:
    is for.
 6. **Done.** `Response.body` answers the stream of a body, and
    `new Response(stream)` sends one.
-7. `WritableStream`, `TransformStream`, then `pipeTo`, `pipeThrough` and `tee`.
-   `TextDecoderStream` falls out of `TransformStream`, and the decoder already
-   carries the state a chunked decode needs: `runtime/encoding.c` has it and
-   `runtime/tests/encoding_test.c` holds it.
+7. **Done.** `WritableStream` and the writer that holds its lock,
+   `TransformStream` and the controller a transformer enqueues through,
+   `pipeTo`, `pipeThrough` and `tee`, and `TextDecoderStream` and
+   `TextEncoderStream` out of the last two.
 
 ### What the first four came to
 
@@ -1217,6 +1222,11 @@ rather than a call nobody can make safely. Giving it back means giving
 position asking for `Awaitable` would have to be lowered to answer null. That
 is worth doing and it is not a stream's job.
 
+A sink's `write`, `close` and `abort` and a transformer's `transform` and
+`flush` all joined `pull` here, for the same reason and with the same refusal.
+That is now five callbacks waiting on one decision, which is the argument for
+taking it.
+
 **Closing a server closes what it has open**, which node's `close` does not:
 node stops accepting and waits for the connections to finish on their own. This
 is a name node does not have, and `await server.close()` meaning the server is
@@ -1235,6 +1245,115 @@ The lock is what makes one pull at a time enough. A reader may not have two
 reads outstanding, so a pull is never asked for while the last one's chunk is
 still on its way, which is the invariant the specification gets from its own
 promise chain.
+
+### The other three quarters: a sink, a transform, and three ways to join two
+
+`WritableStream`, `TransformStream`, `pipeTo`, `pipeThrough`, `tee`,
+`TextDecoderStream` and `TextEncoderStream`, which is the whole of what the
+Streams Standard has left. `examples/conformance/stream_pipes.ts` is where it
+is held byte-identical under bun and node without a socket in it, and
+`serve.ts` gains a route that pipes a request's own body through a transform
+and answers with the result, which is the half no engine can be asked about.
+
+**A chunk is not always bytes.** A `TextDecoderStream` reads out as a
+`ReadableStream<string>`, so a stream carries the counting pair for one chunk
+and hands it to the promise a read answers. That was the one change to what was
+already there: a promise is given the pair for what it settles with when it is
+created, so a stream that did not know its chunk type would have released a
+string through an array's destructor. `new ReadableStream<string>` is the same
+mechanism reaching the surface, and a chunk type that is not a counted pointer
+is refused by name rather than answered wrongly.
+
+**A write waits for the sink to have room**, and that is the one thing this
+could have got wrong and did, twice, before the example caught it. A
+transform's readable half holds one chunk, so the second `await
+writer.write(chunk)` into one nobody is reading does not settle: node holds
+still there and a version that answered immediately runs away with memory on
+the same program. The queue is on the writable, the flush is the one place that
+knows whether the sink has room, and `writable_room` is how the room appearing
+later gets back to it. A `close` behind parked writes waits for them, and
+`ready` and `desiredSize` are read off the same queue rather than guessed.
+
+**The controller a transformer enqueues through is the readable half under a
+second type**, which is what makes `TransformStreamDefaultController` need no
+object of its own: `enqueue`, `error` and `desiredSize` are the readable
+controller's and `terminate` is its `close`. Ownership then runs one way and
+there is no cycle in it. A `TransformStream` holds its two halves; the writable
+holds the sink; the sink holds the readable. Nothing points back up, so
+dropping the pair leaves whichever half the program kept working on its own,
+and the sink detaches the readable before it goes so the back-pointer that
+carries backpressure cannot outlive what it points at.
+
+**`tee` is the one piece that needed no type at all**, and two things in it are
+the standard rather than a shortcut. A chunk goes to both branches as the same
+object rather than as two copies, which a counted value makes free. And a
+branch's `cancel` settles only once *both* branches have given up, or once the
+source runs out with one of them already gone: node hangs on `await
+branch.cancel()` otherwise, which is what the first version of the example
+found. A source's `cancel` answers a promise now for exactly that one caller.
+
+**A stream keeps something alive that its source cannot.** `source` is borrowed
+and cleared the moment the source is finished with, which is right for a body
+and wrong for a tee: the machinery reading behind two branches has to outlive
+both of their closings. `tsi_stream_hold` is that, released at the drop
+whatever state the stream reached.
+
+**A source is told the first time it is asked, not the first time it changes.**
+`wanting` starts true for a body, because the connection is already armed when
+the stream is made, and telling the source only on a change is what keeps an
+`epoll_ctl` off the common path. A tee and a transform have not started, so
+theirs starts false and the first read is what says so. Getting that backwards
+is a deadlock rather than a slow path, and it was the first thing that hung.
+
+**A sink a program wrote answers nothing**, exactly as a `pull` does and for
+exactly the same reason, so `async write`, `async transform` and `async flush`
+are each a compile error naming themselves. `Awaitable<T>` is what would give
+them back and it is still the thing that has no calling convention.
+
+**The rest of the standard names itself.** BYOB and its two companions,
+`ReadableStream.from`, `values`, the two queuing strategy classes, the
+compression streams, and a `size` in a strategy. Each says what it is waiting
+on rather than being an unknown class, and the queuing strategies are the case
+that would otherwise mislead: a program is told to write `{ highWaterMark: n }`
+instead, which is what a chunk counting as one already means here.
+
+### Three bugs this found, none of them in what was being built
+
+The usual proportion, and every one of them is a construct that had simply
+never been written before.
+
+**An array of typed arrays released nothing it held.** `elem_ops_symbol` in
+`emit.rs` has to track `rc::runtime_counts` exactly, and it had no arm for
+`Ty::TypedArray`, so a `Uint8Array[]` got null element operations. The comment
+above it says what that costs and it was right: `live=` on a program pushing
+two typed arrays a turn went from a flat 496 bytes to 224 thousand at a
+thousand turns. Nothing had built one; the writable sink's chunk operations are
+the first caller that asked for the pair by the outer type.
+
+**Indexing a captured array read the cell rather than the array.** A captured
+parameter lives in a heap cell so the closure and the frame share one location,
+and `Place::Local` on a boxed local is the cell by design, which is what the
+release pass counts. A base is never the cell, and `Place::Index` and
+`Place::Field` were loading it as one: `x.length` was fine, because a variable
+read already goes through `Place::Cell`, and `x[0]` died on the payload pointer
+it found in the header. `load_base` is the one read that goes through the cell.
+
+**Two booleans could not be compared.** `b === false` named the operands `i64`
+while both were `i1`, so the module did not assemble at all. Every other
+comparison in this compiler is between numbers, strings or pointers, and
+nothing had ever written the boolean one.
+
+### A callback's arity is the type's, not the source's
+
+The lifted function for a lambda took one parameter per parameter the source
+wrote, and its type had as many as the position asked for: `infer.rs` pads the
+list and said so in a comment, and `build.rs` was not reading the padding.
+That is survivable where the compiler is the caller, because it knows what it
+wrote. It is not survivable where the runtime is: `write(chunk)` against a sink
+whose `write` is handed a chunk and a controller is the shape that walks it,
+and calling a function through a pointer of a different type is undefined
+whatever the ABI happens to do. The extra parameters are now taken and unnamed.
+`serve(port, () => new Response("x"))` was standing in the same place.
 
 ### Two holes in the type checker that this walked into
 
@@ -1415,6 +1534,32 @@ to look at and it is not a leak, so it is here rather than fixed in passing.
 is a string the program keeps, so the same program measures 432 bytes from one
 directory and 496 from another. Only the comparison between two turn counts
 means anything, which is what the gate compares and why it never noticed.
+
+**A source is told only when its answer changes, so the first answer has to be
+right.** `wanting` starts true for an HTTP body, because the connection is
+already armed for reading when the stream is made and telling it again is an
+`epoll_ctl` for nothing. A `tee` and a transform have not started, so theirs
+starts false and the first read is what tells them. Getting that backwards is
+not a slow path, it is a deadlock: nothing reads, so nothing ever asks.
+
+**`elem_ops_symbol` in `emit.rs` has to track `rc::runtime_counts` exactly.**
+The comment above it says so and it was wrong anyway: no arm for
+`Ty::TypedArray`, so a `Uint8Array[]` had null element operations and released
+none of what it held. An array of a new heap kind is the shape of that mistake
+and it is invisible in the output.
+
+**`Place::Local` on a boxed local is the cell, and a base is never the cell.**
+A captured parameter lives in a heap cell so the closure and the frame share
+one location. `Place::Index` and `Place::Field` want the value, so they go
+through `load_base`; a variable read goes through `Place::Cell` and always did,
+which is why `x.length` worked on a captured array and `x[0]` did not.
+
+**A callback's lifted arity comes from its type, not from what the source
+wrote.** JavaScript ignores trailing parameters and TypeScript's assignability
+allows it, so `write(chunk)` satisfies a sink whose `write` takes a chunk and a
+controller. Where the compiler is the caller it can pass what the callee
+declared; where the runtime is the caller it cannot look, so the lifted
+function takes them all and leaves the extras unnamed.
 
 **The runtime object cache is keyed on content.** The compiler binary, every
 flag reaching the C, and the bytes of every source and header. Add a flag that
