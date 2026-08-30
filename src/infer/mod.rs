@@ -30,6 +30,7 @@ use crate::ty::{Nullish, Repr, Ty};
 mod util;
 mod decl;
 mod check;
+mod call;
 mod expr;
 mod repr;
 mod bce;
