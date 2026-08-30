@@ -9,6 +9,13 @@ impl<'a> Builder<'a> {
     /// where it stays in a register. One that a function does read has to be a
     /// module global, because the function has no other way to reach it.
     pub fn declare_globals(&mut self) {
+        // The synthesised `Error` constructor stores its own name, and a
+        // constructor written out in the emitter cannot intern a literal. So
+        // the string is put where every other one goes, here, and the emitter
+        // finds it by value.
+        if self.a.builtin_error {
+            self.intern("Error");
+        }
         for f in self.code_files() {
             self.file = f;
             let body = &self.graph.unit(f).program.body;

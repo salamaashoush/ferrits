@@ -1716,13 +1716,20 @@ impl<'a> Infer<'a> {
                 setters: HashMap::default(),
                 statics: vec![],
                 static_methods: HashMap::default(),
-                fields: vec![Field { name: "message".into(), ty: Ty::Str, repr: Repr::F64 }],
+                // `name` is what `toString` and an uncaught error print, and
+                // what a subclass assigns in its constructor. node reads it
+                // off the prototype; there is no prototype here, so it is a
+                // field the constructor fills.
+                fields: vec![
+                    Field { name: "message".into(), ty: Ty::Str, repr: Repr::F64 },
+                    Field { name: "name".into(), ty: Ty::Str, repr: Repr::F64 },
+                ],
                 methods: HashMap::default(),
                 ctor: Some(vec![Ty::Str]),
                 has_ctor: true,
                 ctor_repr: vec![Repr::F64],
                 ctor_min: 1,
-                size: 8,
+                size: 16,
             },
         );
         self.a.builtin_error = true;

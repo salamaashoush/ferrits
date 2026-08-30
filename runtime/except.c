@@ -59,13 +59,15 @@ void ts_exc_release(void *hdr) {
 // offset zero unconditionally printed the vtable pointer as a string, which on
 // a thrown subclass wrote whatever followed it in memory to stderr.
 size_t tsi_error_msg_off = 0;
+size_t tsi_error_name_off = 0;
 size_t tsi_error_size = 0;
 void *tsi_error_vtable = NULL;
 const TsElemOps *tsi_error_ops = NULL;
 
-void ts_set_error_layout(int64_t off, int64_t size, void *vtable,
+void ts_set_error_layout(int64_t off, int64_t name_off, int64_t size, void *vtable,
                          const TsElemOps *ops) {
   tsi_error_msg_off = (size_t)off;
+  tsi_error_name_off = (size_t)name_off;
   tsi_error_size = (size_t)size;
   tsi_error_vtable = vtable;
   tsi_error_ops = ops;
@@ -82,11 +84,23 @@ static TsString *error_message(void *exc) {
   return msg;
 }
 
+// What the error calls itself, which is what node prints in front of the
+// message. A subclass assigns it in its constructor and the synthesised one
+// fills in `Error`; a program that declared its own `Error` may have no such
+// field, and then there is nothing to read.
+static TsString *error_name(void *exc) {
+  if (!exc || tsi_error_name_off == 0) return NULL;
+  TsString *n;
+  memcpy(&n, (const char *)exc + tsi_error_name_off, sizeof n);
+  return n;
+}
+
 // `String(e)` is `e.toString()`, which for an Error is its name and its
 // message. Nothing here declares a `name`, so the prefix is the one node uses
 // for every error whose `name` was never assigned, including a subclass.
 TsString *ts_error_to_str(void *exc) {
-  TsString *head = ts_str_new_lit("Error");
+  TsString *own = error_name(exc);
+  TsString *head = own ? (ts_str_dup(own), own) : ts_str_new_lit("Error");
   // The message belongs to the error, and `ts_str_concat` borrows what it is
   // given and takes its own references, so only what is built here is dropped.
   TsString *msg = error_message(exc);
@@ -102,7 +116,12 @@ TsString *ts_error_to_str(void *exc) {
 
 void tsi_print_error(const char *what, void *exc) {
   TsString *msg = error_message(exc);
-  fputs(what, stderr);
+  TsString *own = error_name(exc);
+  if (own && own->len) {
+    fwrite(ts_str_flatten(own), 1, (size_t)own->len, stderr);
+  } else {
+    fputs(what, stderr);
+  }
   if (msg) {
     fputs(": ", stderr);
     fwrite(ts_str_flatten(msg), 1, (size_t)msg->len, stderr);

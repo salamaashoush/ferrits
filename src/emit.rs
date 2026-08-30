@@ -286,12 +286,24 @@ impl<'a> Emitter<'a> {
             // through the bare `this` wrote the message over the vtable, and
             // the first virtual call after that jumped into a string.
             let slot = self.field_bias(&FieldOwner::Class("Error".into()));
+            // `name` is the second field alphabetically, and it holds the
+            // literal the builder interned. A literal's count is zero and
+            // stays zero, so it needs no reference taken and a subclass
+            // assigning over it releases nothing.
+            let name = self
+                .strings
+                .iter()
+                .position(|s| s == "Error")
+                .map_or("null".to_string(), |i| format!("@.str.{i}"));
             let _ = write!(
                 m,
                 "\ndefine void @ts.Error.ctor(ptr %arg.this, ptr %m) #0 {{\nentry:\n  \
                  call void @ts_str_dup(ptr %m)\n  \
                  %msg = getelementptr inbounds %C.Error, ptr %arg.this, i32 0, i32 {slot}\n  \
-                 store ptr %m, ptr %msg\n  ret void\n}}\n",
+                 store ptr %m, ptr %msg\n  \
+                 %np = getelementptr inbounds %C.Error, ptr %arg.this, i32 0, i32 {}\n  \
+                 store ptr {name}, ptr %np\n  ret void\n}}\n",
+                slot + 1,
             );
         }
 
@@ -508,10 +520,10 @@ impl<'a> Emitter<'a> {
             self.rt_used("ts_set_null");
             let _ = writeln!(entry, "  call void @ts_set_null(ptr {NULL_VALUE})");
             self.rt_used("ts_set_error_layout");
-            let (off, size, vt, ops) = self.error_layout();
+            let (off, name_off, size, vt, ops) = self.error_layout();
             let _ = writeln!(
                 entry,
-                "  call void @ts_set_error_layout(i64 {off}, i64 {size}, ptr {vt}, ptr {ops})"
+                "  call void @ts_set_error_layout(i64 {off}, i64 {name_off}, i64 {size}, ptr {vt}, ptr {ops})"
             );
             // The same for `CancellationError`, which the runtime builds when
             // a task is cancelled with no reason of its own. It is a subclass,
@@ -899,19 +911,28 @@ impl<'a> Emitter<'a> {
     /// and the counting operations for it. A size of zero means there is no
     /// `Error` shaped the way the runtime expects, and it falls back to
     /// laying its own out.
-    fn error_layout(&mut self) -> (u64, u64, String, String) {
+    fn error_layout(&mut self) -> (u64, u64, u64, String, String) {
         let Some(info) = self.a.classes.get("Error").cloned() else {
-            return (0, 0, "null".into(), "null".into());
+            return (0, 0, 0, "null".into(), "null".into());
         };
         // A program that declares its own `Error` may keep anything in it. Only
         // the shape this runtime knows how to fill in is claimed.
         if info.fields.first().map(|f| (f.name.as_str(), &f.ty)) != Some(("message", &Ty::Str)) {
-            return (0, 0, "null".into(), "null".into());
+            return (0, 0, 0, "null".into(), "null".into());
         }
-        let off = 8 * u64::from(self.field_bias(&FieldOwner::Class("Error".into())));
+        let bias = u64::from(self.field_bias(&FieldOwner::Class("Error".into())));
+        let off = 8 * bias;
+        // A program that declared its own `Error` need not have a `name`, and
+        // an offset of zero says so: nothing else can be there, because the
+        // message is.
+        let name_off = info
+            .fields
+            .iter()
+            .position(|f| f.name == "name" && f.ty == Ty::Str)
+            .map_or(0, |i| 8 * (bias + i as u64));
         let vt = if info.polymorphic { "@vt.Error".to_string() } else { "null".into() };
         let ops = self.elem_ops_symbol(&Ty::Class("Error".into()));
-        (off, info.size, vt, ops)
+        (off, name_off, info.size, vt, ops)
     }
 
     /// `CancellationError`'s layout, when the program can reach one.

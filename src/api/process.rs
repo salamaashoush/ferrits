@@ -7,7 +7,10 @@ members! {
         opt0 exit(Num) -> Never = Lower::Rt("ts_exit", &[AtOr(0, Lit::F64(0.0))]);
         fn cwd() -> Str = Lower::Rt("ts_cwd", &[]);
         prop argv() -> [Str] = Lower::Value("ts_argv");
-        prop env() -> (Map<Str, Str>) = Lower::Value("ts_env");
+        // node types this `Record<string, string | undefined>`, and it is an
+        // object: `Object.keys(process.env)` answers its names and a missing
+        // one reads back `undefined`. A `Map` answered neither.
+        prop env() -> (Record<Str>) = Lower::Value("ts_env");
         prop platform() -> Str = Lower::Value("ts_platform");
 
         // The standard descriptors, as the stream objects node exposes rather

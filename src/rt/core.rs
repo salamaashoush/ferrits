@@ -41,6 +41,6 @@ pub(super) static MEMBERS: &[Rt] = &[
     // message, so neither the offset nor the size is a constant the runtime
     // can know. A size of zero means the program has no `Error` of the
     // expected shape.
-    rt("ts_set_error_layout", "void", &["i64", "i64", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_set_error_layout", "void", &["i64", "i64", "i64", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_closure_new", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
 ];

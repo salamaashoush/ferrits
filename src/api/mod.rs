@@ -318,6 +318,10 @@ macro_rules! t {
     ($r:expr, Key) => { key_of($r) };
     ($r:expr, Val) => { val_of($r) };
     ($r:expr, [$($inner:tt)+]) => { Ty::Array(Box::new(t!($r, $($inner)+))) };
+    // An object whose keys are not known, which is what node's own types call
+    // a `Record`. Held as a map and offered as an object, so `process.env.HOME`
+    // and `process.env[name]` are both the reads they look like.
+    ($r:expr, Record<$v:tt>) => { Ty::Dict(Box::new(t!($r, $v))) };
     ($r:expr, Map<$k:tt, $v:tt>) => {
         Ty::Map(Box::new(t!($r, $k)), Box::new(t!($r, $v)))
     };

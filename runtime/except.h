@@ -8,6 +8,7 @@
 extern void *tsi_exc;
 extern const TsElemOps *tsi_exc_ops;
 extern size_t tsi_error_msg_off;
+extern size_t tsi_error_name_off;
 extern size_t tsi_error_size;
 extern void *tsi_error_vtable;
 extern const TsElemOps *tsi_error_ops;
