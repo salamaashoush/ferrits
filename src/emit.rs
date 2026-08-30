@@ -908,8 +908,16 @@ impl<'a> Emitter<'a> {
             Ty::Fn(_) => self.rt_eops("@ts_elem_closure"),
             // A union in a container is counted like any other object the
             // compiler laid out. Without this the element operations were
-            // null, so an array of them released nothing it held.
-            Ty::Class(_) | Ty::Shape(_) | Ty::Tuple(_) | Ty::Union(_) => {
+            // null, so an array of them released nothing it held. A `Sum` and
+            // an `unknown` are cells the compiler laid out too, and they were
+            // the same leak: a record of them held 67 MB at exit over two
+            // hundred thousand parses.
+            Ty::Class(_)
+            | Ty::Shape(_)
+            | Ty::Tuple(_)
+            | Ty::Union(_)
+            | Ty::Sum(_)
+            | Ty::Unknown => {
                 let t = elem.inner().clone();
                 let sym = eops_symbol(&t);
                 self.eops.insert(sym.clone(), t);

@@ -644,6 +644,12 @@ TsString *ts_str_concat_n(TsString **parts, int64_t n) {
 }
 
 int32_t ts_str_eq(TsString *a, TsString *b) {
+  // A string that is not there is `undefined`, which the compiler holds as the
+  // null pointer. It equals nothing but itself, and comparing one against a
+  // literal is what `def.action === "append"` does whenever the property was
+  // not written: reading its length instead was a read through null.
+  if (a == b) return 1;
+  if (!a || !b) return 0;
   if (a->len != b->len) return 0;
   return memcmp(ts_str_flatten(a), ts_str_flatten(b), (size_t)a->len) == 0;
 }

@@ -9,10 +9,7 @@
 #include "text.h"
 #include "collections.h"
 
-#include "buf.h"
-
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 
 // One code point and its width, packed so a matcher gets both from one call:
@@ -45,6 +42,47 @@ int64_t ts_re_cp(const char *at, int64_t len, int64_t pos) {
                     | ((unsigned)(p[2] & 0x3Fu) << 6) | (p[3] & 0x3Fu))
           << 3)
          | 4;
+}
+
+// A result being built, in the allocator every other string's bytes come from.
+//
+// Not `TsBuf`: that grows through `realloc`, and a string's bytes are freed
+// through the bump allocator when the string goes. Handing one heap's memory
+// to the other is two heaps disagreeing about a block, which showed as an
+// allocation count that went negative and would have been worse than that.
+typedef struct {
+  char *data;
+  size_t len, cap;
+} ReBuf;
+
+static void re_put(ReBuf *b, const char *p, size_t n) {
+  if (!n) return;
+  if (b->len + n > b->cap) {
+    size_t want = b->cap ? b->cap * 2 : 64;
+    while (want < b->len + n) want *= 2;
+    char *fresh = tsi_bump_k(want, TS_K_STR_DATA);
+    if (b->len) memcpy(fresh, b->data, b->len);
+    if (b->cap) tsi_bump_free(b->data, b->cap);
+    b->data = fresh;
+    b->cap = want;
+  }
+  memcpy(b->data + b->len, p, n);
+  b->len += n;
+}
+
+// The buffer as a string.
+//
+// A flat string's bytes are exactly its length and a terminator, because that
+// is the size its release gives back. The buffer grew in powers of two, so the
+// last step is a copy into a block of the right size; without it the release
+// handed the allocator a smaller block than it took and the difference was
+// lost, forty-eight bytes at a time.
+static TsString *re_take(ReBuf *b) {
+  char *exact = tsi_bump_k(b->len + 1, TS_K_STR_DATA);
+  if (b->len) memcpy(exact, b->data, b->len);
+  exact[b->len] = 0;
+  if (b->cap) tsi_bump_free(b->data, b->cap);
+  return tsi_str_alloc(exact, (int64_t)b->len);
 }
 
 // The matcher the compiler emitted for one pattern: where a match starting at
@@ -95,21 +133,21 @@ static int64_t after(const char *d, int64_t len, int64_t start, int64_t end) {
 
 // One replacement written into the buffer, expanding what the standard calls
 // `GetSubstitution`: `$$` is a dollar, `$&` the whole match, and `$1` a group.
-static void expand(TsBuf *out, const char *d, TsString *rep, const int64_t *caps,
+static void expand(ReBuf *out, const char *d, TsString *rep, const int64_t *caps,
                    int32_t ngroups) {
   const char *r = ts_str_flatten(rep);
   int64_t n = rep->len;
   for (int64_t i = 0; i < n; i++) {
     if (r[i] != '$' || i + 1 >= n) {
-      tsi_buf_put(out, r + i, 1);
+      re_put(out, r + i, 1);
       continue;
     }
     char c = r[i + 1];
     if (c == '$') {
-      tsi_buf_put(out, "$", 1);
+      re_put(out, "$", 1);
       i++;
     } else if (c == '&') {
-      tsi_buf_put(out, d + caps[0], (size_t)(caps[1] - caps[0]));
+      re_put(out, d + caps[0], (size_t)(caps[1] - caps[0]));
       i++;
     } else if (c >= '0' && c <= '9') {
       int g = c - '0';
@@ -120,14 +158,14 @@ static void expand(TsBuf *out, const char *d, TsString *rep, const int64_t *caps
         used = 2;
       }
       if (g < 1 || g > ngroups) {
-        tsi_buf_put(out, r + i, 1);
+        re_put(out, r + i, 1);
         continue;
       }
       int64_t gs = caps[2 * g], ge = caps[2 * g + 1];
-      if (gs >= 0) tsi_buf_put(out, d + gs, (size_t)(ge - gs));
+      if (gs >= 0) re_put(out, d + gs, (size_t)(ge - gs));
       i += used;
     } else {
-      tsi_buf_put(out, r + i, 1);
+      re_put(out, r + i, 1);
     }
   }
 }
@@ -138,31 +176,29 @@ TsString *ts_re_replace(TsString *s, void *fn, int32_t ngroups, TsString *rep,
   const char *d = ts_str_flatten(s);
   int64_t len = s->len;
   int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
-  TsBuf out = {0};
+  ReBuf out = {0};
   int64_t at = 0;
   int any = 0;
   while (at <= len) {
     int64_t start = ((TsReFn)fn)(d, len, at, caps);
     if (start < 0) break;
     any = 1;
-    tsi_buf_put(&out, d + at, (size_t)(start - at));
+    re_put(&out, d + at, (size_t)(start - at));
     expand(&out, d, rep, caps, ngroups);
     at = after(d, len, start, caps[1]);
     if (!global) break;
     // An empty match keeps the character it stood before.
     if (caps[1] == start && at <= len && at > start) {
-      tsi_buf_put(&out, d + start, (size_t)(at - start));
+      re_put(&out, d + start, (size_t)(at - start));
     }
   }
   if (!any) {
-    free(out.data);
+    if (out.cap) tsi_bump_free(out.data, out.cap);
     ts_str_dup(s);
     return s;
   }
-  if (at < len) tsi_buf_put(&out, d + at, (size_t)(len - at));
-  // The buffer's bytes become the string's, so nothing is copied and nothing
-  // is freed here: `tsi_str_alloc` takes the allocation.
-  return tsi_str_alloc(out.data, (int64_t)out.len);
+  if (at < len) re_put(&out, d + at, (size_t)(len - at));
+  return re_take(&out);
 }
 
 TsArray *ts_re_split(TsString *s, void *fn) {
@@ -291,14 +327,14 @@ TsString *ts_re_replace_fn(TsString *s, void *fn, int32_t ngroups, void *closure
   const char *d = ts_str_flatten(s);
   int64_t len = s->len;
   int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
-  TsBuf out = {0};
+  ReBuf out = {0};
   int64_t at = 0;
   int any = 0;
   while (at <= len) {
     int64_t start = ((TsReFn)fn)(d, len, at, caps);
     if (start < 0) break;
     any = 1;
-    tsi_buf_put(&out, d + at, (size_t)(start - at));
+    re_put(&out, d + at, (size_t)(start - at));
     // The pieces the replacer is handed. A group that did not take part is
     // `undefined`, which is the null pointer here.
     TsString *g[TS_RE_FN_MAX_GROUPS + 2];
@@ -309,22 +345,22 @@ TsString *ts_re_replace_fn(TsString *s, void *fn, int32_t ngroups, void *closure
     }
     TsString *rep = call_replacer(c, ngroups, g, (double)tsi_str_u16_at(s, caps[0]), s);
     if (rep) {
-      tsi_buf_put(&out, ts_str_flatten(rep), (size_t)rep->len);
+      re_put(&out, ts_str_flatten(rep), (size_t)rep->len);
       ts_str_drop(rep);
     }
     for (int k = 0; k <= ngroups && k <= TS_RE_FN_MAX_GROUPS + 1; k++) ts_str_drop(g[k]);
     int64_t nxt = after(d, len, start, caps[1]);
     if (caps[1] == start && nxt <= len && nxt > start) {
-      tsi_buf_put(&out, d + start, (size_t)(nxt - start));
+      re_put(&out, d + start, (size_t)(nxt - start));
     }
     at = nxt;
     if (!global) break;
   }
   if (!any) {
-    free(out.data);
+    if (out.cap) tsi_bump_free(out.data, out.cap);
     ts_str_dup(s);
     return s;
   }
-  if (at < len) tsi_buf_put(&out, d + at, (size_t)(len - at));
-  return tsi_str_alloc(out.data, (int64_t)out.len);
+  if (at < len) re_put(&out, d + at, (size_t)(len - at));
+  return re_take(&out);
 }
