@@ -1628,12 +1628,34 @@ fn insert_edge_drops(
         // measured before it ran. Each holds releases and a branch, so there
         // is nothing there for this pass to find anyway.
         let (Some(out), true) = (live_out.get(&b), live_in.contains_key(&b)) else { continue };
+        // What a call produces is not there on the path it threw from. The
+        // liveness sets say otherwise, because the destination is live into
+        // the block the call returns to and so live out of this one, and a
+        // release on the unwind edge then let go of whatever the slot held
+        // before: in a loop that is the previous iteration's value, released
+        // once on the way out and again on the way round. `readFileSync` in a
+        // `try` had this and it was invisible, a string header being a bump
+        // block nothing checks; `JSON.parse` answers an array and the double
+        // free is immediate.
+        let term = &body.blocks[b as usize].term;
+        let produced = match term {
+            Term::Call { unwind: Some(_), .. } | Term::Await { unwind: Some(_), .. } => {
+                terminator_writes(term)
+            }
+            _ => None,
+        };
+        let unwind_to = match term {
+            Term::Call { unwind, .. } | Term::Await { unwind, .. } => *unwind,
+            _ => None,
+        };
         for s in body.successors(b) {
             let Some(in_s) = live_in.get(&s) else { continue };
+            let never_written = if unwind_to == Some(s) { produced } else { None };
             let dying: Vec<LocalId> = counted_locals
                 .iter()
                 .copied()
                 .filter(|l| out.contains(l) && !in_s.contains(l))
+                .filter(|l| never_written != Some(*l))
                 .collect();
             if !dying.is_empty() {
                 edges.push((b, s, dying));
