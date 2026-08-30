@@ -46,6 +46,12 @@ runtime:
 # Everything here is developed on macOS, so the epoll branch and the feature
 # macros musl needs rot silently. Two bugs that exist only there have already
 # been found this way, one of which stopped the runtime compiling at all.
+#
+# From a Linux host this recipe still runs and still checks the link line and
+# the warning set against a second toolchain, but it is no longer the half that
+# rots: the kqueue branch and the Darwin feature macros are, and no container
+# covers those. A change to either platform's branch wants a run on that
+# platform before it is believed.
 [doc("The same runtime, compiled and run on linux in a container")]
 linux:
     ./runtime/tests/linux/run.sh
@@ -61,24 +67,31 @@ verify:
 sanitize: build
     #!/usr/bin/env bash
     set -uo pipefail
-    bad=0
     # A directory of its own, because a fixed path makes this recipe collide
     # with another run of itself: the second build overwrites the binary the
     # first is about to run, and what comes out is a missing file or a program
     # from the wrong source, both of which read as a regression in whatever
     # example was unlucky.
     work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
-    for f in examples/*.ts examples/conformance/*.ts examples/async/*.ts \
-             examples/extensions/*.ts examples/modules/*/main.ts \
-             examples/timing/*.ts; do
-      [ -f "$f" ] || continue
+    mkdir -p "$work/res"
+    # One example is independent of the next, so they run at once. In turn this
+    # was the slowest thing in the gate; the lines are printed in name order
+    # afterwards so what it says does not depend on which finished first.
+    JOBS=${JOBS:-$(nproc 2>/dev/null || echo 4)}
+
+    one() {
+      local f=$1
+      local d="$work/$(echo "$f" | tr "/." "__")"
+      local res="$work/res/$(echo "$f" | tr "/." "__")"
+      mkdir -p "$d"
       # A file this compiler declines on purpose. The engines run it, and
       # `conformance.sh` is where that is checked.
-      grep -q '^// engines-only:' "$f" && continue
-      if ! ./target/release/tsllvm build --sanitize "$f" -o "$work/san" 2>"$work/err"; then
-        echo "FAIL  $f (compile)"; head -3 "$work/err"; bad=1; continue
+      if grep -q '^// engines-only:' "$f"; then return 0; fi
+      if ! ./target/release/tsllvm build --sanitize "$f" -o "$d/san" 2>"$d/err"; then
+        { echo "FAIL  $f (compile)"; head -3 "$d/err"; } > "$res"; return 1
       fi
-      out=$("$work/san" 2>&1); got=$?
+      local out got want
+      out=$("$d/san" 2>&1); got=$?
       # A program whose observable is a non-zero exit says so at the top of the
       # file. What is being looked for here is a sanitiser report, which is on
       # stderr either way; the status is only how the ordinary programs say
@@ -86,11 +99,31 @@ sanitize: build
       want=$(sed -n 's|^// exits: *\([0-9]*\).*|\1|p' "$f" | head -1)
       want=${want:-0}
       if [ "$got" != "$want" ]; then
-        echo "FAIL  $f (exit $got, expected $want)"
-        echo "$out" | grep -E 'runtime error|ERROR: |SUMMARY' | head -4; bad=1
-      elif echo "$out" | grep -qE 'runtime error|ERROR: AddressSanitizer'; then
-        echo "FAIL  $f"; echo "$out" | grep -E 'runtime error|ERROR: |SUMMARY' | head -4; bad=1
+        { echo "FAIL  $f (exit $got, expected $want)"
+          echo "$out" | grep -E 'runtime error|ERROR: |SUMMARY' | head -4; } > "$res"
+        return 1
       fi
+      if echo "$out" | grep -qE 'runtime error|ERROR: AddressSanitizer'; then
+        { echo "FAIL  $f"
+          echo "$out" | grep -E 'runtime error|ERROR: |SUMMARY' | head -4; } > "$res"
+        return 1
+      fi
+      echo ok > "$res"
+    }
+
+    for f in examples/*.ts examples/conformance/*.ts examples/async/*.ts \
+             examples/extensions/*.ts examples/modules/*/main.ts \
+             examples/timing/*.ts; do
+      [ -f "$f" ] || continue
+      one "$f" &
+      while [ "$(jobs -r | wc -l)" -ge "$JOBS" ]; do wait -n; done
+    done
+    wait
+
+    bad=0
+    for r in "$work/res"/*; do
+      [ -f "$r" ] || continue
+      [ "$(cat "$r")" = ok ] || { cat "$r"; bad=1; }
     done
     [ $bad -eq 0 ] && echo "sanitizers clean"
     exit $bad

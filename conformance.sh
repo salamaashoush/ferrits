@@ -156,15 +156,17 @@ run_engine() { # <engine> <file>
 # `examples/extensions/*.reference.ts` are ordinary TypeScript programs the
 # engines run; the extension files beside them are not, and `test.sh` is what
 # checks those against these.
-for f in examples/*.ts examples/conformance/*.ts examples/async/*.ts \
-         examples/extensions/*.reference.ts examples/modules/*/main.ts; do
-  [ -e "$f" ] || continue
+one() {
+  local f=$1
+  local work="$root/$(echo "$f" | tr "/." "__")"
+  local res="$root/res/$(echo "$f" | tr "/." "__")"
+  mkdir -p "$work"
   # A program one of the engines cannot be run against at all, with the reason
   # written at the top of the file. `test.sh` still checks it, against whichever
   # engine can run it.
   if grep -q '^// not-in-conformance:' "$f"; then
-    echo "skip  $f ($(sed -n 's|^// not-in-conformance: *||p' "$f" | head -1))"
-    continue
+    echo "skip  $f ($(sed -n 's|^// not-in-conformance: *||p' "$f" | head -1))" > "$res"
+    return 0
   fi
   # The mirror image: a program the engines run and this compiler declines,
   # which is what an extension's reference is once the construct it stands in
@@ -177,11 +179,11 @@ for f in examples/*.ts examples/conformance/*.ts examples/async/*.ts \
     native=0
     rm -f "$work/mine"
   elif ! $BIN "$f" -o "$work/exe" >/dev/null 2>"$work/err"; then
-    echo "FAIL  $f (compile): $(sed -n 1p "$work/err")"; fail=1; continue
+    echo "FAIL  $f (compile): $(sed -n 1p "$work/err")" > "$res"; return 1
   fi
   if [ $native -eq 1 ]; then
     if ! with_timeout "$work/exe" > "$work/mine" 2>&1; then
-      [ $? -eq 124 ] && { echo "FAIL  $f: timed out after ${TIMEOUT_S}s"; fail=1; continue; }
+      [ $? -eq 124 ] && { echo "FAIL  $f: timed out after ${TIMEOUT_S}s" > "$res"; return 1; }
     fi
   fi
   # A file may declare that bun and node disagree with each other, with the
@@ -208,23 +210,45 @@ for f in examples/*.ts examples/conformance/*.ts examples/async/*.ts \
     [ $native -eq 0 ] && [ ! -e "$work/mine" ] && cp "$work/$e" "$work/mine"
     if [ "$e" = bun ] && [ "$bun_diverges" -gt 0 ]; then
       if diff -q "$work/mine" "$work/$e" >/dev/null; then
-        echo "FAIL  $f: declares bun-diverges and bun now agrees"; fail=1
+        echo "FAIL  $f: declares bun-diverges and bun now agrees" >> "$res"
       else
         note=", bun diverges as declared"
       fi
       continue
     fi
     if ! diff -q "$work/mine" "$work/$e" >/dev/null; then
-      echo "FAIL  $f vs $e"; diff "$work/mine" "$work/$e" | head -8; fail=1
+      { echo "FAIL  $f vs $e"; diff "$work/mine" "$work/$e" | head -8; } >> "$res"
     fi
   done
-  check_tsc "$f" || fail=1
-  checked=$((checked+1))
+  check_tsc "$f" >> "$res" 2>&1 || echo "FAIL  $f: tsc" >> "$res"
   if [ $native -eq 1 ]; then
-    echo "ok    $f (vs ${compared[*]}${TSC:+, tsc --strict}$note)"
+    echo "ok    $f (vs ${compared[*]}${TSC:+, tsc --strict}$note)" >> "$res"
   else
-    echo "ok    $f (${compared[*]} agree${TSC:+, tsc --strict}$note, not compiled here)"
+    echo "ok    $f (${compared[*]} agree${TSC:+, tsc --strict}$note, not compiled here)" >> "$res"
   fi
+}
+
+# Every program is independent of every other, and each runs bun, node and tsc,
+# which is three processes waiting on nothing but themselves. In turn that was
+# the whole of this script's time. The lines are printed in name order at the
+# end so what it says does not depend on which finished first.
+JOBS=${JOBS:-$(nproc 2>/dev/null || echo 4)}
+root=$work
+mkdir -p "$root/res"
+for f in examples/*.ts examples/conformance/*.ts examples/async/*.ts \
+         examples/extensions/*.reference.ts examples/modules/*/main.ts; do
+  [ -e "$f" ] || continue
+  one "$f" &
+  while [ "$(jobs -r | wc -l)" -ge "$JOBS" ]; do wait -n; done
+done
+wait
+
+checked=0
+for r in "$root/res"/*; do
+  [ -f "$r" ] || continue
+  cat "$r"
+  grep -q '^FAIL' "$r" && fail=1
+  grep -q '^ok' "$r" && checked=$((checked+1))
 done
 echo "$checked programs, engines: ${engines[*]}${NODE:+ ($("$NODE" --version))}"
 [ $fail -eq 0 ] && echo "all identical"

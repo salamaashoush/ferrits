@@ -5,21 +5,34 @@ set -u
 cd "$(dirname "$0")/../.."
 CC=${TSLLVM_CLANG:-clang}
 # Every unit, because a test reaching one of them links the whole runtime the
-# way a compiled program does. `RUNTIME_UNITS` in `src/main.rs` is the same
-# list; a unit added there and not here fails at the link rather than silently.
-UNITS=(runtime/core.c runtime/text.c runtime/encoding.c runtime/collections.c
-       runtime/bytes.c runtime/except.c runtime/poll.c runtime/pool.c
-       runtime/sys.c runtime/fs.c runtime/net.c runtime/stream.c
-       runtime/http.c runtime/url.c runtime/json.c runtime/async.c)
+# way a compiled program does.
+#
+# Read out of `src/main.rs` rather than repeated here. This used to be a second
+# copy of the list with a comment asking that the two be kept together, and
+# they were not: `math.c` was added to one and not the other, and a later unit
+# failed every test in this file at the link. A list nobody can forget to
+# update is the only kind that stays right, which is the argument the container
+# script beside this one already makes.
+mapfile -t UNITS < <(sed -n '/^const RUNTIME_UNITS/,/^];/p' src/main.rs \
+                     | grep -o '"[a-z_]*\.c"' | tr -d '"' | sed 's|^|runtime/|')
+[ ${#UNITS[@]} -gt 0 ] || { echo "cannot read RUNTIME_UNITS from src/main.rs" >&2; exit 1; }
 # Somebody else's code, compiled without this project's warnings, exactly as
 # `src/main.rs` compiles it. Turning `-Werror` on a vendored parser reports
 # things nobody here can act on, and it did: every test above failed to build
 # over a signedness conversion in a file this repository does not edit.
 VENDOR=(runtime/vendor/picohttpparser/picohttpparser.c)
-# The vendored C++ one, which is the URL parser. It takes the standard rather
-# than the C one and none of the feature macros: those narrow what libc
+# The C++ half, read from `src/main.rs` for the reason the C list is. It takes
+# the C++ standard and none of the feature macros: those narrow what libc
 # declares, which is the C half's business and not libc++'s.
-VENDOR_CXX=(runtime/vendor/ada/ada.cpp runtime/dtoa.cpp)
+#
+# Both extensions, because the vendored fdlibm is a `.cc`. Matching only
+# `.cpp` compiled everything except it, and the link then failed on
+# `ts_math_acos`, which is the same failure `math.cpp` produced here when this
+# list was written by hand and did not have it.
+mapfile -t VENDOR_CXX < <(sed -n '/^const VENDOR_CXX_UNITS/,/;$/p' src/main.rs \
+                          | grep -oE '"[a-z_/.0-9]*\.(cpp|cc)"' | tr -d '"' \
+                          | sed 's|^|runtime/|')
+[ ${#VENDOR_CXX[@]} -gt 0 ] || { echo "cannot read VENDOR_CXX_UNITS from src/main.rs" >&2; exit 1; }
 INC=(-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada)
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 fail=0

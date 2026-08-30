@@ -69,10 +69,14 @@ with_timeout() {
   "$@" &
   local p=$!
   local n=0
+  # A twentieth of a second, not a whole one. This polled at one second, so
+  # every program that finished promptly still cost most of a second of
+  # waiting, and with sixty of them that was the bulk of the run rather than
+  # the work.
   while kill -0 $p 2>/dev/null; do
-    sleep 1
+    sleep 0.05
     n=$((n+1))
-    if [ $n -ge $TIMEOUT_S ]; then
+    if [ $n -ge $((TIMEOUT_S * 20)) ]; then
       kill -9 $p 2>/dev/null
       wait $p 2>/dev/null
       return 124
@@ -88,26 +92,65 @@ fail=0
 # A disagreement is IR that verifies and then miscompiles, so this runs first.
 if ! $BIN abi-check; then fail=1; fi
 
-check() { # <file> <mode-args...>
+# Every comparison is independent of every other, so they run at once rather
+# than in turn. Each writes its own line to a file under `$tmp/res` and the
+# lines are printed in name order at the end, so what this says does not depend
+# on which finished first.
+JOBS=${JOBS:-$(nproc 2>/dev/null || echo 4)}
+mkdir -p "$tmp/res"
+seq_n=0
+
+# Wait until fewer than `$JOBS` are running.
+throttle() { while [ "$(jobs -r | wc -l)" -ge "$JOBS" ]; do wait -n; done; }
+
+check_body() { # <slot> <file> <mode-args...>
+  local slot=$1; shift
   local f=$1; shift
-  if ! $BIN "$@" "$f" -o "$tmp/exe" 2>"$tmp/err"; then
-    echo "FAIL  $f $* (compile)"; head -3 "$tmp/err"; fail=1; return
+  local d="$tmp/w$slot"
+  local res="$tmp/res/$slot"
+  mkdir -p "$d"
+  if ! $BIN "$@" "$f" -o "$d/exe" 2>"$d/err"; then
+    { echo "FAIL  $f $* (compile)"; head -3 "$d/err"; } > "$res"; return
   fi
-  if ! with_timeout "$tmp/exe" > "$tmp/native" 2>&1; then
-    [ $? -eq 124 ] && { echo "FAIL  $f $* (timed out after ${TIMEOUT_S}s)"; fail=1; return; }
+  if ! with_timeout "$d/exe" > "$d/native" 2>&1; then
+    [ $? -eq 124 ] && { echo "FAIL  $f $* (timed out after ${TIMEOUT_S}s)" > "$res"; return; }
   fi
-  $ENGINE "$f" > "$tmp/js" 2>&1
-  if diff -q "$tmp/native" "$tmp/js" >/dev/null; then
-    echo "ok    $f $*"
+  $ENGINE "$f" > "$d/js" 2>&1
+  if diff -q "$d/native" "$d/js" >/dev/null; then
+    echo "ok    $f $*" > "$res"
   else
-    echo "FAIL  $f $*"; diff "$tmp/native" "$tmp/js" | head -6; fail=1
+    { echo "FAIL  $f $*"; diff "$d/native" "$d/js" | head -6; } > "$res"
   fi
+}
+
+# `check` keeps its name and its call sites; what changed is that it starts the
+# work rather than waiting for it.
+check() {
+  seq_n=$((seq_n+1))
+  local slot
+  slot=$(printf "%04d" $seq_n)
+  throttle
+  check_body "$slot" "$@" &
+}
+
+# Everything started above, collected in the order it was started.
+drain() {
+  wait
+  local r
+  for r in "$tmp/res"/*; do
+    [ -f "$r" ] || continue
+    cat "$r"
+    grep -q '^FAIL' "$r" && fail=1
+  done
+  rm -f "$tmp/res"/*
+  seq_n=0
 }
 
 for f in examples/*.ts; do
   check "$f"
   check "$f" --strict-f64
 done
+drain
 
 # A program of more than one file, entered through its main. The other files
 # are reached by resolving its imports, not by naming them here.
@@ -116,6 +159,7 @@ for f in examples/modules/*/main.ts; do
   check "$f"
   check "$f" --strict-f64
 done
+drain
 
 # Programs that print a timing on the first line: everything after it must
 # still match, but the timing itself differs by construction (that is the
@@ -135,10 +179,16 @@ done
 # these runs at two sizes and the two have to agree. Every one of these files
 # was written after a leak it now pins, and the four in `rejection_and_all.ts`
 # were found exactly this way.
-for f in examples/leaks/*.ts; do
-  [ -e "$f" ] || continue
-  if ! $BIN --stats "$f" -o "$tmp/exe" 2>"$tmp/err"; then
-    echo "FAIL  $f (compile)"; head -3 "$tmp/err"; fail=1; continue
+# Each program is run twice, at five hundred turns and a thousand, and the two
+# live counts must agree. That is the slowest section of this file by a wide
+# margin, and no program in it depends on any other, so they run at once.
+leak_one() {
+  local f=$1
+  local d="$tmp/lk$(echo "$f" | tr "/." "__")"
+  local res="$tmp/res/l$(echo "$f" | tr "/." "__")"
+  mkdir -p "$d"
+  if ! $BIN --stats "$f" -o "$d/exe" 2>"$d/err"; then
+    { echo "FAIL  $f (compile)"; head -3 "$d/err"; } > "$res"; return
   fi
   # Anywhere in the output rather than on its first line. What can get above it
   # is the program saying why it stopped early, and a machine that has been
@@ -148,20 +198,32 @@ for f in examples/leaks/*.ts; do
   # minute each to come back. Reading only the first line reported that as
   # missing statistics, which is what sent this looking for a leak that was not
   # there.
-  "$tmp/exe" 500 2>"$tmp/leak" >/dev/null
-  small=$(sed -n 's/.*live=\([0-9]*\).*/\1/p' "$tmp/leak" | head -1)
-  "$tmp/exe" 1000 2>"$tmp/leak2" >/dev/null
-  large=$(sed -n 's/.*live=\([0-9]*\).*/\1/p' "$tmp/leak2" | head -1)
+  "$d/exe" 500 2>"$d/leak" >/dev/null
+  local small large
+  small=$(sed -n 's/.*live=\([0-9]*\).*/\1/p' "$d/leak" | head -1)
+  "$d/exe" 1000 2>"$d/leak2" >/dev/null
+  large=$(sed -n 's/.*live=\([0-9]*\).*/\1/p' "$d/leak2" | head -1)
   if [ -z "$small" ] || [ -z "$large" ]; then
-    echo "FAIL  $f (--stats printed no live=): $(sed -n 1p "$tmp/leak"; sed -n 1p "$tmp/leak2")"
-    fail=1
+    echo "FAIL  $f (--stats printed no live=): $(sed -n 1p "$d/leak"; sed -n 1p "$d/leak2")" > "$res"
   elif [ "$small" != "$large" ]; then
-    echo "FAIL  $f: live=$small at 500 turns and $large at 1000, so it leaks"
-    fail=1
+    echo "FAIL  $f: live=$small at 500 turns and $large at 1000, so it leaks" > "$res"
   else
-    echo "ok    $f (live=$small, flat in the turn count)"
+    echo "ok    $f (live=$small, flat in the turn count)" > "$res"
   fi
+}
+
+for f in examples/leaks/*.ts; do
+  [ -e "$f" ] || continue
+  throttle
+  leak_one "$f" &
 done
+wait
+for r in "$tmp/res"/l*; do
+  [ -f "$r" ] || continue
+  cat "$r"
+  grep -q '^FAIL' "$r" && fail=1
+done
+rm -f "$tmp/res"/l*
 
 # What a program has printed has to be on the other side before it exits.
 #
@@ -285,21 +347,42 @@ for f in examples/divergent/*.ts; do
   fi
   check "$f" --strict-f64
 done
+drain
 
 # `--fast-math` may reorder floating point, so only integer-exact programs are
 # checked for identical output there.
 for f in examples/control.ts examples/hello.ts; do
   check "$f" --fast-math
 done
+drain
 
 # The IR must survive the LLVM verifier at every optimisation level.
 if [ -x "$OPT" ]; then
-  for f in examples/*.ts examples/modules/*/main.ts; do
-    $BIN "$f" --emit-llvm > "$tmp/m.ll" 2>/dev/null || { fail=1; continue; }
+  # Three `opt` runs an example, and neither the examples nor the levels depend
+  # on each other. In turn this was three quarters of what was left of the run.
+  verify_one() {
+    local f=$1
+    local d="$tmp/v$(echo "$f" | tr "/." "__")"
+    local res="$tmp/res/v$(echo "$f" | tr "/." "__")"
+    mkdir -p "$d"
+    if ! $BIN "$f" --emit-llvm > "$d/m.ll" 2>/dev/null; then
+      echo "FAIL  $f (emit)" > "$res"; return
+    fi
+    local o
     for o in -O0 -O2 -O3; do
-      "$OPT" $o -S "$tmp/m.ll" -o /dev/null 2>"$tmp/err" || {
-        echo "FAIL  $f (llvm verifier $o)"; head -3 "$tmp/err"; fail=1; }
+      "$OPT" $o -S "$d/m.ll" -o /dev/null 2>"$d/err" || {
+        { echo "FAIL  $f (llvm verifier $o)"; head -3 "$d/err"; } > "$res"; return; }
     done
+    echo ok > "$res"
+  }
+  for f in examples/*.ts examples/modules/*/main.ts; do
+    throttle
+    verify_one "$f" &
+  done
+  wait
+  for r in "$tmp/res"/v*; do
+    [ -f "$r" ] || continue
+    [ "$(cat "$r")" = ok ] || { cat "$r"; fail=1; }
   done
 else
   echo "note: llvm 'opt' not found, skipping verifier pass"
