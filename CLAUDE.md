@@ -55,6 +55,13 @@ Four ways a member lowers:
 - **`Todo`** is declared and not built. A program reaching one is told which
   member is missing, by name.
 
+A member whose result the receiver cannot describe adds `from`, naming a rule
+beside it: `Object.entries` answers in terms of an object's fields and
+`Promise.all` in terms of an array's, neither of which is a type. Those lines
+write `_` where the signature has nothing true to say. `api::Ret` is the whole
+of what a rule may reach for, and keeping that list short is what stops one
+growing into a second type checker.
+
 **That last one is the working loop, and it is deliberate.** Declare the whole
 surface first, including what does not exist, then reduce the errors. It means
 a gap is a sentence naming it rather than a member that silently is not there,
@@ -98,29 +105,26 @@ A surface a program can `import` is also a line in `MODULES`. A new
 `runtime/<x>.c` is a line in `RUNTIME_UNITS` in `src/main.rs`, whose length is
 written out beside it.
 
-**A new builtin type** is the one that still costs more than it should. A `Ty`
-variant is matched exhaustively in several places, and each match asks a
-different question. There is no one table to add it to:
+**A new builtin type** that carries no type of its own, which is most of them,
+is one row in `ty::BUILTINS` holding its surface, its `dup`/`drop` pair and its
+element operations, plus:
 
-- `src/ty.rs`: the variant, an arm in `is_ptr`, an arm in `Display`
-- `src/api/mod.rs`: an arm in the `t!` macro so the table can spell the type,
-  and one in `surface_of` so a method call on a value of it finds its members
-- `src/rc.rs`: `runtime_counts`, and the `dup`/`drop` pair in `counting_ops`
-- `src/mir.rs`: `rc_managed`
-- `src/emit.rs`: `elem_ops_symbol`
+- the variant in `src/ty.rs`
+- an arm in the `t!` macro in `src/api/mod.rs`, so the table can spell it
+- an arm in `Display` and one in `mir::rc_managed`
 
-Miss one of those and the result is a leak or a double free rather than a
-compile error, which is what `just rc` and `just sanitize` are for.
+Those last two are exhaustive matches, so the compiler refuses to build until
+both are there. That is deliberate and worth the two repeated lines: the five
+readers the row replaced were each a `matches!` or an `Option`, and a type left
+out of one of those is answered `false` rather than refused. What that produces
+is a leak or a double free, which is why `just rc` and `just sanitize` are the
+gates for this and not `cargo build`.
 
-**Two things the table cannot spell yet**, so both halves are still written by
-hand and can still disagree:
+A type that carries another type, `Map<K, V>` or a stream of something, is not
+in that table and still costs an arm in each of the five.
 
-- **A constructor is not a member.** `new X(...)` is an arm in `tc_new`
-  (`src/infer/call.rs`) and in `new_expr` (`src/build/new.rs`). What the table
-  can say is that it knows the name and has not built it, which `has_surface`
-  is for.
-- **A static whose result depends on its arguments is not one either.** `ret`
-  is a function of the receiver and a static has none, so `Object.entries`,
-  `Promise.all` and `Array.from` are arms in `tc_call`. Prefer a signature the
-  table can spell; reach for an arm only when the answer genuinely depends on
-  what was passed.
+**A constructor is still not a member.** `new X(...)` is an arm in `tc_new`
+(`src/infer/call.rs`) and in `new_expr` (`src/build/new.rs`), so those two
+halves are written by hand and can disagree. What the table can say is that it
+knows the name and has not built it, which `has_surface` is for. `Array.from`
+is the other one left: it has no static surface at all.
