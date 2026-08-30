@@ -1,0 +1,710 @@
+//! Pass A: type every expression, bind variable types, report type errors.
+//!
+//! Statements and declarations. The expression half is [`super::expr`].
+
+use super::*;
+
+impl<'a> Infer<'a> {
+    pub(super) fn typecheck(&mut self, program: &'a Program<'a>) {
+        let tops = crate::loader::top_level(&program.body);
+        for stmt in tops.iter().filter_map(|t| t.as_stmt()) {
+            if let Statement::VariableDeclaration(d) = stmt {
+                for decl in &d.declarations {
+                    if let BindingPattern::BindingIdentifier(id) = &decl.id {
+                        if let Some(s) = self.binding_sym(id) {
+                            self.a.is_global.insert(s);
+                        }
+                    }
+                }
+            }
+        }
+        for top in &tops {
+            match top {
+                crate::loader::Top::Fn(f) => self.tc_function(f),
+                crate::loader::Top::Class(c, name) => self.tc_class(c, name),
+                crate::loader::Top::Stmt(other) => self.tc_stmt(other),
+            }
+        }
+    }
+
+    /// What a named function answers, where it did not say.
+    ///
+    /// A lambda has had this since it was written: the position it is written
+    /// in names the type, or the first `return` does. A named function had
+    /// neither and was `void` whatever it answered, so
+    /// `function row(n: number) { return { n, sq: n * n }; }` could not be
+    /// used at all. What that made awkward is exactly the thing this compiler
+    /// is best at: an object with no interface declared for it and none
+    /// needed, which is what every `JSON.stringify` of a result wants.
+    ///
+    /// The first `return` decides, which is the rule a lambda already follows.
+    /// A second one of a different type is caught where the body is checked,
+    /// against the type this settled on.
+    pub(super) fn infer_returns(&mut self, body: &'a [Statement<'a>]) {
+        let fns: Vec<&'a Function<'a>> =
+            crate::loader::top_level(body).iter().filter_map(|t| t.as_fn()).collect();
+        for f in fns {
+            // A generator says what it yields in its annotation and answers
+            // nothing, so there is nothing here to find.
+            if f.return_type.is_some() || f.generator {
+                continue;
+            }
+            let Some(id) = &f.id else { continue };
+            let Some(name) = self.fn_key(id.name.as_str()).cloned() else { continue };
+            let Some(sig) = self.a.fns.get(&name).cloned() else { continue };
+            if sig.ret != Ty::Void {
+                continue;
+            }
+            let Some(fb) = &f.body else { continue };
+            let quiet = std::mem::replace(&mut self.quiet, true);
+            self.bind_params(&f.params, &sig.params);
+            let prev = self.cur_fn.replace(FnKey::Free(name.clone()));
+            let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
+            let found = self.first_return_ty(&fb.statements);
+            self.in_async = prev_async;
+            self.cur_fn = prev;
+            self.quiet = quiet;
+            match found {
+                Some(t) if t != Ty::Void && t != Ty::Never => {
+                    if let Some(e) = self.a.fns.get_mut(&name) {
+                        e.ret = t;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn tc_function(&mut self, f: &'a Function<'a>) {
+        let Some(id) = &f.id else { return };
+        let Some(name) = self.fn_key(id.name.as_str()).cloned() else { return };
+        let sig = self.a.fns[&name].clone();
+        self.bind_params(&f.params, &sig.params);
+        let prev = self.cur_fn.replace(FnKey::Free(name));
+        let prev_yield = std::mem::replace(
+            &mut self.yield_ty,
+            sig.is_generator.then(|| sig.yields.clone()),
+        );
+        let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
+        if let Some(body) = &f.body {
+            self.tc_seq(&body.statements);
+            if sig.ret != Ty::Void && !always_returns(&body.statements) {
+                self.err(f.span, "not all code paths return a value");
+            }
+        } else {
+            self.err(f.span, "function needs a body");
+        }
+        self.yield_ty = prev_yield;
+        self.in_async = prev_async;
+        self.cur_fn = prev;
+    }
+
+    fn tc_class(&mut self, class: &'a Class<'a>, name: &str) {
+        let Some(cname) = self.class_key(name).cloned() else { return };
+        for el in &class.body.body {
+            if let ClassElement::PropertyDefinition(p) = el {
+                if let Some(v) = &p.value {
+                    let name = field_name(&p.key);
+                    // A static initialiser runs with the class as `this`, not
+                    // an instance, so nothing here binds one.
+                    if p.r#static {
+                        let want = name
+                            .and_then(|n| self.a.static_field(&cname, &n))
+                            .map(|(_, f)| f.ty);
+                        let got = self.tc_expr(v, want.as_ref());
+                        if let Some(w) = want {
+                            self.check(v.span(), &got, &w);
+                        }
+                        continue;
+                    }
+                    let want =
+                        name.and_then(|n| self.a.classes[&cname].field(&n).map(|(_, f)| f.ty.clone()));
+                    self.this_sym.push(Ty::Class(cname.clone()));
+                    let got = self.tc_expr(v, want.as_ref());
+                    self.this_sym.pop();
+                    if let Some(w) = want {
+                        self.check(v.span(), &got, &w);
+                    }
+                }
+            }
+        }
+        for el in &class.body.body {
+            let ClassElement::MethodDefinition(m) = el else { continue };
+            let f = &m.value;
+            if m.r#static {
+                let Some(mname) = prop_name(&m.key) else { continue };
+                let Some(key) = self.a.static_key(&cname, &mname) else { continue };
+                let sig = self.a.fns[&key].clone();
+                self.bind_params(&f.params, &sig.params);
+                let prev = self.cur_fn.replace(FnKey::Free(key));
+                if let Some(b) = &f.body {
+                    self.tc_seq(&b.statements);
+                    if sig.ret != Ty::Void && !always_returns(&b.statements) {
+                        self.err(m.span, "not all code paths return a value");
+                    }
+                }
+                self.cur_fn = prev;
+                continue;
+            }
+            self.this_sym.push(Ty::Class(cname.clone()));
+            self.cur_class = Some(cname.clone());
+            match m.kind {
+                MethodDefinitionKind::Constructor => {
+                    let params = self.a.classes[&cname].ctor.clone().unwrap_or_default();
+                    self.bind_params(&f.params, &params);
+                    let prev = self.cur_fn.replace(FnKey::Ctor(cname.clone()));
+                    if let Some(b) = &f.body {
+                        self.tc_seq(&b.statements);
+                    }
+                    self.cur_fn = prev;
+                }
+                MethodDefinitionKind::Method => {
+                    let Some(mname) = prop_name(&m.key) else { continue };
+                    let sig = self.a.classes[&cname].methods[&mname].clone();
+                    self.bind_params(&f.params, &sig.params);
+                    let prev = self.cur_fn.replace(FnKey::Method(cname.clone(), mname.clone()));
+                    if let Some(b) = &f.body {
+                        self.tc_seq(&b.statements);
+                        if sig.ret != Ty::Void && !always_returns(&b.statements) {
+                            self.err(m.span, "not all code paths return a value");
+                        }
+                    }
+                    self.cur_fn = prev;
+                }
+                MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
+                    let Some(pname) = prop_name(&m.key) else {
+                        self.cur_class = None;
+                        self.this_sym.pop();
+                        continue;
+                    };
+                    let table = if m.kind == MethodDefinitionKind::Get {
+                        self.a.classes[&cname].getters.get(&pname).cloned()
+                    } else {
+                        self.a.classes[&cname].setters.get(&pname).cloned()
+                    };
+                    let Some(sig) = table else {
+                        self.cur_class = None;
+                        self.this_sym.pop();
+                        continue;
+                    };
+                    self.bind_params(&f.params, &sig.params);
+                    let prev = self
+                        .cur_fn
+                        .replace(FnKey::Method(cname.clone(), format!("$acc.{pname}")));
+                    if let Some(b) = &f.body {
+                        self.tc_seq(&b.statements);
+                    }
+                    self.cur_fn = prev;
+                }
+            }
+            self.cur_class = None;
+            self.this_sym.pop();
+        }
+    }
+
+    pub(super) fn bind_params(&mut self, params: &'a FormalParameters<'a>, tys: &[Ty]) {
+        for (p, ty) in params.items.iter().zip(tys) {
+            // A default value is an ordinary expression and needs typing, both
+            // to check it and so codegen knows its representation.
+            if let Some(init) = &p.initializer {
+                let want = ty.inner().clone();
+                let got = self.tc_expr(init, Some(&want));
+                self.check_assign(init.span(), &got, &want);
+            }
+            self.bind_pattern(&p.pattern, ty.clone(), true);
+        }
+        // The rest is the last type, and it is an ordinary array binding.
+        if let (Some(rest), Some(ty)) = (&params.rest, tys.get(params.items.len())) {
+            self.bind_pattern(&rest.rest.argument, ty.clone(), true);
+        }
+    }
+
+    pub(super) fn check(&mut self, span: Span, got: &Ty, want: &Ty) {
+        self.check_assign(span, got, want);
+    }
+
+    /// Structural compatibility. Shapes match when their field lists match,
+    /// which is decidable because field order is canonical.
+    pub fn compatible(&self, got: &Ty, want: &Ty) -> bool {
+        if got.assignable_to(want) {
+            return true;
+        }
+        match (got, want) {
+            (Ty::Class(a), Ty::Class(b)) => Self::derives_from(&self.a, a, b),
+            // A member of a union is a value of it. Nothing goes the other
+            // way: which member a union holds is not known until it narrows.
+            (Ty::Shape(i), Ty::Union(u)) => {
+                self.a.unions[*u as usize].members.iter().any(|(_, s)| s == i)
+            }
+            (Ty::Shape(a), Ty::Shape(b)) => {
+                let (sa, sb) = (&self.a.shapes[*a as usize], &self.a.shapes[*b as usize]);
+                sa.fields.len() == sb.fields.len()
+                    && sa.fields.iter().zip(&sb.fields).all(|(x, y)| {
+                        x.name == y.name && self.compatible(&x.ty, &y.ty)
+                    })
+            }
+            (g, Ty::Opt(w, _)) => self.compatible(g, w),
+            // `never` is the bottom type: nothing ever produces a value of it,
+            // so it stands in wherever a value is wanted. `Promise.reject`
+            // hands back a `Promise<never>`, and that has to sit in an array
+            // of `Promise<number>` the way TypeScript lets it.
+            (Ty::Promise(a), Ty::Promise(b)) if **a == Ty::Never || **b == Ty::Never => true,
+            (Ty::Promise(a), Ty::Promise(b)) => self.compatible(a, b),
+            (Ty::Fn(a), Ty::Fn(b)) => {
+                a.params.len() <= b.params.len()
+                    && a.params.iter().zip(&b.params).all(|(x, y)| self.compatible(x, y))
+                    && (b.ret == Ty::Void || self.compatible(&a.ret, &b.ret))
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn check_assign(&mut self, span: Span, got: &Ty, want: &Ty) {
+        if !self.compatible(got, want) {
+            self.err(span, format!("expected `{want}`, found `{got}`"));
+        }
+    }
+
+    pub(super) fn tc_stmt(&mut self, stmt: &'a Statement<'a>) {
+        match stmt {
+            Statement::VariableDeclaration(decl) => self.tc_var_decl(decl),
+            Statement::ExpressionStatement(e) => {
+                self.tc_expr(&e.expression, None);
+            }
+            Statement::ReturnStatement(r) => {
+                let want = self.cur_ret();
+                match (&r.argument, want) {
+                    (None, Ty::Void) => {}
+                    (None, t) => self.err(r.span, format!("expected a `{t}` return value")),
+                    (Some(e), Ty::Void) => {
+                        self.tc_expr(e, None);
+                        if self.yield_ty.is_some() {
+                            self.err(
+                                r.span,
+                                "a generator's `return` value needs the second type parameter of `Generator`, which nothing here carries",
+                            );
+                        } else {
+                            self.err(r.span, "this function returns void");
+                        }
+                    }
+                    (Some(e), t) => {
+                        let got = self.tc_expr(e, Some(&t));
+                        // `return somePromise` inside an `async` function is
+                        // an implicit await everywhere else. Here the body
+                        // returns the value and the caller is handed the
+                        // promise, so the two do not meet and the fix is to
+                        // say so rather than to leave the reader with a type
+                        // mismatch that reads like a mistake.
+                        if self.in_async && matches!(got.inner(), Ty::Promise(inner) if **inner == t) {
+                            self.err(
+                                r.span,
+                                format!("an `async` function here returns a `{t}` rather than a promise of one; write `return await ...`"),
+                            );
+                        } else {
+                            self.check(e.span(), &got, &t);
+                        }
+                    }
+                }
+            }
+            Statement::BlockStatement(b) => self.tc_seq(&b.body),
+            Statement::IfStatement(s) => {
+                self.tc_cond(&s.test);
+                let saved = self.narrow(&s.test, true);
+                self.tc_stmt(&s.consequent);
+                self.unnarrow(saved);
+                if let Some(a) = &s.alternate {
+                    let saved = self.narrow(&s.test, false);
+                    self.tc_stmt(a);
+                    self.unnarrow(saved);
+                }
+            }
+            Statement::WhileStatement(s) => {
+                self.tc_cond(&s.test);
+                let saved = self.narrow(&s.test, true);
+                self.tc_stmt(&s.body);
+                self.unnarrow(saved);
+            }
+            Statement::DoWhileStatement(s) => {
+                self.tc_stmt(&s.body);
+                self.tc_cond(&s.test);
+            }
+            Statement::ForStatement(s) => {
+                match &s.init {
+                    Some(ForStatementInit::VariableDeclaration(d)) => self.tc_var_decl(d),
+                    Some(other) => {
+                        if let Some(e) = other.as_expression() {
+                            self.tc_expr(e, None);
+                        }
+                    }
+                    None => {}
+                }
+                if let Some(t) = &s.test {
+                    self.tc_cond(t);
+                }
+                self.tc_stmt(&s.body);
+                if let Some(u) = &s.update {
+                    self.tc_expr(u, None);
+                }
+            }
+            Statement::ForOfStatement(s) => {
+                let arr = self.tc_expr(&s.right, None);
+                // Iterating one of these walks a null pointer, and the match
+                // below reads through `inner()`, so without this a nullable
+                // array is iterated as an array and the program dies at the
+                // first element.
+                if arr.nullish().is_some() {
+                    self.err(
+                        s.right.span(),
+                        format!("`{arr}` may be null; use `!` or narrow it before iterating"),
+                    );
+                }
+                let elem = match arr.inner() {
+                    Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) | Ty::Gen(e) => (**e).clone(),
+                    // A typed array's element is a `number` whatever its
+                    // width: the width is storage, and the load widens it.
+                    Ty::TypedArray(_) => Ty::Num,
+                    // An async generator hands over one promise per step, so
+                    // it is reachable only through `for await`. Without the
+                    // `await` the binding would be the step rather than the
+                    // value, which is a wrong answer rather than a missing
+                    // feature, so it is named here.
+                    // A stream steps the same way and for the same reason:
+                    // the next chunk is a promise, so the loop has to await it.
+                    Ty::AsyncGen(e) | Ty::ReadableStream(e) => {
+                        if !s.r#await {
+                            self.err(
+                                s.right.span(),
+                                format!("`for await...of` is what walks an `{arr}`; a plain `for...of` cannot"),
+                            );
+                        }
+                        (**e).clone()
+                    }
+                    Ty::Str => Ty::Str,
+                    Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
+                    // The same pairs a `Map` walks, and for the same reason:
+                    // a query is a list of name and value.
+                    Ty::SearchParams => Ty::Tuple(vec![Ty::Str, Ty::Str]),
+                    other => {
+                        self.err(
+                            s.right.span(),
+                            format!("`for...of` needs an array, typed array, generator, iterator, set or string, got `{other}`"),
+                        );
+                        Ty::Num
+                    }
+                };
+                // `for await (const v of xs)` waits on each element, so the
+                // binding is what the element resolves to rather than the
+                // promise itself.
+                let elem = if s.r#await {
+                    if !self.in_async {
+                        self.err(s.span, "`for await` outside an async function");
+                    }
+                    match elem.inner() {
+                        Ty::Promise(t) => (**t).clone(),
+                        other => other.clone(),
+                    }
+                } else {
+                    elem
+                };
+                if let ForStatementLeft::VariableDeclaration(d) = &s.left {
+                    let mutable = d.kind != VariableDeclarationKind::Const;
+                    self.bind_pattern(&d.declarations[0].id, elem, mutable);
+                } else {
+                    self.err(s.span, "`for...of` needs a `const`/`let` binding");
+                }
+                self.tc_stmt(&s.body);
+            }
+            // `for...in` enumerates property names, which for a layout are
+            // the ones it declares and for an array are its indices written
+            // out as strings. A `Map` keeps its entries somewhere that is not
+            // a property, so enumerating one yields nothing at all, and a
+            // program that wrote it meant `keys()`.
+            Statement::ForInStatement(s) => {
+                let obj = self.tc_expr(&s.right, None);
+                match obj.inner() {
+                    Ty::Shape(_) | Ty::Class(_) | Ty::Array(_) => {}
+                    Ty::Map(..) | Ty::Set(_) => self.err(
+                        s.right.span(),
+                        format!("`for...in` enumerates properties, and `{}` keeps its entries elsewhere; iterate `keys()`", obj.inner()),
+                    ),
+                    other => self.err(
+                        s.right.span(),
+                        format!("`for...in` needs an object or an array, got `{other}`"),
+                    ),
+                }
+                if let ForStatementLeft::VariableDeclaration(d) = &s.left {
+                    let mutable = d.kind != VariableDeclarationKind::Const;
+                    self.bind_pattern(&d.declarations[0].id, Ty::Str, mutable);
+                } else {
+                    self.err(s.span, "`for...in` needs a `const`/`let` binding");
+                }
+                self.tc_stmt(&s.body);
+            }
+            Statement::ThrowStatement(t) => {
+                let ty = self.tc_expr(&t.argument, None);
+                if !ty.is_ptr() {
+                    self.err(t.span, format!("cannot throw a `{ty}`; throw an object"));
+                }
+            }
+            Statement::TryStatement(t) => {
+                self.tc_seq(&t.block.body);
+                if let Some(f) = &t.finalizer {
+                    self.tc_seq(&f.body);
+                }
+                if let Some(h) = &t.handler {
+                    if let Some(param) = &h.param {
+                        let BindingPattern::BindingIdentifier(id) = &param.pattern else {
+                            self.err(h.span, "destructuring a catch parameter is not supported");
+                            return;
+                        };
+                        let ty = match &param.type_annotation {
+                            Some(a) => self.resolve(&a.type_annotation),
+                            None => Ty::Class("Error".into()),
+                        };
+                        if let Some(sym) = self.binding_sym(id) {
+                            self.a.var_ty.insert(sym, ty);
+                            self.a.var_mut.insert(sym, false);
+                        }
+                    }
+                    self.tc_seq(&h.body.body);
+                }
+            }
+            Statement::SwitchStatement(s) => {
+                let d = self.tc_expr(&s.discriminant, None);
+                for case in &s.cases {
+                    if let Some(t) = &case.test {
+                        let got = self.tc_expr(t, Some(&d));
+                        if !self.compatible(&got, &d) && !self.compatible(&d, &got) {
+                            self.err(t.span(), format!("cannot compare `{got}` with `{d}`"));
+                        }
+                    }
+                    for st in &case.consequent {
+                        self.tc_stmt(st);
+                    }
+                }
+            }
+            Statement::LabeledStatement(l) => self.tc_stmt(&l.body),
+            Statement::BreakStatement(_)
+            | Statement::ContinueStatement(_)
+            | Statement::EmptyStatement(_)
+            | Statement::TSTypeAliasDeclaration(_)
+            | Statement::TSInterfaceDeclaration(_)
+            | Statement::TSEnumDeclaration(_)
+            | Statement::ImportDeclaration(_)
+            | Statement::ExportNamedDeclaration(_)
+            | Statement::ExportFromDeclaration(_)
+            | Statement::ExportAllDeclaration(_)
+            | Statement::ExportDefaultDeclaration(_) => {}
+            Statement::FunctionDeclaration(f) => {
+                self.err(f.span, "nested functions need closure conversion; declare it at top level")
+            }
+            other => self.err(other.span(), "this statement is outside the supported subset"),
+        }
+    }
+
+    fn cur_ret(&self) -> Ty {
+        match &self.cur_fn {
+            None | Some(FnKey::Ctor(_)) => Ty::Void,
+            Some(FnKey::Free(n)) => self.a.fns.get(n).map(|f| f.ret.clone()).unwrap_or(Ty::Void),
+            Some(FnKey::Method(c, m)) => {
+                let ci = self.a.classes.get(c);
+                if let Some(p) = m.strip_prefix("$acc.") {
+                    return ci
+                        .and_then(|ci| ci.getters.get(p))
+                        .map(|s| s.ret.clone())
+                        .unwrap_or(Ty::Void);
+                }
+                ci.and_then(|c| c.methods.get(m))
+                    .map(|s| s.ret.clone())
+                    .unwrap_or(Ty::Void)
+            }
+            Some(FnKey::Lambda(n)) => {
+                self.a.lambdas.get(n).map(|l| l.ret.clone()).unwrap_or(Ty::Void)
+            }
+        }
+    }
+
+    pub(super) fn tc_cond(&mut self, e: &'a Expression<'a>) {
+        let t = self.tc_expr(e, None);
+        if !(matches!(t, Ty::Bool | Ty::Num | Ty::Str) || t.is_opt() || t.is_ptr()) {
+            self.err(e.span(), format!("`{t}` is not usable as a condition"));
+        }
+    }
+
+    /// Binds every name a pattern introduces. Array elements are
+    /// `T | undefined` because an array may be shorter than the pattern, which
+    /// is what `tsc --noUncheckedIndexedAccess` says too.
+    fn bind_pattern(&mut self, pat: &'a BindingPattern<'a>, ty: Ty, mutable: bool) {
+        match pat {
+            BindingPattern::BindingIdentifier(id) => {
+                if let Some(s) = self.binding_sym(id) {
+                    self.a.var_ty.insert(s, ty);
+                    self.a.var_mut.insert(s, mutable);
+                }
+            }
+            BindingPattern::AssignmentPattern(ap) => {
+                // A default removes `undefined` from what the binding can be.
+                let inner = match ty.nullish() {
+                    Some(n) if n.undef => {
+                        let rest = Nullish { null: n.null, undef: false };
+                        if rest.null {
+                            ty.inner().clone().opt_with(rest)
+                        } else {
+                            ty.inner().clone()
+                        }
+                    }
+                    _ => ty.clone(),
+                };
+                let got = self.tc_expr(&ap.right, Some(&inner));
+                self.check_assign(ap.right.span(), &got, &inner);
+                self.bind_pattern(&ap.left, inner, mutable);
+            }
+            BindingPattern::ObjectPattern(op) => {
+                if op.rest.is_some() {
+                    self.err(op.span, "rest properties are not supported");
+                }
+                for prop in &op.properties {
+                    if prop.computed {
+                        self.err(prop.span, "computed keys are not supported here");
+                        continue;
+                    }
+                    let Some(name) = prop_name(&prop.key) else { continue };
+                    let ft = self.tc_member_of(ty.clone(), &name, prop.span);
+                    self.bind_pattern(&prop.value, ft, mutable);
+                }
+            }
+            BindingPattern::ArrayPattern(ap) => {
+                // `const [a, ...r] = xs` binds `r` to the rest as an array,
+                // which is `xs.slice(n)`. A tuple source would give each of
+                // the remaining elements its own type and there is nowhere to
+                // put them, so that one is named rather than approximated.
+                if let Some(rest) = &ap.rest {
+                    match ty.inner() {
+                        Ty::Array(e) => {
+                            let t = Ty::Array(e.clone());
+                            self.bind_pattern(&rest.argument, t, mutable);
+                        }
+                        other => self.err(
+                            rest.span,
+                            format!("a rest element of `{other}` is not supported"),
+                        ),
+                    }
+                }
+                if let Ty::Tuple(ts) = ty.inner() {
+                    let ts = ts.clone();
+                    for (i, el) in ap.elements.iter().enumerate() {
+                        let Some(el) = el else { continue };
+                        let t = ts.get(i).cloned().unwrap_or(Ty::Undef);
+                        self.bind_pattern(el, t, mutable);
+                    }
+                    return;
+                }
+                let elem = match ty.inner() {
+                    Ty::Array(e) => (**e).clone().opt(),
+                    other => {
+                        self.err(ap.span, format!("cannot destructure a `{other}` as an array"));
+                        Ty::Num
+                    }
+                };
+                for el in ap.elements.iter().flatten() {
+                    self.bind_pattern(el, elem.clone(), mutable);
+                }
+            }
+        }
+    }
+
+    fn tc_var_decl(&mut self, decl: &'a VariableDeclaration<'a>) {
+        for d in &decl.declarations {
+            // A declarator that names a module was bound when imports were
+            // collected. There is no value to check.
+            if self.module_binding(d) {
+                continue;
+            }
+            let mutable = decl.kind != VariableDeclarationKind::Const;
+            if !matches!(d.id, BindingPattern::BindingIdentifier(_)) {
+                let ty = match (&d.type_annotation, &d.init) {
+                    (Some(a), Some(e)) => {
+                        let want = self.resolve(&a.type_annotation);
+                        let got = self.tc_expr(e, Some(&want));
+                        self.check_assign(e.span(), &got, &want);
+                        want
+                    }
+                    (Some(a), None) => self.resolve(&a.type_annotation),
+                    (None, Some(e)) => self.tc_expr(e, None),
+                    (None, None) => {
+                        self.err(d.span, "a destructuring declaration needs an initializer");
+                        Ty::Num
+                    }
+                };
+                self.bind_pattern(&d.id, ty, mutable);
+                continue;
+            }
+            let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
+            let ty = match (&d.type_annotation, &d.init) {
+                (Some(a), Some(e)) => {
+                    let want = self.resolve(&a.type_annotation);
+                    let got = self.tc_expr(e, Some(&want));
+                    self.check(e.span(), &got, &want);
+                    want
+                }
+                (Some(a), None) => self.resolve(&a.type_annotation),
+                (None, Some(e)) => self.tc_expr(e, None),
+                (None, None) => {
+                    self.err(d.span, "declaration needs a type or an initializer");
+                    Ty::Num
+                }
+            };
+            if ty == Ty::Void {
+                self.err(d.span, "cannot declare a variable of type void");
+            }
+            if let Some(s) = self.binding_sym(id) {
+                self.a.var_ty.insert(s, ty);
+                self.a
+                    .var_mut
+                    .insert(s, decl.kind != VariableDeclarationKind::Const);
+            }
+        }
+    }
+}
+
+/// Conservative "every path returns" check: enough to catch the common shapes
+/// without building a CFG.
+pub(super) fn always_returns(stmts: &[Statement<'_>]) -> bool {
+    stmts.iter().any(stmt_returns)
+}
+
+pub(super) fn stmt_returns(s: &Statement<'_>) -> bool {
+    match s {
+        Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => true,
+        Statement::BlockStatement(b) => always_returns(&b.body),
+        Statement::IfStatement(i) => {
+            i.alternate.as_ref().is_some_and(|a| stmt_returns(&i.consequent) && stmt_returns(a))
+        }
+        Statement::WhileStatement(w) => {
+            matches!(&w.test, Expression::BooleanLiteral(b) if b.value) && !has_break(&w.body)
+        }
+        Statement::ForStatement(f) => f.test.is_none() && !has_break(&f.body),
+        Statement::LabeledStatement(l) => stmt_returns(&l.body),
+        // Exhaustive only when a `default` exists and no arm falls out.
+        Statement::SwitchStatement(s) => {
+            s.cases.iter().any(|c| c.test.is_none())
+                && s.cases.iter().all(|c| c.consequent.is_empty() || always_returns(&c.consequent))
+        }
+        Statement::TryStatement(t) => {
+            always_returns(&t.block.body)
+                && t.handler.as_ref().is_none_or(|h| always_returns(&h.body.body))
+        }
+        _ => false,
+    }
+}
+
+fn has_break(s: &Statement<'_>) -> bool {
+    match s {
+        Statement::BreakStatement(_) => true,
+        Statement::BlockStatement(b) => b.body.iter().any(has_break),
+        Statement::IfStatement(i) => {
+            has_break(&i.consequent) || i.alternate.as_ref().is_some_and(has_break)
+        }
+        _ => false,
+    }
+}

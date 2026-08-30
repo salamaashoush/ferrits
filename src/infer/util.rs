@@ -1,0 +1,140 @@
+//! What every pass needs: the error sink, the walk over files in dependency
+//! order, and the lookups that answer out of `Analysis`.
+
+use super::*;
+
+impl<'a> Infer<'a> {
+    pub(super) fn err(&mut self, span: Span, msg: impl Into<String>) {
+        if self.quiet {
+            return;
+        }
+        if self.errors.len() < 20 {
+            let file = self.file;
+            self.errors.push(Error { file, span, msg: msg.into() });
+        }
+    }
+
+    /// Runs a pass over every file in dependency order. `file` is what the
+    /// name-keyed scopes and the error reporting read, so it is set here once
+    /// per file rather than threaded through the walk.
+    pub(super) fn each_file(&mut self, mut pass: impl FnMut(&mut Self, &'a Program<'a>)) {
+        for f in self.code.clone() {
+            self.file = f;
+            let p = self.graph.unit(f).program;
+            pass(self, p);
+        }
+    }
+
+    pub(super) fn sem(&self) -> &'a Semantic<'a> {
+        &self.graph.units[self.file as usize].semantic
+    }
+
+    /// A file's own symbol numbering shifted into the program's, which is what
+    /// every table in `Analysis` is keyed on.
+    fn global_sym(&self, s: SymbolId) -> SymbolId {
+        SymbolId::from_usize(s.index() + self.graph.unit(self.file).sym_base)
+    }
+
+    pub(super) fn sym_of(&self, id: &IdentifierReference<'a>) -> Option<SymbolId> {
+        let rid = id.reference_id.get()?;
+        let s = self.sem().scoping().get_reference(rid).symbol_id()?;
+        let g = self.global_sym(s);
+        // An imported binding and the binding it was exported from are one
+        // variable, so a read here reaches the same slot the other file wrote.
+        Some(self.a.alias.get(&g).copied().unwrap_or(g))
+    }
+
+    pub(super) fn binding_sym(&self, id: &BindingIdentifier<'a>) -> Option<SymbolId> {
+        Some(self.global_sym(id.symbol_id.get()?))
+    }
+
+    /// A global key for a top-level name. The first file to declare a name
+    /// keeps it, so a program of one file names everything as it always did.
+    pub(super) fn unique(&mut self, name: &str) -> String {
+        if self.taken.insert(name.to_string()) {
+            return name.to_string();
+        }
+        let mut n = 2;
+        loop {
+            let k = format!("{name}${n}");
+            if self.taken.insert(k.clone()) {
+                return k;
+            }
+            n += 1;
+        }
+    }
+
+    pub(super) fn fn_key(&self, name: &str) -> Option<&String> {
+        self.a.fn_scope[self.file as usize].get(name)
+    }
+
+    pub(super) fn fn_sig(&self, name: &str) -> Option<&FnSig> {
+        self.a.fns.get(self.fn_key(name)?)
+    }
+
+    pub(super) fn class_key(&self, name: &str) -> Option<&String> {
+        self.a.class_scope[self.file as usize].get(name)
+    }
+
+    pub(super) fn set_ty(&mut self, node: NodeId, t: Ty) -> Ty {
+        self.a.ty.insert(node, t.clone());
+        t
+    }
+
+    pub(super) fn set_repr(&mut self, node: NodeId, r: Repr) -> Repr {
+        let r = if self.force_f64 { Repr::F64 } else { r };
+        if self.recording {
+            self.a.repr.insert(node, r);
+        }
+        r
+    }
+
+    pub(super) fn demote_var(&mut self, s: SymbolId) {
+        if self.a.var_repr.get(&s) != Some(&Repr::F64) {
+            self.a.var_repr.insert(s, Repr::F64);
+            self.changed = true;
+        }
+    }
+
+    pub(super) fn var_r(&self, s: SymbolId) -> Repr {
+        if self.force_f64 {
+            return Repr::F64;
+        }
+        self.a.var_repr.get(&s).copied().unwrap_or(Repr::Int)
+    }
+
+    pub(super) fn demote_everything(&mut self) {
+        self.a.num_elem = Repr::F64;
+        // `var_repr` only holds entries for variables that were demoted, and
+        // an absent entry reads back as `Int`, so every numeric symbol needs an
+        // explicit entry here rather than just rewriting the ones present.
+        let nums: Vec<SymbolId> = self
+            .a
+            .var_ty
+            .iter()
+            .filter(|(_, t)| t.is_num())
+            .map(|(s, _)| *s)
+            .collect();
+        for s in nums {
+            self.a.var_repr.insert(s, Repr::F64);
+        }
+        for f in self.a.fns.values_mut() {
+            f.ret_repr = Repr::F64;
+            f.param_repr.iter_mut().for_each(|p| *p = Repr::F64);
+        }
+        for sh in self.a.shapes.iter_mut() {
+            sh.fields.iter_mut().for_each(|f| f.repr = Repr::F64);
+        }
+        let names: Vec<String> = self.a.class_order.clone();
+        for n in names {
+            let c = self.a.classes.get_mut(&n).unwrap();
+            c.fields.iter_mut().for_each(|f| f.repr = Repr::F64);
+            c.statics.iter_mut().for_each(|f| f.repr = Repr::F64);
+            c.ctor_repr.iter_mut().for_each(|p| *p = Repr::F64);
+            for m in c.methods.values_mut() {
+                m.ret_repr = Repr::F64;
+                m.param_repr.iter_mut().for_each(|p| *p = Repr::F64);
+            }
+        }
+    }
+}

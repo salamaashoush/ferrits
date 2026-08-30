@@ -1,0 +1,1294 @@
+//! Pass B: the representation fixpoint, which decides whether a `number` is
+//! carried as an integer or a double. Demotion only, so it converges.
+
+use super::*;
+
+impl<'a> Infer<'a> {
+    /// How an element of `T[]` is held under the current assumptions.
+    fn elem_r(&self, elem: &Ty) -> Repr {
+        if self.force_f64 { Repr::F64 } else { self.a.elem_repr(elem) }
+    }
+
+    /// Give up on holding array elements as integers, for the whole program.
+    ///
+    /// Called from every site that can put a `number` into an array payload
+    /// without proving it integral, and from every site that hands back an
+    /// array the compiler did not fill itself. Missing one is a wrong answer
+    /// rather than a slow one, which is why `build.rs::elem_convert` refuses
+    /// to truncate: a site missed here surfaces as a compile error naming the
+    /// expression instead of a silently rounded element.
+    fn demote_elem(&mut self) {
+        if self.a.num_elem != Repr::F64 {
+            self.a.num_elem = Repr::F64;
+            self.changed = true;
+        }
+    }
+
+    /// The element type of `e`'s array type, when it has one.
+    fn arr_elem(&self, e: &'a Expression<'a>) -> Option<Ty> {
+        match self.a.ty.get(&e.node_id()).map(|t| t.inner()) {
+            Some(Ty::Array(el)) => Some((**el).clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether a value of this type is, or resolves to, an array of numbers.
+    fn num_array(t: &Ty) -> bool {
+        match t.inner() {
+            Ty::Array(e) => e.is_num(),
+            Ty::Promise(p) => Self::num_array(p),
+            _ => false,
+        }
+    }
+
+    /// Whether this expression hands back an array whose payload some other
+    /// site in the program wrote.
+    ///
+    /// A reference to an existing array is always safe: whichever site built
+    /// it is checked in its own right. What is not safe is a fresh array the
+    /// runtime filled, because the runtime writes numbers as doubles and knows
+    /// nothing of the representation the fixpoint chose.
+    fn borrows_payload(&self, e: &'a Expression<'a>) -> bool {
+        let c = match e {
+            Expression::CallExpression(c) => c,
+            // Anything that is not a call is naming an array rather than
+            // making one, apart from a literal and a `new`, which their own
+            // arms handle.
+            Expression::NewExpression(_) => return false,
+            _ => return true,
+        };
+        match &c.callee {
+            // A user function, a method, or a value of function type: the
+            // array is built inside a body this pass also walks.
+            Expression::Identifier(_) => true,
+            Expression::StaticMemberExpression(m) => {
+                if self.module_of(&m.object).is_some() {
+                    return true;
+                }
+                match self.a.ty.get(&m.object.node_id()).map(|t| t.inner()) {
+                    // `filter`, `slice` and friends copy a payload the
+                    // compiler laid out. `map` fills a fresh one, and whether
+                    // that is safe depends on the callback, which `rp_call`
+                    // asks about in its own right.
+                    Some(Ty::Array(_)) | Some(Ty::Class(_)) => true,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Give up on integer elements because a Map, a Set or an iterator is
+    /// about to be snapshotted into an array.
+    ///
+    /// The runtime holds a map value in a raw eight-byte slot and a set member
+    /// as a key, and `ts_map_keys` and `ts_map_values` copy those slots
+    /// verbatim. A number in one of them is a double, so the array that comes
+    /// back holds doubles whatever the fixpoint decided.
+    fn demote_for_snapshot(&mut self, t: &Ty) {
+        let holds_num = match t.inner() {
+            // A generator carries its values as raw bits read back as a
+            // double, exactly as a promise does, so a number that came out of
+            // one is a double whatever the rest of the program decided.
+            Ty::Set(e) | Ty::Iter(e) | Ty::Gen(e) | Ty::AsyncGen(e) => e.is_num(),
+            Ty::Map(k, v) => k.is_num() || v.is_num(),
+            _ => false,
+        };
+        if holds_num {
+            self.demote_elem();
+        }
+    }
+
+    /// Mark an inline callback and say what the loop feeds each parameter.
+    ///
+    /// The narrowing happens in the callee's prologue, so the only thing that
+    /// has to hold is that every value arriving really is integral: a `fptosi`
+    /// of anything else rounds. That is why the feed is the payload's own
+    /// representation rather than a guess.
+    fn feed_callback(&mut self, arg: Option<&'a Expression<'a>>, feeds: &[Repr]) {
+        let Some(arg) = arg else { return };
+        let params = match arg {
+            Expression::ArrowFunctionExpression(f) => &f.params,
+            Expression::FunctionExpression(f) => &f.params,
+            // A callback named rather than written here has other callers,
+            // and they hand it whatever they like.
+            _ => return,
+        };
+        let node = arg.node_id();
+        if !self.a.lambdas.contains_key(&node) {
+            return;
+        }
+        self.elem_cb.insert(node);
+        for (p, feed) in params.items.iter().zip(feeds) {
+            if *feed != Repr::F64 {
+                continue;
+            }
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
+            if let Some(s) = self.binding_sym(id) {
+                if self.a.var_ty.get(&s).is_some_and(|t| t.is_num()) {
+                    self.demote_var(s);
+                }
+            }
+        }
+    }
+
+    /// The representation a callback's returned value actually has, ignoring
+    /// the closure ABI that widens every number to a double on the way out.
+    fn callback_nat_ret(&self, arg: Option<&'a Expression<'a>>) -> Repr {
+        let Some(arg) = arg else { return Repr::F64 };
+        let node = match arg {
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+                arg.node_id()
+            }
+            // A callback the pass cannot see the body of proves nothing.
+            _ => return Repr::F64,
+        };
+        self.a.lambdas.get(&node).map(|l| l.nat_ret).unwrap_or(Repr::F64)
+    }
+
+    pub(super) fn repr_pass(&mut self, program: &'a Program<'a>) {
+        for top in crate::loader::top_level(&program.body) {
+            match top {
+                crate::loader::Top::Fn(f) => {
+                    let Some(id) = &f.id else { continue };
+                    let Some(name) = self.fn_key(id.name.as_str()).cloned() else { continue };
+                    let sig = self.a.fns[&name].clone();
+                    self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
+                    let prev = self.cur_fn.replace(FnKey::Free(name));
+                    if let Some(b) = &f.body {
+                        for s in &b.statements {
+                            self.rp_stmt(s);
+                        }
+                    }
+                    self.cur_fn = prev;
+                }
+                crate::loader::Top::Class(c, name) => self.rp_class(c, name),
+                crate::loader::Top::Stmt(other) => self.rp_stmt(other),
+            }
+        }
+    }
+
+    fn bind_param_reprs(&mut self, params: &'a FormalParameters<'a>, tys: &[Ty], reprs: &[Repr]) {
+        self.bind_param_reprs_at(params, tys, reprs, false)
+    }
+
+    /// `abi_free` says the parameters are not pinned to the representation the
+    /// signature declares, because the one caller narrows on entry instead.
+    fn bind_param_reprs_at(
+        &mut self,
+        params: &'a FormalParameters<'a>,
+        tys: &[Ty],
+        reprs: &[Repr],
+        abi_free: bool,
+    ) {
+        for ((p, ty), r) in params.items.iter().zip(tys).zip(reprs) {
+            if let Some(init) = &p.initializer {
+                let ir = self.rp_expr(init);
+                if let BindingPattern::BindingIdentifier(id) = &p.pattern {
+                    if let Some(sym) = self.binding_sym(id) {
+                        if ir == Repr::F64 && ty.is_num() {
+                            self.demote_var(sym);
+                        }
+                    }
+                }
+            }
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
+            let Some(s) = self.binding_sym(id) else { continue };
+            if ty.is_num() && *r == Repr::F64 && !abi_free {
+                self.a.var_repr.insert(s, Repr::F64);
+            }
+        }
+    }
+
+    fn rp_class(&mut self, class: &'a Class<'a>, name: &str) {
+        let Some(cname) = self.class_key(name).cloned() else { return };
+        for el in &class.body.body {
+            if let ClassElement::PropertyDefinition(p) = el {
+                if let (Some(v), Some(fname)) = (&p.value, field_name(&p.key)) {
+                    let r = self.rp_expr(v);
+                    if p.r#static {
+                        if r == Repr::F64 {
+                            if let Some((owner, _)) = self.a.static_field(&cname, &fname) {
+                                if let Some(ci) = self.a.classes.get_mut(&owner) {
+                                    if let Some(f) =
+                                        ci.statics.iter_mut().find(|f| f.name == fname)
+                                    {
+                                        if f.repr != Repr::F64 {
+                                            f.repr = Repr::F64;
+                                            self.changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    self.demote_field(&cname, &fname, r);
+                }
+            }
+        }
+        for el in &class.body.body {
+            let ClassElement::MethodDefinition(m) = el else { continue };
+            let f = &m.value;
+            if m.r#static {
+                let Some(mname) = prop_name(&m.key) else { continue };
+                let Some(key) = self.a.static_key(&cname, &mname) else { continue };
+                let sig = self.a.fns[&key].clone();
+                self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
+                let prev = self.cur_fn.replace(FnKey::Free(key));
+                if let Some(b) = &f.body {
+                    for st in &b.statements {
+                        self.rp_stmt(st);
+                    }
+                }
+                self.cur_fn = prev;
+                continue;
+            }
+            self.this_sym.push(Ty::Class(cname.clone()));
+            self.cur_class = Some(cname.clone());
+            match m.kind {
+                MethodDefinitionKind::Constructor => {
+                    let ci = self.a.classes[&cname].clone();
+                    self.bind_param_reprs(
+                        &f.params,
+                        ci.ctor.as_deref().unwrap_or(&[]),
+                        &ci.ctor_repr,
+                    );
+                    let prev = self.cur_fn.replace(FnKey::Ctor(cname.clone()));
+                    if let Some(b) = &f.body {
+                        for s in &b.statements {
+                            self.rp_stmt(s);
+                        }
+                    }
+                    self.cur_fn = prev;
+                }
+                MethodDefinitionKind::Method => {
+                    let Some(mname) = prop_name(&m.key) else { continue };
+                    let sig = self.a.classes[&cname].methods[&mname].clone();
+                    self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
+                    let prev = self.cur_fn.replace(FnKey::Method(cname.clone(), mname.clone()));
+                    if let Some(b) = &f.body {
+                        for s in &b.statements {
+                            self.rp_stmt(s);
+                        }
+                    }
+                    self.cur_fn = prev;
+                }
+                MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
+                    let Some(pname) = prop_name(&m.key) else {
+                        self.cur_class = None;
+                        self.this_sym.pop();
+                        continue;
+                    };
+                    let table = if m.kind == MethodDefinitionKind::Get {
+                        self.a.classes[&cname].getters.get(&pname).cloned()
+                    } else {
+                        self.a.classes[&cname].setters.get(&pname).cloned()
+                    };
+                    let Some(sig) = table else {
+                        self.cur_class = None;
+                        self.this_sym.pop();
+                        continue;
+                    };
+                    self.bind_params(&f.params, &sig.params);
+                    let prev = self
+                        .cur_fn
+                        .replace(FnKey::Method(cname.clone(), format!("$acc.{pname}")));
+                    if let Some(b) = &f.body {
+                        self.tc_seq(&b.statements);
+                    }
+                    self.cur_fn = prev;
+                }
+            }
+            self.cur_class = None;
+            self.this_sym.pop();
+        }
+    }
+
+    /// Joins the representation of each overridden method across a hierarchy.
+    /// Demotion is monotone, so repeating this to a fixed point terminates.
+    pub(super) fn unify_virtual_reprs(&mut self) {
+        let names = self.a.class_order.clone();
+        for name in &names {
+            let c = self.a.classes[name].clone();
+            if !c.polymorphic {
+                continue;
+            }
+            for slot in &c.vslots {
+                // Collect the join over every class in the hierarchy that has
+                // an entry for this slot.
+                let mut ret = Repr::Int;
+                let mut params: Vec<Repr> = Vec::new();
+                let mut holders: Vec<String> = Vec::new();
+                for other in &names {
+                    let oc = &self.a.classes[other];
+                    if !Self::derives_from(&self.a, other, name)
+                        && !Self::derives_from(&self.a, name, other)
+                    {
+                        continue;
+                    }
+                    let Some(sig) = oc.methods.get(slot) else { continue };
+                    ret = ret.join(sig.ret_repr);
+                    if params.len() < sig.param_repr.len() {
+                        params.resize(sig.param_repr.len(), Repr::Int);
+                    }
+                    for (i, r) in sig.param_repr.iter().enumerate() {
+                        params[i] = params[i].join(*r);
+                    }
+                    holders.push(other.clone());
+                }
+                for h in holders {
+                    let Some(sig) = self.a.classes.get_mut(&h).and_then(|c| c.methods.get_mut(slot))
+                    else {
+                        continue;
+                    };
+                    if sig.ret_repr != ret {
+                        sig.ret_repr = ret;
+                        self.changed = true;
+                    }
+                    for (i, r) in sig.param_repr.iter_mut().enumerate() {
+                        if let Some(j) = params.get(i) {
+                            if *r != *j {
+                                *r = *j;
+                                self.changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn demote_field(&mut self, class: &str, field: &str, r: Repr) {
+        if r != Repr::F64 {
+            return;
+        }
+        let Some(ci) = self.a.classes.get_mut(class) else { return };
+        if let Some(i) = ci.fields.iter().position(|f| f.name == field) {
+            if ci.fields[i].ty.is_num() && ci.fields[i].repr != Repr::F64 {
+                ci.fields[i].repr = Repr::F64;
+                self.changed = true;
+            }
+        }
+    }
+
+    /// Two object literals written in different places share one layout when
+    /// their fields agree, so `{ n: 1 }` and `{ n: 0.5 }` are one set of
+    /// offsets and one field representation: the join over every writer.
+    fn demote_shape_field(&mut self, shape: u32, field: &str, r: Repr) {
+        if r != Repr::F64 {
+            return;
+        }
+        let Some(sh) = self.a.shapes.get_mut(shape as usize) else { return };
+        if let Some(f) = sh.fields.iter_mut().find(|f| f.name == field) {
+            if f.ty.is_num() && f.repr != Repr::F64 {
+                f.repr = Repr::F64;
+                self.changed = true;
+            }
+        }
+    }
+
+    fn shape_field_repr(&self, shape: u32, field: &str) -> Repr {
+        self.a
+            .shapes
+            .get(shape as usize)
+            .and_then(|sh| sh.field(field))
+            .map(|(_, f)| f.repr)
+            .unwrap_or(Repr::F64)
+    }
+
+    fn demote_ret(&mut self, r: Repr) {
+        if r != Repr::F64 {
+            return;
+        }
+        if let Some(FnKey::Lambda(n)) = self.cur_fn.clone() {
+            if let Some(l) = self.a.lambdas.get_mut(&n) {
+                if l.ret.is_num() && l.nat_ret != Repr::F64 {
+                    l.nat_ret = Repr::F64;
+                    self.changed = true;
+                }
+            }
+        }
+        let (ret, repr): (&Ty, &mut Repr) = match self.cur_fn.clone() {
+            Some(FnKey::Free(n)) => match self.a.fns.get_mut(&n) {
+                Some(f) => (&f.ret, &mut f.ret_repr),
+                None => return,
+            },
+            Some(FnKey::Method(c, m)) => {
+                let key = m.strip_prefix("$acc.").map(str::to_string);
+                let found = match &key {
+                    Some(p) => self.a.classes.get_mut(&c).and_then(|ci| ci.getters.get_mut(p)),
+                    None => self.a.classes.get_mut(&c).and_then(|ci| ci.methods.get_mut(&m)),
+                };
+                match found {
+                    Some(f) => (&f.ret, &mut f.ret_repr),
+                    None => return,
+                }
+            }
+            Some(FnKey::Lambda(n)) => match self.a.lambdas.get_mut(&n) {
+                Some(l) => (&l.ret, &mut l.ret_repr),
+                None => return,
+            },
+            _ => return,
+        };
+        if ret.is_num() && *repr != Repr::F64 {
+            *repr = Repr::F64;
+            self.changed = true;
+        }
+    }
+
+    fn rp_stmt(&mut self, stmt: &'a Statement<'a>) {
+        match stmt {
+            Statement::VariableDeclaration(decl) => self.rp_var_decl(decl),
+            Statement::ExpressionStatement(e) => {
+                self.rp_expr(&e.expression);
+            }
+            Statement::ReturnStatement(r) => {
+                if let Some(e) = &r.argument {
+                    let rr = self.rp_expr(e);
+                    self.demote_ret(rr);
+                }
+            }
+            Statement::BlockStatement(b) => {
+                for s in &b.body {
+                    self.rp_stmt(s);
+                }
+            }
+            Statement::IfStatement(s) => {
+                self.rp_expr(&s.test);
+                self.rp_stmt(&s.consequent);
+                if let Some(a) = &s.alternate {
+                    self.rp_stmt(a);
+                }
+            }
+            Statement::WhileStatement(s) => {
+                self.rp_expr(&s.test);
+                self.rp_stmt(&s.body);
+            }
+            Statement::DoWhileStatement(s) => {
+                self.rp_stmt(&s.body);
+                self.rp_expr(&s.test);
+            }
+            Statement::ForStatement(s) => {
+                match &s.init {
+                    Some(ForStatementInit::VariableDeclaration(d)) => self.rp_var_decl(d),
+                    Some(other) => {
+                        if let Some(e) = other.as_expression() {
+                            self.rp_expr(e);
+                        }
+                    }
+                    None => {}
+                }
+                if let Some(t) = &s.test {
+                    self.rp_expr(t);
+                }
+                self.rp_stmt(&s.body);
+                if let Some(u) = &s.update {
+                    self.rp_expr(u);
+                }
+            }
+            Statement::SwitchStatement(s) => {
+                self.rp_expr(&s.discriminant);
+                for case in &s.cases {
+                    if let Some(t) = &case.test {
+                        self.rp_expr(t);
+                    }
+                    for st in &case.consequent {
+                        self.rp_stmt(st);
+                    }
+                }
+            }
+            Statement::LabeledStatement(l) => self.rp_stmt(&l.body),
+            Statement::ThrowStatement(t) => {
+                self.rp_expr(&t.argument);
+            }
+            Statement::TryStatement(t) => {
+                for s in &t.block.body {
+                    self.rp_stmt(s);
+                }
+                if let Some(h) = &t.handler {
+                    for s in &h.body.body {
+                        self.rp_stmt(s);
+                    }
+                }
+                if let Some(f) = &t.finalizer {
+                    for s in &f.body {
+                        self.rp_stmt(s);
+                    }
+                }
+            }
+            Statement::ForOfStatement(s) => {
+                let arr_ty = self.a.ty.get(&s.right.node_id()).cloned();
+                self.rp_expr(&s.right);
+                // Iterating a Set, a Map or an iterator walks the dense
+                // snapshot the runtime builds, and the runtime writes numbers
+                // as doubles.
+                if let Some(t) = arr_ty.clone() {
+                    self.demote_for_snapshot(&t);
+                }
+                let bound_elem = match arr_ty {
+                    Some(Ty::Array(e))
+                    | Some(Ty::Gen(e))
+                    | Some(Ty::AsyncGen(e))
+                    | Some(Ty::ReadableStream(e)) => Some(e),
+                    _ => None,
+                };
+                if let (ForStatementLeft::VariableDeclaration(d), Some(e)) = (&s.left, bound_elem) {
+                    if let BindingPattern::BindingIdentifier(id) = &d.declarations[0].id {
+                        if let Some(sym) = self.binding_sym(id) {
+                            if e.is_num() && self.elem_r(&e) == Repr::F64 {
+                                self.demote_var(sym);
+                            }
+                        }
+                    }
+                }
+                self.rp_stmt(&s.body);
+            }
+            Statement::ForInStatement(s) => {
+                self.rp_expr(&s.right);
+                self.rp_stmt(&s.body);
+            }
+            _ => {}
+        }
+    }
+
+    fn rp_var_decl(&mut self, decl: &'a VariableDeclaration<'a>) {
+        for d in &decl.declarations {
+            let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
+            let Some(init) = &d.init else { continue };
+            let r = self.rp_expr(init);
+            if let Some(s) = self.binding_sym(id) {
+                if self.a.var_ty.get(&s).is_some_and(|t| t.is_num()) && r == Repr::F64 {
+                    self.demote_var(s);
+                }
+            }
+        }
+    }
+
+    /// Representation of an expression under the current assumptions.
+    fn rp_expr(&mut self, e: &'a Expression<'a>) -> Repr {
+        let id = e.node_id();
+        let r = self.rp_expr_inner(e);
+        self.set_repr(id, r)
+    }
+
+    fn rp_expr_inner(&mut self, e: &'a Expression<'a>) -> Repr {
+        use BinaryOperator as B;
+        match e {
+            Expression::NumericLiteral(n) => {
+                if is_integral(n.value) { Repr::Int } else { Repr::F64 }
+            }
+            Expression::Identifier(id) => match self.sym_of(id) {
+                Some(s) => self.var_r(s),
+                None => Repr::F64,
+            },
+            Expression::ParenthesizedExpression(p) => self.rp_expr(&p.expression),
+            Expression::TSNonNullExpression(p) => self.rp_expr(&p.expression),
+            Expression::TSAsExpression(a) => self.rp_expr(&a.expression),
+            Expression::TSSatisfiesExpression(a) => self.rp_expr(&a.expression),
+            Expression::TemplateLiteral(t) => {
+                for x in &t.expressions {
+                    self.rp_expr(x);
+                }
+                Repr::F64
+            }
+            Expression::SequenceExpression(sq) => {
+                let mut r = Repr::F64;
+                for e in &sq.expressions {
+                    r = self.rp_expr(e);
+                }
+                r
+            }
+            Expression::TaggedTemplateExpression(t) => {
+                let key = match &t.tag {
+                    Expression::Identifier(id) => self.fn_key(id.name.as_str()).cloned(),
+                    _ => None,
+                };
+                let sig = key.map(|k| self.a.fns[&k].clone());
+                let fixed = match &sig {
+                    Some(s) if s.rest => s.params.len() - 1,
+                    Some(s) => s.params.len(),
+                    None => 0,
+                };
+                for (i, e) in t.quasi.expressions.iter().enumerate() {
+                    let r = self.rp_expr(e);
+                    // The strings are argument zero, so value `i` is
+                    // parameter `i + 1`.
+                    if let Some(s) = &sig {
+                        if r == Repr::F64 && i + 1 < fixed && s.param_repr[i + 1] != Repr::F64 {
+                            let k = s.ll_name.trim_start_matches("@ts.").to_string();
+                            if let Some(f) = self.a.fns.get_mut(&k) {
+                                f.param_repr[i + 1] = Repr::F64;
+                                self.changed = true;
+                            }
+                        }
+                    }
+                }
+                sig.map(|s| s.ret_repr).unwrap_or(Repr::F64)
+            }
+            Expression::PrivateFieldExpression(p) => {
+                let obj_ty = self.a.ty.get(&p.object.node_id()).cloned();
+                self.rp_expr(&p.object);
+                let name = format!("#{}", p.field.name);
+                match obj_ty {
+                    Some(Ty::Class(c)) => self
+                        .a
+                        .classes
+                        .get(&c)
+                        .and_then(|ci| ci.field(&name))
+                        .map(|(_, f)| f.repr)
+                        .unwrap_or(Repr::F64),
+                    _ => Repr::F64,
+                }
+            }
+            Expression::UnaryExpression(u) => {
+                let a = self.rp_expr(&u.argument);
+                match u.operator {
+                    // `-0` is a distinct double but not a distinct integer, so
+                    // negation stays in floating point to preserve the sign of
+                    // zero. Negation is rare in hot loops; addition and
+                    // multiplication, which are not, keep their integer form.
+                    //
+                    // A written-out negative integer is the exception, because
+                    // there is nothing to preserve: `-2` is an integer and
+                    // `-0` is the only literal this excludes. It earns the
+                    // exception because `a.indexOf(-2)` otherwise demotes
+                    // every array element in the program.
+                    UnaryOperator::UnaryNegation => match &u.argument {
+                        Expression::NumericLiteral(n)
+                            if n.value != 0.0 && is_integral(n.value) =>
+                        {
+                            Repr::Int
+                        }
+                        _ => Repr::F64,
+                    },
+                    UnaryOperator::UnaryPlus => a,
+                    UnaryOperator::BitwiseNot => Repr::Int,
+                    _ => Repr::F64,
+                }
+            }
+            Expression::BinaryExpression(b) => {
+                let l = self.rp_expr(&b.left);
+                let r = self.rp_expr(&b.right);
+                match b.operator {
+                    B::Addition | B::Subtraction | B::Multiplication | B::Remainder => l.join(r),
+                    B::BitwiseAnd | B::BitwiseOR | B::BitwiseXOR | B::ShiftLeft
+                    | B::ShiftRight | B::ShiftRightZeroFill => Repr::Int,
+                    _ => Repr::F64,
+                }
+            }
+            Expression::LogicalExpression(l) => {
+                let a = self.rp_expr(&l.left);
+                let b = self.rp_expr(&l.right);
+                a.join(b)
+            }
+            Expression::ConditionalExpression(c) => {
+                self.rp_expr(&c.test);
+                let a = self.rp_expr(&c.consequent);
+                let b = self.rp_expr(&c.alternate);
+                a.join(b)
+            }
+            Expression::AssignmentExpression(a) => {
+                let rhs = self.rp_expr(&a.right);
+                let target_repr = self.target_repr(&a.left);
+                let effective = match a.operator {
+                    // Division answers a fraction whatever it was given, and
+                    // exponentiation goes through `llvm.pow`, which is a
+                    // double either way.
+                    AssignmentOperator::Division | AssignmentOperator::Exponential => Repr::F64,
+                    // A bitwise assignment truncates to 32 bits, so its answer
+                    // is an integer however the right hand side was held.
+                    AssignmentOperator::BitwiseAnd
+                    | AssignmentOperator::BitwiseOR
+                    | AssignmentOperator::BitwiseXOR
+                    | AssignmentOperator::ShiftLeft
+                    | AssignmentOperator::ShiftRight
+                    | AssignmentOperator::ShiftRightZeroFill => Repr::Int,
+                    _ => rhs,
+                };
+                self.demote_target(&a.left, effective);
+                target_repr.join(effective)
+            }
+            Expression::UpdateExpression(u) => self.simple_target_repr(&u.argument),
+            Expression::CallExpression(c) => {
+                let r = self.rp_call(c);
+                let t = self.a.ty.get(&e.node_id()).cloned();
+                if t.is_some_and(|t| Self::num_array(&t)) && !self.borrows_payload(e) {
+                    self.demote_elem();
+                }
+                r
+            }
+            Expression::NewExpression(n) => {
+                let cname = match &n.callee {
+                    Expression::Identifier(id) => {
+                        self.class_key(id.name.as_str()).cloned().unwrap_or_default()
+                    }
+                    Expression::StaticMemberExpression(m) => self
+                        .module_of(&m.object)
+                        .and_then(|d| match d {
+                            Dep::File(f) => self.a.exports[f as usize]
+                                .get(m.property.name.as_str())
+                                .and_then(|e| e.class.clone()),
+                            Dep::Builtin(_) => None,
+                        })
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let ctor_repr = self
+                    .a
+                    .classes
+                    .get(&cname)
+                    .map(|c| c.ctor_repr.clone())
+                    .unwrap_or_default();
+                for (i, arg) in n.arguments.iter().enumerate() {
+                    let Some(e) = arg.as_expression() else { continue };
+                    let r = self.rp_expr(e);
+                    if r == Repr::F64 && i < ctor_repr.len() && ctor_repr[i] != Repr::F64 {
+                        if let Some(c) = self.a.classes.get_mut(&cname) {
+                            c.ctor_repr[i] = Repr::F64;
+                            self.changed = true;
+                        }
+                    }
+                }
+                Repr::F64
+            }
+            Expression::StaticMemberExpression(m) => {
+                let prop = m.property.name.as_str().to_string();
+                if let Some(c) = self.class_value(&m.object) {
+                    return self
+                        .a
+                        .static_field(&c, &prop)
+                        .map(|(_, f)| f.repr)
+                        .unwrap_or(Repr::F64);
+                }
+                if let Some(g) = self.global_name(&m.object) {
+                    if g == "Math" {
+                        return Repr::F64;
+                    }
+                }
+                let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+                self.rp_expr(&m.object);
+                if prop == "length" {
+                    return Repr::Int;
+                }
+                match obj_ty {
+                    Some(Ty::Class(c)) => self
+                        .a
+                        .classes
+                        .get(&c)
+                        .and_then(|ci| ci.field(&prop))
+                        .map(|(_, f)| f.repr)
+                        .unwrap_or(Repr::F64),
+                    Some(Ty::Shape(i)) => self.shape_field_repr(i, &prop),
+                    _ => Repr::F64,
+                }
+            }
+            Expression::ComputedMemberExpression(m) => {
+                self.rp_expr(&m.object);
+                self.rp_expr(&m.expression);
+                let t = self.a.ty.get(&e.node_id()).cloned().unwrap_or(Ty::Num);
+                self.elem_r(&t)
+            }
+            Expression::ChainExpression(ch) => {
+                match &ch.expression {
+                    ChainElement::CallExpression(c) => {
+                        self.rp_call(c);
+                    }
+                    ChainElement::TSNonNullExpression(t) => {
+                        self.rp_expr(&t.expression);
+                    }
+                    ChainElement::StaticMemberExpression(m) => {
+                        self.rp_expr(&m.object);
+                    }
+                    ChainElement::ComputedMemberExpression(m) => {
+                        self.rp_expr(&m.object);
+                        self.rp_expr(&m.expression);
+                    }
+                    ChainElement::PrivateFieldExpression(_) => {}
+                }
+                Repr::F64
+            }
+            Expression::AwaitExpression(a) => {
+                self.rp_expr(&a.argument);
+                Repr::F64
+            }
+            Expression::YieldExpression(y) => {
+                if let Some(a) = &y.argument {
+                    let r = self.rp_expr(a);
+                    // A delegated `yield*` reads the inner values back out of
+                    // a snapshot or a generator, where a number is a double,
+                    // and hands them straight on. So the element repr is
+                    // settled by what is being delegated to, not by the
+                    // subject expression, which is the container.
+                    if y.delegate {
+                        if let Some(t) = self.a.ty.get(&a.node_id()).cloned() {
+                            self.demote_for_snapshot(&t);
+                            if delegated_elem(&t).is_some_and(|e| e.is_num()) {
+                                self.demote_elem();
+                            }
+                        }
+                    } else if r == Repr::F64 {
+                        self.demote_elem();
+                    }
+                }
+                Repr::F64
+            }
+            Expression::ObjectExpression(o) => {
+                let shape = match self.a.ty.get(&e.node_id()).map(|t| t.inner()) {
+                    Some(Ty::Shape(i)) => Some(*i),
+                    _ => None,
+                };
+                for prop in &o.properties {
+                    let ObjectPropertyKind::ObjectProperty(pr) = prop else { continue };
+                    let r = self.rp_expr(&pr.value);
+                    let (Some(shape), Some(name)) = (shape, prop_name(&pr.key)) else {
+                        continue;
+                    };
+                    self.demote_shape_field(shape, &name, r);
+                }
+                Repr::F64
+            }
+            Expression::ArrayExpression(a) => {
+                let num_elems = self.arr_elem(e).is_some_and(|el| el.is_num());
+                for el in &a.elements {
+                    if let ArrayExpressionElement::SpreadElement(sp) = el {
+                        let r = self.rp_expr(&sp.argument);
+                        let _ = r;
+                        // Spreading an array copies its payload, so the two
+                        // agree by construction. Everything else is a dense
+                        // snapshot the runtime built out of doubles.
+                        let src = self.a.ty.get(&sp.argument.node_id()).cloned();
+                        // A typed array's payload widens to an integer, so
+                        // it agrees with an integer element the same way an
+                        // array's own payload does.
+                        let from_array = matches!(
+                            src.as_ref().map(|t| t.inner()),
+                            Some(Ty::Array(_) | Ty::TypedArray(_))
+                        );
+                        if num_elems && !from_array {
+                            self.demote_elem();
+                        }
+                        if let Some(t) = src {
+                            self.demote_for_snapshot(&t);
+                        }
+                        continue;
+                    }
+                    if let Some(x) = el.as_expression() {
+                        let r = self.rp_expr(x);
+                        if num_elems && r == Repr::F64 {
+                            self.demote_elem();
+                        }
+                    }
+                }
+                Repr::F64
+            }
+            Expression::ArrowFunctionExpression(f) => {
+                let node = e.node_id();
+                if let Some(l) = self.a.lambdas.get(&node).cloned() {
+                    let free = self.elem_cb.contains(&node);
+                    self.bind_param_reprs_at(&f.params, &l.params, &l.param_repr, free);
+                    let prev = self.cur_fn.replace(FnKey::Lambda(node));
+                    match &f.body {
+                        ArrowFunctionBody::FunctionBody(b) => {
+                            for s in &b.statements {
+                                self.rp_stmt(s);
+                            }
+                        }
+                        other => {
+                            if let Some(x) = other.as_expression() {
+                                let r = self.rp_expr(x);
+                                self.demote_ret(r);
+                            }
+                        }
+                    }
+                    self.cur_fn = prev;
+                }
+                Repr::F64
+            }
+            Expression::FunctionExpression(f) => {
+                let node = e.node_id();
+                if let Some(l) = self.a.lambdas.get(&node).cloned() {
+                    let free = self.elem_cb.contains(&node);
+                    self.bind_param_reprs_at(&f.params, &l.params, &l.param_repr, free);
+                    let prev = self.cur_fn.replace(FnKey::Lambda(node));
+                    if let Some(b) = &f.body {
+                        for s in &b.statements {
+                            self.rp_stmt(s);
+                        }
+                    }
+                    self.cur_fn = prev;
+                }
+                Repr::F64
+            }
+            _ => Repr::F64,
+        }
+    }
+
+    /// Walk a call's arguments without claiming to know what the call returns.
+    ///
+    /// Every path out of `rp_call` has to do this. A path that returns without
+    /// walking leaves the arguments with no recorded representation, and an
+    /// absent entry reads back as `Int`: `isNaN(Number("zz"))` then held the
+    /// NaN as an integer, which is 0, and answered false.
+    fn rp_args(&mut self, c: &'a CallExpression<'a>) -> Repr {
+        for arg in &c.arguments {
+            if let Some(e) = arg.as_expression() {
+                self.rp_expr(e);
+            }
+        }
+        Repr::F64
+    }
+
+    fn rp_call(&mut self, c: &'a CallExpression<'a>) -> Repr {
+        if matches!(&c.callee, Expression::Super(_)) {
+            for arg in &c.arguments {
+                if let Some(e) = arg.as_expression() {
+                    self.rp_expr(e);
+                }
+            }
+            return Repr::F64;
+        }
+        if let Expression::StaticMemberExpression(m) = &c.callee {
+            let prop = m.property.name.as_str().to_string();
+            if matches!(&m.object, Expression::Super(_)) {
+                for arg in &c.arguments {
+                    if let Some(e) = arg.as_expression() {
+                        self.rp_expr(e);
+                    }
+                }
+                return Repr::F64;
+            }
+            if let Some(g) = self.global_name(&m.object) {
+                match g.as_str() {
+                    "console" => {
+                        for arg in &c.arguments {
+                            if let Some(e) = arg.as_expression() {
+                                self.rp_expr(e);
+                                // Printing a map or a set walks the same dense
+                                // snapshot iterating one does, and the runtime
+                                // hands those back as doubles whatever the
+                                // fixpoint decided about the element.
+                                if let Some(t) = self.a.ty.get(&e.node_id()).cloned() {
+                                    self.demote_for_snapshot(&t);
+                                }
+                            }
+                        }
+                        return Repr::F64;
+                    }
+                    "Date" => {
+                        for arg in &c.arguments {
+                            if let Some(e) = arg.as_expression() {
+                                self.rp_expr(e);
+                            }
+                        }
+                        // `now` is the clock, which the runtime answers as an
+                        // i64. Every other static comes back from a helper
+                        // whose return type in `src/rt.rs` is a double, and an
+                        // epoch millisecond outside the integer range is
+                        // exactly what `Date.UTC` can produce.
+                        return if prop == "now" { Repr::Int } else { Repr::F64 };
+                    }
+                    "Math" => {
+                        // No arguments at all is not "every argument is an
+                        // integer": `Math.min()` is +Infinity, which is the one
+                        // answer an i64 cannot hold.
+                        let mut all_int = !c.arguments.is_empty();
+                        for arg in &c.arguments {
+                            if let Some(e) = arg.as_expression() {
+                                all_int &= self.rp_expr(e) == Repr::Int;
+                            }
+                        }
+                        // A 32-bit multiply is an integer whatever it was
+                        // given, because the truncation is part of the answer.
+                        if prop == "imul" {
+                            return Repr::Int;
+                        }
+                        return match prop.as_str() {
+                            p if all_int
+                                && (MATH_INTEGRAL.contains(&p)
+                                    || matches!(p, "min" | "max")) =>
+                            {
+                                Repr::Int
+                            }
+                            _ => Repr::F64,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(dep) = self.module_of(&m.object) {
+                let Dep::File(f) = dep else { return self.rp_args(c) };
+                let key = self.a.exports[f as usize].get(&prop).and_then(|e| e.func.clone());
+                let Some(key) = key else { return self.rp_args(c) };
+                return self.rp_named_call(&key, c);
+            }
+            let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+            self.rp_expr(&m.object);
+            if let Some(Ty::Array(el)) = &obj_ty {
+                let el = el.clone();
+                // The loop that runs a callback is one the compiler wrote, and
+                // it feeds the element and a counter. Marking happens before
+                // the arguments are walked, because walking the lambda is what
+                // binds its parameters.
+                let er = self.elem_r(&el);
+                let first = c.arguments.first().and_then(|a| a.as_expression());
+                let mut acc = Repr::F64;
+                match prop.as_str() {
+                    "map" | "filter" | "forEach" | "some" | "every" | "find"
+                    | "findIndex" => self.feed_callback(first, &[er, Repr::Int]),
+                    "reduce" | "reduceRight" => {
+                        // The accumulator arrives as the seed on the first
+                        // turn and as the callback's own result on every one
+                        // after, so it is the join of the two. Both start at
+                        // `Int` and only demote, so the knot ties.
+                        let seed = match c.arguments.get(1).and_then(|a| a.as_expression()) {
+                            Some(e) => self.rp_expr(e),
+                            None => Repr::F64,
+                        };
+                        acc = seed.join(self.callback_nat_ret(first));
+                        self.feed_callback(first, &[acc, er]);
+                    }
+                    _ => {}
+                }
+                let mut args_repr = Vec::new();
+                for arg in &c.arguments {
+                    if let Some(e) = arg.as_expression() {
+                        args_repr.push(self.rp_expr(e));
+                    }
+                }
+                if el.is_num() {
+                    match prop.as_str() {
+                        // Every one of these puts its argument into the
+                        // payload, or compares it against one.
+                        "push" | "unshift" | "fill" | "includes" | "indexOf"
+                        | "lastIndexOf" => {
+                            if args_repr.contains(&Repr::F64) {
+                                self.demote_elem();
+                            }
+                        }
+                        // A comparator reads two elements through a closure
+                        // whose ABI is doubles, and `ts_array_sort` hands it
+                        // the raw payload rather than a widened copy.
+                        "sort" if !c.arguments.is_empty() => self.demote_elem(),
+                        _ => {}
+                    }
+                }
+                // `map` fills a fresh payload with whatever the callback
+                // returns. The closure ABI hands that back as a double, so the
+                // element representation survives only where the body is
+                // integral anyway.
+                if matches!(prop.as_str(), "map" | "flatMap") {
+                    let out = self.a.ty.get(&c.node_id()).cloned();
+                    if out.is_some_and(|t| Self::num_array(&t)) {
+                        let arg = c.arguments.first().and_then(|a| a.as_expression());
+                        if self.callback_nat_ret(arg) == Repr::F64 {
+                            self.demote_elem();
+                        }
+                    }
+                }
+                let el = &el;
+                return match prop.as_str() {
+                    "push" => Repr::Int,
+                    // The methods that hand an element back are the only place
+                    // the element representation escapes the payload.
+                    "pop" | "shift" | "at" | "find" => self.elem_r(el),
+                    "reduce" | "reduceRight" => acc,
+                    _ => Repr::F64,
+                };
+            }
+            if matches!(
+                obj_ty.as_ref().map(|t| t.inner()),
+                Some(Ty::Map(..)) | Some(Ty::Set(_)) | Some(Ty::Iter(_))
+            ) && matches!(prop.as_str(), "entries" | "keys" | "values" | "forEach")
+            {
+                if let Some(t) = obj_ty.clone() {
+                    self.demote_for_snapshot(&t);
+                }
+            }
+            let Some(Ty::Class(cname)) = obj_ty else { return self.rp_args(c) };
+            let sig = self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned();
+            let Some(sig) = sig else { return self.rp_args(c) };
+            for (i, arg) in c.arguments.iter().enumerate() {
+                let Some(e) = arg.as_expression() else { continue };
+                let r = self.rp_expr(e);
+                if r == Repr::F64 && i < sig.param_repr.len() && sig.param_repr[i] != Repr::F64 {
+                    if let Some(s) =
+                        self.a.classes.get_mut(&cname).and_then(|ci| ci.methods.get_mut(&prop))
+                    {
+                        s.param_repr[i] = Repr::F64;
+                        self.changed = true;
+                    }
+                }
+            }
+            return sig.ret_repr;
+        }
+
+        let Expression::Identifier(id) = &c.callee else { return self.rp_args(c) };
+        let Some(name) = self.fn_key(id.name.as_str()).cloned() else { return self.rp_args(c) };
+        self.rp_named_call(&name, c)
+    }
+
+    /// A call to a top-level function by its global key. An argument that has
+    /// become a double demotes the parameter, which is what carries the
+    /// fixpoint across a call.
+    fn rp_named_call(&mut self, name: &str, c: &'a CallExpression<'a>) -> Repr {
+        let sig = self.a.fns[name].clone();
+        // Everything past the fixed parameters goes into the rest array, whose
+        // elements are held as doubles whatever the arguments were.
+        let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
+        for (i, arg) in c.arguments.iter().enumerate() {
+            let Some(e) = arg.as_expression() else { continue };
+            let r = self.rp_expr(e);
+            if r == Repr::F64 && i < fixed && sig.param_repr[i] != Repr::F64 {
+                if let Some(f) = self.a.fns.get_mut(name) {
+                    f.param_repr[i] = Repr::F64;
+                    self.changed = true;
+                }
+            }
+        }
+        sig.ret_repr
+    }
+
+    fn target_repr(&mut self, t: &'a AssignmentTarget<'a>) -> Repr {
+        match t {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => match self.sym_of(id) {
+                Some(s) => self.var_r(s),
+                None => Repr::F64,
+            },
+            AssignmentTarget::PrivateFieldExpression(p) => {
+                let obj_ty = self.a.ty.get(&p.object.node_id()).cloned();
+                let name = format!("#{}", p.field.name);
+                match obj_ty {
+                    Some(Ty::Class(c)) => self
+                        .a
+                        .classes
+                        .get(&c)
+                        .and_then(|ci| ci.field(&name))
+                        .map(|(_, f)| f.repr)
+                        .unwrap_or(Repr::F64),
+                    _ => Repr::F64,
+                }
+            }
+            AssignmentTarget::StaticMemberExpression(m) => {
+                if let Some(c) = self.class_value(&m.object) {
+                    return self
+                        .a
+                        .static_field(&c, m.property.name.as_str())
+                        .map(|(_, f)| f.repr)
+                        .unwrap_or(Repr::F64);
+                }
+                let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+                match obj_ty {
+                    Some(Ty::Class(c)) => self
+                        .a
+                        .classes
+                        .get(&c)
+                        .and_then(|ci| ci.field(m.property.name.as_str()))
+                        .map(|(_, f)| f.repr)
+                        .unwrap_or(Repr::F64),
+                    Some(Ty::Shape(i)) => {
+                        self.shape_field_repr(i, m.property.name.as_str())
+                    }
+                    _ => Repr::F64,
+                }
+            }
+            _ => Repr::F64,
+        }
+    }
+
+    fn simple_target_repr(&mut self, t: &'a SimpleAssignmentTarget<'a>) -> Repr {
+        match t {
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => match self.sym_of(id) {
+                Some(s) => self.var_r(s),
+                None => Repr::F64,
+            },
+            SimpleAssignmentTarget::StaticMemberExpression(m) => {
+                let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+                match obj_ty {
+                    Some(Ty::Class(c)) => self
+                        .a
+                        .classes
+                        .get(&c)
+                        .and_then(|ci| ci.field(m.property.name.as_str()))
+                        .map(|(_, f)| f.repr)
+                        .unwrap_or(Repr::F64),
+                    Some(Ty::Shape(i)) => {
+                        self.shape_field_repr(i, m.property.name.as_str())
+                    }
+                    _ => Repr::F64,
+                }
+            }
+            _ => Repr::F64,
+        }
+    }
+
+    fn demote_target(&mut self, t: &'a AssignmentTarget<'a>, r: Repr) {
+        if r != Repr::F64 {
+            return;
+        }
+        match t {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                if let Some(s) = self.sym_of(id) {
+                    if self.a.var_ty.get(&s).is_some_and(|t| t.is_num()) {
+                        self.demote_var(s);
+                    }
+                }
+            }
+            AssignmentTarget::PrivateFieldExpression(p) => {
+                let obj_ty = self.a.ty.get(&p.object.node_id()).cloned();
+                if let Some(Ty::Class(c)) = obj_ty {
+                    let name = format!("#{}", p.field.name);
+                    self.demote_field(&c, &name, Repr::F64);
+                }
+            }
+            AssignmentTarget::StaticMemberExpression(m) => {
+                if let Some(c) = self.class_value(&m.object) {
+                    let name = m.property.name.as_str().to_string();
+                    if let Some((owner, _)) = self.a.static_field(&c, &name) {
+                        if let Some(ci) = self.a.classes.get_mut(&owner) {
+                            if let Some(f) = ci.statics.iter_mut().find(|f| f.name == name) {
+                                if f.repr != Repr::F64 {
+                                    f.repr = Repr::F64;
+                                    self.changed = true;
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+                match obj_ty {
+                    Some(Ty::Class(c)) => {
+                        let f = m.property.name.as_str().to_string();
+                        self.demote_field(&c, &f, Repr::F64);
+                    }
+                    Some(Ty::Shape(i)) => {
+                        let f = m.property.name.as_str().to_string();
+                        self.demote_shape_field(i, &f, Repr::F64);
+                    }
+                    _ => {}
+                }
+            }
+            AssignmentTarget::ComputedMemberExpression(m) => {
+                let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+                if let Some(Ty::Array(el)) = obj_ty.as_ref().map(|t| t.inner()) {
+                    if el.is_num() {
+                        self.demote_elem();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What `yield* subject` hands over, one at a time.
+fn delegated_elem(t: &Ty) -> Option<Ty> {
+    match t.inner() {
+        Ty::Gen(e) | Ty::AsyncGen(e) | Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) => {
+            Some((**e).clone())
+        }
+        Ty::Str => Some(Ty::Str),
+        _ => None,
+    }
+}

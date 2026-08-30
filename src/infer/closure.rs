@@ -1,0 +1,254 @@
+//! What a lambda captures and what it answers, which needs the free variables
+//! of its body and the type of its first `return`.
+
+use rustc_hash::FxHashSet as HashSet;
+use super::*;
+use super::check::{always_returns};
+
+use oxc_ast_visit::Visit;
+
+/// Collects the symbols a subtree declares and the symbols it references, so
+/// the difference is the subtree's free variables.
+struct FreeVars<'x, 'a> {
+    sem: &'x Semantic<'a>,
+    declared: HashSet<SymbolId>,
+    referenced: Vec<SymbolId>,
+}
+
+impl<'a> Visit<'a> for FreeVars<'_, 'a> {
+    fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
+        if let Some(s) = it.symbol_id.get() {
+            self.declared.insert(s);
+        }
+    }
+    fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+        if let Some(rid) = it.reference_id.get() {
+            if let Some(s) = self.sem.scoping().get_reference(rid).symbol_id() {
+                self.referenced.push(s);
+            }
+        }
+    }
+}
+
+pub enum LamBody<'a> {
+    Block(&'a FunctionBody<'a>),
+    Expr(&'a Expression<'a>),
+}
+
+impl<'a> Infer<'a> {
+    /// Free variables of a lambda, in first-reference order so the env layout
+    /// is deterministic. Top-level bindings are excluded: they are reachable as
+    /// module globals and need no capture.
+    fn free_vars(&self, params: &'a FormalParameters<'a>, body: &LamBody<'a>) -> Vec<SymbolId> {
+        let mut fv = FreeVars { sem: self.sem(), declared: HashSet::default(), referenced: Vec::new() };
+        fv.visit_formal_parameters(params);
+        match body {
+            LamBody::Block(b) => fv.visit_function_body(b),
+            LamBody::Expr(e) => fv.visit_expression(e),
+        }
+        let mut seen = HashSet::default();
+        let mut out = Vec::new();
+        for s in fv.referenced {
+            if fv.declared.contains(&s) || self.a.is_global.contains(&s) {
+                continue;
+            }
+            if !self.a.var_ty.contains_key(&s) {
+                continue; // a function or class name, reachable directly
+            }
+            if seen.insert(s) {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    pub(super) fn first_return_ty(&mut self, stmts: &'a [Statement<'a>]) -> Option<Ty> {
+        for s in stmts {
+            match s {
+                Statement::ReturnStatement(r) => {
+                    return Some(match &r.argument {
+                        Some(e) => self.tc_expr(e, None),
+                        None => Ty::Void,
+                    })
+                }
+                Statement::BlockStatement(b) => {
+                    if let Some(t) = self.first_return_ty(&b.body) {
+                        return Some(t);
+                    }
+                }
+                Statement::IfStatement(i) => {
+                    if let Some(t) = self.first_return_ty(std::slice::from_ref(&i.consequent)) {
+                        return Some(t);
+                    }
+                    if let Some(a) = &i.alternate {
+                        if let Some(t) = self.first_return_ty(std::slice::from_ref(a)) {
+                            return Some(t);
+                        }
+                    }
+                }
+                Statement::ForStatement(f) => {
+                    if let Some(t) = self.first_return_ty(std::slice::from_ref(&f.body)) {
+                        return Some(t);
+                    }
+                }
+                Statement::ForOfStatement(f) => {
+                    if let Some(t) = self.first_return_ty(std::slice::from_ref(&f.body)) {
+                        return Some(t);
+                    }
+                }
+                Statement::ForInStatement(f) => {
+                    if let Some(t) = self.first_return_ty(std::slice::from_ref(&f.body)) {
+                        return Some(t);
+                    }
+                }
+                Statement::WhileStatement(w) => {
+                    if let Some(t) = self.first_return_ty(std::slice::from_ref(&w.body)) {
+                        return Some(t);
+                    }
+                }
+                Statement::TryStatement(t) => {
+                    if let Some(x) = self.first_return_ty(&t.block.body) {
+                        return Some(x);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub fn tc_lambda(
+        &mut self,
+        node: NodeId,
+        params: &'a FormalParameters<'a>,
+        body: LamBody<'a>,
+        ret_ann: Option<&'a TSTypeAnnotation<'a>>,
+        is_async: bool,
+        hint: Option<&Ty>,
+    ) -> Ty {
+        // Contextual typing: `xs.map(x => x * 2)` gets `x: number` from the
+        // signature of `map`, so the annotation is optional in the common case.
+        let hint_fn = match hint.map(|h| h.inner()) {
+            Some(Ty::Fn(f)) => Some((**f).clone()),
+            _ => None,
+        };
+        let mut ptys: Vec<Ty> = Vec::new();
+        for (i, p) in params.items.iter().enumerate() {
+            let t = match &p.type_annotation {
+                Some(a) => self.resolve(&a.type_annotation),
+                None => match hint_fn.as_ref().and_then(|f| f.params.get(i)) {
+                    Some(t) => t.clone(),
+                    None => {
+                        self.err(p.span, "cannot infer this parameter's type; annotate it");
+                        Ty::Num
+                    }
+                },
+            };
+            ptys.push(t);
+        }
+        // JavaScript callbacks routinely ignore trailing parameters. The
+        // lifted function keeps the full arity so the indirect call site and
+        // the callee always agree; the extra parameters are simply unnamed.
+        if let Some(f) = &hint_fn {
+            for extra in f.params.iter().skip(ptys.len()) {
+                ptys.push(extra.clone());
+            }
+        }
+        self.bind_params(params, &ptys);
+
+        let declared_ret = match ret_ann {
+            Some(a) => Some(self.resolve(&a.type_annotation)),
+            // `Never` in a hint means the caller wants the return type
+            // inferred, which is how `map` gets its element type. So does
+            // `Awaitable`, and for the same reason: the position accepts the
+            // value or a promise of it, so which one this body answers is the
+            // body's to say. Taking the hint literally would give an
+            // unannotated handler a type no expression can have.
+            None => hint_fn
+                .as_ref()
+                .map(|f| f.ret.clone())
+                .filter(|t| *t != Ty::Never && !matches!(t, Ty::Awaitable(_))),
+        };
+        let ret = match declared_ret {
+            Some(t) => t,
+            None => match &body {
+                LamBody::Expr(e) => self.tc_expr(e, None),
+                LamBody::Block(b) => self.first_return_ty(&b.statements).unwrap_or(Ty::Void),
+            },
+        };
+        // An `async` function's declared return type is what it resolves to.
+        let outer_ret = if is_async {
+            match &ret {
+                Ty::Promise(_) => ret.clone(),
+                other => Ty::Promise(Box::new(other.clone())),
+            }
+        } else {
+            ret.clone()
+        };
+        let inner_ret = match (&ret, is_async) {
+            (Ty::Promise(t), true) => (**t).clone(),
+            _ => ret.clone(),
+        };
+        // The same check a named function gets. Without it a lambda whose
+        // return type came from the hint rather than from its own body -- which
+        // is every callback -- could fall off the end, and the builder emits an
+        // `unreachable` there. `p.catch(() => {})` on a `Promise<number>` is
+        // the shape that reaches it: the hint says the handler answers with a
+        // number, the body answers with nothing, and the reaction reads a
+        // double that was never written.
+        if inner_ret != Ty::Void && inner_ret != Ty::Never {
+            if let LamBody::Block(b) = &body {
+                if !always_returns(&b.statements) {
+                    self.err(
+                        b.span,
+                        format!("not all code paths return a value; this function has to answer with a `{inner_ret}`"),
+                    );
+                }
+            }
+        }
+
+        let n = self.lambda_n;
+        self.lambda_n += 1;
+        let np = ptys.len();
+        self.a.lambdas.insert(
+            node,
+            Lambda {
+                ll_name: format!("@lambda.{n}"),
+                params: ptys.clone(),
+                param_repr: vec![Repr::F64; np],
+                ret: inner_ret.clone(),
+                ret_repr: Repr::F64,
+                nat_ret: Repr::Int,
+                captures: Vec::new(),
+                is_async,
+            },
+        );
+
+        let prev = self.cur_fn.replace(FnKey::Lambda(node));
+        let prev_async = std::mem::replace(&mut self.in_async, is_async);
+        match &body {
+            LamBody::Block(b) => self.tc_seq(&b.statements),
+            LamBody::Expr(e) => {
+                let got = self.tc_expr(e, Some(&inner_ret));
+                if inner_ret != Ty::Void {
+                    self.check(e.span(), &got, &inner_ret);
+                }
+            }
+        }
+        self.cur_fn = prev;
+        self.in_async = prev_async;
+
+        let caps = self.free_vars(params, &body);
+        // A captured variable that is also assigned must be shared, not copied,
+        // so it moves into a heap cell that both frames point at.
+        for c in &caps {
+            if self.a.var_mut.get(c) == Some(&true) {
+                self.a.boxed.insert(*c);
+            }
+        }
+        if let Some(l) = self.a.lambdas.get_mut(&node) {
+            l.captures = caps;
+        }
+        Ty::Fn(Box::new(crate::ty::FnTy { params: ptys, ret: outer_ret }))
+    }
+}

@@ -1,0 +1,755 @@
+//! Type checking and representation selection.
+//!
+//! Two things happen here. First a source-order walk assigns every expression a
+//! `Ty` (what `tsc` would say) and reports type errors. Then a demotion
+//! fixpoint decides, for every `number`-typed variable, parameter, return value
+//! and field, whether it is held as `i64` or `double`.
+//!
+//! The fixpoint starts optimistic: everything is `Int`. Any construct that can
+//! produce a non-integral value (`/`, a float literal, `Math.sqrt`) demotes its
+//! destination to `F64`, and demotion propagates through assignments, calls and
+//! returns until nothing changes. Demotion is monotone, so it terminates.
+//!
+//! A third walk marks array accesses whose bounds check is provably redundant
+//! and records the loop shape that proves it.
+
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+
+use oxc_ast::ast::*;
+use oxc_semantic::Semantic;
+use oxc_span::{GetSpan, Span};
+use oxc_syntax::node::NodeId;
+use oxc_syntax::operator::{
+    AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator,
+};
+use oxc_syntax::symbol::SymbolId;
+
+use crate::loader::{Dep, FileId, Graph};
+use crate::ty::{Nullish, Repr, Ty};
+
+mod util;
+mod decl;
+mod check;
+mod expr;
+mod repr;
+mod bce;
+mod escape;
+mod closure;
+
+// The pass files are where these live now; the crate has always named them
+// `infer::x`, so the module tree is not what callers see.
+pub use closure::LamBody;
+pub use decl::{field_name, is_integral, prop_name};
+pub use expr::MATH_INTEGRAL;
+
+pub struct Error {
+    pub file: FileId,
+    pub span: Span,
+    pub msg: String,
+}
+
+#[derive(Clone)]
+pub struct FnSig {
+    pub ll_name: String,
+    /// Parameters before the first one with a default.
+    pub min_args: usize,
+    /// The last parameter is `...rest: T[]`, so every argument past the fixed
+    /// ones is packed into an array at the call site. That array is what
+    /// JavaScript builds too, so it is the cost of writing a rest parameter
+    /// rather than a cost this compiler adds.
+    pub rest: bool,
+    /// The body runs as a coroutine and the callable returns a promise.
+    pub is_async: bool,
+    /// The body is a state machine driven by `next()` and the callable returns
+    /// a generator. What `yield` hands over is `yields`; the body itself
+    /// returns nothing.
+    pub is_generator: bool,
+    pub yields: Ty,
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    pub param_repr: Vec<Repr>,
+    pub ret_repr: Repr,
+}
+
+#[derive(Clone)]
+pub struct Field {
+    pub name: String,
+    pub ty: Ty,
+    pub repr: Repr,
+}
+
+#[derive(Clone)]
+pub struct ClassInfo {
+    pub name: String,
+    pub base: Option<String>,
+    pub fields: Vec<Field>,
+    pub methods: HashMap<String, FnSig>,
+    /// Virtual dispatch slot for each method reachable on this class,
+    /// inherited slots keeping their base-class index.
+    pub vslots: Vec<String>,
+    /// True when the class takes part in a hierarchy, in which case objects
+    /// carry a vtable pointer. A standalone class pays nothing.
+    pub polymorphic: bool,
+    pub getters: HashMap<String, FnSig>,
+    pub setters: HashMap<String, FnSig>,
+    /// Static fields, in declaration order. A static is one variable the class
+    /// owns, so it is a module global rather than a slot in an instance, and a
+    /// subclass reaches the same one by walking up to whoever declared it.
+    pub statics: Vec<Field>,
+    /// Method name to the key `fns` holds its signature under, so the
+    /// representation fixpoint sees a static call like any other call.
+    pub static_methods: HashMap<String, String>,
+    pub ctor: Option<Vec<Ty>>,
+    pub ctor_repr: Vec<Repr>,
+    pub ctor_min: usize,
+    /// Whether `new` has a constructor function to call at all.
+    ///
+    /// Not the same question as `ctor.is_some()`, which is only about a
+    /// declared one. A class with field initialisers and no `constructor` has
+    /// a body to run and no parameters, and reading the wrong question left
+    /// those initialisers uncalled: every field stayed at the zero the
+    /// allocation gave it, so a string field was a null pointer.
+    pub has_ctor: bool,
+    pub size: u64,
+}
+
+impl ClassInfo {
+    pub fn field(&self, name: &str) -> Option<(usize, &Field)> {
+        self.fields.iter().position(|f| f.name == name).map(|i| (i, &self.fields[i]))
+    }
+
+    pub fn r#static(&self, name: &str) -> Option<&Field> {
+        self.statics.iter().find(|f| f.name == name)
+    }
+}
+
+impl Analysis {
+    /// The class that declared a static, walking up the chain, because a
+    /// subclass reads and writes the one variable its base owns.
+    pub fn static_field(&self, class: &str, name: &str) -> Option<(String, Field)> {
+        let mut cur = Some(class.to_string());
+        while let Some(k) = cur {
+            let ci = self.classes.get(&k)?;
+            if let Some(f) = ci.r#static(name) {
+                return Some((k, f.clone()));
+            }
+            cur = ci.base.clone();
+        }
+        None
+    }
+
+    pub fn static_method(&self, class: &str, name: &str) -> Option<FnSig> {
+        Some(self.fns.get(&self.static_key(class, name)?)?.clone())
+    }
+
+    pub fn static_key(&self, class: &str, name: &str) -> Option<String> {
+        let mut cur = Some(class.to_string());
+        while let Some(k) = cur {
+            let ci = self.classes.get(&k)?;
+            if let Some(key) = ci.static_methods.get(name) {
+                return Some(key.clone());
+            }
+            cur = ci.base.clone();
+        }
+        None
+    }
+
+    /// The global a static field lives in.
+    pub fn static_global(owner: &str, name: &str) -> String {
+        format!("g.{}.{}", sanitise_name(owner), sanitise_name(name))
+    }
+}
+
+/// Keeps a name to what an LLVM identifier accepts.
+pub fn sanitise_name(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '.' { c } else { '_' }).collect()
+}
+
+#[derive(Default)]
+pub struct Analysis {
+    pub ty: HashMap<NodeId, Ty>,
+    pub repr: HashMap<NodeId, Repr>,
+    pub var_ty: HashMap<SymbolId, Ty>,
+    pub var_repr: HashMap<SymbolId, Repr>,
+    pub var_mut: HashMap<SymbolId, bool>,
+    pub is_global: HashSet<SymbolId>,
+    /// Top-level bindings that some function body actually reads or writes.
+    /// Everything else can live in `main`'s frame instead of a module global,
+    /// which keeps it in a register across calls the optimiser cannot see into.
+    pub captured: HashSet<SymbolId>,
+    pub fns: HashMap<String, FnSig>,
+    pub classes: HashMap<String, ClassInfo>,
+    pub class_order: Vec<String>,
+    /// Computed-member nodes whose index is provably within bounds.
+    pub unchecked: HashSet<NodeId>,
+    /// `new` expressions whose object provably does not escape its frame.
+    pub stack_new: HashSet<NodeId>,
+    pub unchecked_index: bool,
+    /// Layout index for each tuple type that appears in the program.
+    pub tuple_shape: HashMap<Vec<Ty>, u32>,
+    /// Structural object layouts, indexed by `Ty::Shape`.
+    pub shapes: Vec<Shape>,
+    /// Discriminated unions, indexed by `Ty::Union`.
+    pub unions: Vec<UnionInfo>,
+    /// One entry per arrow function or function expression.
+    pub lambdas: HashMap<NodeId, Lambda>,
+    /// Captured variables that are also assigned, so they live in a heap cell
+    /// shared between the closure and the frame that declared them.
+    pub boxed: HashSet<SymbolId>,
+    /// True when `Error` was synthesised rather than declared.
+    pub builtin_error: bool,
+    /// `import { readFileSync } from "node:fs"` binds a symbol to a builtin.
+    pub imports: HashMap<SymbolId, (String, String)>,
+    /// `import * as fs from "node:fs"` and `import * as m from "./m"` bind a
+    /// symbol to a whole module.
+    pub namespaces: HashMap<SymbolId, Dep>,
+    /// An imported binding names the exporting file's binding. Resolving a
+    /// reference through this is what makes the two one variable, so an
+    /// exported `let` is not copied at the module boundary.
+    pub alias: HashMap<SymbolId, SymbolId>,
+    /// Enum layouts, by their global key.
+    pub enums: HashMap<String, EnumInfo>,
+    pub enum_scope: Vec<HashMap<String, String>>,
+    /// Per file, the global key of every top-level function name in scope,
+    /// including the ones an `import` brought in. Two files may each declare a
+    /// `parse`, so the name a call site writes is not the key `fns` holds.
+    pub fn_scope: Vec<HashMap<String, String>>,
+    pub class_scope: Vec<HashMap<String, String>>,
+    /// Per file, what each exported name names once types are gone, which is
+    /// what a namespace member access resolves against.
+    pub exports: Vec<HashMap<String, ExportVal>>,
+    /// For each `for` statement whose induction variable this pass bounded,
+    /// the arrays a length test outside the loop would let the stores inside
+    /// it stop growing. Keyed by the statement so the builder can split the
+    /// loop in two, one copy with the growth check and one without.
+    pub loop_guards: HashMap<NodeId, LoopGuard>,
+    /// How a `number` living in an array's payload is held.
+    ///
+    /// `number[]` is one type, so a function taking one sees every array in
+    /// the program and two of them cannot disagree. That rules out making the
+    /// representation a property of the allocation site, which would turn an
+    /// ordinary assignment between two sites into a type error. It is a
+    /// whole-program property instead: `Int` until the first store the
+    /// fixpoint cannot prove integral, and `F64` for the rest of the
+    /// compilation. One fractional array therefore slows every array, which is
+    /// the price of never having to ask whether two of them agree.
+    pub num_elem: Repr,
+}
+
+/// What a loop has to prove outside itself before the stores inside it can
+/// stop checking whether they grow an array.
+#[derive(Clone)]
+pub struct LoopGuard {
+    /// The array whose length bounds the loop, so `bound.length` is how far
+    /// the induction variable goes.
+    pub bound: SymbolId,
+    /// The other arrays a store in the body indexes at that variable. Each one
+    /// long enough is what the guard tests.
+    pub guarded: Vec<SymbolId>,
+}
+
+/// A discriminated union of object shapes.
+///
+/// Every member is a layout, and every member gives the discriminant field a
+/// different string literal type. That is what makes `r.status === "rejected"`
+/// decide which layout `r` is, and it is why a union of two classes with no
+/// such field is rejected rather than guessed at.
+#[derive(Clone)]
+pub struct UnionInfo {
+    /// The discriminant's field name, the same in every member.
+    pub tag: String,
+    /// One entry per member: the literal its discriminant holds, and the
+    /// layout it is. In declaration order, and the position is the runtime
+    /// tag written into the object's `kind` word.
+    pub members: Vec<(String, u32)>,
+}
+
+impl UnionInfo {
+    pub fn member_of(&self, lit: &str) -> Option<u32> {
+        self.members.iter().find(|(l, _)| l == lit).map(|(_, s)| *s)
+    }
+}
+
+/// One `enum`. Every member's value is known at compile time, so a read of one
+/// is a constant and the declaration itself emits nothing.
+#[derive(Clone)]
+pub struct EnumInfo {
+    /// Members in declaration order.
+    pub members: Vec<(String, EnumVal)>,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum EnumVal {
+    Num(f64),
+    Str(String),
+}
+
+impl EnumInfo {
+    /// True when every member is a number, which is what makes `E[0]` mean
+    /// anything.
+    pub fn numeric(&self) -> bool {
+        self.members.iter().all(|(_, v)| matches!(v, EnumVal::Num(_)))
+    }
+
+    pub fn ty(&self) -> Ty {
+        if self.numeric() { Ty::Num } else { Ty::Str }
+    }
+
+    pub fn value(&self, name: &str) -> Option<&EnumVal> {
+        self.members.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+
+    /// The names indexed by value, when the values are exactly `0..n`. That is
+    /// what makes the reverse lookup an array rather than a table.
+    pub fn dense_names(&self) -> Option<Vec<String>> {
+        let mut out = vec![String::new(); self.members.len()];
+        for (i, (n, v)) in self.members.iter().enumerate() {
+            let EnumVal::Num(x) = v else { return None };
+            if *x != i as f64 {
+                return None;
+            }
+            out[i] = n.clone();
+        }
+        Some(out)
+    }
+}
+
+/// The runnable half of an export.
+#[derive(Clone, Default)]
+pub struct ExportVal {
+    pub func: Option<String>,
+    pub class: Option<String>,
+    pub var: Option<SymbolId>,
+}
+
+/// A structural object type. Fields are held in name order so that two object
+/// literals written with their keys in different orders share one layout,
+/// which is what makes a fixed field offset well defined at all.
+#[derive(Clone, Default)]
+pub struct Shape {
+    pub name: Option<String>,
+    pub fields: Vec<Field>,
+    pub size: u64,
+    /// The order JavaScript enumerates these properties in: integer-like keys
+    /// ascending, then the rest in the order they were written. Layout order
+    /// is alphabetical, so that two literals written with their keys in
+    /// different orders share one set of offsets, and that is not this order.
+    pub keys: Vec<String>,
+    /// Two definitions of this layout disagreed about that order. One layout
+    /// can only have one, so a program that asks for it here is asking a
+    /// question with two right answers.
+    pub key_conflict: bool,
+}
+
+impl Shape {
+    pub fn field(&self, name: &str) -> Option<(usize, &Field)> {
+        self.fields.iter().position(|f| f.name == name).map(|i| (i, &self.fields[i]))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum FnKey {
+    Free(String),
+    Method(String, String),
+    Ctor(String),
+    Lambda(NodeId),
+}
+
+#[derive(Clone)]
+pub struct Lambda {
+    pub ll_name: String,
+    pub params: Vec<Ty>,
+    pub param_repr: Vec<Repr>,
+    pub ret: Ty,
+    pub ret_repr: Repr,
+    /// What the body actually computes, before the closure ABI widens it.
+    ///
+    /// Every closure passes and returns a `number` as a double, because a
+    /// function value carries no representation in its type and two closures
+    /// reaching one indirect call have to agree. `Int` here says the double
+    /// coming back is integral anyway, which is what licenses `map` narrowing
+    /// it into an integer array.
+    pub nat_ret: Repr,
+    /// Free variables, in env-slot order.
+    pub captures: Vec<SymbolId>,
+    /// Whether the body is a coroutine. An `async` lambda is compiled the way
+    /// an `async function` is, as a state machine over a heap frame plus a
+    /// spawner, and `ret` above is what the *body* answers with rather than
+    /// what a caller gets, which is a promise of it.
+    pub is_async: bool,
+}
+
+impl Analysis {
+    /// How an element of `T[]` is held. Only `number` has a choice; every
+    /// other element type has one shape, and `Repr` says nothing about it.
+    pub fn elem_repr(&self, elem: &Ty) -> Repr {
+        if elem.is_num() { self.num_elem } else { Repr::F64 }
+    }
+}
+
+/// What one exported name gives the file that imports it. A name can be more
+/// than one of these at once: a class is a value and a type, and an interface
+/// may share a name with a function.
+#[derive(Clone, Default)]
+pub struct Export<'a> {
+    func: Option<String>,
+    class: Option<String>,
+    shape: Option<u32>,
+    alias: Option<(FileId, &'a TSType<'a>)>,
+    var: Option<SymbolId>,
+    enumeration: Option<String>,
+    /// `export * as ns from "./m"`.
+    module: Option<Dep>,
+}
+
+impl Export<'_> {
+    fn is_empty(&self) -> bool {
+        self.func.is_none()
+            && self.class.is_none()
+            && self.shape.is_none()
+            && self.alias.is_none()
+            && self.var.is_none()
+            && self.enumeration.is_none()
+            && self.module.is_none()
+    }
+
+    /// True when importing this name brings code across, not just a type.
+    fn is_value(&self) -> bool {
+        self.func.is_some() || self.class.is_some() || self.var.is_some()
+    }
+}
+
+pub struct Infer<'a> {
+    graph: &'a Graph<'a>,
+    /// Whether a diagnostic is being dropped rather than reported.
+    ///
+    /// One pass looks at a function body before the pass that checks it, to
+    /// find out what it returns. Anything wrong in there is reported by the
+    /// second look, and reporting it twice would be worse than not reporting
+    /// it at all.
+    quiet: bool,
+    /// The file whose statements are being walked. Every name-keyed scope and
+    /// every error reads it, so it is set once per file by each pass rather
+    /// than threaded through the walk.
+    file: FileId,
+    /// The files with code in them, which is every file but the declarations.
+    code: Vec<FileId>,
+    /// `type X = ...` bodies, resolved on demand so aliases may be recursive.
+    /// A body is resolved in the file that wrote it, which is why the file it
+    /// came from travels with it.
+    aliases: Vec<HashMap<String, (FileId, &'a TSType<'a>)>>,
+    shape_by_name: Vec<HashMap<String, u32>>,
+    exports: Vec<HashMap<String, Export<'a>>>,
+    /// Every global key handed out, so a second `Point` gets a second key
+    /// rather than overwriting the first.
+    taken: HashSet<String>,
+    shape_intern: HashMap<Vec<(String, Ty)>, u32>,
+    lambda_n: u32,
+    pub a: Analysis,
+    pub errors: Vec<Error>,
+    cur_fn: Option<FnKey>,
+    cur_class: Option<String>,
+    changed: bool,
+    force_f64: bool,
+    /// Compile under TypeScript's default index typing (`a[i]: T`) instead of
+    /// `noUncheckedIndexedAccess`.
+    unchecked_index: bool,
+    in_async: bool,
+    /// What `yield` in the body being checked must hand over, when that body
+    /// is a generator.
+    yield_ty: Option<Ty>,
+    /// Flow-narrowed types, keyed by a canonical access path.
+    narrowed: HashMap<String, Ty>,
+    /// Final pass: record per-node reprs instead of only propagating.
+    recording: bool,
+    this_sym: Vec<Ty>,
+    loop_facts: Vec<LoopFact>,
+    /// Lambdas written inline as an array method's callback.
+    ///
+    /// Every closure takes and returns a `number` as a double, because a
+    /// function value carries no representation in its type. A callback
+    /// written at the call site has exactly one caller, though, and that
+    /// caller is a loop the compiler wrote: what it feeds in is the payload,
+    /// so the body may hold the parameter as an integer and narrow once on
+    /// entry. Any other lambda keeps the ABI's doubles throughout.
+    elem_cb: HashSet<NodeId>,
+}
+
+/// A loop whose induction variable is known to stay inside an array's bounds.
+#[derive(Clone)]
+struct LoopFact {
+    /// The arrays a length guard outside the loop would free from growing.
+    guarded: Vec<SymbolId>,
+    iv: SymbolId,
+    /// Array whose `.length` bounds the induction variable, if any.
+    bound_array: Option<SymbolId>,
+    /// The induction variable starts at a provably non-negative value.
+    nonneg: bool,
+}
+
+/// What a loop body does to the names a loop fact depends on.
+#[derive(Default)]
+struct Effects {
+    assigned: HashSet<SymbolId>,
+    /// Arrays whose length the body may change.
+    resized: HashSet<SymbolId>,
+    /// The body calls something this pass cannot see into.
+    ///
+    /// Naming `pop` is not enough: a closure that pops is a call to an
+    /// identifier, and a loop bounded by `a.length` whose body shrinks `a`
+    /// before reading `a[i]` reads past the end. The read is inside the
+    /// allocation, so it answers with rubbish rather than trapping, which is
+    /// the worst way for it to be wrong.
+    opaque_call: bool,
+    /// The induction variable and the array whose length bounds it, for the
+    /// fact currently under test. A store through that exact pair is the one
+    /// store that cannot resize.
+    exempt: Option<(SymbolId, SymbolId)>,
+    /// Arrays a store in the body indexes at that induction variable. Such a
+    /// store cannot grow its array once the array is as long as the loop's
+    /// bound, which is a condition the loop can be split on.
+    at_iv: HashSet<SymbolId>,
+    /// Arrays the body may lengthen by some *other* means than a store at the
+    /// induction variable. A guard on the length only survives the loop if
+    /// nothing in here touches the array, and `resized` cannot answer that:
+    /// the very store the guard is for puts its array in `resized`.
+    resized_elsewhere: HashSet<SymbolId>,
+}
+
+impl Effects {
+    fn bounded_store(
+        &self,
+        inf: &Infer<'_>,
+        target: SymbolId,
+        index: &Expression<'_>,
+    ) -> bool {
+        let Some((_, arr)) = self.exempt else { return false };
+        target == arr && self.indexed_at_iv(inf, index)
+    }
+
+    fn indexed_at_iv(&self, inf: &Infer<'_>, index: &Expression<'_>) -> bool {
+        let Some((iv, _)) = self.exempt else { return false };
+        let Expression::Identifier(id) = index else { return false };
+        inf.sym_of(id) == Some(iv)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Options {
+    pub strict_f64: bool,
+    pub unchecked_index: bool,
+}
+
+pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<Error>> {
+    let strict_f64 = opts.strict_f64;
+    let n = graph.units.len();
+    let mut inf = Infer {
+        graph,
+        quiet: false,
+        file: 0,
+        code: Vec::new(),
+        aliases: vec![HashMap::default(); n],
+        shape_by_name: vec![HashMap::default(); n],
+        exports: vec![HashMap::default(); n],
+        taken: HashSet::default(),
+        shape_intern: HashMap::default(),
+        lambda_n: 0,
+        a: Analysis::default(),
+        errors: Vec::new(),
+        cur_fn: None,
+        cur_class: None,
+        changed: false,
+        force_f64: false,
+        unchecked_index: opts.unchecked_index,
+        in_async: false,
+        yield_ty: None,
+        narrowed: HashMap::default(),
+        recording: false,
+        this_sym: Vec::new(),
+        loop_facts: Vec::new(),
+        elem_cb: HashSet::default(),
+    };
+    inf.a.fn_scope = vec![HashMap::default(); n];
+    inf.a.class_scope = vec![HashMap::default(); n];
+    inf.a.enum_scope = vec![HashMap::default(); n];
+
+    inf.builtin_error();
+    inf.builtin_aggregate_error();
+    inf.builtin_cancellation_error();
+    // Dependency-first, so that by the time a file's imports are bound the
+    // file they name has had its declarations collected.
+    for f in graph.order.clone() {
+        inf.file = f;
+        let body = &graph.unit(f).program.body;
+        inf.collect_imports(body);
+        inf.collect_enums(body);
+        inf.declare_types(body);
+        inf.declare_classes(body);
+        inf.define_types(body);
+        inf.define_classes(body);
+        inf.collect_fns(body);
+        inf.collect_exports(body);
+    }
+    // A `.d.ts` has no bodies to check and nothing to run. Its types are
+    // collected above; its values are an error at whichever import reaches
+    // for one, which `bind_import` reports against the import rather than
+    // here, where there is nothing to point at.
+    inf.code = graph.order.iter().copied().filter(|f| !graph.unit(*f).declaration).collect();
+    inf.resolve_hierarchy();
+    // Twice, because one unannotated function may call another: the first
+    // round leaves a caller reading the callee's `void` and the second sees
+    // what the callee settled on. Two is not a fixpoint and it is not meant to
+    // be; a chain deeper than that says what it returns.
+    for _ in 0..2 {
+        for f in inf.code.clone() {
+            inf.file = f;
+            let body = &graph.unit(f).program.body;
+            inf.infer_returns(body);
+        }
+    }
+    inf.a.exports = inf
+        .exports
+        .iter()
+        .map(|m| {
+            m.iter()
+                .map(|(k, e)| {
+                    (
+                        k.clone(),
+                        ExportVal { func: e.func.clone(), class: e.class.clone(), var: e.var },
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    if !inf.errors.is_empty() {
+        return Err(inf.errors);
+    }
+
+    // Pass 0: prove which array accesses are in range. This is purely
+    // syntactic, and it has to run first because whether `a[i]` has type `T`
+    // or `T | undefined` depends on it.
+    inf.a.unchecked_index = opts.unchecked_index;
+    inf.each_file(|inf, p| inf.bce_pass(p));
+
+    // Pass A: type every expression, bind variable types, report type errors.
+    inf.each_file(|inf, p| inf.typecheck(p));
+    if !inf.errors.is_empty() {
+        return Err(inf.errors);
+    }
+
+    // Pass B: representation fixpoint. Demotion only, so this converges.
+    if strict_f64 {
+        inf.force_f64 = true;
+        inf.demote_everything();
+    } else {
+        for _ in 0..64 {
+            inf.changed = false;
+            inf.each_file(|inf, p| inf.repr_pass(p));
+            // Every implementation of a virtual slot is reached through one
+            // function pointer, so they must agree on how a `number` is
+            // passed and returned.
+            inf.unify_virtual_reprs();
+            if !inf.changed {
+                break;
+            }
+        }
+    }
+    // Final pass records the settled representation of every expression.
+    inf.recording = true;
+    inf.each_file(|inf, p| inf.repr_pass(p));
+
+    // Literal string types have done their work: every check that needed to
+    // know `"pending"` is not a `Status` has run. From here down they are a
+    // `string` in every machine sense, so they are erased rather than threaded
+    // through eighty-odd places that ask whether a type is `Ty::Str`. Missing
+    // one of those is a wrong answer, not a compile error, which is why this
+    // is a single pass and not a wider match.
+    erase_literal_types(&mut inf.a);
+
+    // Tuples borrow the structural-layout machinery, so every tuple type that
+    // survived type checking needs a layout allocated before codegen. It keys
+    // its layouts on the type list, so it runs after the erasure or a lookup
+    // made with an erased type misses the layout interned with a literal one.
+    inf.intern_all_tuples();
+
+    // Pass D: escape analysis.
+    inf.each_file(|inf, p| inf.escape_pass(p));
+
+    Ok(inf.a)
+}
+
+/// Replace every string literal type with `string`, everywhere the analysis
+/// records one. See the call site for why this exists.
+fn erase_ty(t: &mut Ty) {
+    match t {
+        Ty::StrLit(_) | Ty::StrSet(_) => *t = Ty::Str,
+        Ty::Array(e)
+        | Ty::Set(e)
+        | Ty::Promise(e)
+        | Ty::Iter(e)
+        | Ty::Gen(e)
+        | Ty::AsyncGen(e)
+        | Ty::Group(e) => erase_ty(e),
+        Ty::Opt(e, _) => erase_ty(e),
+        Ty::Map(k, v) => {
+            erase_ty(k);
+            erase_ty(v);
+        }
+        Ty::Tuple(ts) => ts.iter_mut().for_each(erase_ty),
+        Ty::Fn(f) => {
+            f.params.iter_mut().for_each(erase_ty);
+            erase_ty(&mut f.ret);
+        }
+        _ => {}
+    }
+}
+
+fn erase_sig(s: &mut FnSig) {
+    s.params.iter_mut().for_each(erase_ty);
+    erase_ty(&mut s.ret);
+    erase_ty(&mut s.yields);
+}
+
+fn erase_fields(fs: &mut [Field]) {
+    for f in fs {
+        erase_ty(&mut f.ty);
+    }
+}
+
+fn erase_literal_types(a: &mut Analysis) {
+    for t in a.ty.values_mut() {
+        erase_ty(t);
+    }
+    for t in a.var_ty.values_mut() {
+        erase_ty(t);
+    }
+    for s in a.fns.values_mut() {
+        erase_sig(s);
+    }
+    for l in a.lambdas.values_mut() {
+        l.params.iter_mut().for_each(erase_ty);
+        erase_ty(&mut l.ret);
+    }
+    for sh in &mut a.shapes {
+        erase_fields(&mut sh.fields);
+    }
+    for c in a.classes.values_mut() {
+        erase_fields(&mut c.fields);
+        erase_fields(&mut c.statics);
+        for s in c.methods.values_mut().chain(c.getters.values_mut()).chain(c.setters.values_mut())
+        {
+            erase_sig(s);
+        }
+        if let Some(ps) = &mut c.ctor {
+            ps.iter_mut().for_each(erase_ty);
+        }
+    }
+    // Keyed on the type list, so the keys move rather than the values.
+    a.tuple_shape = std::mem::take(&mut a.tuple_shape)
+        .into_iter()
+        .map(|(mut k, v)| {
+            k.iter_mut().for_each(erase_ty);
+            (k, v)
+        })
+        .collect();
+}

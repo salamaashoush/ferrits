@@ -1,0 +1,1913 @@
+//! Declarations, collected dependency-first so that by the time a file's
+//! imports are bound the file they name has had its own collected. Imports,
+//! enums, types, classes, functions and exports, in that order.
+
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use super::*;
+
+impl<'a> Infer<'a> {
+    /// What a specifier in the file being walked names. The loader already
+    /// resolved and reported it, so a miss here is a specifier that failed to
+    /// resolve and has an error against it already.
+    fn dep_of(&self, spec: &str) -> Option<Dep> {
+        self.graph.unit(self.file).dep(spec)
+    }
+
+    /// Binds every name an `import` brings into this file. A name that comes
+    /// from another source file is bound to the exporting file's declaration,
+    /// so the two are one thing rather than two that have to agree.
+    pub(super) fn collect_imports(&mut self, body: &'a [Statement<'a>]) {
+        for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
+            if let Statement::VariableDeclaration(v) = stmt {
+                for d in &v.declarations {
+                    let Some(init) = &d.init else { continue };
+                    let Some(spec) = crate::loader::module_specifier(init) else { continue };
+                    let Some(dep) = self.dep_of(spec) else { continue };
+                    self.bind_module_pattern(&d.id, dep);
+                }
+                continue;
+            }
+            let Statement::ImportDeclaration(d) = stmt else { continue };
+            let spec = d.source.value.as_str();
+            let Some(dep) = self.dep_of(spec) else { continue };
+            let Some(specs) = &d.specifiers else { continue };
+            for sp in specs {
+                match sp {
+                    ImportDeclarationSpecifier::ImportSpecifier(is) => {
+                        let name = export_name(&is.imported);
+                        let local = is.local.name.as_str().to_string();
+                        self.bind_import(dep, &name, &local, &is.local, is.span);
+                    }
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(ds) => {
+                        let local = ds.local.name.as_str().to_string();
+                        match dep {
+                            // A node builtin has no default export; `import fs
+                            // from "node:fs"` is what CommonJS interop means
+                            // and it names the module itself.
+                            Dep::Builtin(_) => {
+                                if let Some(sym) = self.binding_sym(&ds.local) {
+                                    self.a.namespaces.insert(sym, dep);
+                                }
+                            }
+                            Dep::File(_) => {
+                                self.bind_import(dep, "default", &local, &ds.local, ds.span)
+                            }
+                        }
+                    }
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
+                        if let Some(sym) = self.binding_sym(&ns.local) {
+                            self.a.namespaces.insert(sym, dep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `const m = require("./m")` names the module; `const { a } = require(...)`
+    /// names what it exports. Either way the binding is resolved here rather
+    /// than being a value at run time.
+    fn bind_module_pattern(&mut self, pat: &'a BindingPattern<'a>, dep: Dep) {
+        match pat {
+            BindingPattern::BindingIdentifier(id) => {
+                if let Some(sym) = self.binding_sym(id) {
+                    self.a.namespaces.insert(sym, dep);
+                }
+            }
+            BindingPattern::ObjectPattern(o) => {
+                if o.rest.is_some() {
+                    self.err(o.span, "a rest element cannot name part of a module");
+                }
+                for p in &o.properties {
+                    let Some(name) = prop_name(&p.key) else {
+                        self.err(p.span, "a computed key cannot name an export");
+                        continue;
+                    };
+                    let BindingPattern::BindingIdentifier(local) = &p.value else {
+                        self.err(p.span, "only a plain name can bind an export here");
+                        continue;
+                    };
+                    let l = local.name.as_str().to_string();
+                    self.bind_import(dep, &name, &l, local, p.span);
+                }
+            }
+            other => self.err(other.span(), "this form cannot name a module"),
+        }
+    }
+
+    /// Binds one imported name into the importing file's scopes.
+    fn bind_import(
+        &mut self,
+        dep: Dep,
+        name: &str,
+        local: &str,
+        binding: &BindingIdentifier<'a>,
+        span: Span,
+    ) {
+        let from = match dep {
+            Dep::Builtin(module) => {
+                // A class is neither a member that is called nor one that is
+                // read: `import { Console } from "node:console"` binds a
+                // constructor, and the table names it by its prototype
+                // surface rather than by an entry on the module.
+                let is_class = crate::api::has_surface(&format!("{name}.prototype"));
+                if !is_class
+                    && crate::api::callable(module, name).is_none()
+                    && crate::api::property(module, name).is_none()
+                {
+                    self.err(span, format!("`{module}.{name}` is not supported"));
+                }
+                if is_class {
+                    return;
+                }
+                if let Some(sym) = self.binding_sym(binding) {
+                    self.a.imports.insert(sym, (module.to_string(), name.to_string()));
+                }
+                return;
+            }
+            Dep::File(f) => f,
+        };
+        let Some(e) = self.exports[from as usize].get(name).cloned() else {
+            let what = self.graph.unit(from).display();
+            self.err(span, format!("`{name}` is not exported by {what}"));
+            return;
+        };
+        // A declaration file asserts that something exists; it does not carry
+        // the code. Trusting it for layout is how this segfaults on someone
+        // else's package, so a value that crosses that boundary is an error
+        // naming it rather than a call into nothing.
+        if e.is_value() && self.graph.unit(from).declaration {
+            let what = self.graph.unit(from).display();
+            self.err(
+                span,
+                format!("`{name}` is declared in {what} but its implementation is not compiled"),
+            );
+            return;
+        }
+        let file = self.file as usize;
+        if let Some(k) = &e.func {
+            self.a.fn_scope[file].insert(local.to_string(), k.clone());
+        }
+        if let Some(k) = &e.class {
+            self.a.class_scope[file].insert(local.to_string(), k.clone());
+        }
+        if let Some(i) = e.shape {
+            self.shape_by_name[file].insert(local.to_string(), i);
+        }
+        if let Some(t) = e.alias {
+            self.aliases[file].insert(local.to_string(), t);
+        }
+        if let Some(k) = &e.enumeration {
+            self.a.enum_scope[file].insert(local.to_string(), k.clone());
+        }
+        if let Some(m) = e.module {
+            if let Some(sym) = self.binding_sym(binding) {
+                self.a.namespaces.insert(sym, m);
+            }
+        }
+        if let Some(v) = e.var {
+            if let Some(sym) = self.binding_sym(binding) {
+                self.a.alias.insert(sym, v);
+            }
+        }
+    }
+
+    /// Records what this file exports, for the files that import it. Runs
+    /// after its own declarations are collected, and after the files it
+    /// re-exports from, which dependency-first order guarantees.
+    pub(super) fn collect_exports(&mut self, body: &'a [Statement<'a>]) {
+        let file = self.file as usize;
+        for stmt in body {
+            match stmt {
+                Statement::ExportDeclaration(d) => {
+                    for name in declared_names(&d.declaration) {
+                        let e = self.local_export(&name);
+                        self.record_export(&name, e, d.span, None);
+                    }
+                }
+                Statement::ExportNamedDeclaration(d) => {
+                    for sp in &d.specifiers {
+                        let local = export_name(&sp.local);
+                        let exported = export_name(&sp.exported);
+                        let e = self.local_export(&local);
+                        self.record_export(&exported, e, sp.span, None);
+                    }
+                }
+                // `export { a } from "./m"` never binds `a` here.
+                Statement::ExportFromDeclaration(d) => {
+                    let from = match self.dep_of(d.source.value.as_str()) {
+                        Some(Dep::File(f)) => f,
+                        Some(Dep::Builtin(_)) => {
+                            self.err(d.span, "re-exporting a node builtin is not supported");
+                            continue;
+                        }
+                        None => continue,
+                    };
+                    for sp in &d.specifiers {
+                        let local = export_name(&sp.local);
+                        let exported = export_name(&sp.exported);
+                        let e =
+                            self.exports[from as usize].get(&local).cloned().unwrap_or_default();
+                        self.record_export(&exported, e, sp.span, Some(from));
+                    }
+                }
+                Statement::ExportAllDeclaration(d) => {
+                    let Some(Dep::File(f)) = self.dep_of(d.source.value.as_str()) else {
+                        self.err(d.span, "`export *` from a node builtin is not supported");
+                        continue;
+                    };
+                    match &d.exported {
+                        Some(n) => {
+                            let name = export_name(n);
+                            let e = Export { module: Some(Dep::File(f)), ..Default::default() };
+                            self.record_export(&name, e, d.span, None);
+                        }
+                        None => {
+                            let all = self.exports[f as usize].clone();
+                            for (k, v) in all {
+                                // `export *` deliberately does not re-export a
+                                // default, which is what the specification says.
+                                if k != "default" {
+                                    self.exports[file].entry(k).or_insert(v);
+                                }
+                            }
+                        }
+                    }
+                }
+                Statement::ExportDefaultDeclaration(d) => {
+                    let name = match &d.declaration {
+                        ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                            f.id.as_ref().map(|i| i.name.as_str().to_string())
+                        }
+                        ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                            c.id.as_ref().map(|i| i.name.as_str().to_string())
+                        }
+                        ExportDefaultDeclarationKind::Identifier(i) => {
+                            Some(i.name.as_str().to_string())
+                        }
+                        _ => None,
+                    };
+                    let Some(name) = name else {
+                        self.err(
+                            d.span,
+                            "`export default` needs a name here: declare it and export the name",
+                        );
+                        continue;
+                    };
+                    let e = self.local_export(&name);
+                    self.record_export("default", e, d.span, None);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn record_export(&mut self, name: &str, e: Export<'a>, span: Span, from: Option<FileId>) {
+        if e.is_empty() {
+            match from {
+                Some(f) => {
+                    let what = self.graph.unit(f).display();
+                    self.err(span, format!("`{name}` is not exported by {what}"));
+                }
+                None => self.err(span, format!("`{name}` is not declared in this file")),
+            }
+            return;
+        }
+        self.exports[self.file as usize].insert(name.to_string(), e);
+    }
+
+    /// True when a declarator is `const m = require(...)` or
+    /// `const m = await import(...)`, which binds a module rather than a value.
+    pub fn module_binding(&self, d: &VariableDeclarator<'_>) -> bool {
+        d.init
+            .as_ref()
+            .and_then(crate::loader::module_specifier)
+            .is_some_and(|s| self.dep_of(s).is_some())
+    }
+
+    /// What a name in this file names, gathered from every scope it could be
+    /// in. A class is both a value and a type, so this is not a first match.
+    fn local_export(&mut self, name: &str) -> Export<'a> {
+        let file = self.file as usize;
+        let mut e = Export {
+            func: self.a.fn_scope[file].get(name).cloned(),
+            class: self.a.class_scope[file].get(name).cloned(),
+            shape: self.shape_by_name[file].get(name).copied(),
+            alias: self.aliases[file].get(name).copied(),
+            enumeration: self.a.enum_scope[file].get(name).cloned(),
+            var: None,
+            module: None,
+        };
+        if let Some(sym) = self.top_binding(name) {
+            e.var = Some(sym);
+            // A binding another file reads has to be a module global; nothing
+            // else gives that file a way to reach it.
+            self.a.captured.insert(sym);
+            self.a.is_global.insert(sym);
+        }
+        e
+    }
+
+    /// The top-level binding a name has in the file being walked.
+    fn top_binding(&self, name: &str) -> Option<SymbolId> {
+        let unit = self.graph.unit(self.file);
+        for stmt in crate::loader::top_level(&unit.program.body) {
+            let Some(Statement::VariableDeclaration(d)) = stmt.as_stmt() else { continue };
+            for decl in &d.declarations {
+                if let BindingPattern::BindingIdentifier(id) = &decl.id {
+                    if id.name == name {
+                        return self.binding_sym(id);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The class a `new` names, whether written directly or reached through a
+    /// namespace import, which resolves at compile time to the same class.
+    pub(super) fn new_target(&mut self, callee: &'a Expression<'a>, span: Span) -> Option<String> {
+        match callee {
+            Expression::Identifier(id) => {
+                let local = id.name.as_str();
+                Some(self.class_key(local).cloned().unwrap_or_else(|| local.to_string()))
+            }
+            Expression::StaticMemberExpression(m) => {
+                let dep = self.module_of(&m.object)?;
+                let prop = m.property.name.as_str().to_string();
+                let Dep::File(f) = dep else {
+                    self.err(span, format!("`{prop}` is not a class"));
+                    return None;
+                };
+                let e = self.exported(f, &prop, span)?;
+                match e.class {
+                    Some(k) => Some(k),
+                    None => {
+                        self.err(span, format!("`{prop}` is not a class"));
+                        None
+                    }
+                }
+            }
+            _ => {
+                self.err(span, "`new` needs a class name");
+                None
+            }
+        }
+    }
+
+    /// The type of `ns.prop` where `ns` names a whole module. A node builtin
+    /// answers from its table; a source file answers from its export list, so
+    /// reaching through a namespace costs no more than importing by name.
+    pub(super) fn module_member_ty(&mut self, dep: Dep, prop: &str, span: Span) -> Ty {
+        match dep {
+            Dep::Builtin(m) => match crate::api::property(m, prop) {
+                Some(t) => t,
+                None => {
+                    self.err(span, format!("`{m}.{prop}` is not supported"));
+                    Ty::Num
+                }
+            },
+            Dep::File(f) => {
+                let Some(e) = self.exported(f, prop, span) else { return Ty::Num };
+                if let Some(v) = e.var {
+                    return self.a.var_ty.get(&v).cloned().unwrap_or(Ty::Num);
+                }
+                if let Some(k) = &e.func {
+                    let sig = self.a.fns[k].clone();
+                    return Ty::Fn(Box::new(crate::ty::FnTy {
+                        params: sig.params,
+                        ret: sig.ret,
+                    }));
+                }
+                self.err(span, format!("`{prop}` has to be imported by name to be used here"));
+                Ty::Num
+            }
+        }
+    }
+
+    pub(super) fn tc_module_call(
+        &mut self,
+        dep: Dep,
+        prop: &str,
+        c: &'a CallExpression<'a>,
+        span: Span,
+    ) -> Ty {
+        let (params, ret, min, variadic) = match dep {
+            Dep::Builtin(m) => match crate::api::callable(m, prop) {
+                Some(sg) => (sg.params, sg.ret, sg.min, sg.variadic),
+                None => {
+                    self.err(span, format!("`{m}.{prop}` is not supported"));
+                    return Ty::Num;
+                }
+            },
+            Dep::File(f) => {
+                let Some(e) = self.exported(f, prop, span) else { return Ty::Num };
+                let Some(k) = &e.func else {
+                    self.err(span, format!("`{prop}` is not a function"));
+                    return Ty::Num;
+                };
+                let sig = self.a.fns[k].clone();
+                let ret = if sig.is_async { Ty::Promise(Box::new(sig.ret)) } else { sig.ret };
+                (sig.params, ret, sig.min_args, false)
+            }
+        };
+        let n = c.arguments.len();
+        if n < min || (!variadic && n > params.len()) {
+            self.err(c.span, format!("`{prop}` takes {min}..{} argument(s)", params.len()));
+        }
+        for (i, arg) in c.arguments.iter().enumerate() {
+            let Some(e) = arg.as_expression() else { continue };
+            match params.get(i) {
+                Some(want) => {
+                    let got = self.tc_expr(e, Some(want));
+                    self.check_assign(e.span(), &got, want);
+                }
+                // Past the declared parameters, which is where a variadic
+                // member's arguments live. They still have to be typed:
+                // `build.rs` reads the type of each to decide how to write it,
+                // and one nobody typed is a literal with no layout.
+                None => {
+                    self.tc_expr(e, None);
+                }
+            }
+        }
+        ret
+    }
+
+    fn exported(&mut self, f: FileId, name: &str, span: Span) -> Option<Export<'a>> {
+        match self.exports[f as usize].get(name).cloned() {
+            Some(e) => Some(e),
+            None => {
+                let what = self.graph.unit(f).display();
+                self.err(span, format!("`{name}` is not exported by {what}"));
+                None
+            }
+        }
+    }
+
+    /// The module a member expression is reaching into, if any: either an
+    /// imported namespace or the ambient `process` global.
+    pub fn module_of(&self, e: &Expression<'_>) -> Option<Dep> {
+        let Expression::Identifier(id) = e else { return None };
+        match self.sym_of(id) {
+            Some(s) => self.a.namespaces.get(&s).copied(),
+            None => match id.name.as_str() {
+                "process" => Some(Dep::Builtin("process")),
+                _ => None,
+            },
+        }
+    }
+
+    /// Registers every `interface` and `type` name before any body is
+    /// resolved, so a type may refer to itself or to one declared later.
+    pub(super) fn declare_types(&mut self, body: &'a [Statement<'a>]) {
+        let file = self.file as usize;
+        for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
+            match stmt {
+                Statement::TSInterfaceDeclaration(d) => {
+                    let name = d.id.name.as_str().to_string();
+                    let idx = self.a.shapes.len() as u32;
+                    self.a.shapes.push(Shape { name: Some(name.clone()), ..Default::default() });
+                    self.shape_by_name[file].insert(name, idx);
+                }
+                Statement::TSTypeAliasDeclaration(d) => {
+                    self.aliases[file]
+                        .insert(d.id.name.as_str().to_string(), (self.file, &d.type_annotation));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn define_types(&mut self, body: &'a [Statement<'a>]) {
+        let file = self.file as usize;
+        for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
+            let Statement::TSInterfaceDeclaration(d) = stmt else { continue };
+            if !d.extends.is_empty() {
+                self.err(d.span, "interface `extends` is not supported");
+            }
+            let idx = self.shape_by_name[file][d.id.name.as_str()];
+            let mut fields = self.signature_fields(&d.body.body);
+            let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
+            fields.sort_by(layout_cmp);
+            let sh = &mut self.a.shapes[idx as usize];
+            sh.fields = fields;
+            sh.keys = keys;
+        }
+    }
+
+    fn signature_fields(&mut self, members: &'a [TSSignature<'a>]) -> Vec<Field> {
+        let mut fields: Vec<Field> = Vec::new();
+        for m in members {
+            match m {
+                TSSignature::TSPropertySignature(p) => {
+                    let Some(name) = prop_name(&p.key) else {
+                        self.err(p.span, "computed property names are not supported");
+                        continue;
+                    };
+                    let Some(ann) = &p.type_annotation else {
+                        self.err(p.span, "property needs a type annotation");
+                        continue;
+                    };
+                    let mut ty = self.resolve(&ann.type_annotation);
+                    if p.optional {
+                        ty = ty.opt_with(Nullish::UNDEF);
+                    }
+                    fields.push(Field { name, ty, repr: Repr::Int });
+                }
+                TSSignature::TSMethodSignature(m2) => {
+                    let Some(name) = prop_name(&m2.key) else { continue };
+                    let params = self.param_types(&m2.params);
+                    let ret = match &m2.return_type {
+                        Some(a) => self.resolve(&a.type_annotation),
+                        None => Ty::Void,
+                    };
+                    fields.push(Field {
+                        name,
+                        ty: Ty::Fn(Box::new(crate::ty::FnTy { params, ret })),
+                        repr: Repr::Int,
+                    });
+                }
+                other => self.err(other.span(), "this member is outside the supported subset"),
+            }
+        }
+        fields
+    }
+
+    /// Interns an anonymous object layout, so `{x, y}` and `{y, x}` written in
+    /// two places are one type with one field order.
+    ///
+    /// The fields arrive in the order they were written, which is the order
+    /// `Object.keys` has to answer in, and are laid out sorted, which is what
+    /// makes a field offset well defined for both spellings.
+    /// `{ status: "fulfilled"; value: T } | { status: "rejected"; reason: Error }`,
+    /// which is what `Promise.allSettled` answers with. An ordinary
+    /// discriminated union, built here rather than written by the program.
+    pub(super) fn settled_union(&mut self, value: Ty) -> Ty {
+        let ok = self.intern_shape(vec![
+            Field {
+                name: "status".into(),
+                ty: Ty::StrLit("fulfilled".into()),
+                repr: Repr::F64,
+            },
+            Field { name: "value".into(), ty: value, repr: Repr::F64 },
+        ]);
+        let bad = self.intern_shape(vec![
+            Field {
+                name: "status".into(),
+                ty: Ty::StrLit("rejected".into()),
+                repr: Repr::F64,
+            },
+            Field { name: "reason".into(), ty: Ty::Class("Error".into()), repr: Repr::F64 },
+        ]);
+        self.union_of("status", vec![("fulfilled".into(), ok), ("rejected".into(), bad)])
+            .expect("two members make a union")
+    }
+
+    /// Build a discriminated union from its object members, or say what stopped
+    /// it. The discriminant is a field every member has whose type is a string
+    /// literal, and whose literal is different in each: that is exactly the
+    /// condition under which `x.tag === "..."` decides which member `x` is.
+    fn build_union(&mut self, span: Span, members: &[(Span, Ty)]) -> Ty {
+        let idx: Vec<u32> = members
+            .iter()
+            .map(|(_, t)| match t {
+                Ty::Shape(i) => *i,
+                _ => unreachable!("build_union takes object members only"),
+            })
+            .collect();
+
+        // A field is a candidate when every member has it with a literal type.
+        // `tsc` allows a member to hold a union of literals here; this wants
+        // one literal per member, because the tag has to be a single value.
+        let first = &self.a.shapes[idx[0] as usize];
+        let mut candidates: Vec<String> = first
+            .fields
+            .iter()
+            .filter(|f| matches!(f.ty, Ty::StrLit(_)))
+            .map(|f| f.name.clone())
+            .collect();
+        candidates.retain(|name| {
+            idx.iter().all(|i| {
+                matches!(
+                    self.a.shapes[*i as usize].field(name).map(|(_, f)| &f.ty),
+                    Some(Ty::StrLit(_))
+                )
+            })
+        });
+        // And the literals it holds must all differ, or the tag does not tell
+        // the members apart.
+        candidates.retain(|name| {
+            let mut seen: Vec<&str> = Vec::new();
+            for i in &idx {
+                let Some((_, f)) = self.a.shapes[*i as usize].field(name) else {
+                    return false;
+                };
+                let Ty::StrLit(v) = &f.ty else { return false };
+                if seen.contains(&v.as_str()) {
+                    return false;
+                }
+                seen.push(v);
+            }
+            true
+        });
+
+        let Some(tag) = candidates.first().cloned() else {
+            self.err(
+                span,
+                r#"a union of object types needs a discriminant: one field every member declares with a different string literal type, as in `{ status: "fulfilled" } | { status: "rejected" }`"#,
+            );
+            return Ty::Num;
+        };
+        if candidates.len() > 1 {
+            self.err(
+                span,
+                format!(
+                    "this union has more than one field that could be its discriminant \
+                     ({}); which one tags it is then ambiguous",
+                    candidates.join(", ")
+                ),
+            );
+            return Ty::Num;
+        }
+
+        let mut list: Vec<(String, u32)> = Vec::new();
+        for i in &idx {
+            let Some((_, f)) = self.a.shapes[*i as usize].field(&tag) else { continue };
+            let Ty::StrLit(v) = &f.ty else { continue };
+            list.push((v.clone(), *i));
+        }
+        // Two spellings of the same union are one type, so the members are put
+        // in a canonical order and an existing entry is reused.
+        list.sort();
+        if let Some(u) = self.a.unions.iter().position(|u| u.tag == tag && u.members == list) {
+            return Ty::Union(u as u32);
+        }
+        self.a.unions.push(UnionInfo { tag, members: list });
+        Ty::Union(self.a.unions.len() as u32 - 1)
+    }
+
+    pub(super) fn intern_shape(&mut self, mut fields: Vec<Field>) -> u32 {
+        let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
+        fields.sort_by(layout_cmp);
+        let key: Vec<(String, Ty)> =
+            fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
+        if let Some(i) = self.shape_intern.get(&key) {
+            let sh = &mut self.a.shapes[*i as usize];
+            match merge_keys(&sh.keys, &keys) {
+                Some(merged) => sh.keys = merged,
+                None => sh.key_conflict = true,
+            }
+            return *i;
+        }
+        let idx = self.a.shapes.len() as u32;
+        self.a.shapes.push(Shape { name: None, fields, size: 0, keys, key_conflict: false });
+        self.shape_intern.insert(key, idx);
+        idx
+    }
+
+    /// Records that a literal spelled this layout's keys in a given order, so
+    /// that a second spelling is caught rather than answered wrongly.
+    pub(super) fn note_key_order(&mut self, shape: u32, names: Vec<String>) {
+        let keys = js_key_order(names);
+        let sh = &mut self.a.shapes[shape as usize];
+        if sh.keys.is_empty() {
+            sh.keys = keys;
+            return;
+        }
+        match merge_keys(&sh.keys, &keys) {
+            Some(merged) => sh.keys = merged,
+            None => sh.key_conflict = true,
+        }
+    }
+
+    /// Walks every type the program mentions and gives each tuple a layout.
+    pub(super) fn intern_all_tuples(&mut self) {
+        let mut seen: Vec<Ty> = Vec::new();
+        let collect = |t: &Ty, out: &mut Vec<Ty>| {
+            fn walk(t: &Ty, out: &mut Vec<Ty>) {
+                match t {
+                    Ty::Tuple(es) => {
+                        for e in es {
+                            walk(e, out);
+                        }
+                        out.push(t.clone());
+                    }
+                    Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) | Ty::Promise(e) | Ty::Opt(e, _) => {
+                        walk(e, out)
+                    }
+                    // The pair a `Map` walks as, which is a layout nothing
+                    // else registers: `entries()` mentions the tuple in its
+                    // own type and `for (const [k, v] of m)` does not, so
+                    // without this the second was a layout the builder could
+                    // not find.
+                    Ty::Map(k, v) => {
+                        walk(k, out);
+                        walk(v, out);
+                        out.push(Ty::Tuple(vec![(**k).clone(), (**v).clone()]));
+                    }
+                    // The same for a query, whose pairs are always strings.
+                    Ty::SearchParams => out.push(Ty::Tuple(vec![Ty::Str, Ty::Str])),
+                    Ty::Fn(f) => {
+                        for p in &f.params {
+                            walk(p, out);
+                        }
+                        walk(&f.ret, out);
+                    }
+                    _ => {}
+                }
+            }
+            walk(t, out);
+        };
+        // In key order rather than in the map's. A layout's number is what the
+        // emitter writes as `%T.n`, so walking a hash map here made the same
+        // source compile to differently numbered types from one run to the
+        // next. Node and symbol ids follow the source, so this numbers them in
+        // the order a reader would.
+        let mut nodes: Vec<_> = self.a.ty.keys().copied().collect();
+        nodes.sort_unstable();
+        for n in nodes {
+            collect(&self.a.ty[&n].clone(), &mut seen);
+        }
+        let mut syms: Vec<_> = self.a.var_ty.keys().copied().collect();
+        syms.sort_unstable();
+        for s in syms {
+            collect(&self.a.var_ty[&s].clone(), &mut seen);
+        }
+        let mut names: Vec<_> = self.a.fns.keys().cloned().collect();
+        names.sort_unstable();
+        for n in names {
+            let f = self.a.fns[&n].clone();
+            for p in &f.params {
+                collect(p, &mut seen);
+            }
+            collect(&f.ret, &mut seen);
+        }
+        let shape_fields: Vec<Ty> = self
+            .a
+            .shapes
+            .iter()
+            .flat_map(|s| s.fields.iter().map(|f| f.ty.clone()))
+            .collect();
+        for t in &shape_fields {
+            collect(t, &mut seen);
+        }
+        for t in seen {
+            if let Ty::Tuple(es) = &t {
+                if !self.a.tuple_shape.contains_key(es) {
+                    let idx = self.tuple_shape(es);
+                    self.a.tuple_shape.insert(es.clone(), idx);
+                }
+            }
+        }
+    }
+
+    /// A tuple reuses the structural-layout machinery with positional names,
+    /// so field offsets, sizes and `getelementptr` all work unchanged.
+    pub fn tuple_shape(&mut self, elems: &[Ty]) -> u32 {
+        let fields: Vec<Field> = elems
+            .iter()
+            .enumerate()
+            .map(|(i, t)| Field { name: i.to_string(), ty: t.clone(), repr: Repr::F64 })
+            .collect();
+        self.intern_shape(fields)
+    }
+
+    pub(super) fn resolve(&mut self, t: &'a TSType<'a>) -> Ty {
+        match t {
+            TSType::TSNumberKeyword(_) => Ty::Num,
+            TSType::TSBooleanKeyword(_) => Ty::Bool,
+            TSType::TSStringKeyword(_) => Ty::Str,
+            TSType::TSVoidKeyword(_) => Ty::Void,
+            TSType::TSNeverKeyword(_) => Ty::Never,
+            TSType::TSNullKeyword(_) => Ty::Null,
+            TSType::TSUndefinedKeyword(_) => Ty::Undef,
+            TSType::TSArrayType(a) => {
+                let e = self.resolve(&a.element_type);
+                Ty::Array(Box::new(e))
+            }
+            TSType::TSParenthesizedType(p) => self.resolve(&p.type_annotation),
+            TSType::TSTupleType(t) => {
+                let mut elems = Vec::new();
+                for m in &t.element_types {
+                    match m {
+                        TSTupleElement::TSOptionalType(o) => {
+                            let e = self.resolve(&o.type_annotation);
+                            elems.push(e.opt());
+                        }
+                        other => match other.as_ts_type() {
+                            Some(x) => {
+                                let e = self.resolve(x);
+                                elems.push(e);
+                            }
+                            None => self.err(t.span, "unsupported tuple element"),
+                        },
+                    }
+                }
+                Ty::Tuple(elems)
+            }
+            TSType::TSTypeLiteral(l) => {
+                let fields = self.signature_fields(&l.members);
+                Ty::Shape(self.intern_shape(fields))
+            }
+            TSType::TSFunctionType(f) => {
+                let params = self.param_types(&f.params);
+                let ret = self.resolve(&f.return_type.type_annotation);
+                Ty::Fn(Box::new(crate::ty::FnTy { params, ret }))
+            }
+            // `T | null` and `T | undefined`, and a union of string literal
+            // types. A union of anything else has no single machine layout.
+            TSType::TSUnionType(u) => {
+                let mut base: Option<Ty> = None;
+                let mut n = Nullish { null: false, undef: false };
+                // Collected separately because they combine into one type
+                // rather than picking a single base: `"a" | "b"` is a set.
+                let mut lits: Vec<String> = Vec::new();
+                // Object members, held with their spans so a rejection can
+                // point at the one that made the union undecidable.
+                let mut shapes: Vec<(Span, Ty)> = Vec::new();
+                for m in &u.types {
+                    let r = self.resolve(m);
+                    match r {
+                        Ty::Null => n.null = true,
+                        Ty::Undef => n.undef = true,
+                        Ty::StrLit(v) if base.is_none() => lits.push(v),
+                        Ty::StrSet(vs) if base.is_none() => lits.extend(vs),
+                        r if base.is_none() && lits.is_empty() => base = Some(r),
+                        r if base.as_ref() == Some(&r) => {}
+                        // Two object layouts. Collect the rest and decide
+                        // once they are all in: a discriminated union needs to
+                        // see every member before it can say which field tags
+                        // them apart.
+                        r @ Ty::Shape(_) if matches!(base, Some(Ty::Shape(_))) => {
+                            shapes.push((m.span(), r));
+                        }
+                        r => {
+                            // Name what made it a union this compiler cannot
+                            // lay out, rather than the union as a whole: the
+                            // member is what has to change.
+                            let had = match (&base, lits.first()) {
+                                (Some(b), _) => format!("`{b}`"),
+                                (None, Some(l)) => format!("`\"{l}\"`"),
+                                (None, None) => "the members before it".to_string(),
+                            };
+                            self.err(
+                                m.span(),
+                                format!(
+                                    "a union of `{r}` with {had} has no single \
+                                     representation; only `null`, `undefined`, \
+                                     unions of string literal types and \
+                                     discriminated unions of object types are \
+                                     supported"
+                                ),
+                            );
+                            return Ty::Num;
+                        }
+                    }
+                }
+                if !shapes.is_empty() {
+                    let mut all = vec![(u.types[0].span(), base.clone().unwrap())];
+                    all.extend(shapes);
+                    let ty = self.build_union(u.span, &all);
+                    return if n.null || n.undef { ty.opt_with(n) } else { ty };
+                }
+                if !lits.is_empty() {
+                    lits.sort();
+                    lits.dedup();
+                    let set = if lits.len() == 1 {
+                        Ty::StrLit(lits.remove(0))
+                    } else {
+                        Ty::StrSet(lits)
+                    };
+                    return if n.null || n.undef { set.opt_with(n) } else { set };
+                }
+                match base {
+                    Some(b) if n.null || n.undef => b.opt_with(n),
+                    Some(b) => b,
+                    None if n.null && !n.undef => Ty::Null,
+                    None if n.undef && !n.null => Ty::Undef,
+                    None => Ty::Undef,
+                }
+            }
+            TSType::TSTypeReference(r) => {
+                let TSTypeName::IdentifierReference(id) = &r.type_name else {
+                    self.err(r.span, "qualified type names are not supported");
+                    return Ty::Num;
+                };
+                let n = id.name.as_str().to_string();
+                let arg = |me: &mut Self, i: usize| -> Ty {
+                    match &r.type_arguments {
+                        Some(a) if a.params.len() > i => me.resolve(&a.params[i]),
+                        _ => {
+                            me.err(r.span, format!("`{n}` needs a type argument"));
+                            Ty::Num
+                        }
+                    }
+                };
+                // A typed array takes no type argument: its element width is
+                // the name.
+                if let Some(p) = crate::ty::Prim::from_name(&n) {
+                    return Ty::TypedArray(p);
+                }
+                match n.as_str() {
+                    "Array" | "ReadonlyArray" => return Ty::Array(Box::new(arg(self, 0))),
+                    // What a template tag is handed. `raw` is not carried, so
+                    // reaching for it is an error rather than a wrong answer.
+                    "TemplateStringsArray" => return Ty::Array(Box::new(Ty::Str)),
+                    "Promise" => return Ty::Promise(Box::new(arg(self, 0))),
+                    // `Generator<T, TReturn, TNext>`: only the yielded type is
+                    // carried. A `return` with a value and a `next(v)` that
+                    // sends one are both compile errors, so the other two
+                    // parameters would describe nothing.
+                    "Generator" | "IterableIterator" | "Iterable" | "Iterator" => {
+                        return Ty::Gen(Box::new(arg(self, 0)))
+                    }
+                    "AsyncGenerator" | "AsyncIterableIterator" | "AsyncIterable"
+                    | "AsyncIterator" => return Ty::AsyncGen(Box::new(arg(self, 0))),
+                    "AbortController" => return Ty::Controller,
+                    "AbortSignal" => return Ty::Signal,
+                    // Both come out of `fs/promises` rather than a
+                    // constructor, so naming one in an annotation is all a
+                    // program can do with the name.
+                    "Stats" | "BigIntStats" => return Ty::Stats,
+                    "Date" => return Ty::Date,
+                    "WriteStream" | "ReadStream" => return Ty::Stdio,
+                    "Console" => return Ty::Console,
+                    "FileHandle" => return Ty::FileHandle,
+                    // Both come out of `net/promises`, so naming one in an
+                    // annotation is all a program can do with the name.
+                    "Socket" => return Ty::Socket,
+                    "Listener" => return Ty::Listener,
+                    "Server" => return Ty::Server,
+                    "Request" => return Ty::Request,
+                    "Response" => return Ty::Response,
+                    "ReadableStream" => return Ty::ReadableStream(Box::new(arg(self, 0))),
+                    "ReadableStreamDefaultReader" => {
+                        return Ty::StreamReader(Box::new(arg(self, 0)))
+                    }
+                    "ReadableStreamDefaultController" => {
+                        return Ty::StreamController(Box::new(arg(self, 0)))
+                    }
+                    "WritableStream" => return Ty::WritableStream(Box::new(arg(self, 0))),
+                    "WritableStreamDefaultWriter" => {
+                        return Ty::StreamWriter(Box::new(arg(self, 0)))
+                    }
+                    "WritableStreamDefaultController" => return Ty::WritableController,
+                    "TransformStream" => {
+                        let i = arg(self, 0);
+                        let o = arg(self, 1);
+                        return Ty::TransformStream(Box::new(i), Box::new(o));
+                    }
+                    "TransformStreamDefaultController" => {
+                        return Ty::TransformController(Box::new(arg(self, 0)))
+                    }
+                    "TextDecoderStream" => return Ty::TextDecoderStream,
+                    "TextEncoderStream" => return Ty::TextEncoderStream,
+                    "URL" => return Ty::Url,
+                    "URLSearchParams" => return Ty::SearchParams,
+                    "Headers" => return Ty::Headers,
+                    "TextDecoder" => return Ty::TextDecoder,
+                    "TextEncoder" => return Ty::TextEncoder,
+                    "TaskGroup" => return Ty::Group(Box::new(arg(self, 0))),
+                    "Set" | "ReadonlySet" => return Ty::Set(Box::new(arg(self, 0))),
+                    "Map" | "ReadonlyMap" => {
+                        let k = arg(self, 0);
+                        let v = arg(self, 1);
+                        return Ty::Map(Box::new(k), Box::new(v));
+                    }
+                    "Record" => {
+                        let k = arg(self, 0);
+                        let v = arg(self, 1);
+                        if k != Ty::Str {
+                            self.err(r.span, "`Record` keys must be `string` here");
+                        }
+                        return Ty::Map(Box::new(Ty::Str), Box::new(v));
+                    }
+                    _ => {}
+                }
+                let file = self.file as usize;
+                if let Some(k) = self.a.enum_scope[file].get(&n) {
+                    return self.a.enums[k].ty();
+                }
+                if let Some(i) = self.shape_by_name[file].get(&n) {
+                    return Ty::Shape(*i);
+                }
+                if let Some(k) = self.class_key(&n) {
+                    return Ty::Class(k.clone());
+                }
+                // An alias written in another file names types in that file's
+                // scope, so it is resolved there rather than here.
+                if let Some((from, body)) = self.aliases[file].get(&n).copied() {
+                    let save = self.file;
+                    self.file = from;
+                    let t = self.resolve(body);
+                    self.file = save;
+                    return t;
+                }
+                self.err(r.span, format!("unknown type `{n}`"));
+                Ty::Num
+            }
+            // `readonly` says who may write, not how it is laid out.
+            TSType::TSTypeOperatorType(o)
+                if o.operator == TSTypeOperatorOperator::Readonly =>
+            {
+                self.resolve(&o.type_annotation)
+            }
+            // `"fulfilled"` as a type. Only string literals: a numeric
+            // literal type would need the value to survive into a `number`,
+            // which has no spare bit pattern to distinguish it from any other
+            // double, and a boolean one buys nothing `true`/`false` does not.
+            TSType::TSLiteralType(l) => match &l.literal {
+                TSLiteral::StringLiteral(sl) => Ty::StrLit(sl.value.as_str().to_string()),
+                TSLiteral::BooleanLiteral(_) => Ty::Bool,
+                other => {
+                    self.err(
+                        other.span(),
+                        "only a string literal type is supported; a numeric \
+                         literal type has no representation distinct from `number`",
+                    );
+                    Ty::Num
+                }
+            },
+            TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_) => {
+                self.err(
+                    t.span(),
+                    "`any`/`unknown` have no static layout; this compiler needs a concrete type",
+                );
+                Ty::Num
+            }
+            other => {
+                self.err(other.span(), "this type is outside the supported subset");
+                Ty::Num
+            }
+        }
+    }
+
+    fn param_types(&mut self, params: &'a FormalParameters<'a>) -> Vec<Ty> {
+        let mut out: Vec<Ty> = params
+            .items
+            .iter()
+            .map(|p| {
+                let t = match &p.type_annotation {
+                    Some(a) => self.resolve(&a.type_annotation),
+                    None => match &p.initializer {
+                        // `function f(n = 1)` gives `n` the initialiser's type.
+                        Some(e) => self.tc_expr(e, None),
+                        None => {
+                            self.err(p.span, "parameter needs a type annotation");
+                            Ty::Num
+                        }
+                    },
+                };
+                // `x?: T` is `T | undefined`, as it is in TypeScript.
+                if p.optional { t.opt() } else { t }
+            })
+            .collect();
+        if let Some(rest) = &params.rest {
+            // A rest parameter is filled at the call site, so a default among
+            // the fixed ones would leave two variable-length things to agree
+            // about how many arguments arrived.
+            if out.len() != required_args(params) {
+                self.err(params.span, "a rest parameter cannot follow an optional one");
+            }
+            let t = match &rest.type_annotation {
+                Some(a) => self.resolve(&a.type_annotation),
+                None => {
+                    self.err(rest.span, "a rest parameter needs a type annotation");
+                    Ty::Array(Box::new(Ty::Num))
+                }
+            };
+            if !matches!(t, Ty::Array(_)) {
+                self.err(rest.span, format!("a rest parameter is an array, not `{t}`"));
+            }
+            out.push(t);
+        }
+        out
+    }
+
+    /// `Error` exists unless the program declares one, so `throw new
+    /// Error("...")` and `e.message` work without a prelude file.
+    pub(super) fn builtin_error(&mut self) {
+        let declared = self.graph.units.iter().any(|u| {
+            crate::loader::top_level(&u.program.body)
+                .iter()
+                .filter_map(|t| t.as_class())
+                .any(|(_, name)| name == "Error")
+        });
+        if declared {
+            return;
+        }
+        self.taken.insert("Error".into());
+        for s in &mut self.a.class_scope {
+            s.insert("Error".into(), "Error".into());
+        }
+        self.a.class_order.push("Error".into());
+        self.a.classes.insert(
+            "Error".into(),
+            ClassInfo {
+                name: "Error".into(),
+                base: None,
+                vslots: vec![],
+                polymorphic: false,
+                getters: HashMap::default(),
+                setters: HashMap::default(),
+                statics: vec![],
+                static_methods: HashMap::default(),
+                fields: vec![Field { name: "message".into(), ty: Ty::Str, repr: Repr::F64 }],
+                methods: HashMap::default(),
+                ctor: Some(vec![Ty::Str]),
+                has_ctor: true,
+                ctor_repr: vec![Repr::F64],
+                ctor_min: 1,
+                size: 8,
+            },
+        );
+        self.a.builtin_error = true;
+    }
+
+    /// `AggregateError`, which is what `Promise.any` rejects with when every
+    /// input rejected. An ordinary class extending `Error`, with the reasons in
+    /// an `errors` field.
+    ///
+    /// Synthesised only where the program can reach it. Declaring it makes
+    /// `Error` polymorphic, which puts a vtable pointer in front of every
+    /// `Error` in the program, and no program should pay that for a class it
+    /// never names. The test is textual because it has to run before anything
+    /// is collected: a false positive costs one class nothing else refers to.
+    pub(super) fn builtin_aggregate_error(&mut self) {
+        if !self.a.builtin_error || self.a.classes.contains_key("AggregateError") {
+            return;
+        }
+        let reaches = self.graph.units.iter().any(|u| {
+            u.source.contains("AggregateError") || u.source.contains(".any")
+        });
+        if !reaches {
+            return;
+        }
+        self.taken.insert("AggregateError".into());
+        for s in &mut self.a.class_scope {
+            s.insert("AggregateError".into(), "AggregateError".into());
+        }
+        self.a.class_order.push("AggregateError".into());
+        // Extending `Error` makes both ends polymorphic. The pass that does
+        // this walks the classes the program declares, and a synthesised one
+        // is not among them, so it says so here instead. Without it `Error`
+        // keeps `message` at offset zero while `AggregateError` has a vtable
+        // in front of it, and the two disagree about where the field is.
+        if let Some(b) = self.a.classes.get_mut("Error") {
+            b.polymorphic = true;
+        }
+        self.a.classes.insert(
+            "AggregateError".into(),
+            ClassInfo {
+                name: "AggregateError".into(),
+                base: Some("Error".into()),
+                vslots: vec![],
+                polymorphic: true,
+                getters: HashMap::default(),
+                setters: HashMap::default(),
+                statics: vec![],
+                static_methods: HashMap::default(),
+                // `message` is inherited from `Error` and prepended by the
+                // hierarchy pass, so only the new field is named here.
+                fields: vec![Field {
+                    name: "errors".into(),
+                    ty: Ty::Array(Box::new(Ty::Class("Error".into()))),
+                    repr: Repr::F64,
+                }],
+                methods: HashMap::default(),
+                ctor: None,
+                has_ctor: false,
+                ctor_repr: vec![],
+                ctor_min: 0,
+                size: 8,
+            },
+        );
+    }
+
+    /// `CancellationError`, which is what a task cancelled with no reason of
+    /// its own throws: a group cancelling its children, rather than an
+    /// `abort(reason)` that says what to throw.
+    ///
+    /// Synthesised on the same terms as `AggregateError`, and for the same
+    /// reason: extending `Error` makes it polymorphic, which puts a vtable
+    /// pointer in front of every `Error` in the program, and no program should
+    /// pay that for a class it cannot reach.
+    pub(super) fn builtin_cancellation_error(&mut self) {
+        if !self.a.builtin_error || self.a.classes.contains_key("CancellationError") {
+            return;
+        }
+        let reaches = self.graph.units.iter().any(|u| {
+            u.source.contains("CancellationError")
+                || u.source.contains("AbortController")
+                || u.source.contains("AbortSignal")
+                // A group cancels what it started when a child fails or the
+                // body gives up, and a child cancelled that way has no reason
+                // of its own, so this is what it throws.
+                || u.source.contains("taskGroup")
+        });
+        if !reaches {
+            return;
+        }
+        self.taken.insert("CancellationError".into());
+        for s in &mut self.a.class_scope {
+            s.insert("CancellationError".into(), "CancellationError".into());
+        }
+        self.a.class_order.push("CancellationError".into());
+        if let Some(b) = self.a.classes.get_mut("Error") {
+            b.polymorphic = true;
+        }
+        self.a.classes.insert(
+            "CancellationError".into(),
+            ClassInfo {
+                name: "CancellationError".into(),
+                base: Some("Error".into()),
+                vslots: vec![],
+                polymorphic: true,
+                getters: HashMap::default(),
+                setters: HashMap::default(),
+                statics: vec![],
+                static_methods: HashMap::default(),
+                // `message` is inherited and prepended by the hierarchy pass.
+                fields: vec![],
+                methods: HashMap::default(),
+                ctor: None,
+                has_ctor: false,
+                ctor_repr: vec![],
+                ctor_min: 0,
+                size: 8,
+            },
+        );
+    }
+
+    /// Every `enum`, with each member's value worked out. Nothing about an
+    /// enum survives to run time: a member read is a constant, and the reverse
+    /// lookup is a constant array.
+    pub(super) fn collect_enums(&mut self, body: &'a [Statement<'a>]) {
+        let file = self.file as usize;
+        for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
+            let Statement::TSEnumDeclaration(d) = stmt else { continue };
+            let local = d.id.name.as_str().to_string();
+            let key = self.unique(&local);
+            self.a.enum_scope[file].insert(local, key.clone());
+
+            let mut members: Vec<(String, EnumVal)> = Vec::new();
+            let mut next = 0f64;
+            for m in &d.body.members {
+                let name = match &m.id {
+                    TSEnumMemberName::Identifier(i) => i.name.as_str().to_string(),
+                    TSEnumMemberName::String(sl) | TSEnumMemberName::ComputedString(sl) => {
+                        sl.value.as_str().to_string()
+                    }
+                    TSEnumMemberName::ComputedTemplateString(t) => {
+                        self.err(m.span, "a computed enum member name is not supported");
+                        let _ = t;
+                        continue;
+                    }
+                };
+                let val = match &m.initializer {
+                    None => {
+                        let v = EnumVal::Num(next);
+                        next += 1.0;
+                        v
+                    }
+                    Some(e) => match enum_literal(e) {
+                        Some(EnumVal::Num(x)) => {
+                            next = x + 1.0;
+                            EnumVal::Num(x)
+                        }
+                        Some(other) => other,
+                        None => {
+                            self.err(
+                                m.span,
+                                "an enum member needs a literal value; a computed one is not known at compile time",
+                            );
+                            continue;
+                        }
+                    },
+                };
+                members.push((name, val));
+            }
+            let info = EnumInfo { members };
+            if !info.members.is_empty() && !info.numeric()
+                && info.members.iter().any(|(_, v)| matches!(v, EnumVal::Num(_))) {
+                    self.err(d.span, "an enum here is all numbers or all strings, not both");
+                }
+            self.a.enums.insert(key, info);
+        }
+    }
+
+    /// Registers every class name. Names come before members everywhere,
+    /// because an interface may hold a class and a class may hold an
+    /// interface, and neither has to be written first.
+    pub(super) fn declare_classes(&mut self, body: &'a [Statement<'a>]) {
+        let file = self.file as usize;
+        let classes: Vec<(&'a Class<'a>, &'a str)> =
+            crate::loader::top_level(body).iter().filter_map(|t| t.as_class()).collect();
+        for (class, local) in &classes {
+            if local.is_empty() {
+                self.err(class.span, "anonymous classes are not supported");
+                continue;
+            }
+            let local = (*local).to_string();
+            let name = self.unique(&local);
+            self.a.class_scope[file].insert(local, name.clone());
+            self.a.class_order.push(name.clone());
+            self.a.classes.insert(
+                name.clone(),
+                ClassInfo {
+                    name,
+                    base: None,
+                    vslots: vec![],
+                    polymorphic: false,
+                    getters: HashMap::default(),
+                    setters: HashMap::default(),
+                    statics: vec![],
+                    static_methods: HashMap::default(),
+                    fields: vec![],
+                    methods: HashMap::default(),
+                    ctor: None,
+                    has_ctor: false,
+                    ctor_repr: vec![],
+                    ctor_min: 0,
+                    size: 0,
+                },
+            );
+        }
+
+    }
+
+    pub(super) fn define_classes(&mut self, body: &'a [Statement<'a>]) {
+        let classes: Vec<(&'a Class<'a>, &'a str)> =
+            crate::loader::top_level(body).iter().filter_map(|t| t.as_class()).collect();
+        // Bases are recorded before members so a subclass may be declared
+        // before the class it extends.
+        for (class, local) in &classes {
+            let Some(h) = &class.heritage else { continue };
+            let Some(name) = self.class_key(local).cloned() else { continue };
+            let Expression::Identifier(sup) = &h.expression else {
+                self.err(class.span, "a base class must be named directly");
+                continue;
+            };
+            let Some(base) = self.class_key(sup.name.as_str()).cloned() else {
+                self.err(class.span, format!("unknown base class `{}`", sup.name));
+                continue;
+            };
+            if let Some(c) = self.a.classes.get_mut(&name) {
+                c.base = Some(base.clone());
+                c.polymorphic = true;
+            }
+            if let Some(b) = self.a.classes.get_mut(&base) {
+                b.polymorphic = true;
+            }
+        }
+        for (class, local) in &classes {
+            let Some(name) = self.class_key(local).cloned() else { continue };
+            let mut fields: Vec<Field> = Vec::new();
+            let mut methods = HashMap::default();
+            let mut getters = HashMap::default();
+            let mut setters = HashMap::default();
+            let mut ctor = None;
+            let mut ctor_repr = vec![];
+            let mut ctor_min = 0usize;
+            let mut statics: Vec<Field> = Vec::new();
+            let mut static_methods: HashMap<String, String> = HashMap::default();
+            for el in &class.body.body {
+                match el {
+                    ClassElement::PropertyDefinition(p) => {
+                        let Some(fname) = field_name(&p.key) else {
+                            self.err(p.span, "computed field names are not supported");
+                            continue;
+                        };
+                        let ty = match &p.type_annotation {
+                            Some(a) => self.resolve(&a.type_annotation),
+                            None => {
+                                self.err(p.span, "field needs a type annotation");
+                                Ty::Num
+                            }
+                        };
+                        if p.r#static {
+                            statics.push(Field { name: fname, ty, repr: Repr::Int });
+                        } else {
+                            fields.push(Field { name: fname, ty, repr: Repr::Int });
+                        }
+                    }
+                    ClassElement::MethodDefinition(m) if m.r#static => {
+                        let f = &m.value;
+                        if m.kind != MethodDefinitionKind::Method {
+                            self.err(m.span, "only static methods are supported, not static accessors");
+                            continue;
+                        }
+                        let Some(mname) = prop_name(&m.key) else {
+                            self.err(m.span, "computed method names are not supported");
+                            continue;
+                        };
+                        let params = self.param_types(&f.params);
+                        let ret = match &f.return_type {
+                            Some(a) => self.resolve(&a.type_annotation),
+                            None => Ty::Void,
+                        };
+                        let n = params.len();
+                        // A static and an instance method may share a name, so
+                        // the two cannot share a symbol. The signature lives in
+                        // `fns` like any other function's, which is what makes
+                        // the representation fixpoint reach it.
+                        let key = format!("{name}.static.{mname}");
+                        if f.generator {
+                            self.err(
+                                m.span,
+                                "a generator method is not supported yet: write it as a `function*` or an `async function*` and call that",
+                            );
+                        }
+                        static_methods.insert(mname.clone(), key.clone());
+                        let ret = unwrap_async(ret, f.r#async);
+                        self.a.fns.insert(
+                            key.clone(),
+                            FnSig {
+                                min_args: required_args(&f.params),
+                                rest: f.params.rest.is_some(),
+                                is_async: f.r#async,
+                                is_generator: false,
+                                yields: Ty::Void,
+                                ll_name: format!("@ts.{key}"),
+                                params,
+                                ret,
+                                param_repr: vec![Repr::Int; n],
+                                ret_repr: Repr::Int,
+                            },
+                        );
+                    }
+                    ClassElement::MethodDefinition(m) => {
+                        let f = &m.value;
+                        let params = self.param_types(&f.params);
+                        match m.kind {
+                            MethodDefinitionKind::Constructor => {
+                                if f.params.rest.is_some() {
+                                    self.err(
+                                        m.span,
+                                        "a constructor cannot take a rest parameter yet",
+                                    );
+                                }
+                                ctor_repr = vec![Repr::Int; params.len()];
+                                ctor_min = required_args(&f.params);
+                                ctor = Some(params);
+                            }
+                            MethodDefinitionKind::Method => {
+                                let Some(mname) = prop_name(&m.key) else {
+                                    self.err(m.span, "computed method names are not supported");
+                                    continue;
+                                };
+                                let ret = match &f.return_type {
+                                    Some(a) => self.resolve(&a.type_annotation),
+                                    None => Ty::Void,
+                                };
+                                // The body returns `T`; callers see
+                                // `Promise<T>`, exactly as for a function.
+                                let ret = unwrap_async(ret, f.r#async);
+                                if f.generator {
+                                    self.err(
+                                        m.span,
+                                        "a generator method is not supported yet: write it as a `function*` or an `async function*` and call that",
+                                    );
+                                }
+                                let n = params.len();
+                                methods.insert(
+                                    mname.clone(),
+                                    FnSig {
+                                        min_args: required_args(&f.params),
+                                        rest: f.params.rest.is_some(),
+                                        is_async: f.r#async,
+                                        is_generator: false,
+                                        yields: Ty::Void,
+                                        ll_name: format!("@ts.{name}.{mname}"),
+                                        params,
+                                        ret,
+                                        param_repr: vec![Repr::Int; n],
+                                        ret_repr: Repr::Int,
+                                    },
+                                );
+                            }
+                            MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
+                                let Some(pname) = prop_name(&m.key) else { continue };
+                                let is_get = m.kind == MethodDefinitionKind::Get;
+                                let ret = match &f.return_type {
+                                    Some(a) => self.resolve(&a.type_annotation),
+                                    None if is_get => {
+                                        self.err(m.span, "a getter needs a return type");
+                                        Ty::Num
+                                    }
+                                    None => Ty::Void,
+                                };
+                                let n = params.len();
+                                let sig = FnSig {
+                                    min_args: n,
+                                    rest: false,
+                                    is_async: false,
+                                    is_generator: false,
+                                    yields: Ty::Void,
+                                    ll_name: format!(
+                                        "@ts.{name}.{}{pname}",
+                                        if is_get { "get$" } else { "set$" }
+                                    ),
+                                    params,
+                                    ret,
+                                    param_repr: vec![Repr::F64; n],
+                                    ret_repr: Repr::F64,
+                                };
+                                if is_get {
+                                    getters.insert(pname, sig);
+                                } else {
+                                    setters.insert(pname, sig);
+                                }
+                            }
+                        }
+                    }
+                    _ => self.err(el.span(), "unsupported class element"),
+                }
+            }
+            let c = self.a.classes.get_mut(&name).unwrap();
+            c.statics = statics;
+            c.static_methods = static_methods;
+            c.fields = fields;
+            c.methods = methods;
+            c.getters = getters;
+            c.setters = setters;
+            c.has_ctor = ctor.is_some() || has_field_inits(class);
+            c.ctor = ctor;
+            c.ctor_repr = ctor_repr;
+            c.ctor_min = ctor_min;
+        }
+    }
+
+    /// Flattens each class against its base: fields are laid out base-first so
+    /// a `Derived*` is also a valid `Base*`, inherited members become visible,
+    /// and every method reachable on the class gets a dispatch slot. An
+    /// override keeps the slot its base assigned.
+    pub(super) fn resolve_hierarchy(&mut self) {
+        let order = self.a.class_order.clone();
+        let mut done: HashSet<String> = HashSet::default();
+        for name in &order {
+            self.flatten_class(name, &mut done, &mut Vec::new());
+        }
+    }
+
+    fn flatten_class(&mut self, name: &str, done: &mut HashSet<String>, chain: &mut Vec<String>) {
+        if done.contains(name) {
+            return;
+        }
+        if chain.iter().any(|c| c == name) {
+            let span = Span::default();
+            self.err(span, format!("`{name}` inherits from itself"));
+            done.insert(name.to_string());
+            return;
+        }
+        let Some(base) = self.a.classes.get(name).and_then(|c| c.base.clone()) else {
+            let vslots: Vec<String> = {
+                let c = &self.a.classes[name];
+                let mut m: Vec<String> = c.methods.keys().cloned().collect();
+                m.sort();
+                m
+            };
+            if let Some(c) = self.a.classes.get_mut(name) {
+                c.vslots = vslots;
+            }
+            done.insert(name.to_string());
+            return;
+        };
+        chain.push(name.to_string());
+        self.flatten_class(&base, done, chain);
+        chain.pop();
+
+        let b = self.a.classes[&base].clone();
+        let c = self.a.classes.get_mut(name).unwrap();
+        // Base fields come first so the prefix layouts agree.
+        let own = std::mem::take(&mut c.fields);
+        let mut fields = b.fields.clone();
+        for f in own {
+            if let Some(existing) = fields.iter_mut().find(|x| x.name == f.name) {
+                *existing = f;
+            } else {
+                fields.push(f);
+            }
+        }
+        c.fields = fields;
+        for (k, v) in &b.methods {
+            c.methods.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        for (k, v) in &b.getters {
+            c.getters.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        for (k, v) in &b.setters {
+            c.setters.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        // A base with a constructor gives one to a derived class that declares
+        // none, and a base with field initialisers alone gives it a body to
+        // call even though there are no parameters to inherit.
+        c.has_ctor = c.has_ctor || b.has_ctor;
+        if c.ctor.is_none() {
+            c.ctor = b.ctor.clone();
+            c.ctor_repr = b.ctor_repr.clone();
+            c.ctor_min = b.ctor_min;
+        }
+        let mut slots = b.vslots.clone();
+        let mut extra: Vec<String> = c
+            .methods
+            .keys()
+            .filter(|m| !slots.contains(m))
+            .cloned()
+            .collect();
+        extra.sort();
+        slots.append(&mut extra);
+        c.vslots = slots;
+        c.polymorphic = true;
+        done.insert(name.to_string());
+    }
+
+    /// Whether `sub` is `base` or inherits from it.
+    pub fn derives_from(a: &Analysis, sub: &str, base: &str) -> bool {
+        let mut cur = Some(sub.to_string());
+        while let Some(n) = cur {
+            if n == base {
+                return true;
+            }
+            cur = a.classes.get(&n).and_then(|c| c.base.clone());
+        }
+        false
+    }
+
+    /// Struct size depends on field representations, so it is recomputed after
+    /// the fixpoint settles.
+    pub fn finish_layouts(a: &mut Analysis) {
+        for sh in &mut a.shapes {
+            // Structural types keep a uniform representation: two shapes that
+            // compare equal must also have the same machine layout.
+            for f in &mut sh.fields {
+                f.repr = Repr::F64;
+            }
+            let mut size = 0u64;
+            let mut al = 1u64;
+            for f in &sh.fields {
+                let (fs, fa) = f.ty.layout(f.repr);
+                size = size.div_ceil(fa) * fa + fs;
+                al = al.max(fa);
+            }
+            sh.size = (size.div_ceil(al) * al).max(1);
+        }
+        for name in a.class_order.clone() {
+            let c = a.classes.get_mut(&name).unwrap();
+            let mut size: u64 = if c.polymorphic { 8 } else { 0 };
+            let mut max_align: u64 = if c.polymorphic { 8 } else { 1 };
+            for f in &c.fields {
+                let (s, al) = f.ty.layout(f.repr);
+                size = size.div_ceil(al) * al + s;
+                max_align = max_align.max(al);
+            }
+            c.size = (size.div_ceil(max_align) * max_align).max(1);
+        }
+    }
+
+    pub(super) fn collect_fns(&mut self, body: &'a [Statement<'a>]) {
+        let file = self.file as usize;
+        let fns: Vec<&'a Function<'a>> =
+            crate::loader::top_level(body).iter().filter_map(|t| t.as_fn()).collect();
+        for f in fns {
+            let Some(id) = &f.id else {
+                self.err(f.span, "function needs a name");
+                continue;
+            };
+            let local = id.name.as_str().to_string();
+            let name = self.unique(&local);
+            self.a.fn_scope[file].insert(local, name.clone());
+            let params = self.param_types(&f.params);
+            let declared = match &f.return_type {
+                Some(a) => self.resolve(&a.type_annotation),
+                None => Ty::Void,
+            };
+            // The body returns `T`; callers see `Promise<T>`. A generator's
+            // body returns nothing at all: what it hands over goes through
+            // `yield`, and the declared `Generator<T>` says what that is. An
+            // `async function*` is annotated `AsyncGenerator<T>` and is the
+            // same state machine, suspending at `await` as well.
+            let yields = match (&declared, f.generator, f.r#async) {
+                (Ty::Gen(t), true, false) => (**t).clone(),
+                (Ty::AsyncGen(t), true, true) => (**t).clone(),
+                (_, true, false) => {
+                    self.err(f.span, "a generator function needs a `Generator<T>` return type");
+                    Ty::Num
+                }
+                (_, true, true) => {
+                    self.err(
+                        f.span,
+                        "an `async function*` needs an `AsyncGenerator<T>` return type",
+                    );
+                    Ty::Num
+                }
+                _ => Ty::Void,
+            };
+            let ret = if f.generator {
+                Ty::Void
+            } else {
+                unwrap_async(declared, f.r#async)
+            };
+            let n = params.len();
+            self.a.fns.insert(
+                name.clone(),
+                FnSig {
+                    min_args: required_args(&f.params),
+                    rest: f.params.rest.is_some(),
+                    is_async: f.r#async,
+                    is_generator: f.generator,
+                    yields,
+                    ll_name: format!("@ts.{name}"),
+                    params,
+                    ret,
+                    param_repr: vec![Repr::Int; n],
+                    ret_repr: Repr::Int,
+                },
+            );
+        }
+    }
+}
+
+/// The number an array-index-like key names, if it is one.
+fn key_index(s: &str) -> Option<u64> {
+    if s.is_empty() || s.len() > 19 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// JavaScript's own property order: an integer-like key comes first and in
+/// ascending numeric order, everything else in the order it was written.
+/// The three shapes `JSON.stringify` refuses, written out rather than built
+/// inline so the wrapping does not change what a program reads.
+pub(super) const RECURSIVE_JSON: &str = "a layout that contains itself is not written yet: the walk is emitted where the call is, so it has nowhere to stop";
+pub(super) const CONFLICTING_JSON: &str = "this layout was written with more than one property order, so it has no single order to write it as JSON in";
+pub(super) const UNDEFINED_JSON: &str = "`JSON.stringify` of `undefined` answers `undefined` rather than a string, which is not a value this can hold";
+
+/// Two spellings of one layout's property order, merged where they agree.
+///
+/// An annotation names every property and a literal names the ones it wrote,
+/// so `{ a: 1 }` against `{ a: number; b?: string }` is `[a]` against `[a, b]`
+/// and the two do not conflict: one is the other with an optional left out.
+/// What conflicts is two orders that disagree about a property they both have,
+/// and that is what has no single answer.
+fn merge_keys(a: &[String], b: &[String]) -> Option<Vec<String>> {
+    if a == b {
+        return Some(a.to_vec());
+    }
+    if subsequence(b, a) {
+        return Some(a.to_vec());
+    }
+    if subsequence(a, b) {
+        return Some(b.to_vec());
+    }
+    None
+}
+
+fn subsequence(small: &[String], big: &[String]) -> bool {
+    let mut it = big.iter();
+    small.iter().all(|n| it.any(|m| m == n))
+}
+
+/// Whether a class body writes a value beside a field, which is a constructor
+/// body whether or not one was declared.
+fn has_field_inits(class: &Class<'_>) -> bool {
+    class.body.body.iter().any(|el| {
+        matches!(el, ClassElement::PropertyDefinition(pd) if pd.value.is_some())
+    })
+}
+
+fn js_key_order(names: Vec<String>) -> Vec<String> {
+    let mut indices: Vec<String> =
+        names.iter().filter(|n| key_index(n).is_some()).cloned().collect();
+    indices.sort_by_key(|s| key_index(s).unwrap_or(u64::MAX));
+    let rest = names.into_iter().filter(|n| key_index(n).is_none());
+    indices.into_iter().chain(rest).collect()
+}
+
+/// Layout order, which is canonical rather than written: an integer-like key
+/// by its number, everything else alphabetically. Two literals that spell the
+/// same properties in different orders therefore share one set of offsets, and
+/// a tuple, whose keys are its positions, keeps them in order.
+fn layout_cmp(a: &Field, b: &Field) -> std::cmp::Ordering {
+    match (key_index(&a.name), key_index(&b.name)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.name.cmp(&b.name),
+    }
+}
+
+/// The value of an enum member's initialiser, where it is a literal.
+fn enum_literal(e: &Expression<'_>) -> Option<EnumVal> {
+    match e {
+        Expression::NumericLiteral(n) => Some(EnumVal::Num(n.value)),
+        Expression::StringLiteral(s) => Some(EnumVal::Str(s.value.as_str().to_string())),
+        Expression::ParenthesizedExpression(p) => enum_literal(&p.expression),
+        Expression::UnaryExpression(u) => match (u.operator, enum_literal(&u.argument)) {
+            (UnaryOperator::UnaryNegation, Some(EnumVal::Num(x))) => Some(EnumVal::Num(-x)),
+            (UnaryOperator::UnaryPlus, v) => v,
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The text of a string literal, where the expression is one.
+pub(super) fn string_literal(e: &Expression<'_>) -> Option<String> {
+    match e {
+        Expression::StringLiteral(s) => Some(s.value.as_str().to_string()),
+        Expression::ParenthesizedExpression(p) => string_literal(&p.expression),
+        _ => None,
+    }
+}
+
+pub(super) fn is_import_meta(e: &Expression<'_>) -> bool {
+    matches!(e, Expression::ImportMeta(_))
+}
+
+/// One argument of a call after a tuple spread has been written out.
+pub(super) enum Flat<'a> {
+    Expr(&'a Expression<'a>),
+    /// An element of a spread tuple, which has no expression of its own.
+    Spread(Span, Ty),
+}
+
+fn export_name(n: &ModuleExportName<'_>) -> String {
+    match n {
+        ModuleExportName::IdentifierName(i) => i.name.as_str().to_string(),
+        ModuleExportName::IdentifierReference(i) => i.name.as_str().to_string(),
+        ModuleExportName::StringLiteral(l) => l.value.as_str().to_string(),
+    }
+}
+
+/// The names one exported declaration introduces.
+fn declared_names(d: &Declaration<'_>) -> Vec<String> {
+    match d {
+        Declaration::FunctionDeclaration(f) => {
+            f.id.iter().map(|i| i.name.as_str().to_string()).collect()
+        }
+        Declaration::ClassDeclaration(c) => {
+            c.id.iter().map(|i| i.name.as_str().to_string()).collect()
+        }
+        Declaration::TSTypeAliasDeclaration(t) => vec![t.id.name.as_str().to_string()],
+        Declaration::TSInterfaceDeclaration(t) => vec![t.id.name.as_str().to_string()],
+        Declaration::TSEnumDeclaration(t) => vec![t.id.name.as_str().to_string()],
+        Declaration::VariableDeclaration(v) => v
+            .declarations
+            .iter()
+            .filter_map(|x| match &x.id {
+                BindingPattern::BindingIdentifier(i) => Some(i.name.as_str().to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Parameters that must be supplied: everything before the first default or
+/// optional marker.
+/// What the body of a function returns, given what its signature says.
+///
+/// An `async` function's declared type is what the caller sees, and the body
+/// returns what is inside it. Writing `Promise<T>` and returning `T` is the
+/// only shape the language allows, so the two differ by exactly this.
+fn unwrap_async(declared: Ty, is_async: bool) -> Ty {
+    match (&declared, is_async) {
+        (Ty::Promise(t), true) => (**t).clone(),
+        _ => declared,
+    }
+}
+
+fn required_args(params: &FormalParameters<'_>) -> usize {
+    params
+        .items
+        .iter()
+        .position(|p| p.initializer.is_some() || p.optional)
+        .unwrap_or(params.items.len())
+}
+
+/// A field's name, including a `#private` one, which is an ordinary field
+/// under a name no ordinary property can collide with.
+pub fn field_name(key: &PropertyKey<'_>) -> Option<String> {
+    match key {
+        PropertyKey::PrivateIdentifier(p) => Some(format!("#{}", p.name)),
+        other => prop_name(other),
+    }
+}
+
+pub fn prop_name(key: &PropertyKey<'_>) -> Option<String> {
+    match key {
+        PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().to_string()),
+        PropertyKey::StringLiteral(s) => Some(s.value.as_str().to_string()),
+        _ => None,
+    }
+}
+
+pub fn is_integral(v: f64) -> bool {
+    v.fract() == 0.0 && v.abs() < 9.007_199_254_740_992e15 && v.is_finite()
+}
