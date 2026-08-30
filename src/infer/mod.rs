@@ -609,6 +609,14 @@ pub struct Infer<'a> {
     taken: HashSet<String>,
     shape_intern: HashMap<Vec<(String, Ty)>, u32>,
     lambda_n: u32,
+    /// The declarators whose initializers are being typed, innermost last.
+    ///
+    /// A closure written inside one of these captures a name that has no value
+    /// yet: `const server = createServer(() => server.address())` makes the
+    /// closure before the assignment happens. JavaScript captures the binding
+    /// rather than the value, so the capture has to be a cell whichever way
+    /// the variable was declared, and a `const` is otherwise copied.
+    initializing: Vec<SymbolId>,
     pub a: Analysis,
     pub errors: Vec<Error>,
     cur_fn: Option<FnKey>,
@@ -727,6 +735,7 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         taken: HashSet::default(),
         shape_intern: HashMap::default(),
         lambda_n: 0,
+        initializing: Vec::new(),
         a: Analysis::default(),
         errors: Vec::new(),
         cur_fn: None,

@@ -79,8 +79,12 @@ async function main(): Promise<void> {
   // `Promise.allSettled` waits for every input and reports each outcome as an
   // object rather than throwing on the first rejection. Its result type is the
   // discriminated union `examples/conformance/discriminated_unions.ts` covers,
-  // and the loop that builds those objects is emitted by the compiler: the
-  // runtime cannot lay out `{ status; value }` on its own.
+  // and the loop that builds those objects is emitted by the compiler because
+  // this shape is generic: `value` is whatever was passed at the call, and its
+  // representation is decided per call site, so C would have nothing to write
+  // into that slot. A shape whose fields are fixed is a different case and the
+  // runtime does lay those out; `src/api/record.rs` is where they are declared
+  // and what `abi-check` holds them to.
   const settled = await Promise.allSettled([later(1, 5), failing("nope"), later(3, 1)]);
   console.log("settled:", settled.length);
   for (const r of settled) {

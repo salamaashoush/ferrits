@@ -21,6 +21,11 @@
 
 use super::*;
 
+/// What `address()` answers on either half, which is node's `AddressInfo`.
+fn address_info(r: &mut dyn Ret) -> Result<Ty, String> {
+    record::ty(r, "AddressInfo")
+}
+
 members! {
     "net/promises" {
         // The host is optional and loopback by default, because a server that
@@ -68,17 +73,81 @@ members! {
         fn close() -> (Promise<Void>) = Lower::Rt("ts_socket_close", &[Recv]);
     }
 
+    // Node's own server and socket, which are the same `TsWatch` the two above
+    // are. The split is theirs: a promise-shaped socket is read when the
+    // program asks and an event-shaped one whenever there are bytes, so
+    // `write` answers a promise on one and a boolean on the other and one
+    // surface cannot say both.
+    //
+    // `on`'s second parameter is declared `Str` and is never read. What a
+    // listener takes is decided by the event name written at the call, and
+    // `src/api/event.rs` is where that lives.
+    "net.Server.prototype" {
+        // Five names, two operations, one lowering: `addListener` is `on` and
+        // `removeListener` is `off`, which is what node calls them too.
+        fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn removeListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        // Node answers the server so that registrations chain, and reports
+        // the bind through the callback or through `on("listening")` rather
+        // than through what this returns. The second argument is a host or the
+        // callback, which is node's overloading; the lowering reads which.
+        opt1 listen(Num, Str, Str) -> Self =
+            Lower::Custom(crate::build::lower::net::listen);
+        // Node's `address()`, which answers a record rather than the two
+        // readings `Listener` offers. `Ops` carries the counting pair for it,
+        // the runtime being unable to name a shape.
+        fn address() -> _ from address_info = Lower::Rt("ts_watch_address_info", &[Recv, Ops]);
+        fn close() -> Void = Lower::Rt("ts_socket_destroy", &[Recv]);
+    }
+
+    "net.Socket.prototype" {
+        fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn removeListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        // Whether the caller may keep writing without waiting for `drain`,
+        // which is node's answer and `process.stdout.write`'s, rather than
+        // whether the bytes have gone.
+        fn write(Bytes) -> Bool = Lower::Rt("ts_socket_write_now", &[Recv, At(0)]);
+        fn end() -> Void = Lower::Rt("ts_socket_end_now", &[Recv]);
+        fn destroy() -> Void = Lower::Rt("ts_socket_destroy", &[Recv]);
+        fn address() -> _ from address_info = Lower::Rt("ts_watch_address_info", &[Recv, Ops]);
+        prop remoteAddress() -> Str = Lower::Rt("ts_watch_peer_address", &[Recv]);
+        prop remotePort() -> Num = Lower::Rt("ts_watch_peer_port", &[Recv]);
+        prop remoteFamily() -> Str = Lower::Rt("ts_watch_peer_family", &[Recv]);
+        prop localAddress() -> Str = Lower::Rt("ts_watch_address", &[Recv]);
+        prop localPort() -> Num = Lower::Rt("ts_watch_port", &[Recv]);
+    }
+
     "net" {
-        // Node's own, declared and not built. Each one needs an `EventEmitter`
-        // before it needs a socket, and the socket half of all of them is
-        // already here under `net/promises`.
-        fn createServer((Fn(Socket) -> Void)) -> Void = Lower::Todo;
-        fn connect(Num, Str) -> Void = Lower::Todo;
-        fn createConnection(Num, Str) -> Void = Lower::Todo;
-        // These three are pure text and want no socket at all; they wait on a
-        // regular expression engine rather than on anything here.
-        fn isIP(Str) -> Num = Lower::Todo;
-        fn isIPv4(Str) -> Bool = Lower::Todo;
-        fn isIPv6(Str) -> Bool = Lower::Todo;
+        // Node's own server, which is a `Listener` here: the same runtime
+        // object the promise-shaped half hands back, under the surface node
+        // gives it. A program uses one shape or the other, and the runtime
+        // refuses the mix rather than interleaving two readers.
+        //
+        // The connection listener is the argument node takes, and it is the
+        // same thing as `server.on("connection", ...)`.
+        opt0 createServer((Fn(NetSocket) -> Void)) -> NetServer =
+            Lower::Custom(crate::build::lower::net::create_server);
+        // The client half. Both names are one function in node and are one
+        // here: the socket comes back before it is connected and says so
+        // through `connect`, where `net/promises` answers a promise instead.
+        // The second argument is a host or the listener, which is node's
+        // overloading and which the lowering reads.
+        opt1 connect(Num, Str, Str) -> NetSocket =
+            Lower::Custom(crate::build::lower::net::connect);
+        opt1 createConnection(Num, Str, Str) -> NetSocket =
+            Lower::Custom(crate::build::lower::net::connect);
+        // These three are pure text and want no socket at all. Node writes
+        // them as one regular expression enumerating the RFC 4291 forms; this
+        // is that grammar as a parser, in `runtime/addr.c`, which is a unit
+        // that does not own the loop so calling one links no poller.
+        fn isIP(Str) -> Num = Lower::Rt("ts_net_is_ip", &[At(0)]);
+        fn isIPv4(Str) -> Bool = Lower::Rt("ts_net_is_ipv4", &[At(0)]);
+        fn isIPv6(Str) -> Bool = Lower::Rt("ts_net_is_ipv6", &[At(0)]);
     }
 }

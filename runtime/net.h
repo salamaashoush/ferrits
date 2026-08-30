@@ -11,6 +11,8 @@
 
 #include "rt.h"
 
+typedef struct TsPromise TsPromise;
+
 // The counting pair, which is also what `rc.rs` names for a `Socket` and a
 // `Listener`. Two types over one object, exactly as `AbortController` and
 // `AbortSignal` are: what a listener may be asked and what a socket may be
@@ -36,5 +38,17 @@ void tsi_socket_prepare(int fd);
 // event batch is delivered after every tag in it has been held, so a watcher
 // closed by an earlier event in the same batch is still here to be told.
 void tsi_watch_event(void *tag, int32_t what, int32_t err);
+
+
+// Node's three error shapes, which `dgram` and `dns` answer with too rather
+// than inventing a fourth. They are not one shape, and that is node's
+// inconsistency rather than this one's: `connect ECONNREFUSED 127.0.0.1:1`
+// carries the code alone, `listen EADDRINUSE: address already in use
+// 127.0.0.1:8080` carries libuv's words as well, and a failed read carries
+// neither an address nor a port.
+void tsi_reject_sock(TsPromise *p, const char *call, int err);
+void tsi_reject_addr(TsPromise *p, const char *call, int err, const char *addr,
+                     int32_t port);
+void tsi_reject_lookup(TsPromise *p, int gai, const char *host);
 
 #endif

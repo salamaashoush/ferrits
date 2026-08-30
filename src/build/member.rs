@@ -264,10 +264,10 @@ impl<'a> Builder<'a> {
                     let Some(rt) = crate::rt::find(name) else {
                         return err(self.file, span, format!("the runtime has no `{name}`"));
                     };
-                    let args =
-                        self.table_args(spec, &[], 0, Some(&o), Some(&base), span, what)?;
-                    let out_repr = if rt.ret == "i64" { Repr::Int } else { Repr::F64 };
                     let out = (m.ret)(&base);
+                    let args =
+                        self.table_args(spec, &[], 0, Some(&o), Some(&base), span, what, &out)?;
+                    let out_repr = if rt.ret == "i64" { Repr::Int } else { Repr::F64 };
                     let rv = self.rt_call(rt.name, args, out.clone(), out_repr);
                     return Ok(self.convert(rv, out, out_repr, &ty, repr));
                 }

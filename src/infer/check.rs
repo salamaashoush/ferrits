@@ -689,6 +689,78 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Types an initializer with its own binding marked, so that a closure
+    /// written inside it captures the name by cell rather than by value.
+    fn init_scope<T>(
+        &mut self,
+        id: &'a oxc_ast::ast::BindingIdentifier<'a>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let pushed = self.binding_sym(id);
+        if let Some(s) = pushed {
+            self.initializing.push(s);
+        }
+        let out = f(self);
+        if pushed.is_some() {
+            self.initializing.pop();
+        }
+        out
+    }
+
+    /// Records a binding's type before its initializer is typed, so that a
+    /// callback written inside that initializer can name it.
+    ///
+    /// Only the type: everything else about the declaration, the mutability
+    /// and the pattern binding, is decided after as it was, and the same
+    /// `set_var_ty` runs again there with the same answer.
+    fn pre_bind(
+        &mut self,
+        id: &'a oxc_ast::ast::BindingIdentifier<'a>,
+        ty: &Ty,
+        kind: VariableDeclarationKind,
+    ) {
+        if *ty == Ty::Void {
+            return;
+        }
+        if let Some(s) = self.binding_sym(id) {
+            self.set_var_ty(s, ty.clone());
+            self.a.var_mut.insert(s, kind != VariableDeclarationKind::Const);
+        }
+    }
+
+    /// What a call answers, where that is decided by the table rather than by
+    /// the arguments.
+    ///
+    /// A member with a `from` rule reads its arguments, so its answer is not
+    /// known until they are typed and this says nothing about it. Everything
+    /// else declares its result on the line, and a module function has no
+    /// receiver for that result to depend on, so reading it costs nothing and
+    /// cannot disagree with what typing the call will conclude.
+    fn predicted_ty(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
+        let Expression::CallExpression(c) = e else { return None };
+        let m = match &c.callee {
+            // `createServer(...)` imported by name.
+            Expression::Identifier(id) => {
+                let sym = self.sym_of(id)?;
+                let (module, member) = self.a.imports.get(&sym)?.clone();
+                crate::api::find(&module, &member)?
+            }
+            // `http.createServer(...)` through the module object.
+            Expression::StaticMemberExpression(m) => {
+                let Some(Dep::Builtin(module)) = self.module_of(&m.object) else {
+                    return None;
+                };
+                crate::api::find(module, m.property.name.as_str())?
+            }
+            _ => return None,
+        };
+        if m.ret_from.is_some() || matches!(m.lower, crate::api::Lower::Todo) {
+            return None;
+        }
+        let t = (m.ret)(&Ty::Void);
+        (t != Ty::Void && t != Ty::Num).then_some(t)
+    }
+
     fn tc_var_decl(&mut self, decl: &'a VariableDeclaration<'a>) {
         for d in &decl.declarations {
             // A declarator that names a module was bound when imports were
@@ -719,12 +791,36 @@ impl<'a> Infer<'a> {
             let ty = match (&d.type_annotation, &d.init) {
                 (Some(a), Some(e)) => {
                     let want = self.resolve(&a.type_annotation);
-                    let got = self.tc_expr(e, Some(&want));
+                    // Bound before the initializer is typed, not after.
+                    //
+                    // `const server = http.createServer((req, res) => { ...
+                    // server ... })` is the shape node's own documentation is
+                    // written in, and it works there because the callback runs
+                    // later: by the time it does, the binding exists. Typing
+                    // the initializer first meant the body saw a name with no
+                    // type yet and every use of it was an error.
+                    //
+                    // What makes this sound is that nothing here depends on
+                    // the initializer: the annotation already said what the
+                    // type is, and the check below still holds the initializer
+                    // to it.
+                    self.pre_bind(id, &want, decl.kind);
+                    let got = self.init_scope(id, |me| me.tc_expr(e, Some(&want)));
                     self.check(e.span(), &got, &want);
                     want
                 }
                 (Some(a), None) => self.resolve(&a.type_annotation),
-                (None, Some(e)) => self.tc_expr(e, None),
+                (None, Some(e)) => {
+                    // The same, for an initializer whose type can be known
+                    // without reading it: a call to a member the table
+                    // declares answers what its line says, and that is decided
+                    // before any argument is typed. `predicted_ty` is where
+                    // the conditions for that are.
+                    if let Some(t) = self.predicted_ty(e) {
+                        self.pre_bind(id, &t, decl.kind);
+                    }
+                    self.init_scope(id, |me| me.tc_expr(e, None))
+                }
                 (None, None) => {
                     self.err(d.span, "declaration needs a type or an initializer");
                     Ty::Num

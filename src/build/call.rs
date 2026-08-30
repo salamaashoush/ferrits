@@ -343,7 +343,7 @@ impl<'a> Builder<'a> {
                             )?;
                             let what = ("Date", prop.as_str());
                             let args = self.table_args(
-                                spec, &supplied, given, None, None, c.span, what,
+                                spec, &supplied, given, None, None, c.span, what, &sig.ret,
                             )?;
                             let ret = sig.ret.clone();
                             let rv = self.rt_call(rt.name, args, ret.clone(), Repr::F64);
@@ -588,7 +588,7 @@ impl<'a> Builder<'a> {
             let argr = crate::api::rt_arg_reprs(spec, rt, sig.params.len());
             let supplied = self.args_as(c, &sig.params, &argr)?;
             let args =
-                self.table_args(spec, &supplied, given, None, None, c.span, ("", name))?;
+                self.table_args(spec, &supplied, given, None, None, c.span, ("", name), &sig.ret)?;
             let ret = sig.ret.clone();
             let rv = self.rt_call(rt.name, args, ret.clone(), Repr::F64);
             return Ok(Some((rv, ret, Repr::F64)));
@@ -836,7 +836,11 @@ impl<'a> Builder<'a> {
             return self.util_text(member, c);
         }
         let sig = m.sig(&Ty::Void);
-        let ret = sig.ret.clone();
+        // A member with a `from` rule declares `_` for its result, which is
+        // `void`: what it actually answers is what the rule computed, and the
+        // checker has already recorded that on this node. Reading `sig.ret`
+        // here emitted a `load void`, which clang rejects.
+        let ret = if m.ret_from.is_some() { ty } else { sig.ret.clone() };
         // What the helper takes and answers, from the table that declares it,
         // rather than a double either way. Where it is already an integer that
         // saves a conversion each way around a value that never needed one, and
@@ -847,7 +851,16 @@ impl<'a> Builder<'a> {
         let given = c.arguments.len();
         let argr = reprs
             .map_or_else(|| vec![Repr::F64; sig.params.len()], |(a, _)| a);
-        let supplied = self.args_as(c, &sig.params, &argr)?;
+        // A `Custom` lowering evaluates what it needs, in the order its own
+        // control flow wants it, so nothing is evaluated for it here. The
+        // method half of this already said so and this half did not, which
+        // meant a module member with a `Custom` lowering lifted every lambda
+        // in its arguments twice and emitted two definitions of it.
+        let supplied = if matches!(m.lower, crate::api::Lower::Custom(_)) {
+            Vec::new()
+        } else {
+            self.args_as(c, &sig.params, &argr)?
+        };
 
         match m.lower {
             crate::api::Lower::Rt(name, spec) => {
@@ -856,7 +869,7 @@ impl<'a> Builder<'a> {
                 };
                 let what = (module, member);
                 let args =
-                    self.table_args(spec, &supplied, given, None, None, c.span, what)?;
+                    self.table_args(spec, &supplied, given, None, None, c.span, what, &ret)?;
                 let rv = self.rt_call(rt.name, args, ret.clone(), ret_repr);
                 Ok((rv, ret, ret_repr))
             }
@@ -912,6 +925,10 @@ impl<'a> Builder<'a> {
         // them allocated a string at every table-lowered call to name a member
         // in a message that is almost never printed.
         what: (&str, &str),
+        // What the member answers, which only `Arg::Ops` reads. It is the
+        // result rather than a parameter because the value whose counting
+        // operations the runtime is handed is the one it is about to build.
+        ret: &Ty,
     ) -> R<Vec<Operand>> {
         let mut out = Vec::new();
         for a in spec {
@@ -940,6 +957,18 @@ impl<'a> Builder<'a> {
                     )
                 }
                 crate::api::Arg::Have(i) => Operand::Const(Const::Bool(*i < given)),
+                // The `dup`/`drop` pair for what the answer carries, which is
+                // what a helper building a value the compiler laid out needs
+                // and cannot name for itself. A `Promise` and an `Array` are
+                // both containers here, so `Promise<[Mx]>` answers the
+                // operations for an `Mx`.
+                crate::api::Arg::Ops => {
+                    let mut t = ret.inner();
+                    while let Ty::Promise(inner) | Ty::Array(inner) = t {
+                        t = inner.inner();
+                    }
+                    Operand::Const(Const::ElemOps(t.clone()))
+                }
                 crate::api::Arg::Recv => {
                     let Some(o) = recv else {
                         return err(self.file, span, format!("`{}.{}` has no receiver", what.0, what.1));
@@ -983,7 +1012,12 @@ impl<'a> Builder<'a> {
         repr: Repr,
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
-        let sig = m.sig(recv_ty);
+        let mut sig = m.sig(recv_ty);
+        // The same `from` rule the checker read: it recorded the answer on
+        // this node, and `sig.ret` here is the `_` the line declares.
+        if m.ret_from.is_some() {
+            sig.ret = ty.clone();
+        }
         let given = c.arguments.len();
         let argr = crate::api::member_reprs(m, sig.params.len())
             .map_or_else(|| vec![Repr::F64; sig.params.len()], |(a, _)| a);
@@ -1002,6 +1036,7 @@ impl<'a> Builder<'a> {
                     Some(recv_ty),
                     span,
                     what,
+                    &sig.ret,
                 )?;
                 // The declared return type in `rt.rs` is the one source for how
                 // the answer is held, so a helper answering an integer is not
@@ -1211,7 +1246,7 @@ impl<'a> Builder<'a> {
             // alongside `Value` and then thrown away, so the helper was called
             // with nothing and answered whatever was in the register.
             crate::api::Lower::Rt(helper, spec) => {
-                let args = self.table_args(spec, &[], 0, None, None, span, (module, name))?;
+                let args = self.table_args(spec, &[], 0, None, None, span, (module, name), &ret)?;
                 let rv = self.rt_call(helper, args, ret.clone(), Repr::F64);
                 Ok((rv, ret, Repr::F64))
             }
@@ -1304,7 +1339,7 @@ impl<'a> Builder<'a> {
                 };
                 let what = (surface, prop);
                 let args =
-                    self.table_args(spec, &args, given, None, None, c.span, what)?;
+                    self.table_args(spec, &args, given, None, None, c.span, what, &sig.ret)?;
                 let ret = sig.ret;
                 let rv = self.rt_call(rt.name, args, ret.clone(), Repr::F64);
                 Ok(self.convert(rv, ret, Repr::F64, &ty, repr))

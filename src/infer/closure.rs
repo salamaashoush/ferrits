@@ -246,8 +246,14 @@ impl<'a> Infer<'a> {
         let caps = self.free_vars(params, &body);
         // A captured variable that is also assigned must be shared, not copied,
         // so it moves into a heap cell that both frames point at.
+        //
+        // A variable captured inside its own initializer is the same case
+        // arriving differently: the closure is made before the assignment, so
+        // copying the value would copy one that is not there yet. That is what
+        // `const server = createServer(() => server.address())` is, which is
+        // the shape node's own documentation is written in.
         for c in &caps {
-            if self.a.var_mut.get(c) == Some(&true) {
+            if self.a.var_mut.get(c) == Some(&true) || self.initializing.contains(c) {
                 self.a.boxed.insert(*c);
             }
         }

@@ -110,6 +110,27 @@ impl<'a> Builder<'a> {
             self.body.locals[l as usize].cell = boxed;
             self.vars.insert(sym, l);
             self.emit(StmtKind::StorageLive(l));
+            if boxed {
+                // The cell before the initialiser, not after.
+                //
+                // A closure written inside the initialiser captures this
+                // local, and what it has to capture is the cell: making the
+                // cell afterwards means the closure took the empty slot that
+                // was there first and the assignment then replaced it, so the
+                // two frames pointed at different things. `const server =
+                // createServer(() => server.address())` is the shape that
+                // reaches it, and reading the capture was a segmentation
+                // fault rather than a wrong answer.
+                //
+                // The seed is a zero of the type, which nothing observes: a
+                // read before the assignment is what JavaScript's temporal
+                // dead zone refuses, and the closure that could make one only
+                // runs later.
+                self.emit(StmtKind::Assign(
+                    Place::Local(l),
+                    RValue::NewCell(zero_of(&ty, repr)),
+                ));
+            }
             let init_val = match &d.init {
                 Some(init) => {
                     let (rv, t, r) = self.expr_as(init, &ty, repr)?;
@@ -117,14 +138,9 @@ impl<'a> Builder<'a> {
                 }
                 None => None,
             };
-            if boxed {
-                // The cell exists whether or not there was an initialiser, so
-                // a closure taking the variable before it is assigned still
-                // shares the same storage.
-                let seed = init_val.clone().unwrap_or_else(|| zero_of(&ty, repr));
-                self.emit(StmtKind::Assign(Place::Local(l), RValue::NewCell(seed)));
-            } else if let Some(v) = init_val {
-                self.emit(StmtKind::Assign(Place::Local(l), RValue::Use(v)));
+            if let Some(v) = init_val {
+                let dest = if boxed { Place::Cell(l) } else { Place::Local(l) };
+                self.emit(StmtKind::Assign(dest, RValue::Use(v)));
             }
             if boxed {
                 boxed_locals.push(l);
@@ -635,6 +651,14 @@ impl<'a> Builder<'a> {
                     let exc = self.rt_call("ts_current_exc", vec![], ty, repr);
                     self.emit(StmtKind::Assign(Place::Local(l), exc));
                 }
+            } else {
+                // `catch { }` binds nothing, so there is no local for the
+                // release pass to drop and the reference `ts_throw` handed
+                // over would never come back down. The runtime carries the
+                // counting operations for what was thrown, which is what lets
+                // this be one call rather than a type the handler never named.
+                let rv = self.rt_call("ts_discard_exc", vec![], Ty::Void, Repr::F64);
+                self.emit(StmtKind::Eval(rv));
             }
             for st in &handler.body.body {
                 self.stmt(st)?;

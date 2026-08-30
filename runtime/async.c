@@ -7,6 +7,8 @@
 #include "rt.h"
 #include "collections.h"
 #include "except.h"
+#include "dgram.h"
+#include "dns.h"
 #include "http.h"
 #include "net.h"
 #include "text.h"
@@ -164,6 +166,12 @@ typedef struct Timer {
   // the same clock twice. Node fires those in creation order, and the list
   // used to be a stack, so it fired them backwards.
   uint64_t seq;
+  // A timer that will not fire. Nothing used to remove one except firing it,
+  // which is why this exists: a five second DNS timeout armed beside a query
+  // that answers in two milliseconds would hold the loop open for the other
+  // four thousand nine hundred and ninety eight, because a pending timer is
+  // one of the four things `ts_run_loop` waits for.
+  int32_t cancelled;
 } Timer;
 
 // Everything one event loop owns.
@@ -215,6 +223,11 @@ typedef struct TsLoop {
   // `clearTimeout` here, so no timer has to know where it sits.
   Timer **timers;
   int64_t ntimers, timers_cap;
+  // How many of `ntimers` are cancelled, so that a loop holding nothing but
+  // those knows it has nothing left to wait for. They are taken off the heap
+  // at the top rather than removed where they sit: a cancelled timer under a
+  // live one is not what the loop is waiting for anyway.
+  int64_t ncancelled;
   uint64_t timer_seq;
   // The first rejection that reached a count of zero with nothing having taken
   // it, held until the turn it happened in is over. See `ts_promise_drop`.
@@ -498,11 +511,7 @@ void tsi_promise_settle_error(TsPromise *p, const char *message) {
   if (!tsi_error_size) {
     trap("a runtime call failed but the program declares no Error to reject with");
   }
-  TsString *msg = ts_str_new_lit(message);
-  void *e = ts_alloc((int64_t)tsi_error_size);
-  if (tsi_error_vtable) memcpy(e, &tsi_error_vtable, sizeof tsi_error_vtable);
-  memcpy((char *)e + tsi_error_msg_off, &msg, sizeof msg);
-  settle(p, 2, 0, e, tsi_error_ops);
+  settle(p, 2, 0, tsi_error_new(message), tsi_error_ops);
 }
 
 TsPromise *ts_promise_resolved(uint64_t v, const TsElemOps *value_ops) {
@@ -815,10 +824,15 @@ uint64_t ts_await_value(TsPromise *p) {
 // and so does an executor that never calls its resolve. Node calls this an
 // unfinished top-level await and exits 13 without a message, which is what
 // `examples/divergent/unsettled_await.ts` pins.
+// Defined with the timer heap below, and needed here: `await_settled` asks
+// whether anything can still settle what it is waiting for, and a cancelled
+// timer is not one of the things that can.
+static int64_t timers_live(TsLoop *lp);
+
 static void await_settled(TsPromise *p) {
   TsLoop *lp = cur_loop();
   while (!p->state) {
-    if (!lp->ready_head && !lp->ntimers && !lp->poll.watched
+    if (!lp->ready_head && !timers_live(lp) && !lp->poll.watched
         && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);
@@ -929,6 +943,52 @@ static Timer *timer_pop(TsLoop *lp) {
   return t;
 }
 
+// Cancelled timers at the top of the heap, taken off before anything reads a
+// deadline or decides the loop has nothing left to do.
+//
+// One buried under a live timer is left where it is and costs nothing: the
+// live one is the deadline the loop would wait for regardless, and this runs
+// again when that one fires.
+static void timer_prune(TsLoop *lp) {
+  while (lp->ntimers && lp->timers[0]->cancelled) {
+    Timer *t = timer_pop(lp);
+    lp->ncancelled--;
+    if (t->cb) ts_closure_drop(t->cb);
+    ts_promise_drop(t->promise);
+    tsi_bump_free(t, sizeof(Timer));
+  }
+}
+
+// Whether the loop still has a timer that can fire, which is not the same
+// question as whether it has a timer.
+static int64_t timers_live(TsLoop *lp) {
+  timer_prune(lp);
+  return lp->ntimers;
+}
+
+// A timer that will not fire, named by the promise it would have settled.
+//
+// The promise settles now rather than at the deadline, because anything
+// waiting on it is a task the loop is counting and would otherwise never be
+// released. What cancelling buys is the wait, not the settle.
+//
+// By the promise and not by the timer, because a timer that has already fired
+// is freed and a caller holding a pointer to one cannot tell. A caller holding
+// the promise can: a scan that finds nothing means it fired, which is the
+// answer rather than a use after free. The heap is small and this happens once
+// per cancelled timer, so the scan is not worth a second index to get wrong.
+void tsi_timer_cancel(TsPromise *p) {
+  TsLoop *lp = cur_loop();
+  for (int64_t i = 0; i < lp->ntimers; i++) {
+    Timer *t = lp->timers[i];
+    if (t->promise != p || t->cancelled) continue;
+    t->cancelled = 1;
+    lp->ncancelled++;
+    ts_promise_resolve(p, 0);
+    return;
+  }
+}
+
 // Fire the earliest timer if it is due, and answer whether one was fired.
 //
 // One, not every due one. Node drains the microtask queue between two timer
@@ -938,6 +998,7 @@ static Timer *timer_pop(TsLoop *lp) {
 // ready queue, which is a different program order and not node's.
 static int fire_one_timer(void) {
   TsLoop *lp = cur_loop();
+  timer_prune(lp);
   if (!lp->ntimers || lp->timers[0]->due_ms > now_ms_f()) return 0;
   // Taken off the heap before the callback runs: a callback that makes another
   // timer must not have it fired by this same pass.
@@ -988,13 +1049,21 @@ int tsi_loop_watch(int fd, int was, int mask, void *tag) {
 // routing is here rather than in either of them: the loop owns the poller, so
 // the loop is what knows the list.
 static void tag_dup(void *t) {
-  if (((const TsCounted *)t)->kind == TS_OBJ_HTTP) ts_http_dup(t);
-  else ts_watch_dup(t);
+  switch (((const TsCounted *)t)->kind) {
+    case TS_OBJ_HTTP: ts_http_dup(t); break;
+    case TS_OBJ_UDP: ts_udp_dup(t); break;
+    case TS_OBJ_DNSQ: tsi_dnsq_dup(t); break;
+    default: ts_watch_dup(t); break;
+  }
 }
 
 static void tag_drop(void *t) {
-  if (((const TsCounted *)t)->kind == TS_OBJ_HTTP) ts_http_drop(t);
-  else ts_watch_drop(t);
+  switch (((const TsCounted *)t)->kind) {
+    case TS_OBJ_HTTP: ts_http_drop(t); break;
+    case TS_OBJ_UDP: ts_udp_drop(t); break;
+    case TS_OBJ_DNSQ: tsi_dnsq_drop(t); break;
+    default: ts_watch_drop(t); break;
+  }
 }
 
 static void deliver(TsPollEvent *evs, int n) {
@@ -1003,10 +1072,11 @@ static void deliver(TsPollEvent *evs, int n) {
   }
   for (int i = 0; i < n; i++) {
     if (!evs[i].tag) continue;
-    if (((const TsCounted *)evs[i].tag)->kind == TS_OBJ_HTTP) {
-      tsi_http_event(evs[i].tag, evs[i].what, evs[i].err);
-    } else {
-      tsi_watch_event(evs[i].tag, evs[i].what, evs[i].err);
+    switch (((const TsCounted *)evs[i].tag)->kind) {
+      case TS_OBJ_HTTP: tsi_http_event(evs[i].tag, evs[i].what, evs[i].err); break;
+      case TS_OBJ_UDP: tsi_udp_event(evs[i].tag, evs[i].what, evs[i].err); break;
+      case TS_OBJ_DNSQ: tsi_dns_event(evs[i].tag, evs[i].what, evs[i].err); break;
+      default: tsi_watch_event(evs[i].tag, evs[i].what, evs[i].err); break;
     }
   }
   for (int i = 0; i < n; i++) {
@@ -1043,7 +1113,7 @@ static void pump_once(int block) {
     enter_as(t, 1);
     return;
   }
-  if (!lp->ntimers && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool)) return;
+  if (!timers_live(lp) && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool)) return;
   // The root of the heap is the earliest. With no timer at all the wait is
   // open-ended, which only happens once something is registered.
   //
@@ -1056,7 +1126,7 @@ static void pump_once(int block) {
   // kept-alive connection is what walks that path, because every program here
   // wrote its requests in one go and read the answers back without a timer in
   // between.
-  double wait = lp->ntimers ? lp->timers[0]->due_ms - now_ms_f() : -1;
+  double wait = timers_live(lp) ? lp->timers[0]->due_ms - now_ms_f() : -1;
   if (wait != 0 && (wait > 0 || !lp->ntimers)) {
     if (!block) return;
     // With no timer pending and no descriptor registered, a pool completion is
@@ -1100,7 +1170,7 @@ void ts_run_loop(void) {
   TsLoop *lp = cur_loop();
   // The top-level body has just finished, which ends the first turn.
   check_unhandled();
-  while (lp->ready_head || lp->ntimers || lp->poll.watched
+  while (lp->ready_head || timers_live(lp) || lp->poll.watched
          || tsi_pool_outstanding(&lp->pool)) {
     pump_once(1);
     check_unhandled();
@@ -1197,7 +1267,7 @@ int64_t ts_promise_any_wait(TsArray *ps) {
     if (!pending) return -1;
     // Nothing ready, no timer and nothing watched means no input can ever
     // settle, which is the same deadlock `ts_await` reports.
-    if (!lp->ready_head && !lp->ntimers && !lp->poll.watched
+    if (!lp->ready_head && !timers_live(lp) && !lp->poll.watched
         && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);
@@ -1243,7 +1313,7 @@ TsPromise *ts_promise_all(TsArray *ps) {
     if (!pending) break;
     // Nothing ready, no timer and nothing watched means no input can ever
     // settle, which is the same deadlock `ts_await` reports.
-    if (!lp->ready_head && !lp->ntimers && !lp->poll.watched
+    if (!lp->ready_head && !timers_live(lp) && !lp->poll.watched
         && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);

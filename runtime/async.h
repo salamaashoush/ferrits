@@ -17,6 +17,15 @@ int tsi_loop_watch(int fd, int was, int mask, void *tag);
 
 typedef struct TsPromise TsPromise;
 
+// A timer, given the promise it would have settled, that will not fire.
+//
+// The promise settles now: anything waiting on it is a task the loop counts
+// and would otherwise never be released, so what this buys is the wait rather
+// than the settle. A promise whose timer has already fired is not found, which
+// is the answer rather than an error.
+void tsi_timer_cancel(TsPromise *p);
+TsPromise *ts_timer(double ms);
+
 // A pending promise that will hold a string, and the two ways to settle one
 // from outside the loop's own file. Both take the reference the caller holds
 // rather than lending it, which is what a completion has to hand over.

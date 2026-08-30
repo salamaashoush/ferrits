@@ -249,9 +249,28 @@ impl<'a> Builder<'a> {
                     None => Operand::Const(Const::Undef),
                 };
                 let kind = crate::rt::elem_kind(elem, elem_repr == Repr::Int);
+                // What the elements themselves hold, for an array of arrays.
+                // A sort with no comparator orders by the string each element
+                // converts to, and for an array that is its own elements
+                // joined; the runtime cannot work that out because a payload
+                // is uniform bytes. -1 for everything else, where every
+                // element converts to the same `[object ...]` and comparing
+                // them really does answer equal.
+                let inner = match elem.inner() {
+                    Ty::Array(e) => {
+                        let r = self.a.elem_repr(e);
+                        crate::rt::elem_kind(e, r == Repr::Int) as i64
+                    }
+                    _ => -1,
+                };
                 let rv = self.rt_call(
                     "ts_array_sort",
-                    vec![recv.clone(), cmp, Operand::Const(Const::Int(kind as i64))],
+                    vec![
+                        recv.clone(),
+                        cmp,
+                        Operand::Const(Const::Int(kind as i64)),
+                        Operand::Const(Const::Int(inner)),
+                    ],
                     Ty::Void,
                     Repr::Int,
                 );

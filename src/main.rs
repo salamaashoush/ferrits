@@ -477,11 +477,21 @@ fn abi_check() {
     // The other end of the same join: a member's lowering names a helper, and
     // nothing until now compared that name against the runtime's table.
     problems.extend(api::check_table());
+    // And the record shapes, whose two halves are the compiler's layout rule
+    // and a C struct. A field added on one side and not the other is silent
+    // memory corruption rather than a build failure, which is why this
+    // compares them rather than trusting either.
+    problems.extend(api::record::check(&ir));
+    // And every event's listener helper, which is the same join one rung up:
+    // an event is a member whose signature the literal at the call decides.
+    problems.extend(api::event::check());
     if problems.is_empty() {
         eprintln!(
-            "runtime ABI: {} helpers and {} layouts agree with the table, and {} members agree with them",
+            "runtime ABI: {} helpers, {} layouts, {} records and {} events agree with the table, and {} members agree with them",
             rt::count(),
             rt::shared_layouts(),
+            api::record::count(),
+            api::event::count(),
             api::member_count()
         );
         return;
@@ -754,9 +764,9 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 24] = [
+const RUNTIME_UNITS: [&str; 28] = [
     "core.c", "text.c", "encoding.c", "collections.c", "bytes.c", "except.c",
-    "poll.c", "pool.c", "sys.c", "fs.c", "net.c", "stream.c", "http.c",
+    "poll.c", "pool.c", "sys.c", "fs.c", "addr.c", "emitter.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c",
     "url.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
     "regex.c", "regexp.c",
 ];

@@ -404,6 +404,16 @@ impl<'a> Infer<'a> {
         c: &'a CallExpression<'a>,
         span: Span,
     ) -> Ty {
+        // `connect(port[, host][, callback])`, whose optional tail node
+        // overloads: the second argument is a string or a function and a
+        // declared parameter list cannot say both. See
+        // `tc_port_host_callback`.
+        if let Dep::Builtin("net") = dep {
+            if prop == "connect" || prop == "createConnection" {
+                self.tc_port_host_callback(c, span, prop);
+                return Ty::NetSocket;
+            }
+        }
         let (params, ret, min, variadic) = match dep {
             Dep::Builtin(m) => match crate::api::callable(m, prop) {
                 Some(sg) => (sg.params, sg.ret, sg.min, sg.variadic),
@@ -1210,6 +1220,25 @@ impl<'a> Infer<'a> {
         out
     }
 
+    /// `net.Socket` and the rest: a module the program imported, then a type
+    /// that module names.
+    ///
+    /// The left half has to be a namespace import of a builtin, which is what
+    /// makes this decidable: a local variable called `net` shadows nothing
+    /// here because a type position never reads one. The surface table is the
+    /// only place the pair is looked up, so a module that grows a type gets
+    /// this for free and one that does not is an error naming the pair.
+    fn qualified_builtin(&mut self, ns: &IdentifierReference<'a>, name: &str) -> Option<Ty> {
+        let sym = self.sym_of(ns)?;
+        // `import net from "node:net"` and `import * as net from "node:net"`
+        // both land here: a builtin has no default export, so the first is
+        // CommonJS interop naming the module itself and both bind a namespace.
+        let Some(Dep::Builtin(module)) = self.a.namespaces.get(&sym).cloned() else {
+            return None;
+        };
+        crate::api::builtin_type(module, name)
+    }
+
     pub(super) fn intern_shape(&mut self, mut fields: Vec<Field>) -> u32 {
         let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
         fields.sort_by(layout_cmp);
@@ -1396,6 +1425,19 @@ impl<'a> Infer<'a> {
             TSType::TSUnionType(u) => self.union_ty(u.span, &u.types),
             TSType::TSTypeReference(r) => {
                 let TSTypeName::IdentifierReference(id) = &r.type_name else {
+                    // `net.Socket`, which is how every node program annotates a
+                    // builtin: the left half names a module the program
+                    // imported and the right half a type that module exports.
+                    // Nothing here has a namespace of its own, so this is the
+                    // only shape a qualified name can have and the surface
+                    // table is what answers it.
+                    if let TSTypeName::QualifiedName(q) = &r.type_name {
+                        if let TSTypeName::IdentifierReference(ns) = &q.left {
+                            if let Some(t) = self.qualified_builtin(ns, &q.right.name) {
+                                return t;
+                            }
+                        }
+                    }
                     self.err(r.span, "qualified type names are not supported");
                     return Ty::Num;
                 };

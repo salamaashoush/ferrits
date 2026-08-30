@@ -3,7 +3,8 @@
 `README.md` has the pipeline and `ROADMAP.md` what is done. The `NEXT-*.md`
 files are per-area prompts carrying decisions already made and traps already
 paid for: read the one covering what you are changing before designing against
-it.
+it. `NEXT-HTTP.md` is the current one: `JSON.parse`, a request body, and what
+an API server still needs.
 
 ## The compatibility contract
 

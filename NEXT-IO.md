@@ -1665,10 +1665,9 @@ picotls, plus a UDP path in the poller.
 - Every stage that allocates adds a case under `examples/leaks/` whose `live=`
   is identical at two sizes.
 - `--rc-check` clean, and `--stats` flat in the turn count.
-- `benchmarks/micro/run.sh` holds `await` at 16 ms, `spawn` at 3 to 4, and
-  `timers` at 1. The ROADMAP still says 14 and 3 for the first two, which
-  predates the cancellation tree and is stale rather than a regression; fix the
-  three documents that disagree before leaning on any of them as a gate.
+- `benchmarks/micro/run.sh` holds `await` at 9 ms, `spawn` at 2 and `timers`
+  at 1, against bun's 21, 5 and 1 and node's 26, 10 and 6. The three documents
+  that disagreed about these have been re-measured and now say the same thing.
 - A server benchmark exists before the first server does.
 
 ## Traps, all of which have already cost something

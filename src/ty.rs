@@ -171,6 +171,35 @@ pub enum Ty {
     /// backlog.
     Socket,
     Listener,
+    /// A UDP socket. Not a `Socket`, which is a stream: what may be asked of
+    /// the two barely overlaps, and a datagram socket has no peer to report
+    /// until one has sent something.
+    UdpSocket,
+    /// `net.Server` and `net.Socket`, which are the same `TsWatch` a
+    /// `Listener` and a `Socket` are and are separate types for the reason
+    /// those two are: what may be asked of them does not overlap.
+    ///
+    /// A promise-shaped socket is read when the program asks for bytes and an
+    /// event-shaped one whenever there are any, so `write` answers a promise
+    /// on one and a boolean on the other, and one surface cannot say both.
+    /// Keeping them apart makes mixing the two a type error rather than
+    /// something the runtime has to refuse at the call.
+    NetServer,
+    NetSocket,
+    /// `http.Server`, `http.IncomingMessage` and `http.ServerResponse`.
+    ///
+    /// The same objects `Server`, `Request` and `Response` are, under node's
+    /// own surface. A `Response` is a value a handler answers and a
+    /// `ServerResponse` is one it fills in and finishes later, so `end` exists
+    /// on one and not the other and the two cannot be one type.
+    HttpServer,
+    IncomingMessage,
+    ServerResponse,
+    /// `dgram.Socket`, which is the same `TsUdp` a `UdpSocket` is and is a
+    /// separate type for the same reason `net.Socket` is separate from
+    /// `Socket`: a datagram delivered to a listener and one answered to a
+    /// caller are two surfaces over one object.
+    DgramSocket,
     /// The Web-standard HTTP surface: what `serve` answers, what a handler is
     /// given, what it answers, and the field list either of those carries.
     ///
@@ -585,6 +614,16 @@ impl std::fmt::Display for Ty {
             Ty::FileHandle => f.write_str("FileHandle"),
             Ty::Socket => f.write_str("Socket"),
             Ty::Listener => f.write_str("Listener"),
+            Ty::UdpSocket => f.write_str("UdpSocket"),
+            // Node's own names, qualified because `Server` is the HTTP one
+            // here and a message naming two different types the same way is
+            // worse than a long name.
+            Ty::NetServer => f.write_str("net.Server"),
+            Ty::NetSocket => f.write_str("net.Socket"),
+            Ty::DgramSocket => f.write_str("dgram.Socket"),
+            Ty::HttpServer => f.write_str("http.Server"),
+            Ty::IncomingMessage => f.write_str("http.IncomingMessage"),
+            Ty::ServerResponse => f.write_str("http.ServerResponse"),
             Ty::Server => f.write_str("Server"),
             Ty::Request => f.write_str("Request"),
             Ty::Response => f.write_str("Response"),
@@ -687,6 +726,13 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::FileHandle, Some("FileHandle.prototype"), ("ts_fh_dup", "ts_fh_drop"), "@ts_elem_fh"),
     b(Ty::Socket, Some("Socket.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
     b(Ty::Listener, Some("Listener.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
+    b(Ty::UdpSocket, Some("UdpSocket.prototype"), ("ts_udp_dup", "ts_udp_drop"), "@ts_elem_udp"),
+    b(Ty::NetServer, Some("net.Server.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
+    b(Ty::NetSocket, Some("net.Socket.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
+    b(Ty::DgramSocket, Some("dgram.Socket.prototype"), ("ts_udp_dup", "ts_udp_drop"), "@ts_elem_udp"),
+    b(Ty::HttpServer, Some("http.Server.prototype"), ("ts_http_dup", "ts_http_drop"), "@ts_elem_http"),
+    b(Ty::IncomingMessage, Some("http.IncomingMessage.prototype"), ("ts_msg_dup", "ts_msg_drop"), "@ts_elem_msg"),
+    b(Ty::ServerResponse, Some("http.ServerResponse.prototype"), ("ts_msg_dup", "ts_msg_drop"), "@ts_elem_msg"),
     b(Ty::Server, Some("Server.prototype"), ("ts_http_dup", "ts_http_drop"), "@ts_elem_http"),
     b(Ty::Request, Some("Request.prototype"), ("ts_msg_dup", "ts_msg_drop"), "@ts_elem_msg"),
     b(Ty::Response, Some("Response.prototype"), ("ts_msg_dup", "ts_msg_drop"), "@ts_elem_msg"),

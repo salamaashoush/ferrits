@@ -1,0 +1,224 @@
+//! The record shapes the runtime lays out, and the one condition that makes
+//! that sound.
+//!
+//! A shape is not a type the runtime has ever been able to build, and the
+//! reason given for that was too broad. What the runtime cannot lay out is a
+//! shape that is generic: `Promise.allSettled` answers `{ status, value: T }`
+//! where `T` is whatever was passed at the call, and its representation is a
+//! decision the compiler makes per call site, so C has nothing to write into
+//! the second slot. That is why its objects are built by an emitted loop.
+//!
+//! A record here is the opposite case. Its fields are fixed, they are the same
+//! for every program, and the layout is therefore known before any program is
+//! read. `{ address: string, family: number }` is sixteen bytes holding a
+//! pointer and a double, always, and `ts_alloc` plus two stores is the whole of
+//! building one. What the runtime never has to know is the shape's identity:
+//! the id is interning order and varies per program, so the counting
+//! operations travel as an argument, emitted by the compiler at the call
+//! through `Arg::Ops`. The runtime is handed a table and a size and writes
+//! fields; it never names a shape.
+//!
+//! Each record is written in **node's enumeration order**, which is not a
+//! matter of taste: `intern_shape` takes the key order from the order the
+//! fields arrive in, and that is what `JSON.stringify` and `console.log` print.
+//! `{ address, family }` in the other order would be a divergence in both.
+//!
+//! Two conditions make the layout sound, and `abi-check` holds both.
+//!
+//! **The order in memory is alphabetical and is not the order written here.**
+//! Two object literals with their keys in different orders have to share one
+//! set of offsets, so the fields are sorted by name for layout and kept as
+//! written for enumeration. Writing the C struct in declaration order is the
+//! mistake this sentence exists to stop, and it is silent memory corruption
+//! rather than a build failure, which is why the check compares the two rather
+//! than trusting either.
+//!
+//! **Every field is `Repr::F64`.** Representation selection may hold a
+//! `number` as an integer, and a field it decided that way would be eight
+//! bytes of `i64` where C wrote a `double`. Pinning it here is what keeps the
+//! layout a function of the field list alone.
+
+use super::*;
+use crate::infer::Field;
+use crate::ty::Repr;
+
+pub struct Record {
+    /// The C struct is this name with `TsRec` in front of it, which is what
+    /// `abi-check` looks for.
+    pub name: &'static str,
+    /// In node's enumeration order, which is what `JSON.stringify` and
+    /// `console.log` print. The layout is alphabetical whatever this says.
+    pub fields: fn() -> Vec<Field>,
+}
+
+macro_rules! records {
+    ($($name:ident { $($f:ident : $t:tt),* $(,)? })*) => {
+        pub static RECORDS: &[Record] = &[
+            $(
+                Record {
+                    name: stringify!($name),
+                    fields: || vec![$(Field {
+                        name: stringify!($f).into(),
+                        ty: t!(&Ty::Void, $t),
+                        repr: Repr::F64,
+                    }),*],
+                },
+            )*
+        ];
+    };
+}
+
+records! {
+    // What `dns.lookup` answers: one address and which family it is in. Node's
+    // `family` is 4 or 6 rather than the platform's `AF_INET`, and 0 where the
+    // request did not constrain it.
+    LookupAddress { address: Str, family: Num }
+
+    // What `server.address()` and `socket.address()` answer. `family` is
+    // `"IPv4"` or `"IPv6"` here and a number in `LookupAddress`, which is
+    // node's inconsistency rather than this one's and is why they are two
+    // records rather than one.
+    AddressInfo { address: Str, family: Str, port: Num }
+
+    // The second argument a `dgram` `message` listener is handed. Node calls
+    // it `rinfo`, and `size` is the datagram's length, which is also
+    // `msg.length`: node reports both and so does this.
+    RemoteInfo { address: Str, family: Str, port: Num, size: Num }
+
+    // `resolveMx`. Node's own documentation says this is `{ priority,
+    // exchange }` and node 26 answers a `type` as well, in all three of its
+    // APIs. What it answers is the contract, so the field is here; reading the
+    // documentation rather than the answer would have produced a record that
+    // stringifies differently from node's.
+    Mx { exchange: Str, priority: Num, type: Str }
+
+    // `resolveSrv`, and the one whose two orders differ: enumeration is
+    // `name, port, priority, weight, type` and the layout is alphabetical, so
+    // `type` sits between `priority` and `weight` in memory and last in every
+    // printing. Writing the C struct in the order below is the mistake
+    // `abi-check` exists to catch.
+    Srv { name: Str, port: Num, priority: Num, weight: Num, type: Str }
+
+    // `resolveSoa`, which answers one record rather than an array of them.
+    //
+    // `type` is here and is always `undefined`, which is not a guess: node's
+    // `Object.keys` lists it and `console.log` prints `type: undefined` where
+    // `JSON.stringify` omits it. `Mx` and `Srv` carry the string. That is
+    // node's inconsistency rather than this one's, and leaving the field out
+    // would have diverged in exactly the one printing that shows it.
+    Soa {
+        nsname: Str, hostmaster: Str, serial: Num, refresh: Num, retry: Num,
+        expire: Num, minttl: Num, type: (Opt<Str>),
+    }
+}
+
+/// Every record, checked against the C struct of the same name.
+///
+/// The two halves describe the same bytes and neither reads the other, which
+/// is the situation `SHARED_LAYOUTS` exists for one rung down. What differs is
+/// that this side computes its answer rather than declaring it: the layout is
+/// a function of the field list, so there is nothing here to get out of step
+/// with the table above, only with the C.
+pub fn check(runtime_ir: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    for r in RECORDS {
+        let ours = match layout(r) {
+            Ok(l) => l,
+            Err(e) => {
+                problems.push(e);
+                continue;
+            }
+        };
+        let want = format!("%struct.TsRec{} = type ", r.name);
+        match runtime_ir.lines().find_map(|l| l.trim().strip_prefix(&want)) {
+            None => problems.push(format!(
+                "the record `{}` has no `TsRec{}` in the runtime; a record the \
+                 runtime cannot build is one nothing can answer",
+                r.name, r.name
+            )),
+            Some(theirs) if theirs.trim() != ours => problems.push(format!(
+                "record `{}` is {ours} in the compiler and {} in the runtime. The \
+                 layout is alphabetical by field name, which is not the order \
+                 `src/api/record.rs` writes them in",
+                r.name,
+                theirs.trim()
+            )),
+            _ => {}
+        }
+    }
+    problems
+}
+
+pub fn count() -> usize {
+    RECORDS.len()
+}
+
+/// The record as a type, interned into whatever shape table the program is
+/// building. Every `ret_from` rule answering a record goes through this, so
+/// there is one place the field list is read from.
+pub fn ty(r: &mut dyn Ret, name: &str) -> Result<Ty, String> {
+    let Some(rec) = find(name) else {
+        return Err(format!("there is no record named `{name}`"));
+    };
+    Ok(Ty::Shape(r.intern_shape((rec.fields)())))
+}
+
+/// The record's type in a program that has already been checked.
+///
+/// Interning is the checker's job and it has already run: the builder must
+/// find the shape that was made rather than make a second one, because a
+/// second one would have a different id and the values would not be the same
+/// type. Matched on the field list, which is what interning keys on.
+pub fn interned(shapes: &[crate::infer::Shape], name: &str) -> Option<Ty> {
+    let rec = find(name)?;
+    let want = layout_fields(rec);
+    shapes.iter().position(|sh| {
+        sh.fields.len() == want.len()
+            && sh.fields.iter().zip(&want).all(|(a, b)| a.name == b.name && a.ty == b.ty)
+    })
+    .map(|i| Ty::Shape(i as u32))
+}
+
+pub fn find(name: &str) -> Option<&'static Record> {
+    RECORDS.iter().find(|r| r.name == name)
+}
+
+/// The fields in layout order, which is alphabetical by name and is not the
+/// order they are declared in.
+pub fn layout_fields(r: &Record) -> Vec<Field> {
+    let mut fs = (r.fields)();
+    fs.sort_by(|a, b| a.name.cmp(&b.name));
+    fs
+}
+
+/// The LLVM type the emitter gives this record, computed from the field list
+/// alone. `abi-check` compares it against the C struct of the same name.
+///
+/// `Err` names a field type a record may not hold. The set is deliberately
+/// short: a record is a fixed layout the runtime writes by hand, and a field
+/// whose width or counting is not obvious from its type is one the check
+/// cannot speak for.
+pub fn layout(r: &Record) -> Result<String, String> {
+    let mut parts = Vec::new();
+    for f in layout_fields(r) {
+        parts.push(match &f.ty {
+            Ty::Num => "double",
+            Ty::Str => "ptr",
+            // A `string | undefined` is the string's pointer or a null one, so
+            // it is the same slot and the same counting: the pair the compiler
+            // emits for the shape releases a null without touching it. An
+            // optional number is not this, being a double with a reserved NaN,
+            // and is left out until something needs one.
+            Ty::Opt(inner, _) if **inner == Ty::Str => "ptr",
+            other => {
+                return Err(format!(
+                    "`{}.{}` is a {other}, which a record may not hold: only \
+                     `Str`, `Num` and `Opt<Str>` have a width and a counting \
+                     rule the C side can be checked against",
+                    r.name, f.name
+                ))
+            }
+        });
+    }
+    Ok(format!("{{ {} }}", parts.join(", ")))
+}
