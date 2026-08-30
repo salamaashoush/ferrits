@@ -308,7 +308,7 @@ impl<'a> Builder<'a> {
                         held.clone(),
                         hr,
                     );
-                    return self.convert(RValue::Use(unboxed), held, hr, w, wr);
+                    self.convert(RValue::Use(unboxed), held, hr, w, wr)
                 }
             }
             _ => {

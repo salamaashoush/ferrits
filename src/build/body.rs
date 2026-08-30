@@ -139,16 +139,60 @@ impl<'a> Builder<'a> {
     /// declarations are reached the same way, since a function body is just
     /// more statements.
     pub fn build_functions(&mut self) -> R<Vec<Body>> {
-        self.each_file(|me, body| {
+        let mut out = self.each_file(|me, body| {
             let mut out = Vec::new();
             for f in crate::loader::top_level(body).iter().filter_map(|t| t.as_fn()) {
                 let Some(id) = &f.id else { continue };
+                // A generic one is built once per set of type arguments a call
+                // site asked for, from the list the checker recorded, and not
+                // from the declaration.
+                if f.type_parameters.is_some() {
+                    continue;
+                }
                 let Some(sig) = me.fn_sig(id.name.as_str()).cloned() else { continue };
                 let Some(fbody) = &f.body else { continue };
                 out.push(me.build_one(&sig, &f.params, fbody, f.span)?);
             }
             Ok(out)
-        })
+        })?;
+        out.extend(self.build_instances()?);
+        Ok(out)
+    }
+
+    /// One body per instantiation of a generic function.
+    ///
+    /// The declaration is found by the node the checker recorded, and the
+    /// scope is what makes the same syntax mean two things: every type the
+    /// builder reads goes through it.
+    fn build_instances(&mut self) -> R<Vec<Body>> {
+        let mut out = Vec::new();
+        for inst in self.a.instances.clone() {
+            let Some(sig) = self.a.fns.get(&inst.key).cloned() else { continue };
+            let save_file = self.file;
+            let save_scope = self.scope;
+            self.file = inst.file;
+            self.scope = inst.scope;
+            let found = self.generic_decl(inst.node);
+            let built = match found {
+                Some(f) => f.body.as_ref().map(|b| self.build_one(&sig, &f.params, b, f.span)),
+                None => None,
+            };
+            self.file = save_file;
+            self.scope = save_scope;
+            if let Some(r) = built {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The declaration a recorded instantiation names.
+    fn generic_decl(&self, node: NodeId) -> Option<&'a Function<'a>> {
+        let body = &self.graph.unit(self.file).program.body;
+        crate::loader::top_level(body)
+            .iter()
+            .filter_map(|t| t.as_fn())
+            .find(|f| f.node_id() == node)
     }
 
     /// Constructors and methods, one body each. A method's receiver is its

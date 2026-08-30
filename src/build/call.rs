@@ -506,6 +506,15 @@ impl<'a> Builder<'a> {
                 }
             }
             if !shadowed {
+                // A generic call names a body compiled for one set of type
+                // arguments, and which one is what inference worked out. It is
+                // read here rather than worked out again, so the two cannot
+                // disagree about which body the call goes to.
+                if let Some(key) = self.a.call_target.get(&(self.scope, c.node_id())) {
+                    if let Some(sig) = self.a.fns.get(key).cloned() {
+                        return self.call_free(&sig, c, ty, repr);
+                    }
+                }
                 if let Some(sig) = self.fn_sig(id.name.as_str()).cloned() {
                     return self.call_free(&sig, c, ty, repr);
                 }

@@ -152,6 +152,9 @@ pub struct Builder<'a> {
     /// The file whose statements are being lowered. Symbol resolution and the
     /// name-keyed scopes both read it.
     file: FileId,
+    /// Which instantiation of a generic function is being built, or zero for
+    /// everything that is not one.
+    scope: u32,
     body: Body,
     /// Block currently being appended to.
     cur: BlockId,
@@ -311,8 +314,6 @@ enum ArgSrc<'a> {
     /// An element of a tuple that was evaluated into `base`.
     Field(LocalId, u32, u32, Ty),
 }
-
-/// What `typeof` answers for a type that cannot be nullish.
 
 fn node_id_of(e: &Expression<'_>) -> NodeId {
     e.node_id()

@@ -29,6 +29,7 @@ use crate::ty::{Nullish, Repr, Ty};
 
 mod util;
 mod decl;
+mod generic;
 mod check;
 mod call;
 mod expr;
@@ -252,6 +253,32 @@ pub struct Analysis {
     /// it stop growing. Keyed by the statement so the builder can split the
     /// loop in two, one copy with the growth check and one without.
     pub loop_guards: HashMap<NodeId, LoopGuard>,
+    /// What a generic function's body means for one set of type arguments.
+    ///
+    /// Two instantiations are the same syntax, so they carry the same
+    /// `NodeId`s and the same `SymbolId`s, and typing the body twice would
+    /// overwrite what the first pass found. The scope keeps them apart. Scope
+    /// zero is the program's own, which is everything that is not generic, and
+    /// it stays in the plain maps so that nothing else pays for this.
+    pub scoped_ty: HashMap<(u32, NodeId), Ty>,
+    pub scoped_repr: HashMap<(u32, NodeId), Repr>,
+    pub scoped_var_ty: HashMap<(u32, SymbolId), Ty>,
+    /// Every instantiation a call site asked for, in the order they were
+    /// asked. The builder emits one body each.
+    pub instances: Vec<FnInstance>,
+    /// The instantiation each call to a generic function resolved to, by the
+    /// call's node and the scope it was typed in.
+    ///
+    /// The call site and the emitter have to agree about which body a set of
+    /// type arguments picked, and inference is where that is worked out, so
+    /// this is where the answer is written down rather than worked out twice.
+    pub call_target: HashMap<(u32, NodeId), String>,
+    /// Which generic declaration and arguments produced each layout.
+    ///
+    /// It is the reverse of interning, and what reads it is inference: given a
+    /// value that turned out to be some layout, and a parameter declared as
+    /// `G<T>`, this is what says the layout is a `G` and what its `T` was.
+    pub shape_origin: HashMap<u32, (String, Vec<Ty>)>,
     /// How a `number` living in an array's payload is held.
     ///
     /// `number[]` is one type, so a function taking one sees every array in
@@ -310,6 +337,50 @@ impl UnionInfo {
 #[derive(Clone)]
 pub struct SumInfo {
     pub members: Vec<Ty>,
+}
+
+/// One `<T extends C = D>`, as the two things a use of it needs: what it must
+/// satisfy, and what it is when the use says nothing.
+#[derive(Clone)]
+pub struct TypeParam<'a> {
+    pub name: String,
+    pub constraint: Option<&'a TSType<'a>>,
+    pub default: Option<&'a TSType<'a>>,
+}
+
+/// A `function f<T>(x: A): B`, kept whole until a call site says what `T` is.
+#[derive(Clone)]
+pub struct GenericFn<'a> {
+    pub file: FileId,
+    /// The name before mangling, which is what an error message says.
+    pub name: String,
+    pub params: Vec<TypeParam<'a>>,
+    pub decl: &'a Function<'a>,
+}
+
+/// One instantiation of a generic function./// One instantiation of a generic function.
+///
+/// The name is what the call site emits a call to and what the emitter defines,
+/// so the two cannot disagree about which body a set of arguments picked. The
+/// node is the declaration, which is how the builder finds the syntax again.
+#[derive(Clone)]
+pub struct FnInstance {
+    pub file: FileId,
+    pub node: NodeId,
+    pub scope: u32,
+    pub key: String,
+}
+
+/// A `type X<T, U = D> = body`, kept whole until something uses it./// A `type X<T, U = D> = body`, kept whole until something uses it.
+///
+/// The body is the syntax rather than a `Ty`, because there is no type to make
+/// until the arguments are known: `X<string>` and `X<number>` are two answers
+/// to one declaration and neither exists before it is written.
+#[derive(Clone)]
+pub struct GenericAlias<'a> {
+    pub file: FileId,
+    pub params: Vec<TypeParam<'a>>,
+    pub body: &'a TSType<'a>,
 }
 
 /// One `enum`. Every member's value is known at compile time, so a read of one
@@ -438,6 +509,12 @@ pub struct Export<'a> {
     class: Option<String>,
     shape: Option<u32>,
     alias: Option<(FileId, &'a TSType<'a>)>,
+    /// A `type X<T> = ...` and an `interface I<T> { ... }`. Neither has a type
+    /// until something gives it arguments, so what crosses the boundary is the
+    /// declaration rather than a layout index.
+    generic_alias: Option<GenericAlias<'a>>,
+    generic_shape: Option<(FileId, &'a TSInterfaceDeclaration<'a>)>,
+    generic_fn: Option<GenericFn<'a>>,
     var: Option<SymbolId>,
     enumeration: Option<String>,
     /// `export * as ns from "./m"`.
@@ -450,6 +527,9 @@ impl Export<'_> {
             && self.class.is_none()
             && self.shape.is_none()
             && self.alias.is_none()
+            && self.generic_alias.is_none()
+            && self.generic_shape.is_none()
+            && self.generic_fn.is_none()
             && self.var.is_none()
             && self.enumeration.is_none()
             && self.module.is_none()
@@ -457,7 +537,10 @@ impl Export<'_> {
 
     /// True when importing this name brings code across, not just a type.
     fn is_value(&self) -> bool {
-        self.func.is_some() || self.class.is_some() || self.var.is_some()
+        self.func.is_some()
+            || self.class.is_some()
+            || self.var.is_some()
+            || self.generic_fn.is_some()
     }
 }
 
@@ -480,6 +563,30 @@ pub struct Infer<'a> {
     /// A body is resolved in the file that wrote it, which is why the file it
     /// came from travels with it.
     aliases: Vec<HashMap<String, (FileId, &'a TSType<'a>)>>,
+    /// A `type X<T> = ...`, by name: which file declared it, its parameter
+    /// list and its body. A generic alias is not resolved where it is written
+    /// but where it is used, once per set of arguments.
+    generic_aliases: Vec<HashMap<String, GenericAlias<'a>>>,
+    /// An `interface I<T> { ... }`, by name. One layout per set of arguments,
+    /// which is what makes a generic type cost nothing: there is no `I` at run
+    /// time, only the layouts a program actually asked for.
+    generic_shapes: Vec<HashMap<String, (FileId, &'a TSInterfaceDeclaration<'a>)>>,
+    /// A `function f<T>(...)`, by name. It has no signature until a call site
+    /// says what `T` is, so what is kept is the declaration.
+    generic_fns: Vec<HashMap<String, GenericFn<'a>>>,
+    /// The instantiation each `(file, name, arguments)` already produced, so a
+    /// second call with the same arguments calls the first body.
+    fn_instances: HashMap<(FileId, String, Vec<Ty>), String>,
+    /// Bodies still to be typed, queued because typing one may ask for
+    /// another.
+    pending_instances: Vec<(GenericFn<'a>, HashMap<String, Ty>, u32, String)>,
+    /// The layout each `(file, name, arguments)` instantiation interned to.
+    ///
+    /// Reserved before the body is resolved, so a type that mentions itself
+    /// finds the slot rather than instantiating again forever.
+    instantiations: HashMap<(FileId, String, Vec<Ty>), u32>,
+    /// The type each parameter in scope stands for, innermost last.
+    type_params: Vec<HashMap<String, Ty>>,
     shape_by_name: Vec<HashMap<String, u32>>,
     exports: Vec<HashMap<String, Export<'a>>>,
     /// Every global key handed out, so a second `Point` gets a second key
@@ -504,6 +611,8 @@ pub struct Infer<'a> {
     narrowed: HashMap<String, Ty>,
     /// Final pass: record per-node reprs instead of only propagating.
     recording: bool,
+    /// Which instantiation is being typed, or zero for the program itself.
+    scope: u32,
     this_sym: Vec<Ty>,
     loop_facts: Vec<LoopFact>,
     /// Lambdas written inline as an array method's callback.
@@ -591,6 +700,13 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         file: 0,
         code: Vec::new(),
         aliases: vec![HashMap::default(); n],
+        generic_aliases: vec![HashMap::default(); n],
+        generic_shapes: vec![HashMap::default(); n],
+        generic_fns: vec![HashMap::default(); n],
+        fn_instances: HashMap::default(),
+        pending_instances: Vec::new(),
+        instantiations: HashMap::default(),
+        type_params: Vec::new(),
         shape_by_name: vec![HashMap::default(); n],
         exports: vec![HashMap::default(); n],
         taken: HashSet::default(),
@@ -607,6 +723,7 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         yield_ty: None,
         narrowed: HashMap::default(),
         recording: false,
+        scope: 0,
         this_sym: Vec::new(),
         loop_facts: Vec::new(),
         elem_cb: HashSet::default(),
@@ -675,6 +792,10 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
 
     // Pass A: type every expression, bind variable types, report type errors.
     inf.each_file(|inf, p| inf.typecheck(p));
+    // A generic function's body is typed once per set of type arguments a call
+    // site asked for, and typing one may ask for another, so this runs until
+    // the queue is empty rather than as part of the walk.
+    inf.drain_instances();
     if !inf.errors.is_empty() {
         return Err(inf.errors);
     }

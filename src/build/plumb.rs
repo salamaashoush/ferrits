@@ -6,6 +6,7 @@ use super::*;
 impl<'a> Builder<'a> {
     pub fn new(a: &'a Analysis, graph: &'a Graph<'a>) -> Builder<'a> {
         Builder {
+            scope: 0,
             a,
             graph,
             file: 0,
@@ -110,7 +111,19 @@ impl<'a> Builder<'a> {
         i
     }
 
+    /// What an expression's type is, under whichever instantiation is being
+    /// built.
+    ///
+    /// A generic function's second set of type arguments types the same
+    /// syntax again, so the same `NodeId` means two things and the scope says
+    /// which. The fall-back is what the first set found, which is what
+    /// everything outside a generic body has.
     pub(in crate::build) fn node_ty(&self, id: NodeId) -> Ty {
+        if self.scope != 0 {
+            if let Some(t) = self.a.scoped_ty.get(&(self.scope, id)) {
+                return t.clone();
+            }
+        }
         self.a.ty.get(&id).cloned().unwrap_or(Ty::Void)
     }
 
@@ -128,10 +141,20 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn var_ty(&self, sym: SymbolId) -> Ty {
+        if self.scope != 0 {
+            if let Some(t) = self.a.scoped_var_ty.get(&(self.scope, sym)) {
+                return t.clone();
+            }
+        }
         self.a.var_ty.get(&sym).cloned().unwrap_or(Ty::Void)
     }
 
     pub(in crate::build) fn node_repr(&self, id: NodeId) -> Repr {
+        if self.scope != 0 {
+            if let Some(r) = self.a.scoped_repr.get(&(self.scope, id)) {
+                return *r;
+            }
+        }
         self.a.repr.get(&id).copied().unwrap_or(Repr::Int)
     }
 

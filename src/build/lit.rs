@@ -433,7 +433,9 @@ impl<'a> Builder<'a> {
                     Operand::Const(Const::Str(i))
                 }
                 None => {
-                    let mr = if m.is_num() { Repr::F64 } else { Repr::F64 };
+                    // Every member is read out of the cell in the form it was
+                    // stored in, and a `number` goes in as a double.
+                    let mr = Repr::F64;
                     let inner = self.into_temp(
                         RValue::SumGet { value: o.clone(), ty: m.clone() },
                         m.clone(),

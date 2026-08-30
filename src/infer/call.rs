@@ -1723,6 +1723,15 @@ impl<'a> Infer<'a> {
                 }
             }
             let shadowed = self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s));
+            // A generic function has no signature yet: which one this call
+            // wants is decided from what it was given, and the body it names
+            // is compiled for that answer alone.
+            if !shadowed {
+                let file = self.file as usize;
+                if let Some(g) = self.generic_fns[file].get(&name).cloned() {
+                    return self.tc_generic_call(c, &g);
+                }
+            }
             if let Some(sig) = self.fn_sig(&name).cloned().filter(|_| !shadowed) {
                 let what = format!("`{name}`");
                 return self.tc_sig_call(c, &sig, &what);
@@ -1747,7 +1756,7 @@ impl<'a> Infer<'a> {
     /// Checks a call against a signature. Everything past the fixed parameters
     /// goes to the rest, so `f(a, b, c)` against `f(a, ...more)` checks `b`
     /// and `c` against the element type rather than against nothing.
-    fn tc_sig_call(&mut self, c: &'a CallExpression<'a>, sig: &FnSig, what: &str) -> Ty {
+    pub(super) fn tc_sig_call(&mut self, c: &'a CallExpression<'a>, sig: &FnSig, what: &str) -> Ty {
         let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
         let Some(flat) = self.flat_args(c) else { return sig.ret.clone() };
         let n = flat.len();

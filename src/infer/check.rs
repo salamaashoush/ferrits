@@ -77,8 +77,26 @@ impl<'a> Infer<'a> {
 
     fn tc_function(&mut self, f: &'a Function<'a>) {
         let Some(id) = &f.id else { return };
+        // A generic one has no signature and no body of its own: each set of
+        // type arguments a call site asked for is typed separately, from the
+        // queue `drain_instances` walks.
+        if f.type_parameters.is_some() {
+            return;
+        }
         let Some(name) = self.fn_key(id.name.as_str()).cloned() else { return };
         let sig = self.a.fns[&name].clone();
+        self.tc_body_of(f, &name, &sig);
+    }
+
+    /// One function body, against the signature it is being compiled for.
+    ///
+    /// Separate from `tc_function` because an instantiation names a signature
+    /// the declaration does not: two of them are the same syntax and two
+    /// different sets of types, so what the body is checked against comes from
+    /// the caller.
+    pub(super) fn tc_body_of(&mut self, f: &'a Function<'a>, name: &str, sig: &FnSig) {
+        let name = name.to_string();
+        let sig = sig.clone();
         self.bind_params(&f.params, &sig.params);
         let prev = self.cur_fn.replace(FnKey::Free(name));
         let prev_yield = std::mem::replace(
@@ -486,7 +504,7 @@ impl<'a> Infer<'a> {
                             None => Ty::Class("Error".into()),
                         };
                         if let Some(sym) = self.binding_sym(id) {
-                            self.a.var_ty.insert(sym, ty);
+                            self.set_var_ty(sym, ty);
                             self.a.var_mut.insert(sym, false);
                         }
                     }
@@ -562,7 +580,7 @@ impl<'a> Infer<'a> {
         match pat {
             BindingPattern::BindingIdentifier(id) => {
                 if let Some(s) = self.binding_sym(id) {
-                    self.a.var_ty.insert(s, ty);
+                    self.set_var_ty(s, ty);
                     self.a.var_mut.insert(s, mutable);
                 }
             }
@@ -682,7 +700,7 @@ impl<'a> Infer<'a> {
                 self.err(d.span, "cannot declare a variable of type void");
             }
             if let Some(s) = self.binding_sym(id) {
-                self.a.var_ty.insert(s, ty);
+                self.set_var_ty(s, ty);
                 self.a
                     .var_mut
                     .insert(s, decl.kind != VariableDeclarationKind::Const);

@@ -65,7 +65,7 @@ impl<'a> Infer<'a> {
         if !matches!(hint.inner(), Ty::Sum(_) | Ty::Unknown) {
             return None;
         }
-        self.a.tagged_members(hint.inner())?.into_iter().find(|m| want(m))
+        self.a.tagged_members(hint.inner())?.into_iter().find(want)
     }
 
     fn tc_expr_inner(&mut self, e: &'a Expression<'a>, hint: Option<&Ty>) -> Ty {
@@ -133,7 +133,7 @@ impl<'a> Infer<'a> {
                             return t;
                         }
                     }
-                    match self.a.var_ty.get(&s) {
+                    match self.var_ty_of(s) {
                         Some(t) => t.clone(),
                         None => match self.fn_sig(id.name.as_str()) {
                             Some(f) => Ty::Fn(Box::new(crate::ty::FnTy {
@@ -852,7 +852,7 @@ impl<'a> Infer<'a> {
                         self.a.captured.insert(s);
                     }
                     self.narrowed.remove(&format!("v{}", s.index()));
-                    self.a.var_ty.get(&s).cloned().unwrap_or(Ty::Num)
+                    self.var_ty_of(s).cloned().unwrap_or(Ty::Num)
                 }
                 None => {
                     self.err(id.span, format!("`{}` is not defined", id.name));
@@ -935,7 +935,7 @@ impl<'a> Infer<'a> {
                     if self.cur_fn.is_some() && self.a.is_global.contains(&s) {
                         self.a.captured.insert(s);
                     }
-                    self.a.var_ty.get(&s).cloned().unwrap_or(Ty::Num)
+                    self.var_ty_of(s).cloned().unwrap_or(Ty::Num)
                 }
                 None => {
                     self.err(id.span, format!("`{}` is not defined", id.name));
@@ -1728,7 +1728,7 @@ impl<'a> Infer<'a> {
         match e {
             Expression::Identifier(id) => self
                 .sym_of(id)
-                .and_then(|s| self.a.var_ty.get(&s).cloned())
+                .and_then(|s| self.var_ty_of(s).cloned())
                 .unwrap_or(Ty::Num),
             Expression::ThisExpression(_) => {
                 self.this_sym.last().cloned().unwrap_or(Ty::Num)

@@ -213,7 +213,9 @@ impl<'a> Builder<'a> {
                             self.rt_call("ts_json_null", vec![w.clone()], Ty::Void, Repr::Int);
                         self.emit(StmtKind::Eval(call));
                     } else {
-                        let mr = if m.is_num() { Repr::F64 } else { Repr::F64 };
+                        // A member comes out of the cell in the form it went
+                        // in, and a `number` goes in as a double.
+                        let mr = Repr::F64;
                         let inner = self.into_temp(
                             RValue::SumGet { value: v.clone(), ty: m.clone() },
                             m.clone(),

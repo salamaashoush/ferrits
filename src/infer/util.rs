@@ -77,16 +77,42 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn set_ty(&mut self, node: NodeId, t: Ty) -> Ty {
-        self.a.ty.insert(node, t.clone());
+        if self.scope == 0 {
+            self.a.ty.insert(node, t.clone());
+        } else {
+            self.a.scoped_ty.insert((self.scope, node), t.clone());
+        }
         t
     }
 
     pub(super) fn set_repr(&mut self, node: NodeId, r: Repr) -> Repr {
         let r = if self.force_f64 { Repr::F64 } else { r };
         if self.recording {
-            self.a.repr.insert(node, r);
+            if self.scope == 0 {
+                self.a.repr.insert(node, r);
+            } else {
+                self.a.scoped_repr.insert((self.scope, node), r);
+            }
         }
         r
+    }
+
+    /// What a variable holds, under whichever instantiation is being typed.
+    pub(super) fn set_var_ty(&mut self, s: SymbolId, t: Ty) {
+        if self.scope == 0 {
+            self.a.var_ty.insert(s, t);
+        } else {
+            self.a.scoped_var_ty.insert((self.scope, s), t);
+        }
+    }
+
+    pub(super) fn var_ty_of(&self, s: SymbolId) -> Option<&Ty> {
+        if self.scope != 0 {
+            if let Some(t) = self.a.scoped_var_ty.get(&(self.scope, s)) {
+                return Some(t);
+            }
+        }
+        self.a.var_ty.get(&s)
     }
 
     pub(super) fn demote_var(&mut self, s: SymbolId) {

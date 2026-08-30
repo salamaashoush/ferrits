@@ -157,6 +157,15 @@ impl<'a> Infer<'a> {
         if let Some(t) = e.alias {
             self.aliases[file].insert(local.to_string(), t);
         }
+        if let Some(g) = e.generic_alias {
+            self.generic_aliases[file].insert(local.to_string(), g);
+        }
+        if let Some(d) = e.generic_shape {
+            self.generic_shapes[file].insert(local.to_string(), d);
+        }
+        if let Some(g) = e.generic_fn {
+            self.generic_fns[file].insert(local.to_string(), g);
+        }
         if let Some(k) = &e.enumeration {
             self.a.enum_scope[file].insert(local.to_string(), k.clone());
         }
@@ -294,6 +303,9 @@ impl<'a> Infer<'a> {
             class: self.a.class_scope[file].get(name).cloned(),
             shape: self.shape_by_name[file].get(name).copied(),
             alias: self.aliases[file].get(name).copied(),
+            generic_alias: self.generic_aliases[file].get(name).cloned(),
+            generic_shape: self.generic_shapes[file].get(name).copied(),
+            generic_fn: self.generic_fns[file].get(name).cloned(),
             enumeration: self.a.enum_scope[file].get(name).cloned(),
             var: None,
             module: None,
@@ -464,15 +476,35 @@ impl<'a> Infer<'a> {
         let file = self.file as usize;
         for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
             match stmt {
+                // A generic declaration has no layout and no type of its own:
+                // `I<string>` and `I<number>` are two answers, and neither
+                // exists until something asks. So it is kept whole and
+                // instantiated where it is used.
                 Statement::TSInterfaceDeclaration(d) => {
                     let name = d.id.name.as_str().to_string();
+                    if d.type_parameters.is_some() {
+                        self.generic_shapes[file].insert(name, (self.file, d));
+                        continue;
+                    }
                     let idx = self.a.shapes.len() as u32;
                     self.a.shapes.push(Shape { name: Some(name.clone()), ..Default::default() });
                     self.shape_by_name[file].insert(name, idx);
                 }
                 Statement::TSTypeAliasDeclaration(d) => {
-                    self.aliases[file]
-                        .insert(d.id.name.as_str().to_string(), (self.file, &d.type_annotation));
+                    let name = d.id.name.as_str().to_string();
+                    if let Some(ps) = &d.type_parameters {
+                        let params = type_params_of(ps);
+                        self.generic_aliases[file].insert(
+                            name,
+                            crate::infer::GenericAlias {
+                                file: self.file,
+                                params,
+                                body: &d.type_annotation,
+                            },
+                        );
+                        continue;
+                    }
+                    self.aliases[file].insert(name, (self.file, &d.type_annotation));
                 }
                 _ => {}
             }
@@ -483,6 +515,11 @@ impl<'a> Infer<'a> {
         let file = self.file as usize;
         for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
             let Statement::TSInterfaceDeclaration(d) = stmt else { continue };
+            // A generic one has no layout until something asks for it with
+            // arguments, and `instantiate` builds it then.
+            if d.type_parameters.is_some() {
+                continue;
+            }
             if !d.extends.is_empty() {
                 self.err(d.span, "interface `extends` is not supported");
             }
@@ -612,9 +649,22 @@ impl<'a> Infer<'a> {
             self.collect_member(r, &mut n, &mut lits, &mut members);
         }
 
-        // A literal is a `string` at run time, so a union that already has one
-        // gains nothing by carrying the literals separately, and carrying both
-        // would give a narrowing two members to answer with.
+        self.assemble_union(span, n, lits, members)
+    }
+
+    /// The type a collected set of members makes, once the nullish part and
+    /// the string literals have been separated out.
+    ///
+    /// It is the tail of `union_ty` and it has a second caller: `T[K]` over a
+    /// set of keys is the union of what each names, and that union has to be
+    /// built the same way or two spellings of one type would not be equal.
+    fn assemble_union(
+        &mut self,
+        span: Span,
+        n: Nullish,
+        mut lits: Vec<String>,
+        mut members: Vec<Ty>,
+    ) -> Ty {
         if !lits.is_empty() {
             lits.sort();
             lits.dedup();
@@ -627,7 +677,6 @@ impl<'a> Infer<'a> {
                 members.push(set);
             }
         }
-
         match members.len() {
             0 => match (n.null, n.undef) {
                 (true, false) => Ty::Null,
@@ -689,7 +738,259 @@ impl<'a> Infer<'a> {
         }
     }
 
-    /// The tags for `unknown`'s six shapes.
+    /// `T[K]`, where `K` may name one key or a set of them.
+    fn indexed_access(&mut self, span: Span, obj: &Ty, key: &Ty) -> Ty {
+        let one = |me: &mut Self, name: &str| -> Ty {
+            match obj.inner() {
+                Ty::Shape(i) => match me.a.shapes[*i as usize].field(name) {
+                    Some((_, f)) => f.ty.clone(),
+                    None => {
+                        me.err(span, format!("`{obj}` has no property `{name}`"));
+                        Ty::Never
+                    }
+                },
+                Ty::Dict(v) => (**v).clone().opt(),
+                other => {
+                    me.err(span, format!("`{other}` cannot be indexed by a type"));
+                    Ty::Never
+                }
+            }
+        };
+        match key {
+            Ty::StrLit(n) => one(self, n),
+            Ty::StrSet(ns) => {
+                let ns = ns.clone();
+                let mut members: Vec<Ty> = Vec::new();
+                let mut n = Nullish { null: false, undef: false };
+                let mut lits: Vec<String> = Vec::new();
+                for name in &ns {
+                    let t = one(self, name);
+                    self.collect_member(t, &mut n, &mut lits, &mut members);
+                }
+                self.assemble_union(span, n, lits, members)
+            }
+            Ty::Str => match obj.inner() {
+                Ty::Dict(v) => (**v).clone().opt(),
+                other => {
+                    self.err(span, format!("`{other}` cannot be indexed by `string`"));
+                    Ty::Never
+                }
+            },
+            other => {
+                self.err(span, format!("`{other}` is not a set of property names"));
+                Ty::Never
+            }
+        }
+    }
+
+    /// Whether `a extends b` holds, which is what a conditional type asks.
+    ///
+    /// It is assignability with one addition the value world has no use for:
+    /// `never` extends everything, because a type with no values satisfies
+    /// every constraint vacuously.
+    fn extends(&mut self, a: &Ty, b: &Ty) -> bool {
+        if *a == Ty::Never {
+            return true;
+        }
+        self.compatible(a, b)
+    }
+
+    /// `{ [K in keyof T]: body }`, as a layout with one field per key.
+    fn mapped_type(&mut self, m: &'a TSMappedType<'a>) -> Ty {
+        let keys = self.resolve(&m.constraint);
+        let names: Vec<String> = match &keys {
+            Ty::StrLit(v) => vec![v.clone()],
+            Ty::StrSet(vs) => vs.clone(),
+            // Mapping over `string` keeps a record a record: there is no field
+            // list to write out, and the body is what every value becomes.
+            Ty::Str => {
+                let Some(body) = &m.type_annotation else {
+                    self.err(m.span, "a mapped type needs a value type");
+                    return Ty::Num;
+                };
+                let mut scope = HashMap::default();
+                scope.insert(m.key.name.as_str().to_string(), Ty::Str);
+                self.type_params.push(scope);
+                let v = self.resolve(body);
+                self.type_params.pop();
+                return Ty::Dict(Box::new(v));
+            }
+            Ty::Never => Vec::new(),
+            other => {
+                self.err(m.span, format!("a mapped type's keys have to be names, got `{other}`"));
+                return Ty::Num;
+            }
+        };
+        let Some(body) = &m.type_annotation else {
+            self.err(m.span, "a mapped type needs a value type");
+            return Ty::Num;
+        };
+        let param = m.key.name.as_str().to_string();
+        let mut fields: Vec<Field> = Vec::new();
+        for name in names {
+            let mut scope = HashMap::default();
+            scope.insert(param.clone(), Ty::StrLit(name.clone()));
+            self.type_params.push(scope);
+            let mut ty = self.resolve(body);
+            self.type_params.pop();
+            // `?` adds optionality and `-?` takes it away; without either the
+            // field keeps whatever the body gave it.
+            match m.optional {
+                Some(TSMappedTypeModifierOperator::True | TSMappedTypeModifierOperator::Plus) => {
+                    ty = ty.opt();
+                }
+                Some(TSMappedTypeModifierOperator::Minus) => ty = ty.inner().clone(),
+                None => {}
+            }
+            fields.push(Field { name, ty, repr: Repr::Int });
+        }
+        Ty::Shape(self.intern_shape(fields))
+    }
+
+    /// `X<A, B>`, resolved once per set of arguments.    /// `X<A, B>`, resolved once per set of arguments.
+    ///
+    /// A generic alias is its body with the parameters bound; a generic
+    /// interface is a layout of its own, reserved before its fields are
+    /// resolved so that a type mentioning itself finds the slot rather than
+    /// instantiating again. That reservation is what makes
+    /// `CommandDef<T>` holding a `Record<string, CommandDef<unknown>>`
+    /// terminate.
+    fn instantiate(&mut self, name: &str, r: &'a TSTypeReference<'a>) -> Ty {
+        let file = self.file as usize;
+        let written: Vec<&'a TSType<'a>> = match &r.type_arguments {
+            Some(a) => a.params.iter().collect(),
+            None => Vec::new(),
+        };
+
+        if let Some(g) = self.generic_aliases[file].get(name).cloned() {
+            let Some(args) = self.bind_type_args(r.span, name, g.file, &g.params, &written)
+            else {
+                return Ty::Num;
+            };
+            let save = self.file;
+            self.file = g.file;
+            self.type_params.push(args);
+            let t = self.resolve(g.body);
+            self.type_params.pop();
+            self.file = save;
+            return t;
+        }
+
+        let Some((from, d)) = self.generic_shapes[file].get(name).copied() else {
+            return Ty::Num;
+        };
+        let params: Vec<crate::infer::TypeParam<'a>> =
+            d.type_parameters.as_ref().map(|ps| type_params_of(ps)).unwrap_or_default();
+        let Some(args) = self.bind_type_args(r.span, name, from, &params, &written) else {
+            return Ty::Num;
+        };
+        let key: Vec<Ty> =
+            params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
+        // Keyed on the file that declared it, not the one that used it: two
+        // files importing one interface and giving it the same arguments name
+        // one layout, and a layout compared by index has to be that one.
+        let id = (from, name.to_string(), key);
+        if let Some(i) = self.instantiations.get(&id) {
+            return Ty::Shape(*i);
+        }
+        if self.type_params.len() > 32 {
+            self.err(r.span, format!("`{name}` instantiates itself without end"));
+            return Ty::Num;
+        }
+        let idx = self.a.shapes.len() as u32;
+        self.a.shapes.push(Shape { name: Some(name.to_string()), ..Default::default() });
+        self.instantiations.insert(id.clone(), idx);
+        self.a.shape_origin.insert(idx, (name.to_string(), id.2));
+        if !d.extends.is_empty() {
+            self.err(d.span, "interface `extends` is not supported");
+        }
+        // The body names types in its own file's scope, which is not the
+        // scope of whoever wrote the arguments.
+        let save = self.file;
+        self.file = from;
+        self.type_params.push(args);
+        let value = self.index_value(&d.body.body);
+        let built = match value {
+            Some(v) => Some(Ty::Dict(Box::new(v))),
+            None => {
+                let mut fields = self.signature_fields(&d.body.body);
+                let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
+                fields.sort_by(layout_cmp);
+                let sh = &mut self.a.shapes[idx as usize];
+                sh.fields = fields;
+                sh.keys = keys;
+                None
+            }
+        };
+        self.type_params.pop();
+        self.file = save;
+        built.unwrap_or(Ty::Shape(idx))
+    }
+
+    /// The arguments a use gives a generic declaration, filled out with the
+    /// defaults it declared.
+    fn bind_type_args(
+        &mut self,
+        span: Span,
+        name: &str,
+        home: FileId,
+        params: &[crate::infer::TypeParam<'a>],
+        written: &[&'a TSType<'a>],
+    ) -> Option<HashMap<String, Ty>> {
+        if written.len() > params.len() {
+            self.err(
+                span,
+                format!(
+                    "`{name}` takes {} type argument(s) and was given {}",
+                    params.len(),
+                    written.len()
+                ),
+            );
+            return None;
+        }
+        let mut out: HashMap<String, Ty> = HashMap::default();
+        for (i, p) in params.iter().enumerate() {
+            // A default and a constraint are the declaration's own syntax, so
+            // they name types in the declaring file's scope. The arguments
+            // written at the use are not: they name types where they were
+            // written. `CommandDef` used bare in another file resolved its
+            // default `ArgsDef` in that file, which does not import it.
+            let in_scope = |me: &mut Self, t: &'a TSType<'a>, out: &HashMap<String, Ty>| {
+                let save = me.file;
+                me.file = home;
+                me.type_params.push(out.clone());
+                let ty = me.resolve(t);
+                me.type_params.pop();
+                me.file = save;
+                ty
+            };
+            let t = match (written.get(i), p.default, p.constraint) {
+                // `CommandDef<any>` says the argument does not matter, and
+                // what a constrained parameter is when it does not matter is
+                // the constraint: that is the most general type the
+                // declaration accepts. Without this the argument would be
+                // `unknown`, which satisfies no constraint and makes every use
+                // of it inside the body an error about the wrong thing.
+                (Some(TSType::TSAnyKeyword(_)), _, Some(c)) => {
+                    in_scope(self, c, &out)
+                }
+                (Some(w), _, _) => self.resolve(w),
+                (None, Some(d), _) => in_scope(self, d, &out),
+                (None, None, Some(c)) => in_scope(self, c, &out),
+                (None, None, None) => {
+                    self.err(
+                        span,
+                        format!("`{name}` needs a type argument for `{}`", p.name),
+                    );
+                    return None;
+                }
+            };
+            out.insert(p.name.clone(), t);
+        }
+        Some(out)
+    }
+
+    /// The tags for `unknown`'s six shapes.    /// The tags for `unknown`'s six shapes.
     ///
     /// They go in the same table every other sum member's tag comes from, so a
     /// `string` inside an `unknown` and a `string` inside a `string | number`
@@ -1213,7 +1514,18 @@ impl<'a> Infer<'a> {
                     }
                     _ => {}
                 }
+                // A parameter in scope stands for whatever the instantiation
+                // bound it to, and it shadows a type of the same name, which
+                // is what `T` means inside the declaration that named it.
+                if let Some(t) = self.type_params.iter().rev().find_map(|s| s.get(&n)) {
+                    return t.clone();
+                }
                 let file = self.file as usize;
+                if self.generic_aliases[file].contains_key(&n)
+                    || self.generic_shapes[file].contains_key(&n)
+                {
+                    return self.instantiate(&n, r);
+                }
                 if let Some(k) = self.a.enum_scope[file].get(&n) {
                     return self.a.enums[k].ty();
                 }
@@ -1241,6 +1553,58 @@ impl<'a> Infer<'a> {
             {
                 self.resolve(&o.type_annotation)
             }
+            // `keyof T` is the set of names, which is a set of string literals
+            // for a layout and `string` for a record, whose keys are not known
+            // until it runs.
+            TSType::TSTypeOperatorType(o)
+                if o.operator == TSTypeOperatorOperator::Keyof =>
+            {
+                let t = self.resolve(&o.type_annotation);
+                match t.inner() {
+                    Ty::Shape(i) => {
+                        let mut names: Vec<String> = self.a.shapes[*i as usize]
+                            .fields
+                            .iter()
+                            .map(|f| f.name.clone())
+                            .collect();
+                        names.sort();
+                        names.dedup();
+                        match names.len() {
+                            0 => Ty::Never,
+                            1 => Ty::StrLit(names.remove(0)),
+                            _ => Ty::StrSet(names),
+                        }
+                    }
+                    Ty::Dict(_) | Ty::Map(..) => Ty::Str,
+                    other => {
+                        self.err(o.span, format!("`keyof` needs an object, got `{other}`"));
+                        Ty::Never
+                    }
+                }
+            }
+            // `T[K]`. A layout answers the field's type, and a set of keys
+            // answers the union of what each names, which is what a mapped
+            // type over `keyof T` reads.
+            TSType::TSIndexedAccessType(ix) => {
+                let obj = self.resolve(&ix.object_type);
+                let key = self.resolve(&ix.index_type);
+                self.indexed_access(ix.span, &obj, &key)
+            }
+            // `A extends B ? X : Y`, decided here rather than deferred: every
+            // type this compiler has is known once its arguments are, so there
+            // is no case where the answer depends on something later.
+            TSType::TSConditionalType(c) => {
+                let check = self.resolve(&c.check_type);
+                let extends = self.resolve(&c.extends_type);
+                if self.extends(&check, &extends) {
+                    self.resolve(&c.true_type)
+                } else {
+                    self.resolve(&c.false_type)
+                }
+            }
+            // `{ [K in keyof T]: F<T[K]> }`. One field per key, with `K` bound
+            // to that key while its type is resolved, so the body may name it.
+            TSType::TSMappedType(m) => self.mapped_type(m),
             // `"fulfilled"` as a type. Only string literals: a numeric
             // literal type would need the value to survive into a `number`,
             // which has no spare bit pattern to distinguish it from any other
@@ -1282,7 +1646,7 @@ impl<'a> Infer<'a> {
         }
     }
 
-    fn param_types(&mut self, params: &'a FormalParameters<'a>) -> Vec<Ty> {
+    pub(super) fn param_types(&mut self, params: &'a FormalParameters<'a>) -> Vec<Ty> {
         let mut out: Vec<Ty> = params
             .items
             .iter()
@@ -1915,6 +2279,21 @@ impl<'a> Infer<'a> {
                 continue;
             };
             let local = id.name.as_str().to_string();
+            // A generic function has no signature until a call site says what
+            // its parameters are, so what is kept is the declaration and the
+            // signature is built once per set of arguments.
+            if let Some(ps) = &f.type_parameters {
+                self.generic_fns[file].insert(
+                    local.clone(),
+                    crate::infer::GenericFn {
+                        file: self.file,
+                        name: local,
+                        params: type_params_of(ps),
+                        decl: f,
+                    },
+                );
+                continue;
+            }
             let name = self.unique(&local);
             self.a.fn_scope[file].insert(local, name.clone());
             let params = self.param_types(&f.params);
@@ -2115,14 +2494,14 @@ fn declared_names(d: &Declaration<'_>) -> Vec<String> {
 /// An `async` function's declared type is what the caller sees, and the body
 /// returns what is inside it. Writing `Promise<T>` and returning `T` is the
 /// only shape the language allows, so the two differ by exactly this.
-fn unwrap_async(declared: Ty, is_async: bool) -> Ty {
+pub(super) fn unwrap_async(declared: Ty, is_async: bool) -> Ty {
     match (&declared, is_async) {
         (Ty::Promise(t), true) => (**t).clone(),
         _ => declared,
     }
 }
 
-fn required_args(params: &FormalParameters<'_>) -> usize {
+pub(super) fn required_args(params: &FormalParameters<'_>) -> usize {
     params
         .items
         .iter()
@@ -2158,4 +2537,18 @@ pub fn is_integral(v: f64) -> bool {
 /// same type and compares unequal to the first.
 fn opt_if(ty: Ty, n: Nullish) -> Ty {
     if n.null || n.undef { ty.opt_with(n) } else { ty }
+}
+
+/// The parameters a declaration takes, as the checker reads them.
+fn type_params_of<'a>(
+    ps: &'a TSTypeParameterDeclaration<'a>,
+) -> Vec<crate::infer::TypeParam<'a>> {
+    ps.params
+        .iter()
+        .map(|p| crate::infer::TypeParam {
+            name: p.name.name.as_str().to_string(),
+            constraint: p.constraint.as_ref(),
+            default: p.default.as_ref(),
+        })
+        .collect()
 }
