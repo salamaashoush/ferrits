@@ -1648,6 +1648,18 @@ impl<'a> Infer<'a> {
                     Ty::Num
                 }
             },
+            // `object` says only that a value is not a primitive, which is
+            // not enough to lay one out or to count one: what releases an
+            // array is not what releases a class. The type that says which is
+            // what a program has to write instead.
+            TSType::TSObjectKeyword(_) => {
+                self.err(
+                    t.span(),
+                    "`object` says a value is not a primitive and nothing about which \
+                     one it is; name the type, or use `unknown` and narrow it",
+                );
+                Ty::Unknown
+            }
             // `unknown` is the six shapes a value from outside can have, and
             // the tags for them are handed out here so a widening anywhere
             // later finds them.

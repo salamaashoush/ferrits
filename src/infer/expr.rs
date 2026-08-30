@@ -2,7 +2,6 @@
 //! answers, and the narrowing a test implies.
 
 use super::*;
-use super::check::{stmt_returns};
 use super::decl::{is_import_meta, string_literal};
 
 /// `Math` calls whose result is a whole number when their argument is one.
@@ -370,6 +369,13 @@ impl<'a> Infer<'a> {
                         // `null || x` and `undefined ?? x` are always `x`.
                         if matches!(narrowed, Ty::Null | Ty::Undef) {
                             rt
+                        } else if l.operator == LogicalOperator::Coalesce && !lt.is_opt() {
+                            // A left that cannot be nullish is the answer, and
+                            // the right is never evaluated. TypeScript types it
+                            // that way too, and it is what a store makes true:
+                            // `x = "a"; x ?? "b"` is `"a"` however `x` was
+                            // declared.
+                            narrowed
                         } else if self.compatible(&rt, &narrowed) {
                             narrowed
                         } else if self.compatible(&narrowed, &rt) {
@@ -423,6 +429,14 @@ impl<'a> Infer<'a> {
                     AssignmentOperator::Assign => {
                         let got = self.tc_expr(&a.right, Some(&target));
                         self.check(a.right.span(), &got, &target);
+                        // A store is what a path holds from here on, which is
+                        // the same kind of fact a test proves and is recorded
+                        // the same way. It is what makes a variable given a
+                        // value on the branch where it had none readable after
+                        // the branch rejoins.
+                        if let Some(key) = self.assign_key(&a.left) {
+                            self.narrowed.insert(key, got);
+                        }
                     }
                     // Every arithmetic and bitwise operator the binary form
                     // has, because `x op= y` is `x = x op y`. Seven were
@@ -593,7 +607,18 @@ impl<'a> Infer<'a> {
                     let v = (**v).clone();
                     for prop in &o.properties {
                         let ObjectPropertyKind::ObjectProperty(pr) = prop else {
-                            self.err(o.span, "spreading into a record is not supported yet");
+                            let ObjectPropertyKind::SpreadProperty(sp) = prop else { continue };
+                            let from = self.tc_expr(&sp.argument, Some(&Ty::Dict(Box::new(v.clone()))));
+                            match from.inner() {
+                                Ty::Dict(w) => {
+                                    let w = (**w).clone();
+                                    self.check(sp.span, &w, &v);
+                                }
+                                other => self.err(
+                                    sp.span,
+                                    format!("spreading `{other}` into a record needs a record"),
+                                ),
+                            }
                             continue;
                         };
                         if crate::infer::prop_name(&pr.key).is_none() {
@@ -799,8 +824,15 @@ impl<'a> Infer<'a> {
             }
             B::Equality | B::StrictEquality | B::Inequality | B::StrictInequality => {
                 let nullish = |t: &Ty| matches!(t, Ty::Null | Ty::Undef);
-                let null_cmp = (nullish(&l) && (r.is_opt() || r.is_ptr()))
-                    || (nullish(&r) && (l.is_opt() || l.is_ptr()));
+                // A test against `null` reads the type the path was declared
+                // with, not the one a store or an earlier test narrowed it to.
+                // `let x: number | null = null; x = 7; x !== null` is legal
+                // TypeScript and the test is what a reader writes to say so;
+                // asking the narrowed type made it an error about `number`.
+                let ld = self.declared_ty(&b.left).unwrap_or_else(|| l.clone());
+                let rd = self.declared_ty(&b.right).unwrap_or_else(|| r.clone());
+                let null_cmp = (nullish(&l) && (rd.is_opt() || rd.is_ptr()))
+                    || (nullish(&r) && (ld.is_opt() || ld.is_ptr()));
                 if !null_cmp && !self.compatible(&l, &r) && !self.compatible(&r, &l) {
                     self.err(b.span, format!("cannot compare `{l}` with `{r}`"));
                 }
@@ -1378,7 +1410,14 @@ impl<'a> Infer<'a> {
 
     /// A canonical name for an access path, so `r.note` and `this.head.next`
     /// can be narrowed the same way a plain variable is.
-    fn path_key(&self, e: &Expression<'_>) -> Option<String> {
+    /// The type a path was declared with, before any test or store narrowed
+    /// it. `None` where the expression is not a path.
+    fn declared_ty(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
+        self.path_key(e)?;
+        Some(self.path_ty(e))
+    }
+
+    pub(super) fn path_key(&self, e: &Expression<'_>) -> Option<String> {
         match e {
             Expression::Identifier(id) => self.sym_of(id).map(|s| format!("v{}", s.index())),
             Expression::ThisExpression(_) => Some("this".into()),
@@ -1407,16 +1446,42 @@ impl<'a> Infer<'a> {
     /// proved never escapes the block it was written in, and a list that does
     /// not go through this simply does not get the narrowing rather than
     /// getting it wrongly.
+    /// The path an assignment target names, where it is one a test could have
+    /// narrowed. Only a name and a chain of properties: anything computed is
+    /// not a path a later read can be matched against.
+    fn assign_key(&mut self, t: &'a AssignmentTarget<'a>) -> Option<String> {
+        match t {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                self.sym_of(id).map(|s| format!("v{}", s.index()))
+            }
+            AssignmentTarget::StaticMemberExpression(m) => {
+                let base = self.path_key(&m.object)?;
+                Some(format!("{base}.{}", m.property.name))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn tc_seq(&mut self, stmts: &'a [Statement<'a>]) {
-        let saved = self.narrowed.clone();
+        // Nothing is undone here. A statement that narrows does its own
+        // undoing and an `if` joins its branches, and an assignment is not a
+        // hypothesis to undo at all: it is what the variable holds from there
+        // on, and restoring the whole map at every block boundary threw that
+        // away.
         for st in stmts {
             self.tc_stmt(st);
-            if let Statement::IfStatement(i) = st {
-                if i.alternate.is_none() && stmt_returns(&i.consequent) {
-                    self.narrow(&i.test, false);
-                }
-            }
         }
+    }
+
+    /// A body that may run any number of times, including none.
+    ///
+    /// What it assigns is therefore not what the variable holds afterwards, so
+    /// nothing it proves leaves it. Without this a `while` that assigns on
+    /// some iteration would have narrowed the variable for the code after the
+    /// loop, which is the one place assignment narrowing is unsound.
+    pub(super) fn tc_maybe(&mut self, f: impl FnOnce(&mut Self)) {
+        let saved = self.narrowed.clone();
+        f(self);
         self.narrowed = saved;
     }
 

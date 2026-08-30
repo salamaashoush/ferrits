@@ -226,6 +226,10 @@ impl<'a> Infer<'a> {
 
         let prev = self.cur_fn.replace(FnKey::Lambda(node));
         let prev_async = std::mem::replace(&mut self.in_async, is_async);
+        // What a lambda's body proves is about that body. It runs whenever it
+        // is called rather than where it is written, so nothing it establishes
+        // holds for the code after it.
+        let outer = self.narrowed.clone();
         match &body {
             LamBody::Block(b) => self.tc_seq(&b.statements),
             LamBody::Expr(e) => {
@@ -237,6 +241,7 @@ impl<'a> Infer<'a> {
         }
         self.cur_fn = prev;
         self.in_async = prev_async;
+        self.narrowed = outer;
 
         let caps = self.free_vars(params, &body);
         // A captured variable that is also assigned must be shared, not copied,

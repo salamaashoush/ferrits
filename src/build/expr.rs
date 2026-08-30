@@ -583,6 +583,46 @@ impl<'a> Builder<'a> {
             return Ok(self.join_parts(parts));
         }
 
+        // A test against `null` or `undefined` where the other side is held in
+        // a register rather than as a pointer is decided here: the checker
+        // allows the test because the path was declared nullable, and a store
+        // or an earlier test is what proved it is not. Comparing the two
+        // anyway asked the emitter for a `double` against a pointer.
+        if matches!(
+            b.operator,
+            BinaryOperator::StrictEquality
+                | BinaryOperator::StrictInequality
+                | BinaryOperator::Equality
+                | BinaryOperator::Inequality
+        ) {
+            let nullish = |e: &Expression<'a>| {
+                matches!(e, Expression::NullLiteral(_))
+                    || matches!(e, Expression::Identifier(i) if i.name == "undefined")
+            };
+            let other = match (nullish(&b.left), nullish(&b.right)) {
+                (true, false) => Some(&b.right),
+                (false, true) => Some(&b.left),
+                _ => None,
+            };
+            if let Some(e) = other {
+                let t = self.a.ty.get(&e.node_id()).cloned().unwrap_or(Ty::Void);
+                if !t.is_opt() && !t.is_ptr() && !matches!(t, Ty::Null | Ty::Undef) {
+                    // The operand is still evaluated: `f() === null` calls `f`.
+                    let (rv, et, er) = self.expr(e)?;
+                    let _ = self.materialise(rv, et, er);
+                    let eq = matches!(
+                        b.operator,
+                        BinaryOperator::StrictEquality | BinaryOperator::Equality
+                    );
+                    return Ok((
+                        RValue::Use(Operand::Const(Const::Bool(!eq))),
+                        Ty::Bool,
+                        Repr::Int,
+                    ));
+                }
+            }
+        }
+
         // `typeof x === "string"` over a tagged value is a test on the tag,
         // not a string built and then compared.
         //

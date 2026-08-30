@@ -1642,7 +1642,16 @@ impl<'a> Infer<'a> {
             // A field holding a function is callable through the property that
             // names it. It is not a method: there is no receiver, and the call
             // goes through the closure the field holds.
-            if let Some((ft, optional)) = self.callable_field(&recv, &prop) {
+            if let Some((ft, declared_opt)) = self.callable_field(&recv, &prop) {
+                // A test that ruled the field's `undefined` out is what makes
+                // the call legal, so what decides is the narrowed type of the
+                // path rather than what the layout declares. Reading only the
+                // declaration meant `if (c.f === undefined) return;` did not
+                // let `c.f()` through.
+                let optional = match self.path_key(&c.callee).and_then(|k| self.narrowed.get(&k)) {
+                    Some(t) => t.nullish().is_some_and(|n| n.undef),
+                    None => declared_opt,
+                };
                 for (arg, want) in c.arguments.iter().zip(&ft.params) {
                     if let Some(e) = arg.as_expression() {
                         let got = self.tc_expr(e, Some(want));

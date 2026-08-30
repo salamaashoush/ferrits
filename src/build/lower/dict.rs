@@ -62,8 +62,28 @@ impl<'a> Builder<'a> {
         let rv = self.dict_new(vty, ty.clone());
         let d = self.into_temp(rv, ty.clone(), Repr::F64);
         for p in &o.properties {
+            // `{ ...a, b: 1 }`: a spread is every entry of the source written
+            // in, and a later property of the same name replaces one a spread
+            // put there, which is the order this loop already walks.
             let ObjectPropertyKind::ObjectProperty(prop) = p else {
-                return err(self.file, o.span, "spreading into a record is not supported yet");
+                let ObjectPropertyKind::SpreadProperty(sp) = p else { continue };
+                let (rv, st, sr) = self.expr(&sp.argument)?;
+                if !matches!(st.inner(), Ty::Dict(_)) {
+                    return err(
+                        self.file,
+                        sp.span,
+                        format!("spreading `{st}` into a record needs a record"),
+                    );
+                }
+                let src = self.materialise(rv, st, sr);
+                let call = self.rt_call(
+                    "ts_map_extend",
+                    vec![d.clone(), src],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(call));
+                continue;
             };
             let Some(name) = crate::infer::prop_name(&prop.key) else {
                 return err(self.file, prop.span, "a record's key has to be a literal here");

@@ -97,6 +97,10 @@ impl<'a> Infer<'a> {
     pub(super) fn tc_body_of(&mut self, f: &'a Function<'a>, name: &str, sig: &FnSig) {
         let name = name.to_string();
         let sig = sig.clone();
+        // A body knows nothing about the paths another body narrowed, and a
+        // block no longer unwinds what it proved, so this is where the slate
+        // is cleared.
+        let outer = std::mem::take(&mut self.narrowed);
         self.bind_params(&f.params, &sig.params);
         let prev = self.cur_fn.replace(FnKey::Free(name));
         let prev_yield = std::mem::replace(
@@ -115,6 +119,7 @@ impl<'a> Infer<'a> {
         self.yield_ty = prev_yield;
         self.in_async = prev_async;
         self.cur_fn = prev;
+        self.narrowed = outer;
     }
 
     fn tc_class(&mut self, class: &'a Class<'a>, name: &str) {
@@ -351,23 +356,40 @@ impl<'a> Infer<'a> {
             Statement::BlockStatement(b) => self.tc_seq(&b.body),
             Statement::IfStatement(s) => {
                 self.tc_cond(&s.test);
+                let before = self.narrowed.clone();
+
                 let saved = self.narrow(&s.test, true);
                 self.tc_stmt(&s.consequent);
-                self.unnarrow(saved);
+                let after_then = std::mem::replace(&mut self.narrowed, before.clone());
+                let then_exits = stmt_returns(&s.consequent);
+                drop(saved);
+
+                let saved = self.narrow(&s.test, false);
+                let mut else_exits = false;
                 if let Some(a) = &s.alternate {
-                    let saved = self.narrow(&s.test, false);
                     self.tc_stmt(a);
-                    self.unnarrow(saved);
+                    else_exits = stmt_returns(a);
                 }
+                let after_else = std::mem::replace(&mut self.narrowed, before.clone());
+                drop(saved);
+
+                // What a path holds past the `if` is what the branch that ran
+                // left it as. Where both can run and they disagree, nothing is
+                // known that was not known before, and a branch that cannot
+                // fall through says nothing about what follows: that last case
+                // is what makes `if (x === undefined) return;` narrow the rest
+                // of the function.
+                self.narrowed =
+                    join_branches(&before, after_then, then_exits, after_else, else_exits);
             }
             Statement::WhileStatement(s) => {
                 self.tc_cond(&s.test);
                 let saved = self.narrow(&s.test, true);
-                self.tc_stmt(&s.body);
+                self.tc_maybe(|me| me.tc_stmt(&s.body));
                 self.unnarrow(saved);
             }
             Statement::DoWhileStatement(s) => {
-                self.tc_stmt(&s.body);
+                self.tc_maybe(|me| me.tc_stmt(&s.body));
                 self.tc_cond(&s.test);
             }
             Statement::ForStatement(s) => {
@@ -383,10 +405,12 @@ impl<'a> Infer<'a> {
                 if let Some(t) = &s.test {
                     self.tc_cond(t);
                 }
-                self.tc_stmt(&s.body);
-                if let Some(u) = &s.update {
-                    self.tc_expr(u, None);
-                }
+                self.tc_maybe(|me| {
+                    me.tc_stmt(&s.body);
+                    if let Some(u) = &s.update {
+                        me.tc_expr(u, None);
+                    }
+                });
             }
             Statement::ForOfStatement(s) => {
                 let arr = self.tc_expr(&s.right, None);
@@ -454,7 +478,7 @@ impl<'a> Infer<'a> {
                 } else {
                     self.err(s.span, "`for...of` needs a `const`/`let` binding");
                 }
-                self.tc_stmt(&s.body);
+                self.tc_maybe(|me| me.tc_stmt(&s.body));
             }
             // `for...in` enumerates property names, which for a layout are
             // the ones it declares and for an array are its indices written
@@ -480,7 +504,7 @@ impl<'a> Infer<'a> {
                 } else {
                     self.err(s.span, "`for...in` needs a `const`/`let` binding");
                 }
-                self.tc_stmt(&s.body);
+                self.tc_maybe(|me| me.tc_stmt(&s.body));
             }
             Statement::ThrowStatement(t) => {
                 let ty = self.tc_expr(&t.argument, None);
@@ -489,7 +513,10 @@ impl<'a> Infer<'a> {
                 }
             }
             Statement::TryStatement(t) => {
-                self.tc_seq(&t.block.body);
+                // A `try` may stop anywhere in it, so what it assigned is not
+                // what holds after; the same for a handler, which may not run
+                // at all.
+                self.tc_maybe(|me| me.tc_seq(&t.block.body));
                 if let Some(f) = &t.finalizer {
                     self.tc_seq(&f.body);
                 }
@@ -508,7 +535,7 @@ impl<'a> Infer<'a> {
                             self.a.var_mut.insert(sym, false);
                         }
                     }
-                    self.tc_seq(&h.body.body);
+                    self.tc_maybe(|me| me.tc_seq(&h.body.body));
                 }
             }
             Statement::SwitchStatement(s) => {
@@ -520,9 +547,13 @@ impl<'a> Infer<'a> {
                             self.err(t.span(), format!("cannot compare `{got}` with `{d}`"));
                         }
                     }
-                    for st in &case.consequent {
-                        self.tc_stmt(st);
-                    }
+                    // One arm of several, so what it assigned is not what
+                    // holds after the switch.
+                    self.tc_maybe(|me| {
+                        for st in &case.consequent {
+                            me.tc_stmt(st);
+                        }
+                    });
                 }
             }
             Statement::LabeledStatement(l) => self.tc_stmt(&l.body),
@@ -723,6 +754,40 @@ impl<'a> Infer<'a> {
                     .var_mut
                     .insert(s, decl.kind != VariableDeclarationKind::Const);
             }
+        }
+    }
+}
+
+/// What is known after an `if`, from what each branch left known.
+///
+/// A fact here is either a test that proved something or a store that made it
+/// so, and the two join the same way: a path both branches agree about keeps
+/// the agreement, and one they do not falls back to what was known before
+/// them. A branch that cannot fall through contributes nothing at all.
+fn join_branches(
+    before: &Narrowed,
+    then_side: Narrowed,
+    then_exits: bool,
+    else_side: Narrowed,
+    else_exits: bool,
+) -> Narrowed {
+    match (then_exits, else_exits) {
+        (true, true) => before.clone(),
+        (true, false) => else_side,
+        (false, true) => then_side,
+        (false, false) => {
+            let mut out: Narrowed = Narrowed::default();
+            for (k, v) in &then_side {
+                if else_side.get(k) == Some(v) {
+                    out.insert(k.clone(), v.clone());
+                } else if let Some(b) = before.get(k) {
+                    out.insert(k.clone(), b.clone());
+                }
+            }
+            for (k, b) in before {
+                out.entry(k.clone()).or_insert_with(|| b.clone());
+            }
+            out
         }
     }
 }

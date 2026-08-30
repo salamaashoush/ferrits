@@ -24,3 +24,4 @@ extern const TsElemOps ts_elem_array;
 extern const TsElemOps ts_elem_iter;
 
 #endif
+void ts_map_extend(TsMap *into, TsMap *from);

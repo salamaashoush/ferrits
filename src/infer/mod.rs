@@ -182,6 +182,14 @@ impl Analysis {
 }
 
 /// Keeps a name to what an LLVM identifier accepts.
+/// What is known about each path beyond its declared type, by the key
+/// `path_key` gives it.
+///
+/// A fact in here is either a test that proved something or a store that made
+/// it so. The two are the same kind of fact and join the same way, which is
+/// what `join_branches` does at every `if`.
+pub(crate) type Narrowed = HashMap<String, Ty>;
+
 pub fn sanitise_name(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '.' { c } else { '_' }).collect()
 }
@@ -618,7 +626,7 @@ pub struct Infer<'a> {
     /// is a generator.
     yield_ty: Option<Ty>,
     /// Flow-narrowed types, keyed by a canonical access path.
-    narrowed: HashMap<String, Ty>,
+    narrowed: Narrowed,
     /// Final pass: record per-node reprs instead of only propagating.
     recording: bool,
     /// Which instantiation is being typed, or zero for the program itself.
@@ -731,7 +739,7 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         unchecked_index: opts.unchecked_index,
         in_async: false,
         yield_ty: None,
-        narrowed: HashMap::default(),
+        narrowed: Narrowed::default(),
         recording: false,
         scope: 0,
         this_sym: Vec::new(),

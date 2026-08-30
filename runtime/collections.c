@@ -994,3 +994,25 @@ TsArray *ts_str_chars(TsString *s) {
   }
   return out;
 }
+
+// Every entry of `from` written into `into`, which is what `{ ...a, ...b }`
+// over two records is. A key in both takes the later value, which is the order
+// the standard gives and the order the caller writes the spreads in.
+void ts_map_extend(TsMap *into, TsMap *from) {
+  if (!into || !from) return;
+  for (int64_t i = 0; i < from->used; i++) {
+    if (!from->entries[i].live) continue;
+    MapEntry *e = &from->entries[i];
+    void *slot = ts_map_insert(into, e->kn, e->ks);
+    // The slot holds whatever the map holds: a counted value takes a
+    // reference, and raw bits are copied as they are.
+    if (into->vops) {
+      void *v;
+      memcpy(&v, &e->val, 8);
+      into->vops->dup(v);
+      memcpy(slot, &v, 8);
+    } else {
+      memcpy(slot, &e->val, 8);
+    }
+  }
+}
