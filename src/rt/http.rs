@@ -42,4 +42,31 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_headers_set", "void", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_headers_has", "i32", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_headers_delete", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+
+    // `node:http`'s own server, which is the same one under listeners: the
+    // request listener is handed a response to fill in, and the promise that
+    // finishing it settles is what `serve`'s machinery parks on.
+    rt("ts_http_create_server", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_http_listen", "void", &["ptr", "ptr", "double"], Flag::LOOP),
+    rt("ts_res_status", "void", &["ptr", "double"], Flag::LOOP),
+    rt("ts_res_write", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_res_write_bytes", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_res_end", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_res_end_str", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_res_end_bytes", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_res_set_header", "void", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_res_get_header", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_msg_header_record", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // What `req.on("data")` and `req.on("end")` store. The body is already
+    // buffered by the time a handler runs, so neither leaves anything on the
+    // loop; they carry `LOOP` because `http.c` owns it and `abi-check` holds
+    // the flag against the unit that defines a helper rather than against what
+    // it does.
+    rt("ts_msg_on_data", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_msg_on_end", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_http_address_info", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_http_on_request", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_http_on_listening", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_http_on_close", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_http_on_error", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
 ];

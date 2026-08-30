@@ -25,6 +25,11 @@
 
 use super::*;
 
+/// What `server.address()` answers, which is the record `net` uses too.
+fn http_address(r: &mut dyn Ret) -> Result<Ty, String> {
+    record::ty(r, "AddressInfo")
+}
+
 members! {
     "http" {
         // Port zero asks the kernel for one, and `server.port` is what it gave.
@@ -40,13 +45,73 @@ members! {
         opt2 serve(Num, (Fn(Request) -> (Await<Response>)), Str) -> (Promise<Server>) =
             Lower::Rt("ts_serve", &[AtOr(2, S("127.0.0.1")), At(0), At(1)]);
 
-        // Node's own. `createServer` hands a request and a mutable response to
-        // a callback and every one of its methods is an event away from the
-        // last; it is an adapter over the surface above rather than a second
-        // implementation, and it is not written yet.
-        fn createServer((Fn(Request) -> Void)) -> Void = Lower::Todo;
+        // Node's own, which is an adapter over the surface above rather than a
+        // second implementation. The request listener is handed a message to
+        // read and a response to fill in, and finishing the second settles the
+        // promise `serve`'s own parking, ordering and batching already handle.
+        opt0 createServer((Fn(IncomingMessage, ServerResponse) -> Void)) -> HttpServer =
+            Lower::Custom(crate::build::lower::http::create_server);
+        // The client half, which needs a client: an HTTP/1.1 request writer, a
+        // response parser, and pooling so it is not one socket per request.
         fn request(Str) -> Void = Lower::Todo;
         fn get(Str) -> Void = Lower::Todo;
+    }
+
+    // Node's own server, which is the same `TsHttp` `Server` is. A program
+    // uses one shape or the other and the runtime refuses the mix by name: a
+    // server started with `serve` answers its handler and has no listeners.
+    "http.Server.prototype" {
+        fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn removeListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        opt1 listen(Num, Str, Str) -> Self =
+            Lower::Custom(crate::build::lower::http::listen);
+        fn address() -> _ from http_address =
+            Lower::Rt("ts_http_address_info", &[Recv, Ops]);
+        fn close() -> (Promise<Void>) = Lower::Rt("ts_http_close", &[Recv]);
+    }
+
+    // What a request listener reads. Node's `IncomingMessage`, which is the
+    // same object a `Request` is: `headers` is a plain record here and a
+    // `Headers` there, which is node's difference rather than this one's.
+    "http.IncomingMessage.prototype" {
+        prop method() -> Str = Lower::Rt("ts_msg_method", &[Recv]);
+        prop url() -> Str = Lower::Rt("ts_msg_url", &[Recv]);
+        prop headers() -> (Record<Str>) = Lower::Rt("ts_msg_header_record", &[Recv]);
+        // The body, which node reads as a stream: `data` then `end`, delivered
+        // after the request listener has returned. `src/api/event.rs` carries
+        // what each hands over.
+        fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn removeListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        // Declared and not built. It would make a `data` chunk a string rather
+        // than the bytes, which is a second type for one event and a decision
+        // about how a listener's parameter is spelled; answering it wrongly is
+        // a chunk that prints as `<Buffer ...>` under node and as a string
+        // here.
+        fn setEncoding(Str) -> Self = Lower::Todo;
+    }
+
+    // What it fills in. Nothing here sends anything until `end`, which is what
+    // makes one write per response possible: the head is decided by then.
+    "http.ServerResponse.prototype" {
+        set statusCode(Num) -> Void = Lower::Rt("ts_res_status", &[Recv, At(0)]);
+        prop statusCode() -> Num = Lower::Rt("ts_msg_status", &[Recv]);
+        // Node's second argument is an object of headers. An object literal
+        // is a layout rather than a record here, so a member taking one is
+        // what that waits on; a program that writes it gets an error naming
+        // the arity rather than a header set that quietly did nothing.
+        fn writeHead(Num) -> Self = Lower::Custom(crate::build::lower::http::write_head);
+        fn setHeader(Str, Str) -> Void =
+            Lower::Rt("ts_res_set_header", &[Recv, At(0), At(1)]);
+        fn getHeader(Str) -> (Null<Str>) =
+            Lower::Rt("ts_res_get_header", &[Recv, At(0)]);
+        fn write(Str) -> Void = Lower::Rt("ts_res_write", &[Recv, At(0)]);
+        opt0 end(Str) -> Void = Lower::Custom(crate::build::lower::http::end);
     }
 
     "Server.prototype" {

@@ -38,6 +38,7 @@
 #include "async.h"
 #include "collections.h"
 #include "encoding.h"
+#include "emitter.h"
 #include "except.h"
 #include "net.h"
 #include "poll.h"
@@ -157,7 +158,6 @@ typedef struct TsHeaders {
 
 static TsHeaders *headers_new(int32_t owned) {
   TsHeaders *h = ts_alloc((int64_t)sizeof(TsHeaders));
-  memset(h, 0, sizeof *h);
   h->rc = 1;
   h->kind = TS_OBJ_HEADERS;
   h->owned = owned;
@@ -392,7 +392,52 @@ typedef struct TsMessage {
   // one, which is every request a client sent in one go.
   TsHttp *conn;
   TsHeaders *headers;
+  // The node-shaped response, which is a `ServerResponse` rather than a
+  // `Response`: the handler is handed one to fill in and finishes it later.
+  // NULL for every message `serve` makes, which is all of them until a program
+  // calls `createServer`.
+  struct SrvRes *srv;
+  // What `req.on("data")` and `req.on("end")` registered.
+  //
+  // Node's `IncomingMessage` is a stream and a program reads its body by
+  // listening for the bytes. The bytes are already here by the time a handler
+  // runs, `serve` having buffered them, so what these are for is the shape
+  // rather than the plumbing: a listener registers and then returns, and the
+  // body is handed over after that.
+  TsListener *on_data;
+  TsListener *on_end;
 } TsMessage;
+
+// What a `ServerResponse` is over a `Response`: somewhere to accumulate the
+// body, and the promise `end` settles.
+//
+// The promise is why this is an adapter rather than a second server. A handler
+// answering a promise is a path `serve` already has, with the parking, the
+// ordering and the batching already written; `createServer` builds one, hands
+// the program a response object, and lets `end` settle it. Everything after
+// that is the code that was already there.
+typedef struct SrvRes {
+  char *out;
+  int64_t len;
+  int64_t cap;
+  TsPromise *done;
+  int32_t ended;
+  // Whether `write` was called before `end`.
+  //
+  // Node's framing follows from when the head has to go out. `end(body)` alone
+  // knows the length, so it sends a `content-length`; a `write` before it does
+  // not, so the head is already gone by the time the length is known and the
+  // body has to be chunked. The chunks are framed as they are written here
+  // rather than at the end, so the boundaries are the ones the program made
+  // and the bytes on the wire are node's.
+  int32_t chunked;
+} SrvRes;
+
+// Defined with the node-shaped server at the end of this file, and needed
+// where a message is released and where a handler is called.
+static void http_events_free(TsHttp *h);
+static SrvRes *srv_of(TsMessage *m);
+static void msg_deliver_body(TsMessage *m);
 
 // A body still arriving belongs to the connection reading it, and these are
 // the two things a message needs from one. They are defined with the
@@ -402,8 +447,11 @@ static void conn_await_body(TsMessage *m, TsPromise *p, int bytes);
 static TsStream *conn_body_stream(TsMessage *m);
 
 static TsMessage *msg_new(void) {
+  // `ts_alloc` hands back a block that is already zero, which is what every
+  // field but the three below wants. Clearing it again here was a second
+  // memset of the whole message, twice a request: one for what was asked and
+  // one for what is being answered.
   TsMessage *m = ts_alloc((int64_t)sizeof(TsMessage));
-  memset(m, 0, sizeof *m);
   m->rc = 1;
   m->kind = TS_OBJ_MSG;
   m->status = 200;
@@ -435,6 +483,12 @@ void ts_msg_drop(void *p) {
     free((void *)(uintptr_t)m->url);
   }
   if (m->raw_owned) free((void *)(uintptr_t)m->raw);
+  if (m->srv) {
+    free(m->srv->out);
+    if (m->srv->done) ts_promise_drop(m->srv->done);
+    free(m->srv);
+    m->srv = NULL;
+  }
   if (m->stream) {
     // The connection is what fills it and the connection is going, so the
     // stream is told before it is dropped: a stream still expecting bytes
@@ -444,6 +498,13 @@ void ts_msg_drop(void *p) {
   }
   if (m->body) ts_str_drop(m->body);
   if (m->headers) ts_headers_drop(m->headers);
+  // A message that was never handed its body still holds what registered for
+  // it, and one of those listeners may have captured the message: the count
+  // would then never reach here at all if this were the only place they were
+  // let go of, which is why `msg_deliver_body` clears them the moment the body
+  // is over. This is the message nothing listened to.
+  tsi_listeners_free(&m->on_data);
+  tsi_listeners_free(&m->on_end);
   ts_free(m, (int64_t)sizeof(TsMessage));
 }
 
@@ -504,6 +565,23 @@ double ts_msg_status(TsMessage *m) { return (double)m->status; }
 // taken out of it.
 static int body_disturbed(TsMessage *m) {
   return m->body_used || (m->stream && tsi_stream_disturbed(m->stream));
+}
+
+// A body that has already arrived, as bytes.
+//
+// The two ways one is held are the two ways it can arrive: `raw` where it came
+// in with its headers and is borrowed where it lies, and `body` where it was
+// built from a string. Both `bytes()` on the Web `Request` and `data` on
+// node's `IncomingMessage` want the same answer, and this is the one place
+// that knows how to give it: the two surfaces are two types over one message,
+// and a second copy of this is how they would start to disagree about what a
+// body is.
+static TsArray *tsi_msg_buffered_bytes(TsMessage *m) {
+  if (m->body) return ts_encode_utf8(m->body);
+  int64_t n = m->raw ? m->raw_len : 0;
+  TsArray *a = ts_array_new(1, n, NULL);
+  if (n) memcpy(a->data, m->raw, (size_t)n);
+  return a;
 }
 
 static int body_taken(TsMessage *m) {
@@ -623,13 +701,7 @@ TsPromise *ts_msg_bytes(TsMessage *m) {
     tsi_promise_settle_array(p, a);
     return p;
   }
-  if (m->body) {
-    a = ts_encode_utf8(m->body);
-  } else {
-    int64_t n = m->raw ? m->raw_len : 0;
-    a = ts_array_new(1, n, NULL);
-    if (n) memcpy(a->data, m->raw, (size_t)n);
-  }
+  a = tsi_msg_buffered_bytes(m);
   tsi_promise_settle_array(p, a);
   return p;
 }
@@ -718,6 +790,21 @@ struct TsHttp {
   // environment without counting it, and the release pass then freed it under
   // the server.
   void *handler;
+  // The node-shaped surface, which is the same server under listeners. A
+  // program uses one shape or the other: `serve` takes a handler and
+  // `createServer` registers a `request` listener, and the two are told apart
+  // by which of these is set.
+  TsListener *on_request;
+  TsListener *on_listening;
+  TsListener *on_close;
+  TsListener *on_error;
+  // How to release the `ServerResponse` this hands a listener, which is a
+  // message and is released through the table the compiler emitted.
+  const TsElemOps *msg_ops;
+  // Started by `createServer` rather than by `serve`, which decides who the
+  // bind reports to: node's reports through the `listening` event and this
+  // one's answers the promise `serve` returned.
+  int32_t node_shaped;
   TsPromise *done;
   int32_t local_port;
   char local[64];
@@ -830,6 +917,7 @@ void ts_http_drop(void *p) {
   http_shut(h);
   if (h->out) ts_stream_drop(h->out);
   if (h->handler) ts_closure_drop(h->handler);
+  http_events_free(h);
   if (h->done) ts_promise_drop(h->done);
   if (h->server) ts_http_drop(h->server);
   if (h->req) ts_msg_drop(h->req);
@@ -843,7 +931,6 @@ TS_ELEM_OPS(ts_elem_http, void, ts_http_dup, ts_http_drop);
 
 static TsHttp *http_new(int fd, int32_t role) {
   TsHttp *h = ts_alloc((int64_t)sizeof(TsHttp));
-  memset(h, 0, sizeof *h);
   h->rc = 1;
   h->kind = TS_OBJ_HTTP;
   h->fd = fd;
@@ -1198,10 +1285,17 @@ static int render(TsHttp *c, TsMessage *res, int keep_alive) {
   // A body that is a stream has no length to declare, so it goes out chunked
   // and a chunk at a time. That is the only body this does not write here.
   int streamed = !res->body && !res->raw && res->stream;
+  // A `ServerResponse` whose body was written a piece at a time is already
+  // framed: the chunk headers went into the buffer as each `write` made one.
+  int pre_chunked = res->srv && res->srv->chunked;
   if (res->body) {
     body = ts_str_flatten(res->body);
     body_len = (size_t)res->body->len;
-    text_body = 1;
+    // A `Response` built from a string gets `text/plain;charset=UTF-8`,
+    // because that is what the specification says extracting a body from one
+    // does. A `ServerResponse` gets nothing: node sends no content type a
+    // handler did not set, and adding one would be a header node never sent.
+    text_body = !res->srv;
   } else if (res->raw) {
     body = res->raw;
     body_len = (size_t)res->raw_len;
@@ -1238,7 +1332,7 @@ static int render(TsHttp *c, TsMessage *res, int keep_alive) {
   if (text_body && (!h || headers_find(h, "content-type", 12) < 0)) {
     CORK_LIT("content-type: text/plain;charset=UTF-8\r\n");
   }
-  if (streamed) {
+  if (streamed || pre_chunked) {
     CORK_LIT("transfer-encoding: chunked\r\n");
   } else if (!h || headers_find(h, "content-length", 14) < 0) {
     CORK_LIT("content-length: ");
@@ -1455,8 +1549,34 @@ static void out_pump(TsHttp *c) {
 // one: `Awaitable<Response>` in `src/api/http.rs` is what accepts both, and the
 // kind word in the first eight bytes is what tells them apart here. Nothing had
 // to be passed alongside to say which.
+// The handler, in whichever of the two shapes this server has.
+//
+// `serve` answers a `Response` or a promise of one. `createServer` is handed a
+// response to fill in and finishes it later, so what it answers is the promise
+// that finishing settles: from here down the two are the same path, which is
+// what makes this an adapter rather than a second server.
 static void *call_handler(TsHttp *c, TsMessage *req) {
-  const TsClosureRef *h = c->server->handler;
+  TsHttp *s = c->server;
+  if (s->on_request) {
+    TsMessage *res = msg_new();
+    SrvRes *r = srv_of(res);
+    r->done = ts_promise_new_of(s->msg_ops);
+    // One for the promise this answers with, one for the listener's argument.
+    ts_promise_dup(r->done);
+    TsPromise *answer = r->done;
+    ts_msg_dup(req);
+    void *args[2] = { req, res };
+    tsi_emit(&s->on_request, args, 2);
+    // After the listener has returned and not during it, which is the whole of
+    // what an event surface promises: a handler registers for the body on the
+    // line after it was handed the request, and a body delivered inside the
+    // emit would arrive before anything had asked for it.
+    msg_deliver_body(req);
+    ts_msg_drop(req);
+    ts_msg_drop(res);
+    return answer;
+  }
+  const TsClosureRef *h = s->handler;
   if (!h) return NULL;
   void *(*f)(void *, void *) = (void *(*)(void *, void *))h->code;
   return f(h->env, req);
@@ -2226,6 +2346,15 @@ void tsi_http_listening(void *server, int fd, const char *address, int32_t port,
     ts_http_drop(s);
     return;
   }
+  if (s->node_shaped) {
+    // Node reports the bind through the event and through the callback that
+    // registered for it, not through a value. The promise settles so that
+    // nothing is left waiting on it, and the reference the bind took is given
+    // back here rather than travelling with it.
+    tsi_promise_settle_ptr(opened, s);
+    tsi_emit0(&s->on_listening);
+    return;
+  }
   // The promise hands the server over; the reference `serve` took for the bind
   // is the one that travels.
   tsi_promise_settle_ptr(opened, s);
@@ -2275,4 +2404,271 @@ TsPromise *ts_http_close(TsHttp *h) {
   if (h->done && !ts_promise_settled(h->done)) tsi_promise_settle_void(h->done);
   tsi_promise_settle_void(p);
   return p;
+}
+
+// ------------------------------------------------------- node's own server
+//
+// `http.createServer` over `serve`, which is what it is: the request listener
+// is handed a message to fill in and a promise settles when it says it is
+// finished, and the parking, the ordering and the batching are the ones
+// `serve` already had. Nothing below is a second server.
+//
+// The one thing that is genuinely different is the shape of the answer. A
+// `serve` handler is a function from a request to a response and cannot be
+// half done; a `ServerResponse` is mutable and is finished by a call that may
+// come turns later, which is why it carries a promise rather than being one.
+
+// The same record `net` and `dgram` answer, in **alphabetical order**, which
+// is the layout the compiler gives the shape and is not the order node prints
+// them in. `abi-check` compares the two.
+typedef struct {
+  TsString *address;
+  TsString *family;
+  double port;
+} TsRecAddressInfo;
+
+static SrvRes *srv_of(TsMessage *m) {
+  if (!m->srv) {
+    m->srv = calloc(1, sizeof(SrvRes));
+    if (!m->srv) trap("out of memory building a response");
+  }
+  return m->srv;
+}
+
+static void srv_append(TsMessage *m, const char *data, int64_t n) {
+  if (n <= 0) return;
+  SrvRes *r = srv_of(m);
+  if (r->len + n > r->cap) {
+    int64_t want = r->cap ? r->cap * 2 : 256;
+    while (want < r->len + n) want *= 2;
+    char *grown = realloc(r->out, (size_t)want);
+    if (!grown) trap("out of memory building a response");
+    r->out = grown;
+    r->cap = want;
+  }
+  memcpy(r->out + r->len, data, (size_t)n);
+  r->len += n;
+}
+
+// `res.statusCode = n` and `res.writeHead(n, headers?)`. Node lets both set
+// the status and the second also set headers, and neither sends anything: the
+// head goes out when the body is finished, which is what makes a single write
+// per response possible at all.
+void ts_res_status(TsMessage *m, double status) {
+  int32_t code = (int32_t)status;
+  if (code < 100 || code > 599) {
+    tsi_throw_message("a response status has to be between 100 and 599");
+  }
+  m->status = code;
+}
+
+// One chunk, framed. A zero-length `write` sends nothing, because a
+// zero-length chunk is what ends the body.
+static void srv_chunk(TsMessage *m, const char *data, int64_t n) {
+  SrvRes *r = srv_of(m);
+  r->chunked = 1;
+  if (n <= 0) return;
+  char head[24];
+  int k = snprintf(head, sizeof head, "%llx\r\n", (unsigned long long)n);
+  srv_append(m, head, k);
+  srv_append(m, data, n);
+  srv_append(m, "\r\n", 2);
+}
+
+void ts_res_write(TsMessage *m, TsString *chunk) {
+  if (!chunk) return;
+  srv_chunk(m, ts_str_flatten(chunk), chunk->len);
+}
+
+void ts_res_write_bytes(TsMessage *m, TsArray *chunk) {
+  if (!chunk) return;
+  srv_chunk(m, chunk->data, chunk->len);
+}
+
+// The end of the response, which is what settles the promise the handler
+// answered with. Everything after this is `serve`'s.
+//
+// The body is buffered and sent with a `Content-Length` rather than chunked.
+// Node chunks when a handler writes more than once and has not set a length,
+// so the bytes on the wire differ there; what a client reads does not, and the
+// framing is the one thing about this that is not yet node's.
+static void res_finish(TsMessage *m) {
+  SrvRes *r = srv_of(m);
+  if (r->ended) return;
+  r->ended = 1;
+  // The last chunk, which is what says the body is over when there is no
+  // length to have said it.
+  if (r->chunked) srv_append(m, "0\r\n\r\n", 5);
+  if (r->len) {
+    char *buf = tsi_bump_k((size_t)r->len + 1, TS_K_STR_DATA);
+    memcpy(buf, r->out, (size_t)r->len);
+    buf[r->len] = '\0';
+    m->body = tsi_str_alloc(buf, r->len);
+  }
+  if (r->done) {
+    TsPromise *p = r->done;
+    r->done = NULL;
+    ts_msg_dup(m);
+    tsi_promise_settle_ptr(p, m);
+    ts_promise_drop(p);
+  }
+}
+
+void ts_res_end(TsMessage *m) { res_finish(m); }
+
+// `end(body)` on its own knows the length, so it is not a chunk: node sends a
+// `content-length` for exactly this case. After a `write` it is one more chunk
+// like any other.
+void ts_res_end_str(TsMessage *m, TsString *chunk) {
+  if (chunk) {
+    if (srv_of(m)->chunked) srv_chunk(m, ts_str_flatten(chunk), chunk->len);
+    else srv_append(m, ts_str_flatten(chunk), chunk->len);
+  }
+  res_finish(m);
+}
+
+void ts_res_end_bytes(TsMessage *m, TsArray *chunk) {
+  if (chunk) {
+    if (srv_of(m)->chunked) srv_chunk(m, chunk->data, chunk->len);
+    else srv_append(m, chunk->data, chunk->len);
+  }
+  res_finish(m);
+}
+
+// `req.on("data")` and `req.on("end")`, which is how node's own surface reads
+// a body.
+//
+// The bytes are already here: `serve` buffers a request before it calls
+// anything, so there is nothing left to wait for and what these are for is the
+// shape rather than the plumbing. The whole body goes over as one chunk, which
+// is a chunking node's own is not required to match: node's depends on how the
+// bytes arrived off the wire, and a program that only works for one split is
+// already broken there.
+//
+// The listeners are released the moment the body is over. A listener that
+// captured the message it is on is a cycle, and this is the terminal state
+// that breaks it, exactly as a socket's is `end`.
+static void msg_deliver_body(TsMessage *m) {
+  if (tsi_listening(m->on_data)) {
+    // The same bytes `request.bytes()` answers, through the same helper: this
+    // is node's surface over the message `serve` already built and not a
+    // second body.
+    TsArray *a = tsi_msg_buffered_bytes(m);
+    // A body of nothing at all is no `data` event, which is node: a request
+    // with no body ends without ever having had one.
+    if (a->len > 0) {
+      // Reading it here disturbs it exactly as reading it there does, so a
+      // message cannot be read once through each surface.
+      m->body_used = 1;
+      tsi_emit1(&m->on_data, a);
+    }
+    ts_array_drop(a);
+  }
+  tsi_emit0(&m->on_end);
+  tsi_listeners_free(&m->on_data);
+  tsi_listeners_free(&m->on_end);
+}
+
+#define TS_MSG_ON(fn, slot)                                                 \
+  void fn(TsMessage *m, void *cb, double mode, const TsElemOps *ops) {       \
+    (void)ops;                                                              \
+    tsi_listen(&m->slot, cb, (int32_t)mode);                                \
+  }
+
+TS_MSG_ON(ts_msg_on_data, on_data)
+TS_MSG_ON(ts_msg_on_end, on_end)
+
+// The listeners, whose lists and rules are `emitter.h`'s. What is here is
+// which events a server has and when each fires.
+static void http_events_free(TsHttp *h) {
+  tsi_listeners_free(&h->on_request);
+  tsi_listeners_free(&h->on_listening);
+  tsi_listeners_free(&h->on_close);
+  tsi_listeners_free(&h->on_error);
+}
+
+#define TS_HTTP_ON(fn, slot)                                       \
+  void fn(TsHttp *h, void *cb, double mode, const TsElemOps *ops) { \
+    if (h->handler) {                                              \
+      tsi_throw_message(                                           \
+          "a server started with `serve` answers its handler and " \
+          "has no listeners: it is one shape or the other");       \
+    }                                                              \
+    if (ops) h->msg_ops = ops;                                     \
+    tsi_listen(&h->slot, cb, (int32_t)mode);                       \
+  }
+
+TS_HTTP_ON(ts_http_on_request, on_request)
+TS_HTTP_ON(ts_http_on_listening, on_listening)
+TS_HTTP_ON(ts_http_on_close, on_close)
+TS_HTTP_ON(ts_http_on_error, on_error)
+
+TsHttp *ts_http_create_server(void) {
+  // No descriptor yet: `listen` is what opens one, which is the whole reason
+  // node's server exists before it is bound.
+  TsHttp *h = http_new(-1, ROLE_LISTEN);
+  h->done = ts_promise_new_of(NULL);
+  h->node_shaped = 1;
+  return h;
+}
+
+// `server.listen(port[, host][, cb])`. The bind is `net.c`'s, which is where
+// resolving a name happens, and `tsi_http_listening` is what it calls back
+// into; `listening` fires from there.
+// Answers nothing: node reports the bind through `listening` and through the
+// callback that registered for it. A promise handed back here would be one the
+// lowering discards, which is a counted value nobody releases.
+void ts_http_listen(TsHttp *h, TsString *host, double port) {
+  if (h->fd >= 0) {
+    tsi_throw_message("listen EALREADY: the server is already listening");
+  }
+  ts_promise_drop(tsi_http_bind(host, port, h));
+}
+
+void ts_res_set_header(TsMessage *m, TsString *name, TsString *value) {
+  if (!m->headers) m->headers = headers_new(1);
+  ts_headers_set(m->headers, name, value);
+}
+
+TsString *ts_res_get_header(TsMessage *m, TsString *name) {
+  if (!m->headers) return tsi_null;
+  return ts_headers_get(m->headers, name);
+}
+
+void *ts_http_address_info(TsHttp *h, const TsElemOps *ops) {
+  (void)ops;
+  TsRecAddressInfo *r = ts_alloc((int64_t)sizeof(TsRecAddressInfo));
+  r->address = ts_str_new_lit(h->local);
+  r->family = ts_str_new_lit(strchr(h->local, ':') ? "IPv6" : "IPv4");
+  r->port = (double)h->local_port;
+  return r;
+}
+
+// `req.headers`, which node answers as a plain object rather than as a
+// `Headers`. That is node's own difference between `IncomingMessage` and the
+// Web `Request`, and the names are lower-cased there because HTTP's are
+// case-insensitive and an object's keys are not.
+TsMap *ts_msg_header_record(TsMessage *m) {
+  TsMap *out = ts_map_new(1 /* keyed by string */, &ts_elem_str, &ts_elem_str);
+  if (!m->headers) return out;
+  for (int32_t i = 0; i < m->headers->n; i++) {
+    const HeaderRow *row = &m->headers->rows[i];
+    char lower[128];
+    size_t n = (size_t)row->name_len;
+    if (n >= sizeof lower) n = sizeof lower - 1;
+    for (size_t j = 0; j < n; j++) {
+      char c = row->name[j];
+      lower[j] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    lower[n] = '\0';
+    TsString *key = ts_str_new_lit(lower);
+    char *vbuf = tsi_bump_k((size_t)row->value_len + 1, TS_K_STR_DATA);
+    memcpy(vbuf, row->value, (size_t)row->value_len);
+    vbuf[row->value_len] = '\0';
+    TsString *val = tsi_str_alloc(vbuf, row->value_len);
+    uint64_t *slot = ts_map_insert(out, 0, key);
+    memcpy(slot, &val, 8);
+    ts_str_drop(key);
+  }
+  return out;
 }

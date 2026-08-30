@@ -1,0 +1,198 @@
+//! The events a builtin emitter can be listened to for, and the listener each
+//! one takes.
+//!
+//! Node's `EventEmitter` is a name looked up at run time: `_events` is an
+//! object from event name to listener, `emit` finds it and calls it, and what
+//! a listener is handed is whatever `emit` was passed. None of that survives
+//! being typed. The name at a call is a string literal, the receiver's type is
+//! known, and the pair decides the listener's signature, so the table below is
+//! what a lookup would otherwise be and the compiler resolves it.
+//!
+//! What that buys, beside the types, is that emitting is a call through a
+//! known field rather than a hash lookup and an arguments array. It also
+//! means an event a surface does not have is a compile error naming it, and a
+//! listener with the wrong parameter type is one too.
+//!
+//! `set` names one helper per event rather than a slot number. A slot would be
+//! a constant this side and a constant in C with nothing comparing them, which
+//! is the mistake `abi-check` exists to stop; a named helper is checked
+//! already, both that it exists and that it takes two arguments.
+//!
+//! **The event name has to be a literal.** A computed one has no decidable
+//! listener signature, so it is refused by name. That is the same rule the
+//! rest of this compiler follows and it is what makes the table usable at all.
+
+use super::*;
+
+pub struct Event {
+    /// The surface, spelled as in `members!`.
+    pub surface: &'static str,
+    pub name: &'static str,
+    /// What the listener is handed.
+    ///
+    /// A rule rather than a list because one of them is a record, and a record
+    /// has to be interned into the program's own shape table before it is a
+    /// type. This is the same context a member's `from` rule gets.
+    pub params: fn(&mut dyn Ret) -> Vec<Ty>,
+    /// The helper that stores it: the emitter, the closure, and which of
+    /// `on`, `once` and `off` the call was.
+    pub set: &'static str,
+}
+
+/// A listener parameter. `Rec<Name>` is the one spelling `t!` cannot do,
+/// because a record is interned rather than named.
+macro_rules! ev_ty {
+    // A type spelled with angle brackets is more than one token, so the table
+    // writes it parenthesised to keep it a single tree, exactly as `t!` asks.
+    ($r:expr, ($($inner:tt)+)) => { ev_ty!($r, $($inner)+) };
+    ($r:expr, Rec<$name:ident>) => {
+        record::ty($r, stringify!($name)).unwrap_or(Ty::Void)
+    };
+    ($r:expr, $t:tt) => { t!(&Ty::Void, $t) };
+}
+
+macro_rules! events {
+    ($($surface:literal { $($name:ident ($($p:tt),*) = $set:literal;)* })*) => {
+        pub static EVENTS: &[Event] = &[
+            $($(
+                Event {
+                    surface: $surface,
+                    name: stringify!($name),
+                    params: |__r: &mut dyn Ret| vec![$(ev_ty!(__r, $p)),*],
+                    set: $set,
+                },
+            )*)*
+        ];
+    };
+}
+
+events! {
+    // `net.Server`, which is the same `TsWatch` a `Listener` is under the
+    // surface node gives it. They are separate types because what may be asked
+    // of them does not overlap, which is the same split `Listener` and
+    // `Socket` already are.
+    "net.Server.prototype" {
+        listening() = "ts_server_on_listening";
+        connection(NetSocket) = "ts_server_on_connection";
+        close() = "ts_server_on_close";
+        error(Error) = "ts_server_on_error";
+    }
+
+    // `http.Server`. `request` is the one that matters and is the whole of
+    // what `createServer` registers: the listener is handed a message to read
+    // and a response to fill in, and the promise that finishing the second
+    // settles is what `serve`'s own machinery parks on.
+    "http.Server.prototype" {
+        request(IncomingMessage, ServerResponse) = "ts_http_on_request";
+        listening() = "ts_http_on_listening";
+        close() = "ts_http_on_close";
+        error(Error) = "ts_http_on_error";
+    }
+
+    // `dgram.Socket`. `message` is the one event here handed two arguments,
+    // which is why `tsi_emit` takes a count rather than a flag.
+    "dgram.Socket.prototype" {
+        message(Bytes, (Rec<RemoteInfo>)) = "ts_udp_on_message";
+        listening() = "ts_udp_on_listening";
+        close() = "ts_udp_on_close";
+        error(Error) = "ts_udp_on_error";
+    }
+
+    // `http.IncomingMessage`, which is how node's own surface reads a body:
+    // the listener registers and returns, and the bytes arrive after that.
+    //
+    // The chunk is a `Uint8Array` for the reason a socket's is: node hands
+    // over a `Buffer`, which is a subclass of it and is not built, so what
+    // goes over is the same bytes and the same methods under the name they
+    // actually have. `setEncoding` would make it a string, and that is
+    // declared and not built rather than answered wrongly.
+    "http.IncomingMessage.prototype" {
+        data(Bytes) = "ts_msg_on_data";
+        end() = "ts_msg_on_end";
+    }
+
+    // `net.Socket`. Node hands `data` a `Buffer`, which is a `Uint8Array`
+    // subclass and is not built, so this hands over the `Uint8Array` itself:
+    // the same bytes and the same methods, and it prints as what it is.
+    "net.Socket.prototype" {
+        data(Bytes) = "ts_socket_on_data";
+        end() = "ts_socket_on_end";
+        close() = "ts_socket_on_close";
+        error(Error) = "ts_socket_on_error";
+        drain() = "ts_socket_on_drain";
+        // The client half: a socket answered before it is connected reports
+        // that it is through this, which is node's shape and the whole
+        // difference from `net/promises`, where the promise is the report.
+        connect() = "ts_socket_on_connect";
+    }
+}
+
+/// The event, given the receiver's surface and the literal at the call.
+pub fn find(surface: &str, name: &str) -> Option<&'static Event> {
+    EVENTS.iter().find(|e| e.surface == surface && e.name == name)
+}
+
+/// Every event a surface has, for the message when a name is not one of them.
+pub fn names_on(surface: &str) -> Vec<&'static str> {
+    EVENTS.iter().filter(|e| e.surface == surface).map(|e| e.name).collect()
+}
+
+/// The listener type for an event, which is what a lambda at the call is
+/// checked against.
+pub fn listener_ty(r: &mut dyn Ret, e: &Event) -> Ty {
+    Ty::Fn(Box::new(crate::ty::FnTy { params: (e.params)(r), ret: Ty::Void }))
+}
+
+/// The same, for the builder, which cannot intern: the checker has already
+/// run and the shapes it made are the ones these parameters are.
+pub fn listener_ty_built(shapes: &[crate::infer::Shape], e: &Event) -> Ty {
+    struct Built<'a>(&'a [crate::infer::Shape]);
+    impl Ret for Built<'_> {
+        fn args(&self) -> &[Ty] { &[] }
+        fn type_args(&self) -> &[Ty] { &[] }
+        fn fields_of(&self, _: u32) -> Vec<crate::infer::Field> { Vec::new() }
+        fn has_class(&self, _: &str) -> bool { false }
+        fn intern_shape(&mut self, fields: Vec<crate::infer::Field>) -> u32 {
+            // Not an interning at all: the checker made this shape and the id
+            // it gave it is the one the value carries.
+            let mut want = fields;
+            want.sort_by(|a, b| a.name.cmp(&b.name));
+            self.0
+                .iter()
+                .position(|sh| {
+                    sh.fields.len() == want.len()
+                        && sh.fields.iter().zip(&want).all(|(a, b)| a.name == b.name && a.ty == b.ty)
+                })
+                .unwrap_or(0) as u32
+        }
+        fn settled_union(&mut self, v: Ty) -> Ty { v }
+    }
+    let mut r = Built(shapes);
+    Ty::Fn(Box::new(crate::ty::FnTy { params: (e.params)(&mut r), ret: Ty::Void }))
+}
+
+pub fn count() -> usize {
+    EVENTS.len()
+}
+
+/// Every event's helper against the runtime's table, which is the same join
+/// `check_table` makes for a member's lowering.
+pub fn check() -> Vec<String> {
+    let mut out = Vec::new();
+    for e in EVENTS {
+        let Some(rt) = crate::rt::find(e.set) else {
+            out.push(format!(
+                "`{}` on `{}` stores through `{}`, which the runtime has no declaration for",
+                e.name, e.surface, e.set
+            ));
+            continue;
+        };
+        if rt.params.len() != 4 {
+            out.push(format!(
+                "`{}` on `{}` stores through `{}`, which takes {} argument(s) rather than the emitter, the listener, the mode and the record's counting pair",
+                e.name, e.surface, e.set, rt.params.len()
+            ));
+        }
+    }
+    out
+}

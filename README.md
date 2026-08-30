@@ -247,6 +247,68 @@ Binary size for `05_fibonacci.ts`: tsllvm 36 KB, scriptc 398 KB, perry 7.9 MB.
 Every one of the 17 programs compiles, and `./benchmarks/verify.sh` checks that
 all 17 produce byte-identical output to node, floating point included.
 
+### A JSON API, which is the thing an engine is for
+
+`benchmarks/todo/run.sh`. Three routes, a request body, a `JSON.parse` of it, a
+store and a document written back. Every engine runs the same TypeScript file,
+`node:http` being node's own surface on all three; the fourth is axum over
+hyper and tokio, given one worker thread because the JavaScript servers are
+single-threaded and giving one side every core is not a comparison. Before the
+numbers, a fixed sequence of requests goes to each engine and the answers are
+compared. 64 connections, Linux, one idle machine.
+
+| route | | tsllvm | axum | bun | node |
+|---|---|---:|---:|---:|---:|
+| `GET /todos` | req/s | **469,034** | 346,125 | 248,347 | 186,313 |
+| | req/s pipelined | **1,578,488** | 656,367 | 260,424 | 217,897 |
+| | p50 us | **132** | 183 | 240 | 336 |
+| | p99 us | **187** | 244 | 542 | 434 |
+| `GET /todos/3` | req/s | **547,436** | 427,007 | 287,442 | 213,171 |
+| `POST /todos` | req/s | **481,988** | 360,461 | 220,328 | 165,823 |
+| | p99 us | **181** | 210 | 513 | 522 |
+| peak RSS | KiB | 7,932 | **5,528** | 122,884 | 179,448 |
+
+Reading a body and answering JSON is faster than axum by a third at one request
+in flight and by two and a half times when the client pipelines, and the
+process holds fifteen to twenty times less memory than either JavaScript
+engine. The one column axum wins is resident size, by about a megabyte, which
+is one chunk of the bump allocator.
+
+The `serve` path on its own, `benchmarks/server/run.sh`, at 32 connections: a
+plaintext GET is 616,500 requests a second against bun's 379,412 and node's
+189,436, and 6,338,914 pipelined against 54,555 and 218,425. A POST whose body
+the handler reads is 570,013 against 278,488 and 177,493.
+
+`benchmarks/server/load.c` is the client for both, and it exists because the
+installed generators cannot saturate a server on one machine: `oha` at 64
+connections burns 147% of a core keeping a server at 74% of one, and everything
+then answers within 3% of everything else. It decodes both response framings,
+because node answers `writeHead` followed by `end(body)` chunked, and it times
+every response into a histogram rather than sampling one.
+
+### `JSON.parse` and `JSON.stringify`
+
+`benchmarks/json/run.sh`, against `serde_json` as well as the two engines. Every
+engine reads the same corpus off disk, so what is compared is the parse.
+Milliseconds for the inner loop, lower is better.
+
+| case | tsllvm | bun | node | serde_json |
+|---|---:|---:|---:|---:|
+| a page of records, parsed | **219** | 219 | 324 | 463 |
+| a feed of text, parsed | **226** | 258 | 225 | 386 |
+| a table of readings, parsed | **699** | 735 | 823 | 917 |
+| a document written back out | 122 | 183 | 133 | **116** |
+| both halves together | **351** | 406 | 457 | 585 |
+
+The reader is one pass with the containers on an explicit stack rather than the
+C one, so nesting costs no frame; a string with no escape in it is a view over
+the document rather than a copy; a name is interned, so a page of records reads
+its seven names once and not once a row; and the numbers go through
+Eisel-Lemire, which is what took the table of readings from 1,691 ms to 699 and
+took `strtod` and the locale it reads its decimal point from off the path.
+`runtime/tests/dec2flt_test.c` holds that against `strtod` over two million
+values.
+
 ### Reading the table honestly
 
 - **Zeros are real but they are not throughput.** On `loop_overhead`,
@@ -361,8 +423,8 @@ An `async` function is a state machine, not a thread. The body is split at
 every `await`, what is live across one is spilled into a counted heap frame,
 and resuming is an ordinary call, so a task owns no stack and a dropped one
 releases what it was holding. A million awaits of a resolved promise run in
-14 ms against bun's 20 and node's 35; starting and awaiting a task is 4 ms
-against 8 and 20. `function*` is the same machinery driven by `next()` instead
+9 ms against bun's 21 and node's 26; starting and awaiting a task is 2 ms
+against 5 and 10. `function*` is the same machinery driven by `next()` instead
 of by the scheduler.
 
 What is missing is worth stating exactly:
@@ -418,10 +480,16 @@ runtime/       strings (ropes), arrays, bump allocator, printing,
 runtime/vendor/  picohttpparser, which is h2o's, and nothing else
 benchmarks/    Perry's suite, vendored; run.sh and verify.sh,
                micro/ for what the suite does not reach,
-               server/ for requests a second against node and bun
+               server/ for the `serve` path, with load.c, the pipelining
+               client both server benchmarks drive,
+               todo/ for a JSON API against bun, node and axum,
+               json/ for the reader and the writer against serde_json,
+               net/, dgram/ and dns/ for the sockets
 ```
 
 The `NEXT-*.md` files are per-area prompts carrying decisions already made and
 traps already paid for. `NEXT-IO.md` covers the loop, files, sockets, HTTP and what
 is left after them; `NEXT-PERF.md` the optimiser and its numbers;
-`NEXT-CONCURRENCY.md` tasks, cancellation and structured concurrency.
+`NEXT-CONCURRENCY.md` tasks, cancellation and structured concurrency;
+`NEXT-HTTP.md` `JSON.parse`, the request body and what an API server still
+needs.

@@ -99,7 +99,19 @@ print(f'"'"'{m["requests_per_sec"]:.0f} {m["latency_ms"]["p99"]:.3f} {m["success
 '
 }
 
-printf "%-8s %-8s %12s %12s %9s   %s\n" case engine "req/s d=1" "req/s d=$DEPTH" "p99 ms" body
+# The peak resident size, in kilobytes. `VmHWM` is the kernel's own high water
+# mark and is exact; where there is no procfs, `ps` is sampled and so is a
+# floor rather than a peak.
+peak_rss() { # <pid>
+  if [ -r "/proc/$1/status" ]; then
+    sed -n 's/^VmHWM:[[:space:]]*\([0-9]*\).*/\1/p' "/proc/$1/status"
+  else
+    ps -o rss= -p "$1" 2>/dev/null | tr -d ' '
+  fi
+}
+
+printf "%-8s %-8s %12s %12s %8s %8s %9s   %s\n" \
+  case engine "req/s d=1" "req/s d=$DEPTH" "p50 us" "p99 us" "rss KiB" body
 fail=0
 for src in benchmarks/server/*.tsllvm.ts; do
   [ -e "$src" ] || continue
@@ -132,11 +144,17 @@ for src in benchmarks/server/*.tsllvm.ts; do
     # One request at a time, which is the realistic shape and which on one
     # machine says more about the loopback than about the server, and then the
     # pipelined one, which is what separates them.
-    flat=$("$LOAD" 127.0.0.1 "$port" "$CONNS" 1 "$SECS" "$THREADS" "$LOADBODY" 2>/dev/null | sed -n 's/^rps://p')
-    deep=$("$LOAD" 127.0.0.1 "$port" "$CONNS" "$DEPTH" "$SECS" "$THREADS" "$LOADBODY" 2>/dev/null | sed -n 's/^rps://p')
-    p99="-"; rate="1.000"
+    # `load.c` answers one line of `key:value` pairs, so each column is read
+    # out of it by name rather than by position.
+    flat=$("$LOAD" 127.0.0.1 "$port" "$CONNS" 1 "$SECS" "$THREADS" "$LOADBODY" 2>/dev/null)
+    deep=$("$LOAD" 127.0.0.1 "$port" "$CONNS" "$DEPTH" "$SECS" "$THREADS" "$LOADBODY" 2>/dev/null)
+    field() { printf '%s\n' "$2" | tr ' ' '\n' | sed -n "s/^$1://p"; }
+    rss=$(peak_rss "$pid")
+    lat50=$(field p50 "$flat"); lat99=$(field p99 "$flat")
+    flat=$(field rps "$flat"); deep=$(field rps "$deep")
+    rate="1.000"
     if [ $HAVE_OHA -eq 1 ]; then
-      read -r _ p99 rate <<<"$(measure "$url")"
+      read -r _ _ rate <<<"$(measure "$url")"
     fi
     kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
     # The body every engine has to agree on, and the first one to run is what
@@ -147,11 +165,13 @@ for src in benchmarks/server/*.tsllvm.ts; do
     fi
     # Anything short of every request succeeding makes the rate meaningless.
     [ "${rate:-0}" = "1.000" ] || { check="$check (success $rate)"; fail=1; }
-    printf "%-8s %-8s %12s %12s %9s   %s\n" "$case" "$engine" "${flat:--}" "${deep:--}" "${p99:--}" "$check"
+    printf "%-8s %-8s %12s %12s %8s %8s %9s   %s\n" "$case" "$engine" "${flat:--}" "${deep:--}" \
+      "${lat50:--}" "${lat99:--}" "${rss:--}" "$check"
   done
 done
 echo
 echo "$CONNS connections, ${SECS}s, $THREADS client threads, load average $LOADAVG at the start"
+echo "the latency columns are microseconds at d=1 and rss is the server's peak resident size"
 echo "d=1 is one request at a time and d=$DEPTH pipelines that many; the first is"
 echo "bounded by the loopback here and the second by the server, which is the point"
 echo "a figure taken above a load average of about three is about the machine"

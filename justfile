@@ -143,6 +143,13 @@ bench runs="7":
 memory:
     ./benchmarks/memory.sh
 
+# What a burst cannot see: a rate that falls off over minutes, a resident size
+# whose slope is not flat, and what a request costs in processor time rather
+# than in wall clock. Minutes rather than seconds, so it is not in `ready`.
+[doc("The API under sustained load: drift, CPU per request and memory")]
+soak minutes="2":
+    MINUTES={{minutes}} ./benchmarks/todo/soak.sh
+
 [doc("The gate: everything that must pass before a commit")]
 ready: clippy abi test conformance reproducible rc runtime linux verify sanitize
     @echo "ready"

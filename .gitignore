@@ -14,3 +14,18 @@ benchmarks/**
 !**/*.ts
 !**/*.sh
 !benchmarks/NOTICE
+
+# The load generator and the reference implementations a benchmark is measured
+# against are source and not output: `load.c` is the pipelining client both
+# server benchmarks drive, and the two crates are `serde_json` and axum, each
+# its own workspace. `target/` above already covers what they build.
+!**/*.c
+!**/*.rs
+!**/*.toml
+!**/*.lock
+
+# ...but not what those two crates build. `target/` at the top of this file
+# stopped applying to them the moment `!benchmarks/**/` re-included every
+# directory under here, and `serde` generates a `.rs` into its own build
+# directory.
+**/target/

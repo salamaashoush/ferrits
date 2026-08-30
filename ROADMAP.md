@@ -98,6 +98,44 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       39, from 307 before it was measured. A type the walk cannot write is a
       compile error naming it rather than the `{}` the standard would answer
       for a `Map`
+- [x] AN. `JSON.parse`, which answers `unknown`: the six shapes a value from
+      outside the program can have, held as the same tagged pointer a sum is
+      and narrowed by `typeof`, `Array.isArray` or a comparison with `null`.
+      The reader is one pass over the bytes with the containers on an explicit
+      stack rather than the C one, a string with no escape in it is a view over
+      the document rather than a copy, and a name is interned so a page of
+      records reads its seven names once rather than once a row. Numbers go
+      through Eisel-Lemire, so `strtod` and the locale it reads its decimal
+      point from are off every path that matters. On a page of records:
+      219 ms against bun's 219, node's 324 and `serde_json`'s 463; a document
+      of readings 699 against 735, 823 and 917. `JSON.stringify` of one is the
+      only walk the compiler cannot emit, two of the six shapes being made of
+      it, so the runtime walks that one over the same explicit stack
+- [x] AO. The rest of `Map` and `Set`. `new Map([["a", 1]])` and
+      `new Set(other)` read their entries where they are written, so a literal
+      never builds the array of tuples it looks like, and the element types
+      come from the entries where no type argument says. `size` and `forEach`
+      are table lines rather than the two hand-written lookups they were, and
+      the seven set operations the 2025 standard adds are built, including the
+      part of them that is observable and easy to miss: `intersection` walks
+      whichever of the two sets is smaller, so its answer is in the shorter
+      one's order. A small table now keeps its entries and its index inside
+      itself, which is the same bytes the two allocations reserved anyway and
+      one call rather than three: a page of records parsed 15 per cent faster
+      for it
+- [x] AP. A request body on node's own surface, which is what a program
+      written for `createServer` reads: `req.on("data")` and `req.on("end")`,
+      delivered after the request listener has returned rather than during it,
+      over the message `serve` already buffered. There is one HTTP core and
+      this is a surface on it: `TsMessage` is what a `Request`, a `Response`,
+      an `IncomingMessage` and a `ServerResponse` all are, one `render` writes
+      every answer, and the bytes a `data` event hands over come out of the
+      same helper `request.bytes()` reads. `benchmarks/todo/run.sh` is the
+      whole layer on one path — a route, a body, a parse, a store and a
+      document back — at 469 thousand requests a second against axum's 346,
+      bun's 248 and node's 186, and 1.58 million against 656, 260 and 218 when
+      the client pipelines. The p50 is 132 microseconds against axum's 183 and
+      node's 336, and the server holds 7.9 MB where bun holds 114 and node 140
 - [x] AF. The shortest digits of a double, over Dragonbox rather than
       `snprintf` at rising precision until the answer read back: 7 nanoseconds
       against 1052, measured beside Ryū's 18 and agreeing with both on 2.6
@@ -184,12 +222,14 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
 
 These are compile errors with a specific message, never silent divergence:
 
-- `any` / `unknown`, and generics
+- `any`, and generics. `unknown` is built and is the six shapes
+  `ty::unknown_members` names; a `Date` or a class instance inside one is a
+  compile error naming the type
 - unions other than `T | null`, `T | undefined`, string literals, and
   discriminated unions of object shapes. Each rejection names the member that
   made it one
-- `JSON.parse`, which answers a value whose type is not known ahead of time.
-  `JSON.stringify` is built
+- `JSON.parse`'s reviver, which is a call per name and per value with `this`
+  bound to the holder. The parse itself is built
 - import cycles, which have no evaluation order that runs each module once
 - importing a value declared only in a `.d.ts`, there being no code behind it
 - `delete`, there being no property a fixed layout could remove
@@ -198,6 +238,10 @@ These are compile errors with a specific message, never silent divergence:
 - decorators, `abstract`
 - builtins as first-class values (`arr.map(String)`)
 - cycle detection, which will be a compile error rather than a collector
+- `Array.prototype.sort` is `qsort`, which no libc guarantees is stable where
+  the language requires it to be. glibc's is, at every size measured, and
+  musl's is a smoothsort and is not. Nothing here has diverged and the fix is a
+  merge sort of our own
 - `async function*` and `yield*`
 - regular expressions, `Symbol`, `Proxy`, `eval`
 - `next(v)` sending a value into a generator, and `return v` out of one
@@ -218,12 +262,102 @@ here.
 `NEXT-IO.md` carries the decisions each of these rests on, as its stages 9 to
 12. This is the order and the reason for it.
 
-**1. What a request is still for.** `JSON.parse`, which `req.json()` needs and
-which answers a value whose type is not known ahead of time: the honest version
-answers a declared shape and refuses anything else, and that wants deciding
-before the code. And `node:http`'s `createServer` as an adapter over `serve`,
-which is what makes an existing program run. `URL`, `URLSearchParams`, the
-options object and `JSON.stringify` are done.
+**0. The networking surface, in the order it was built.** `net.isIP` and its
+two halves are done, in `runtime/addr.c`, which is a unit of its own because
+none of it opens a descriptor. `node:dgram` is done as `dgram/promises`, on the
+same watcher discipline `net.c` uses. `node:dns` is done: `lookup` through
+`getaddrinfo` on a pool thread, and `resolve4`, `resolve6`, `resolveCname`,
+`resolveNs`, `resolvePtr`, `resolveTxt`, `resolveMx`, `resolveSrv`,
+`resolveSoa`, `reverse`, `getServers` and `setServers` through a stub resolver
+in `runtime/dns.c` rather than c-ares. What is left of it is `resolveCaa` and
+`resolveNaptr`, whose last key is the record's own tag so the shape is a union
+rather than a record, `lookupService`, and a TCP retry for a truncated answer.
+
+`node:net`'s own event surface is built: `createServer`, `server.listen`,
+`server.on("listening" | "connection" | "close" | "error")`, and a socket with
+`on("data" | "end" | "close" | "error" | "drain")`, `write`, `end` and
+`destroy`. `net.Server` and `net.Socket` are separate types from `Listener` and
+`Socket` for the reason those two are separate from each other: a promise-shaped
+socket is read when the program asks and an event-shaped one whenever there are
+bytes, so `write` answers a promise on one and a boolean on the other and one
+surface cannot say both. Mixing them is a type error rather than something the
+runtime refuses at the call.
+
+The cycle that shape makes is real and is handled without weak references. A
+listener that captures its own socket, which is what every echo server in node
+looks like, is a reference from the socket to itself; the listeners are
+released when the socket reaches its terminal state rather than when its count
+runs out, so the closures let go of it then.
+`examples/leaks/net_events.ts` measures that at two sizes.
+
+`once`, `off` and node's `addListener` and `removeListener` aliases are built,
+several listeners per event run in the order they were registered, and
+`net.connect` and `createConnection` answer a socket that reports through a
+`connect` event. `examples/conformance/net_server.ts` is a program written
+entirely against node's surface, which is why it is a conformance case rather
+than an extension: bun and node run the same bytes and all three agree.
+
+`node:dgram`'s own surface is built on the same machinery: `createSocket`,
+`bind`, `send`, `close`, `address`, and `message`, `listening`, `close` and
+`error` listeners. It was the second emitter, and it is the reason the listener
+code is a unit of its own rather than a copy.
+
+`runtime/emitter.c` owns the lists and every rule about them: registration
+order, a `once` listener unlinked before it runs, `off` by function identity,
+and a listener that removes another while the list is being walked. Three
+emitters keeping their own copy of those would be three places for them to stop
+agreeing. What stays with each emitter is which events it has and when they
+fire, both of which are irreducibly its own: `net`'s read loop and `dgram`'s
+`rinfo` are not the same code and should not be.
+
+A name can be used inside its own initializer's callback, which is how node's
+documentation writes every server it has: `const server =
+http.createServer((req, res) => { ... server ... })`. Three things had to be
+true. The binding's type is recorded before the initializer is typed, from the
+annotation or from what the table says the call answers. The variable is held
+in a cell rather than copied, because JavaScript captures the binding and the
+value is not there yet. And the cell is made before the initializer runs rather
+than after, which is what makes the closure's capture and the assignment the
+same storage; making it afterwards was a segmentation fault rather than a wrong
+answer.
+
+`node:http`'s own server is built and is genuinely an adapter: `createServer`
+registers a `request` listener, the listener is handed a message to read and a
+`ServerResponse` to fill in, and the promise that `end` settles is the one
+`serve`'s parking, ordering and batching already knew how to wait on. Nothing
+under it is a second server.
+
+The framing is node's, which is the part that is easy to get almost right.
+`end(body)` on its own knows the length and sends a `content-length`; a `write`
+before it does not, so the head is already gone by the time the length is known
+and the body goes out chunked, one chunk per `write`.
+`examples/extensions/http_server.ts` reads the bytes off a socket rather than
+through a client, because reading it through a client would hide exactly that.
+
+What is left is the rest of a socket's own members: `setNoDelay`,
+`setKeepAlive`, `setTimeout`, `pause`, `resume`, `bytesRead` and the flags;
+`writeHead`'s second argument, which is an object of headers and wants a member
+that can take one; and the client half, `http.request` and `fetch`, which needs
+an HTTP/1.1 request writer, a response parser and pooling. None is blocked.
+
+A general `EventEmitter` still is, and not by any of this: `emitter.c` is
+exactly what a user class would use. What it waits on is the typing. Every
+event here has a name known at compile time and a listener signature to go with
+it, which is what makes `on` a store into a known field; `class Thing extends
+EventEmitter` has an open set of names and no signature for any of them, so
+what a listener is handed has no answer. Declaring the events in the type,
+which is how `@types/node` has modelled it since node 20, is the shape that
+would work.
+
+Nothing on a node module is a name node does not have. `net/promises` and
+`dgram/promises` are separate modules for that reason, and the one place this
+slipped, a `port` property on `net.Server` where node has `address()`, is gone.
+
+**1. What a request is still for.** `JSON.parse` and the request body are
+built, so an API server is a program that runs here rather than a list of
+things it is waiting on. What is left before Express is `Buffer`, a general
+`EventEmitter` over a declared event list, and node's own stream classes, in
+that order; `NEXT-HTTP.md` carries why each is where it is.
 
 **2. `fetch`.** Last, because it needs all three: a client, `URL`, streams for
 the body, and connection pooling.
@@ -251,6 +385,31 @@ re-entrant: `Promise.all`, `race` and `any` drive a nested loop today only
 because they can. Measure it against a parallel map over a large array, against
 rayon and against bun, not a microbenchmark.
 
+## Divergences, named
+
+Every one of these is a place where the observable result is not node's. They
+are here rather than in a comment because the contract says an approximation
+that nobody wrote down is the failure mode, not the approximation.
+
+- **A document nested deeper than ten thousand is refused**, as a `RangeError`,
+  where node and bun read a million. The reader is iterative and could read one
+  too; what cannot is letting it go again, a nested container's release being
+  the member's release and so recursive. Ten thousand is four hundred times the
+  deepest document anything sends and a fortieth of what the smallest stack
+  here survives. A release that runs on a worklist would remove the number.
+- **`JSON.parse` throws the program's own `Error` with its `name` set to
+  `SyntaxError`**, there being one error class here. `e.name` and what an
+  uncaught one prints are node's; `e instanceof SyntaxError` is a compile error
+  naming the class. Every message, position, line and column is node's, which
+  `examples/conformance/json_parse.ts` pins.
+- **A record's names come out in the order they were written**, where node puts
+  the ones that look like array indices first and in numeric order. That is
+  V8's ordinary property order and it is observable through `console.log`,
+  `Object.keys` and `JSON.stringify`.
+- **An entry added while a collection is being walked is not visited**, where
+  node visits it. `for...of` and `forEach` both read a snapshot of the keys and
+  the values, which is one answer for both rather than two.
+
 ## What holds while doing any of it
 
 - `just ready` green. Do not edit a source file or a script while it runs:
@@ -260,10 +419,17 @@ rayon and against bun, not a microbenchmark.
 - `--rc-check` both ways, and `--stats` flat in the iteration count. `test.sh`
   runs every file in `examples/leaks/` at two sizes, so a new leak is caught by
   adding the case rather than by remembering to measure.
-- `benchmarks/micro/run.sh` holds `await` at 16 ms, `spawn` at 3 and `timers`
-  at 2, and `benchmarks/run.sh` does not move. `benchmarks/server/run.sh` holds
-  the server. Check `uptime` first; all three are worthless above a load
-  average of three, and the server one is the worst of them for it.
+- `benchmarks/micro/run.sh` holds `await` at 9 ms, `spawn` at 2 and `timers`
+  at 1, and `benchmarks/run.sh` does not move. `benchmarks/server/run.sh` holds
+  the server, `benchmarks/dgram/run.sh` the datagram round trip and
+  `benchmarks/dns/run.sh` the resolver. Check `uptime` first; all of them are
+  worthless above a load average of three, and the server one is the worst of
+  them for it.
+
+  Those three numbers were 16, 3 and 2 here, 16, 3 to 4 and 1 in `NEXT-IO.md`
+  and 14 and 4 in `README.md`, none of which matched what the benchmark
+  printed. They are measured now rather than remembered, and a figure in prose
+  that nothing re-measures goes stale in exactly this way.
 
 ## Traps that have already cost a day
 

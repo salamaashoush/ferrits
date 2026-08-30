@@ -2,6 +2,7 @@
 //! laid out as an object.
 
 use super::super::*;
+use super::Cx;
 
 impl<'a> Builder<'a> {
     /// A boolean field of an options object written out at the call site.
@@ -66,4 +67,89 @@ impl<'a> Builder<'a> {
         }
         Ok(())
     }
+}
+
+/// `http.createServer(requestListener?)`.
+///
+/// The server exists before it is bound, which is node's shape, and the
+/// argument is the same registration `on("request", ...)` makes. Writing it as
+/// two members would be two ways to reach one list.
+pub fn create_server<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let made = b.rt_call("ts_http_create_server", vec![], Ty::HttpServer, Repr::F64);
+    let server = b.into_temp(made, Ty::HttpServer, Repr::F64);
+    if let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) {
+        let want = Ty::Fn(Box::new(crate::ty::FnTy {
+            params: vec![Ty::IncomingMessage, Ty::ServerResponse],
+            ret: Ty::Void,
+        }));
+        let (crv, ct, cr) = b.expr_as(e, &want, Repr::F64)?;
+        let cb = b.materialise(crv, ct, cr);
+        // The runtime builds the response it hands over and cannot name the
+        // shape of what it built, so the pair that releases a message travels
+        // with the registration.
+        let ops = Operand::Const(Const::ElemOps(Ty::ServerResponse));
+        let call = b.rt_call(
+            "ts_http_on_request",
+            vec![server.clone(), cb, Operand::Const(Const::F64(0f64.to_bits())), ops],
+            Ty::Void,
+            Repr::Int,
+        );
+        b.emit(StmtKind::Eval(call));
+    }
+    Ok((RValue::Use(server), Ty::HttpServer, Repr::F64))
+}
+
+/// `server.listen(port[, host][, callback])`, which answers the server the way
+/// node's does and reports the bind through `listening` or the callback.
+pub fn listen<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let (host, port, cb) = b.port_host_callback(&cx)?;
+    if let Some(listener) = cb {
+        let call = b.rt_call(
+            "ts_http_on_listening",
+            vec![
+                recv.clone(),
+                listener,
+                Operand::Const(Const::F64(0f64.to_bits())),
+                Operand::Const(Const::ElemOps(Ty::Num)),
+            ],
+            Ty::Void,
+            Repr::Int,
+        );
+        b.emit(StmtKind::Eval(call));
+    }
+    let call = b.rt_call("ts_http_listen", vec![recv.clone(), host, port], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(recv), Ty::HttpServer, Repr::F64))
+}
+
+/// `res.writeHead(status)`, which sets the status and sends nothing: the head
+/// goes out when the body is finished, which is what makes one write per
+/// response possible.
+pub fn write_head<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`writeHead` needs a status".to_string());
+    };
+    let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
+    let status = b.materialise(rv, t, r);
+    let call = b.rt_call("ts_res_status", vec![recv.clone(), status], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(recv), Ty::ServerResponse, Repr::F64))
+}
+
+/// `res.end([chunk])`, which is what settles the promise the handler answered
+/// with and hands the response back to the machinery `serve` already had.
+pub fn end<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let call = match cx.call.arguments.first().and_then(|a| a.as_expression()) {
+        Some(e) => {
+            let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
+            let chunk = b.materialise(rv, t, r);
+            b.rt_call("ts_res_end_str", vec![recv, chunk], Ty::Void, Repr::Int)
+        }
+        None => b.rt_call("ts_res_end", vec![recv], Ty::Void, Repr::Int),
+    };
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
 }
