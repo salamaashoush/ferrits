@@ -299,13 +299,6 @@ pub struct SumInfo {
     pub members: Vec<Ty>,
 }
 
-impl SumInfo {
-    /// The tag a value of this member type is stored under.
-    pub fn tag_of(&self, ty: &Ty) -> Option<u32> {
-        self.members.iter().position(|m| m == ty).map(|i| i as u32)
-    }
-}
-
 /// One `enum`. Every member's value is known at compile time, so a read of one
 /// is a constant and the declaration itself emits nothing.
 #[derive(Clone)]
@@ -731,6 +724,7 @@ fn erase_ty(t: &mut Ty) {
             erase_ty(k);
             erase_ty(v);
         }
+        Ty::Dict(v) => erase_ty(v),
         Ty::Tuple(ts) => ts.iter_mut().for_each(erase_ty),
         Ty::Fn(f) => {
             f.params.iter_mut().for_each(erase_ty);

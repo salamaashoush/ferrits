@@ -796,6 +796,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Shape(_)
         | Ty::Fn(_)
         | Ty::Map(..)
+        | Ty::Dict(_)
         | Ty::Set(_)
         | Ty::Promise(_)
         | Ty::Iter(_)

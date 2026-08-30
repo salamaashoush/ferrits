@@ -628,7 +628,29 @@ impl<'a> Builder<'a> {
         // the property either has an offset or does not exist at all.
         if b.operator == BinaryOperator::In {
             let (orv, ot, or_) = self.expr(&b.right)?;
-            let _ = self.materialise(orv, ot.clone(), or_);
+            let subject = self.materialise(orv, ot.clone(), or_);
+            // A record's keys are only known at run time, so this is the slot
+            // lookup rather than a constant, and the key need not be a
+            // literal.
+            if matches!(ot.inner(), Ty::Dict(_)) {
+                let (krv, kt, kr) = self.expr_as(&b.left, &Ty::Str, Repr::F64)?;
+                let k = self.materialise(krv, kt, kr);
+                let slot = self.into_temp(
+                    self.rt_call_args(
+                        "ts_map_slot",
+                        vec![subject, Operand::Const(Const::F64(0)), k],
+                    ),
+                    Ty::Undef,
+                    Repr::F64,
+                );
+                self.used_rt.insert("ts_map_slot");
+                return Ok((
+                    RValue::Binary(BinOp::Ne, slot, Operand::Const(Const::Undef)),
+                    Ty::Bool,
+                    Repr::Int,
+                ));
+            }
+            let _ = subject;
             let name = match &b.left {
                 Expression::StringLiteral(s) => s.value.as_str().to_string(),
                 _ => return err(self.file, b.span, "`in` over an object needs a literal property name"),
@@ -876,6 +898,29 @@ impl<'a> Builder<'a> {
             // true for a property it removed, and every one that reaches here
             // is one.
             UnaryOperator::Delete => {
+                // A record's entry comes out of the table. Nothing else here
+                // removes a key, because every other object's properties are
+                // its layout and a layout does not lose one.
+                if let Expression::ComputedMemberExpression(m) = &u.argument {
+                    let (orv, ot, or_) = self.expr(&m.object)?;
+                    if matches!(ot.inner(), Ty::Dict(_)) {
+                        let d = self.materialise(orv, ot, or_);
+                        let (krv, kt, kr) = self.expr_as(&m.expression, &Ty::Str, Repr::F64)?;
+                        let k = self.materialise(krv, kt, kr);
+                        let rv = self.rt_call(
+                            "ts_map_delete",
+                            vec![d, Operand::Const(Const::F64(0)), k],
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        return Ok((rv, Ty::Bool, Repr::Int));
+                    }
+                    return err(
+                        self.file,
+                        u.span,
+                        "`delete` is only defined on a declared property here",
+                    );
+                }
                 let Expression::StaticMemberExpression(m) = &u.argument else {
                     return err(self.file, u.span, "`delete` is only defined on a declared property here");
                 };

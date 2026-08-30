@@ -184,6 +184,72 @@ impl<'a> Builder<'a> {
                 }
                 self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int)
             }
+            // A record's keys are only known at run time, so this walks the
+            // table's snapshots rather than a layout. Every entry writes its
+            // comma in front of its name, which is what the loop can say and a
+            // layout's optional field cannot.
+            Ty::Dict(vt) => {
+                let vt = (**vt).clone();
+                let open =
+                    self.rt_call("ts_json_obj_open", vec![w.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(open));
+                let ka = self.json_snapshot(v.clone(), "ts_map_keys", &Ty::Str, span)?;
+                let va = self.json_snapshot(v, "ts_map_values", &vt, span)?;
+                let vr = self.a.elem_repr(&vt);
+                let len = self.into_temp(
+                    RValue::Len(Operand::Copy(Place::Local(ka))),
+                    Ty::Num,
+                    Repr::Int,
+                );
+                let idx = self.body.new_temp(Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(
+                    Place::Local(idx),
+                    RValue::Use(Operand::Const(Const::Int(0))),
+                ));
+                let head = self.fresh();
+                let body_b = self.fresh();
+                let exit = self.fresh();
+                self.terminate(Term::Goto(head));
+                self.start(head);
+                let cond = self.into_temp(
+                    RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                self.terminate(Term::If { cond, then: body_b, else_: exit });
+                self.start(body_b);
+                let kv = self.into_temp(
+                    RValue::Load(Place::Index {
+                        base: ka,
+                        index: Box::new(Operand::Copy(Place::Local(idx))),
+                    }),
+                    Ty::Str,
+                    Repr::F64,
+                );
+                let call =
+                    self.rt_call("ts_json_key_str", vec![w.clone(), kv], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
+                let vv = self.into_temp(
+                    RValue::Load(Place::Index {
+                        base: va,
+                        index: Box::new(Operand::Copy(Place::Local(idx))),
+                    }),
+                    vt.clone(),
+                    vr,
+                );
+                self.json_write(w, vv, &vt, vr, span)?;
+                self.emit(StmtKind::Assign(
+                    Place::Local(idx),
+                    RValue::Binary(
+                        BinOp::Add,
+                        Operand::Copy(Place::Local(idx)),
+                        Operand::Const(Const::Int(1)),
+                    ),
+                ));
+                self.terminate(Term::Goto(head));
+                self.start(exit);
+                self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int)
+            }
             // A class declares its properties once and in one order, and a
             // base's come first because that is the order the constructors
             // assign them in. A `#private` field is not a property, so nothing
@@ -344,6 +410,24 @@ impl<'a> Builder<'a> {
             self.start(skip);
         }
         Ok(())
+    }
+
+    /// One of the dense snapshots a record's table keeps, as an array to walk.
+    fn json_snapshot(
+        &mut self,
+        recv: Operand,
+        helper: &'static str,
+        elem: &Ty,
+        span: Span,
+    ) -> R<LocalId> {
+        let arr = Ty::Array(Box::new(elem.clone()));
+        self.runtime_array(elem, "JSON.stringify", span)?;
+        let rv = self.rt_call(helper, vec![recv], arr.clone(), Repr::F64);
+        let o = self.into_temp(rv, arr, Repr::F64);
+        match o.local() {
+            Some(l) => Ok(l),
+            None => err(self.file, span, "writing this record as JSON is not supported yet"),
+        }
     }
 
     /// Every element of an array, as a list or as an object keyed by index.

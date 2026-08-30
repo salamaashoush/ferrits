@@ -29,6 +29,7 @@ void ts_json_null(void *w);
 
 // A name, and the value that follows it takes no separator of its own.
 void ts_json_key(void *w, TsString *k);
+void ts_json_key_str(void *w, TsString *k);
 // The compact form's strategy: the name arrives with its comma and its colon
 // already attached, so nothing here decides a separator. `json.c` carries why
 // the call site can know that and the writer cannot.

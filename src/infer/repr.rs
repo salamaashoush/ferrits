@@ -92,6 +92,7 @@ impl<'a> Infer<'a> {
             // one is a double whatever the rest of the program decided.
             Ty::Set(e) | Ty::Iter(e) | Ty::Gen(e) | Ty::AsyncGen(e) => e.is_num(),
             Ty::Map(k, v) => k.is_num() || v.is_num(),
+            Ty::Dict(v) => v.is_num(),
             _ => false,
         };
         if holds_num {

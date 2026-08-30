@@ -30,6 +30,20 @@ pub enum Ty {
     /// pattern in a double.
     Opt(Box<Ty>, Nullish),
     Map(Box<Ty>, Box<Ty>),
+    /// An object whose keys are not known: `{ [k: string]: T }`, and the
+    /// `Record<string, T>` that spells the same thing.
+    ///
+    /// One runtime object with `Map<string, T>`, and a separate type for the
+    /// reason `Socket` and `Listener` are separate: what may be asked of the
+    /// two does not overlap. A record has no `get`, and `Object.entries` over
+    /// it answers its pairs where over a real map it answers nothing, so
+    /// conflating them would diverge in both directions at once.
+    ///
+    /// It is not a `Shape`, and deciding that here is what keeps object
+    /// literals monomorphic: a layout is a fixed set of fields at fixed
+    /// offsets, and a type whose keys are only known at run time cannot be
+    /// one without every field access becoming a search.
+    Dict(Box<Ty>),
     Set(Box<Ty>),
     Promise(Box<Ty>),
     /// What `Map.keys()`, `Set.values()` and friends return. It is iterable
@@ -347,6 +361,7 @@ impl Ty {
                 | Ty::Shape(_)
                 | Ty::Fn(_)
                 | Ty::Map(..)
+                | Ty::Dict(_)
                 | Ty::Set(_)
                 | Ty::Promise(_)
                 | Ty::Iter(_)
@@ -544,6 +559,7 @@ impl std::fmt::Display for Ty {
             Ty::TextEncoder => f.write_str("TextEncoder"),
             Ty::Awaitable(t) => write!(f, "{t} | Promise<{t}>"),
             Ty::Group(t) => write!(f, "TaskGroup<{t}>"),
+            Ty::Dict(v) => write!(f, "Record<string, {v}>"),
             Ty::Union(i) => write!(f, "union#{i}"),
             Ty::Sum(i) => write!(f, "sum#{i}"),
             Ty::StrLit(v) => write!(f, "\"{v}\""),

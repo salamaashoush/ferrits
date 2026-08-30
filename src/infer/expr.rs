@@ -32,6 +32,8 @@ enum DeleteTarget {
     Fixed(String, Ty),
     /// A `Map` index, which has its own method.
     MapEntry,
+    /// A record's entry, which is a property and so is removed by this.
+    DictEntry,
     Other,
 }
 
@@ -273,7 +275,7 @@ impl<'a> Infer<'a> {
                     UnaryOperator::Delete => {
                         let field = self.delete_target(&u.argument);
                         match field {
-                            DeleteTarget::Optional => {}
+                            DeleteTarget::Optional | DeleteTarget::DictEntry => {}
                             DeleteTarget::MapEntry => self.err(
                                 u.span,
                                 "`delete` removes a property, not an entry; use `.delete(k)`",
@@ -543,6 +545,26 @@ impl<'a> Infer<'a> {
                 )
             }
             Expression::ObjectExpression(o) => {
+                // A record is what the literal is when a record is what the
+                // position wants. The keys go into a table rather than a
+                // layout, so nothing here interns a shape and the literal's
+                // own field list is never a type.
+                if let Some(Ty::Dict(v)) = hint.map(|h| h.inner()) {
+                    let v = (**v).clone();
+                    for prop in &o.properties {
+                        let ObjectPropertyKind::ObjectProperty(pr) = prop else {
+                            self.err(o.span, "spreading into a record is not supported yet");
+                            continue;
+                        };
+                        if crate::infer::prop_name(&pr.key).is_none() {
+                            self.err(pr.span, "a record's key has to be a literal here");
+                            continue;
+                        }
+                        let got = self.tc_expr(&pr.value, Some(&v));
+                        self.check(pr.value.span(), &got, &v);
+                    }
+                    return Ty::Dict(Box::new(v));
+                }
                 // Under a union hint the literal answers to one member, and
                 // which one is settled by the discriminant it writes. Without
                 // this the fields get no hint at all, so `status: "fulfilled"`
@@ -760,6 +782,11 @@ impl<'a> Infer<'a> {
                         b.span,
                         format!("`in` tests properties, and `{}` keeps its entries elsewhere; use `.has(k)`", r.inner()),
                     ),
+                    // A record's entries *are* its properties, so this is the
+                    // question it looks like.
+                    Ty::Dict(_) => {
+                        self.tc_expr(&b.left, Some(&Ty::Str));
+                    }
                     Ty::Shape(_) | Ty::Class(_) => {
                         let Some(name) = string_literal(&b.left) else {
                             self.err(b.span, "`in` over an object needs a literal property name");
@@ -852,6 +879,11 @@ impl<'a> Infer<'a> {
             }
             AssignmentTarget::ComputedMemberExpression(m) => {
                 let obj = self.tc_expr(&m.object, None);
+                if let Ty::Dict(v) = obj.inner() {
+                    let v = (**v).clone();
+                    self.tc_expr(&m.expression, Some(&Ty::Str));
+                    return v;
+                }
                 self.tc_expr(&m.expression, Some(&Ty::Num));
                 match obj {
                     Ty::Array(e) => *e,
@@ -1005,6 +1037,12 @@ impl<'a> Infer<'a> {
         match e {
             Expression::ComputedMemberExpression(m) => {
                 let obj = self.tc_expr(&m.object, None);
+                // A record's entry is a property, so `delete d[k]` is the
+                // operation it looks like. A map's is not, and the message
+                // says which member removes one.
+                if matches!(obj.inner(), Ty::Dict(_)) {
+                    return DeleteTarget::DictEntry;
+                }
                 if matches!(obj.inner(), Ty::Map(..)) {
                     return DeleteTarget::MapEntry;
                 }
@@ -1129,6 +1167,20 @@ impl<'a> Infer<'a> {
         let obj = self.tc_expr(&m.object, None);
         if obj.is_opt() && !m.optional {
             self.err(m.span, format!("`{obj}` may be null; use `?.`, `!`, or narrow it"));
+        }
+        // A record is keyed by strings, so the index is one and the answer may
+        // be missing. `noUncheckedIndexedAccess` says so for an array and says
+        // the same here, which is also what a lookup that found nothing is.
+        if let Ty::Dict(v) = obj.inner() {
+            let v = (**v).clone();
+            let k = self.tc_expr(&m.expression, Some(&Ty::Str));
+            if !matches!(k.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                self.err(
+                    m.expression.span(),
+                    format!("a record's key is a string, found `{k}`"),
+                );
+            }
+            return v.opt();
         }
         let idx = self.tc_expr(&m.expression, Some(&Ty::Num));
         if !idx.is_num() {
@@ -1262,6 +1314,11 @@ impl<'a> Infer<'a> {
             (Ty::Array(_), "length") | (Ty::TypedArray(_), "length") | (Ty::Str, "length") => {
                 Ty::Num
             }
+            // A record's property is a lookup like any other key, so it may
+            // be missing. It is deliberately not a `Map`'s surface: a record
+            // whose keys happen to include `get` would otherwise answer the
+            // method rather than the value.
+            (Ty::Dict(v), _) => (**v).clone().opt(),
             (Ty::Class(c), _) => {
                 if let Some(g) = self.a.classes.get(c).and_then(|ci| ci.getters.get(prop)) {
                     return g.ret.clone();

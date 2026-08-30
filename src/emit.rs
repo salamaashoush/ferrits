@@ -879,7 +879,7 @@ impl<'a> Emitter<'a> {
             }
             Ty::Group(_) => self.rt_eops("@ts_elem_group"),
             Ty::Promise(_) => self.rt_eops("@ts_elem_promise"),
-            Ty::Map(..) | Ty::Set(_) => self.rt_eops("@ts_elem_map"),
+            Ty::Map(..) | Ty::Dict(_) | Ty::Set(_) => self.rt_eops("@ts_elem_map"),
             Ty::Fn(_) => self.rt_eops("@ts_elem_closure"),
             // A union in a container is counted like any other object the
             // compiler laid out. Without this the element operations were

@@ -5,6 +5,11 @@ use super::*;
 
 impl<'a> Builder<'a> {
     pub(in crate::build) fn object_lit(&mut self, o: &'a ObjectExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let node_ty = self.node_ty(o.node_id());
+        if let Ty::Dict(v) = node_ty.inner() {
+            let v = (**v).clone();
+            return self.dict_lit(o, &v, node_ty.inner().clone());
+        }
         let node = o.node_id();
         let ty = self.node_ty(node);
         let Ty::Shape(idx) = ty.inner().clone() else {

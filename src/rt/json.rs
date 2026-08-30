@@ -12,6 +12,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_json_bool", "void", &["ptr", "i32"], Flag::NOUNWIND),
     rt("ts_json_null", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_json_key", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_json_key_str", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     // The compact form: the name arrives with its punctuation attached, so
     // the writer decides no separator at all.
     rt("ts_json_lit_num", "void", &["ptr", "ptr", "double"], Flag::NOUNWIND),

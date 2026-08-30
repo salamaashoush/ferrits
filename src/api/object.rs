@@ -33,10 +33,25 @@ fn shape_of(r: &dyn Ret, what: &str) -> Result<Vec<crate::infer::Field>, String>
     Ok(r.fields_of(*i))
 }
 
+/// The value type of a record argument, where the argument is one.
+///
+/// A record answers all three of these the way an object does, because its
+/// entries *are* its properties. That is the whole reason it is not a `Map`:
+/// over a map these answer nothing, and a program cannot be given both.
+fn dict_value(r: &dyn Ret) -> Option<Ty> {
+    match r.args().first().map(Ty::inner) {
+        Some(Ty::Dict(v)) => Some((**v).clone()),
+        _ => None,
+    }
+}
+
 /// The one type every field has, for the two members that answer in terms of
 /// the values rather than the names. A layout whose fields disagree has no
 /// single element type for the array to hold.
 fn one_field_ty(r: &dyn Ret, what: &str) -> Result<Ty, String> {
+    if let Some(v) = dict_value(r) {
+        return Ok(v);
+    }
     let fields = shape_of(r, what)?;
     match fields.first().map(|f| f.ty.clone()) {
         Some(ft) if fields.iter().all(|f| f.ty == ft) => Ok(ft),
@@ -45,7 +60,9 @@ fn one_field_ty(r: &dyn Ret, what: &str) -> Result<Ty, String> {
 }
 
 fn keys_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    shape_of(r, "keys")?;
+    if dict_value(r).is_none() {
+        shape_of(r, "keys")?;
+    }
     Ok(Ty::Array(Box::new(Ty::Str)))
 }
 

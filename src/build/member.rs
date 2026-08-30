@@ -203,6 +203,21 @@ impl<'a> Builder<'a> {
         if let Some(module) = self.module_of(&m.object) {
             return self.module_property(module, prop, m.span);
         }
+        // `d.name` on a record is `d["name"]`: the key is written rather than
+        // computed, and nothing else about the lookup differs.
+        {
+            let obj_ty = self.a.ty.get(&m.object.node_id()).map(|t| t.inner().clone());
+            if let Some(Ty::Dict(v)) = obj_ty {
+                let (orv, ot, or_) = self.expr(&m.object)?;
+                let d = self.materialise(orv, ot, or_);
+                let i = self.intern(prop);
+                let ty = self.node_ty(node);
+                let repr = self.node_repr(node);
+                let rv =
+                    self.dict_get(d, Operand::Const(Const::Str(i)), &v, ty.clone(), repr);
+                return Ok((rv, ty, repr));
+            }
+        }
         // Math.PI and friends are constants read as properties, not calls.
         if let Expression::Identifier(obj) = &m.object {
             if self.sym_of_ref(obj).is_none() {
@@ -434,6 +449,14 @@ impl<'a> Builder<'a> {
         let (o, ot, _or) = recv;
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
+        // A record is keyed by strings, so the index goes in as one rather
+        // than through the integer path every other indexable type takes.
+        if let Ty::Dict(v) = ot.inner() {
+            let v = (**v).clone();
+            let (krv, kt, kr) = self.expr_as(index, &Ty::Str, Repr::F64)?;
+            let key = self.materialise(krv, kt, kr);
+            return Ok((self.dict_get(o, key, &v, ty.clone(), repr), ty, repr));
+        }
         let (irv, it, ir) = self.expr(index)?;
         let idx = self.materialise(irv, it, ir);
         let Some(l) = o.local() else {

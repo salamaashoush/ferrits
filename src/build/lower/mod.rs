@@ -51,6 +51,7 @@ pub type Lowering = for<'a> fn(&mut Builder<'a>, Cx<'a>) -> R<(RValue, Ty, Repr)
 pub mod array;
 pub mod bytes;
 pub mod collection;
+pub mod dict;
 pub mod console;
 pub mod date;
 pub mod globals;

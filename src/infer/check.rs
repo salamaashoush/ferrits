@@ -233,6 +233,12 @@ impl<'a> Infer<'a> {
             (Ty::Class(a), Ty::Class(b)) => Self::derives_from(&self.a, a, b),
             // A member of a union is a value of it. Nothing goes the other
             // way: which member a union holds is not known until it narrows.
+            // Every property of the literal has to be a value the record
+            // holds. The layout is thrown away by the conversion, so what is
+            // checked here is the field types and nothing about offsets.
+            (Ty::Shape(i), Ty::Dict(v)) => {
+                self.a.shapes[*i as usize].fields.clone().iter().all(|f| self.compatible(&f.ty, v))
+            }
             (Ty::Shape(i), Ty::Union(u)) => {
                 self.a.unions[*u as usize].members.iter().any(|(_, s)| s == i)
             }
@@ -434,7 +440,7 @@ impl<'a> Infer<'a> {
             Statement::ForInStatement(s) => {
                 let obj = self.tc_expr(&s.right, None);
                 match obj.inner() {
-                    Ty::Shape(_) | Ty::Class(_) | Ty::Array(_) => {}
+                    Ty::Shape(_) | Ty::Class(_) | Ty::Array(_) | Ty::Dict(_) => {}
                     Ty::Map(..) | Ty::Set(_) => self.err(
                         s.right.span(),
                         format!("`for...in` enumerates properties, and `{}` keeps its entries elsewhere; iterate `keys()`", obj.inner()),

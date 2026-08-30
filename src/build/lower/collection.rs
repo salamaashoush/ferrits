@@ -174,6 +174,87 @@ impl<'a> Builder<'a> {
     }
 
 
+    /// Storing one entry, given a key already split into its two forms and a
+    /// value already built.
+    ///
+    /// A `Set` passes no value: its slot holds a placeholder, because what a
+    /// set answers is whether the key is there. `held` is what decides whether
+    /// the slot owns a reference or carries raw bits, which is the same
+    /// question a map element asks anywhere else.
+    pub(in crate::build) fn map_store(
+        &mut self,
+        recv: Operand,
+        kn: Operand,
+        ks: Operand,
+        vty: &Ty,
+        value: Option<Operand>,
+    ) {
+        let held = value.is_some() && crate::rc::runtime_counts(vty);
+        let (slot_ty, slot_repr) =
+            if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
+        let slot = self.slot_temp(slot_ty, slot_repr, &recv);
+        let call = self.rt_call("ts_map_insert", vec![recv, kn, ks], Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(slot), call));
+        let stored = match value {
+            None => Operand::Const(Const::Int(0)),
+            Some(v) if held => v,
+            Some(v) => self.into_temp(RValue::ToBits(v), Ty::Num, Repr::Int),
+        };
+        self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(stored)));
+    }
+
+    /// Reading one entry back, as the value or `undefined` when the key is not
+    /// there. A missing key gives a null slot, which is the test either side of
+    /// the join.
+    pub(in crate::build) fn map_read(
+        &mut self,
+        recv: Operand,
+        kn: Operand,
+        ks: Operand,
+        vty: &Ty,
+        ty: Ty,
+        repr: Repr,
+    ) -> RValue {
+        let held = crate::rc::runtime_counts(vty);
+        let (slot_ty, slot_repr) =
+            if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
+        let slot = self.slot_temp(slot_ty, slot_repr, &recv);
+        let call = self.rt_call("ts_map_slot", vec![recv, kn, ks], Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(slot), call));
+        let out = self.temp(ty.clone(), repr);
+        let found = self.into_temp(
+            RValue::Binary(
+                BinOp::Ne,
+                Operand::Copy(Place::Local(slot)),
+                Operand::Const(Const::Undef),
+            ),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let hit = self.fresh();
+        let miss = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond: found, then: hit, else_: miss });
+        self.start(hit);
+        let v = if held {
+            self.into_temp(RValue::Load(Place::Cell(slot)), vty.clone(), Repr::F64)
+        } else {
+            let bits = self.into_temp(RValue::Load(Place::Cell(slot)), Ty::Num, Repr::Int);
+            self.into_temp(RValue::FromBits(bits, vty.clone()), vty.clone(), Repr::F64)
+        };
+        let (conv, _, _) = self.convert(RValue::Use(v), vty.clone(), Repr::F64, &ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), conv));
+        self.terminate(Term::Goto(join));
+        self.start(miss);
+        self.emit(StmtKind::Assign(
+            Place::Local(out),
+            RValue::Use(Operand::Const(Const::Undef)),
+        ));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        RValue::Use(Operand::Copy(Place::Local(out)))
+    }
+
     /// Map and Set share one hash table in the runtime; a Set is a Map whose
     /// values are never read. A key arrives as a number and a string, only one
     /// of which is live, because the table hashes whichever the map was made
@@ -190,6 +271,7 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         let (kty, vty) = match base {
             Ty::Map(k, v) => ((**k).clone(), (**v).clone()),
+            Ty::Dict(v) => (Ty::Str, (**v).clone()),
             Ty::Set(t) => ((**t).clone(), (**t).clone()),
             _ => return err(self.file, span, "not a collection"),
         };
@@ -209,32 +291,16 @@ impl<'a> Builder<'a> {
                 let Some((kn, ks)) = key else {
                     return err(self.file, span, format!("`{prop}` needs a key"));
                 };
-                let held = !is_set && crate::rc::runtime_counts(&vty);
-                let (slot_ty, slot_repr) =
-                    if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
-                let slot = self.slot_temp(slot_ty, slot_repr, &recv);
-                let call = self.rt_call(
-                    "ts_map_insert",
-                    vec![recv.clone(), kn, ks],
-                    Ty::Num,
-                    Repr::Int,
-                );
-                self.emit(StmtKind::Assign(Place::Local(slot), call));
-                let stored = if is_set {
-                    Operand::Const(Const::Int(0))
+                let value = if is_set {
+                    None
                 } else {
                     let Some(e) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
                         return err(self.file, span, "`set` needs a value");
                     };
                     let (rv, t, r) = self.expr_as(e, &vty, Repr::F64)?;
-                    let v = self.materialise(rv, t, r);
-                    if held {
-                        v
-                    } else {
-                        self.into_temp(RValue::ToBits(v), Ty::Num, Repr::Int)
-                    }
+                    Some(self.materialise(rv, t, r))
                 };
-                self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(stored)));
+                self.map_store(recv.clone(), kn, ks, &vty, value);
                 Ok((RValue::Use(recv), ty, repr))
             }
             "has" => {
@@ -257,47 +323,7 @@ impl<'a> Builder<'a> {
                 let Some((kn, ks)) = key else {
                     return err(self.file, span, "`get` needs a key");
                 };
-                let held = crate::rc::runtime_counts(&vty);
-                let (slot_ty, slot_repr) =
-                    if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
-                let slot = self.slot_temp(slot_ty, slot_repr, &recv);
-                let call =
-                    self.rt_call("ts_map_slot", vec![recv, kn, ks], Ty::Num, Repr::Int);
-                self.emit(StmtKind::Assign(Place::Local(slot), call));
-                // A missing key gives a null slot, which reads as undefined.
-                let out = self.temp(ty.clone(), repr);
-                let found = self.into_temp(
-                    RValue::Binary(
-                        BinOp::Ne,
-                        Operand::Copy(Place::Local(slot)),
-                        Operand::Const(Const::Undef),
-                    ),
-                    Ty::Bool,
-                    Repr::Int,
-                );
-                let hit = self.fresh();
-                let miss = self.fresh();
-                let join = self.fresh();
-                self.terminate(Term::If { cond: found, then: hit, else_: miss });
-                self.start(hit);
-                let v = if held {
-                    self.into_temp(RValue::Load(Place::Cell(slot)), vty.clone(), Repr::F64)
-                } else {
-                    let bits =
-                        self.into_temp(RValue::Load(Place::Cell(slot)), Ty::Num, Repr::Int);
-                    self.into_temp(RValue::FromBits(bits, vty.clone()), vty.clone(), Repr::F64)
-                };
-                let (conv, _, _) = self.convert(RValue::Use(v), vty, Repr::F64, &ty, repr);
-                self.emit(StmtKind::Assign(Place::Local(out), conv));
-                self.terminate(Term::Goto(join));
-                self.start(miss);
-                self.emit(StmtKind::Assign(
-                    Place::Local(out),
-                    RValue::Use(Operand::Const(Const::Undef)),
-                ));
-                self.terminate(Term::Goto(join));
-                self.start(join);
-                Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+                Ok((self.map_read(recv, kn, ks, &vty, ty.clone(), repr), ty, repr))
             }
             "delete" => {
                 let Some((kn, ks)) = key else {

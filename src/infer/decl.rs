@@ -528,10 +528,36 @@ impl<'a> Infer<'a> {
                         repr: Repr::Int,
                     });
                 }
+                // An index signature is not a field: it says the keys are
+                // not known, which is what makes the type a record rather
+                // than a layout. `signature_fields` answers fields, so the
+                // caller checks for one first and this only reports the
+                // mixture, which has no representation here.
+                TSSignature::TSIndexSignature(ix) => self.err(
+                    ix.span,
+                    "an index signature and named properties in one type have no single \
+                     representation; a type is either a layout or a record",
+                ),
                 other => self.err(other.span(), "this member is outside the supported subset"),
             }
         }
         fields
+    }
+
+    /// The value type of a lone index signature, which is what makes a type
+    /// literal a record rather than a layout.
+    ///
+    /// Only a lone one: a type with both named properties and an index
+    /// signature is two things at once, and this compiler lays out the first
+    /// and searches the second, so it would have to be both.
+    fn index_value(&mut self, members: &'a [TSSignature<'a>]) -> Option<Ty> {
+        let [TSSignature::TSIndexSignature(ix)] = members else { return None };
+        let key = self.resolve(&ix.parameter.type_annotation.type_annotation);
+        if !matches!(key, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+            self.err(ix.span, format!("an index signature's keys must be strings; `{key}` is not"));
+            return None;
+        }
+        Some(self.resolve(&ix.type_annotation.type_annotation))
     }
 
     /// Interns an anonymous object layout, so `{x, y}` and `{y, x}` written in
@@ -754,6 +780,120 @@ impl<'a> Infer<'a> {
         Some(Ty::Union(self.a.unions.len() as u32 - 1))
     }
 
+    /// `Partial`, `Required`, `Readonly` and `NonNullable`, which are one
+    /// rule each over what a field may be.
+    ///
+    /// `Readonly` is the identity: nothing here writes through a type, so
+    /// there is no second layout for it to name. The other three rewrite every
+    /// field's type and keep the layout, which is why they are free.
+    fn map_fields(&mut self, span: Span, name: &str, t: Ty) -> Ty {
+        if name == "NonNullable" {
+            return t.inner().clone();
+        }
+        if name == "Readonly" {
+            return t;
+        }
+        let Ty::Shape(i) = t.inner() else {
+            // A non-object has no fields to map, and `Partial<string>` is
+            // `string` in TypeScript too.
+            return t;
+        };
+        let sh = self.a.shapes[*i as usize].clone();
+        let fields: Vec<Field> = self
+            .ordered_fields(&sh)
+            .into_iter()
+            .map(|mut f| {
+                f.ty = if name == "Partial" { f.ty.opt() } else { f.ty.inner().clone() };
+                f
+            })
+            .collect();
+        let _ = span;
+        Ty::Shape(self.intern_shape(fields))
+    }
+
+    /// `Pick<T, K>` and `Omit<T, K>`, where `K` is a literal or a set of them.
+    fn pick_fields(&mut self, span: Span, name: &str, t: Ty, k: Ty) -> Ty {
+        let keys: Vec<String> = match &k {
+            Ty::StrLit(v) => vec![v.clone()],
+            Ty::StrSet(vs) => vs.clone(),
+            other => {
+                self.err(span, format!("`{name}` needs literal keys; `{other}` is not a set of them"));
+                return t;
+            }
+        };
+        let Ty::Shape(i) = t.inner() else { return t };
+        let sh = self.a.shapes[*i as usize].clone();
+        let want = name == "Pick";
+        let fields: Vec<Field> = self
+            .ordered_fields(&sh)
+            .into_iter()
+            .filter(|f| keys.contains(&f.name) == want)
+            .collect();
+        Ty::Shape(self.intern_shape(fields))
+    }
+
+    /// `Exclude<A, B>` and `Extract<A, B>` over a set of string literals or
+    /// the members of a sum, which are the two things here that are a set.
+    fn set_difference(&mut self, span: Span, name: &str, a: Ty, b: Ty) -> Ty {
+        let keep = name == "Extract";
+        let of = |t: &Ty| -> Option<Vec<String>> {
+            match t {
+                Ty::StrLit(v) => Some(vec![v.clone()]),
+                Ty::StrSet(vs) => Some(vs.clone()),
+                _ => None,
+            }
+        };
+        if let (Some(xs), Some(ys)) = (of(&a), of(&b)) {
+            let mut left: Vec<String> =
+                xs.into_iter().filter(|x| ys.contains(x) == keep).collect();
+            left.sort();
+            left.dedup();
+            return match left.len() {
+                0 => Ty::Never,
+                1 => Ty::StrLit(left.remove(0)),
+                _ => Ty::StrSet(left),
+            };
+        }
+        if let Ty::Sum(u) = a.inner() {
+            let members = self.a.sums[*u as usize].members.clone();
+            let drop: Vec<Ty> = match b.inner() {
+                Ty::Sum(v) => self.a.sums[*v as usize].members.clone(),
+                other => vec![other.clone()],
+            };
+            let left: Vec<Ty> =
+                members.into_iter().filter(|m| drop.contains(m) == keep).collect();
+            return match left.len() {
+                0 => Ty::Never,
+                1 => left.into_iter().next().expect("one member"),
+                _ => Ty::Sum(self.intern_sum(left)),
+            };
+        }
+        self.err(span, format!("`{name}` needs a union; `{a}` is not one"));
+        a
+    }
+
+    /// A layout's fields in the order a program enumerates them, which is not
+    /// the order they are laid out in.
+    ///
+    /// Interning sorts fields so two literals written in different orders
+    /// share offsets, and it takes the enumeration order from the list it is
+    /// handed. So a derived layout has to be handed its fields the way the
+    /// original spelled them, or `Object.keys` over the two disagrees.
+    fn ordered_fields(&self, sh: &Shape) -> Vec<Field> {
+        let mut out: Vec<Field> = Vec::new();
+        for k in &sh.keys {
+            if let Some((_, f)) = sh.field(k) {
+                out.push(f.clone());
+            }
+        }
+        for f in &sh.fields {
+            if !out.iter().any(|o| o.name == f.name) {
+                out.push(f.clone());
+            }
+        }
+        out
+    }
+
     pub(super) fn intern_shape(&mut self, mut fields: Vec<Field>) -> u32 {
         let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
         fields.sort_by(layout_cmp);
@@ -812,6 +952,13 @@ impl<'a> Infer<'a> {
                         walk(k, out);
                         walk(v, out);
                         out.push(Ty::Tuple(vec![(**k).clone(), (**v).clone()]));
+                    }
+                    // A record's pairs, for the same reason: `Object.entries`
+                    // over one answers an array of them and nothing else
+                    // registers the layout.
+                    Ty::Dict(v) => {
+                        walk(v, out);
+                        out.push(Ty::Tuple(vec![Ty::Str, (**v).clone()]));
                     }
                     // The same for a query, whose pairs are always strings.
                     Ty::SearchParams => out.push(Ty::Tuple(vec![Ty::Str, Ty::Str])),
@@ -914,6 +1061,9 @@ impl<'a> Infer<'a> {
                 Ty::Tuple(elems)
             }
             TSType::TSTypeLiteral(l) => {
+                if let Some(v) = self.index_value(&l.members) {
+                    return Ty::Dict(Box::new(v));
+                }
                 let fields = self.signature_fields(&l.members);
                 Ty::Shape(self.intern_shape(fields))
             }
@@ -1017,10 +1167,34 @@ impl<'a> Infer<'a> {
                     "Record" => {
                         let k = arg(self, 0);
                         let v = arg(self, 1);
-                        if k != Ty::Str {
-                            self.err(r.span, "`Record` keys must be `string` here");
+                        // A literal key type is a `string` at run time, so
+                        // `Record<"a" | "b", T>` is the same map as
+                        // `Record<string, T>`. What the literal set buys is
+                        // the checker's, and rejecting it here rejected an
+                        // ordinary lookup table for being precise about its
+                        // keys.
+                        if !matches!(k, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                            self.err(r.span, format!("`Record` keys must be strings; `{k}` is not"));
                         }
-                        return Ty::Map(Box::new(Ty::Str), Box::new(v));
+                        return Ty::Dict(Box::new(v));
+                    }
+                    // The mapped types the standard library ships. Each is a
+                    // rule over a layout the checker already has, so none of
+                    // them costs anything: `Partial<T>` has T's fields at T's
+                    // offsets and differs only in what may be missing.
+                    "Partial" | "Required" | "Readonly" | "NonNullable" => {
+                        let t = arg(self, 0);
+                        return self.map_fields(r.span, &n, t);
+                    }
+                    "Exclude" | "Extract" => {
+                        let a = arg(self, 0);
+                        let b = arg(self, 1);
+                        return self.set_difference(r.span, &n, a, b);
+                    }
+                    "Pick" | "Omit" => {
+                        let t = arg(self, 0);
+                        let k = arg(self, 1);
+                        return self.pick_fields(r.span, &n, t, k);
                     }
                     _ => {}
                 }

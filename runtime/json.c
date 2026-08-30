@@ -440,6 +440,23 @@ void ts_json_lit_str(void *w, TsString *pre, TsString *v) {
 
 // The name on its own, for a field whose value is not a scalar: an array, a
 // nested object, or an optional that has to be tested first.
+// A property name that is only known at run time, which is what a record's
+// keys are.
+//
+// `ts_json_key` takes a name the compiler already quoted, because a layout's
+// field names are constants and quoting them again per document would be work
+// with one answer. A record has no such constant, so this is the same write
+// with the quoting and escaping done here.
+void ts_json_key_str(void *w, TsString *k) {
+  Json *j = w;
+  ts_json_str(w, k);
+  char *o = reserve(j, 2);
+  *o++ = ':';
+  if (j->indent_n) *o++ = ' ';
+  j->b.len = (size_t)(o - j->b.data);
+  j->pending = 1;
+}
+
 void ts_json_lit_key(void *w, TsString *pre) {
   Json *j = w;
   char *o = reserve(j, (size_t)pre->len);

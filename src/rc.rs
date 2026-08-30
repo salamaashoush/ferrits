@@ -57,6 +57,7 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::TransformController(_)
             | Ty::Group(_)
             | Ty::Map(..)
+            | Ty::Dict(_)
             | Ty::Set(_)
             | Ty::Class(_)
             | Ty::Shape(_)
@@ -129,7 +130,7 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         // Two objects rather than one under two names, because the link
         // between them is counted in one direction: the params holds the URL.
         Ty::Group(_) => Some(("ts_group_dup", "ts_group_drop")),
-        Ty::Map(..) | Ty::Set(_) => Some(("ts_map_dup", "ts_map_drop")),
+        Ty::Map(..) | Ty::Dict(_) | Ty::Set(_) => Some(("ts_map_dup", "ts_map_drop")),
         Ty::Fn(_) => Some(("ts_obj_dup", "ts_closure_drop")),
         Ty::Promise(_) => Some(("ts_promise_dup", "ts_promise_drop")),
         _ => None,

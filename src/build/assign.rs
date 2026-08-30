@@ -207,6 +207,29 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        // A record's store is a call rather than a place: the key decides
+        // where the value goes and the table may have to grow, neither of
+        // which an address computed up front can express.
+        if let AssignmentTarget::ComputedMemberExpression(m) = &a.left {
+            let obj_ty = self.a.ty.get(&m.object.node_id()).map(|t| t.inner().clone());
+            if let Some(Ty::Dict(v)) = obj_ty {
+                if a.operator != AssignmentOperator::Assign {
+                    return err(
+                        self.file,
+                        a.span,
+                        "a compound assignment into a record is not supported yet",
+                    );
+                }
+                let (orv, ot, or_) = self.expr(&m.object)?;
+                let d = self.materialise(orv, ot, or_);
+                let (krv, kt, kr) = self.expr_as(&m.expression, &Ty::Str, Repr::F64)?;
+                let k = self.materialise(krv, kt, kr);
+                let (vrv, vt, vr) = self.expr_as(&a.right, &v, Repr::F64)?;
+                let val = self.materialise(vrv, vt, vr);
+                self.dict_set(d, k, val.clone(), &v);
+                return Ok((RValue::Use(val), (*v).clone(), Repr::F64));
+            }
+        }
         // A typed array is fixed length, so a store outside it is dropped: it
         // neither grows the array the way `Array` does nor traps the way a
         // checked read does. The right hand side is still evaluated, because

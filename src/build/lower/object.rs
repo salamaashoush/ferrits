@@ -20,6 +20,31 @@ impl<'a> Builder<'a> {
         };
         let (rv, at, ar) = self.expr(arg)?;
         let o = self.materialise(rv, at.clone(), ar);
+        // A record's keys, values and pairs are the table's, in insertion
+        // order, which is the order a JavaScript object enumerates in too.
+        if let Ty::Dict(v) = at.inner() {
+            let v = (**v).clone();
+            let rv = match prop {
+                "keys" | "values" => {
+                    let e = match ty.inner() {
+                        Ty::Iter(e) | Ty::Array(e) => (**e).clone(),
+                        _ => Ty::Void,
+                    };
+                    self.runtime_array(&e, prop, c.span)?;
+                    let helper = if prop == "keys" { "ts_map_keys" } else { "ts_map_values" };
+                    self.rt_call(helper, vec![o], ty.clone(), repr)
+                }
+                "entries" => self.map_entries(o, &Ty::Str, &v, c.span)?,
+                other => {
+                    return err(
+                        self.file,
+                        c.span,
+                        format!("`Object.{other}` is not supported yet in the MIR builder"),
+                    )
+                }
+            };
+            return Ok((rv, ty, repr));
+        }
         if let Ty::Map(k, v) = at.inner() {
             let rv = match prop {
                 "keys" | "values" => {

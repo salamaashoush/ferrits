@@ -1060,6 +1060,16 @@ impl<'a> Builder<'a> {
         if let Ty::Array(_) = ot.inner() {
             return self.for_in_array(subject, &d.id, &s.body, s.span);
         }
+        // A record's names are the table's keys, which is a snapshot rather
+        // than a constant list: a layout knows its properties at compile time
+        // and a record does not.
+        if matches!(ot.inner(), Ty::Dict(_)) {
+            let arr_ty = Ty::Array(Box::new(Ty::Str));
+            self.runtime_array(&Ty::Str, "for...in", s.span)?;
+            let rv = self.rt_call("ts_map_keys", vec![subject], arr_ty.clone(), Repr::F64);
+            let keys = self.into_temp(rv, arr_ty, Repr::F64);
+            return self.iterate_array(keys, Ty::Str, &d.id, &s.body, s.span, false);
+        }
         let names = self.enum_names(ot.inner(), s.span)?;
         let _ = subject;
         let items: Vec<Operand> = names

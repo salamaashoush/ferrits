@@ -118,6 +118,12 @@ impl<'a> Infer<'a> {
                     .filter(|f| !f.name.starts_with('#'))
                     .find_map(|f| self.json_unwritable(&f.ty, seen))
             }
+            // A record is an object, so what it writes is its entries. Every
+            // value has one type, which is the only thing this has to check.
+            Ty::Dict(v) => {
+                let v = (**v).clone();
+                self.json_unwritable(&v, seen)
+            }
             Ty::Undef => Some(UNDEFINED_JSON.into()),
             other => Some(format!(
                 "`JSON.stringify` of a {other} is not written yet; the standard makes it `{{}}` or drops it, which is never what a program meant"

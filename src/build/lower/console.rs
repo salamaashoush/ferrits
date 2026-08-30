@@ -402,6 +402,28 @@ impl<'a> Builder<'a> {
                 }
                 call0(self, "ts_ins_end");
             }
+            // A record prints as the object it is: no `Record(n)` prefix and
+            // no arrows, because in JavaScript it *is* an object and node has
+            // no idea a table is what holds it.
+            Ty::Dict(vt) => {
+                if depth > 2 {
+                    word(self, "[Object]");
+                    return Ok(());
+                }
+                let vt = (*vt).clone();
+                let begin = self.rt_call(
+                    "ts_ins_begin",
+                    vec![Operand::Const(Const::Int(0))],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(begin));
+                let ka = self.ins_snapshot(o.clone(), "ts_map_keys", &Ty::Str)?;
+                let va = self.ins_snapshot(o, "ts_map_values", &vt)?;
+                let vr = self.a.elem_repr(&vt);
+                self.ins_pairs(ka, va, &Ty::Str, Repr::F64, &vt, vr, depth, true)?;
+                call0(self, "ts_ins_end");
+            }
             Ty::Map(kt, vt) => {
                 if depth > 2 {
                     word(self, "[Object]");
@@ -420,7 +442,7 @@ impl<'a> Builder<'a> {
                 let va = self.ins_snapshot(o, "ts_map_values", &vt)?;
                 let kr = self.a.elem_repr(&kt);
                 let vr = self.a.elem_repr(&vt);
-                self.ins_pairs(ka, va, &kt, kr, &vt, vr, depth)?;
+                self.ins_pairs(ka, va, &kt, kr, &vt, vr, depth, false)?;
                 call0(self, "ts_ins_end");
             }
             Ty::Set(et) => {
@@ -441,7 +463,7 @@ impl<'a> Builder<'a> {
                 // values nothing reads.
                 let ea = self.ins_snapshot(o, "ts_map_keys", &et)?;
                 let er = self.a.elem_repr(&et);
-                self.ins_pairs(ea, None, &et, er, &et, er, depth)?;
+                self.ins_pairs(ea, None, &et, er, &et, er, depth, false)?;
                 call0(self, "ts_ins_end");
             }
             other => {
@@ -495,6 +517,7 @@ impl<'a> Builder<'a> {
         vt: &Ty,
         vr: Repr,
         depth: u32,
+        as_property: bool,
     ) -> R<()> {
         let Some(kbase) = keys else {
             return err(self.file, Span::default(), "this map cannot be printed yet");
@@ -529,10 +552,20 @@ impl<'a> Builder<'a> {
             kt.clone(),
             kr,
         );
-        self.ins_one(kv, kt, kr, depth + 1)?;
+        // A record's key is a property name, so it is written the way an
+        // object's is: bare when it is an identifier and quoted when it is
+        // not, with no arrow after it. A map's is a value and prints as one.
+        if as_property {
+            let rv = self.rt_call("ts_ins_key", vec![kv], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+        } else {
+            self.ins_one(kv, kt, kr, depth + 1)?;
+        }
         if let Some(vbase) = values {
-            let arrow = self.rt_call("ts_ins_arrow", vec![], Ty::Void, Repr::Int);
-            self.emit(StmtKind::Eval(arrow));
+            if !as_property {
+                let arrow = self.rt_call("ts_ins_arrow", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(arrow));
+            }
             let vv = self.into_temp(
                 RValue::Load(Place::Index {
                     base: vbase,
