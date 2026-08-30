@@ -81,6 +81,20 @@ pub fn first_byte(re: &Regex) -> Option<u8> {
     found
 }
 
+/// Every capture group inside these alternatives, however deeply nested.
+fn group_ids(alts: &[Vec<Node>], out: &mut Vec<u32>) {
+    for alt in alts {
+        for n in alt {
+            if let Node::Group { index, alts } = n {
+                if let Some(g) = index {
+                    out.push(*g);
+                }
+                group_ids(alts, out);
+            }
+        }
+    }
+}
+
 /// Whether a pattern's matcher reaches for the decoder, which is the one
 /// runtime function it can call.
 pub fn needs_decoder(re: &Regex) -> bool {
@@ -729,6 +743,10 @@ impl Gen<'_> {
         let p0 = self.t();
         self.line(format!("{p0} = load i64, ptr %p"));
         self.line(format!("store i64 {p0}, ptr {saved}"));
+        // Every group this alternation contains, so a branch that fails can put
+        // them back the way trying it found them.
+        let mut inner = Vec::new();
+        group_ids(alts, &mut inner);
 
         for (k, alt) in alts.iter().enumerate() {
             let next =
@@ -752,6 +770,16 @@ impl Gen<'_> {
                 let s = self.t();
                 self.line(format!("{s} = load i64, ptr {saved}"));
                 self.line(format!("store i64 {s}, ptr %p"));
+                // A branch that failed took no part in the match, so neither
+                // did anything it captured. The position was already being put
+                // back and the groups were not, so `/a(b)(z)|a(b)/` against
+                // "ab" reported group one as `b`: set by the branch that did
+                // not match, and never cleared. Nothing saw it while `exec` was
+                // refused and `$1` reached only a pattern without alternation.
+                for g in &inner {
+                    self.line(format!("store i64 -1, ptr %g{g}s"));
+                    self.line(format!("store i64 -1, ptr %g{g}e"));
+                }
             }
         }
     }

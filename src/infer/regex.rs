@@ -34,13 +34,9 @@ impl<'a> Infer<'a> {
                 // allowed, so it says so instead.
                 "exec" => {
                     subject(self);
-                    self.err(
-                        span,
-                        "`exec` answers an array carrying `index` and `input`, which is \
-                         not a type here yet; `test` and `match` with `g` are, and \
-                         `search` answers the offset",
-                    );
-                    Ty::Num
+                    // `null` rather than `undefined` when nothing matched,
+                    // which is what a program tests for.
+                    Ty::MatchResult.opt_with(Nullish::NULL)
                 }
                 other => {
                     self.err(span, format!("`RegExp` has no method `{other}` here"));
@@ -142,14 +138,8 @@ impl<'a> Infer<'a> {
             // them `string | undefined` made `join` format each as an object,
             // the element kind being what the runtime joins by.
             "match" if global => Ty::Array(Box::new(Ty::Str)).opt_with(Nullish::NULL),
-            "match" => {
-                self.err(
-                    span,
-                    "`match` without the `g` flag answers an array carrying `index` and \
-                     `input`, which is not a type here yet; add `g`, or use `search`",
-                );
-                Ty::Num
-            }
+            // Without `g` it is what `exec` answers.
+            "match" => Ty::MatchResult.opt_with(Nullish::NULL),
             "matchAll" => {
                 self.err(span, "`matchAll` is not built yet; `match` with `g` answers every match");
                 Ty::Num

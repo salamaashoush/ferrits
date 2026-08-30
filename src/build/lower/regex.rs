@@ -135,7 +135,7 @@ impl<'a> Builder<'a> {
                     let n = self.a.regexes[i as usize].groups;
                     self.runtime_array(&Ty::Str.opt(), "exec", span)?;
                     let rv = self.rt_call(
-                        "ts_re_match",
+                        "ts_re_exec",
                         vec![subject, fnref, null_rx(), Operand::Const(Const::Int(i64::from(n)))],
                         ty.clone(),
                         repr,
@@ -186,7 +186,7 @@ impl<'a> Builder<'a> {
                     self.rt_call("ts_re_match_all", vec![recv.clone(), fnref, rx], ty.clone(), repr)
                 } else {
                     self.rt_call(
-                        "ts_re_match",
+                        "ts_re_exec",
                         vec![
                             recv.clone(),
                             fnref,

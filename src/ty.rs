@@ -109,6 +109,15 @@ pub enum Ty {
     /// expression whose pattern is not known is a compile error naming it,
     /// because there is nothing to compile.
     Regex,
+    /// What `exec` answers: the groups as an array, carrying where the match
+    /// began and what it matched against. An array with two properties on it,
+    /// which is what node's is, and which a plain array here cannot be.
+    ///
+    /// It *is* an array at run time — `runtime/regex.c` puts the `TsArray`
+    /// first — so indexing and `length` are the array's own. What it does not
+    /// get is an array's methods, because a member this does not name is an
+    /// error rather than a guess.
+    MatchResult,
     /// A pattern built at run time, which is an object the runtime holds
     /// rather than a matcher the compiler emitted. See `runtime/regexp.c`.
     RegExp,
@@ -601,6 +610,7 @@ impl std::fmt::Display for Ty {
             Ty::Sum(i) => write!(f, "sum#{i}"),
             Ty::Unknown => f.write_str("unknown"),
             Ty::Regex | Ty::RegExp => f.write_str("RegExp"),
+            Ty::MatchResult => f.write_str("RegExpMatchArray"),
             Ty::StrLit(v) => write!(f, "\"{v}\""),
             Ty::StrSet(vs) => {
                 for (i, v) in vs.iter().enumerate() {
@@ -691,6 +701,9 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Controller, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
     b(Ty::Signal, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
     b(Ty::RegExp, Some("RegExp.prototype"), ("ts_regexp_dup", "ts_regexp_drop"), "@ts_elem_regexp"),
+    // The dup is an array's, because the count is at an array's offset; only
+    // the release differs, having the subject and the two fields to give back.
+    b(Ty::MatchResult, Some("RegExpMatchArray.prototype"), ("ts_array_dup", "ts_match_drop"), "@ts_elem_match"),
 ];
 
 /// The row for a type, where it is one of these.

@@ -45,6 +45,11 @@ int64_t tsi_regexp_find(TsRegExp *r, const char *d, int64_t len, int64_t from, i
                         int64_t *caps);
 int32_t tsi_regexp_groups(TsRegExp *r);
 
+// A global pattern's cursor, which `exec` moves exactly as `test` does.
+int64_t tsi_regexp_cursor(TsRegExp *r, TsString *subject);
+void tsi_regexp_reset(TsRegExp *r);
+void tsi_regexp_advance(TsRegExp *r, TsString *subject, int64_t start, int64_t end);
+
 void ts_regexp_dup(TsRegExp *r);
 void ts_regexp_drop(TsRegExp *r);
 

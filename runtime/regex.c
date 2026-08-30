@@ -296,6 +296,94 @@ TsArray *ts_re_match(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups) {
 
 // Every match, which is what `match` with `g` answers: the matched text alone,
 // with no groups.
+// What `exec` and a non-global `match` answer: the groups, and the two
+// properties node hangs off the same object.
+//
+// The array is the *first field*, so every operation over one works on this
+// unchanged: indexing, `length`, the element operations and the count are all
+// at the offsets `TsArray` puts them at. What is past the end is the pair a
+// plain array has no room for. That is what makes an array carrying properties
+// representable here without arrays growing a property bag.
+typedef struct {
+  TsArray a;
+  int64_t index;
+  TsString *input;
+} TsMatch;
+
+TsArray *ts_re_exec(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups) {
+  if (!s) return (TsArray *)(void *)tsi_null;
+  const char *d = ts_str_flatten(s);
+  ngroups = re_groups(rx, ngroups);
+  int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
+  // A global pattern carries on from where it left off and moves the cursor,
+  // which is what makes `while ((m = re.exec(s)))` walk every match.
+  int64_t from = rx ? tsi_regexp_cursor(rx, s) : 0;
+  if (from > s->len || re_run(fn, rx, s, d, from, caps) < 0) {
+    if (rx) tsi_regexp_reset(rx);
+    return (TsArray *)(void *)tsi_null;
+  }
+  if (rx) tsi_regexp_advance(rx, s, caps[0], caps[1]);
+
+  TsMatch *m = tsi_xalloc_k(sizeof(TsMatch), TS_K_ARRAY_HDR);
+  m->a.rc = 1;
+  m->a.kind = TS_OBJ_ARRAY;
+  m->a.len = ngroups + 1;
+  m->a.cap = ngroups + 1;
+  m->a.elem_size = 8;
+  m->a.eops = &ts_elem_str;
+  m->a.data = tsi_xalloc_k((size_t)(m->a.cap * 8), TS_K_ARRAY_DATA);
+  for (int32_t g = 0; g <= ngroups; g++) {
+    int64_t x = caps[2 * g], y = caps[2 * g + 1];
+    TsString *piece = x < 0 ? NULL : tsi_str_sub(s, x, y);
+    memcpy(m->a.data + g * 8, &piece, 8);
+  }
+  m->index = tsi_str_u16_at(s, caps[0]);
+  ts_str_dup(s);
+  m->input = s;
+  return &m->a;
+}
+
+// The index is where the match began, in the units a program counts in.
+double ts_match_index(TsArray *a) { return (double)((TsMatch *)(void *)a)->index; }
+
+// The subject, which the result goes on holding, so the caller gets a
+// reference of its own rather than the one the object keeps.
+TsString *ts_match_input(TsArray *a) {
+  TsString *in = ((TsMatch *)(void *)a)->input;
+  ts_str_dup(in);
+  return in;
+}
+
+// The array's own release, plus the subject and the two extra fields. It
+// cannot be `ts_array_drop`: that frees `sizeof(TsArray)` and would leave the
+// pair past the end, and the subject, behind.
+void ts_match_drop(TsArray *a);
+TS_ELEM_OPS(ts_elem_match, TsArray, ts_array_dup, ts_match_drop);
+
+void ts_match_drop(TsArray *a) {
+  if (!a || a->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (a->rc < 0) rc_fail("drop of a match whose count is already negative", a);
+  if (a->kind != TS_OBJ_ARRAY)
+    rc_fail("drop of a match with a corrupt kind, probably already freed", a);
+#endif
+  if (--a->rc > 0) return;
+  TsMatch *m = (TsMatch *)(void *)a;
+  for (int64_t i = 0; i < a->len; i++) ts_str_drop(ts_load_ptr(a->data + i * 8));
+  tsi_stat_release((size_t)(a->cap * a->elem_size));
+#ifdef TS_RC_CHECK
+  memset(a->data, TS_POISON, (size_t)(a->cap * a->elem_size));
+#endif
+  free(a->data);
+  a->data = NULL;
+  ts_str_drop(m->input);
+  tsi_stat_release(sizeof(TsMatch));
+#ifdef TS_RC_CHECK
+  memset(m, TS_POISON, sizeof(TsMatch));
+#endif
+  free(m);
+}
+
 TsArray *ts_re_match_all(TsString *s, void *fn, TsRegExp *rx) {
   if (!s) return tsi_null;
   const char *d = ts_str_flatten(s);

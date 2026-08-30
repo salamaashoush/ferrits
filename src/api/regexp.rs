@@ -57,9 +57,19 @@ members! {
     // the matcher the emitter wrote for it, which is the whole point of writing
     // one. What is left is the object, and it borrows its subject like any
     // other receiver.
+    // What `exec` answers. The groups are the array's own elements; these two
+    // are what node hangs off the same object and a plain array cannot carry.
+    "RegExpMatchArray.prototype" {
+        prop index() -> Num = Lower::Rt("ts_match_index", &[Arg::Recv]);
+        prop input() -> Str = Lower::Rt("ts_match_input", &[Arg::Recv]);
+    }
+
     "RegExp.prototype" {
         fn test(Str) -> Bool = Lower::Rt("ts_regexp_test", &[Arg::Recv, Arg::At(0)]);
-        fn exec(Str) -> [Str] = Lower::Todo;
+        // The receiver is the object; a pattern written down never reaches
+        // here, being answered against its own matcher instead.
+        fn exec(Str) -> MatchResult
+            = Lower::Rt("ts_re_exec", &[Arg::At(0), Arg::Const(Lit::Undef), Arg::Recv, Arg::Const(Lit::Int(0))]);
         // node spells this `s.search(re)`, over on the string. That half needs
         // the whole-subject helpers to carry which pattern they are running,
         // and today they carry a matcher the emitter wrote and nothing else, so

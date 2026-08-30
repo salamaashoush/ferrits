@@ -827,6 +827,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Response
         | Ty::Headers
         | Ty::RegExp
+        | Ty::MatchResult
         | Ty::TextDecoder
         | Ty::TextEncoder
         | Ty::ReadableStream(_)

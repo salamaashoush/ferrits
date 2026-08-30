@@ -281,6 +281,7 @@ macro_rules! t {
     ($r:expr, Url) => { Ty::Url };
     ($r:expr, SearchParams) => { Ty::SearchParams };
     ($r:expr, RegExp) => { Ty::RegExp };
+    ($r:expr, MatchResult) => { Ty::MatchResult };
     ($r:expr, Stream<$inner:tt>) => { Ty::ReadableStream(Box::new(t!($r, $inner))) };
     ($r:expr, Reader<$inner:tt>) => { Ty::StreamReader(Box::new(t!($r, $inner))) };
     ($r:expr, Controller<$inner:tt>) => {

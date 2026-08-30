@@ -29,6 +29,12 @@ pub static MEMBERS: &[Rt] = &[
     rt("ts_re_replace", "ptr", &["ptr", "ptr", "ptr", "i32", "ptr", "i32"], Flag::NOUNWIND),
     rt("ts_re_split", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_re_match", "ptr", &["ptr", "ptr", "ptr", "i32"], Flag::NOUNWIND),
+    // `exec`, and a `match` without `g`, which answer an array carrying where
+    // it matched and what it matched against.
+    rt("ts_re_exec", "ptr", &["ptr", "ptr", "ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_match_index", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_match_input", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_match_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_re_match_all", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
     // The replacer is called through this, so it can unwind: a `throw` inside
     // one has to pass through the helper the way it would through any frame.

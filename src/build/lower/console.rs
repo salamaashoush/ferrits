@@ -275,12 +275,19 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call(helper, vec![o], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(rv));
             }
-            Ty::Array(elem) => {
+            Ty::Array(_) | Ty::MatchResult => {
                 // node stops at `depth: 2` and writes the kind in brackets.
                 if depth > 2 {
                     word(self, "[Array]");
                     return Ok(());
                 }
+                // A match result is an array of the groups and prints as one,
+                // with the two properties node hangs off it after the elements.
+                let is_match = matches!(ty.inner(), Ty::MatchResult);
+                let elem: Box<Ty> = match ty.inner() {
+                    Ty::Array(e) => e.clone(),
+                    _ => Box::new(Ty::Str.opt()),
+                };
                 let elem_repr = self.a.elem_repr(&elem);
                 let begin = self.rt_call(
                     "ts_ins_begin",
@@ -369,6 +376,40 @@ impl<'a> Builder<'a> {
                     Repr::Int,
                 );
                 self.emit(StmtKind::Eval(rv));
+                if is_match {
+                    for (key, helper) in
+                        [("index", "ts_match_index"), ("input", "ts_match_input")]
+                    {
+                        let k = self.intern(key);
+                        let rv = self.rt_call(
+                            "ts_ins_key",
+                            vec![Operand::Const(Const::Str(k))],
+                            Ty::Void,
+                            Repr::Int,
+                        );
+                        self.emit(StmtKind::Eval(rv));
+                        let (vt, vr) = if helper == "ts_match_index" {
+                            (Ty::Num, Repr::F64)
+                        } else {
+                            (Ty::Str, Repr::F64)
+                        };
+                        let v = self.rt_call(helper, vec![o.clone()], vt.clone(), vr);
+                        let v = self.into_temp(v, vt.clone(), vr);
+                        self.ins_one(v, &vt, vr, depth + 1)?;
+                    }
+                    // Named groups are refused where a pattern is written, so
+                    // this is always the `undefined` node prints for a pattern
+                    // that has none.
+                    let k = self.intern("groups");
+                    let rv = self.rt_call(
+                        "ts_ins_key",
+                        vec![Operand::Const(Const::Str(k))],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Eval(rv));
+                    word(self, "undefined");
+                }
                 call0(self, "ts_ins_end");
             }
             Ty::Tuple(items) => {

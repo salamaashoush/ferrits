@@ -1329,6 +1329,10 @@ impl<'a> Infer<'a> {
                     }
                 }
             }
+            // A match result is an array of the groups, and a group that did
+            // not take part is missing, so an element is optional whatever the
+            // index analysis proved.
+            Ty::MatchResult => Ty::Str.opt(),
             // Proven in range by the loop-shape analysis, so the read cannot
             // be missing.
             Ty::Array(e) => {
@@ -1436,7 +1440,10 @@ impl<'a> Infer<'a> {
                 Ty::Num
             }
             (Ty::Map(..), "size") | (Ty::Set(_), "size") => Ty::Num,
-            (Ty::Array(_), "length") | (Ty::TypedArray(_), "length") | (Ty::Str, "length") => {
+            (Ty::MatchResult, "length")
+            | (Ty::Array(_), "length")
+            | (Ty::TypedArray(_), "length")
+            | (Ty::Str, "length") => {
                 Ty::Num
             }
             // A record's property is a lookup like any other key, so it may

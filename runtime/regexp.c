@@ -650,12 +650,20 @@ typedef struct Cont {
   const Node *nodes;
   uint32_t n, k;
   const struct Cont *up;
+  // A group to close as control passes out of it, or zero. A group ends where
+  // its body finished, which is where whatever follows it began; without a
+  // frame to notice that, the only position in hand is the end of the whole
+  // match, and `(\\d+)-(\\d+)` reported its first group as the lot.
+  uint32_t close;
 } Cont;
 
 static int run(const M *m, const Cont *c, int64_t at, int64_t *caps, int64_t *end);
 
 static int run_rest(const M *m, const Cont *c, int64_t at, int64_t *caps, int64_t *end) {
-  while (c && c->k >= c->n) c = c->up;
+  while (c && c->k >= c->n) {
+    if (c->close && caps) caps[2 * c->close + 1] = at;
+    c = c->up;
+  }
   if (!c) {
     *end = at;
     return 1;
@@ -711,7 +719,7 @@ static int repeat_walk(const M *m, const Node *node, const Cont *next, int64_t a
 
 static int run(const M *m, const Cont *c, int64_t at, int64_t *caps, int64_t *end) {
   const Node *node = &c->nodes[c->k];
-  Cont next = {c->nodes, c->n, c->k + 1, c->up};
+  Cont next = {c->nodes, c->n, c->k + 1, c->up, 0};
   switch (node->kind) {
     case RE_START:
       if (at == 0 || (m->re->multiline && m->d[at - 1] == '\n')) {
@@ -814,13 +822,11 @@ static int run(const M *m, const Cont *c, int64_t at, int64_t *caps, int64_t *en
           saved_e = caps[2 * node->index + 1];
           caps[2 * node->index] = at;
         }
-        Cont inner = {a->seq[b], a->len[b], 0, &next};
-        if (run_rest(m, &inner, at, caps, end)) {
-          // The group ends where what followed it began, which is the position
-          // the branch handed on rather than where the whole match ended.
-          if (node->index && caps) caps[2 * node->index + 1] = *end;
-          return 1;
-        }
+        // A frame of its own between the branch and what follows, so the
+        // position where the body finished is seen as control leaves it.
+        Cont closer = {NULL, 0, 0, &next, node->index};
+        Cont inner = {a->seq[b], a->len[b], 0, &closer, 0};
+        if (run_rest(m, &inner, at, caps, end)) return 1;
         if (node->index && caps) {
           caps[2 * node->index] = saved_s;
           caps[2 * node->index + 1] = saved_e;
@@ -835,7 +841,7 @@ static int run(const M *m, const Cont *c, int64_t at, int64_t *caps, int64_t *en
 static int match_at(const M *m, int64_t at, int64_t *caps, int64_t *end) {
   const Alts *a = &m->re->alts;
   for (uint32_t b = 0; b < a->n; b++) {
-    Cont c = {a->seq[b], a->len[b], 0, NULL};
+    Cont c = {a->seq[b], a->len[b], 0, NULL, 0};
     if (run_rest(m, &c, at, caps, end)) return 1;
   }
   return 0;
@@ -845,7 +851,7 @@ static int match_at(const M *m, int64_t at, int64_t *caps, int64_t *end) {
 // compared. `skip` is only ever what `find_prefix` proved can be stepped over.
 static int match_verified(const M *m, int64_t at, uint32_t skip, int64_t *caps, int64_t *end) {
   const Alts *a = &m->re->alts;
-  Cont c = {a->seq[0], a->len[0], skip, NULL};
+  Cont c = {a->seq[0], a->len[0], skip, NULL, 0};
   return run_rest(m, &c, at + skip, caps, end);
 }
 
@@ -1238,6 +1244,36 @@ int64_t tsi_regexp_find(TsRegExp *r, const char *d, int64_t len, int64_t from, i
   return at;
 }
 
+// Where a global pattern's next attempt starts, and how the cursor moves after
+// one. `exec` needs the same three steps `test` takes, so they are named here
+// rather than written twice.
+int64_t tsi_regexp_cursor(TsRegExp *r, TsString *subject) {
+  if (!r->global) return 0;
+  if (r->last_byte < 0) {
+    tsi_regexp_seek(r, ts_str_flatten(subject), ts_str_bytes(subject),
+                    subject->u16len == subject->len);
+  }
+  return r->last_byte;
+}
+
+void tsi_regexp_reset(TsRegExp *r) {
+  if (!r->global) return;
+  r->last_index = 0;
+  r->last_byte = 0;
+}
+
+void tsi_regexp_advance(TsRegExp *r, TsString *subject, int64_t start, int64_t end) {
+  if (!r->global) return;
+  const char *d = ts_str_flatten(subject);
+  int64_t next = end > start ? end : start + 1;
+  if (subject->u16len == subject->len) {
+    r->last_index = next;
+  } else {
+    r->last_index += tsi_utf8_measure(d + r->last_byte, (size_t)(next - r->last_byte));
+  }
+  r->last_byte = next;
+}
+
 int32_t tsi_regexp_groups(TsRegExp *r) {
   return r->fn ? r->fn_groups : (int32_t)r->groups;
 }
@@ -1257,6 +1293,10 @@ TsString *ts_regexp_flags(TsRegExp *r) {
   ts_str_dup(r->flags_text);
   return r->flags_text;
 }
+// An array of patterns, and an array of match results, need the pair every
+// container walks its payload with.
+TS_ELEM_OPS(ts_elem_regexp, TsRegExp, ts_regexp_dup, ts_regexp_drop);
+
 int32_t ts_regexp_global(TsRegExp *r) { return r->global; }
 int32_t ts_regexp_ignore_case(TsRegExp *r) { return r->ignore_case; }
 int32_t ts_regexp_multiline(TsRegExp *r) { return r->multiline; }
