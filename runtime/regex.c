@@ -25,17 +25,26 @@ int64_t ts_re_cp(const char *at, int64_t len, int64_t pos) {
   const unsigned char *p = (const unsigned char *)at;
   int64_t left = len - pos;
   unsigned c = p[0];
-  unsigned a = p[1] & 0x3Fu, b = p[2] & 0x3Fu, e = p[3] & 0x3Fu;
+  // Each continuation byte is read only once its length has been checked. The
+  // subject is valid UTF-8 so every one of them is there, but the last
+  // character sits at the end of the buffer and reading past it is a read past
+  // the buffer, which is what the sanitiser found.
   if (c < 0xE0u) {
     if (left < 2) return ((int64_t)0xFFFD << 3) | 1;
-    return ((int64_t)(((c & 0x1Fu) << 6) | a) << 3) | 2;
+    return ((int64_t)(((c & 0x1Fu) << 6) | (p[1] & 0x3Fu)) << 3) | 2;
   }
   if (c < 0xF0u) {
     if (left < 3) return ((int64_t)0xFFFD << 3) | 1;
-    return ((int64_t)(((c & 0x0Fu) << 12) | (a << 6) | b) << 3) | 3;
+    return ((int64_t)(((c & 0x0Fu) << 12) | ((unsigned)(p[1] & 0x3Fu) << 6)
+                      | (p[2] & 0x3Fu))
+            << 3)
+           | 3;
   }
   if (left < 4) return ((int64_t)0xFFFD << 3) | 1;
-  return ((int64_t)(((c & 0x07u) << 18) | (a << 12) | (b << 6) | e) << 3) | 4;
+  return ((int64_t)(((c & 0x07u) << 18) | ((unsigned)(p[1] & 0x3Fu) << 12)
+                    | ((unsigned)(p[2] & 0x3Fu) << 6) | (p[3] & 0x3Fu))
+          << 3)
+         | 4;
 }
 
 // The matcher the compiler emitted for one pattern: where a match starting at
