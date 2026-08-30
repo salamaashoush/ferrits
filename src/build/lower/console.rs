@@ -103,6 +103,42 @@ impl<'a> Builder<'a> {
             self.start(done);
             return Ok(());
         }
+        // A tagged value is whichever shape the tag says, and each is printed
+        // the way it would be on its own: a string here is at the top level
+        // and is written raw, where the same string inside a container is
+        // quoted.
+        if matches!(ty, Ty::Sum(_) | Ty::Unknown) {
+            let of = ty.clone();
+            let members = self.a.tagged_members(&of).unwrap_or_default();
+            let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
+            let join = self.fresh();
+            let mut arms: Vec<(Const, BlockId)> = Vec::new();
+            let mut plan: Vec<(BlockId, Ty)> = Vec::new();
+            for m in &members {
+                let Some(t) = self.a.sum_tag(m) else { continue };
+                let b = self.fresh();
+                arms.push((Const::Int(i64::from(t)), b));
+                plan.push((b, m.clone()));
+            }
+            let default = self.fresh();
+            self.terminate(Term::Switch { scrutinee: tag, arms, default });
+            for (b, m) in plan {
+                self.start(b);
+                let mr = self.a.elem_repr(&m);
+                let inner = self.into_temp(
+                    RValue::SumGet { value: o.clone(), ty: m.clone() },
+                    m.clone(),
+                    mr,
+                );
+                self.log_one(inner, &m, mr)?;
+                self.terminate(Term::Goto(join));
+            }
+            self.start(default);
+            self.log_word("undefined")?;
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok(());
+        }
         // A composite goes through the formatter, which measures the widths
         // and decides the line breaks, and comes back as one string. A string
         // at the top level is written raw; the same string inside a container

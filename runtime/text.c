@@ -359,7 +359,11 @@ void ts_str_dup(TsString *s) {
 // included: a concatenation is the sum of its children's. So `.length` is a
 // load, where flattening first made asking a hundred-thousand-piece rope how
 // long it is copy the whole thing.
-int64_t ts_str_u16_len(TsString *s) { return s->u16len; }
+// The length in the units a program counts in, and zero for a string that is
+// not there. The null case is what makes one call answer whether a
+// `string | undefined` is truthy: absent and empty are both falsy, and both
+// are zero here.
+int64_t ts_str_u16_len(TsString *s) { return s ? s->u16len : 0; }
 
 // Copy a rope into `out` without recursing. `s = s + x` in a loop builds a
 // left-leaning tree whose depth is the iteration count, so the stack has to

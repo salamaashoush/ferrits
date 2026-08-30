@@ -347,7 +347,17 @@ impl<'a> Infer<'a> {
                     LogicalOperator::And => lt.clone(),
                     _ => lt.inner().clone(),
                 };
+                // The right operand is only reached when the left decided
+                // it, so it is typed knowing that: `s && s.length` reaches the
+                // property because `s` was truthy, and `a ?? b` reaches `b`
+                // because `a` was not there.
+                let saved = match l.operator {
+                    LogicalOperator::And => self.narrow(&l.left, true),
+                    LogicalOperator::Or => self.narrow(&l.left, false),
+                    LogicalOperator::Coalesce => Vec::new(),
+                };
                 let rt = self.tc_expr(&l.right, Some(&narrowed));
+                self.unnarrow(saved);
                 match l.operator {
                     LogicalOperator::And => {
                         // `a && b` is `b` when `a` is truthy, else `a`.
@@ -358,11 +368,7 @@ impl<'a> Infer<'a> {
                         } else if self.compatible(&rt, &lt) {
                             lt
                         } else {
-                            self.err(
-                                l.span,
-                                format!("`&&` needs compatible operands, found `{lt}` and `{rt}`"),
-                            );
-                            rt
+                            self.either(l.span, &lt, &rt)
                         }
                     }
                     _ => {
@@ -381,12 +387,7 @@ impl<'a> Infer<'a> {
                         } else if self.compatible(&narrowed, &rt) {
                             rt
                         } else {
-                            let op = if l.operator == LogicalOperator::Coalesce { "??" } else { "||" };
-                            self.err(
-                                l.span,
-                                format!("`{op}` needs compatible operands, found `{lt}` and `{rt}`"),
-                            );
-                            rt
+                            self.either(l.span, &narrowed, &rt)
                         }
                     }
                 }
@@ -1410,6 +1411,20 @@ impl<'a> Infer<'a> {
 
     /// A canonical name for an access path, so `r.note` and `this.head.next`
     /// can be narrowed the same way a plain variable is.
+    /// The type of an expression that is one of two things.
+    ///
+    /// `a ?? b` and `a && b` each answer one operand or the other, so where
+    /// neither stands in for the other the answer is both. Before there was a
+    /// general union that was an error; now it is the type it always was.
+    fn either(&mut self, span: Span, a: &Ty, b: &Ty) -> Ty {
+        let mut n = Nullish { null: false, undef: false };
+        let mut lits: Vec<String> = Vec::new();
+        let mut members: Vec<Ty> = Vec::new();
+        self.collect_member(a.clone(), &mut n, &mut lits, &mut members);
+        self.collect_member(b.clone(), &mut n, &mut lits, &mut members);
+        self.assemble_union(span, n, lits, members)
+    }
+
     /// The type a path was declared with, before any test or store narrowed
     /// it. `None` where the expression is not a path.
     fn declared_ty(&mut self, e: &'a Expression<'a>) -> Option<Ty> {

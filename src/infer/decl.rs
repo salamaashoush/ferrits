@@ -658,7 +658,7 @@ impl<'a> Infer<'a> {
     /// It is the tail of `union_ty` and it has a second caller: `T[K]` over a
     /// set of keys is the union of what each names, and that union has to be
     /// built the same way or two spellings of one type would not be equal.
-    fn assemble_union(
+    pub(super) fn assemble_union(
         &mut self,
         span: Span,
         n: Nullish,
@@ -707,7 +707,7 @@ impl<'a> Infer<'a> {
     /// A nested union flattens rather than nesting: `(A | B) | C` and
     /// `A | (B | C)` are both `A | B | C`, so the tag a value carries does not
     /// depend on how the type was spelled.
-    fn collect_member(
+    pub(super) fn collect_member(
         &mut self,
         r: Ty,
         n: &mut Nullish,

@@ -259,6 +259,12 @@ impl<'a> Builder<'a> {
                 return (rv, want.clone(), wr);
             }
             if tagged(&w) {
+                // A value that may be absent stays absent: `undefined` is the
+                // null pointer either side, and wrapping it would make a cell
+                // holding nothing that every later read would follow.
+                if ty.is_opt() && want.is_opt() {
+                    return self.widen_opt_tagged(rv, ty, repr, want, wr);
+                }
                 // Widening puts the value in a cell and writes which member it
                 // is. It goes to the member's own type first, so a `number`
                 // held as an `i64` becomes the `double` every cell agrees on
@@ -328,6 +334,42 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+    }
+
+    /// Widening a value that may be absent into a tagged type that may be.
+    ///
+    /// The cell is built only where there is something to put in it, so the
+    /// absent case stays the null pointer it already was and a later test for
+    /// it still answers.
+    fn widen_opt_tagged(
+        &mut self,
+        rv: RValue,
+        ty: Ty,
+        repr: Repr,
+        want: &Ty,
+        wr: Repr,
+    ) -> (RValue, Ty, Repr) {
+        let o = self.materialise(rv, ty.clone(), repr);
+        let out = self.temp(want.clone(), wr);
+        let here = self.fresh();
+        let gone = self.fresh();
+        let join = self.fresh();
+        let absent = self.is_nullish(o.clone(), &ty);
+        self.terminate(Term::If { cond: absent, then: gone, else_: here });
+        self.start(gone);
+        self.emit(StmtKind::Assign(
+            Place::Local(out),
+            RValue::Use(Operand::Const(Const::Undef)),
+        ));
+        self.terminate(Term::Goto(join));
+        self.start(here);
+        let inner = ty.inner().clone();
+        let (wrapped, _, _) =
+            self.convert(RValue::Use(o), inner, repr, want.inner(), wr);
+        self.emit(StmtKind::Assign(Place::Local(out), wrapped));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        (RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), wr)
     }
 
     /// Which member of a tagged type a value goes in or comes out of.
@@ -1305,16 +1347,23 @@ impl<'a> Builder<'a> {
             self.emit(StmtKind::Assign(Place::Local(out), kept));
             self.terminate(Term::Goto(join));
         } else {
-            let (lrv, lt, lr) = self.expr_as(&l.left, &ty, repr)?;
+            // The left is tested as what it is and converted only on the
+            // branch that keeps it. Converting first tests the conversion: an
+            // empty string widened into a union is a cell, and a cell is
+            // truthy, so `s && ...` took the wrong branch for `""`.
+            let (lrv, lt, lr) = self.expr(&l.left)?;
             let lv = self.materialise(lrv, lt.clone(), lr);
-            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(lv.clone())));
-            let cond = self.truthy(lv, &lt);
+            let cond = self.truthy(lv.clone(), &lt);
             match l.operator {
                 LogicalOperator::And => {
-                    self.terminate(Term::If { cond, then: rhs, else_: join })
+                    self.terminate(Term::If { cond, then: rhs, else_: take_left })
                 }
-                _ => self.terminate(Term::If { cond, then: join, else_: rhs }),
+                _ => self.terminate(Term::If { cond, then: take_left, else_: rhs }),
             }
+            self.start(take_left);
+            let (kept, _, _) = self.convert(RValue::Use(lv), lt, lr, &ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), kept));
+            self.terminate(Term::Goto(join));
         }
 
         self.start(rhs);
@@ -1366,9 +1415,17 @@ impl<'a> Builder<'a> {
         if *ty == Ty::Bool {
             return o;
         }
+        // Neither is ever truthy, and neither can be tested for it: `null` is
+        // a singleton whose address is not the null pointer, so comparing it
+        // against `undefined` answered that it was there.
+        if matches!(ty, Ty::Null | Ty::Undef) {
+            return Operand::Const(Const::Bool(false));
+        }
         // An empty string is falsy even though its pointer is not null, so the
-        // test is on the length rather than on the reference.
-        if ty.inner() == &Ty::Str && !ty.is_opt() {
+        // test is on the length rather than on the reference. A string that
+        // may be absent is the same test: `ts_str_u16_len` answers zero for
+        // one that is not there, and absent and empty are both falsy.
+        if matches!(ty.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
             let len = self.rt_call("ts_str_u16_len", vec![o], Ty::Num, Repr::Int);
             let len = self.materialise(len, Ty::Num, Repr::Int);
             return self.into_temp(
