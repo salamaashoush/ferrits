@@ -380,6 +380,48 @@ impl<'a> Builder<'a> {
                         // Both read the table for arity and lowering, so a
                         // member joins by being declared rather than by
                         // growing a case here.
+                        // A tagged value carries which shape it is, so this
+                        // is one compare. Anything else settles it at compile
+                        // time, and the argument is still evaluated because
+                        // `Array.isArray(f())` calls `f`.
+                        "Array" if prop == "isArray" => {
+                            let Some(e) = c.arguments.first().and_then(|a| a.as_expression())
+                            else {
+                                return err(self.file, m.span, "`Array.isArray` takes one argument");
+                            };
+                            let (rv, at, ar) = self.expr(e)?;
+                            let o = self.materialise(rv, at.clone(), ar);
+                            if self.a.tagged_members(at.inner()).is_some() {
+                                let tag =
+                                    self.into_temp(RValue::SumTag(o), Ty::Num, Repr::Int);
+                                // A tagged type has at most one array
+                                // member, because two would be two shapes a
+                                // narrowing could not tell apart.
+                                let members =
+                                    self.a.tagged_members(at.inner()).unwrap_or_default();
+                                let want = members
+                                    .iter()
+                                    .find(|t| matches!(t, Ty::Array(_)))
+                                    .and_then(|t| self.a.sum_tag(t));
+                                let rv = match want {
+                                    Some(w) => RValue::Binary(
+                                        BinOp::Eq,
+                                        tag,
+                                        Operand::Const(Const::Int(i64::from(w))),
+                                    ),
+                                    None => {
+                                        RValue::Use(Operand::Const(Const::Bool(false)))
+                                    }
+                                };
+                                return Ok((rv, Ty::Bool, Repr::Int));
+                            }
+                            let yes = matches!(at.inner(), Ty::Array(_));
+                            return Ok((
+                                RValue::Use(Operand::Const(Const::Bool(yes))),
+                                Ty::Bool,
+                                Repr::Int,
+                            ));
+                        }
                         "Array" if prop == "from" => {
                             let Some(e) = c.arguments.first().and_then(|a| a.as_expression())
                             else {

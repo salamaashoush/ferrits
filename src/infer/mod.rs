@@ -157,7 +157,20 @@ impl Analysis {
 
     /// The tag a sum's cell carries when it holds this member.
     pub fn sum_tag(&self, ty: &Ty) -> Option<u32> {
-        self.sum_types.iter().position(|t| t == ty).map(|i| i as u32)
+        self.sum_types.get(ty).copied()
+    }
+
+    /// The members of anything held as a tagged cell.
+    ///
+    /// A `Sum`'s are an entry in `sums` and an `unknown`'s are a constant, and
+    /// everything downstream, the widening, the narrowing, `typeof` and the
+    /// release, wants only the list.
+    pub fn tagged_members(&self, ty: &Ty) -> Option<Vec<Ty>> {
+        match ty {
+            Ty::Sum(u) => self.sums.get(*u as usize).map(|s| s.members.clone()),
+            Ty::Unknown => Some(crate::ty::unknown_members()),
+            _ => None,
+        }
     }
 
     /// The global a static field lives in.
@@ -199,14 +212,14 @@ pub struct Analysis {
     pub unions: Vec<UnionInfo>,
     /// Unions with no layout in common, indexed by `Ty::Sum`.
     pub sums: Vec<SumInfo>,
-    /// Every type that is a member of some sum, interned. The position is the
-    /// tag a cell holding that member carries in its `kind` word.
+    /// Every type that is a member of some sum, and the tag a cell holding it
+    /// carries in its `kind` word.
     ///
-    /// It is one list for the whole program rather than one per sum, so a
+    /// It is one table for the whole program rather than one per sum, so a
     /// `string` has the same tag wherever it appears. That is what makes
     /// assigning a `string | number` to a `string | number | boolean` move
     /// nothing: the cell already carries the tag the wider type reads.
-    pub sum_types: Vec<Ty>,
+    pub sum_types: HashMap<Ty, u32>,
     /// One entry per arrow function or function expression.
     pub lambdas: HashMap<NodeId, Lambda>,
     /// Captured variables that are also assigned, so they live in a heap cell

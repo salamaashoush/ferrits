@@ -87,6 +87,21 @@ pub enum Ty {
     /// nothing. This is what the rest costs, and it is why a union of object
     /// types is still built as a `Union` when it can be.
     Sum(u32),
+    /// `unknown`: the closed set of shapes a value that came from outside the
+    /// program can have. A string, a number, a boolean, `null`, an array of
+    /// them or a record of them, which is what `JSON.parse` answers, what a
+    /// configuration file holds and what a caller's own parser hands back.
+    ///
+    /// TypeScript's `unknown` is the top type and admits a `Date` or a class
+    /// instance too. Those are a compile error naming the type rather than a
+    /// dynamic tier behind every value in the program: what a program does
+    /// with an `unknown` is narrow it by `typeof`, `Array.isArray` or
+    /// `=== null`, and those six shapes are what those tests can answer.
+    ///
+    /// Held exactly as a `Sum` is, one cell carrying its member's tag in the
+    /// same `kind` word. It is a variant of its own rather than an interned
+    /// member list because it is recursive: two of the six are made of it.
+    Unknown,
     /// What a `function*` returns: a suspended state machine that hands back
     /// one value per `next()`. Unlike `Iter`, which is a snapshot the runtime
     /// already built, this is lazy and may never end.
@@ -355,6 +370,7 @@ impl Ty {
                 | Ty::StrSet(_)
                 | Ty::Union(_)
                 | Ty::Sum(_)
+                | Ty::Unknown
                 | Ty::Array(_)
                 | Ty::TypedArray(_)
                 | Ty::Class(_)
@@ -455,6 +471,10 @@ impl Ty {
     pub fn opt_with(self, n: Nullish) -> Ty {
         match self {
             Ty::Null | Ty::Undef => self,
+            // `unknown` already admits both: `undefined` is the null pointer
+            // it may be and `null` is one of the six shapes. Wrapping it would
+            // give one set of values two spellings that compare unequal.
+            Ty::Unknown => self,
             Ty::Opt(t, m) => Ty::Opt(t, m.union(n)),
             other => Ty::Opt(Box::new(other), n),
         }
@@ -562,6 +582,7 @@ impl std::fmt::Display for Ty {
             Ty::Dict(v) => write!(f, "Record<string, {v}>"),
             Ty::Union(i) => write!(f, "union#{i}"),
             Ty::Sum(i) => write!(f, "sum#{i}"),
+            Ty::Unknown => f.write_str("unknown"),
             Ty::StrLit(v) => write!(f, "\"{v}\""),
             Ty::StrSet(vs) => {
                 for (i, v) in vs.iter().enumerate() {
@@ -678,4 +699,22 @@ pub fn type_of_name(t: &Ty) -> &'static str {
         Ty::Fn(_) => "function",
         _ => "object",
     }
+}
+
+/// The six shapes an `unknown` can hold, in the order their tags are handed
+/// out.
+///
+/// `undefined` is not one of them: it is the null pointer, so a value that is
+/// absent needs no cell and `u === undefined` is a pointer compare. `null` is,
+/// because JavaScript tells the two apart and a program that asks gets the
+/// answer it gives.
+pub fn unknown_members() -> Vec<Ty> {
+    vec![
+        Ty::Str,
+        Ty::Num,
+        Ty::Bool,
+        Ty::Null,
+        Ty::Array(Box::new(Ty::Unknown)),
+        Ty::Dict(Box::new(Ty::Unknown)),
+    ]
 }

@@ -250,16 +250,18 @@ impl<'a> Builder<'a> {
             (Ty::Shape(_), Ty::Union(_)) | (Ty::Union(_), Ty::Shape(_)) => {
                 (rv, want.clone(), wr)
             }
-            // Two sums whose members agree are the same value: the tag in
-            // the cell is the member's own, so it reads the same in both.
-            (Ty::Sum(_), Ty::Sum(_)) => (rv, want.clone(), wr),
+            // Two tagged types whose members agree are the same value: the
+            // tag in the cell is the member's own, so it reads the same in
+            // both. That covers a sum widening into an `unknown` as well as
+            // one sum into another.
+            (Ty::Sum(_) | Ty::Unknown, Ty::Sum(_) | Ty::Unknown) => (rv, want.clone(), wr),
             // Widening into a sum puts the value in a cell and writes which
             // member it is. The value is converted to the member's own type
             // first, so a `number` held as an `i64` becomes the `double` every
             // cell agrees on and a `"--help"` becomes the `string` the sum
             // declares.
-            (Ty::Sum(u), _) => {
-                let Some(m) = self.sum_member_for(*u, &ty) else {
+            (Ty::Sum(_) | Ty::Unknown, _) => {
+                let Some(m) = self.tagged_member_for(want, &ty) else {
                     return (rv, ty, repr);
                 };
                 let mr = if m.is_num() { Repr::F64 } else { repr };
@@ -270,8 +272,8 @@ impl<'a> Builder<'a> {
             }
             // Narrowing out of one. A tag test has already decided which
             // member is in the cell, so this is the load that reads it.
-            (w, Ty::Sum(u)) => {
-                let Some(m) = self.sum_member_for(*u, w) else {
+            (w, Ty::Sum(_) | Ty::Unknown) => {
+                let Some(m) = self.tagged_member_for(&ty, w) else {
                     return (rv, ty, repr);
                 };
                 let mr = if m.is_num() { Repr::F64 } else { wr };
@@ -311,14 +313,14 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Which member of a sum a value of this type goes in or comes out of.
+    /// Which member of a tagged type a value goes in or comes out of.
     ///
     /// An exact match first, because `string` and `"--help"` are both members
     /// a sum could declare and the exact one is the tag that was written. The
     /// looser test is what carries a literal into the `string` member when the
     /// sum has no literal of its own.
-    fn sum_member_for(&self, sum: u32, ty: &Ty) -> Option<Ty> {
-        let members = &self.a.sums[sum as usize].members;
+    fn tagged_member_for(&self, of: &Ty, ty: &Ty) -> Option<Ty> {
+        let members = self.a.tagged_members(of)?;
         members
             .iter()
             .find(|m| *m == ty)
@@ -988,8 +990,9 @@ impl<'a> Builder<'a> {
         // member is in the cell is what the tag says, so this is a switch over
         // the members rather than a constant. Members that answer the same
         // word share an arm, so `string | "--help"` is one test and not two.
-        if let Ty::Sum(u) = t.inner() {
-            return self.type_of_sum(*u, v, test_undef || test_null);
+        if matches!(t.inner(), Ty::Sum(_) | Ty::Unknown) {
+            let of = t.inner().clone();
+            return self.type_of_sum(&of, v, test_undef || test_null || of == Ty::Unknown);
         }
         if !test_undef && !test_null {
             let i = self.intern(base);
@@ -1039,13 +1042,13 @@ impl<'a> Builder<'a> {
     /// JavaScript says `typeof null` is `"object"` anyway.
     fn type_of_sum(
         &mut self,
-        sum: u32,
+        of: &Ty,
         v: Operand,
         nullish: bool,
     ) -> R<(RValue, Ty, Repr)> {
         let out = self.temp(Ty::Str, Repr::F64);
         let join = self.fresh();
-        let members = self.a.sums[sum as usize].members.clone();
+        let members = self.a.tagged_members(of).unwrap_or_default();
 
         if nullish {
             let cond = self.into_temp(

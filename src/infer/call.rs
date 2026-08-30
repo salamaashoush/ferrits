@@ -78,6 +78,22 @@ impl<'a> Infer<'a> {
         Ty::Str
     }
 
+    /// Whether a type is built out of another, which is how a recursive one
+    /// is recognised without descending into it.
+    fn mentions(t: &Ty, of: &Ty) -> bool {
+        if t == of {
+            return true;
+        }
+        match t {
+            Ty::Array(e) | Ty::Dict(e) | Ty::Set(e) | Ty::Promise(e) | Ty::Opt(e, _) => {
+                Self::mentions(e, of)
+            }
+            Ty::Map(k, v) => Self::mentions(k, of) || Self::mentions(v, of),
+            Ty::Tuple(es) => es.iter().any(|e| Self::mentions(e, of)),
+            _ => false,
+        }
+    }
+
     /// Why this type cannot be written as JSON, or `None`.
     ///
     /// Everything the standard defines and nobody means is refused by name: a
@@ -123,6 +139,27 @@ impl<'a> Infer<'a> {
             Ty::Dict(v) => {
                 let v = (**v).clone();
                 self.json_unwritable(&v, seen)
+            }
+            // A tagged value writes whichever shape it holds, so every one of
+            // them has to be writable. `unknown`'s six all are, and it is the
+            // reason this exists: what a program stringifies is usually what
+            // it parsed.
+            Ty::Sum(_) | Ty::Unknown => {
+                let inner = t.inner().clone();
+                let members = self.a.tagged_members(&inner)?;
+                // A type made of itself needs a writer that calls itself, and
+                // what is emitted here is the shapes written out one after
+                // another. `unknown` is the case: an array of them and a
+                // record of them are two of the six, so the walk would have no
+                // end. Naming it is the answer until there is a recursive
+                // writer to call instead.
+                if members.iter().any(|m| Self::mentions(m, &inner)) {
+                    return Some(format!(
+                        "`JSON.stringify` of a `{inner}` needs a writer that calls itself, \
+                         because a `{inner}` may hold another one; narrow it first"
+                    ));
+                }
+                members.iter().find_map(|m| self.json_unwritable(m, seen))
             }
             Ty::Undef => Some(UNDEFINED_JSON.into()),
             other => Some(format!(
@@ -1048,6 +1085,19 @@ impl<'a> Infer<'a> {
                             }
                         }
                         return Ty::Void;
+                    }
+                    // `Array.isArray(x)` is a test whatever `x` is, which is
+                    // why it is here rather than in the table: a table member
+                    // declares what its parameter is, and this one accepts
+                    // every type there is. What it buys is the narrowing, and
+                    // that is where the answer is actually used.
+                    "Array" if prop == "isArray" => {
+                        let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                            self.err(c.span, "`Array.isArray` needs an argument");
+                            return Ty::Bool;
+                        };
+                        self.tc_expr(e, None);
+                        return Ty::Bool;
                     }
                     "Array" if prop == "from" => {
                         let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {

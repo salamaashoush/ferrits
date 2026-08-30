@@ -689,6 +689,19 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// The tags for `unknown`'s six shapes.
+    ///
+    /// They go in the same table every other sum member's tag comes from, so a
+    /// `string` inside an `unknown` and a `string` inside a `string | number`
+    /// are the same tag and the same cell. That is what lets one be assigned
+    /// to the other without touching the value.
+    pub(super) fn register_unknown(&mut self) {
+        for m in crate::ty::unknown_members() {
+            let next = self.a.sum_types.len() as u32;
+            self.a.sum_types.entry(m).or_insert(next);
+        }
+    }
+
     /// The index of a sum with these members, reusing one that already has
     /// them.
     ///
@@ -700,9 +713,8 @@ impl<'a> Infer<'a> {
     pub(super) fn intern_sum(&mut self, mut members: Vec<Ty>) -> u32 {
         members.sort_by_key(|t| format!("{t:?}"));
         for m in &members {
-            if !self.a.sum_types.contains(m) {
-                self.a.sum_types.push(m.clone());
-            }
+            let next = self.a.sum_types.len() as u32;
+            self.a.sum_types.entry(m.clone()).or_insert(next);
         }
         if let Some(i) = self.a.sums.iter().position(|s| s.members == members) {
             return i as u32;
@@ -1242,12 +1254,23 @@ impl<'a> Infer<'a> {
                     Ty::Num
                 }
             },
-            TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_) => {
+            // `unknown` is the six shapes a value from outside can have, and
+            // the tags for them are handed out here so a widening anywhere
+            // later finds them.
+            TSType::TSUnknownKeyword(_) => {
+                self.register_unknown();
+                Ty::Unknown
+            }
+            // `any` is not `unknown`. It says every operation is allowed
+            // without a test, which is the one thing this compiler cannot
+            // answer: the operation would have to be chosen at run time.
+            TSType::TSAnyKeyword(_) => {
                 self.err(
                     t.span(),
-                    "`any`/`unknown` have no static layout; this compiler needs a concrete type",
+                    "`any` has no static layout; `unknown` is the same set of values \
+                     and says what a program has to test before using one",
                 );
-                Ty::Num
+                Ty::Unknown
             }
             other => {
                 self.err(other.span(), "this type is outside the supported subset");

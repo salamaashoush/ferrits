@@ -65,6 +65,8 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             // they are. Which one it is comes from the tag, and the release
             // the emitter writes for it is what reads that.
             | Ty::Union(_)
+            | Ty::Sum(_)
+            | Ty::Unknown
             | Ty::Tuple(_)
             | Ty::Fn(_)
             | Ty::Promise(_)
@@ -568,7 +570,7 @@ impl Slots {
                     // the member layout, which is what narrowing produces.
                     // Neither carries fields: a union's members are their
                     // own layouts and a sum's member is the whole cell.
-                    FieldOwner::Union(_) | FieldOwner::Sum(_) => None,
+                    FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => None,
                 }
             }
             // Only an array is stored into by index; a map goes through a slot

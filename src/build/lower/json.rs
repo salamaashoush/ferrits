@@ -184,6 +184,52 @@ impl<'a> Builder<'a> {
                 }
                 self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int)
             }
+            // A tagged value is whichever of its shapes the tag says, so this
+            // is a switch and one arm per shape. An `unknown` that came out of
+            // a parse goes back out the way it came in.
+            Ty::Sum(_) | Ty::Unknown => {
+                let of = ty.clone();
+                let members = self.a.tagged_members(&of).unwrap_or_default();
+                // `undefined` is the null pointer, and the standard drops a
+                // property whose value is one. Nothing here can drop the key
+                // that was already written, so it writes `null`, which is what
+                // `JSON.stringify` does for an array element too.
+                let tag = self.into_temp(RValue::SumTag(v.clone()), Ty::Num, Repr::Int);
+                let join = self.fresh();
+                let mut arms: Vec<(Const, BlockId)> = Vec::new();
+                let mut plan: Vec<(BlockId, Ty)> = Vec::new();
+                for m in &members {
+                    let Some(t) = self.a.sum_tag(m) else { continue };
+                    let b = self.fresh();
+                    arms.push((Const::Int(i64::from(t)), b));
+                    plan.push((b, m.clone()));
+                }
+                let default = self.fresh();
+                self.terminate(Term::Switch { scrutinee: tag, arms, default });
+                for (b, m) in plan {
+                    self.start(b);
+                    if m == Ty::Null {
+                        let call =
+                            self.rt_call("ts_json_null", vec![w.clone()], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(call));
+                    } else {
+                        let mr = if m.is_num() { Repr::F64 } else { Repr::F64 };
+                        let inner = self.into_temp(
+                            RValue::SumGet { value: v.clone(), ty: m.clone() },
+                            m.clone(),
+                            mr,
+                        );
+                        self.json_write(w, inner, &m, mr, span)?;
+                    }
+                    self.terminate(Term::Goto(join));
+                }
+                self.start(default);
+                let call = self.rt_call("ts_json_null", vec![w.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                return Ok(());
+            }
             // A record's keys are only known at run time, so this walks the
             // table's snapshots rather than a layout. Every entry writes its
             // comma in front of its name, which is what the loop can say and a

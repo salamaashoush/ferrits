@@ -497,6 +497,10 @@ pub enum FieldOwner {
     /// release switches on the member's type id to decide what is inside
     /// before handing the cell back.
     Sum(u32),
+    /// `unknown`, whose release switches over the six shapes it may hold. Its
+    /// own owner rather than a `Sum` because its member list is a constant
+    /// rather than an entry in `Analysis::sums`.
+    Unknown,
 }
 
 /// A value read, and whether reading it transferred ownership.
@@ -790,6 +794,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::StrSet(_)
         | Ty::Union(_)
         | Ty::Sum(_)
+        | Ty::Unknown
         | Ty::Array(_)
         | Ty::TypedArray(_)
         | Ty::Class(_)

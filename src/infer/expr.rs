@@ -42,8 +42,24 @@ pub const MATH_INTEGRAL: &[&str] = &["floor", "ceil", "trunc", "round", "sign", 
 impl<'a> Infer<'a> {
     pub(super) fn tc_expr(&mut self, e: &'a Expression<'a>, hint: Option<&Ty>) -> Ty {
         let id = e.node_id();
-        let t = self.tc_expr_inner(e, hint);
+        // A literal in a tagged position is one of that type's members, and
+        // which one its syntax already says. Passing the tagged type down
+        // would give the elements no hint at all, so `["a"]` in an `unknown`
+        // came out a `string[]` and then did not fit.
+        let refined = hint.and_then(|h| self.member_hint(e, h));
+        let t = self.tc_expr_inner(e, refined.as_ref().or(hint));
         self.set_ty(id, t)
+    }
+
+    /// The member of a tagged type a literal is going to be.
+    fn member_hint(&self, e: &Expression<'a>, hint: &Ty) -> Option<Ty> {
+        let members = self.a.tagged_members(hint.inner())?;
+        let want: fn(&Ty) -> bool = match e {
+            Expression::ArrayExpression(_) => |t| matches!(t, Ty::Array(_)),
+            Expression::ObjectExpression(_) => |t| matches!(t, Ty::Dict(_) | Ty::Shape(_)),
+            _ => return None,
+        };
+        members.into_iter().find(|m| want(m))
     }
 
     fn tc_expr_inner(&mut self, e: &'a Expression<'a>, hint: Option<&Ty>) -> Ty {
@@ -1463,6 +1479,23 @@ impl<'a> Infer<'a> {
                 }
             }
         }
+        // `Array.isArray(x)` decides one member the way `typeof` decides the
+        // rest, and it is the only test that tells an array from an object.
+        if let Expression::CallExpression(c) = test {
+            if let Expression::StaticMemberExpression(m) = &c.callee {
+                let is_array = m.property.name == "isArray"
+                    && matches!(&m.object, Expression::Identifier(i) if i.name == "Array");
+                if is_array {
+                    if let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) {
+                        if let Some(r) = self.narrow_shape(arg, positive, |t| {
+                            matches!(t, Ty::Array(_))
+                        }) {
+                            return r;
+                        }
+                    }
+                }
+            }
+        }
         let (target, want_nonnull, remove) = match test {
             Expression::Identifier(_) | Expression::StaticMemberExpression(_) => {
                 (test, true, Nullish::BOTH)
@@ -1538,6 +1571,51 @@ impl<'a> Infer<'a> {
     /// members, and a set with nothing in it means the branch is unreachable
     /// rather than that there is nothing to say, which is why it narrows to
     /// `never`.
+    /// Narrowing a tagged type to the members a predicate keeps.
+    ///
+    /// `keep` is whether the branch being typed is the one the predicate was
+    /// true on, so the same call types both halves of an `if`.
+    fn narrow_shape(
+        &mut self,
+        target: &'a Expression<'a>,
+        keep: bool,
+        pred: impl Fn(&Ty) -> bool,
+    ) -> Option<Vec<(String, Option<Ty>)>> {
+        let key = self.path_key(target)?;
+        let cur = match self.narrowed.get(&key) {
+            Some(t) => t.clone(),
+            None => self.path_ty(target),
+        };
+        let of = cur.inner().clone();
+        let members = self.a.tagged_members(&of)?;
+        let kept: Vec<Ty> = members.iter().filter(|m| pred(m) == keep).cloned().collect();
+        let nullish = cur.nullish().unwrap_or(Nullish { null: false, undef: false });
+        // Neither `null` nor `undefined` is an array, so both survive only on
+        // the branch where the test failed.
+        let left = if keep { Nullish { null: false, undef: false } } else { nullish };
+        let narrowed = self.tagged_of(kept, &members, &of, left);
+        if narrowed == cur {
+            return None;
+        }
+        let prev = self.narrowed.insert(key.clone(), narrowed);
+        Some(vec![(key, prev)])
+    }
+
+    /// The type a surviving set of members makes: the whole type when nothing
+    /// was ruled out, that member when one is left, a sum of them when several
+    /// are, and `never` when the branch cannot be reached at all.
+    fn tagged_of(&mut self, kept: Vec<Ty>, all: &[Ty], of: &Ty, left: Nullish) -> Ty {
+        let base = match kept.len() {
+            0 if !left.null && !left.undef => Ty::Never,
+            0 if left.null && !left.undef => Ty::Null,
+            0 => Ty::Undef,
+            1 => kept.into_iter().next().expect("one member"),
+            _ if kept == all => of.clone(),
+            _ => Ty::Sum(self.intern_sum(kept)),
+        };
+        if left.null || left.undef { base.opt_with(left) } else { base }
+    }
+
     fn narrow_typeof(
         &mut self,
         target: &'a Expression<'a>,
@@ -1549,9 +1627,16 @@ impl<'a> Infer<'a> {
             Some(t) => t.clone(),
             None => self.path_ty(target),
         };
-        let Ty::Sum(u) = cur.inner().clone() else { return None };
+        let of = cur.inner().clone();
+        let members = self.a.tagged_members(&of)?;
         let nullish = cur.nullish().unwrap_or(Nullish { null: false, undef: false });
-        let members = self.a.sums[u as usize].members.clone();
+        // An `unknown` is `undefined` when its pointer is null, so the option
+        // it carries is not in the annotation the way a sum's is.
+        let nullish = if of == Ty::Unknown {
+            Nullish { null: nullish.null, undef: true }
+        } else {
+            nullish
+        };
 
         // `typeof null` is `"object"` and `typeof undefined` is its own word,
         // so which of the two the option admits follows the same rule the
@@ -1561,25 +1646,11 @@ impl<'a> Infer<'a> {
             undef: nullish.undef && (("undefined" == word) == keep),
         };
         let kept: Vec<Ty> = members
-            .into_iter()
+            .iter()
             .filter(|m| (crate::ty::type_of_name(m) == word) == keep)
+            .cloned()
             .collect();
-        let narrowed = match kept.len() {
-            0 if !left.null && !left.undef => Ty::Never,
-            0 => {
-                if left.null && !left.undef {
-                    Ty::Null
-                } else if left.undef && !left.null {
-                    Ty::Undef
-                } else {
-                    Ty::Undef
-                }
-            }
-            1 => kept.into_iter().next().expect("one member"),
-            _ => Ty::Sum(self.intern_sum(kept)),
-        };
-        let narrowed =
-            if left.null || left.undef { narrowed.opt_with(left) } else { narrowed };
+        let narrowed = self.tagged_of(kept, &members, &of, left);
         if narrowed == cur {
             return None;
         }

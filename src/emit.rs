@@ -817,7 +817,7 @@ impl<'a> Emitter<'a> {
             FieldOwner::Frame(i) => format!("ts.frame.{i}.{index}"),
             // A union has no fields of its own: its release dispatches on the
             // tag and runs a member's, so nothing asks it for a layout.
-            FieldOwner::Union(_) | FieldOwner::Sum(_) => {
+            FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => {
                 unreachable!("a union has no field layout")
             }
         };
@@ -932,6 +932,7 @@ impl<'a> Emitter<'a> {
             Ty::Shape(i) => Some(FieldOwner::Shape(*i)),
             Ty::Union(u) => Some(FieldOwner::Union(*u)),
             Ty::Sum(u) => Some(FieldOwner::Sum(*u)),
+            Ty::Unknown => Some(FieldOwner::Unknown),
             Ty::Tuple(items) => {
                 self.a.tuple_shape.get(items).copied().map(FieldOwner::Tuple)
             }
@@ -955,8 +956,8 @@ impl<'a> Emitter<'a> {
         if let FieldOwner::Union(u) = owner {
             return self.union_drop_body(*u);
         }
-        if let FieldOwner::Sum(u) = owner {
-            return self.sum_drop_body(*u);
+        if matches!(owner, FieldOwner::Sum(_) | FieldOwner::Unknown) {
+            return self.sum_drop_body(owner);
         }
         let sym = drop_symbol(owner);
         let (fields, size) = self.layout_fields(owner);
@@ -1054,9 +1055,13 @@ impl<'a> Emitter<'a> {
     ///
     /// A member that is not counted needs no arm at all, so a
     /// `string | number` is one test and a free.
-    fn sum_drop_body(&mut self, sum: u32) -> String {
-        let sym = drop_symbol(&FieldOwner::Sum(sum));
-        let members: Vec<Ty> = self.a.sums[sum as usize].members.clone();
+    fn sum_drop_body(&mut self, owner: &FieldOwner) -> String {
+        let sym = drop_symbol(owner);
+        let of = match owner {
+            FieldOwner::Sum(u) => Ty::Sum(*u),
+            _ => Ty::Unknown,
+        };
+        let members: Vec<Ty> = self.a.tagged_members(&of).unwrap_or_default();
         let counted: Vec<(u32, Ty)> = members
             .iter()
             .filter(|m| crate::mir::rc_managed(m))
@@ -1083,11 +1088,14 @@ impl<'a> Emitter<'a> {
             self.line(format!("{kind} = load i32, ptr {kp}"));
             let tag = self.t();
             self.line(format!("{tag} = lshr i32 {kind}, 8"));
+            // The label carries the tag and a prefix that no temporary can
+            // have: temporaries are `%tN`, so `%t4` was both a value and a
+            // block and the module did not verify.
             let arms: Vec<String> =
-                counted.iter().map(|(t, _)| format!("i32 {t}, label %t{t}")).collect();
+                counted.iter().map(|(t, _)| format!("i32 {t}, label %held{t}")).collect();
             self.line(format!("switch i32 {tag}, label %give [ {} ]", arms.join(" ")));
             for (t, ty) in &counted {
-                let _ = writeln!(self.body, "t{t}:");
+                let _ = writeln!(self.body, "held{t}:");
                 let v = self.t();
                 self.line(format!("{v} = load ptr, ptr %p"));
                 self.emit_release(&v, ty);
@@ -1173,7 +1181,7 @@ impl<'a> Emitter<'a> {
             }
             // A union has no fields of its own: its release dispatches on the
             // tag and runs a member's, so nothing asks it for a layout.
-            FieldOwner::Union(_) | FieldOwner::Sum(_) => {
+            FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => {
                 unreachable!("a union has no field layout")
             }
         }
@@ -1452,7 +1460,7 @@ impl<'a> Emitter<'a> {
             FieldOwner::Frame(i) => format!("%AFrame.{i}"),
             // A union has no fields of its own: its release dispatches on the
             // tag and runs a member's, so nothing asks it for a layout.
-            FieldOwner::Union(_) | FieldOwner::Sum(_) => {
+            FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => {
                 unreachable!("a union has no field layout")
             }
         }
@@ -1854,7 +1862,7 @@ impl<'a> Emitter<'a> {
                 .unwrap_or_else(|| "ptr".into()),
             // A union has no fields of its own: its release dispatches on the
             // tag and runs a member's, so nothing asks it for a layout.
-            FieldOwner::Union(_) | FieldOwner::Sum(_) => {
+            FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => {
                 unreachable!("a union has no field layout")
             }
         }
@@ -2488,6 +2496,7 @@ fn drop_symbol(owner: &FieldOwner) -> String {
         FieldOwner::Frame(i) => format!("ts.drop.Frame.{i}"),
         FieldOwner::Union(i) => format!("ts.drop.U.{i}"),
         FieldOwner::Sum(i) => format!("ts.drop.Sum.{i}"),
+        FieldOwner::Unknown => "ts.drop.Unknown".to_string(),
     }
 }
 
@@ -2498,6 +2507,7 @@ fn eops_symbol(ty: &Ty) -> String {
         Ty::Shape(i) => format!("ts.eops.S.{i}"),
         Ty::Union(i) => format!("ts.eops.U.{i}"),
         Ty::Sum(i) => format!("ts.eops.Sum.{i}"),
+        Ty::Unknown => "ts.eops.Unknown".to_string(),
         Ty::Tuple(ts) => {
             let parts: Vec<String> = ts.iter().map(|t| format!("{t}")).collect();
             format!("ts.eops.T.{}", sanitise_ty(&parts.join(",")))
