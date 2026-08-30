@@ -1,0 +1,31 @@
+//! `TextDecoder`, `TextEncoder`, the URI escapes and base64.
+
+use super::{Flag, Rt, rt};
+
+pub(super) static MEMBERS: &[Rt] = &[
+    // `TextDecoder` and `TextEncoder`. Only the constructor throws, and only
+    // for a label the Encoding Standard does not have or this does not decode.
+    rt("ts_decoder_new", "ptr", &["ptr", "i32", "i32"], Flag::NONE),
+    rt("ts_encoder_new", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_coder_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_coder_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_coder_encoding", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_coder_fatal", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_coder_ignore_bom", "i32", &["ptr"], Flag::NOUNWIND),
+    // A `fatal` decoder throws a TypeError on malformed input, so this is not
+    // nounwind either.
+    rt("ts_decoder_decode", "ptr", &["ptr", "ptr", "i32"], Flag::NONE),
+    rt("ts_encode_utf8", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The URI escapes and the two base64 functions. The `i32` on each pair is
+    // which of the two members it is: `encodeURIComponent` escapes the
+    // reserved characters and `encodeURI` does not, and `decodeURI` refuses to
+    // decode exactly what `encodeURI` refused to escape.
+    //
+    // Only the encoder cannot throw. Every decoder here can: a malformed
+    // escape is a `URIError` and a string that is not base64 is an
+    // `InvalidCharacterError`, and both arrive from outside the program.
+    rt("ts_uri_encode", "ptr", &["ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_uri_decode", "ptr", &["ptr", "i32"], Flag::NONE),
+    rt("ts_base64_encode", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_base64_decode", "ptr", &["ptr"], Flag::NONE),
+];

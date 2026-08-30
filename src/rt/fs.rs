@@ -1,0 +1,57 @@
+//! `node:fs`, `node:fs/promises`, `Stats` and `FileHandle`.
+
+use super::{Flag, Rt, f, rt};
+
+pub(super) static MEMBERS: &[Rt] = &[
+    rt("ts_read_file", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_write_file", "void", &["ptr", "ptr", "i32"], Flag::NONE),
+    rt("ts_exists", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_readdir", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_mkdir", "void", &["ptr", "i32"], Flag::NONE),
+    rt("ts_unlink", "void", &["ptr"], Flag::NONE),
+    // `node:fs/promises`. Each hands its syscall to the threadpool and answers
+    // a pending promise, and each rejects rather than throwing, so nothing
+    // unwinds out of one. The message a rejection carries is node's, which is
+    // libuv's error table rather than `strerror`'s.
+    rt("ts_read_file_async", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_write_file_async", "ptr", &["ptr", "ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_unlink_async", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_rmdir_async", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_mkdir_async", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_access_async", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_rename_async", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_copy_file_async", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_readdir_async", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_rm_async", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_cp_async", "ptr", &["ptr", "ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_stat_async", "ptr", &["ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_open_async", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_chmod_async", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_chown_async", "ptr", &["ptr", "double", "double", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_link_async", "ptr", &["ptr", "ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_readlink_async", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_realpath_async", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_truncate_async", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_utimes_async", "ptr", &["ptr", "double", "double", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_mkdtemp_async", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // What `stat` answers: fourteen numbers behind one accessor, and the mode
+    // tests behind another. The index and the `S_IFMT` value are constants the
+    // table passes, which is why neither needs a helper per field.
+    rt("ts_stats_field", "double", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_stats_mode_is", "i32", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_stats_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_stats_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // What `open` answers. The drop closes the descriptor if `close` did not.
+    rt("ts_fh_fd", "double", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fh_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fh_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fh_close", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fh_read_file", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fh_write_file", "ptr", &["ptr", "ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fh_stat", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fh_truncate", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fh_chmod", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fh_chown", "ptr", &["ptr", "double", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fh_utimes", "ptr", &["ptr", "double", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fh_sync", "ptr", &["ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
+];

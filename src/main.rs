@@ -454,7 +454,7 @@ fn abi_check() {
     if problems.is_empty() {
         eprintln!(
             "runtime ABI: {} helpers and {} layouts agree with the table, and {} members agree with them",
-            rt::RUNTIME.len(),
+            rt::count(),
             rt::shared_layouts(),
             api::member_count()
         );

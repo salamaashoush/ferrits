@@ -1,0 +1,73 @@
+//! Promises, `await`, cancellation, task groups and the loop that runs them.
+
+use super::{Flag, Rt, f, rt};
+
+pub(super) static MEMBERS: &[Rt] = &[
+    rt("ts_promise_new", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The value a promise settles with is the promise's until it is dropped,
+    // so it is given the counting operations for that value up front, where
+    // the type is known.
+    rt("ts_promise_new_of", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_promise_resolve", "void", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_promise_resolved", "ptr", &["i64", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_promise_all", "ptr", &["ptr"], Flag::LOOP),
+    // `Promise.allSettled` builds an object per outcome, and only the compiler
+    // knows those layouts, so the loop is emitted rather than called. These
+    // are the three things it needs from the runtime: wait without throwing,
+    // then take the value or the error, each with a reference already taken.
+    rt("ts_promise_resolved_obj", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_promise_resolved_owned", "ptr", &["i64", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // A `then` reaction never runs in the turn that registered it, so the
+    // task it becomes is queued rather than entered.
+    rt("ts_spawn_reaction", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_promise_any_wait", "i64", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_promise_await_settled", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_promise_take_value", "i64", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_promise_take_error", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_promise_rejected", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_promise_race", "ptr", &["ptr", "ptr"], Flag::LOOP),
+    // The body runs synchronously up to its first `await`, so spawning enters
+    // it and anything it throws comes back out here.
+    rt("ts_spawn", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::LOOP),
+    rt("ts_await", "i64", &["ptr"], Flag::LOOP),
+    rt("ts_promise_settled", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // Whether an `await` may take its value without yielding, which only a
+    // `then` reaction may: it was parked on this promise before its body ran.
+    rt("ts_await_ready", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_promise_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_promise_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_promise_closure", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_task_park", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_await_value", "i64", &["ptr"], Flag::LOOP),
+    // Cancellation. `ts_signal_check` raises where the signal has already
+    // aborted, and so does `ts_await_value` for a task the signal cancelled,
+    // which is why that one has never been `nounwind`.
+    rt("ts_signal_new", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_signal_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_signal_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_signal_aborted", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_signal_reason", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_signal_abort", "void", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_signal_check", "void", &["ptr"], Flag::LOOP),
+    rt("ts_set_cancel_layout", "void", &["i64", "i64", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // Structured concurrency. `collect` and `join` raise the first child
+    // failure; `drop` cancels and waits, and the releases it runs are the
+    // compiler's own code, which cannot raise.
+    rt("ts_group_new", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_group_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_group_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_group_spawning", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_group_add", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_group_collect", "ptr", &["ptr"], Flag::LOOP),
+    rt("ts_group_join", "void", &["ptr"], Flag::LOOP),
+    rt("ts_group_abandon", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_group_size", "i64", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_task_resolve", "void", &["i64"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_run_loop", "void", &[], Flag::LOOP),
+    rt("ts_timer", "ptr", &["double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_set_timeout", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_resolve_f64", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_resolve_ptr", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_reject_error", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_resolve_void", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+];

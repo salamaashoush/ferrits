@@ -1,0 +1,46 @@
+//! Allocation, reference counting, and the exception path every other file
+//! unwinds through.
+
+use super::{Flag, Rt, f, f3, rt};
+
+pub(super) static MEMBERS: &[Rt] = &[
+    // Reference counting. Neither can throw, and neither takes ownership of
+    // anything beyond the count it adjusts.
+    rt("ts_str_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_str_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_array_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_array_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_iter_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_iter_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_map_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_map_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_obj_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_closure_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_box_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_obj_release", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_free", "void", &["ptr", "i64"], Flag::NOUNWIND),
+    rt("ts_alloc", "ptr", &["i64"], Flag::NOUNWIND),
+    rt("ts_oob", "void", &["i64", "i64"], f3(Flag::NORETURN, Flag::COLD, Flag::NOUNWIND)),
+    rt("ts_current_exc", "ptr", &[], Flag::NOUNWIND),
+    // `String(e)`, which for an error is its name and its message. It reads
+    // the message through the offset `ts_set_error_layout` installed, so it
+    // works for a subclass without knowing the layout.
+    rt("ts_error_to_str", "ptr", &["ptr"], Flag::NOUNWIND),
+    // It raises, so it is the one helper that must not be `nounwind`: LLVM
+    // deletes the unwind edge of an `invoke` whose callee cannot unwind, and
+    // deleting this one takes every cleanup pad in the program with it.
+    rt("ts_throw", "void", &["ptr", "ptr"], Flag::NORETURN),
+    rt("ts_exc_release", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_task_reject_current", "void", &[], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_err_begin", "void", &[], Flag::NOUNWIND),
+    rt("ts_err_end", "void", &[], Flag::NOUNWIND),
+    rt("ts_init_argv", "void", &["i32", "ptr"], Flag::NOUNWIND),
+    // How the program lays out an `Error`: the message's byte offset, the
+    // object's size, its vtable if it is polymorphic, and its counting
+    // operations. Extending `Error` puts a vtable pointer in front of the
+    // message, so neither the offset nor the size is a constant the runtime
+    // can know. A size of zero means the program has no `Error` of the
+    // expected shape.
+    rt("ts_set_error_layout", "void", &["i64", "i64", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_closure_new", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+];

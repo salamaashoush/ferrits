@@ -1,0 +1,81 @@
+//! `console` and the `util.inspect` behind it.
+
+use super::{Flag, Rt, rt};
+
+pub(super) static MEMBERS: &[Rt] = &[
+    // `util.inspect`, as a stack of frames the compiler drives. The walk is
+    // emitted from the static type and the widths are measured here, which is
+    // the split `runtime/inspect.c` opens with.
+    rt("ts_ins_begin", "void", &["i32"], Flag::NOUNWIND),
+    rt("ts_ins_base", "void", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_ins_more", "void", &["i64"], Flag::NOUNWIND),
+    rt("ts_ins_key", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_ins_arrow", "void", &[], Flag::NOUNWIND),
+    rt("ts_ins_str", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_ins_word", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_ins_num", "void", &["double"], Flag::NOUNWIND),
+    rt("ts_ins_int", "void", &["i64"], Flag::NOUNWIND),
+    rt("ts_ins_bool", "void", &["i32"], Flag::NOUNWIND),
+    rt("ts_ins_end", "void", &[], Flag::NOUNWIND),
+    rt("ts_ins_take", "ptr", &[], Flag::NOUNWIND),
+    // `console.table` inspects each cell with no line-break budget, which is
+    // node's `breakLength: Infinity` for that call.
+    rt("ts_ins_flat", "void", &["i32"], Flag::NOUNWIND),
+    // The table itself: the compiler names the columns, having the shape of
+    // the rows, and this measures and draws.
+    rt("ts_table_begin", "void", &[], Flag::NOUNWIND),
+    rt("ts_table_col", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_table_row", "void", &[], Flag::NOUNWIND),
+    rt("ts_table_index", "void", &["i64"], Flag::NOUNWIND),
+    rt("ts_table_cell", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_table_end", "ptr", &[], Flag::NOUNWIND),
+    // The rest of `console`. The group indentation is written by `begin`, so
+    // these only move the counter; `count` and the timers keep a label table.
+    // The standard descriptors, as the stream objects node has. `isTTY`,
+    // `columns` and `rows` answer a pointer because node's are absent rather
+    // than false when the descriptor is not a terminal: the property lives on
+    // `tty.WriteStream` and a redirected descriptor is a `Socket`.
+    rt("ts_stdio", "ptr", &["double"], Flag::NOUNWIND),
+    rt("ts_stdio_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_write", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_write_bytes", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_fd", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_is_tty", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_columns", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_rows", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_color_depth", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_has_colors", "i32", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_stdio_end", "void", &["ptr"], Flag::NOUNWIND),
+    // `new Console(out, err)`, and the bracket a method on one runs inside.
+    rt("ts_console_new", "ptr", &["ptr", "ptr", "double"], Flag::NOUNWIND),
+    rt("ts_console_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_console_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_console_bind", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_console_unbind", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_console_group", "void", &[], Flag::NOUNWIND),
+    rt("ts_console_group_end", "void", &[], Flag::NOUNWIND),
+    rt("ts_console_indent_width", "void", &["double"], Flag::NOUNWIND),
+    rt("ts_console_count", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_console_count_reset", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_console_time", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_console_time_end", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_console_time_log", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_console_clear", "void", &[], Flag::NOUNWIND),
+    // The substituted pieces of a format string, which owe no separator.
+    // `util.format`, which is the console walk with the sink swapped for a
+    // buffer rather than a second implementation of the same pieces.
+    rt("ts_fmt_begin", "void", &[], Flag::NOUNWIND),
+    rt("ts_fmt_end", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_log_raw", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_log_raw_num", "void", &["double"], Flag::NOUNWIND),
+    rt("ts_log_raw_int", "void", &["double"], Flag::NOUNWIND),
+    rt("ts_log_raw_i64", "void", &["i64"], Flag::NOUNWIND),
+    rt("ts_log_raw_bool", "void", &["i32"], Flag::NOUNWIND),
+    rt("ts_log_begin", "void", &[], Flag::NOUNWIND),
+    rt("ts_log_end", "void", &[], Flag::NOUNWIND),
+    rt("ts_log_str", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_log_num", "void", &["double"], Flag::NOUNWIND),
+    rt("ts_log_int", "void", &["i64"], Flag::NOUNWIND),
+    rt("ts_log_bool", "void", &["i32"], Flag::NOUNWIND),
+];

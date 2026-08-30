@@ -1,0 +1,61 @@
+//! `String.prototype`, the number formatting behind it, and the two `util`
+//! helpers that work on a string.
+
+use super::{Flag, Rt, rt};
+
+pub(super) static MEMBERS: &[Rt] = &[
+    rt("ts_str_concat", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // The pieces of a template literal or an `a + b + c` chain, as a stack
+    // array the emitter fills. One call where folding pairwise was k-1.
+    rt("ts_str_concat_n", "ptr", &["ptr", "i64"], Flag::NOUNWIND),
+    // `acc = acc + x`, where the first piece is the target being written.
+    rt("ts_str_append_n", "ptr", &["ptr", "i64"], Flag::NONE),
+    rt("ts_str_eq", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_num_to_str", "ptr", &["double"], Flag::NOUNWIND),
+    // Throws a RangeError for a radix outside 2..36, exactly as node does, so
+    // it is the one string helper that unwinds.
+    rt("ts_num_to_radix", "ptr", &["double", "double"], Flag::NONE),
+    rt("ts_num_to_exponential", "ptr", &["double", "double", "i32"], Flag::NONE),
+    rt("ts_num_to_precision", "ptr", &["double", "double", "i32"], Flag::NONE),
+    // `undefined` outside the string, so it answers a boxed double or null
+    // rather than a number.
+    rt("ts_str_code_point_at", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_int_to_str", "ptr", &["i64"], Flag::NOUNWIND),
+    rt("ts_bool_to_str", "ptr", &["i32"], Flag::NOUNWIND),
+    // The two `String` statics that build a string out of numbers. Both take
+    // any number of arguments, so both take the array the call site builds.
+    rt("ts_str_from_char_code", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_str_from_code_point", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_str_is_well_formed", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_str_to_well_formed", "ptr", &["ptr"], Flag::NOUNWIND),
+    // `util`'s two string helpers. `styleText` throws on a format name it does
+    // not have, which is the one thing about it that can fail.
+    rt("ts_strip_vt", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_style_text", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_str_slice", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
+    rt("ts_str_substring", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
+    rt("ts_str_substr", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
+    rt("ts_str_at", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_str_index_of", "double", &["ptr", "ptr", "double"], Flag::NOUNWIND),
+    rt("ts_str_last_index_of", "double", &["ptr", "ptr", "double"], Flag::NOUNWIND),
+    rt("ts_str_starts_with", "i32", &["ptr", "ptr", "double"], Flag::NOUNWIND),
+    rt("ts_str_ends_with", "i32", &["ptr", "ptr", "double", "i32"], Flag::NOUNWIND),
+    rt("ts_str_includes", "i32", &["ptr", "ptr", "double"], Flag::NOUNWIND),
+    rt("ts_str_upper", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_str_lower", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_str_trim", "ptr", &["ptr", "i32", "i32"], Flag::NOUNWIND),
+    rt("ts_str_repeat", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_str_pad", "ptr", &["ptr", "double", "ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_str_replace", "ptr", &["ptr", "ptr", "ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_str_char_code_at", "double", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_str_char_at", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_str_cmp", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_str_u16_len", "i64", &["ptr"], Flag::NOUNWIND),
+    rt("ts_str_chars", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_str_to_num", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_parse_int", "double", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_parse_float", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_str_split", "ptr", &["ptr", "ptr", "double"], Flag::NOUNWIND),
+    rt("ts_str_new_lit", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_num_to_fixed", "ptr", &["double", "double"], Flag::NOUNWIND),
+];
