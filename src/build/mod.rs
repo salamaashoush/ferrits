@@ -27,6 +27,7 @@ use oxc_syntax::symbol::SymbolId;
 use crate::infer::{Analysis, Error, FnSig};
 use crate::loader::{Dep, FileId, Graph};
 use crate::mir::*;
+use crate::ty::type_of_name;
 use crate::ty::{Repr, Ty};
 
 type R<T> = Result<T, Error>;
@@ -312,16 +313,6 @@ enum ArgSrc<'a> {
 }
 
 /// What `typeof` answers for a type that cannot be nullish.
-fn type_of_name(t: &Ty) -> &'static str {
-    match t {
-        Ty::Num => "number",
-        Ty::Str => "string",
-        Ty::Bool => "boolean",
-        Ty::Undef | Ty::Void | Ty::Never => "undefined",
-        Ty::Fn(_) => "function",
-        _ => "object",
-    }
-}
 
 fn node_id_of(e: &Expression<'_>) -> NodeId {
     e.node_id()

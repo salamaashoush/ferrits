@@ -58,6 +58,21 @@ pub enum Ty {
     /// count. Nothing but a member of a union pays for that: an ordinary shape
     /// is allocated exactly as it was.
     Union(u32),
+    /// A union whose members have no layout in common: `string | number`,
+    /// `string | string[]`, `Map<string, string> | [string, string][]`. The
+    /// index is into `Analysis::sums`.
+    ///
+    /// A value is a pointer to an eight-byte cell holding one member, and
+    /// which member lives in the high bits of the `kind` word `ts_alloc`
+    /// already writes there. That is the same tag `Union` reads, so the tag
+    /// load, the count and the poisoning under `--rc-check` are all the ones
+    /// that existed.
+    ///
+    /// `Union` stays separate because it needs no cell: its members are
+    /// objects that carry the tag themselves, so widening into one moves
+    /// nothing. This is what the rest costs, and it is why a union of object
+    /// types is still built as a `Union` when it can be.
+    Sum(u32),
     /// What a `function*` returns: a suspended state machine that hands back
     /// one value per `next()`. Unlike `Iter`, which is a snapshot the runtime
     /// already built, this is lazy and may never end.
@@ -325,6 +340,7 @@ impl Ty {
                 | Ty::StrLit(_)
                 | Ty::StrSet(_)
                 | Ty::Union(_)
+                | Ty::Sum(_)
                 | Ty::Array(_)
                 | Ty::TypedArray(_)
                 | Ty::Class(_)
@@ -529,6 +545,7 @@ impl std::fmt::Display for Ty {
             Ty::Awaitable(t) => write!(f, "{t} | Promise<{t}>"),
             Ty::Group(t) => write!(f, "TaskGroup<{t}>"),
             Ty::Union(i) => write!(f, "union#{i}"),
+            Ty::Sum(i) => write!(f, "sum#{i}"),
             Ty::StrLit(v) => write!(f, "\"{v}\""),
             Ty::StrSet(vs) => {
                 for (i, v) in vs.iter().enumerate() {
@@ -627,4 +644,22 @@ pub static BUILTINS: &[Builtin] = &[
 pub fn builtin(t: &Ty) -> Option<&'static Builtin> {
     let d = std::mem::discriminant(t);
     BUILTINS.iter().find(|x| std::mem::discriminant(&x.ty) == d)
+}
+
+/// The word `typeof` answers for a value of this type.
+///
+/// A literal string type and a set of them are `string`: they are held exactly
+/// as a `string` is, and a program that asks gets the answer the value has
+/// rather than the answer the type annotation looks like. Everything the
+/// allocator hands out is `object`, which is what JavaScript says for
+/// everything that is not a primitive or a function.
+pub fn type_of_name(t: &Ty) -> &'static str {
+    match t {
+        Ty::Num => "number",
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => "string",
+        Ty::Bool => "boolean",
+        Ty::Undef | Ty::Void | Ty::Never => "undefined",
+        Ty::Fn(_) => "function",
+        _ => "object",
+    }
 }

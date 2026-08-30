@@ -250,6 +250,36 @@ impl<'a> Builder<'a> {
             (Ty::Shape(_), Ty::Union(_)) | (Ty::Union(_), Ty::Shape(_)) => {
                 (rv, want.clone(), wr)
             }
+            // Two sums whose members agree are the same value: the tag in
+            // the cell is the member's own, so it reads the same in both.
+            (Ty::Sum(_), Ty::Sum(_)) => (rv, want.clone(), wr),
+            // Widening into a sum puts the value in a cell and writes which
+            // member it is. The value is converted to the member's own type
+            // first, so a `number` held as an `i64` becomes the `double` every
+            // cell agrees on and a `"--help"` becomes the `string` the sum
+            // declares.
+            (Ty::Sum(u), _) => {
+                let Some(m) = self.sum_member_for(*u, &ty) else {
+                    return (rv, ty, repr);
+                };
+                let mr = if m.is_num() { Repr::F64 } else { repr };
+                let (rv, ty, repr) = self.convert(rv, ty, repr, &m, mr);
+                let o = self.materialise(rv, ty, repr);
+                let tag = self.a.sum_tag(&m).expect("a member of a sum is interned");
+                (RValue::SumNew { tag, value: o }, want.clone(), wr)
+            }
+            // Narrowing out of one. A tag test has already decided which
+            // member is in the cell, so this is the load that reads it.
+            (w, Ty::Sum(u)) => {
+                let Some(m) = self.sum_member_for(*u, w) else {
+                    return (rv, ty, repr);
+                };
+                let mr = if m.is_num() { Repr::F64 } else { wr };
+                let o = self.materialise(rv, ty, repr);
+                let got = self.into_temp(RValue::SumGet { value: o, ty: m.clone() }, m.clone(), mr);
+                let (rv, ty, repr) = (RValue::Use(got), m, mr);
+                self.convert(rv, ty, repr, w, wr)
+            }
             (Ty::Opt(inner, _), got) if !got.is_opt() => {
                 if inner.is_ptr() {
                     (rv, want.clone(), wr)
@@ -279,6 +309,21 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+    }
+
+    /// Which member of a sum a value of this type goes in or comes out of.
+    ///
+    /// An exact match first, because `string` and `"--help"` are both members
+    /// a sum could declare and the exact one is the tag that was written. The
+    /// looser test is what carries a literal into the `string` member when the
+    /// sum has no literal of its own.
+    fn sum_member_for(&self, sum: u32, ty: &Ty) -> Option<Ty> {
+        let members = &self.a.sums[sum as usize].members;
+        members
+            .iter()
+            .find(|m| *m == ty)
+            .or_else(|| members.iter().find(|m| ty.assignable_to(m)))
+            .cloned()
     }
 
     /// How an element of `T[]` is held. Only `number` has a choice, and it is
@@ -894,6 +939,13 @@ impl<'a> Builder<'a> {
         let test_null = n.is_some_and(|n| n.null) && base != "object";
 
         let v = self.materialise(rv, t.clone(), r);
+        // A sum is the one type whose answer is not decidable here: which
+        // member is in the cell is what the tag says, so this is a switch over
+        // the members rather than a constant. Members that answer the same
+        // word share an arm, so `string | "--help"` is one test and not two.
+        if let Ty::Sum(u) = t.inner() {
+            return self.type_of_sum(*u, v, test_undef || test_null);
+        }
         if !test_undef && !test_null {
             let i = self.intern(base);
             return Ok((RValue::Use(Operand::Const(Const::Str(i))), Ty::Str, Repr::F64));
@@ -926,6 +978,75 @@ impl<'a> Builder<'a> {
             self.start(no);
         }
         let i = self.intern(base);
+        self.emit(StmtKind::Assign(
+            Place::Local(out),
+            RValue::Use(Operand::Const(Const::Str(i))),
+        ));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Str, Repr::F64))
+    }
+
+    /// `typeof` over a sum, as a switch on the tag its cell carries.
+    ///
+    /// The null case comes first when the type admits one, because reading a
+    /// tag out of the null pointer is a fault rather than an answer, and
+    /// JavaScript says `typeof null` is `"object"` anyway.
+    fn type_of_sum(
+        &mut self,
+        sum: u32,
+        v: Operand,
+        nullish: bool,
+    ) -> R<(RValue, Ty, Repr)> {
+        let out = self.temp(Ty::Str, Repr::F64);
+        let join = self.fresh();
+        let members = self.a.sums[sum as usize].members.clone();
+
+        if nullish {
+            let cond = self.into_temp(
+                RValue::Binary(BinOp::Eq, v.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let yes = self.fresh();
+            let no = self.fresh();
+            self.terminate(Term::If { cond, then: yes, else_: no });
+            self.start(yes);
+            let i = self.intern("undefined");
+            self.emit(StmtKind::Assign(
+                Place::Local(out),
+                RValue::Use(Operand::Const(Const::Str(i))),
+            ));
+            self.terminate(Term::Goto(join));
+            self.start(no);
+        }
+
+        let tag = self.into_temp(RValue::SumTag(v), Ty::Num, Repr::Int);
+        let mut arms: Vec<(Const, BlockId)> = Vec::new();
+        let mut blocks: Vec<(BlockId, &'static str)> = Vec::new();
+        for m in &members {
+            let Some(t) = self.a.sum_tag(m) else { continue };
+            let b = self.fresh();
+            arms.push((Const::Int(i64::from(t)), b));
+            blocks.push((b, type_of_name(m)));
+        }
+        // Every tag in the cell was written by a widening into this sum, so
+        // the default is unreachable; it answers `"object"` rather than
+        // trapping, which is what an unreachable arm has to do to stay well
+        // formed.
+        let default = self.fresh();
+        self.terminate(Term::Switch { scrutinee: tag, arms, default });
+        for (b, word) in blocks {
+            self.start(b);
+            let i = self.intern(word);
+            self.emit(StmtKind::Assign(
+                Place::Local(out),
+                RValue::Use(Operand::Const(Const::Str(i))),
+            ));
+            self.terminate(Term::Goto(join));
+        }
+        self.start(default);
+        let i = self.intern("object");
         self.emit(StmtKind::Assign(
             Place::Local(out),
             RValue::Use(Operand::Const(Const::Str(i))),

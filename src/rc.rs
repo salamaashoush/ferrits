@@ -172,7 +172,11 @@ fn produces_owned(rv: &RValue) -> bool {
         | RValue::Tuple { .. }
         | RValue::Closure { .. }
         | RValue::NewCell(_)
-        | RValue::Box(_) => true,
+        | RValue::Box(_)
+        // The cell is fresh and the member went into it, so the caller holds
+        // the only reference to the one and the cell holds the reference to
+        // the other.
+        | RValue::SumNew { .. } => true,
         // Concatenation allocates; the other operators do not produce
         // references at all.
         RValue::Binary(op, ..) => *op == BinOp::Concat,
@@ -188,6 +192,9 @@ fn produces_owned(rv: &RValue) -> bool {
         RValue::UnionTag { .. }
         | RValue::Load(_) | RValue::Len(_) | RValue::Unary(..) | RValue::Cast { .. }
         | RValue::IsInstance { .. }
+        // The member is still the cell's; reading it takes nothing, exactly as
+        // reading a field does.
+        | RValue::SumTag(_) | RValue::SumGet { .. }
         | RValue::Unbox(_) | RValue::ToBits(_) => false,
     }
 }
@@ -310,6 +317,9 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::Len(o)
         | RValue::IsInstance { value: o, .. }
         | RValue::UnionTag { value: o, .. }
+        | RValue::SumTag(o)
+        | RValue::SumGet { value: o, .. }
+        | RValue::SumNew { value: o, .. }
         | RValue::NewCell(o)
         | RValue::Box(o)
         | RValue::Unbox(o)
@@ -555,7 +565,9 @@ impl Slots {
                     FieldOwner::Frame(f) => self.slot_of(&self.frame, *f, i),
                     // Nothing stores through a union: a field is written on
                     // the member layout, which is what narrowing produces.
-                    FieldOwner::Union(_) => None,
+                    // Neither carries fields: a union's members are their
+                    // own layouts and a sum's member is the whole cell.
+                    FieldOwner::Union(_) | FieldOwner::Sum(_) => None,
                 }
             }
             // Only an array is stored into by index; a map goes through a slot
@@ -975,7 +987,10 @@ fn mark_borrowed_params(body: &mut Body) {
                                 note(x, &mut retained);
                             }
                         }
-                        RValue::NewCell(o) | RValue::Box(o) | RValue::ToBits(o) => {
+                        RValue::NewCell(o)
+                        | RValue::Box(o)
+                        | RValue::SumNew { value: o, .. }
+                        | RValue::ToBits(o) => {
                             note(o, &mut retained)
                         }
                         _ => {}
@@ -992,7 +1007,10 @@ fn mark_borrowed_params(body: &mut Body) {
                             note(x, &mut retained);
                         }
                     }
-                    RValue::NewCell(o) | RValue::Box(o) | RValue::ToBits(o) => {
+                    RValue::NewCell(o)
+                        | RValue::Box(o)
+                        | RValue::SumNew { value: o, .. }
+                        | RValue::ToBits(o) => {
                         note(o, &mut retained)
                     }
                     _ => {}
@@ -1396,7 +1414,9 @@ fn aggregate_elements(rv: &RValue) -> Vec<Operand> {
         | RValue::Object { fields: xs, .. }
         | RValue::Tuple { items: xs, .. }
         | RValue::Closure { env: xs, .. } => xs,
-        RValue::NewCell(o) | RValue::Box(o) => return vec![o.clone()],
+        RValue::NewCell(o) | RValue::Box(o) | RValue::SumNew { value: o, .. } => {
+            return vec![o.clone()]
+        }
         _ => return Vec::new(),
     };
     xs.iter().filter(|o| o.place().is_some()).cloned().collect()

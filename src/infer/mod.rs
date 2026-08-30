@@ -155,6 +155,11 @@ impl Analysis {
         None
     }
 
+    /// The tag a sum's cell carries when it holds this member.
+    pub fn sum_tag(&self, ty: &Ty) -> Option<u32> {
+        self.sum_types.iter().position(|t| t == ty).map(|i| i as u32)
+    }
+
     /// The global a static field lives in.
     pub fn static_global(owner: &str, name: &str) -> String {
         format!("g.{}.{}", sanitise_name(owner), sanitise_name(name))
@@ -192,6 +197,16 @@ pub struct Analysis {
     pub shapes: Vec<Shape>,
     /// Discriminated unions, indexed by `Ty::Union`.
     pub unions: Vec<UnionInfo>,
+    /// Unions with no layout in common, indexed by `Ty::Sum`.
+    pub sums: Vec<SumInfo>,
+    /// Every type that is a member of some sum, interned. The position is the
+    /// tag a cell holding that member carries in its `kind` word.
+    ///
+    /// It is one list for the whole program rather than one per sum, so a
+    /// `string` has the same tag wherever it appears. That is what makes
+    /// assigning a `string | number` to a `string | number | boolean` move
+    /// nothing: the cell already carries the tag the wider type reads.
+    pub sum_types: Vec<Ty>,
     /// One entry per arrow function or function expression.
     pub lambdas: HashMap<NodeId, Lambda>,
     /// Captured variables that are also assigned, so they live in a heap cell
@@ -268,6 +283,26 @@ pub struct UnionInfo {
 impl UnionInfo {
     pub fn member_of(&self, lit: &str) -> Option<u32> {
         self.members.iter().find(|(l, _)| l == lit).map(|(_, s)| *s)
+    }
+}
+
+/// A union whose members share no layout: `string | number`, `Map<K, V> | [K, V][]`.
+///
+/// A value is a pointer to an eight-byte cell holding one member, and the
+/// position of that member in this list is the tag written into the cell's
+/// `kind` word. So the list is three things at once: what a narrowing looks a
+/// member up in, what the widening writes a tag from, and what the drop
+/// switches on. It is in canonical order rather than the order the type was
+/// written, so two spellings of one union agree about which tag is which.
+#[derive(Clone)]
+pub struct SumInfo {
+    pub members: Vec<Ty>,
+}
+
+impl SumInfo {
+    /// The tag a value of this member type is stored under.
+    pub fn tag_of(&self, ty: &Ty) -> Option<u32> {
+        self.members.iter().position(|m| m == ty).map(|i| i as u32)
     }
 }
 

@@ -568,7 +568,124 @@ impl<'a> Infer<'a> {
     /// it. The discriminant is a field every member has whose type is a string
     /// literal, and whose literal is different in each: that is exactly the
     /// condition under which `x.tag === "..."` decides which member `x` is.
-    fn build_union(&mut self, span: Span, members: &[(Span, Ty)]) -> Ty {
+    /// Every `A | B` in the program, resolved to the one representation that
+    /// fits it.
+    ///
+    /// The order matters. `null` and `undefined` are stripped first, because
+    /// they wrap whatever is left rather than being members of it, and `void`
+    /// joins them: a function that answers nothing answers `undefined`, so
+    /// `void | Promise<void>` is a promise or the absence of one and not a
+    /// three-member sum. What remains is a set, so two spellings of the same
+    /// union are the same type, and a single member is not a union at all.
+    fn union_ty(&mut self, span: Span, types: &'a [TSType<'a>]) -> Ty {
+        let mut n = Nullish { null: false, undef: false };
+        let mut lits: Vec<String> = Vec::new();
+        let mut members: Vec<Ty> = Vec::new();
+        for m in types {
+            let r = self.resolve(m);
+            self.collect_member(r, &mut n, &mut lits, &mut members);
+        }
+
+        // A literal is a `string` at run time, so a union that already has one
+        // gains nothing by carrying the literals separately, and carrying both
+        // would give a narrowing two members to answer with.
+        if !lits.is_empty() {
+            lits.sort();
+            lits.dedup();
+            if !members.contains(&Ty::Str) {
+                let set = if lits.len() == 1 {
+                    Ty::StrLit(lits[0].clone())
+                } else {
+                    Ty::StrSet(lits)
+                };
+                members.push(set);
+            }
+        }
+
+        match members.len() {
+            0 => match (n.null, n.undef) {
+                (true, false) => Ty::Null,
+                (false, true) => Ty::Undef,
+                _ => Ty::Undef,
+            },
+            1 => opt_if(members.pop().expect("one member"), n),
+            _ => {
+                // A union of object layouts that a field tells apart needs no
+                // cell: the layout is the value and the tag is already in its
+                // header. That is the case worth keeping separate, because it
+                // is the one that costs nothing.
+                let ty = if members.iter().all(|m| matches!(m, Ty::Shape(_))) {
+                    let with_spans: Vec<(Span, Ty)> =
+                        members.iter().map(|m| (span, m.clone())).collect();
+                    self.build_union(span, &with_spans)
+                        .unwrap_or_else(|| Ty::Sum(self.intern_sum(members)))
+                } else {
+                    Ty::Sum(self.intern_sum(members))
+                };
+                opt_if(ty, n)
+            }
+        }
+    }
+
+    /// One resolved member, sorted into the three things a member can be.
+    ///
+    /// A nested union flattens rather than nesting: `(A | B) | C` and
+    /// `A | (B | C)` are both `A | B | C`, so the tag a value carries does not
+    /// depend on how the type was spelled.
+    fn collect_member(
+        &mut self,
+        r: Ty,
+        n: &mut Nullish,
+        lits: &mut Vec<String>,
+        members: &mut Vec<Ty>,
+    ) {
+        match r {
+            Ty::Null => n.null = true,
+            Ty::Undef | Ty::Void => n.undef = true,
+            // A member that cannot happen contributes nothing to the layout.
+            Ty::Never => {}
+            Ty::StrLit(v) => lits.push(v),
+            Ty::StrSet(vs) => lits.extend(vs),
+            Ty::Opt(inner, m) => {
+                *n = n.union(m);
+                self.collect_member(*inner, n, lits, members);
+            }
+            Ty::Sum(i) => {
+                for t in self.a.sums[i as usize].members.clone() {
+                    self.collect_member(t, n, lits, members);
+                }
+            }
+            r => {
+                if !members.contains(&r) {
+                    members.push(r);
+                }
+            }
+        }
+    }
+
+    /// The index of a sum with these members, reusing one that already has
+    /// them.
+    ///
+    /// The order is canonical rather than the order they were written, so
+    /// `string | number` and `number | string` are one type with one set of
+    /// tags. Everything downstream reads the interned order: the tag a value
+    /// is built with, the arm a narrowing selects and the switch the drop
+    /// emits all index this list.
+    pub(super) fn intern_sum(&mut self, mut members: Vec<Ty>) -> u32 {
+        members.sort_by_key(|t| format!("{t:?}"));
+        for m in &members {
+            if !self.a.sum_types.contains(m) {
+                self.a.sum_types.push(m.clone());
+            }
+        }
+        if let Some(i) = self.a.sums.iter().position(|s| s.members == members) {
+            return i as u32;
+        }
+        self.a.sums.push(crate::infer::SumInfo { members });
+        self.a.sums.len() as u32 - 1
+    }
+
+    fn build_union(&mut self, _span: Span, members: &[(Span, Ty)]) -> Option<Ty> {
         let idx: Vec<u32> = members
             .iter()
             .map(|(_, t)| match t {
@@ -612,23 +729,13 @@ impl<'a> Infer<'a> {
             true
         });
 
-        let Some(tag) = candidates.first().cloned() else {
-            self.err(
-                span,
-                r#"a union of object types needs a discriminant: one field every member declares with a different string literal type, as in `{ status: "fulfilled" } | { status: "rejected" }`"#,
-            );
-            return Ty::Num;
-        };
+        // No field tells the members apart, or more than one does and which
+        // tags them is then ambiguous. Neither is an error: the caller falls
+        // back to a `Sum`, which carries its own tag and needs no field to
+        // agree on.
+        let tag = candidates.first().cloned()?;
         if candidates.len() > 1 {
-            self.err(
-                span,
-                format!(
-                    "this union has more than one field that could be its discriminant \
-                     ({}); which one tags it is then ambiguous",
-                    candidates.join(", ")
-                ),
-            );
-            return Ty::Num;
+            return None;
         }
 
         let mut list: Vec<(String, u32)> = Vec::new();
@@ -641,10 +748,10 @@ impl<'a> Infer<'a> {
         // in a canonical order and an existing entry is reused.
         list.sort();
         if let Some(u) = self.a.unions.iter().position(|u| u.tag == tag && u.members == list) {
-            return Ty::Union(u as u32);
+            return Some(Ty::Union(u as u32));
         }
         self.a.unions.push(UnionInfo { tag, members: list });
-        Ty::Union(self.a.unions.len() as u32 - 1)
+        Some(Ty::Union(self.a.unions.len() as u32 - 1))
     }
 
     pub(super) fn intern_shape(&mut self, mut fields: Vec<Field>) -> u32 {
@@ -815,80 +922,12 @@ impl<'a> Infer<'a> {
                 let ret = self.resolve(&f.return_type.type_annotation);
                 Ty::Fn(Box::new(crate::ty::FnTy { params, ret }))
             }
-            // `T | null` and `T | undefined`, and a union of string literal
-            // types. A union of anything else has no single machine layout.
-            TSType::TSUnionType(u) => {
-                let mut base: Option<Ty> = None;
-                let mut n = Nullish { null: false, undef: false };
-                // Collected separately because they combine into one type
-                // rather than picking a single base: `"a" | "b"` is a set.
-                let mut lits: Vec<String> = Vec::new();
-                // Object members, held with their spans so a rejection can
-                // point at the one that made the union undecidable.
-                let mut shapes: Vec<(Span, Ty)> = Vec::new();
-                for m in &u.types {
-                    let r = self.resolve(m);
-                    match r {
-                        Ty::Null => n.null = true,
-                        Ty::Undef => n.undef = true,
-                        Ty::StrLit(v) if base.is_none() => lits.push(v),
-                        Ty::StrSet(vs) if base.is_none() => lits.extend(vs),
-                        r if base.is_none() && lits.is_empty() => base = Some(r),
-                        r if base.as_ref() == Some(&r) => {}
-                        // Two object layouts. Collect the rest and decide
-                        // once they are all in: a discriminated union needs to
-                        // see every member before it can say which field tags
-                        // them apart.
-                        r @ Ty::Shape(_) if matches!(base, Some(Ty::Shape(_))) => {
-                            shapes.push((m.span(), r));
-                        }
-                        r => {
-                            // Name what made it a union this compiler cannot
-                            // lay out, rather than the union as a whole: the
-                            // member is what has to change.
-                            let had = match (&base, lits.first()) {
-                                (Some(b), _) => format!("`{b}`"),
-                                (None, Some(l)) => format!("`\"{l}\"`"),
-                                (None, None) => "the members before it".to_string(),
-                            };
-                            self.err(
-                                m.span(),
-                                format!(
-                                    "a union of `{r}` with {had} has no single \
-                                     representation; only `null`, `undefined`, \
-                                     unions of string literal types and \
-                                     discriminated unions of object types are \
-                                     supported"
-                                ),
-                            );
-                            return Ty::Num;
-                        }
-                    }
-                }
-                if !shapes.is_empty() {
-                    let mut all = vec![(u.types[0].span(), base.clone().unwrap())];
-                    all.extend(shapes);
-                    let ty = self.build_union(u.span, &all);
-                    return if n.null || n.undef { ty.opt_with(n) } else { ty };
-                }
-                if !lits.is_empty() {
-                    lits.sort();
-                    lits.dedup();
-                    let set = if lits.len() == 1 {
-                        Ty::StrLit(lits.remove(0))
-                    } else {
-                        Ty::StrSet(lits)
-                    };
-                    return if n.null || n.undef { set.opt_with(n) } else { set };
-                }
-                match base {
-                    Some(b) if n.null || n.undef => b.opt_with(n),
-                    Some(b) => b,
-                    None if n.null && !n.undef => Ty::Null,
-                    None if n.undef && !n.null => Ty::Undef,
-                    None => Ty::Undef,
-                }
-            }
+            // Every union goes through one place. `T | null`, a set of
+            // string literals and a discriminated union of object types each
+            // have a representation of their own and keep it; anything else
+            // is a `Sum`, which is the general case and the only one that
+            // costs an allocation.
+            TSType::TSUnionType(u) => self.union_ty(u.span, &u.types),
             TSType::TSTypeReference(r) => {
                 let TSTypeName::IdentifierReference(id) = &r.type_name else {
                     self.err(r.span, "qualified type names are not supported");
@@ -1910,4 +1949,13 @@ pub fn prop_name(key: &PropertyKey<'_>) -> Option<String> {
 
 pub fn is_integral(v: f64) -> bool {
     v.fract() == 0.0 && v.abs() < 9.007_199_254_740_992e15 && v.is_finite()
+}
+
+/// `T | null` only when there is a `null` to add.
+///
+/// `opt_with` takes the nullish it is given, so handing it an empty one wraps
+/// a type in an option that admits neither, which is a second spelling of the
+/// same type and compares unequal to the first.
+fn opt_if(ty: Ty, n: Nullish) -> Ty {
+    if n.null || n.undef { ty.opt_with(n) } else { ty }
 }

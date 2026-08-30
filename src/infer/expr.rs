@@ -1353,6 +1353,24 @@ impl<'a> Infer<'a> {
                 let prev = self.narrowed.insert(key.clone(), Ty::Class(to));
                 return vec![(key, prev)];
             }
+            // `typeof x === "string"` is what makes a sum usable: it decides
+            // which member is in the cell, so the value can be read out of it
+            // at that member's own type. The branch that took the test keeps
+            // the members answering that word and the other branch keeps the
+            // rest, so an `else` narrows too.
+            if matches!(
+                b.operator,
+                B::StrictEquality | B::StrictInequality | B::Equality | B::Inequality
+            ) {
+                let eq = matches!(b.operator, B::StrictEquality | B::Equality);
+                let pair = typeof_test(&b.left, &b.right)
+                    .or_else(|| typeof_test(&b.right, &b.left));
+                if let Some((target, word)) = pair {
+                    if let Some(r) = self.narrow_typeof(target, &word, eq == positive) {
+                        return r;
+                    }
+                }
+            }
             // `r.status === "fulfilled"` is what makes a discriminated union
             // usable: it decides which member `r` is, so `r.value` becomes
             // reachable and `r.reason` becomes an error. This is the whole
@@ -1450,6 +1468,66 @@ impl<'a> Infer<'a> {
         }
         let prev = self.narrowed.insert(key.clone(), narrowed);
         vec![(key, prev)]
+    }
+
+    /// Narrowing a sum by the word `typeof` answered.
+    ///
+    /// `keep` is whether the branch being typed is the one where the answer
+    /// matched: `typeof x === "string"` keeps the string members on the true
+    /// branch, and `typeof x !== "string"` keeps them on the false one.
+    ///
+    /// `undefined` is not a member of the sum but of the option around it, so
+    /// it is answered from the nullish part; every other word is a set of
+    /// members, and a set with nothing in it means the branch is unreachable
+    /// rather than that there is nothing to say, which is why it narrows to
+    /// `never`.
+    fn narrow_typeof(
+        &mut self,
+        target: &'a Expression<'a>,
+        word: &str,
+        keep: bool,
+    ) -> Option<Vec<(String, Option<Ty>)>> {
+        let key = self.path_key(target)?;
+        let cur = match self.narrowed.get(&key) {
+            Some(t) => t.clone(),
+            None => self.path_ty(target),
+        };
+        let Ty::Sum(u) = cur.inner().clone() else { return None };
+        let nullish = cur.nullish().unwrap_or(Nullish { null: false, undef: false });
+        let members = self.a.sums[u as usize].members.clone();
+
+        // `typeof null` is `"object"` and `typeof undefined` is its own word,
+        // so which of the two the option admits follows the same rule the
+        // members do.
+        let left = Nullish {
+            null: nullish.null && (("object" == word) == keep),
+            undef: nullish.undef && (("undefined" == word) == keep),
+        };
+        let kept: Vec<Ty> = members
+            .into_iter()
+            .filter(|m| (crate::ty::type_of_name(m) == word) == keep)
+            .collect();
+        let narrowed = match kept.len() {
+            0 if !left.null && !left.undef => Ty::Never,
+            0 => {
+                if left.null && !left.undef {
+                    Ty::Null
+                } else if left.undef && !left.null {
+                    Ty::Undef
+                } else {
+                    Ty::Undef
+                }
+            }
+            1 => kept.into_iter().next().expect("one member"),
+            _ => Ty::Sum(self.intern_sum(kept)),
+        };
+        let narrowed =
+            if left.null || left.undef { narrowed.opt_with(left) } else { narrowed };
+        if narrowed == cur {
+            return None;
+        }
+        let prev = self.narrowed.insert(key.clone(), narrowed);
+        Some(vec![(key, prev)])
     }
 
     /// The type a subset of a union's members makes: one member is that
@@ -1570,6 +1648,19 @@ fn object_literal_str(o: &ObjectExpression<'_>, name: &str) -> Option<String> {
 }
 
 /// `x.tag === "lit"` decomposed into the object, the property and the literal.
+/// `typeof e` compared against a string literal, as the pair a narrowing needs.
+fn typeof_test<'x>(
+    a: &'x Expression<'x>,
+    b: &'x Expression<'x>,
+) -> Option<(&'x Expression<'x>, String)> {
+    let Expression::UnaryExpression(u) = a else { return None };
+    if u.operator != UnaryOperator::Typeof {
+        return None;
+    }
+    let Expression::StringLiteral(sl) = b else { return None };
+    Some((&u.argument, sl.value.as_str().to_string()))
+}
+
 fn union_tag_test<'a>(
     member: &'a Expression<'a>,
     lit: &Expression<'a>,

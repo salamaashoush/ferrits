@@ -493,6 +493,10 @@ pub enum FieldOwner {
     /// release it names dispatches on the tag the object carries and runs the
     /// member's.
     Union(u32),
+    /// A sum, by sum index. One eight-byte cell holding one member, and the
+    /// release switches on the member's type id to decide what is inside
+    /// before handing the cell back.
+    Sum(u32),
 }
 
 /// A value read, and whether reading it transferred ownership.
@@ -602,6 +606,20 @@ pub enum RValue {
     /// the literals. The members are laid out separately and the discriminant
     /// has no shared offset, which is why this does not read a field.
     UnionTag { value: Operand, union: u32 },
+    /// Wrapping a value as a member of a sum: an eight-byte cell whose `kind`
+    /// carries the member's type id in the same high bits a discriminated
+    /// union's members carry theirs.
+    ///
+    /// The tag is global rather than a position in this sum's member list, so
+    /// one member has one tag everywhere it appears. That is what makes
+    /// widening a `string | number` into a `string | number | boolean` move
+    /// nothing.
+    SumNew { tag: u32, value: Operand },
+    /// The type id of the member a sum holds, as an `i64` a test can compare.
+    SumTag(Operand),
+    /// The member out of the cell, read as the type a tag test has proved it
+    /// is. Only valid where that test has already happened.
+    SumGet { value: Operand, ty: Ty },
     /// A call that cannot throw, so it does not need to end its block. Most
     /// runtime helpers are in this class; anything that can unwind is a
     /// `Term::Call` instead, because a release has to be able to run on the
@@ -771,6 +789,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::StrLit(_)
         | Ty::StrSet(_)
         | Ty::Union(_)
+        | Ty::Sum(_)
         | Ty::Array(_)
         | Ty::TypedArray(_)
         | Ty::Class(_)
@@ -919,6 +938,9 @@ impl std::fmt::Display for RValue {
             RValue::Array { items, .. } => write!(f, "[{}]", join(items)),
             RValue::Object { shape, fields } => write!(f, "shape#{shape} {{{}}}", join(fields)),
             RValue::UnionTag { value, union } => write!(f, "tag#{union}({value})"),
+            RValue::SumNew { tag, value } => write!(f, "sum {tag} <- {value}"),
+            RValue::SumTag(o) => write!(f, "sumtag {o}"),
+            RValue::SumGet { value, ty } => write!(f, "sumget {value} as {ty}"),
             RValue::Tuple { items, .. } => write!(f, "({})", join(items)),
             RValue::Load(p) => write!(f, "{p}"),
             RValue::Len(o) => write!(f, "len {o}"),

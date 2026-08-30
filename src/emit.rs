@@ -817,7 +817,9 @@ impl<'a> Emitter<'a> {
             FieldOwner::Frame(i) => format!("ts.frame.{i}.{index}"),
             // A union has no fields of its own: its release dispatches on the
             // tag and runs a member's, so nothing asks it for a layout.
-            FieldOwner::Union(_) => unreachable!("a union has no field layout"),
+            FieldOwner::Union(_) | FieldOwner::Sum(_) => {
+                unreachable!("a union has no field layout")
+            }
         };
         self.tbaa(&name)
     }
@@ -929,6 +931,7 @@ impl<'a> Emitter<'a> {
             Ty::Class(c) => Some(FieldOwner::Class(c.clone())),
             Ty::Shape(i) => Some(FieldOwner::Shape(*i)),
             Ty::Union(u) => Some(FieldOwner::Union(*u)),
+            Ty::Sum(u) => Some(FieldOwner::Sum(*u)),
             Ty::Tuple(items) => {
                 self.a.tuple_shape.get(items).copied().map(FieldOwner::Tuple)
             }
@@ -951,6 +954,9 @@ impl<'a> Emitter<'a> {
     fn layout_drop_body(&mut self, owner: &FieldOwner) -> String {
         if let FieldOwner::Union(u) = owner {
             return self.union_drop_body(*u);
+        }
+        if let FieldOwner::Sum(u) = owner {
+            return self.sum_drop_body(*u);
         }
         let sym = drop_symbol(owner);
         let (fields, size) = self.layout_fields(owner);
@@ -1037,6 +1043,68 @@ impl<'a> Emitter<'a> {
         format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{body}}}\n")
     }
 
+    /// Releasing a sum is releasing whatever is in its cell and then handing
+    /// the cell back.
+    ///
+    /// Which member is in there comes from the same `kind` word a
+    /// discriminated union reads, so this is a switch too. The difference is
+    /// that a member here is a value rather than a layout: the arm loads it
+    /// and runs that type's release, and every arm then frees the eight bytes,
+    /// because the cell is this sum's and not the member's.
+    ///
+    /// A member that is not counted needs no arm at all, so a
+    /// `string | number` is one test and a free.
+    fn sum_drop_body(&mut self, sum: u32) -> String {
+        let sym = drop_symbol(&FieldOwner::Sum(sum));
+        let members: Vec<Ty> = self.a.sums[sum as usize].members.clone();
+        let counted: Vec<(u32, Ty)> = members
+            .iter()
+            .filter(|m| crate::mir::rc_managed(m))
+            .filter_map(|m| self.a.sum_tag(m).map(|t| (t, m.clone())))
+            .collect();
+
+        let saved = std::mem::take(&mut self.body);
+        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+
+        self.rt_used("ts_obj_release");
+        self.rt_used("ts_free");
+        let dead = self.t();
+        self.line(format!("{dead} = call i32 @ts_obj_release(ptr %p)"));
+        let last = self.t();
+        self.line(format!("{last} = icmp ne i32 {dead}, 0"));
+        self.line(format!("br i1 {last}, label %free, label %done"));
+        self.body.push_str("free:\n");
+        if counted.is_empty() {
+            self.line("br label %give");
+        } else {
+            let kp = self.t();
+            self.line(format!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
+            let kind = self.t();
+            self.line(format!("{kind} = load i32, ptr {kp}"));
+            let tag = self.t();
+            self.line(format!("{tag} = lshr i32 {kind}, 8"));
+            let arms: Vec<String> =
+                counted.iter().map(|(t, _)| format!("i32 {t}, label %t{t}")).collect();
+            self.line(format!("switch i32 {tag}, label %give [ {} ]", arms.join(" ")));
+            for (t, ty) in &counted {
+                let _ = writeln!(self.body, "t{t}:");
+                let v = self.t();
+                self.line(format!("{v} = load ptr, ptr %p"));
+                self.emit_release(&v, ty);
+                self.line("br label %give");
+            }
+        }
+        self.body.push_str("give:\n");
+        self.line("call void @ts_free(ptr %p, i64 8)");
+        self.line("br label %done");
+        self.body.push_str("done:\n");
+        self.line("ret void");
+
+        let body = std::mem::replace(&mut self.body, saved);
+        self.tmp = saved_tmp;
+        format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{body}}}\n")
+    }
+
     /// A class in a hierarchy released through a function pointer needs one
     /// that dispatches, because slot zero of the vtable is the exact release
     /// and pointing at that would release a derived instance as a base.
@@ -1105,7 +1173,9 @@ impl<'a> Emitter<'a> {
             }
             // A union has no fields of its own: its release dispatches on the
             // tag and runs a member's, so nothing asks it for a layout.
-            FieldOwner::Union(_) => unreachable!("a union has no field layout"),
+            FieldOwner::Union(_) | FieldOwner::Sum(_) => {
+                unreachable!("a union has no field layout")
+            }
         }
     }
 
@@ -1382,7 +1452,9 @@ impl<'a> Emitter<'a> {
             FieldOwner::Frame(i) => format!("%AFrame.{i}"),
             // A union has no fields of its own: its release dispatches on the
             // tag and runs a member's, so nothing asks it for a layout.
-            FieldOwner::Union(_) => unreachable!("a union has no field layout"),
+            FieldOwner::Union(_) | FieldOwner::Sum(_) => {
+                unreachable!("a union has no field layout")
+            }
         }
     }
 
@@ -1625,6 +1697,63 @@ impl<'a> Emitter<'a> {
                 self.line(format!("{t} = load double, ptr {v}"));
                 (t, "double".into())
             }
+            // Eight bytes and a tag. `ts_alloc` writes the header, so the
+            // only thing left is to say which member is inside, in the same
+            // high bits of `kind` a discriminated union's member carries.
+            RValue::SumNew { tag, value } => {
+                let (v, ll) = self.operand(b, value);
+                self.rt_used("ts_alloc");
+                let p = self.t();
+                self.line(format!("{p} = call ptr @ts_alloc(i64 8)"));
+                // A `boolean` is one bit in a register and eight bytes in the
+                // cell, so it widens on the way in and truncates on the way
+                // out. Storing the `i1` would leave seven bytes of whatever
+                // the allocator had, which two cells holding `true` would then
+                // disagree about.
+                let (v, ll) = if ll == "i1" {
+                    let w = self.t();
+                    self.line(format!("{w} = zext i1 {v} to i64"));
+                    (w, "i64".to_string())
+                } else {
+                    (v, ll)
+                };
+                self.line(format!("store {ll} {v}, ptr {p}"));
+                let kp = self.t();
+                self.line(format!("{kp} = getelementptr inbounds i8, ptr {p}, i64 -4"));
+                self.line(format!("store i32 {}, ptr {kp}", TS_OBJ_PLAIN | (*tag << 8)));
+                (p, "ptr".into())
+            }
+            RValue::SumTag(o) => {
+                let (v, _) = self.operand(b, o);
+                let kp = self.t();
+                self.line(format!("{kp} = getelementptr inbounds i8, ptr {v}, i64 -4"));
+                let kind = self.t();
+                self.line(format!("{kind} = load i32, ptr {kp}"));
+                let sh = self.t();
+                self.line(format!("{sh} = lshr i32 {kind}, 8"));
+                let t = self.t();
+                self.line(format!("{t} = zext i32 {sh} to i64"));
+                (t, "i64".into())
+            }
+            RValue::SumGet { value, ty } => {
+                let (v, _) = self.operand(b, value);
+                // A `number` is a `double` in a cell whatever representation
+                // it had in a register. Two sites storing one into the same
+                // sum have to agree about the eight bytes, and a whole-program
+                // rule is the only way to agree without a fixpoint; this is
+                // the same rule a boxed `number | undefined` already follows.
+                let want = ty.ll_repr(Repr::F64);
+                if want == "i1" {
+                    let w = self.t();
+                    self.line(format!("{w} = load i64, ptr {v}"));
+                    let t = self.t();
+                    self.line(format!("{t} = trunc i64 {w} to i1"));
+                    return (t, "i1".into());
+                }
+                let t = self.t();
+                self.line(format!("{t} = load {want}, ptr {v}"));
+                (t, want.into())
+            }
         }
     }
 
@@ -1725,7 +1854,9 @@ impl<'a> Emitter<'a> {
                 .unwrap_or_else(|| "ptr".into()),
             // A union has no fields of its own: its release dispatches on the
             // tag and runs a member's, so nothing asks it for a layout.
-            FieldOwner::Union(_) => unreachable!("a union has no field layout"),
+            FieldOwner::Union(_) | FieldOwner::Sum(_) => {
+                unreachable!("a union has no field layout")
+            }
         }
     }
 
@@ -2356,6 +2487,7 @@ fn drop_symbol(owner: &FieldOwner) -> String {
         FieldOwner::Env(i) => format!("ts.drop.Env.{i}"),
         FieldOwner::Frame(i) => format!("ts.drop.Frame.{i}"),
         FieldOwner::Union(i) => format!("ts.drop.U.{i}"),
+        FieldOwner::Sum(i) => format!("ts.drop.Sum.{i}"),
     }
 }
 
@@ -2365,6 +2497,7 @@ fn eops_symbol(ty: &Ty) -> String {
         Ty::Class(c) => format!("ts.eops.C.{c}"),
         Ty::Shape(i) => format!("ts.eops.S.{i}"),
         Ty::Union(i) => format!("ts.eops.U.{i}"),
+        Ty::Sum(i) => format!("ts.eops.Sum.{i}"),
         Ty::Tuple(ts) => {
             let parts: Vec<String> = ts.iter().map(|t| format!("{t}")).collect();
             format!("ts.eops.T.{}", sanitise_ty(&parts.join(",")))

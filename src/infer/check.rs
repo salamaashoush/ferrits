@@ -236,6 +236,18 @@ impl<'a> Infer<'a> {
             (Ty::Shape(i), Ty::Union(u)) => {
                 self.a.unions[*u as usize].members.iter().any(|(_, s)| s == i)
             }
+            // Every member of one sum has to be a member of the other, and
+            // then the value needs no work at all: the tag in its cell is the
+            // member's own and means the same thing in both.
+            (Ty::Sum(a), Ty::Sum(b)) => {
+                let (xs, ys) = (&self.a.sums[*a as usize], &self.a.sums[*b as usize]);
+                xs.members.iter().all(|m| ys.members.contains(m))
+            }
+            // A member of a sum is a value of it. Nothing goes the other way:
+            // which member a sum holds is not known until it narrows.
+            (g, Ty::Sum(u)) => {
+                self.a.sums[*u as usize].members.iter().any(|m| self.compatible(g, m))
+            }
             (Ty::Shape(a), Ty::Shape(b)) => {
                 let (sa, sb) = (&self.a.shapes[*a as usize], &self.a.shapes[*b as usize]);
                 sa.fields.len() == sb.fields.len()
