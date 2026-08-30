@@ -99,8 +99,13 @@ while (re.test(text)) {
   if (!countOnly) {
     out.push(showNumbers ? lineNo + ":" + text.slice(start, end) : text.slice(start, end));
   }
-  // A match that ended before this line does cannot help; carry on after it.
-  if (re.lastIndex <= start) { re.lastIndex = start + 1; }
+  // Once a line has matched there is nothing more to learn from it, so the scan
+  // resumes at the next one rather than at the end of this match. That is what
+  // grep does, and without it a line holding several matches costs a pass each:
+  // the corpus has 2,745,432 occurrences of `zeta` across 1,886,376 lines.
+  const resume = end + 1;
+  if (resume > re.lastIndex) { re.lastIndex = resume; }
+  else if (re.lastIndex <= start) { re.lastIndex = start + 1; }
 }
 
 // `-v` is the one option that is about lines rather than matches, so it is the
@@ -112,6 +117,10 @@ if (invert) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     if (i === lines.length - 1 && line === "") { continue; }
+    // A `g` pattern carries a cursor, and `test` moves it. Asking about a
+    // different string without putting it back starts the next line partway
+    // through, which counted 216,420 lines where grep counts 164,203.
+    re.lastIndex = 0;
     if (!re.test(line)) {
       hits = hits + 1;
       if (!countOnly) { out.push(showNumbers ? (i + 1) + ":" + line : line); }

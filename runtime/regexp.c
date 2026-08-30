@@ -96,6 +96,12 @@ struct TsRegExp {
   // and the difference is an attempt at each of them.
   char prefix[TS_RE_PREFIX_MAX];
   uint8_t prefix_len;
+  // The node to resume matching at once the prefilter has verified the prefix,
+  // or zero where it cannot be skipped. The prefilter compares those bytes
+  // already, and walking them again node by node is the whole of the work for a
+  // pattern that is a literal: `zeta` over 199 MB matched 2,745,432 times and
+  // re-compared four bytes at every one of them.
+  uint8_t prefix_skip;
   // Whether a match can only begin where a line does. See `find_line_start`.
   uint8_t line_start;
   // Whether it can only begin where the subject does, so there is one position
@@ -565,6 +571,12 @@ typedef struct {
   const unsigned char *d;
   int64_t len;
   const TsRegExp *re;
+  // Whether every character of the subject is one byte, which is what lets a
+  // count walk back by arithmetic instead of remembering where each repetition
+  // ended. It is a property of the subject, not of the class: `.` and `[^x]`
+  // are negated sets and were taking the remembering path over ASCII text,
+  // which allocates once per repeat and is what `quick.*fox` was paying.
+  int ascii;
 } M;
 
 // One code point at a byte offset and how many bytes it took, from the decoder
@@ -682,7 +694,7 @@ static int run(const M *m, const Cont *c, int64_t at, int64_t *caps, int64_t *en
       // Where the class is all ASCII every repetition was one byte, so the walk
       // back is arithmetic and nothing is remembered. That is the case a hot
       // loop is in, and the one that must not allocate.
-      if (node->set.ascii) {
+      if (m->ascii || node->set.ascii) {
         int64_t p = at;
         uint32_t took = 0;
         while (took < node->max && p < m->len && m->d[p] < 0x80
@@ -758,15 +770,25 @@ static int match_at(const M *m, int64_t at, int64_t *caps, int64_t *end) {
   return 0;
 }
 
+// The same, resuming at the node after a prefix the prefilter has already
+// compared. `skip` is only ever what `find_prefix` proved can be stepped over.
+static int match_verified(const M *m, int64_t at, uint32_t skip, int64_t *caps, int64_t *end) {
+  const Alts *a = &m->re->alts;
+  Cont c = {a->seq[0], a->len[0], skip, NULL};
+  return run_rest(m, &c, at + skip, caps, end);
+}
+
 // One attempt per starting position, with the prefilter deciding which
 // positions are worth attempting at all.
 static int64_t search_from(const TsRegExp *r, const unsigned char *d, int64_t len, int64_t from,
-                           int64_t *caps, int64_t *end) {
-  M m = {d, len, r};
+                           int ascii, int64_t *caps, int64_t *end) {
+  M m = {d, len, r, ascii};
   int anchored = r->anchored;
   int64_t at = from;
   while (at <= len) {
+    int verified = 0;
     if (r->prefix_len && !r->line_start) {
+      verified = 1;
       // Nothing can begin a match with less than the literal left.
       if (at + r->prefix_len > len) return -1;
       if (memcmp(d + at, r->prefix, r->prefix_len) != 0) {
@@ -783,7 +805,11 @@ static int64_t search_from(const TsRegExp *r, const unsigned char *d, int64_t le
         }
       }
     }
-    if (match_at(&m, at, caps, end)) return at;
+    if (verified && r->prefix_skip) {
+      if (match_verified(&m, at, r->prefix_skip, caps, end)) return at;
+    } else if (match_at(&m, at, caps, end)) {
+      return at;
+    }
     if (anchored || at >= len) return -1;
     if (r->line_start) {
       // The next position a line begins at, found rather than walked to.
@@ -811,6 +837,8 @@ static int64_t search_from(const TsRegExp *r, const unsigned char *d, int64_t le
 // with no leading literal at all is searched exactly as it was.
 static void find_prefix(TsRegExp *r) {
     r->prefix_len = 0;
+    r->prefix_skip = 0;
+    int leading = 1;
     for (uint32_t b = 0; b < r->alts.n; b++) {
         char buf[TS_RE_PREFIX_MAX];
         uint32_t m = 0;
@@ -820,6 +848,9 @@ static void find_prefix(TsRegExp *r) {
             if (kind != RE_START && kind != RE_END && kind != RE_BOUND) break;
             k++;
         }
+        // Something zero-width came first, so the literal does not start where
+        // the match does and its nodes cannot simply be stepped over.
+        if (k != 0) leading = 0;
         for (; k < r->alts.len[b] && m < TS_RE_PREFIX_MAX; k++) {
             const Node *n = &r->alts.seq[b][k];
             if (n->kind != RE_CLASS || n->set.negated || n->set.n != 1) break;
@@ -843,6 +874,9 @@ static void find_prefix(TsRegExp *r) {
         }
         r->prefix_len = (uint8_t)common;
     }
+    // Only one alternative can be skipped into: with several, the same bytes
+    // sit at different nodes and there is no single place to resume.
+    if (leading && r->alts.n == 1) r->prefix_skip = r->prefix_len;
 }
 
 // Whether every alternative begins at the start of a line, which under `m` is
@@ -911,7 +945,7 @@ TsRegExp *ts_regexp_new(TsString *source, TsString *flags) {
   size_t cps_bytes = (size_t)(sn + 1) * sizeof(uint32_t);
   uint32_t *cps = tsi_bump_k(cps_bytes, TS_K_ARRAY_DATA);
   uint32_t cn = 0;
-  M dec = {(const unsigned char *)sd, sn, r};
+  M dec = {(const unsigned char *)sd, sn, r, 0};
   for (int64_t k = 0; k < sn;) {
     int64_t w;
     cps[cn++] = cp_at(&dec, k, &w);
@@ -966,7 +1000,7 @@ void ts_regexp_drop(TsRegExp *r) {
   tsi_bump_free(r, sizeof(TsRegExp));
 }
 
-static void tsi_regexp_seek(TsRegExp *r, const char *d, int64_t n);
+static void tsi_regexp_seek(TsRegExp *r, const char *d, int64_t n, int ascii);
 
 // `test`, which for a global pattern is where it left off and moves the cursor.
 //
@@ -978,16 +1012,16 @@ int32_t ts_regexp_test(TsRegExp *r, TsString *subject) {
   int64_t n = ts_str_bytes(subject);
   if (!r->global) {
     int64_t end;
-    return search_from(r, (const unsigned char *)d, n, 0, NULL, &end) >= 0;
+    return search_from(r, (const unsigned char *)d, n, 0, subject->u16len == subject->len, NULL, &end) >= 0;
   }
-  if (r->last_byte < 0) tsi_regexp_seek(r, d, n);
+  if (r->last_byte < 0) tsi_regexp_seek(r, d, n, subject->u16len == subject->len);
   if (r->last_byte > n) {
     r->last_index = 0;
     r->last_byte = 0;
     return 0;
   }
   int64_t end;
-  int64_t at = search_from(r, (const unsigned char *)d, n, r->last_byte, NULL, &end);
+  int64_t at = search_from(r, (const unsigned char *)d, n, r->last_byte, subject->u16len == subject->len, NULL, &end);
   if (at < 0) {
     r->last_index = 0;
     r->last_byte = 0;
@@ -1026,19 +1060,22 @@ void ts_regexp_set_last_index(TsRegExp *r, double v) {
 
 // The byte the cursor sits on, resolved against this subject. Only needed when
 // the program moved the cursor itself and the text is not all ASCII.
-static void tsi_regexp_seek(TsRegExp *r, const char *d, int64_t n) {
+static void tsi_regexp_seek(TsRegExp *r, const char *d, int64_t n, int ascii) {
   if (r->last_index == 0) {
     r->last_byte = 0;
     return;
   }
-  if (tsi_utf8_measure(d, (size_t)n) == n) {
+  // The subject already knows whether it is all ASCII, so this asks it rather
+  // than measuring: measuring is a walk of the whole text, and a program that
+  // assigns `lastIndex` once per match was paying one per match.
+  if (ascii) {
     r->last_byte = r->last_index < n ? r->last_index : n;
     return;
   }
   int64_t units = 0, at = 0;
   while (at < n && units < r->last_index) {
     int64_t w;
-    M m = {(const unsigned char *)d, n, r};
+    M m = {(const unsigned char *)d, n, r, 0};
     uint32_t c = cp_at(&m, at, &w);
     units += c >= 0x10000 ? 2 : 1;
     at += w;
@@ -1050,7 +1087,7 @@ int64_t ts_regexp_search(TsRegExp *r, TsString *subject) {
   const char *d = ts_str_flatten(subject);
   int64_t n = ts_str_bytes(subject);
   int64_t end;
-  int64_t at = search_from(r, (const unsigned char *)d, n, 0, NULL, &end);
+  int64_t at = search_from(r, (const unsigned char *)d, n, 0, subject->u16len == subject->len, NULL, &end);
   if (at < 0) return -1;
   // node answers an index in UTF-16 code units, which is the byte offset only
   // while the text before the match is ASCII.
