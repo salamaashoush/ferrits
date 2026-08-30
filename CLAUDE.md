@@ -61,17 +61,66 @@ a gap is a sentence naming it rather than a member that silently is not there,
 it makes what is left countable, and it keeps the contract: the alternative to
 a divergence is stopping, never an approximation.
 
-So implementing something is changing one `Todo` to an `Rt`, an `Intrinsic` or
-a `Custom`, plus the runtime helper if it needs one and its line in the
-matching `src/rt/` file. Adding something node does not have is a new line.
-Neither touches the dispatch: a member the table names is found by it.
-
-A whole new surface is three files that carry its name, `src/api/x.rs`,
-`src/rt/x.rs` and `src/build/lower/x.rs`, and a line registering each. A new
-`Ty` variant still costs more than that, in `ty.rs`, `rc.rs`, `mir.rs`,
-`emit.rs` and `surface_of`.
-
 `abi-check` is what holds the ends together: a runtime function whose name
 starts `ts_` must be in `src/rt/`'s table with a matching signature, anything
 internal to the runtime starts `tsi_` instead, and every member's `Rt` lowering
 must name a helper that exists and pass it the number of arguments it takes.
+
+## Adding to the API surface
+
+Three sizes of change, and the first is nearly all of them.
+
+**A member on a surface that exists**, which is also what turning a `Todo` into
+a built member is:
+
+1. The line in `src/api/<service>.rs`, carrying the signature and the lowering.
+2. If it calls a helper the runtime does not have, the helper in `runtime/` and
+   its line in `src/rt/<service>.rs`, which sits beside the api file on purpose.
+3. If its lowering is control flow rather than a call, the function in
+   `src/build/lower/<service>.rs`, named by the member:
+   `Custom(crate::build::lower::array::method)`.
+
+Nothing else, and in particular no dispatch: a member the table names is found
+by it. `just abi` then checks the helper exists and takes the number of
+arguments the member passes it.
+
+**A whole new surface** is three files carrying its name and one line
+registering each:
+
+- `src/api/<x>.rs`, plus `mod <x>;` and `<x>::MEMBERS` in `TABLES`, both in
+  `src/api/mod.rs`
+- `src/rt/<x>.rs`, plus `mod <x>;` and `<x>::MEMBERS` in `TABLES`, both in
+  `src/rt/mod.rs`
+- `src/build/lower/<x>.rs` for whatever is `Custom`, plus `pub mod <x>;` in
+  `src/build/lower/mod.rs`
+
+A surface a program can `import` is also a line in `MODULES`. A new
+`runtime/<x>.c` is a line in `RUNTIME_UNITS` in `src/main.rs`, whose length is
+written out beside it.
+
+**A new builtin type** is the one that still costs more than it should. A `Ty`
+variant is matched exhaustively in several places, and each match asks a
+different question. There is no one table to add it to:
+
+- `src/ty.rs`: the variant, an arm in `is_ptr`, an arm in `Display`
+- `src/api/mod.rs`: an arm in the `t!` macro so the table can spell the type,
+  and one in `surface_of` so a method call on a value of it finds its members
+- `src/rc.rs`: `runtime_counts`, and the `dup`/`drop` pair in `counting_ops`
+- `src/mir.rs`: `rc_managed`
+- `src/emit.rs`: `elem_ops_symbol`
+
+Miss one of those and the result is a leak or a double free rather than a
+compile error, which is what `just rc` and `just sanitize` are for.
+
+**Two things the table cannot spell yet**, so both halves are still written by
+hand and can still disagree:
+
+- **A constructor is not a member.** `new X(...)` is an arm in `tc_new`
+  (`src/infer/call.rs`) and in `new_expr` (`src/build/new.rs`). What the table
+  can say is that it knows the name and has not built it, which `has_surface`
+  is for.
+- **A static whose result depends on its arguments is not one either.** `ret`
+  is a function of the receiver and a static has none, so `Object.entries`,
+  `Promise.all` and `Array.from` are arms in `tc_call`. Prefer a signature the
+  table can spell; reach for an arm only when the answer genuinely depends on
+  what was passed.
