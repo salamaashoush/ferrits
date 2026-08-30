@@ -400,14 +400,18 @@ size of that subset is set by how much runtime you are willing to ship.
 ```
 src/ty.rs      Ty (the TypeScript type) and Repr (i64 or double)
 src/loader.rs  module resolution, parsing, one id space, dependency order
-src/infer.rs   type check, representation fixpoint, BCE, escape analysis
+src/infer/     type check, representation fixpoint, BCE, escape analysis;
+               one file per pass
 src/mir.rs     the mid-level representation
-src/build.rs   AST to MIR; the only place that knows about syntax
+src/build/     AST to MIR; the only place that knows about syntax. One file
+               per syntactic category, and lower/ for the members whose
+               lowering is control flow, one file per surface
 src/rc.rs      reference counting, placed by liveness
 src/verify.rs  invariants checked between passes
 src/emit.rs    MIR to LLVM IR; contains no type inference
 src/main.rs    driver
 src/api/       the API surface, one file per service; infer and build read it
+src/rt/        the runtime's C surface, one file per service, beside its api/
 runtime/       strings (ropes), arrays, bump allocator, printing,
                the loop and its poller, the threadpool, files, sockets, HTTP,
                and the Encoding Standard's decoder

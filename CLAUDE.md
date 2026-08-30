@@ -47,9 +47,11 @@ Four ways a member lowers:
   length, or pass a constant the source never wrote. Most members are this.
 - **`Intrinsic`** is an LLVM intrinsic over doubles, which folds for a constant
   argument and is one instruction otherwise. `Math` is all of these.
-- **`Custom`** keeps the signature here and the lowering where it is, for the
-  ones that are control flow: chain fusion, `push` growing a payload, `Map.set`
-  storing through an interior pointer with the counting either side.
+- **`Custom`** names the function that lowers it, in `src/build/lower/`, for
+  the ones that are control flow: `push` growing a payload, `Map.set` storing
+  through an interior pointer with the counting either side. The line reads
+  `Custom(lower::array::method)`, so a member with nothing behind it and a
+  lowering that outlived its member are both compile errors here.
 - **`Todo`** is declared and not built. A program reaching one is told which
   member is missing, by name.
 
@@ -60,10 +62,16 @@ it makes what is left countable, and it keeps the contract: the alternative to
 a divergence is stopping, never an approximation.
 
 So implementing something is changing one `Todo` to an `Rt`, an `Intrinsic` or
-a `Custom`, plus the runtime helper if it needs one and its line in `rt.rs`.
-Adding something node does not have is a new line. Neither touches `infer.rs`
-or `build.rs`.
+a `Custom`, plus the runtime helper if it needs one and its line in the
+matching `src/rt/` file. Adding something node does not have is a new line.
+Neither touches the dispatch: a member the table names is found by it.
 
-`abi-check` is what holds the other end: a runtime function whose name starts
-`ts_` must be in `rt.rs`'s table with a matching signature, and anything
-internal to the runtime starts `tsi_` instead.
+A whole new surface is three files that carry its name, `src/api/x.rs`,
+`src/rt/x.rs` and `src/build/lower/x.rs`, and a line registering each. A new
+`Ty` variant still costs more than that, in `ty.rs`, `rc.rs`, `mir.rs`,
+`emit.rs` and `surface_of`.
+
+`abi-check` is what holds the ends together: a runtime function whose name
+starts `ts_` must be in `src/rt/`'s table with a matching signature, anything
+internal to the runtime starts `tsi_` instead, and every member's `Rt` lowering
+must name a helper that exists and pass it the number of arguments it takes.
