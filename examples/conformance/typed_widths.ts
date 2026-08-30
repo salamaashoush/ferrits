@@ -159,3 +159,18 @@ compound[0] = 32767;
 compound[0] += 1;
 const answered = (compound[1] = 3.7);
 console.log("compnd", compound[0], compound[1], answered);
+
+// What `console.log` writes for one, which is the name and the length in front
+// of the brackets and is not what it writes for an ordinary array. Every width
+// spells its own name, so this is also where a `Prim` added to the table and
+// left out of `name` would show.
+//
+// Only the short forms are here. Node and bun disagree on the rest of the
+// layout: node aligns a `Uint8ClampedArray` into columns and bun does not,
+// node writes `-0` where bun writes `0`, and the two break lines differently
+// past a hundred elements. What this compiler answers is node's, which is what
+// the contract says, and this gate can only hold the part they agree on.
+console.log(new Uint8Array(3));
+console.log(i16);
+console.log(new Float32Array(2));
+console.log(new Uint8Array(0), new Int8Array(1));

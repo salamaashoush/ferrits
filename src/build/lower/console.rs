@@ -278,10 +278,21 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call(helper, vec![o], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(rv));
             }
-            Ty::Array(_) | Ty::MatchResult => {
+            Ty::Array(_) | Ty::MatchResult | Ty::TypedArray(_) => {
+                // A typed array walks as an array does, its payload being one
+                // and its elements a `number`. What it adds is the name and
+                // the length in front of the brackets, which is what node
+                // writes for one and does not write for an ordinary array.
+                let prim = match ty.inner() {
+                    Ty::TypedArray(p) => Some(*p),
+                    _ => None,
+                };
                 // node stops at `depth: 2` and writes the kind in brackets.
                 if depth > 2 {
-                    word(self, "[Array]");
+                    match prim {
+                        Some(p) => word(self, &format!("[{}]", p.name())),
+                        None => word(self, "[Array]"),
+                    }
                     return Ok(());
                 }
                 // A match result is an array of the groups and prints as one,
@@ -289,9 +300,13 @@ impl<'a> Builder<'a> {
                 let is_match = matches!(ty.inner(), Ty::MatchResult);
                 let elem: Box<Ty> = match ty.inner() {
                     Ty::Array(e) => e.clone(),
+                    Ty::TypedArray(_) => Box::new(Ty::Num),
                     _ => Box::new(Ty::Str.opt()),
                 };
-                let elem_repr = self.a.elem_repr(&elem);
+                let elem_repr = match prim {
+                    Some(p) => p.repr(),
+                    None => self.a.elem_repr(&elem),
+                };
                 let begin = self.rt_call(
                     "ts_ins_begin",
                     vec![Operand::Const(Const::Int(1))],
@@ -300,6 +315,9 @@ impl<'a> Builder<'a> {
                 );
                 self.emit(StmtKind::Eval(begin));
                 let len = self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int);
+                if let Some(p) = prim {
+                    self.ins_named_base(p.name(), len.clone())?;
+                }
                 // `maxArrayLength: 100`, and the count of what was left out.
                 let cap = Operand::Const(Const::Int(100));
                 let over = self.into_temp(
@@ -661,9 +679,18 @@ impl<'a> Builder<'a> {
 
     /// `Map(2)` and `Set(3)`, whose count is only known at run time.
     fn ins_sized_base(&mut self, recv: Operand, name: &str) -> R<()> {
-        let i = self.intern(name);
         let n = self.rt_call("ts_map_size", vec![recv], Ty::Num, Repr::F64);
         let no = self.materialise(n, Ty::Num, Repr::F64);
+        self.ins_named_base(name, no)
+    }
+
+    /// The `Name(count)` a container writes before its brackets, where the
+    /// count is already in hand. A map has to be asked for its size and an
+    /// array's length is a field, so the two differ only in where the number
+    /// comes from.
+    fn ins_named_base(&mut self, name: &str, len: Operand) -> R<()> {
+        let i = self.intern(name);
+        let no = self.coerce(len, Ty::Num, Repr::Int, Repr::F64);
         let rv = self.rt_call(
             "ts_ins_base",
             vec![Operand::Const(Const::Str(i)), no],

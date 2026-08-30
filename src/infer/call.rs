@@ -1497,14 +1497,12 @@ impl<'a> Infer<'a> {
                         for arg in &c.arguments {
                             if let Some(e) = arg.as_expression() {
                                 let t = self.tc_expr(e, None);
-                                // An array, an object and a tuple print
-                                // through the `util.inspect` walk `build.rs`
-                                // emits. What is left here is what has no
-                                // written form yet, and each says so by name.
-                                if matches!(
-                                    t.inner(),
-                                    Ty::TypedArray(_) | Ty::Class(_) | Ty::Void
-                                ) {
+                                // An array, an object, a tuple and a typed
+                                // array print through the `util.inspect` walk
+                                // `build.rs` emits. What is left here is what
+                                // has no written form yet, and each says so by
+                                // name.
+                                if matches!(t.inner(), Ty::Class(_) | Ty::Void) {
                                     self.err(e.span(), format!("console.log cannot print a `{t}`"));
                                 }
                             }
