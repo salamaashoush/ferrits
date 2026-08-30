@@ -57,6 +57,13 @@ it was handed rather than a document built at run time.
 
 ## Using it
 
+Builds and passes its own gate on macOS and on Linux. `mise install` gets the
+pinned node, bun and `just`; `bun install` gets the `tsc` and `@types/node`
+that the conformance gate type checks against; rustup reads
+`rust-toolchain.toml`. What is left is a clang new enough for `-std=c23`,
+LLVM's `opt`, and docker for `just linux`. `mise.toml` says what each one is
+for and what is skipped without it.
+
 ```
 cargo build --release
 alias tsllvm=./target/release/tsllvm

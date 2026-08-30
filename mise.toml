@@ -1,5 +1,10 @@
-# The engines the gate compares against, pinned.
+# The toolchain the gate needs, pinned where a version changes its answer.
 #
+# `mise install` gets all of it. What mise does not carry is named at the
+# bottom, because a missing one of those is a gate that skips rather than a
+# gate that fails.
+
+[tools]
 # `conformance.sh` calls a program identical when it matches node, so which
 # node decides what "identical" means, and the answer moved between releases:
 # 26 names the path in a failed `read` and 22 does not. A machine's own default
@@ -11,5 +16,33 @@
 # than transforming them and `--experimental-transform-types`, which generated
 # the code an enum needs, was removed. `conformance.sh` says so per file rather
 # than dropping node from the comparison quietly, which is what it used to do.
-[tools]
 node = "26.8.1"
+
+# The second engine, and pinned for the same reason as the first. bun is
+# JavaScriptCore, which writes its own messages for a shared failure:
+# `atob` reports one message where node reports two, and `URI malformed` is
+# `URI error` there. Files declare that with `bun-diverges`, and
+# `conformance.sh` fails a declaration that has stopped being true, so a bun
+# upgrade that fixed one would break the gate rather than pass it quietly.
+bun = "1.4.0"
+
+# The task runner the whole gate is spelled in. Nothing here reads a version
+# from it, so it tracks the newest.
+just = "latest"
+
+# What mise does not install, and what happens without each:
+#
+#   clang and LLVM's `opt`  the runtime is C compiled with `-Werror` and the
+#                           IR goes through the verifier at -O0, -O2 and -O3.
+#                           `TSLLVM_CLANG` names a clang somewhere else, and
+#                           `test.sh` says so rather than passing quietly when
+#                           there is no `opt` to verify with.
+#   docker                  `just linux` builds the runtime in a container.
+#                           Without one the Linux half of the gate is skipped.
+#   tsc and @types/node     `bun install`, which the gate also needs. Without
+#                           the types tsc stops at TS2688, reports nothing
+#                           about the file, and that counts as a pass.
+#
+# A rust toolchain is pinned in `rust-toolchain.toml` instead, because rustup
+# reads that one and every `cargo` on this project then agrees without mise
+# being on the path at all.

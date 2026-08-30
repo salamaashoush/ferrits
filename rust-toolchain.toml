@@ -1,0 +1,15 @@
+# rustup reads this, so every `cargo` run against this directory agrees about
+# which toolchain it is, whether or not mise is on the path.
+#
+# `clippy` is a component rather than an assumption because `Cargo.toml` denies
+# every clippy lint and forbids `unsafe_code`, so `just clippy` is a gate and
+# not a suggestion. A toolchain without the component fails it by not having it.
+#
+# The channel is deliberately not an exact version. A new stable adds lints,
+# and with `clippy::all` denied that turns an upgrade into a build failure;
+# pinning a number would trade that for a toolchain nobody else on the machine
+# shares. Pin the number here the first time a stable actually breaks the gate,
+# and say which lint did it.
+[toolchain]
+channel = "stable"
+components = ["clippy"]
