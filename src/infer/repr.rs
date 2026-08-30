@@ -593,8 +593,60 @@ impl<'a> Infer<'a> {
     /// Representation of an expression under the current assumptions.
     fn rp_expr(&mut self, e: &'a Expression<'a>) -> Repr {
         let id = e.node_id();
-        let r = self.rp_expr_inner(e);
+        let mut r = self.rp_expr_inner(e);
+        if r == Repr::Int && self.from_tagged(e) {
+            r = Repr::F64;
+        }
         self.set_repr(id, r)
+    }
+
+    /// Whether this expression reads a `number` out of a tagged value.
+    ///
+    /// A narrowing moves nothing: the cell holds all sixty-four bits and the
+    /// tag says which member is in it, not how wide it is. So a `number` that
+    /// came out of one is a double, and holding it as an integer truncates,
+    /// which is a wrong answer rather than a slow one. Everything a sum is
+    /// filled from is outside this pass's reach — `JSON.parse` is the first
+    /// and a configuration file the next — so there is nothing here to demote
+    /// from instead.
+    fn from_tagged(&self, e: &'a Expression<'a>) -> bool {
+        let tagged =
+            |t: Option<&Ty>| matches!(t.map(Ty::inner), Some(Ty::Sum(_) | Ty::Unknown));
+        match e {
+            Expression::Identifier(id) => {
+                self.sym_of(id).is_some_and(|s| tagged(self.var_ty_of(s)))
+            }
+            Expression::ComputedMemberExpression(m) => {
+                match self.a.ty.get(&m.object.node_id()).map(Ty::inner) {
+                    Some(Ty::Array(el) | Ty::Dict(el)) => tagged(Some(el)),
+                    Some(Ty::Map(_, v)) => tagged(Some(v)),
+                    _ => false,
+                }
+            }
+            Expression::StaticMemberExpression(m) => {
+                let prop = m.property.name.as_str();
+                match self.a.ty.get(&m.object.node_id()).map(|t| t.inner().clone()) {
+                    Some(Ty::Shape(i)) => self
+                        .a
+                        .shapes
+                        .get(i as usize)
+                        .and_then(|sh| sh.fields.iter().find(|f| f.name == prop))
+                        .is_some_and(|f| tagged(Some(&f.ty))),
+                    Some(Ty::Class(c)) => self
+                        .a
+                        .classes
+                        .get(&c)
+                        .and_then(|ci| ci.field(prop))
+                        .is_some_and(|(_, f)| tagged(Some(&f.ty))),
+                    _ => false,
+                }
+            }
+            Expression::ParenthesizedExpression(p) => self.from_tagged(&p.expression),
+            Expression::TSNonNullExpression(p) => self.from_tagged(&p.expression),
+            Expression::TSAsExpression(a) => self.from_tagged(&a.expression),
+            Expression::TSSatisfiesExpression(a) => self.from_tagged(&a.expression),
+            _ => false,
+        }
     }
 
     fn rp_expr_inner(&mut self, e: &'a Expression<'a>) -> Repr {

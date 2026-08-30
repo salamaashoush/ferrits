@@ -140,7 +140,10 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Switch { scrutinee: tag, arms, default });
             for (b, m) in plan {
                 self.start(b);
-                let mr = self.a.elem_repr(&m);
+                // The same as the one inside a container: the cell holds all
+                // sixty-four bits whatever representation a `number` has
+                // elsewhere in the program.
+                let mr = Repr::F64;
                 let inner = self.into_temp(
                     self.sum_get(&of, &m, o.clone()),
                     m.clone(),
@@ -561,7 +564,11 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Switch { scrutinee: tag, arms, default });
                 for (b, m) in plan {
                     self.start(b);
-                    let mr = self.a.elem_repr(&m);
+                    // A member comes out of the cell in the form it went in,
+                    // and a `number` goes in as a double. Asking the element
+                    // representation instead read a cell of sixty-four bits as
+                    // an integer, so `0.1` printed as `0`.
+                    let mr = Repr::F64;
                     let inner = self.into_temp(
                         self.sum_get(&of, &m, o.clone()),
                         m.clone(),
@@ -819,7 +826,7 @@ impl<'a> Builder<'a> {
         let given = c.arguments.len();
         let supplied = self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
         let what = ("console", prop);
-        let args = self.table_args(spec, &supplied, given, None, None, c.span, what)?;
+        let args = self.table_args(spec, &supplied, given, None, None, c.span, what, &sig.ret)?;
         let rv = self.rt_call(rt.name, args, Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
         Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
