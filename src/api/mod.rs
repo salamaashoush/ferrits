@@ -374,6 +374,14 @@ macro_rules! t {
     // `ty::unknown_members` names, narrowed by `typeof`, `Array.isArray` or a
     // comparison with `null`. `JSON.parse` is what answers one.
     ($r:expr, Unknown) => { Ty::Unknown };
+    // An options bag read at the call rather than lowered as a value.
+    //
+    // It is `unknown` because the checker has no type for "an object literal
+    // whose keys this member names", shapes being interned per program and so
+    // unspellable in a `'static` table. What checks the keys is the lowering,
+    // which has the literal in front of it and refuses a name it does not
+    // know; what this arm buys is that the declaration says so.
+    ($r:expr, Opts) => { Ty::Unknown };
     // The receiver itself, for a method that answers the thing it was called
     // on: `fill`, `set`, `sort`, `reverse`.
     ($r:expr, Self) => { $r.clone() };
@@ -799,8 +807,7 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
 /// this exists for: fourteen numbers that would otherwise be fourteen
 /// hand-written arms in two files.
 pub fn property_on(recv: &Ty, name: &str) -> Option<&'static Member> {
-    let s = surface_of(recv)?;
-    index().get(&(s, name, Half::Property)).copied()
+    on_surface(recv, name, Half::Property)
 }
 
 /// The write half of a property, where the surface has one.
@@ -808,8 +815,7 @@ pub fn property_on(recv: &Ty, name: &str) -> Option<&'static Member> {
 /// A getter and a setter share a name, so this cannot go through `find`: that
 /// answers whichever of the two the table happens to list first.
 pub fn setter_on(recv: &Ty, name: &str) -> Option<&'static Member> {
-    let s = surface_of(recv)?;
-    index().get(&(s, name, Half::Setter)).copied()
+    on_surface(recv, name, Half::Setter)
 }
 
 /// Whether the table names this surface at all.
@@ -845,9 +851,34 @@ pub fn property(module: &str, name: &str) -> Option<Ty> {
 }
 
 /// The member a method call names, where the table has it.
-pub fn method(recv: &Ty, name: &str) -> Option<&'static Member> {
+/// The surface a receiver has of its own, ahead of the one it shares.
+///
+/// `Uint8Array.prototype` inherits from `%TypedArray%.prototype` in the
+/// specification, and the ES2026 base64 and hex pairs are why that structure
+/// has to survive here: they are `Uint8Array`'s and not every width's, so
+/// declaring them on the shared surface would accept
+/// `new Float64Array(2).toHex()`, which `tsc` rejects. A program this compiler
+/// accepts that `tsc` rejects is a bug in the same way the reverse is.
+fn own_surface_of(t: &Ty) -> Option<&'static str> {
+    match t.inner() {
+        Ty::TypedArray(crate::ty::Prim::U8) => Some("Uint8Array.prototype"),
+        _ => None,
+    }
+}
+
+/// The member a lookup finds, its own surface before the one it inherits.
+fn on_surface(recv: &Ty, name: &str, half: Half) -> Option<&'static Member> {
+    if let Some(s) = own_surface_of(recv) {
+        if let Some(m) = index().get(&(s, name, half)) {
+            return Some(m);
+        }
+    }
     let s = surface_of(recv)?;
-    index().get(&(s, name, Half::Callable)).copied()
+    index().get(&(s, name, half)).copied()
+}
+
+pub fn method(recv: &Ty, name: &str) -> Option<&'static Member> {
+    on_surface(recv, name, Half::Callable)
 }
 
 pub fn find(module: &str, name: &str) -> Option<&'static Member> {

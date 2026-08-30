@@ -7,6 +7,24 @@
 use super::*;
 
 members! {
+    // `Uint8Array`'s own, ahead of what it shares. The ES2026 base64 and hex
+    // pairs are a byte array's and not every width's: `%TypedArray%.prototype`
+    // has none of them, and declaring them there would accept
+    // `new Float64Array(2).toHex()`, which `tsc` rejects.
+    "Uint8Array" {
+        fn fromHex(Str) -> Bytes = Lower::Rt("ts_bytes_from_hex", &[At(0)]);
+        opt1 fromBase64(Str, Opts) -> Bytes =
+            Lower::Custom(crate::build::lower::bytes::from_base64);
+    }
+
+    "Uint8Array.prototype" {
+        fn toHex() -> Str = Lower::Rt("ts_bytes_to_hex", &[Recv]);
+        // The two options are independent: `base64url` still pads unless
+        // `omitPadding` says otherwise. Both select behaviour rather than
+        // being carried into it, so both are read at the call.
+        opt0 toBase64(Opts) -> Str = Lower::Custom(crate::build::lower::bytes::method);
+    }
+
     "TypedArray.prototype" {
         // `fill(v)` is `fill(v, 0, this.length)`, which is what the two length
         // forms are for. The store truncates, so 300 fills with 44.

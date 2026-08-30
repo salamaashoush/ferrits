@@ -135,3 +135,21 @@ for (let i = 0; i < N; i++) {
   methods = (methods + (t.find((v) => v > 0) ?? 0)) % 251;
 }
 console.log(methods);
+
+// The base64 and hex pairs, which allocate on both sides: the two that write
+// build a string and the two that read build an array, and the decodes
+// allocate before they know how much they will keep, so what is handed back is
+// shorter than what was reserved.
+let coded = 0;
+for (let i = 0; i < N; i++) {
+  const t = new Uint8Array(6).fill(i);
+  const hex = t.toHex();
+  const b64 = t.toBase64();
+  coded = (coded + hex.length + b64.length) % 251;
+  coded = (coded + Uint8Array.fromHex(hex).length) % 251;
+  coded = (coded + Uint8Array.fromBase64(b64).length) % 251;
+  // Answered and dropped on the spot rather than bound.
+  t.toBase64({ omitPadding: true });
+  Uint8Array.fromHex(hex);
+}
+console.log(coded);

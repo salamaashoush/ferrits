@@ -421,3 +421,182 @@ TsArray *ts_bytes_with(TsArray *a, double index, double value, int64_t width) {
 void ts_bytes_truncate(TsArray *a, int64_t len) {
   if (len >= 0 && len <= a->len) a->len = len;
 }
+
+// ------------------------------------------------------- base64 and hex
+//
+// The ES2026 pairs, which are bytes to text and back and so are not the pair
+// `btoa` and `atob` are: those take a string whose code units are octets, and
+// `runtime/encoding.c` has them under the Infra standard's forgiving-base64.
+// What is shared is the idea and not the code, because neither the input, the
+// output, the alphabet nor the error is the same one.
+
+static const char HEX[] = "0123456789abcdef";
+
+TsString *ts_bytes_to_hex(TsArray *a) {
+  if (a->len > INT64_MAX / 2) trap("hex string is too long");
+  int64_t n = a->len * 2;
+  char *out = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
+  for (int64_t i = 0; i < a->len; i++) {
+    unsigned char c = (unsigned char)a->data[i];
+    out[i * 2] = HEX[c >> 4];
+    out[i * 2 + 1] = HEX[c & 15];
+  }
+  out[n] = 0;
+  return tsi_str_known(out, n, n);
+}
+
+static int hex_val(unsigned char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+TsArray *ts_bytes_from_hex(TsString *s) {
+  const char *d = ts_str_flatten(s);
+  // No whitespace is skipped here, which is where hex differs from base64: an
+  // odd length or any character outside the alphabet is a `SyntaxError`.
+  if (s->len % 2 != 0) tsi_throw_named("SyntaxError", "String should have an even number of characters");
+  TsArray *out = ts_array_new(1, s->len / 2, NULL);
+  for (int64_t i = 0; i < s->len; i += 2) {
+    int hi = hex_val((unsigned char)d[i]);
+    int lo = hex_val((unsigned char)d[i + 1]);
+    if (hi < 0 || lo < 0) {
+      ts_array_drop(out);
+      tsi_throw_named("SyntaxError", "String contains an invalid character");
+    }
+    out->data[i / 2] = (char)(hi << 4 | lo);
+  }
+  return out;
+}
+
+static const char B64_STD[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static const char B64_URL[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+TsString *ts_bytes_to_base64(TsArray *a, int32_t url, int32_t omit_padding) {
+  const char *tbl = url ? B64_URL : B64_STD;
+  if (a->len > (INT64_MAX - 4) / 4 * 3) trap("encoded string is too long");
+  int64_t whole = a->len / 3, rest = a->len % 3;
+  // The padded length, and then what the last group gives back when the
+  // padding is left off. `base64url` still pads unless it is asked not to,
+  // which is the pair of options behaving independently.
+  int64_t n = whole * 4 + (rest ? 4 : 0);
+  if (omit_padding && rest) n -= 3 - rest;
+  char *out = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
+  char *o = out;
+  int64_t i = 0;
+  while (i < a->len) {
+    uint32_t v = 0;
+    int have = 0;
+    for (; have < 3 && i < a->len; have++, i++) {
+      v |= (uint32_t)(unsigned char)a->data[i] << (16 - 8 * have);
+    }
+    *o++ = tbl[v >> 18 & 63];
+    *o++ = tbl[v >> 12 & 63];
+    if (have > 1) {
+      *o++ = tbl[v >> 6 & 63];
+    } else if (!omit_padding) {
+      *o++ = '=';
+    }
+    if (have > 2) {
+      *o++ = tbl[v & 63];
+    } else if (!omit_padding) {
+      *o++ = '=';
+    }
+  }
+  *o = 0;
+  return tsi_str_known(out, n, n);
+}
+
+static int b64_index(unsigned char c, int url) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == (url ? '-' : '+')) return 62;
+  if (c == (url ? '_' : '/')) return 63;
+  return -1;
+}
+
+// ASCII whitespace, which this skips and `fromHex` does not.
+static int b64_ws(unsigned char c) {
+  return c == 0x09 || c == 0x0A || c == 0x0C || c == 0x0D || c == 0x20;
+}
+
+// `chunk` is `lastChunkHandling`: 0 loose, 1 strict, 2 stop-before-partial.
+TsArray *ts_bytes_from_base64(TsString *s, int32_t url, int32_t chunk) {
+  const char *d = ts_str_flatten(s);
+  int64_t n = s->len;
+  TsArray *out = ts_array_new(1, n / 4 * 3 + 3, NULL);
+  int64_t written = 0;
+  uint32_t acc = 0;
+  int have = 0;
+  int64_t i = 0;
+  int padded = 0;
+  for (; i < n; i++) {
+    unsigned char c = (unsigned char)d[i];
+    if (b64_ws(c)) continue;
+    if (c == '=') {
+      padded = 1;
+      break;
+    }
+    int v = b64_index(c, url);
+    if (v < 0) {
+      ts_array_drop(out);
+      tsi_throw_named("SyntaxError", "Invalid character");
+    }
+    acc = acc << 6 | (uint32_t)v;
+    if (++have == 4) {
+      out->data[written++] = (char)(acc >> 16 & 0xFF);
+      out->data[written++] = (char)(acc >> 8 & 0xFF);
+      out->data[written++] = (char)(acc & 0xFF);
+      acc = 0;
+      have = 0;
+    }
+  }
+  if (padded) {
+    // The padding has to complete the group it is in and nothing but
+    // whitespace may follow it, which is what separates `AQID+g==` from
+    // `AQID=`.
+    int want = have == 2 ? 2 : have == 3 ? 1 : -1;
+    int seen = 0;
+    for (; i < n; i++) {
+      unsigned char c = (unsigned char)d[i];
+      if (b64_ws(c)) continue;
+      if (c != '=') want = -1;
+      seen++;
+    }
+    if (want < 0 || seen != want) {
+      ts_array_drop(out);
+      tsi_throw_named("SyntaxError", "Invalid character");
+    }
+  }
+  if (have == 1) {
+    ts_array_drop(out);
+    tsi_throw_named("SyntaxError", "Invalid character");
+  }
+  if (have > 1) {
+    // A group of two characters carries one byte and a group of three carries
+    // two, and the bits past those are required to be zero under `strict`.
+    int bits = have * 6 - (have == 2 ? 4 : 2);
+    uint32_t value = acc >> (have == 2 ? 4 : 2);
+    if (chunk == 1 && !padded) {
+      ts_array_drop(out);
+      tsi_throw_named("SyntaxError", "Missing padding");
+    }
+    if (chunk == 1 && (acc & (uint32_t)((1u << (have == 2 ? 4 : 2)) - 1)) != 0) {
+      ts_array_drop(out);
+      tsi_throw_named("SyntaxError", "Extra bits");
+    }
+    if (chunk != 2 || padded) {
+      for (int k = bits / 8 - 1; k >= 0; k--)
+        out->data[written++] = (char)(value >> (8 * k) & 0xFF);
+    }
+  } else if (chunk == 1 && padded) {
+    ts_array_drop(out);
+    tsi_throw_named("SyntaxError", "Invalid character");
+  }
+  ts_bytes_truncate(out, written);
+  return out;
+}

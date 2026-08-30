@@ -35,6 +35,37 @@ impl<'a> Builder<'a> {
         ) {
             return self.array_method(prop, recv, &Ty::Num, c, ty, repr, span);
         }
+        // `toBase64`, whose two options select behaviour rather than being
+        // carried into it: the alphabet names one of two tables and the
+        // padding is a branch, so both are constants at the call rather than
+        // arguments the runtime has to switch on.
+        if prop == "toBase64" {
+            let opts = c.arguments.first().and_then(|a| a.as_expression());
+            let alphabet = self.literal_str(opts, "alphabet", span)?;
+            let url = match alphabet.as_deref() {
+                None | Some("base64") => 0,
+                Some("base64url") => 1,
+                Some(other) => {
+                    return err(
+                        self.file,
+                        span,
+                        format!("`{other}` is not an alphabet; it is `base64` or `base64url`"),
+                    )
+                }
+            };
+            let omit = self.literal_flag(opts, "omitPadding", span)?;
+            let rv = self.rt_call(
+                "ts_bytes_to_base64",
+                vec![
+                    recv,
+                    Operand::Const(Const::Int(url)),
+                    Operand::Const(Const::Bool(omit)),
+                ],
+                ty.clone(),
+                repr,
+            );
+            return Ok((rv, ty, repr));
+        }
         if !matches!(prop, "at" | "sort" | "toSorted") {
             return err(self.file, span, format!("a typed array has no method `{prop}`"));
         }
@@ -138,6 +169,57 @@ impl<'a> Builder<'a> {
         self.start(join);
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
     }
+}
+
+/// `Uint8Array.fromBase64`, which is a static and so has no receiver.
+///
+/// `lastChunkHandling` is the third of the specification's names for what to
+/// do with a group that is not four characters long, and it decides which
+/// refusals the decode makes rather than anything it produces, so it is a
+/// constant here like the alphabet beside it.
+pub fn from_base64<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(text) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`Uint8Array.fromBase64` needs a string");
+    };
+    let (rv, t, r) = b.expr_as(text, &Ty::Str, Repr::F64)?;
+    let text = b.materialise(rv, t, r);
+    let opts = cx.call.arguments.get(1).and_then(|a| a.as_expression());
+    let url = match b.literal_str(opts, "alphabet", cx.span)?.as_deref() {
+        None | Some("base64") => 0,
+        Some("base64url") => 1,
+        Some(other) => {
+            return err(
+                b.file,
+                cx.span,
+                format!("`{other}` is not an alphabet; it is `base64` or `base64url`"),
+            )
+        }
+    };
+    let chunk = match b.literal_str(opts, "lastChunkHandling", cx.span)?.as_deref() {
+        None | Some("loose") => 0,
+        Some("strict") => 1,
+        Some("stop-before-partial") => 2,
+        Some(other) => {
+            return err(
+                b.file,
+                cx.span,
+                format!(
+                    "`{other}` is not a last-chunk handling; it is `loose`, `strict` or `stop-before-partial`"
+                ),
+            )
+        }
+    };
+    let rv = b.rt_call(
+        "ts_bytes_from_base64",
+        vec![
+            text,
+            Operand::Const(Const::Int(url)),
+            Operand::Const(Const::Int(chunk)),
+        ],
+        cx.ty.clone(),
+        cx.repr,
+    );
+    Ok((rv, cx.ty, cx.repr))
 }
 
 pub fn method<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {

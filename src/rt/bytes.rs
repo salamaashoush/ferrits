@@ -26,6 +26,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     // of the same length, so an index outside it has no answer and throws.
     rt("ts_bytes_with", "ptr", &["ptr", "double", "double", "i64"], Flag::NONE),
     rt("ts_bytes_truncate", "void", &["ptr", "i64"], Flag::NOUNWIND),
+    // The ES2026 pairs. Text that is not the alphabet is a `SyntaxError`, so
+    // the two that read throw and the two that write do not.
+    rt("ts_bytes_to_hex", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_bytes_from_hex", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_bytes_to_base64", "ptr", &["ptr", "i32", "i32"], Flag::NOUNWIND),
+    rt("ts_bytes_from_base64", "ptr", &["ptr", "i32", "i32"], Flag::NONE),
     // `ToInt64`, which the hardware conversion is not: a double outside an
     // `i64`'s range is poison under `fptosi` and defined in JavaScript, so
     // every store of one that is not already an integer comes through here.

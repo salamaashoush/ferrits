@@ -1193,6 +1193,44 @@ impl<'a> Builder<'a> {
         Ok(None)
     }
 
+    /// A string option, out of an object written out at the call.
+    ///
+    /// The literal is required for the same reason `literal_flag` requires
+    /// one: the value selects behaviour rather than being carried into it, so
+    /// an alphabet computed at run time would be a second implementation of
+    /// every codec it names rather than an argument to one.
+    pub(in crate::build) fn literal_str(
+        &mut self,
+        arg: Option<&'a Expression<'a>>,
+        key: &str,
+        span: Span,
+    ) -> R<Option<String>> {
+        let Some(e) = arg else { return Ok(None) };
+        let Expression::ObjectExpression(o) = e else {
+            return err(
+                self.file,
+                span,
+                format!("the options have to be written out at the call here, as `{{ {key}: \"...\" }}`"),
+            );
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+            let Some(name) = p.key.static_name() else { continue };
+            if name != key {
+                continue;
+            }
+            return match &p.value {
+                Expression::StringLiteral(s) => Ok(Some(s.value.to_string())),
+                _ => err(
+                    self.file,
+                    span,
+                    format!("`{key}` has to be written out as a string here"),
+                ),
+            };
+        }
+        Ok(None)
+    }
+
     pub(in crate::build) fn literal_flag(
         &mut self,
         arg: Option<&'a Expression<'a>>,
