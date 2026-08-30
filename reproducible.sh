@@ -7,25 +7,54 @@
 # refactor cannot be checked against the compiler it replaced, and a change
 # meant to be free cannot be shown to be free. Both are worth a gate.
 set -uo pipefail
-bin=./target/release/tsllvm
-runs=${RUNS:-3}
-work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
-bad=0 n=0
+
+BIN=${BIN:-./target/release/tsllvm}
+RUNS=${RUNS:-3}
+# Every compilation is independent of every other, the same way `test.sh`'s
+# are, so they run at once and the lines are printed in name order at the end.
+JOBS=${JOBS:-$(nproc 2>/dev/null || echo 4)}
+
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/res"
+seq_n=0
+
+throttle() { while [ "$(jobs -r | wc -l)" -ge "$JOBS" ]; do wait -n; done; }
+
+once() { # <file> <mode>
+  { "$BIN" emit $2 "$1" 2>&1; "$BIN" build --emit-mir $2 "$1" 2>&1; } | sha256sum
+}
+
+check_body() { # <slot> <file> <mode>
+  local res="$tmp/res/$1" f=$2 mode=$3 first="" h i
+  for ((i = 0; i < RUNS; i++)); do
+    h=$(once "$f" "$mode")
+    if [ -z "$first" ]; then
+      first=$h
+    elif [ "$h" != "$first" ]; then
+      echo "VARIES  $f ${mode:-default} (run $((i+1)) of $RUNS)" > "$res"
+      return
+    fi
+  done
+  echo "ok      $f ${mode:-default}" > "$res"
+}
+
 for f in examples/*.ts examples/conformance/*.ts examples/async/*.ts \
          examples/extensions/*.ts examples/modules/*/main.ts \
          examples/timing/*.ts examples/divergent/*.ts; do
   [ -f "$f" ] || continue
   for mode in "" "--strict-f64" "--fast-math" "--unchecked-index"; do
-    first=""
-    for _ in $(seq "$runs"); do
-      h=$( { "$bin" emit $mode "$f" 2>&1; "$bin" build --emit-mir $mode "$f" 2>&1; } | sha256sum)
-      if [ -z "$first" ]; then first=$h
-      elif [ "$h" != "$first" ]; then
-        echo "VARIES  $f ${mode:-default}"; bad=1; break
-      fi
-    done
-    n=$((n+1))
+    seq_n=$((seq_n + 1))
+    throttle
+    check_body "$(printf '%04d' $seq_n)" "$f" "$mode" &
   done
 done
-[ $bad -eq 0 ] && echo "$n compilations reproducible over $runs runs each"
+wait
+
+bad=0
+for r in "$tmp/res"/*; do
+  case $(cat "$r") in
+    VARIES*) cat "$r"; bad=1 ;;
+  esac
+done
+[ $bad -eq 0 ] && echo "$seq_n compilations reproducible over $RUNS runs each"
 exit $bad
