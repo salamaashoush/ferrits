@@ -48,6 +48,12 @@ typedef struct {
   // `[^a-zA-Z0-9_]` are four ranges each and are tested once per character of
   // every attempt, which is the interpreter's innermost loop.
   uint64_t map[2];
+  // The ASCII characters this set does *not* admit, when there are few enough
+  // to look for. A count over `.` or `[^x]` runs until one of these, and
+  // finding it beats walking to it: `memchr` reads thirty-two bytes an
+  // instruction where the bitmap reads one.
+  uint8_t stop[2];
+  uint8_t nstop;
 } Set;
 
 typedef struct Node Node;
@@ -164,6 +170,16 @@ static void set_done(Set *s) {
     }
     if (s->negated ? !hit : hit) s->map[c >> 6] |= (uint64_t)1 << (c & 63);
   }
+  // At most two, because past that the searches cost more than the walk.
+  s->nstop = 0;
+  uint32_t missing = 0;
+  for (uint32_t c = 0; c < 128; c++) {
+    if (!((s->map[c >> 6] >> (c & 63)) & 1)) {
+      missing++;
+      if (missing <= 2) s->stop[missing - 1] = (uint8_t)c;
+    }
+  }
+  if (missing >= 1 && missing <= 2) s->nstop = (uint8_t)missing;
   s->ascii = 1;
   if (s->negated) {
     s->ascii = 0;
@@ -640,17 +656,44 @@ static int run_rest(const M *m, const Cont *c, int64_t at, int64_t *caps, int64_
 
 // The positions a count could give back to, walked without remembering them
 // where every character it took was one byte.
+// The node a continuation has to match next, stepping out of sequences it has
+// already finished.
+static const Node *cont_first(const Cont *c) {
+  while (c && c->k >= c->n) c = c->up;
+  return c ? &c->nodes[c->k] : NULL;
+}
+
+// The one byte whatever follows a count has to begin with, or -1.
+//
+// A count gives back one position at a time and the whole matcher runs at each,
+// but if what follows begins on a literal then almost none of those positions
+// can start it: `quick.*fox` walks back over a sixty character line and only
+// the places holding an `f` are worth entering. Testing the byte first turns
+// the other fifty-nine into a compare each.
+static int cont_lit_byte(const Cont *c) {
+  const Node *n = cont_first(c);
+  if (!n || n->kind != RE_CLASS || n->set.negated || n->set.n != 1) return -1;
+  if (n->set.ranges[0].lo != n->set.ranges[0].hi || n->set.ranges[0].lo >= 128) return -1;
+  return (int)n->set.ranges[0].lo;
+}
+
 static int repeat_walk(const M *m, const Node *node, const Cont *next, int64_t at, uint32_t took,
                        const int64_t *ends, int64_t *caps, int64_t *end) {
   int64_t lo = node->min, hi = took;
+  // Skipping a position this rejects changes no answer: the node after the
+  // count is a class admitting exactly this byte, so the matcher would have
+  // failed there on its first test.
+  int lit = cont_lit_byte(next);
   if (node->greedy) {
     for (int64_t t = hi; t >= lo; t--) {
       int64_t p = ends ? ends[t] : at + t;
+      if (lit >= 0 && (p >= m->len || m->d[p] != (unsigned char)lit)) continue;
       if (run_rest(m, next, p, caps, end)) return 1;
     }
   } else {
     for (int64_t t = lo; t <= hi; t++) {
       int64_t p = ends ? ends[t] : at + t;
+      if (lit >= 0 && (p >= m->len || m->d[p] != (unsigned char)lit)) continue;
       if (run_rest(m, next, p, caps, end)) return 1;
     }
   }
@@ -694,6 +737,25 @@ static int run(const M *m, const Cont *c, int64_t at, int64_t *caps, int64_t *en
       // Where the class is all ASCII every repetition was one byte, so the walk
       // back is arithmetic and nothing is remembered. That is the case a hot
       // loop is in, and the one that must not allocate.
+      // Where the set admits all but one or two ASCII characters, the run ends
+      // at the first of those and `memchr` finds it. Each search is bounded by
+      // what the last one found, so looking for a character the subject does
+      // not hold cannot scan past the end of the run.
+      if (m->ascii && node->set.nstop) {
+        int64_t limit = m->len;
+        if (node->max != UINT32_MAX) {
+          int64_t cap = at + (int64_t)node->max;
+          if (cap < limit) limit = cap;
+        }
+        int64_t stop = limit;
+        for (uint8_t k = 0; k < node->set.nstop && stop > at; k++) {
+          const void *h = memchr(m->d + at, node->set.stop[k], (size_t)(stop - at));
+          if (h) stop = (const unsigned char *)h - m->d;
+        }
+        uint32_t took = (uint32_t)(stop - at);
+        if (took < node->min) return 0;
+        return repeat_walk(m, node, &next, at, took, NULL, caps, end);
+      }
       if (m->ascii || node->set.ascii) {
         int64_t p = at;
         uint32_t took = 0;
