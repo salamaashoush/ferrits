@@ -25,111 +25,106 @@ It also finishes: nine test files and a `mitata` benchmark already exist, so
 
 ## Where this stands, measured rather than guessed
 
-`tsllvm check src/index.ts` reports **20 errors**. They are not twenty problems:
+`clap-ts` is 7,945 lines across nineteen modules now, not the 3,967 across seven
+this file was written against. The error surface was never twenty either: the
+checker stopped at `types.ts` and everything downstream inherited its twenty.
+
+`types.ts` compiles clean. So does everything it exports, which is what was
+blocking every other module. What is left is **70 distinct errors** across the
+library, and six modules are one error away:
 
 ```
-14   a union with no single representation
- 3   `any`/`unknown` have no static layout
- 1   unknown type `T`
- 1   unknown type `Partial`
- 1   this type is outside the supported subset
+0   types.ts
+1   config.ts, install.ts   os.homedir
+1   output.ts               Int32Array
+1   plugins.ts              node:module
+1   prompt.ts               node:readline/promises
+1   spec.ts                 a type outside the subset
+6   progress.ts
+8   parser.ts
+9   man.ts
+13  markdown.ts
+14  argfile.ts
+17  log.ts
+18  completions.ts
+20+ help.ts, runner.ts, testing.ts, validation.ts, index.ts
 ```
 
-The node surface it needs is **already built** and is not part of this task:
-`process.exit` (11 uses), `process.stdout` and `process.stderr` (9),
-`process.argv` (4), `process.env` (2), `console.log` (1). It imports no
-`node:` module at all. `class`, `async`/`await`, `Map` and `Set` are built too.
+The 70, by what they are:
 
-## The work, in the order that unblocks the most
-
-### 1. Unions that are not already special
-
-Fourteen of the twenty errors, and the reason is one type:
-
-```ts
-readonly default?: string | number | boolean | readonly string[];
+```
+25  expected X, found Y     mostly a literal against an interface with
+                            optional members, where the hint does not reach
+                            through `.map`
+ 5  not all code paths return a value
+ 4  unknown type            Int32Array, and three utility types
+ 3  cannot take a           Array.from over a Set and an array-like
+ 3  outside the subset
+ 3  cannot reinterpret      `as` through a type this compiler cannot relate
+ 2  not a node module       node:module, node:readline/promises
+ 2  os.homedir
 ```
 
-`NEXT-ES2026.md` stage 3 has the design and it still holds. Two cases, and only
-the second costs anything: members that are all pointer-shaped with distinct
-`kind` tags need no discriminant, because the object header already carries
-one. Everything else is `{ i8 tag, [N x i8] payload }` with N the widest member.
-`Ty` gains `Union(Vec<Ty>)`, and narrowing through `typeof`, `instanceof` and a
-literal discriminant is what makes it usable.
+Two things about that list are worth saying. Nothing in it is a union, a
+record, a generic, a mapped type, a conditional type, an `unknown`, a weak
+table or a regular expression: those are built. And nothing in it is a
+divergence. Every one is a refusal naming what it refused, which is the
+contract.
 
-`void | Promise<void>` is three of the fourteen and is the easy case: it is the
-return type of the three lifecycle hooks, and a `void` is the absence of a
-value rather than one of two shapes.
+## What was built, and what it is measured at
 
-### 2. Generics, by monomorphisation
+- **Unions with no layout in common.** `Ty::Sum` is a pointer to eight bytes
+  whose `kind` carries which member is inside, which is the word `ts_alloc`
+  already writes and a discriminated union already reads. The tag is a global
+  type id, so assigning a `string | number` to a `string | number | boolean`
+  moves nothing. `typeof x === "string"` fuses to one compare against the tag,
+  which took 45,000 lines of union-heavy TypeScript from 780 ms to 540 ms and
+  removed a string build and a call from every test at run time.
+- **Records.** `Record<string, T>` is the runtime's hash table under a second
+  type, indexed, enumerated, deleted from, spread, printed and written as JSON
+  the way an object is. It is not a `Map`: `Object.entries` over one answers
+  its pairs where over a map it answers nothing, and a record whose keys
+  include `get` would have answered the method.
+- **`unknown` is six shapes**, not a dynamic tier: string, number, boolean,
+  null, an array of them, a record of them. That is what `JSON.parse` answers
+  and what a configuration file holds. Anything else in one is a compile error
+  naming the type. `NEXT-CLAP.md` asked for a decision between stage 5 and
+  changing clap-ts; this is neither and it cost nothing new.
+- **Generics by monomorphisation**, with `keyof`, `T[K]`, conditional types and
+  mapped types. A call site works out its own type arguments, including `G<T>`
+  matched field by field against an object literal, which is what lets
+  `defineCommand({ args: { ... } })` know its arguments without the literal
+  having a type first.
+- **Regular expressions, compiled where they are written.** `src/api/regexp.rs`
+  carries the measurement that settled vendoring nothing. `examples/regex.ts`
+  is byte-identical to bun and node.
+- **Flow analysis.** A store narrows, an `if` joins what its branches proved,
+  `continue` ends a branch, and `??`, `&&` and `?:` answer both operands.
 
-`ParsedArgs<T extends ArgsDef>` and fourteen uses of `extends`. One body per
-distinct instantiation, keyed on the substituted types *and* their `Repr`,
-cached in `Analysis`. Zero cost by construction. Cap the recursion depth and
-say so rather than looping.
+Argument parsing, which is what this library is, over two hundred thousand
+parses of an eleven-token argv against five definitions:
 
-### 3. Index signatures and mapped types
-
-`Record<string, X>` appears **twenty** times. It is a `Map<string, X>` with
-property syntax, and deciding that here rather than later is what keeps object
-literals monomorphic.
-
-There is exactly one mapped type, and it is the library's whole reason for
-existing:
-
-```ts
-type ParsedArgs<T extends ArgsDef> = {
-  [K in keyof T]: InferArgOptional<T[K], InferArgValue<T[K]>>;
-};
+```
+tsllvm  127 ms
+bun     224 ms
+node    228 ms
 ```
 
-Plus `Partial<StylesDef>`. Both are checker work with no representation, so
-they cost nothing at run time and unblock a surprising amount.
-
-### 4. RegExp
-
-Not in the error list, because type checking stops before it. It is there:
-
-```ts
-text.split(/\s+/)
-/^-\d/
-invoked.replace(/\.[cm]?[jt]s$/, '')
-s.replaceAll(/-([a-z])/g, (_, c: string) => c.toUpperCase())
-s.replaceAll(/[^a-zA-Z0-9_]/g, '_')
-```
-
-Every pattern here is a literal, which is the case `NEXT-ES2026.md` stage 4
-says to build first: compile it *to MIR*, a DFA where the pattern is regular
-and a backtracking program where it is not, emitted as a specialised matcher
-per literal. `re.test(s)` then allocates nothing.
-
-Note the fourth line: `replaceAll` with a **function** replacer and a capture
-group. That is a callback in the replace path, not only a matcher.
+That is `scratchpad/cli/parse.ts` in the shapes clap-ts uses: a record of
+definitions, a union for the value, a pattern for kebab-to-camel, a record for
+the result. It is not clap-ts, because clap-ts does not compile yet.
 
 ## The one decision that is not mechanical
 
-`unknown` appears eighteen times, and fifteen of those are the identifier
-`state.unknown`, which is the list of flags the parser did not recognise.
-Harmless. Three are the type, and only one matters:
+**Answered, and neither way this file offered.** `unknown` is the closed set of
+shapes a value that crossed a boundary can have, and it costs nothing new: the
+cell, the tag, the release and `typeof` are the ones a union already had. So
+there is no stage 5 for this target and no change to clap-ts's public surface.
+`ValueParserFn` stays `(value: string) => unknown` and works.
 
-```ts
-export type ValueParserFn = (value: string) => unknown;
-```
-
-That is clap-ts's public extension point: a caller supplies a parser and gets
-back whatever it produces. `let runError: unknown` is an `Error` and
-`data: Record<string, unknown>` is a context bag; both can be narrowed by hand.
-This one cannot, because narrowing it would change the library's API.
-
-So decide, before writing either:
-
-- **build stage 5 for it**, and this value is the first thing in the dynamic
-  tier, reached from `any` and paying what V8 pays; or
-- **type it generically**, `ValueParserFn<T> = (value: string) => T`, which is
-  a change to clap-ts rather than to this compiler and is arguably what the
-  library should have said. Then stage 5 is not needed for this target at all.
-
-The second is not a cheat if it is upstreamed. Say which was chosen and why.
+What a program cannot do is put a `Date` or a class instance in one. That is a
+compile error naming the type, which is the contract, and it is the line to
+revisit if a real program needs to cross it.
 
 ## Non-negotiable, in priority order
 
@@ -145,8 +140,9 @@ The second is not a cheat if it is upstreamed. Say which was chosen and why.
 
 ## How "done" is checked
 
-- `tsllvm build ~/Workspace/clap-ts/src/index.ts` produces a binary.
-- The nine files under `src/__tests__/` pass, or the ones that cannot are named
+- `tsllvm build ~/Workspace/clap-ts/src/index.ts` produces a binary. It does
+  not yet: seventy errors remain and the list above says which.
+- The files under `src/__tests__/` pass, or the ones that cannot are named
   with the reason.
 - A CLI built on it answers what the same CLI answers under bun, byte for byte,
   for the same argv: help text, error messages, exit status.
@@ -198,12 +194,23 @@ than falling through.
 
 ## What to do first
 
-1. Unions, because fourteen of the twenty errors are one type and every other
-   file in clap-ts passes that type around.
-2. Index signatures, because `Record` is twenty of the remaining uses and the
-   decision affects how object literals are laid out.
-3. Generics and mapped types together: the mapped type is over a generic and
-   neither is useful alone here.
-4. Decide `ValueParserFn`, and say which way.
-5. RegExp, literal patterns first.
-6. Then the tests, then the benchmark, then `just ready`.
+1. **A literal against an interface with optional members, through a callback.**
+   Twenty-five of the seventy errors, and the only one of these that is a
+   design question rather than a line: the hint has to reach a callback's
+   return from the enclosing function's declared return type.
+2. **`os.homedir` and `Int32Array`.** Four modules become clean.
+3. **`node:readline/promises` and `node:module`**, which is the whole of
+   `prompt.ts` and `plugins.ts`.
+4. **`Array.from` over a `Set` and over `{ length: n }`.**
+5. The rest, each of which is a compiler error naming what it wants.
+6. Then the tests under `src/__tests__/`, then `bench/parse.bench.ts` ported to
+   a plain timing loop, then `just ready`.
+
+Two traps this file did not have. **A container of a new type needs its element
+operations**, and the list the emitter writes them from is a `match` that falls
+through to `null` rather than an exhaustive one: a record of unions released
+nothing it held, and that was 36% of the parse benchmark. **A string built a
+piece at a time has to come out of the allocator its release gives it back to,
+at exactly the size that release names.** Growing through `realloc` and handing
+the bytes over is two heaps disagreeing about a block; growing in powers of two
+and declaring the length loses the difference every time.
