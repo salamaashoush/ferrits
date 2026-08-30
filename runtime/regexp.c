@@ -19,8 +19,10 @@
 #include "rt.h"
 #include "text.h"
 #include "regexp.h"
+#include "except.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 // ------------------------------------------------------------------ the tree
@@ -1068,7 +1070,25 @@ TsRegExp *ts_regexp_new_compiled(TsString *source, TsString *flags, void *fn, in
   return r;
 }
 
-TsRegExp *ts_regexp_new(TsString *source, TsString *flags) {
+// A pattern that arrived as a string and is not one this can match.
+//
+// Where the pattern is written down this is a compile error naming the
+// construct; here there is nothing to refuse until it arrives, so it is the
+// same sentence thrown. Returning nothing instead left the caller with a null
+// object and the next call to it a segmentation fault.
+[[noreturn]] static void tsi_throw_bad_pattern(TsString *source, const char *why) {
+  const char *src = source ? ts_str_flatten(source) : "";
+  size_t n = strlen(src) + strlen(why) + 64;
+  char *msg = tsi_bump_k(n, TS_K_MISC);
+  snprintf(msg, n, "Invalid regular expression: /%s/: %s", src, why);
+  tsi_throw_message(msg);
+}
+
+// The same, answering NULL and leaving the reason in `tsi_regexp_error`
+// instead of throwing. `ts_regexp_new` is the one a program reaches, and it
+// throws; this is what the runtime's own tests use, having no frame to unwind
+// to, and what keeps them able to check that a pattern is refused at all.
+TsRegExp *tsi_regexp_try(TsString *source, TsString *flags) {
   g_regexp_err = NULL;
   TsRegExp *r = tsi_bump_k(sizeof(TsRegExp), TS_K_OBJECT);
   memset(r, 0, sizeof(TsRegExp));
@@ -1148,6 +1168,12 @@ TsRegExp *ts_regexp_new(TsString *source, TsString *flags) {
   ts_str_dup(source);
   r->source = source;
   r->flags_text = canon_flags(r);
+  return r;
+}
+
+TsRegExp *ts_regexp_new(TsString *source, TsString *flags) {
+  TsRegExp *r = tsi_regexp_try(source, flags);
+  if (!r) tsi_throw_bad_pattern(source, tsi_regexp_error());
   return r;
 }
 

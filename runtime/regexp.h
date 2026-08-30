@@ -33,7 +33,12 @@ typedef struct TsRegExp TsRegExp;
 
 // NULL and a message left in `err` when the pattern is not one this can match.
 // The caller turns that into the thrown `SyntaxError`.
+// Throws where the pattern is not one this can match, the same sentence a
+// pattern written down is refused with at compile time.
 TsRegExp *ts_regexp_new(TsString *source, TsString *flags);
+
+// The same without the throw, for the runtime's own tests.
+TsRegExp *tsi_regexp_try(TsString *source, TsString *flags);
 
 // The same object over a matcher the compiler wrote, for a pattern that was
 // statically known even though it was spelled as a constructor call.

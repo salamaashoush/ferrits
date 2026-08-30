@@ -63,7 +63,7 @@ static void search(const char *pattern, const char *subject, int64_t want) {
 // A pattern outside the subset answers NULL and says which construct it was.
 static void refused(const char *pattern) {
   TsString *p = S(pattern), *f = S("");
-  TsRegExp *re = ts_regexp_new(p, f);
+  TsRegExp *re = tsi_regexp_try(p, f);
   if (re) {
     printf("FAIL  /%s/ compiled, and should have been refused\n", pattern);
     failures++;

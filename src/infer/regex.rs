@@ -71,8 +71,17 @@ impl<'a> Infer<'a> {
                         self.err(span, format!("`{prop}` needs a replacement"));
                         return Some(Ty::Str);
                     };
-                    let rt = self.tc_expr(rep, Some(&Ty::Str));
-                    if matches!(rt.inner(), Ty::Fn(_)) {
+                    // Asked before the replacement is typed: a function's
+                    // parameters cannot be inferred without knowing how many of
+                    // them are groups, so typing it first reports that instead
+                    // of the reason for it.
+                    let is_fn = matches!(
+                        rep,
+                        Expression::ArrowFunctionExpression(_)
+                            | Expression::FunctionExpression(_)
+                    );
+                    let rt = if is_fn { Ty::Void } else { self.tc_expr(rep, Some(&Ty::Str)) };
+                    if is_fn || matches!(rt.inner(), Ty::Fn(_)) {
                         self.err(
                             span,
                             "a replacement function is handed the match, then one argument per \
