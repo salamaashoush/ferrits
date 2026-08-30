@@ -175,7 +175,7 @@ fn produces_owned(rv: &RValue) -> bool {
         | RValue::Tuple { .. }
         | RValue::Closure { .. }
         | RValue::NewCell(_)
-        | RValue::Box(_)
+        | RValue::Box(..)
         // The cell is fresh and the member went into it, so the caller holds
         // the only reference to the one and the cell holds the reference to
         // the other.
@@ -198,7 +198,7 @@ fn produces_owned(rv: &RValue) -> bool {
         // The member is still the cell's; reading it takes nothing, exactly as
         // reading a field does.
         | RValue::SumTag(_) | RValue::SumGet { .. }
-        | RValue::Unbox(_) | RValue::ToBits(_) => false,
+        | RValue::Unbox(..) | RValue::ToBits(_) => false,
     }
 }
 
@@ -324,8 +324,8 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::SumGet { value: o, .. }
         | RValue::SumNew { value: o, .. }
         | RValue::NewCell(o)
-        | RValue::Box(o)
-        | RValue::Unbox(o)
+        | RValue::Box(o, _)
+        | RValue::Unbox(o, _)
         | RValue::ToBits(o)
         | RValue::FromBits(o, _) => op(o),
         RValue::Cast { val, .. } => op(val),
@@ -991,7 +991,7 @@ fn mark_borrowed_params(body: &mut Body) {
                             }
                         }
                         RValue::NewCell(o)
-                        | RValue::Box(o)
+                        | RValue::Box(o, _)
                         | RValue::SumNew { value: o, .. }
                         | RValue::ToBits(o) => {
                             note(o, &mut retained)
@@ -1011,7 +1011,7 @@ fn mark_borrowed_params(body: &mut Body) {
                         }
                     }
                     RValue::NewCell(o)
-                        | RValue::Box(o)
+                        | RValue::Box(o, _)
                         | RValue::SumNew { value: o, .. }
                         | RValue::ToBits(o) => {
                         note(o, &mut retained)
@@ -1417,7 +1417,7 @@ fn aggregate_elements(rv: &RValue) -> Vec<Operand> {
         | RValue::Object { fields: xs, .. }
         | RValue::Tuple { items: xs, .. }
         | RValue::Closure { env: xs, .. } => xs,
-        RValue::NewCell(o) | RValue::Box(o) | RValue::SumNew { value: o, .. } => {
+        RValue::NewCell(o) | RValue::Box(o, _) | RValue::SumNew { value: o, .. } => {
             return vec![o.clone()]
         }
         _ => return Vec::new(),

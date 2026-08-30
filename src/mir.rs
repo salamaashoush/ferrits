@@ -587,12 +587,16 @@ pub enum RValue {
     NewCell(Operand),
     /// Widening a number or a boolean into `T | null`. There is no spare bit
     /// pattern in a double, so the value goes on the heap and the option is the
-    /// pointer to it. The box always holds the double form, so that boxing and
-    /// unboxing agree however the source was represented.
-    Box(Operand),
-    /// Reading a boxed option back. Only valid where the null case has already
-    /// been excluded.
-    Unbox(Operand),
+    /// pointer to it.
+    ///
+    /// The type says what is in the eight bytes, because a `number` and a
+    /// `boolean` are not the same width in a register and both are boxed the
+    /// same way. A `number` always goes in as its double form, so that boxing
+    /// and unboxing agree however the source was represented.
+    Box(Operand, Ty),
+    /// Reading a boxed option back, as the type that went in. Only valid where
+    /// the null case has already been excluded.
+    Unbox(Operand, Ty),
     /// A value as raw bits. Map slots are one machine word whatever they hold,
     /// so a value goes in as its bit pattern and comes back out by the type the
     /// map was declared with.
@@ -953,8 +957,8 @@ impl std::fmt::Display for RValue {
             RValue::IsInstance { value, class, .. } => write!(f, "{value} instanceof {class}"),
             RValue::Closure { func, env, .. } => write!(f, "closure {func}[{}]", join(env)),
             RValue::NewCell(o) => write!(f, "cell {o}"),
-            RValue::Box(o) => write!(f, "box {o}"),
-            RValue::Unbox(o) => write!(f, "unbox {o}"),
+            RValue::Box(o, t) => write!(f, "box {o} as {t}"),
+            RValue::Unbox(o, t) => write!(f, "unbox {o} as {t}"),
             RValue::ToBits(o) => write!(f, "bits {o}"),
             RValue::FromBits(o, t) => write!(f, "{t}::from_bits({o})"),
             RValue::Call { func, args } => write!(f, "call {func:?}({})", join(args)),

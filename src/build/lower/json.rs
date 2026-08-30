@@ -92,7 +92,7 @@ impl<'a> Builder<'a> {
             let held = if inner.is_ptr() {
                 v
             } else {
-                self.into_temp(RValue::Unbox(v), inner.clone(), Repr::F64)
+                self.into_temp(RValue::Unbox(v, inner.clone()), inner.clone(), Repr::F64)
             };
             self.json_write(w, held, &inner, Repr::F64, span)?;
             self.terminate(Term::Goto(after));

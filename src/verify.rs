@@ -209,8 +209,8 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Prob
         | RValue::SumGet { value: o, .. }
         | RValue::SumNew { value: o, .. }
         | RValue::NewCell(o)
-        | RValue::Box(o)
-        | RValue::Unbox(o)
+        | RValue::Box(o, _)
+        | RValue::Unbox(o, _)
         | RValue::ToBits(o)
         | RValue::FromBits(o, _) => check_operand(body, o, n, at, p),
         RValue::Cast { val, .. } => check_operand(body, val, n, at, p),
@@ -360,8 +360,8 @@ fn reads_of_rvalue(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::SumGet { value: o, .. }
         | RValue::SumNew { value: o, .. }
         | RValue::NewCell(o)
-        | RValue::Box(o)
-        | RValue::Unbox(o)
+        | RValue::Box(o, _)
+        | RValue::Unbox(o, _)
         | RValue::ToBits(o)
         | RValue::FromBits(o, _) => op(o),
         RValue::Cast { val, .. } => op(val),

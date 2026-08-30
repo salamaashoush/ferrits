@@ -293,17 +293,22 @@ impl<'a> Builder<'a> {
                 } else {
                     let o = self.materialise(rv, ty.clone(), repr);
                     let o = self.coerce(o, ty, repr, Repr::F64);
-                    (RValue::Box(o), want.clone(), wr)
+                    (RValue::Box(o, (**inner).clone()), want.clone(), wr)
                 }
             }
             (w, Ty::Opt(inner, _)) if !w.is_opt() => {
                 if inner.is_ptr() {
                     (rv, w.clone(), wr)
                 } else {
+                    let held = (**inner).clone();
                     let o = self.materialise(rv, ty.clone(), repr);
-                    let unboxed = self.into_temp(RValue::Unbox(o), Ty::Num, Repr::F64);
-                    let out = self.coerce(unboxed, Ty::Num, Repr::F64, wr);
-                    (RValue::Use(out), w.clone(), wr)
+                    let hr = if held == Ty::Bool { Repr::Int } else { Repr::F64 };
+                    let unboxed = self.into_temp(
+                        RValue::Unbox(o, held.clone()),
+                        held.clone(),
+                        hr,
+                    );
+                    return self.convert(RValue::Use(unboxed), held, hr, w, wr);
                 }
             }
             _ => {

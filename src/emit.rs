@@ -1667,13 +1667,23 @@ impl<'a> Emitter<'a> {
                 self.line(format!("store {ll} {v}, ptr {p}"));
                 (p, "ptr".into())
             }
-            RValue::Box(o) => {
+            RValue::Box(o, ty) => {
                 let (v, ll) = self.operand(b, o);
-                let v = self.coerce(&v, &ll, "double");
+                // A `boolean` is one bit in a register and eight bytes in the
+                // box, so it widens on the way in and truncates on the way
+                // out. Storing the `i1` would leave seven bytes of whatever
+                // the allocator had.
+                let (v, ll) = if *ty == Ty::Bool {
+                    let w = self.t();
+                    self.line(format!("{w} = zext i1 {v} to i64"));
+                    (w, "i64".to_string())
+                } else {
+                    (self.coerce(&v, &ll, "double"), "double".to_string())
+                };
                 self.rt_used("ts_alloc");
                 let p = self.t();
                 self.line(format!("{p} = call ptr @ts_alloc(i64 8)"));
-                self.line(format!("store double {v}, ptr {p}"));
+                self.line(format!("store {ll} {v}, ptr {p}"));
                 (p, "ptr".into())
             }
             RValue::ToBits(o) => {
@@ -1699,8 +1709,15 @@ impl<'a> Emitter<'a> {
                 }
                 (t, ll.into())
             }
-            RValue::Unbox(o) => {
+            RValue::Unbox(o, ty) => {
                 let (v, _) = self.operand(b, o);
+                if *ty == Ty::Bool {
+                    let w = self.t();
+                    self.line(format!("{w} = load i64, ptr {v}"));
+                    let t = self.t();
+                    self.line(format!("{t} = trunc i64 {w} to i1"));
+                    return (t, "i1".into());
+                }
                 let t = self.t();
                 self.line(format!("{t} = load double, ptr {v}"));
                 (t, "double".into())
