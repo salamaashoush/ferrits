@@ -381,6 +381,12 @@ typedef enum TsPrim {
 // push it into the next one.
 typedef struct TsView TsView;
 
+// `ToInt64`, which the hardware conversion is not: a double outside an
+// `i64`'s range is poison under `fptosi` and defined in JavaScript. Every
+// store into an integer width goes through it, whether the width came from a
+// typed array's type or from a `DataView` accessor's name.
+int64_t ts_f64_wrap_i64(double x);
+
 typedef struct TsArray {
   int32_t rc;
   int32_t kind;

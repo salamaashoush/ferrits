@@ -732,7 +732,23 @@ impl<'a> Infer<'a> {
             return Ty::ArrayBuffer;
         }
         if cname == "DataView" {
-            self.err(n.span, "`new DataView` is not built yet");
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, None);
+                    if got.inner() != &Ty::ArrayBuffer {
+                        self.err(e.span(), format!("`new DataView` takes an `ArrayBuffer`; this is a {got}"));
+                    }
+                }
+                None => self.err(n.span, "`new DataView` needs an `ArrayBuffer`"),
+            }
+            for i in 1..3 {
+                let Some(a) = n.arguments.get(i).and_then(|a| a.as_expression()) else { continue };
+                let t = self.tc_expr(a, Some(&Ty::Num));
+                self.check_assign(a.span(), &t, &Ty::Num);
+            }
+            if n.arguments.len() > 3 {
+                self.err(n.span, "`new DataView` takes a buffer, an offset and a length, and nothing after them");
+            }
             return Ty::DataView;
         }
         if cname == "Promise" {

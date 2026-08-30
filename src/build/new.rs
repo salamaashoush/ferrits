@@ -333,6 +333,43 @@ impl<'a> Builder<'a> {
             );
             return Ok((rv, Ty::ArrayBuffer, Repr::F64));
         }
+        // The same view a typed array is, with a one-byte element and no width
+        // of its own: every access names one instead.
+        if cname == "DataView" {
+            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(self.file, n.span, "`new DataView` needs an `ArrayBuffer`");
+            };
+            let (brv, bt, br) = self.expr(e)?;
+            let buf = self.materialise(brv, bt, br);
+            let zero = Operand::Const(Const::F64(0f64.to_bits()));
+            let off = match n.arguments.get(1).and_then(|a| a.as_expression()) {
+                Some(x) => {
+                    let (rv, t, r) = self.expr_as(x, &Ty::Num, Repr::F64)?;
+                    self.materialise(rv, t, r)
+                }
+                None => zero.clone(),
+            };
+            let (len, given) = match n.arguments.get(2).and_then(|a| a.as_expression()) {
+                Some(x) => {
+                    let (rv, t, r) = self.expr_as(x, &Ty::Num, Repr::F64)?;
+                    (self.materialise(rv, t, r), 1)
+                }
+                None => (zero, 0),
+            };
+            let rv = self.rt_call(
+                "ts_buffer_view",
+                vec![
+                    buf,
+                    Operand::Const(Const::Int(1)),
+                    off,
+                    len,
+                    Operand::Const(Const::Int(given)),
+                ],
+                Ty::DataView,
+                Repr::F64,
+            );
+            return Ok((rv, Ty::DataView, Repr::F64));
+        }
         // A typed array is an ordinary `TsArray` with the width's element and
         // no element operations, so it allocates through the same helper. The
         // payload arrives zeroed, which is what `new Uint8Array(n)` promises.

@@ -321,3 +321,122 @@ int32_t ts_buffer_is_view(TsArray *a) {
 // What an array of buffers needs, which is the same pair under the shape a
 // container holds.
 TS_ELEM_OPS(ts_elem_buffer, TsBuffer, ts_buffer_dup, ts_buffer_drop);
+
+// --------------------------------------------------------------- DataView
+//
+// A `DataView` is the same object a typed array is: a `TsArray` with a
+// one-byte element and an owner, so the counting, the view list and the
+// refresh on a resize are all the ones that already exist. Only the surface
+// differs, which is the same split `Socket` and `Listener` are.
+//
+// What it does not share is the access. The offset is in bytes and need not be
+// aligned, and the byte order is the caller's to name and defaults to
+// big-endian, which is the one place in this whole surface where the default
+// is not the machine's. So the bytes are assembled a byte at a time rather
+// than loaded at the type: that is endian-independent by construction, and
+// under `-flto` a constant width and a constant flag fold it back to a load
+// and a possible byte swap.
+
+static int64_t prim_size(TsPrim p) {
+  switch (p) {
+    case TS_P_I8:
+    case TS_P_U8:
+    case TS_P_U8C:
+      return 1;
+    case TS_P_I16:
+    case TS_P_U16:
+      return 2;
+    case TS_P_I32:
+    case TS_P_U32:
+    case TS_P_F32:
+      return 4;
+    case TS_P_F64:
+    case TS_P_I64:
+    case TS_P_U64:
+      return 8;
+  }
+  return 1;
+}
+
+// Where the access lands, refusing rather than clamping. Every method that
+// takes an offset here throws for one outside the view, which is what node
+// does and is not what an indexed read of a typed array does.
+static int64_t view_at(TsArray *a, double offset, int64_t n) {
+  if (!(offset >= 0) || offset != (double)(int64_t)offset
+      || (double)(int64_t)offset + (double)n > (double)a->len) {
+    tsi_throw_named("RangeError", "Offset is outside the bounds of the DataView");
+  }
+  return (int64_t)offset;
+}
+
+static uint64_t read_bytes(const char *at, int64_t n, int32_t little) {
+  uint64_t v = 0;
+  for (int64_t i = 0; i < n; i++) {
+    uint64_t byte = (uint8_t)at[i];
+    v |= byte << (8 * (little ? i : n - 1 - i));
+  }
+  return v;
+}
+
+static void write_bytes(char *at, int64_t n, int32_t little, uint64_t v) {
+  for (int64_t i = 0; i < n; i++) {
+    at[i] = (char)((v >> (8 * (little ? i : n - 1 - i))) & 0xFFu);
+  }
+}
+
+double ts_view_get(TsArray *a, double offset, int64_t width, int32_t little) {
+  TsPrim p = (TsPrim)width;
+  int64_t n = prim_size(p);
+  uint64_t bits = read_bytes(a->data + view_at(a, offset, n), n, little);
+  switch (p) {
+    case TS_P_I8:
+      return (int8_t)bits;
+    case TS_P_I16:
+      return (int16_t)bits;
+    case TS_P_I32:
+      return (int32_t)bits;
+    case TS_P_F32: {
+      uint32_t u = (uint32_t)bits;
+      float f;
+      memcpy(&f, &u, sizeof f);
+      return (double)f;
+    }
+    case TS_P_F64: {
+      double d;
+      memcpy(&d, &bits, sizeof d);
+      return d;
+    }
+    // The unsigned widths, and the two that need a `bigint` and cannot be
+    // reached: `Ty::BigInt` has no values yet, so those members are declared
+    // and refused by name.
+    default:
+      return (double)bits;
+  }
+}
+
+void ts_view_set(TsArray *a, double offset, double value, int64_t width, int32_t little) {
+  TsPrim p = (TsPrim)width;
+  int64_t n = prim_size(p);
+  int64_t at = view_at(a, offset, n);
+  uint64_t bits;
+  switch (p) {
+    case TS_P_F32: {
+      float f = (float)value;
+      uint32_t u;
+      memcpy(&u, &f, sizeof u);
+      bits = u;
+      break;
+    }
+    case TS_P_F64: {
+      double d = value;
+      memcpy(&bits, &d, sizeof bits);
+      break;
+    }
+    // Every integer width is `ToIntN`, which is the wrapping conversion and
+    // then the low bytes of it.
+    default:
+      bits = (uint64_t)ts_f64_wrap_i64(value);
+      break;
+  }
+  write_bytes(a->data + at, n, little, bits);
+}

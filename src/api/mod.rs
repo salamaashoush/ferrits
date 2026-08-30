@@ -768,7 +768,6 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         // one line serve all of them, so `slice` on a `Float64Array` answers a
         // `Float64Array` from the line that also serves `Uint8Array`.
         Ty::TypedArray(_) => Some("TypedArray.prototype"),
-        Ty::DataView => Some("DataView.prototype"),
         Ty::Buffer => Some("Buffer.prototype"),
         // A literal type is a string in every machine sense and the receiver
         // has been through `widen_lits` before it arrives here, so this covers

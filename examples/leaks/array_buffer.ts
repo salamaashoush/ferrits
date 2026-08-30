@@ -93,6 +93,19 @@ for (let i = 0; i < N; i++) {
 }
 console.log(moved);
 
+// A `DataView` is a view like any other and is counted as one, so what this
+// adds is a second surface reaching the same list: a buffer with both kinds of
+// view on it has to have both removed.
+let viewed = 0;
+for (let i = 0; i < N; i++) {
+  const b = new ArrayBuffer(16);
+  const dv = new DataView(b);
+  const a = new Uint8Array(b, 8);
+  dv.setUint32(0, i);
+  viewed = (viewed + dv.byteLength + a.length + dv.getUint8(3)) % 251;
+}
+console.log(viewed);
+
 // One buffer held to the end, so the number is a constant rather than zero.
 const kept = new ArrayBuffer(64);
 const keptView = new Uint8Array(kept, 8, 8);

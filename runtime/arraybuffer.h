@@ -79,6 +79,12 @@ int64_t ts_bytes_byte_length(TsArray *a);
 int64_t ts_bytes_per_element(TsArray *a);
 TsArray *ts_bytes_subarray(TsArray *a, double from, double to);
 
+// `DataView`'s accessors, which are the same object's bytes read at a width the
+// caller names, in a byte order the caller names, at an offset that need not
+// be aligned and is refused rather than clamped when it is outside.
+double ts_view_get(TsArray *a, double offset, int64_t width, int32_t little);
+void ts_view_set(TsArray *a, double offset, double value, int64_t width, int32_t little);
+
 // Whether a value is a view over a buffer, which every typed array is.
 int32_t ts_buffer_is_view(TsArray *a);
 

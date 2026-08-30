@@ -22,34 +22,52 @@ use super::*;
 
 members! {
     "DataView.prototype" {
-        prop buffer() -> ArrayBuffer = Lower::Todo;
-        prop byteLength() -> Num = Lower::Todo;
-        prop byteOffset() -> Num = Lower::Todo;
+        prop buffer() -> ArrayBuffer = Lower::Rt("ts_bytes_buffer", &[Recv]);
+        prop byteLength() -> Num = Lower::Rt("ts_bytes_byte_length", &[Recv]);
+        prop byteOffset() -> Num = Lower::Rt("ts_bytes_byte_offset", &[Recv]);
 
-        // One byte has no byte order, which is why these two take no flag and
-        // every pair below does.
-        fn getInt8(Num) -> Num = Lower::Todo;
-        fn getUint8(Num) -> Num = Lower::Todo;
-        fn setInt8(Num, Num) -> Void = Lower::Todo;
-        fn setUint8(Num, Num) -> Void = Lower::Todo;
+        // One byte has no byte order, which is why these four take no flag and
+        // every pair below does. The width is a constant the table supplies
+        // and the source never wrote, as `TsPrim` numbers it.
+        fn getInt8(Num) -> Num = Lower::Rt("ts_view_get", &[Recv, At(0), Const(I(0)), Const(I(1))]);
+        fn getUint8(Num) -> Num = Lower::Rt("ts_view_get", &[Recv, At(0), Const(I(1)), Const(I(1))]);
+        fn setInt8(Num, Num) -> Void =
+            Lower::Rt("ts_view_set", &[Recv, At(0), At(1), Const(I(0)), Const(I(1))]);
+        fn setUint8(Num, Num) -> Void =
+            Lower::Rt("ts_view_set", &[Recv, At(0), At(1), Const(I(1)), Const(I(1))]);
 
-        opt1 getInt16(Num, Bool) -> Num = Lower::Todo;
-        opt1 getUint16(Num, Bool) -> Num = Lower::Todo;
-        opt1 getInt32(Num, Bool) -> Num = Lower::Todo;
-        opt1 getUint32(Num, Bool) -> Num = Lower::Todo;
-        opt1 getFloat32(Num, Bool) -> Num = Lower::Todo;
-        opt1 getFloat64(Num, Bool) -> Num = Lower::Todo;
+        // Big-endian by default, which is the one default in this whole
+        // surface that is not the machine's own order.
+        opt1 getInt16(Num, Bool) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, At(0), Const(I(3)), AtOr(1, B(false))]);
+        opt1 getUint16(Num, Bool) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, At(0), Const(I(4)), AtOr(1, B(false))]);
+        opt1 getInt32(Num, Bool) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, At(0), Const(I(5)), AtOr(1, B(false))]);
+        opt1 getUint32(Num, Bool) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, At(0), Const(I(6)), AtOr(1, B(false))]);
+        opt1 getFloat32(Num, Bool) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, At(0), Const(I(7)), AtOr(1, B(false))]);
+        opt1 getFloat64(Num, Bool) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, At(0), Const(I(8)), AtOr(1, B(false))]);
 
-        opt2 setInt16(Num, Num, Bool) -> Void = Lower::Todo;
-        opt2 setUint16(Num, Num, Bool) -> Void = Lower::Todo;
-        opt2 setInt32(Num, Num, Bool) -> Void = Lower::Todo;
-        opt2 setUint32(Num, Num, Bool) -> Void = Lower::Todo;
-        opt2 setFloat32(Num, Num, Bool) -> Void = Lower::Todo;
-        opt2 setFloat64(Num, Num, Bool) -> Void = Lower::Todo;
+        opt2 setInt16(Num, Num, Bool) -> Void =
+            Lower::Rt("ts_view_set", &[Recv, At(0), At(1), Const(I(3)), AtOr(2, B(false))]);
+        opt2 setUint16(Num, Num, Bool) -> Void =
+            Lower::Rt("ts_view_set", &[Recv, At(0), At(1), Const(I(4)), AtOr(2, B(false))]);
+        opt2 setInt32(Num, Num, Bool) -> Void =
+            Lower::Rt("ts_view_set", &[Recv, At(0), At(1), Const(I(5)), AtOr(2, B(false))]);
+        opt2 setUint32(Num, Num, Bool) -> Void =
+            Lower::Rt("ts_view_set", &[Recv, At(0), At(1), Const(I(6)), AtOr(2, B(false))]);
+        opt2 setFloat32(Num, Num, Bool) -> Void =
+            Lower::Rt("ts_view_set", &[Recv, At(0), At(1), Const(I(7)), AtOr(2, B(false))]);
+        opt2 setFloat64(Num, Num, Bool) -> Void =
+            Lower::Rt("ts_view_set", &[Recv, At(0), At(1), Const(I(8)), AtOr(2, B(false))]);
 
         // The four that answer and take a `bigint` rather than a `number`,
         // which is the whole of why `Ty::BigInt` exists before anything can
-        // produce one.
+        // produce one. Declared so a program reaching for one is told what it
+        // is waiting on.
         opt1 getBigInt64(Num, Bool) -> BigInt = Lower::Todo;
         opt1 getBigUint64(Num, Bool) -> BigInt = Lower::Todo;
         opt2 setBigInt64(Num, BigInt, Bool) -> Void = Lower::Todo;
