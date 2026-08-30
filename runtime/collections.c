@@ -365,25 +365,32 @@ typedef struct {
   int32_t live;
 } MapEntry;
 
-// A map keeps its keys and its values, so it holds a reference to each. The
-// key is a string or a number and the runtime already knows which; the value
-// is whatever the program put there, so `vops` names its counting operations
-// the same way an array's `eops` does.
+// A map keeps its keys and its values, so it holds a reference to each.
+//
+// A key is a number, a string, or an object compared by identity, which is
+// what `Map<object, V>` and every `WeakMap` are. The first two the runtime
+// knows how to hash and release by itself; the third is whatever the program
+// put there, so `kops` names its counting operations the way `vops` names the
+// value's and an array's `eops` names its elements'.
+enum { TS_MAP_KEY_NUM = 0, TS_MAP_KEY_STR = 1, TS_MAP_KEY_OBJ = 2 };
+
 typedef struct TsMap {
   int32_t rc;
   int32_t kind;
-  int32_t key_is_string;
+  int32_t key_kind;
   int64_t len;       // live entries
   int64_t used;      // entries array occupancy, including tombstones
   int64_t cap;
   MapEntry *entries;
   int64_t *index;    // open-addressed: entry index + 1, or 0 for empty
   int64_t index_cap;
+  const TsElemOps *kops;
   const TsElemOps *vops;
 } TsMap;
 
 static void map_release_entry(TsMap *m, MapEntry *e) {
-  if (m->key_is_string) ts_str_drop(e->ks);
+  if (m->key_kind == TS_MAP_KEY_STR) ts_str_drop(e->ks);
+  else if (m->key_kind == TS_MAP_KEY_OBJ && m->kops) m->kops->drop(e->ks);
   if (m->vops) {
     void *v;
     memcpy(&v, &e->val, 8);
@@ -401,7 +408,15 @@ static uint32_t hash_bytes(const char *p, int64_t n) {
 }
 
 static uint32_t map_hash(TsMap *m, double kn, TsString *ks) {
-  if (m->key_is_string) return hash_bytes(ts_str_flatten(ks), ks->len);
+  if (m->key_kind == TS_MAP_KEY_STR) return hash_bytes(ts_str_flatten(ks), ks->len);
+  // An object is its address: two of them are the same key when they are the
+  // same object, which is what the specification says and what makes a
+  // memoisation table keyed by one work at all.
+  if (m->key_kind == TS_MAP_KEY_OBJ) {
+    uint64_t bits = (uint64_t)(uintptr_t)ks;
+    uint32_t h = (uint32_t)((bits >> 4) ^ (bits >> 32));
+    return h ? h : 1;
+  }
   double d = kn == 0 ? 0 : kn;  // -0 and 0 are the same key
   uint64_t bits;
   memcpy(&bits, &d, 8);
@@ -410,17 +425,19 @@ static uint32_t map_hash(TsMap *m, double kn, TsString *ks) {
 }
 
 static int map_eq(TsMap *m, MapEntry *e, double kn, TsString *ks) {
-  if (m->key_is_string) return ts_str_eq(e->ks, ks);
+  if (m->key_kind == TS_MAP_KEY_STR) return ts_str_eq(e->ks, ks);
+  if (m->key_kind == TS_MAP_KEY_OBJ) return e->ks == ks;
   return e->kn == kn || (isnan(e->kn) && isnan(kn));
 }
 
 void tsi_map_persist(TsMap *m) { m->rc = TS_RC_PERSISTENT; }
 
-TsMap *ts_map_new(int32_t key_is_string, const TsElemOps *vops) {
+TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops) {
   TsMap *m = tsi_xalloc_k(sizeof(TsMap), TS_K_MAP);
   m->rc = 1;
   m->kind = TS_OBJ_MAP;
-  m->key_is_string = key_is_string;
+  m->key_kind = key_kind;
+  m->kops = kops;
   m->vops = vops;
   m->cap = 8;
   m->entries = tsi_xalloc_k(sizeof(MapEntry) * (size_t)m->cap, TS_K_MAP);
@@ -486,7 +503,8 @@ uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
   }
   if ((m->len + 1) * 4 > m->index_cap * 3) map_reindex(m, m->index_cap * 2);
   uint32_t h = map_hash(m, kn, ks);
-  if (m->key_is_string) ts_str_dup(ks);
+  if (m->key_kind == TS_MAP_KEY_STR) ts_str_dup(ks);
+  else if (m->key_kind == TS_MAP_KEY_OBJ && m->kops) m->kops->dup(ks);
   MapEntry *e = &m->entries[m->used];
   e->kn = kn;
   e->ks = ks;
@@ -571,11 +589,14 @@ TS_ELEM_OPS(ts_elem_map, TsMap, ts_map_dup, ts_map_drop);
 /// while the array is still being walked. The array therefore owns what it
 /// holds rather than borrowing it.
 TsArray *ts_map_keys(TsMap *m) {
-  TsArray *a = ts_array_new(8, 0, m->key_is_string ? &ts_elem_str : NULL);
+  const TsElemOps *kops = m->key_kind == TS_MAP_KEY_STR ? &ts_elem_str
+                        : m->key_kind == TS_MAP_KEY_OBJ ? m->kops
+                                                        : NULL;
+  TsArray *a = ts_array_new(8, 0, kops);
   for (int64_t i = 0; i < m->used; i++) {
     if (!m->entries[i].live) continue;
     void *slot = ts_array_push_slot(a);
-    if (m->key_is_string) memcpy(slot, &m->entries[i].ks, 8);
+    if (m->key_kind != TS_MAP_KEY_NUM) memcpy(slot, &m->entries[i].ks, 8);
     else memcpy(slot, &m->entries[i].kn, 8);
   }
   array_retain_all(a);

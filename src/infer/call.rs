@@ -846,6 +846,12 @@ impl<'a> Infer<'a> {
             );
             return Ty::Signal;
         }
+        // A weak table is a strong one; see `src/api/weak.rs`.
+        let cname = match cname.as_str() {
+            "WeakMap" => "Map".to_string(),
+            "WeakSet" => "Set".to_string(),
+            _ => cname,
+        };
         if cname == "Map" || cname == "Set" {
             for arg in &n.arguments {
                 if let Some(e) = arg.as_expression() {

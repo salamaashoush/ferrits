@@ -347,6 +347,11 @@ impl<'a> Builder<'a> {
             self.emit(StmtKind::Eval(call));
             return Ok((RValue::Use(p), ty, Repr::F64));
         }
+        let cname = match cname.as_str() {
+            "WeakMap" => "Map".to_string(),
+            "WeakSet" => "Set".to_string(),
+            _ => cname,
+        };
         if cname == "Map" || cname == "Set" {
             let node = n.node_id();
             let ty = self.node_ty(node);
@@ -363,22 +368,35 @@ impl<'a> Builder<'a> {
                     ),
                 );
             }
-            // The runtime keeps string keys and numeric keys apart, because
-            // hashing and comparing them are different operations.
-            let key_is_string = matches!(
-                ty.inner(),
-                Ty::Map(k, _) if **k == Ty::Str
-            ) || matches!(ty.inner(), Ty::Set(t) if **t == Ty::Str);
+            // The runtime keeps the three kinds of key apart, because hashing
+            // and comparing them are different operations: a number by value,
+            // a string by its bytes, and anything else by identity, which is
+            // what the specification says two objects are equal by.
+            let kty = match ty.inner() {
+                Ty::Map(k, _) => (**k).clone(),
+                Ty::Set(t) => (**t).clone(),
+                _ => Ty::Void,
+            };
+            let kind: i64 = match &kty {
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => 1,
+                Ty::Num | Ty::Bool => 0,
+                _ => 2,
+            };
+            // An object key is counted like any other thing the map holds, so
+            // it needs its operations; a number or a string needs none.
+            let kops = if kind == 2 {
+                self.runtime_array(&kty, "a map's keys", n.span)?;
+                elem_ops_operand(&kty)
+            } else {
+                Operand::Const(Const::Undef)
+            };
             let vty = match ty.inner() {
                 Ty::Map(_, v) => (**v).clone(),
                 _ => Ty::Void,
             };
             let rv = self.rt_call(
                 "ts_map_new",
-                vec![
-                    Operand::Const(Const::Bool(key_is_string)),
-                    elem_ops_operand(&vty),
-                ],
+                vec![Operand::Const(Const::Int(kind)), kops, elem_ops_operand(&vty)],
                 ty.clone(),
                 Repr::F64,
             );

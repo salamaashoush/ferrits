@@ -13,7 +13,11 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn dict_new(&mut self, vty: &Ty, ty: Ty) -> RValue {
         self.rt_call(
             "ts_map_new",
-            vec![Operand::Const(Const::Bool(true)), elem_ops_operand(vty)],
+            vec![
+                Operand::Const(Const::Int(1)),
+                Operand::Const(Const::Undef),
+                elem_ops_operand(vty),
+            ],
             ty,
             Repr::F64,
         )

@@ -12,7 +12,7 @@ void ts_array_dup(TsArray *a);
 void ts_array_drop(TsArray *a);
 void *ts_array_push_slot(TsArray *a);
 
-TsMap *ts_map_new(int32_t key_is_string, const TsElemOps *vops);
+TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops);
 void tsi_map_persist(TsMap *m);
 uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks);
 

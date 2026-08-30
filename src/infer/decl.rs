@@ -1491,7 +1491,17 @@ impl<'a> Infer<'a> {
                     "TextDecoder" => return Ty::TextDecoder,
                     "TextEncoder" => return Ty::TextEncoder,
                     "TaskGroup" => return Ty::Group(Box::new(arg(self, 0))),
-                    "Set" | "ReadonlySet" => return Ty::Set(Box::new(arg(self, 0))),
+                    // A weak table is a strong one here; `src/api/weak.rs`
+                    // carries why nothing a program can write tells them
+                    // apart, and what it costs.
+                    "Set" | "ReadonlySet" | "WeakSet" => {
+                        return Ty::Set(Box::new(arg(self, 0)))
+                    }
+                    "WeakMap" => {
+                        let k = arg(self, 0);
+                        let v = arg(self, 1);
+                        return Ty::Map(Box::new(k), Box::new(v));
+                    }
                     "Map" | "ReadonlyMap" => {
                         let k = arg(self, 0);
                         let v = arg(self, 1);

@@ -619,7 +619,7 @@ TsArray *ts_argv(void) {
 
 TsMap *ts_env(void) {
   if (env_cache) return env_cache;
-  env_cache = ts_map_new(1, NULL);
+  env_cache = ts_map_new(1, NULL, NULL);
   tsi_map_persist(env_cache);
   for (char **e = environ; e && *e; e++) {
     const char *eq = strchr(*e, '=');

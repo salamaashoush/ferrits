@@ -375,14 +375,20 @@ impl<'a> Builder<'a> {
 
     /// A key travels as a number and a string; the table reads whichever it was
     /// made for and ignores the other.
+    /// A key as the two forms the table takes: a number and a pointer, only
+    /// one of which the map reads.
+    ///
+    /// An object goes in the pointer slot the way a string does, and the map
+    /// compares it by identity rather than by its bytes. Coercing it to a
+    /// number instead produced a `sitofp` of a pointer, which is IR that does
+    /// not verify.
     fn map_key(&mut self, o: Operand, kty: &Ty) -> (Operand, Operand) {
-        if *kty == Ty::Str {
-            (Operand::Const(Const::F64(0)), o)
-        } else {
+        if matches!(kty, Ty::Num | Ty::Bool) {
             let held = self.operand_repr(&o);
             let n = self.coerce(o, Ty::Num, held, Repr::F64);
-            (n, Operand::Const(Const::Undef))
+            return (n, Operand::Const(Const::Undef));
         }
+        (Operand::Const(Const::F64(0)), o)
     }
 }
 
