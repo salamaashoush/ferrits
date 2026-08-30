@@ -595,3 +595,60 @@ pub fn normalise(spec: &str) -> Option<&'static str> {
 pub fn members_of(module: &str) -> Vec<&'static Member> {
     all().filter(|m| m.surface == module).collect()
 }
+
+/// The table against the runtime's, which nothing else compares.
+///
+/// A member naming a helper the runtime does not have, or naming one with the
+/// wrong number of arguments, produced IR that verified and then miscompiled.
+/// It was only reachable by writing a program that called that member, so a
+/// surface nothing exercised could carry the mistake indefinitely. This is the
+/// same check `abi-check` makes of the other end, one rung up.
+pub fn check_table() -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: Vec<(&str, &str, bool, bool)> = Vec::new();
+    for m in all() {
+        let key = (m.surface, m.name, m.is_property, m.is_setter);
+        if seen.contains(&key) {
+            out.push(format!(
+                "`{}.{}` is declared twice; the second is unreachable",
+                m.surface, m.name
+            ));
+        }
+        seen.push(key);
+
+        let Lower::Rt(name, args) = m.lower else { continue };
+        let Some(rt) = crate::rt::find(name) else {
+            out.push(format!("`{}.{}` lowers to `{name}`, which the runtime has no declaration for", m.surface, m.name));
+            continue;
+        };
+        if args.len() != rt.params.len() {
+            out.push(format!(
+                "`{}.{}` passes {} argument(s) to `{name}`, which takes {}",
+                m.surface,
+                m.name,
+                args.len(),
+                rt.params.len()
+            ));
+        }
+        // An argument named by position has to exist in the signature, or the
+        // lowering reads past the end of what the member declares.
+        let declared = (m.params)(&Ty::Void).len();
+        for a in args {
+            let at = match a {
+                Arg::At(i) | Arg::AtOr(i, _) | Arg::AtOrLen(i) | Arg::Have(i) | Arg::RestFrom(i) => *i,
+                _ => continue,
+            };
+            if at >= declared && !m.is_variadic {
+                out.push(format!(
+                    "`{}.{}` passes argument {at} to `{name}` and declares {declared}",
+                    m.surface, m.name
+                ));
+            }
+        }
+    }
+    out
+}
+
+pub fn member_count() -> usize {
+    all().count()
+}

@@ -33,6 +33,13 @@ test:
 conformance:
     ./conformance.sh
 
+# Nothing else here notices a pass that walks a hash map: the order it emits in
+# varies, the programs behave the same, and every other gate passes. What it
+# costs is comparing two builds at all, which is what a refactor needs.
+[doc("The same source, compiled twice, is the same module")]
+reproducible:
+    ./reproducible.sh
+
 # `--rc-check` poisons a freed block and traps at the mistake rather than
 # several seconds later.
 [doc("Every program compiled twice, once with --rc-check")]
@@ -137,7 +144,7 @@ memory:
     ./benchmarks/memory.sh
 
 [doc("The gate: everything that must pass before a commit")]
-ready: clippy abi test conformance rc runtime linux verify sanitize
+ready: clippy abi test conformance reproducible rc runtime linux verify sanitize
     @echo "ready"
 
 [doc("Delete build output")]

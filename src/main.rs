@@ -448,11 +448,15 @@ fn abi_check() {
     }
     let mut problems = rt::check_abi(&ir);
     problems.extend(rt::check_layouts(&ir, emit::PRELUDE));
+    // The other end of the same join: a member's lowering names a helper, and
+    // nothing until now compared that name against the runtime's table.
+    problems.extend(api::check_table());
     if problems.is_empty() {
         eprintln!(
-            "runtime ABI: {} helpers and {} layouts agree with the table",
+            "runtime ABI: {} helpers and {} layouts agree with the table, and {} members agree with them",
             rt::RUNTIME.len(),
-            rt::shared_layouts()
+            rt::shared_layouts(),
+            api::member_count()
         );
         return;
     }
