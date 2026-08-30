@@ -888,7 +888,7 @@ impl<'a> Emitter<'a> {
         if !crate::rc::runtime_counts(elem) {
             return "null".into();
         }
-        if matches!(elem, Ty::Opt(inner, _) if !inner.is_ptr()) {
+        if matches!(elem, Ty::Opt(inner, _) if crate::ty::opt_boxed(inner)) {
             return self.rt_eops("@ts_elem_box");
         }
         if let Some(x) = crate::ty::builtin(elem.inner()) {
@@ -2029,6 +2029,35 @@ impl<'a> Emitter<'a> {
         }
         let (a, all) = self.operand(b, x);
         let (c, cll) = self.operand(b, y);
+        // An optional number compared with `undefined` or `null`. Both are the
+        // absence of a value, which for a double is one of its spare NaNs, and
+        // a NaN is not equal to itself under `fcmp`: the test has to be on the
+        // bits. Every other comparison a double takes part in is numeric, and
+        // this is the only one where the two disagree.
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            let absent = |v: &str| {
+                if v == "null" {
+                    Some(crate::ty::OPT_NUM_UNDEF)
+                } else if v == NULL_VALUE {
+                    Some(crate::ty::OPT_NUM_NULL)
+                } else {
+                    None
+                }
+            };
+            let pair = match (all.as_str(), cll.as_str()) {
+                ("double", _) => absent(&c).map(|bits| (a.clone(), bits)),
+                (_, "double") => absent(&a).map(|bits| (c.clone(), bits)),
+                _ => None,
+            };
+            if let Some((val, bits)) = pair {
+                let raw = self.t();
+                self.line(format!("{raw} = bitcast double {val} to i64"));
+                let t = self.t();
+                let how = if op == BinOp::Eq { "eq" } else { "ne" };
+                self.line(format!("{t} = icmp {how} i64 {raw}, {bits}"));
+                return (t, "i1".into());
+            }
+        }
         let f = all == "double" || cll == "double";
         let ptr = all == "ptr" || cll == "ptr";
         let t = self.t();
@@ -2340,6 +2369,13 @@ impl<'a> Emitter<'a> {
     fn coerce(&mut self, v: &str, from: &str, to: &str) -> String {
         if from == to {
             return v.to_string();
+        }
+        // `undefined` arriving where a double is wanted is an optional number's
+        // absence, which is one of its spare NaNs rather than the null pointer.
+        // Every `undefined` in the program is the same constant, so this is the
+        // one place that knows which slot it landed in.
+        if v == "null" && to == "double" {
+            return format!("0x{:016X}", crate::ty::OPT_NUM_UNDEF);
         }
         let t = self.t();
         match (from, to) {

@@ -19,7 +19,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_num_to_precision", "ptr", &["double", "double", "i32"], Flag::NONE),
     // `undefined` outside the string, so it answers a boxed double or null
     // rather than a number.
-    rt("ts_str_code_point_at", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_str_code_point_at", "double", &["ptr", "double"], Flag::NOUNWIND),
     rt("ts_int_to_str", "ptr", &["i64"], Flag::NOUNWIND),
     rt("ts_bool_to_str", "ptr", &["i32"], Flag::NOUNWIND),
     // The two `String` statics that build a string out of numbers. Both take

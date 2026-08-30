@@ -197,6 +197,23 @@ typedef struct TsString {
   int32_t pad_;
 } TsString;
 
+// What an optional number holds when there is no number.
+//
+// `number | undefined` is a double, not a pointer to one: a double has no spare
+// value but it has spare NaNs, and every NaN is one value to a program. These
+// two payloads are ones no arithmetic produces. `src/ty.rs` names the same two,
+// and `runtime/tests/hash_test.c` is not what checks that; a helper answering
+// one of these has to say so in `src/rt/`, where the return type is `double`.
+#define TS_OPT_NUM_UNDEF 0x7FF8000000000011ull
+#define TS_OPT_NUM_NULL 0x7FF8000000000012ull
+
+static inline double tsi_opt_num_absent(void) {
+  double d;
+  uint64_t bits = TS_OPT_NUM_UNDEF;
+  memcpy(&d, &bits, sizeof d);
+  return d;
+}
+
 // Little-endian reads, so a hash computed here and one the compiler computed
 // for the same bytes are the same number on any host. On a little-endian
 // machine both fold to nothing.

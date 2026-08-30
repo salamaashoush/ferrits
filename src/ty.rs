@@ -367,6 +367,8 @@ impl Repr {
 impl Ty {
     /// True when values of this type are a single pointer, so `T | null` costs
     /// nothing beyond allowing the null pointer.
+    ///
+    /// See `opt_boxed`: a `number` is not one of these and still needs no box.
     pub fn is_ptr(&self) -> bool {
         // Every builtin object is one, which is the whole of the table.
         builtin(self).is_some()
@@ -411,6 +413,9 @@ impl Ty {
             Ty::Bool => "i1",
             Ty::Void => "void",
             Ty::Never => "void",
+            // An optional number is a double with two of its NaNs spoken for,
+            // so it is held exactly as a number is. See `opt_boxed`.
+            Ty::Opt(inner, _) if **inner == Ty::Num => "double",
             _ => "ptr",
         }
     }
@@ -419,6 +424,8 @@ impl Ty {
     pub fn ll_repr(&self, r: Repr) -> &'static str {
         match self {
             Ty::Num => r.ll(),
+            // An optional number is always the double form: the absence is a
+            // NaN, and an `i64` has no room for one.
             other => other.ll(),
         }
     }
@@ -725,4 +732,35 @@ pub fn unknown_members() -> Vec<Ty> {
         Ty::Array(Box::new(Ty::Unknown)),
         Ty::Dict(Box::new(Ty::Unknown)),
     ]
+}
+
+/// The two doubles that stand for `undefined` and `null` in an optional number.
+///
+/// A `number | undefined` is a double rather than a pointer to one. There is no
+/// spare *value* in a double, which is what this file used to say and why an
+/// optional number allocated; but there are spare NaNs. Every NaN is one value
+/// to a program, `Number.isNaN` is true for all of them and nothing can print
+/// one apart from another, so two payloads no arithmetic produces are free to
+/// take. V8 reserves a NaN the same way and for the same reason.
+///
+/// Neither is the NaN a division by zero makes, which is `0xFFF8` with an empty
+/// payload, nor the one the specification names, which is `0x7FF8` with an
+/// empty payload.
+///
+/// Every test against them is on the bits: `fcmp` answers false for a NaN
+/// compared with itself, which is the whole point and also the trap.
+pub const OPT_NUM_UNDEF: u64 = 0x7FF8_0000_0000_0011;
+pub const OPT_NUM_NULL: u64 = 0x7FF8_0000_0000_0012;
+
+/// Whether `T | null` has to put `T` on the heap to make room for the absence.
+///
+/// A pointer has the null address and a number has its spare NaNs. Everything
+/// else, which is `boolean`, is boxed.
+pub fn opt_boxed(inner: &Ty) -> bool {
+    !inner.is_ptr() && *inner != Ty::Num
+}
+
+/// The bits that stand for an absent optional number.
+pub fn opt_num_absent(n: Nullish) -> u64 {
+    if n.undef { OPT_NUM_UNDEF } else { OPT_NUM_NULL }
 }

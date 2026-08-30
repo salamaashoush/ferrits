@@ -243,6 +243,11 @@ impl<'a> Builder<'a> {
             Ty::Undef if !want.is_opt() && !want.is_ptr() => {
                 return (RValue::Use(zero_of(want, wr)), want.clone(), wr)
             }
+            // An optional number's absence is one of its spare NaNs. Passing
+            // the null pointer through would store a pointer in a double.
+            Ty::Null | Ty::Undef if is_opt_num(want) => {
+                return (RValue::Use(zero_of(want, wr)), want.clone(), wr)
+            }
             Ty::Null | Ty::Undef => return (rv, want.clone(), wr),
             _ => {}
         }
@@ -301,7 +306,15 @@ impl<'a> Builder<'a> {
                 (rv, want.clone(), wr)
             }
             (Ty::Opt(inner, _), got) if !got.is_opt() => {
-                if inner.is_ptr() {
+                if !crate::ty::opt_boxed(inner) {
+                    // A number's absence is a NaN, so the value is the value:
+                    // what has to happen is the representation change, because
+                    // an optional number is always the double form.
+                    if **inner == Ty::Num {
+                        let o = self.materialise(rv, ty.clone(), repr);
+                        let o = self.coerce(o, ty, repr, Repr::F64);
+                        return (RValue::Use(o), want.clone(), wr);
+                    }
                     (rv, want.clone(), wr)
                 } else {
                     let o = self.materialise(rv, ty.clone(), repr);
@@ -310,6 +323,12 @@ impl<'a> Builder<'a> {
                 }
             }
             (w, Ty::Opt(inner, _)) if !w.is_opt() => {
+                if **inner == Ty::Num {
+                    // The double is already there; only the representation the
+                    // reader wants may differ.
+                    let o = self.materialise(rv, ty, repr);
+                    return self.convert(RValue::Use(o), Ty::Num, Repr::F64, w, wr);
+                }
                 if inner.is_ptr() {
                     (rv, w.clone(), wr)
                 } else {

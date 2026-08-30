@@ -124,18 +124,17 @@ void *ts_stdio_is_tty(TsStdio *s) {
 }
 
 // The terminal's size, and `undefined` when there is no terminal to ask.
-static void *size_box(TsStdio *s, int want_rows) {
-  if (!is_tty(s)) return NULL;
+// The size, or the absence of one. An optional number is a double, so this
+// answers a double: there is nothing to allocate.
+static double size_of(TsStdio *s, int want_rows) {
+  if (!is_tty(s)) return tsi_opt_num_absent();
   struct winsize ws;
-  if (ioctl(s->fd, TIOCGWINSZ, &ws) < 0) return NULL;
-  double v = want_rows ? (double)ws.ws_row : (double)ws.ws_col;
-  double *box = ts_alloc(8);
-  memcpy(box, &v, sizeof v);
-  return box;
+  if (ioctl(s->fd, TIOCGWINSZ, &ws) < 0) return tsi_opt_num_absent();
+  return want_rows ? (double)ws.ws_row : (double)ws.ws_col;
 }
 
-void *ts_stdio_columns(TsStdio *s) { return size_box(s, 0); }
-void *ts_stdio_rows(TsStdio *s) { return size_box(s, 1); }
+double ts_stdio_columns(TsStdio *s) { return size_of(s, 0); }
+double ts_stdio_rows(TsStdio *s) { return size_of(s, 1); }
 
 // `getColorDepth`, which node answers from the environment before it answers
 // from the terminal: `NO_COLOR` and `FORCE_COLOR` win over what the terminal

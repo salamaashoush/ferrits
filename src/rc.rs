@@ -70,7 +70,7 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::Tuple(_)
             | Ty::Fn(_)
             | Ty::Promise(_)
-    ) || matches!(ty, Ty::Opt(inner, _) if !inner.is_ptr())
+    ) || matches!(ty, Ty::Opt(inner, _) if crate::ty::opt_boxed(inner))
 }
 
 /// The pair of counting operations for a type the runtime names on its own.
@@ -80,7 +80,7 @@ pub fn runtime_counts(ty: &Ty) -> bool {
 pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
     // A `number | undefined` is a pointer to a boxed double, so the outer type
     // is what decides here rather than what it is optional over.
-    if matches!(ty, Ty::Opt(inner, _) if !inner.is_ptr()) {
+    if matches!(ty, Ty::Opt(inner, _) if crate::ty::opt_boxed(inner)) {
         return Some(("ts_obj_dup", "ts_box_drop"));
     }
     // A builtin object's pair comes from the one row that also holds its

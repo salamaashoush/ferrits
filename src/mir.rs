@@ -842,7 +842,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Tuple(_) => true,
         // `number | undefined` is a pointer to a boxed double, so it is
         // allocated even though a bare `number` is not.
-        Ty::Opt(inner, _) => rc_managed(inner) || !inner.is_ptr(),
+        Ty::Opt(inner, _) => rc_managed(inner) || crate::ty::opt_boxed(inner),
         // Only a callback's declared return position in `src/api/` has this,
         // and a value never does: what a body answers is the value or the
         // promise, and it is counted as whichever it is.

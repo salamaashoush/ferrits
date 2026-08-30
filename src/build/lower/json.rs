@@ -89,7 +89,7 @@ impl<'a> Builder<'a> {
             let inner = (**inner).clone();
             // A number or a boolean under an option is a box rather than the
             // value, so the branch that has one reads through it.
-            let held = if inner.is_ptr() {
+            let held = if !crate::ty::opt_boxed(&inner) {
                 v
             } else {
                 self.into_temp(RValue::Unbox(v, inner.clone()), inner.clone(), Repr::F64)

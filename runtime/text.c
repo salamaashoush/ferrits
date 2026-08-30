@@ -1443,16 +1443,13 @@ static int code_point_at(TsString *s, int64_t k, uint32_t *cp, int *pair) {
 
 // `undefined` outside the string, which is what the lib types it as and what
 // makes it different from `charCodeAt`, whose answer there is NaN.
-void *ts_str_code_point_at(TsString *s, double i) {
+double ts_str_code_point_at(TsString *s, double i) {
   uint32_t cp;
   int pair;
-  if (!code_point_at(s, to_integer(i), &cp, &pair)) return NULL;
+  if (!code_point_at(s, to_integer(i), &cp, &pair)) return tsi_opt_num_absent();
   // Landing on the second half of a pair answers that half, exactly as
   // `charCodeAt` would: only the first half names the whole code point.
-  double v = pair == 2 ? (double)(0xDC00u + ((cp - 0x10000u) & 0x3FFu)) : (double)cp;
-  double *box = ts_alloc(8);
-  memcpy(box, &v, sizeof v);
-  return box;
+  return pair == 2 ? (double)(0xDC00u + ((cp - 0x10000u) & 0x3FFu)) : (double)cp;
 }
 
 double ts_str_char_code_at(TsString *s, double i) {
