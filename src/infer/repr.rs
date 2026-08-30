@@ -152,8 +152,32 @@ impl<'a> Infer<'a> {
             match top {
                 crate::loader::Top::Fn(f) => {
                     let Some(id) = &f.id else { continue };
-                    let Some(name) = self.fn_key(id.name.as_str()).cloned() else { continue };
-                    let sig = self.a.fns[&name].clone();
+                    // A generic function has no name in scope: what it is
+                    // called is decided per set of type arguments. Every
+                    // instantiation is the same body, and a type argument has
+                    // to be pointer-shaped, so how a number in it is held is
+                    // one answer; the first instantiation is where it is
+                    // worked out and `unify_instance_reprs` gives it to the
+                    // rest. Without this the body was never walked at all and
+                    // `return n` handed back an `i64` the caller read as a
+                    // `double`.
+                    let name = match self.fn_key(id.name.as_str()).cloned() {
+                        Some(n) => n,
+                        None => {
+                            let node = f.node_id();
+                            match self
+                                .a
+                                .instances
+                                .iter()
+                                .find(|i| i.node == node && i.scope == 0)
+                                .map(|i| i.key.clone())
+                            {
+                                Some(k) => k,
+                                None => continue,
+                            }
+                        }
+                    };
+                    let Some(sig) = self.a.fns.get(&name).cloned() else { continue };
                     self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                     let prev = self.cur_fn.replace(FnKey::Free(name));
                     if let Some(b) = &f.body {
@@ -1124,6 +1148,14 @@ impl<'a> Infer<'a> {
             return sig.ret_repr;
         }
 
+        // A generic call names no function: which body a set of type arguments
+        // picked is what inference worked out, and it is read here for the
+        // same reason the builder reads it. Falling through to `rp_args`
+        // answered `F64` for a call whose body returns an `i64`, and the
+        // caller then read the bits as a double.
+        if let Some(key) = self.a.call_target.get(&(0, c.node_id())).cloned() {
+            return self.rp_named_call(&key, c);
+        }
         let Expression::Identifier(id) = &c.callee else { return self.rp_args(c) };
         let Some(name) = self.fn_key(id.name.as_str()).cloned() else { return self.rp_args(c) };
         self.rp_named_call(&name, c)

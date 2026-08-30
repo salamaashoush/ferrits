@@ -357,3 +357,40 @@ fn param_named(t: &TSType<'_>, names: &[String]) -> Option<String> {
     let n = id.name.as_str();
     names.iter().any(|p| p == n).then(|| n.to_string())
 }
+
+impl Infer<'_> {
+    /// The representations every instantiation of one declaration shares.
+    ///
+    /// They are the same body and a type argument has to be pointer-shaped, so
+    /// how a number in it is held cannot depend on which instantiation this
+    /// is. The fixpoint walks the first; this is what hands its answer to the
+    /// others, and what stops a caller of the second reading an `i64` as a
+    /// `double`.
+    pub(super) fn unify_instance_reprs(&mut self) {
+        let mut first: HashMap<NodeId, (Vec<Repr>, Repr)> = HashMap::default();
+        for inst in &self.a.instances {
+            if inst.scope != 0 {
+                continue;
+            }
+            if let Some(sig) = self.a.fns.get(&inst.key) {
+                first.insert(inst.node, (sig.param_repr.clone(), sig.ret_repr));
+            }
+        }
+        let rest: Vec<(String, NodeId)> = self
+            .a
+            .instances
+            .iter()
+            .filter(|i| i.scope != 0)
+            .map(|i| (i.key.clone(), i.node))
+            .collect();
+        for (key, node) in rest {
+            let Some((params, ret)) = first.get(&node).cloned() else { continue };
+            let Some(sig) = self.a.fns.get_mut(&key) else { continue };
+            if sig.param_repr != params || sig.ret_repr != ret {
+                sig.param_repr = params;
+                sig.ret_repr = ret;
+                self.changed = true;
+            }
+        }
+    }
+}

@@ -830,6 +830,10 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
             // function pointer, so they must agree on how a `number` is
             // passed and returned.
             inf.unify_virtual_reprs();
+            // Every instantiation of one generic function is the same body, so
+            // they hold a number the same way. The first is the one the
+            // fixpoint walked; the rest take its answer.
+            inf.unify_instance_reprs();
             if !inf.changed {
                 break;
             }
