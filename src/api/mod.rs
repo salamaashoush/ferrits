@@ -601,6 +601,11 @@ fn surfaces() -> &'static rustc_hash::FxHashSet<&'static str> {
 /// through to whatever `method_on` does with it: the iterator, generator,
 /// promise, group and signal surfaces are still arms there.
 pub fn surface_of(t: &Ty) -> Option<&'static str> {
+    // A builtin object's surface comes from the one row that also holds
+    // its counting pair, so the two cannot name different types.
+    if let Some(x) = crate::ty::builtin(t.inner()) {
+        return x.surface;
+    }
     match t.inner() {
         Ty::TypedArray(p) => Some(match p {
             crate::ty::Prim::U8 => "Uint8Array.prototype",
@@ -617,31 +622,13 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         // to be an arm of the receiver match in `build/call.rs` and the doc
         // above said so.
         Ty::Promise(_) => Some("Promise.prototype"),
-        Ty::Stats => Some("Stats.prototype"),
-        Ty::Date => Some("Date.prototype"),
-        Ty::Stdio => Some("WriteStream.prototype"),
-        Ty::Console => Some("Console.prototype"),
-        Ty::FileHandle => Some("FileHandle.prototype"),
-        Ty::Socket => Some("Socket.prototype"),
-        Ty::Listener => Some("Listener.prototype"),
-        Ty::Server => Some("Server.prototype"),
-        Ty::Request => Some("Request.prototype"),
-        Ty::Response => Some("Response.prototype"),
         Ty::ReadableStream(_) => Some("ReadableStream.prototype"),
         Ty::StreamReader(_) => Some("ReadableStreamDefaultReader.prototype"),
         Ty::StreamController(_) => Some("ReadableStreamDefaultController.prototype"),
         Ty::WritableStream(_) => Some("WritableStream.prototype"),
         Ty::StreamWriter(_) => Some("WritableStreamDefaultWriter.prototype"),
-        Ty::WritableController => Some("WritableStreamDefaultController.prototype"),
         Ty::TransformStream(..) => Some("TransformStream.prototype"),
         Ty::TransformController(_) => Some("TransformStreamDefaultController.prototype"),
-        Ty::TextDecoderStream => Some("TextDecoderStream.prototype"),
-        Ty::TextEncoderStream => Some("TextEncoderStream.prototype"),
-        Ty::Url => Some("URL.prototype"),
-        Ty::SearchParams => Some("URLSearchParams.prototype"),
-        Ty::Headers => Some("Headers.prototype"),
-        Ty::TextDecoder => Some("TextDecoder.prototype"),
-        Ty::TextEncoder => Some("TextEncoder.prototype"),
         _ => None,
     }
 }

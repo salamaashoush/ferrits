@@ -317,8 +317,10 @@ impl Ty {
     /// True when values of this type are a single pointer, so `T | null` costs
     /// nothing beyond allowing the null pointer.
     pub fn is_ptr(&self) -> bool {
-        matches!(
-            self,
+        // Every builtin object is one, which is the whole of the table.
+        builtin(self).is_some()
+            || matches!(
+                self,
             Ty::Str
                 | Ty::StrLit(_)
                 | Ty::StrSet(_)
@@ -334,33 +336,13 @@ impl Ty {
                 | Ty::Iter(_)
                 | Ty::Gen(_)
                 | Ty::AsyncGen(_)
-                | Ty::Controller
-                | Ty::Signal
-                | Ty::Stats
-                | Ty::Date
-                | Ty::Stdio
-                | Ty::Console
-                | Ty::FileHandle
-                | Ty::Socket
-                | Ty::Listener
-                | Ty::Server
-                | Ty::Request
-                | Ty::Response
-                | Ty::Headers
-                | Ty::TextDecoder
-                | Ty::TextEncoder
                 | Ty::ReadableStream(_)
                 | Ty::StreamReader(_)
                 | Ty::StreamController(_)
                 | Ty::WritableStream(_)
                 | Ty::StreamWriter(_)
-                | Ty::WritableController
                 | Ty::TransformStream(..)
                 | Ty::TransformController(_)
-                | Ty::TextDecoderStream
-                | Ty::TextEncoderStream
-                | Ty::Url
-                | Ty::SearchParams
                 | Ty::Awaitable(_)
                 | Ty::Group(_)
                 | Ty::Tuple(_)
@@ -579,4 +561,70 @@ impl std::fmt::Display for Ty {
             }
         }
     }
+}
+
+/// A builtin object type: a counted runtime pointer carrying no type of its
+/// own, so one value is the whole of the variant.
+///
+/// These were five lines each in four files that could not be read together:
+/// `is_ptr` here, `surface_of` in `api`, `runtime_counts` and `counting_ops`
+/// in `rc`, `rc_managed` in `mir`, `elem_ops_symbol` in `emit`. Every one of
+/// those is a `matches!` or an `Option`, so leaving a type out of one is a
+/// leak or a double free rather than a compile error. One row now.
+///
+/// The name is not here. `Display` keeps its own exhaustive `match`, which is
+/// the last place the compiler still refuses to build until a new variant is
+/// accounted for, and duplicating the name would mean two answers that could
+/// disagree.
+pub struct Builtin {
+    pub ty: Ty,
+    /// The API table's name for its members. `AbortController` and
+    /// `AbortSignal` have none: their methods are still arms in `method_on`.
+    pub surface: Option<&'static str>,
+    /// The counting pair. Rows share one where several types are one runtime
+    /// object: a `Request` and a `Response`, a `Socket` and a `Listener`.
+    pub counts: (&'static str, &'static str),
+    /// The element operations an array of these needs.
+    pub elem_ops: &'static str,
+}
+
+const fn b(
+    ty: Ty,
+    surface: Option<&'static str>,
+    counts: (&'static str, &'static str),
+    elem_ops: &'static str,
+) -> Builtin {
+    Builtin { ty, surface, counts, elem_ops }
+}
+
+pub static BUILTINS: &[Builtin] = &[
+    b(Ty::Console, Some("Console.prototype"), ("ts_console_dup", "ts_console_drop"), "@ts_elem_console"),
+    b(Ty::Stdio, Some("WriteStream.prototype"), ("ts_stdio_dup", "ts_stdio_drop"), "@ts_elem_stdio"),
+    b(Ty::Date, Some("Date.prototype"), ("ts_date_dup", "ts_date_drop"), "@ts_elem_date"),
+    b(Ty::Stats, Some("Stats.prototype"), ("ts_stats_dup", "ts_stats_drop"), "@ts_elem_stats"),
+    b(Ty::FileHandle, Some("FileHandle.prototype"), ("ts_fh_dup", "ts_fh_drop"), "@ts_elem_fh"),
+    b(Ty::Socket, Some("Socket.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
+    b(Ty::Listener, Some("Listener.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
+    b(Ty::Server, Some("Server.prototype"), ("ts_http_dup", "ts_http_drop"), "@ts_elem_http"),
+    b(Ty::Request, Some("Request.prototype"), ("ts_msg_dup", "ts_msg_drop"), "@ts_elem_msg"),
+    b(Ty::Response, Some("Response.prototype"), ("ts_msg_dup", "ts_msg_drop"), "@ts_elem_msg"),
+    b(Ty::Headers, Some("Headers.prototype"), ("ts_headers_dup", "ts_headers_drop"), "@ts_elem_headers"),
+    b(Ty::TextDecoder, Some("TextDecoder.prototype"), ("ts_coder_dup", "ts_coder_drop"), "@ts_elem_coder"),
+    b(Ty::TextEncoder, Some("TextEncoder.prototype"), ("ts_coder_dup", "ts_coder_drop"), "@ts_elem_coder"),
+    b(Ty::WritableController, Some("WritableStreamDefaultController.prototype"), ("ts_writable_dup", "ts_writable_drop"), "@ts_elem_writable"),
+    b(Ty::TextDecoderStream, Some("TextDecoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),
+    b(Ty::TextEncoderStream, Some("TextEncoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),
+    b(Ty::Url, Some("URL.prototype"), ("ts_url_dup", "ts_url_drop"), "@ts_elem_url"),
+    b(Ty::SearchParams, Some("URLSearchParams.prototype"), ("ts_params_dup", "ts_params_drop"), "@ts_elem_params"),
+    b(Ty::Controller, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
+    b(Ty::Signal, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
+];
+
+/// The row for a type, where it is one of these.
+///
+/// By discriminant, so it costs nothing and cannot be fooled by a variant that
+/// grows a payload later: it would stop matching rather than match wrongly.
+pub fn builtin(t: &Ty) -> Option<&'static Builtin> {
+    let d = std::mem::discriminant(t);
+    BUILTINS.iter().find(|x| std::mem::discriminant(&x.ty) == d)
 }

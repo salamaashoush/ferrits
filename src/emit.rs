@@ -849,6 +849,9 @@ impl<'a> Emitter<'a> {
         if matches!(elem, Ty::Opt(inner, _) if !inner.is_ptr()) {
             return self.rt_eops("@ts_elem_box");
         }
+        if let Some(x) = crate::ty::builtin(elem.inner()) {
+            return self.rt_eops(x.elem_ops);
+        }
         match elem.inner() {
             Ty::Str => self.rt_eops("@ts_elem_str"),
             // A typed array is a `TsArray` whose own element operations are
@@ -860,13 +863,6 @@ impl<'a> Emitter<'a> {
             Ty::Iter(_) => self.rt_eops("@ts_elem_iter"),
             Ty::Gen(_) => self.rt_eops("@ts_elem_gen"),
             Ty::AsyncGen(_) => self.rt_eops("@ts_elem_agen"),
-            Ty::Controller | Ty::Signal => self.rt_eops("@ts_elem_signal"),
-            Ty::Stats => self.rt_eops("@ts_elem_stats"),
-            Ty::Date => self.rt_eops("@ts_elem_date"),
-            Ty::Stdio => self.rt_eops("@ts_elem_stdio"),
-            Ty::Console => self.rt_eops("@ts_elem_console"),
-            Ty::FileHandle => self.rt_eops("@ts_elem_fh"),
-            Ty::Socket | Ty::Listener => self.rt_eops("@ts_elem_watch"),
             Ty::ReadableStream(_) => self.rt_eops("@ts_elem_stream"),
             Ty::StreamReader(_) => self.rt_eops("@ts_elem_reader"),
             Ty::StreamController(_) | Ty::TransformController(_) => {
@@ -879,12 +875,6 @@ impl<'a> Emitter<'a> {
             Ty::TransformStream(..) | Ty::TextDecoderStream | Ty::TextEncoderStream => {
                 self.rt_eops("@ts_elem_transform")
             }
-            Ty::Url => self.rt_eops("@ts_elem_url"),
-            Ty::SearchParams => self.rt_eops("@ts_elem_params"),
-            Ty::Server => self.rt_eops("@ts_elem_http"),
-            Ty::Request | Ty::Response => self.rt_eops("@ts_elem_msg"),
-            Ty::Headers => self.rt_eops("@ts_elem_headers"),
-            Ty::TextDecoder | Ty::TextEncoder => self.rt_eops("@ts_elem_coder"),
             Ty::Group(_) => self.rt_eops("@ts_elem_group"),
             Ty::Promise(_) => self.rt_eops("@ts_elem_promise"),
             Ty::Map(..) | Ty::Set(_) => self.rt_eops("@ts_elem_map"),

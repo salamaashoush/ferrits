@@ -39,7 +39,8 @@ use crate::ty::{Repr, Ty};
 /// type, so that widening this predicate is the only change needed as the
 /// runtime grows headers for the rest.
 pub fn runtime_counts(ty: &Ty) -> bool {
-    matches!(
+    crate::ty::builtin(ty.inner()).is_some()
+        || matches!(
         ty.inner(),
         Ty::Str
             | Ty::Array(_)
@@ -47,33 +48,13 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::Iter(_)
             | Ty::Gen(_)
             | Ty::AsyncGen(_)
-            | Ty::Controller
-            | Ty::Signal
-            | Ty::Stats
-            | Ty::Date
-            | Ty::Stdio
-            | Ty::Console
-            | Ty::FileHandle
-            | Ty::Socket
-            | Ty::Listener
-            | Ty::Server
-            | Ty::Request
-            | Ty::Response
-            | Ty::Headers
-            | Ty::TextDecoder
-            | Ty::TextEncoder
             | Ty::ReadableStream(_)
             | Ty::StreamReader(_)
             | Ty::StreamController(_)
             | Ty::WritableStream(_)
             | Ty::StreamWriter(_)
-            | Ty::WritableController
             | Ty::TransformStream(..)
             | Ty::TransformController(_)
-            | Ty::TextDecoderStream
-            | Ty::TextEncoderStream
-            | Ty::Url
-            | Ty::SearchParams
             | Ty::Group(_)
             | Ty::Map(..)
             | Ty::Set(_)
@@ -99,6 +80,11 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
     if matches!(ty, Ty::Opt(inner, _) if !inner.is_ptr()) {
         return Some(("ts_obj_dup", "ts_box_drop"));
     }
+    // A builtin object's pair comes from the one row that also holds its
+    // surface, so the two cannot disagree about which type they describe.
+    if let Some(x) = crate::ty::builtin(ty.inner()) {
+        return Some(x.counts);
+    }
     match ty.inner() {
         Ty::Str => Some(("ts_str_dup", "ts_str_drop")),
         // A typed array is a `TsArray` whose element operations are null,
@@ -107,26 +93,15 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         Ty::Iter(_) => Some(("ts_iter_dup", "ts_iter_drop")),
         Ty::Gen(_) => Some(("ts_gen_dup", "ts_gen_drop")),
         Ty::AsyncGen(_) => Some(("ts_agen_dup", "ts_agen_drop")),
-        Ty::Controller | Ty::Signal => Some(("ts_signal_dup", "ts_signal_drop")),
-        Ty::Stats => Some(("ts_stats_dup", "ts_stats_drop")),
-        Ty::Date => Some(("ts_date_dup", "ts_date_drop")),
         // The three descriptors outlive every value that names them, so the
         // pair is a no-op and the count never moves.
-        Ty::Stdio => Some(("ts_stdio_dup", "ts_stdio_drop")),
-        Ty::Console => Some(("ts_console_dup", "ts_console_drop")),
         // The drop closes the descriptor if `close` did not, which is what
         // makes a handle owned rather than a number that happens to be open.
-        Ty::FileHandle => Some(("ts_fh_dup", "ts_fh_drop")),
         // One object under two names, so one pair. The drop deregisters the
         // descriptor before it closes it, which is what keeps the poller from
         // holding a tag whose socket has gone.
-        Ty::Socket | Ty::Listener => Some(("ts_watch_dup", "ts_watch_drop")),
-        Ty::Server => Some(("ts_http_dup", "ts_http_drop")),
         // One object under two names again, and the drop is what frees the
         // bytes a request copied when a handler kept it past its turn.
-        Ty::Request | Ty::Response => Some(("ts_msg_dup", "ts_msg_drop")),
-        Ty::Headers => Some(("ts_headers_dup", "ts_headers_drop")),
-        Ty::TextDecoder | Ty::TextEncoder => Some(("ts_coder_dup", "ts_coder_drop")),
         // The drop cancels a stream still being filled, which is what stops a
         // connection reading a body the program has stopped looking at.
         Ty::ReadableStream(_) => Some(("ts_stream_dup", "ts_stream_drop")),
@@ -153,8 +128,6 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         }
         // Two objects rather than one under two names, because the link
         // between them is counted in one direction: the params holds the URL.
-        Ty::Url => Some(("ts_url_dup", "ts_url_drop")),
-        Ty::SearchParams => Some(("ts_params_dup", "ts_params_drop")),
         Ty::Group(_) => Some(("ts_group_dup", "ts_group_drop")),
         Ty::Map(..) | Ty::Set(_) => Some(("ts_map_dup", "ts_map_drop")),
         Ty::Fn(_) => Some(("ts_obj_dup", "ts_closure_drop")),
