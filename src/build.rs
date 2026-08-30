@@ -14,8 +14,8 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
 
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use oxc_ast::ast::*;
 use oxc_semantic::Semantic;
 use oxc_span::{GetSpan, Span};
@@ -50,7 +50,7 @@ struct SavedState<'a> {
     unwind: Vec<BlockId>,
     cleanups: Vec<Cleanup<'a>>,
     this_local: Option<LocalId>,
-    reachable: std::collections::HashSet<BlockId>,
+    reachable: HashSet<BlockId>,
     dead: bool,
 }
 
@@ -157,7 +157,7 @@ pub struct Builder<'a> {
     /// Arrays a store in the loop being lowered may index without checking
     /// whether it grows them, because the loop was split on a test that says
     /// they are already long enough. See `for_stmt`.
-    no_grow: std::collections::HashSet<SymbolId>,
+    no_grow: HashSet<SymbolId>,
     loops: Vec<LoopTargets>,
     labels: HashMap<String, LoopTargets>,
     pending_label: Option<String>,
@@ -167,7 +167,7 @@ pub struct Builder<'a> {
     dead: bool,
     /// Blocks some terminator names. Anything else is unreachable, and a join
     /// both arms left by returning is exactly that.
-    reachable: std::collections::HashSet<BlockId>,
+    reachable: HashSet<BlockId>,
     /// The receiver of the method being built, which is its first local.
     this_local: Option<LocalId>,
     /// Top-level bindings some function body reads, which live at module scope
@@ -205,7 +205,7 @@ pub struct Builder<'a> {
     string_index: HashMap<String, u32>,
     /// Runtime helpers this module calls, so only those are declared.
     pub used_rt: std::collections::BTreeSet<&'static str>,
-    taken_globals: std::collections::HashSet<String>,
+    taken_globals: HashSet<String>,
     /// Globals a static field lives in, named by the class that declared it.
     static_globals: std::collections::BTreeMap<String, &'static str>,
     /// The `JSON.stringify` being lowered writes the compact form, so a
@@ -222,31 +222,31 @@ impl<'a> Builder<'a> {
             file: 0,
             body: Body::new(String::new(), (Ty::Void, Repr::Int)),
             cur: 0,
-            vars: HashMap::new(),
-            no_grow: std::collections::HashSet::new(),
+            vars: HashMap::default(),
+            no_grow: HashSet::default(),
             loops: Vec::new(),
-            labels: HashMap::new(),
+            labels: HashMap::default(),
             pending_label: None,
             span: Span::default(),
             dead: false,
-            reachable: std::collections::HashSet::new(),
+            reachable: HashSet::default(),
             this_local: None,
             unwind: Vec::new(),
             unwind_entry: Vec::new(),
             fn_thunks: std::collections::BTreeSet::new(),
             cleanups: Vec::new(),
             strings: Vec::new(),
-            string_index: HashMap::new(),
+            string_index: HashMap::default(),
             used_rt: std::collections::BTreeSet::new(),
-            globals: HashMap::new(),
+            globals: HashMap::default(),
             envs: Vec::new(),
             frames: Vec::new(),
-            frame_of: HashMap::new(),
+            frame_of: HashMap::default(),
             extra: Vec::new(),
             param_cells: Vec::new(),
             param_boxes: Vec::new(),
             param_patterns: Vec::new(),
-            taken_globals: std::collections::HashSet::new(),
+            taken_globals: HashSet::default(),
             static_globals: std::collections::BTreeMap::new(),
             json_compact: false,
         }

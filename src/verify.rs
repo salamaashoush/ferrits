@@ -12,8 +12,8 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashSet;
 
+use rustc_hash::FxHashSet as HashSet;
 use crate::mir::*;
 
 pub struct Problem {
@@ -106,7 +106,7 @@ pub fn verify(body: &Body) -> Result<(), Vec<Problem>> {
             Term::If { cond, .. } => check_operand(body, cond, nlocals, &at, &mut p),
             Term::Switch { scrutinee, arms, .. } => {
                 check_operand(body, scrutinee, nlocals, &at, &mut p);
-                let mut seen = HashSet::new();
+                let mut seen = HashSet::default();
                 for (c, _) in arms {
                     if !seen.insert(format!("{c}")) {
                         p.push(problem(body, &at, &format!("switches on {c} twice")));

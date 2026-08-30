@@ -21,7 +21,7 @@
 // The consumers land in the commits that follow this one.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::fmt::Write as _;
 
 use oxc_span::Span;
@@ -157,7 +157,7 @@ impl Body {
     }
 
     pub fn predecessors(&self) -> HashMap<BlockId, Vec<BlockId>> {
-        let mut m: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+        let mut m: HashMap<BlockId, Vec<BlockId>> = HashMap::default();
         for b in 0..self.blocks.len() as BlockId {
             for s in self.successors(b) {
                 m.entry(s).or_default().push(b);
@@ -205,10 +205,9 @@ impl Body {
 ///
 /// A call through a closure or a vtable is assumed to unwind. The callee is
 /// not known here, and being wrong in that direction only costs optimisation.
-pub fn unwinding_bodies(bodies: &[Body]) -> std::collections::HashSet<String> {
-    use std::collections::{HashMap, HashSet};
-    let mut calls: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut unwinds: HashSet<String> = HashSet::new();
+pub fn unwinding_bodies(bodies: &[Body]) -> HashSet<String> {
+    let mut calls: HashMap<&str, Vec<&str>> = HashMap::default();
+    let mut unwinds: HashSet<String> = HashSet::default();
 
     for body in bodies {
         let mut direct: Vec<&str> = Vec::new();
@@ -276,8 +275,14 @@ pub fn unwinding_bodies(bodies: &[Body]) -> std::collections::HashSet<String> {
 /// These are the landing pads: control arrives from the unwinder rather than
 /// from a branch, so each one opens with a `landingpad` and LLVM requires that
 /// nothing else jump to it.
-pub fn pad_blocks(body: &Body) -> std::collections::HashSet<BlockId> {
-    let mut out = std::collections::HashSet::new();
+///
+/// Ordered, because `split_shared_pads` walks this to make a block per pad and
+/// a `HashSet` walks in an order that varies per process: two pads in one body
+/// were numbered either way round, so the same source compiled to two
+/// different-looking modules. Same program both times, but nothing downstream
+/// could be compared against a previous run.
+pub fn pad_blocks(body: &Body) -> std::collections::BTreeSet<BlockId> {
+    let mut out = std::collections::BTreeSet::new();
     for b in &body.blocks {
         match &b.term {
             Term::Call { unwind: Some(u), .. }
@@ -293,8 +298,8 @@ pub fn pad_blocks(body: &Body) -> std::collections::HashSet<BlockId> {
 
 /// Every block something reaches by an ordinary branch rather than by
 /// unwinding.
-pub fn plain_branch_targets(body: &Body) -> std::collections::HashSet<BlockId> {
-    let mut out = std::collections::HashSet::new();
+pub fn plain_branch_targets(body: &Body) -> std::collections::BTreeSet<BlockId> {
+    let mut out = std::collections::BTreeSet::new();
     for b in 0..body.blocks.len() as BlockId {
         match &body.blocks[b as usize].term {
             Term::Call { ret, .. } | Term::Await { ret, .. } | Term::Yield { ret, .. } => {

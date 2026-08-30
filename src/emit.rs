@@ -9,6 +9,7 @@
 
 #![allow(dead_code)]
 
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
@@ -64,7 +65,7 @@ pub struct Emitter<'a> {
     /// into the module text until that body is finished.
     pending_globals: Vec<String>,
     /// Alias sets, one per distinct kind of location.
-    tbaa: std::collections::HashMap<String, u32>,
+    tbaa: HashMap<String, u32>,
     /// Which of the runtime's element-operation tables this module named.
     rt_eops_used: std::collections::BTreeSet<String>,
     /// Stack slots for objects the escape analysis kept out of the heap. They
@@ -74,7 +75,7 @@ pub struct Emitter<'a> {
     /// Element types whose `TsElemOps` constant has been asked for.
     eops: std::collections::BTreeMap<String, Ty>,
     /// The LLVM type held in each module global.
-    global_ll: std::collections::HashMap<String, &'static str>,
+    global_ll: HashMap<String, &'static str>,
     /// The unwind edge the call being emitted carries, as the label it returns
     /// to and the pad it unwinds to. Set only while a `Term::Call` that has one
     /// is being written, which is what turns `call` into `invoke`.
@@ -87,7 +88,7 @@ pub struct Emitter<'a> {
     personality_used: bool,
     /// The bodies an exception can leave, which are the ones that must not
     /// claim `nounwind`.
-    unwinding: std::collections::HashSet<String>,
+    unwinding: HashSet<String>,
     /// Whether any function in the module needed the attribute set without
     /// `nounwind` in it.
     unwind_attr_used: bool,
@@ -118,7 +119,7 @@ impl<'a> Emitter<'a> {
             invoke: None,
             has_pads: false,
             personality_used: false,
-            unwinding: std::collections::HashSet::new(),
+            unwinding: HashSet::default(),
             unwind_attr_used: false,
             used_rt: BTreeSet::new(),
             drains_loop: true,
@@ -132,11 +133,11 @@ impl<'a> Emitter<'a> {
             cells: std::collections::BTreeMap::new(),
             union_tables: std::collections::BTreeSet::new(),
             pending_globals: Vec::new(),
-            tbaa: std::collections::HashMap::new(),
+            tbaa: HashMap::default(),
             rt_eops_used: std::collections::BTreeSet::new(),
             frame_allocas: Vec::new(),
             eops: std::collections::BTreeMap::new(),
-            global_ll: std::collections::HashMap::new(),
+            global_ll: HashMap::default(),
         }
     }
 
@@ -532,7 +533,7 @@ impl<'a> Emitter<'a> {
         // A block nothing reaches has been emptied by `rc::finish_unwind_edges`,
         // so skipping it drops no code and nothing can branch to it: every
         // reference to one is in another unreachable block, which goes too.
-        let reachable: std::collections::HashSet<BlockId> = b.rpo().into_iter().collect();
+        let reachable: HashSet<BlockId> = b.rpo().into_iter().collect();
         for (i, blk) in b.blocks.iter().enumerate() {
             let id = i as BlockId;
             if !reachable.contains(&id)

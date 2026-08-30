@@ -11,6 +11,11 @@ oxc_parser = "=0.146.0"
 oxc_semantic = "=0.146.0"
 oxc_span = "=0.146.0"
 oxc_syntax = "=0.146.0"
+# The same hasher oxc already pulls in. Keys here are node, symbol and block
+# ids, which are small integers: SipHash exists to survive hostile keys and
+# these come from the file being compiled. It is also seeded rather than
+# random, so what the compiler emits no longer varies between runs.
+rustc-hash = "=2.1.3"
 
 # The compiler contains no `unsafe`, and this is what keeps it that way. Every
 # pointer trick in this project lives under `runtime/`, where C can be held to

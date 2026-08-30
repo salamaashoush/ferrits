@@ -36,7 +36,7 @@
 //! load and a branch, and `examples/conformance/await_ordering.ts` holds every
 //! line of that.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::mir::*;
 use crate::ty::{Repr, Ty};
@@ -76,7 +76,7 @@ pub fn split(body: &mut Body, frames: &mut [Vec<FrameSlot>]) {
     }
 
     let frame_local = body.params[0];
-    let mut slot_of: HashMap<LocalId, u32> = HashMap::new();
+    let mut slot_of: HashMap<LocalId, u32> = HashMap::default();
     let mut targets: Vec<(i64, BlockId)> = Vec::new();
 
     for (i, at) in awaits.iter().enumerate() {

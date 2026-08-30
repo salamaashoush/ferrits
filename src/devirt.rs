@@ -17,8 +17,8 @@
 //! assignment from anywhere else and the local is unknown, which is the safe
 //! answer.
 
-use std::collections::HashMap;
 
+use rustc_hash::FxHashMap as HashMap;
 use crate::mir::*;
 
 pub fn run(body: &mut Body) -> usize {

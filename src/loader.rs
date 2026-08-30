@@ -14,7 +14,7 @@
 //! because a reference resolves through the file's own scoping table and that
 //! table cannot be renumbered.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
@@ -112,7 +112,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
     let mut l = Loader {
         alloc,
         units: Vec::new(),
-        by_path: HashMap::new(),
+        by_path: HashMap::default(),
         errors: Vec::new(),
         // Node id 0 belongs to no file. A node the semantic builder never
         // reached keeps it, and a lookup with it finds nothing, which is what

@@ -28,7 +28,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::mir::*;
 use crate::ty::{Repr, Ty};
@@ -424,8 +424,8 @@ pub(crate) fn terminator_writes(t: &Term) -> Option<LocalId> {
 /// each block.
 pub(crate) fn live_out_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
     let n = body.blocks.len();
-    let mut live_in: Vec<HashSet<LocalId>> = vec![HashSet::new(); n];
-    let mut live_out: Vec<HashSet<LocalId>> = vec![HashSet::new(); n];
+    let mut live_in: Vec<HashSet<LocalId>> = vec![HashSet::default(); n];
+    let mut live_out: Vec<HashSet<LocalId>> = vec![HashSet::default(); n];
 
     // Reverse postorder reversed is a good order for a backward analysis, and
     // the loop runs to a fixed point regardless.
@@ -436,7 +436,7 @@ pub(crate) fn live_out_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
     while changed {
         changed = false;
         for &b in &order {
-            let mut out = HashSet::new();
+            let mut out = HashSet::default();
             for s in body.successors(b) {
                 out.extend(live_in[s as usize].iter().copied());
             }
@@ -478,7 +478,7 @@ fn live_in_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
     // Recomputing the in-sets from the out-sets is one more backward sweep and
     // keeps the two definitions in one place.
     let out = live_out_sets(body);
-    let mut ins = HashMap::new();
+    let mut ins = HashMap::default();
     for b in 0..body.blocks.len() as BlockId {
         let mut cur = out[&b].clone();
         let blk = &body.blocks[b as usize];
@@ -974,7 +974,7 @@ fn mark_borrowed_params(body: &mut Body) {
     if params.is_empty() {
         return;
     }
-    let mut retained: HashSet<LocalId> = HashSet::new();
+    let mut retained: HashSet<LocalId> = HashSet::default();
     let note = |o: &Operand, retained: &mut HashSet<LocalId>| {
         if let Some(l) = o.local() {
             retained.insert(l);
@@ -1135,7 +1135,7 @@ fn rewrite_block(
     // control lands afterwards.
     let mut post_call: Vec<LocalId> = Vec::new();
     if !term_last.is_empty() && terminator_borrows(&body.blocks[b as usize].term) {
-        let mut seen: HashSet<LocalId> = HashSet::new();
+        let mut seen: HashSet<LocalId> = HashSet::default();
         for l in term_last {
             if seen.insert(l) {
                 post_call.push(l);
@@ -1168,7 +1168,7 @@ fn rewrite_block(
         //
         // A statement can read the same local more than once, as `s === s`
         // does. That is still one value and one release.
-        let mut released: HashSet<LocalId> = HashSet::new();
+        let mut released: HashSet<LocalId> = HashSet::default();
         for l in reads.iter().copied() {
             if counted(body, l)
                 && !live.contains(&l)
