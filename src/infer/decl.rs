@@ -711,7 +711,10 @@ impl<'a> Infer<'a> {
     /// is built with, the arm a narrowing selects and the switch the drop
     /// emits all index this list.
     pub(super) fn intern_sum(&mut self, mut members: Vec<Ty>) -> u32 {
-        members.sort_by_key(|t| format!("{t:?}"));
+        // The order is the type's own rather than a string built out of it:
+        // this runs once per union the program spells, and formatting every
+        // member to compare them was an allocation per member per union.
+        members.sort();
         for m in &members {
             let next = self.a.sum_types.len() as u32;
             self.a.sum_types.entry(m.clone()).or_insert(next);

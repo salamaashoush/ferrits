@@ -239,6 +239,43 @@ impl<'a> Builder<'a> {
             Ty::Null | Ty::Undef => return (rv, want.clone(), wr),
             _ => {}
         }
+        // A tagged type inside an option is still tagged. The `Opt` arms below
+        // hand a pointer straight through when the payload is one, and a cell
+        // is a pointer, so a narrowed `V | undefined` came out still a cell and
+        // was then read as whatever the branch had proved it was.
+        let tagged = |t: &Ty| matches!(t, Ty::Sum(_) | Ty::Unknown);
+        if tagged(want.inner()) || tagged(ty.inner()) {
+            let (w, g) = (want.inner().clone(), ty.inner().clone());
+            // Two tagged types whose members agree are the same value: the tag
+            // in the cell is the member's own, so it reads the same in both.
+            if tagged(&w) && tagged(&g) {
+                return (rv, want.clone(), wr);
+            }
+            if tagged(&w) {
+                // Widening puts the value in a cell and writes which member it
+                // is. It goes to the member's own type first, so a `number`
+                // held as an `i64` becomes the `double` every cell agrees on
+                // and a `"--help"` becomes the `string` the type declares.
+                if let Some(m) = self.tagged_member_for(&w, &g) {
+                    let mr = if m.is_num() { Repr::F64 } else { repr };
+                    let (rv, ty, repr) = self.convert(rv, ty, repr, &m, mr);
+                    let o = self.materialise(rv, ty, repr);
+                    let tag = self.a.sum_tag(&m).expect("a member of a sum is interned");
+                    return (RValue::SumNew { tag, value: o }, want.clone(), wr);
+                }
+                return (rv, ty, repr);
+            }
+            // Narrowing out of one. A tag test has already decided which member
+            // is in the cell, so this is the load that reads it.
+            if let Some(m) = self.tagged_member_for(&g, want.inner()) {
+                let mr = if m.is_num() { Repr::F64 } else { wr };
+                let o = self.materialise(rv, ty, repr);
+                let got =
+                    self.into_temp(RValue::SumGet { value: o, ty: m.clone() }, m.clone(), mr);
+                return self.convert(RValue::Use(got), m, mr, want, wr);
+            }
+            return (rv, ty, repr);
+        }
         match (want, &ty) {
             // Fields are laid out base first, so a `Derived*` is a valid
             // `Base*` and, once a test has proved which it is, back again.
@@ -249,38 +286,6 @@ impl<'a> Builder<'a> {
             // original type, so a narrowed read went on looking like a union.
             (Ty::Shape(_), Ty::Union(_)) | (Ty::Union(_), Ty::Shape(_)) => {
                 (rv, want.clone(), wr)
-            }
-            // Two tagged types whose members agree are the same value: the
-            // tag in the cell is the member's own, so it reads the same in
-            // both. That covers a sum widening into an `unknown` as well as
-            // one sum into another.
-            (Ty::Sum(_) | Ty::Unknown, Ty::Sum(_) | Ty::Unknown) => (rv, want.clone(), wr),
-            // Widening into a sum puts the value in a cell and writes which
-            // member it is. The value is converted to the member's own type
-            // first, so a `number` held as an `i64` becomes the `double` every
-            // cell agrees on and a `"--help"` becomes the `string` the sum
-            // declares.
-            (Ty::Sum(_) | Ty::Unknown, _) => {
-                let Some(m) = self.tagged_member_for(want, &ty) else {
-                    return (rv, ty, repr);
-                };
-                let mr = if m.is_num() { Repr::F64 } else { repr };
-                let (rv, ty, repr) = self.convert(rv, ty, repr, &m, mr);
-                let o = self.materialise(rv, ty, repr);
-                let tag = self.a.sum_tag(&m).expect("a member of a sum is interned");
-                (RValue::SumNew { tag, value: o }, want.clone(), wr)
-            }
-            // Narrowing out of one. A tag test has already decided which
-            // member is in the cell, so this is the load that reads it.
-            (w, Ty::Sum(_) | Ty::Unknown) => {
-                let Some(m) = self.tagged_member_for(&ty, w) else {
-                    return (rv, ty, repr);
-                };
-                let mr = if m.is_num() { Repr::F64 } else { wr };
-                let o = self.materialise(rv, ty, repr);
-                let got = self.into_temp(RValue::SumGet { value: o, ty: m.clone() }, m.clone(), mr);
-                let (rv, ty, repr) = (RValue::Use(got), m, mr);
-                self.convert(rv, ty, repr, w, wr)
             }
             (Ty::Opt(inner, _), got) if !got.is_opt() => {
                 if inner.is_ptr() {
@@ -564,6 +569,37 @@ impl<'a> Builder<'a> {
             self.concat_leaves(&b.right, &mut leaves);
             let parts = self.concat_operands(&leaves)?;
             return Ok(self.join_parts(parts));
+        }
+
+        // `typeof x === "string"` over a tagged value is a test on the tag,
+        // not a string built and then compared.
+        //
+        // Lowering the two halves separately builds one of six literals and
+        // calls `ts_str_eq` on it, which is a switch, an allocation-free but
+        // pointer-chasing compare, and six blocks of MIR for every test a
+        // program writes. The question being asked is which shape the cell
+        // holds, and the tag is that answer already.
+        if matches!(
+            b.operator,
+            BinaryOperator::StrictEquality
+                | BinaryOperator::StrictInequality
+                | BinaryOperator::Equality
+                | BinaryOperator::Inequality
+        ) {
+            let eq = matches!(
+                b.operator,
+                BinaryOperator::StrictEquality | BinaryOperator::Equality
+            );
+            let pair = typeof_literal(&b.left, &b.right)
+                .or_else(|| typeof_literal(&b.right, &b.left));
+            if let Some((arg, word)) = pair {
+                let at = self.a.ty.get(&arg.node_id()).cloned();
+                if let Some(at) = at {
+                    if matches!(at.inner(), Ty::Sum(_) | Ty::Unknown) {
+                        return self.typeof_tag_test(arg, &at, &word, eq);
+                    }
+                }
+            }
         }
 
         // `x instanceof C`. The hierarchy answers most of these outright: a
@@ -1035,7 +1071,89 @@ impl<'a> Builder<'a> {
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Str, Repr::F64))
     }
 
-    /// `typeof` over a sum, as a switch on the tag its cell carries.
+    /// `typeof x === "word"` where `x` is tagged, as a test on the tag.
+    ///
+    /// The members answering that word are a set of tags, so the whole test is
+    /// a compare per tag and an `or` between them, and usually there is one.
+    /// `undefined` is the null pointer, which is why the null case is a branch
+    /// rather than another tag: reading a tag out of it would fault.
+    fn typeof_tag_test(
+        &mut self,
+        arg: &'a Expression<'a>,
+        at: &Ty,
+        word: &str,
+        eq: bool,
+    ) -> R<(RValue, Ty, Repr)> {
+        let of = at.inner().clone();
+        let members = self.a.tagged_members(&of).unwrap_or_default();
+        let tags: Vec<i64> = members
+            .iter()
+            .filter(|m| crate::ty::type_of_name(m) == word)
+            .filter_map(|m| self.a.sum_tag(m).map(i64::from))
+            .collect();
+
+        let (rv, t, r) = self.expr(arg)?;
+        let v = self.materialise(rv, t, r);
+
+        let out = self.temp(Ty::Bool, Repr::Int);
+        let join = self.fresh();
+        let nullable = at.nullish().is_some_and(|n| n.undef) || of == Ty::Unknown;
+        if nullable {
+            let isnull = self.into_temp(
+                RValue::Binary(BinOp::Eq, v.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let yes = self.fresh();
+            let no = self.fresh();
+            self.terminate(Term::If { cond: isnull, then: yes, else_: no });
+            self.start(yes);
+            self.emit(StmtKind::Assign(
+                Place::Local(out),
+                RValue::Use(Operand::Const(Const::Bool((word == "undefined") == eq))),
+            ));
+            self.terminate(Term::Goto(join));
+            self.start(no);
+        }
+
+        let mut acc: Option<Operand> = None;
+        if !tags.is_empty() {
+            let tag = self.into_temp(RValue::SumTag(v), Ty::Num, Repr::Int);
+            for t in tags {
+                let one = self.into_temp(
+                    RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(t))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                acc = Some(match acc {
+                    None => one,
+                    Some(prev) => self.into_temp(
+                        RValue::Binary(BinOp::BitOr, prev, one),
+                        Ty::Bool,
+                        Repr::Int,
+                    ),
+                });
+            }
+        }
+        // No member answers that word, so the test is settled: nothing this
+        // value can hold is a `function`, whatever the tag turns out to be.
+        let hit = acc.unwrap_or(Operand::Const(Const::Bool(false)));
+        let rv = if eq {
+            RValue::Use(hit)
+        } else {
+            RValue::Unary(UnOp::Not, hit)
+        };
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok((
+            RValue::Use(Operand::Copy(Place::Local(out))),
+            Ty::Bool,
+            Repr::Int,
+        ))
+    }
+
+    /// `typeof` over a sum, as a switch on the tag its cell carries.    /// `typeof` over a sum, as a switch on the tag its cell carries.
     ///
     /// The null case comes first when the type admits one, because reading a
     /// tag out of the null pointer is a fault rather than an answer, and
@@ -1313,4 +1431,17 @@ impl<'a> Builder<'a> {
         };
         Ok((RValue::Use(result), ty, repr))
     }
+}
+
+/// `typeof e` compared against a string literal, as the pair a tag test needs.
+fn typeof_literal<'x>(
+    a: &'x Expression<'x>,
+    b: &'x Expression<'x>,
+) -> Option<(&'x Expression<'x>, String)> {
+    let Expression::UnaryExpression(u) = a else { return None };
+    if u.operator != UnaryOperator::Typeof {
+        return None;
+    }
+    let Expression::StringLiteral(sl) = b else { return None };
+    Some((&u.argument, sl.value.as_str().to_string()))
 }

@@ -1,5 +1,5 @@
 /// The TypeScript-level type. This is what `tsc` would say.
-#[derive(Clone, PartialEq, Eq, Debug, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum Ty {
     Num,
     Bool,
@@ -263,7 +263,7 @@ pub enum Ty {
 ///
 /// The store truncates, which is `ToUint8` exactly, so `a[0] = 300` reads back
 /// as 44 the way it does under node without a case for it anywhere.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum Prim {
     U8,
 }
@@ -298,7 +298,7 @@ impl Prim {
 }
 
 /// Which of `null` and `undefined` a value may be.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub struct Nullish {
     pub null: bool,
     pub undef: bool,
@@ -317,7 +317,7 @@ impl Nullish {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub struct FnTy {
     pub params: Vec<Ty>,
     pub ret: Ty,

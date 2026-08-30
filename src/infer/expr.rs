@@ -52,14 +52,20 @@ impl<'a> Infer<'a> {
     }
 
     /// The member of a tagged type a literal is going to be.
+    ///
+    /// The expression is checked before the type: this runs for every
+    /// expression that has a hint at all, and reaching for a tagged type's
+    /// member list first meant copying one per expression in the program.
     fn member_hint(&self, e: &Expression<'a>, hint: &Ty) -> Option<Ty> {
-        let members = self.a.tagged_members(hint.inner())?;
         let want: fn(&Ty) -> bool = match e {
             Expression::ArrayExpression(_) => |t| matches!(t, Ty::Array(_)),
             Expression::ObjectExpression(_) => |t| matches!(t, Ty::Dict(_) | Ty::Shape(_)),
             _ => return None,
         };
-        members.into_iter().find(|m| want(m))
+        if !matches!(hint.inner(), Ty::Sum(_) | Ty::Unknown) {
+            return None;
+        }
+        self.a.tagged_members(hint.inner())?.into_iter().find(|m| want(m))
     }
 
     fn tc_expr_inner(&mut self, e: &'a Expression<'a>, hint: Option<&Ty>) -> Ty {
@@ -1403,6 +1409,26 @@ impl<'a> Infer<'a> {
     /// `if (x)`, `if (x !== null)`, and their negations.
     pub(super) fn narrow(&mut self, test: &'a Expression<'a>, positive: bool) -> Vec<(String, Option<Ty>)> {
         use BinaryOperator as B;
+        // `a && b` is true only where both are, so the branch that took it
+        // knows everything either side proved. `a || b` is false only where
+        // both are, which is the same rule read from the other end.
+        //
+        // The left is narrowed first and stays narrowed while the right is,
+        // which is what makes `c !== undefined && typeof c === "number"` reach
+        // the second test with an option already ruled out.
+        if let Expression::LogicalExpression(l) = test {
+            let both = match l.operator {
+                LogicalOperator::And => positive,
+                LogicalOperator::Or => !positive,
+                LogicalOperator::Coalesce => false,
+            };
+            if both {
+                let mut saved = self.narrow(&l.left, positive);
+                saved.extend(self.narrow(&l.right, positive));
+                return saved;
+            }
+            return Vec::new();
+        }
         // `remove` is which nullish members the true branch rules out.
         // `x instanceof C` proves `x` is a `C` on the branch that took it, which
         // is the only way to reach a subclass's own members from a base-typed
@@ -1730,8 +1756,15 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Undoing what a test narrowed, in the order an undo log has to be
+    /// replayed: last first.
+    ///
+    /// `a && b` narrows twice, and both may be about the same name. Replaying
+    /// forwards would restore what the left test found and then overwrite it
+    /// with what the right one did, leaving the name narrowed after the branch
+    /// it was narrowed in.
     pub(super) fn unnarrow(&mut self, saved: Vec<(String, Option<Ty>)>) {
-        for (k, t) in saved {
+        for (k, t) in saved.into_iter().rev() {
             match t {
                 Some(t) => self.narrowed.insert(k, t),
                 None => self.narrowed.remove(&k),

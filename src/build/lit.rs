@@ -346,6 +346,13 @@ impl<'a> Builder<'a> {
     /// something that then read it as a string and faulted, a long way from
     /// the cause. A type with no string form is named here instead.
     pub(in crate::build) fn to_string_op(&mut self, o: Operand, ty: &Ty, repr: Repr, span: Span) -> R<Operand> {
+        // A tagged value is whichever shape the tag says, so its string form
+        // is a switch and one arm per shape. The option around it is the null
+        // pointer, which is `"undefined"`, and that is tested first because
+        // reading a tag out of it would fault rather than answer.
+        if matches!(ty.inner(), Ty::Sum(_) | Ty::Unknown) {
+            return self.tagged_to_string(o, ty, span);
+        }
         let helper: &'static str = match (ty, repr) {
             // A literal string type and a union of them are held exactly as a
             // `string` is, so they are already in string form.
@@ -369,5 +376,102 @@ impl<'a> Builder<'a> {
         };
         let rv = self.rt_call(helper, vec![o], Ty::Str, Repr::F64);
         Ok(self.into_temp(rv, Ty::Str, Repr::F64))
+    }
+
+    /// The string form of a tagged value, as a switch over its shapes.
+    ///
+    /// An array's is its elements joined by commas, which is what
+    /// `Array.prototype.toString` does and what a template literal writes; a
+    /// record's is `[object Object]`, which is what a plain object's is.
+    fn tagged_to_string(&mut self, o: Operand, ty: &Ty, span: Span) -> R<Operand> {
+        let of = ty.inner().clone();
+        let members = self.a.tagged_members(&of).unwrap_or_default();
+        let out = self.temp(Ty::Str, Repr::F64);
+        let join = self.fresh();
+
+        let nullish = ty.nullish().is_some_and(|n| n.undef) || of == Ty::Unknown;
+        if nullish {
+            let cond = self.into_temp(
+                RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let yes = self.fresh();
+            let no = self.fresh();
+            self.terminate(Term::If { cond, then: yes, else_: no });
+            self.start(yes);
+            let i = self.intern("undefined");
+            self.emit(StmtKind::Assign(
+                Place::Local(out),
+                RValue::Use(Operand::Const(Const::Str(i))),
+            ));
+            self.terminate(Term::Goto(join));
+            self.start(no);
+        }
+
+        let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
+        let mut arms: Vec<(Const, BlockId)> = Vec::new();
+        let mut plan: Vec<(BlockId, Ty)> = Vec::new();
+        for m in &members {
+            let Some(t) = self.a.sum_tag(m) else { continue };
+            let b = self.fresh();
+            arms.push((Const::Int(i64::from(t)), b));
+            plan.push((b, m.clone()));
+        }
+        let default = self.fresh();
+        self.terminate(Term::Switch { scrutinee: tag, arms, default });
+        for (b, m) in plan {
+            self.start(b);
+            let word = match &m {
+                Ty::Null => Some("null"),
+                Ty::Dict(_) | Ty::Shape(_) => Some("[object Object]"),
+                _ => None,
+            };
+            let v = match word {
+                Some(w) => {
+                    let i = self.intern(w);
+                    Operand::Const(Const::Str(i))
+                }
+                None => {
+                    let mr = if m.is_num() { Repr::F64 } else { Repr::F64 };
+                    let inner = self.into_temp(
+                        RValue::SumGet { value: o.clone(), ty: m.clone() },
+                        m.clone(),
+                        mr,
+                    );
+                    match &m {
+                        Ty::Array(e) => {
+                            let e = (**e).clone();
+                            let er = self.a.elem_repr(&e);
+                            let kind = crate::rt::elem_kind(&e, er == Repr::Int);
+                            let i = self.intern(",");
+                            let rv = self.rt_call(
+                                "ts_array_join",
+                                vec![
+                                    inner,
+                                    Operand::Const(Const::Str(i)),
+                                    Operand::Const(Const::Int(kind as i64)),
+                                ],
+                                Ty::Str,
+                                Repr::F64,
+                            );
+                            self.into_temp(rv, Ty::Str, Repr::F64)
+                        }
+                        _ => self.to_string_op(inner, &m, mr, span)?,
+                    }
+                }
+            };
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
+            self.terminate(Term::Goto(join));
+        }
+        self.start(default);
+        let i = self.intern("undefined");
+        self.emit(StmtKind::Assign(
+            Place::Local(out),
+            RValue::Use(Operand::Const(Const::Str(i))),
+        ));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(Operand::Copy(Place::Local(out)))
     }
 }

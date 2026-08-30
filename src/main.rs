@@ -72,6 +72,7 @@ const C_FEATURE_MACROS: &[&str] = &[
 ];
 
 fn main() {
+    let t0 = std::time::Instant::now();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
 
     // `tsllvm build|run|check|emit <file>`; a bare file argument still builds.
@@ -178,6 +179,13 @@ fn main() {
             }
         };
     infer::Infer::finish_layouts(&mut analysis);
+    // Which pass a compilation is spending its time in. `TSLLVM_RC_STATS`
+    // already reports what the counting did; this is the same shape of answer
+    // for how long each half took, and it is what settled that the type
+    // checker was not the cost.
+    if std::env::var_os("TSLLVM_PHASES").is_some() {
+        eprintln!("infer: {} ms", t0.elapsed().as_millis());
+    }
 
     if show_repr {
         dump_repr(&analysis, &graph);
@@ -222,6 +230,7 @@ fn main() {
     }
 
     let module_name = input.file_name().unwrap().to_string_lossy().to_string();
+    let t1 = std::time::Instant::now();
     let ir = match build_via_mir(&graph, &analysis, &module_name, fast_math) {
         Ok(ir) => ir,
         Err(e) => {
@@ -230,6 +239,9 @@ fn main() {
         }
     };
 
+    if std::env::var_os("TSLLVM_PHASES").is_some() {
+        eprintln!("total mir and ir: {} ms", t1.elapsed().as_millis());
+    }
     if cmd == Cmd::Check {
         eprintln!("{}: ok", input.display());
         return;
@@ -855,6 +867,8 @@ fn build_via_mir(
     module_name: &str,
     fast_math: bool,
 ) -> Result<String, infer::Error> {
+    let tp = std::time::Instant::now();
+    let phase = std::env::var_os("TSLLVM_PHASES").is_some();
     let mut b = build::Builder::new(analysis, graph);
     b.declare_globals();
     b.declare_statics();
@@ -867,6 +881,10 @@ fn build_via_mir(
     // Before counting, because the spill of a live local into the frame is an
     // ordinary field store and the release pass has to see it as one. That is
     // what makes a dropped task release what it was holding.
+    if phase {
+        eprintln!("  build mir: {} ms ({} bodies)", tp.elapsed().as_millis(), bodies.len());
+    }
+    let tc = std::time::Instant::now();
     let mut frames = std::mem::take(&mut b.frames);
     for body in &mut bodies {
         coro::split(body, &mut frames);
@@ -876,6 +894,10 @@ fn build_via_mir(
     // What each container slot holds, so a store can release what it replaces.
     // Built after the split, because a coroutine frame grows a slot per local
     // that turns out to live across an `await`.
+    if phase {
+        eprintln!("  coro: {} ms", tc.elapsed().as_millis());
+    }
+    let tr = std::time::Instant::now();
     let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types());
     for body in &mut bodies {
         if let Err(problems) = verify::verify(body) {
@@ -907,6 +929,10 @@ fn build_via_mir(
             std::process::exit(1);
         }
     }
+    if phase {
+        eprintln!("  rc+verify: {} ms", tr.elapsed().as_millis());
+    }
+    let te = std::time::Instant::now();
     let strings = b.strings.clone();
     let mut e = emit::Emitter::new(analysis, &strings);
     e.envs = std::mem::take(&mut b.envs);
@@ -914,7 +940,11 @@ fn build_via_mir(
     e.fn_thunks = std::mem::take(&mut b.fn_thunks);
     e.fast_math = fast_math;
     e.globals_of(&b.global_defs());
-    Ok(e.module(&bodies, module_name))
+    let ir = e.module(&bodies, module_name);
+    if phase {
+        eprintln!("  emit: {} ms ({} bytes)", te.elapsed().as_millis(), ir.len());
+    }
+    Ok(ir)
 }
 
 fn fail(msg: &str) -> ! {
