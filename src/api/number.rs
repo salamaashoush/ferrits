@@ -15,10 +15,10 @@ members! {
         fn isFinite(Num) -> Bool = Lower::Custom(crate::build::lower::number::statik);
         fn isNaN(Num) -> Bool = Lower::Custom(crate::build::lower::number::statik);
         fn isSafeInteger(Num) -> Bool = Lower::Custom(crate::build::lower::number::statik);
-        // Both take a string, which the arm this replaced typed as a number
-        // and then never checked, and both are a plain call: the radix
-        // `parseInt` takes was being dropped because the lowering asked the
-        // table for one argument and then read a second that was never there.
+        // Both take a string. The arm this replaced typed the argument as a
+        // number and never checked it, so every caller handed it a string and
+        // nothing said so; the declaration says it now. Both are a plain call,
+        // radix included, which is what the arm was doing by hand.
         fn parseFloat(Str) -> Num = Lower::Rt("ts_parse_float", &[At(0)]);
         opt1 parseInt(Str, Num) -> Num = Lower::Rt("ts_parse_int", &[At(0), AtOr(1, F(0.0))]);
     }
