@@ -1343,6 +1343,12 @@ impl<'a> Builder<'a> {
         let base = ot.inner().clone();
         let m_span = span;
 
+        // A pattern's members and the string members that take one, which are
+        // not in the table because what they lower to is the matcher emitted
+        // for that pattern.
+        if let Some(r) = self.regex_method(&recv, &base, &prop, c, ty.clone(), repr, m_span)? {
+            return Ok(r);
+        }
         // The table decides both halves. A member that lowers to a helper goes
         // through `table_method`; one whose lowering is control flow names it
         // on the line that declares it, which is what used to be a `match` on

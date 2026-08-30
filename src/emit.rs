@@ -269,6 +269,19 @@ impl<'a> Emitter<'a> {
             );
         }
 
+        // One matcher per pattern the program wrote. They are leaves: no
+        // allocation, nothing counted, nothing that can unwind, so none of the
+        // machinery a body goes through applies and they are written as IR
+        // directly.
+        for (i, re) in self.a.regexes.iter().enumerate() {
+            if crate::regex::emit::needs_decoder(re) {
+                self.rt_used("ts_re_cp");
+            }
+            self.rt_used("ts_str_flatten");
+            self.rt_used("ts_str_bytes");
+            m.push_str(&crate::regex::emit::matcher(re, &format!("ts.re.{i}")));
+        }
+
         for name in self.fn_thunks.clone() {
             m.push_str(&self.fn_thunk(&name));
         }

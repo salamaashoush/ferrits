@@ -1,0 +1,321 @@
+// What a compiled pattern needs from the runtime.
+//
+// The matching itself is emitted by the compiler and is not here: see
+// `src/regex/emit.rs`. What is here is the two things a matcher cannot do
+// for itself, decoding one character above ASCII and building the strings an
+// operation over a whole subject answers with.
+
+#include "rt.h"
+#include "text.h"
+#include "collections.h"
+
+#include "buf.h"
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+// One code point and its width, packed so a matcher gets both from one call:
+// the point in the high bits and the width in the low three.
+//
+// Only reached for a byte with its top bit set, which in a valid subject is
+// the start of a two, three or four byte sequence. A subject that is not valid
+// UTF-8 cannot reach here: every string in this runtime was built from one.
+int64_t ts_re_cp(const char *at, int64_t len, int64_t pos) {
+  const unsigned char *p = (const unsigned char *)at;
+  int64_t left = len - pos;
+  unsigned c = p[0];
+  unsigned a = p[1] & 0x3Fu, b = p[2] & 0x3Fu, e = p[3] & 0x3Fu;
+  if (c < 0xE0u) {
+    if (left < 2) return ((int64_t)0xFFFD << 3) | 1;
+    return ((int64_t)(((c & 0x1Fu) << 6) | a) << 3) | 2;
+  }
+  if (c < 0xF0u) {
+    if (left < 3) return ((int64_t)0xFFFD << 3) | 1;
+    return ((int64_t)(((c & 0x0Fu) << 12) | (a << 6) | b) << 3) | 3;
+  }
+  if (left < 4) return ((int64_t)0xFFFD << 3) | 1;
+  return ((int64_t)(((c & 0x07u) << 18) | (a << 12) | (b << 6) | e) << 3) | 4;
+}
+
+// The matcher the compiler emitted for one pattern: where a match starting at
+// or after `from` begins, or -1, with the byte offsets of the whole match and
+// of every group written into `caps`.
+typedef int64_t (*TsReFn)(const char *d, int64_t len, int64_t from, int64_t *caps);
+
+// Sixteen groups is what fits without asking the caller for room. A pattern
+// with more is refused where it is written, so nothing here can overflow it.
+#define TS_RE_MAX_CAPS 16
+
+int32_t ts_re_test(TsString *s, void *fn) {
+  if (!s) return 0;
+  int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
+  const char *d = ts_str_flatten(s);
+  return ((TsReFn)fn)(d, s->len, 0, caps) >= 0;
+}
+
+// Where a match begins, as the UTF-16 index a program counts in, or -1.
+double ts_re_search(TsString *s, void *fn) {
+  if (!s) return -1;
+  int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
+  const char *d = ts_str_flatten(s);
+  int64_t at = ((TsReFn)fn)(d, s->len, 0, caps);
+  if (at < 0) return -1;
+  return (double)tsi_str_u16_at(s, at);
+}
+
+// The bytes of a match, for a caller stepping them itself. `caps` is the
+// caller's, so the group offsets are readable after this returns.
+int64_t ts_re_find(TsString *s, void *fn, int64_t from, int64_t *caps) {
+  if (!s) return -1;
+  const char *d = ts_str_flatten(s);
+  if (from > s->len) return -1;
+  return ((TsReFn)fn)(d, s->len, from, caps);
+}
+
+// Where the next attempt starts after a match, which is one character on when
+// the match was empty. Without that a pattern that matches nothing would find
+// the same nothing forever.
+static int64_t after(const char *d, int64_t len, int64_t start, int64_t end) {
+  if (end > start) return end;
+  if (end >= len) return len + 1;
+  int64_t w = ts_re_cp(d + end, len, end) & 7;
+  unsigned char c = (unsigned char)d[end];
+  return end + (c < 0x80 ? 1 : w);
+}
+
+// One replacement written into the buffer, expanding what the standard calls
+// `GetSubstitution`: `$$` is a dollar, `$&` the whole match, and `$1` a group.
+static void expand(TsBuf *out, const char *d, TsString *rep, const int64_t *caps,
+                   int32_t ngroups) {
+  const char *r = ts_str_flatten(rep);
+  int64_t n = rep->len;
+  for (int64_t i = 0; i < n; i++) {
+    if (r[i] != '$' || i + 1 >= n) {
+      tsi_buf_put(out, r + i, 1);
+      continue;
+    }
+    char c = r[i + 1];
+    if (c == '$') {
+      tsi_buf_put(out, "$", 1);
+      i++;
+    } else if (c == '&') {
+      tsi_buf_put(out, d + caps[0], (size_t)(caps[1] - caps[0]));
+      i++;
+    } else if (c >= '0' && c <= '9') {
+      int g = c - '0';
+      int64_t used = 1;
+      if (i + 2 < n && r[i + 2] >= '0' && r[i + 2] <= '9'
+          && (g * 10 + (r[i + 2] - '0')) <= ngroups) {
+        g = g * 10 + (r[i + 2] - '0');
+        used = 2;
+      }
+      if (g < 1 || g > ngroups) {
+        tsi_buf_put(out, r + i, 1);
+        continue;
+      }
+      int64_t gs = caps[2 * g], ge = caps[2 * g + 1];
+      if (gs >= 0) tsi_buf_put(out, d + gs, (size_t)(ge - gs));
+      i += used;
+    } else {
+      tsi_buf_put(out, r + i, 1);
+    }
+  }
+}
+
+TsString *ts_re_replace(TsString *s, void *fn, int32_t ngroups, TsString *rep,
+                        int32_t global) {
+  if (!s) return NULL;
+  const char *d = ts_str_flatten(s);
+  int64_t len = s->len;
+  int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
+  TsBuf out = {0};
+  int64_t at = 0;
+  int any = 0;
+  while (at <= len) {
+    int64_t start = ((TsReFn)fn)(d, len, at, caps);
+    if (start < 0) break;
+    any = 1;
+    tsi_buf_put(&out, d + at, (size_t)(start - at));
+    expand(&out, d, rep, caps, ngroups);
+    at = after(d, len, start, caps[1]);
+    if (!global) break;
+    // An empty match keeps the character it stood before.
+    if (caps[1] == start && at <= len && at > start) {
+      tsi_buf_put(&out, d + start, (size_t)(at - start));
+    }
+  }
+  if (!any) {
+    free(out.data);
+    ts_str_dup(s);
+    return s;
+  }
+  if (at < len) tsi_buf_put(&out, d + at, (size_t)(len - at));
+  // The buffer's bytes become the string's, so nothing is copied and nothing
+  // is freed here: `tsi_str_alloc` takes the allocation.
+  return tsi_str_alloc(out.data, (int64_t)out.len);
+}
+
+TsArray *ts_re_split(TsString *s, void *fn) {
+  TsArray *parts = ts_array_new(8, 0, &ts_elem_str);
+  if (!s) return parts;
+  const char *d = ts_str_flatten(s);
+  int64_t len = s->len;
+  int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
+  // Splitting the empty string on a pattern that matches it answers nothing,
+  // which is the one case the loop below would get wrong.
+  if (len == 0) {
+    if (((TsReFn)fn)(d, len, 0, caps) < 0) {
+      TsString **slot = ts_array_push_slot(parts);
+      *slot = tsi_str_sub(s, 0, 0);
+    }
+    return parts;
+  }
+  int64_t at = 0, from = 0;
+  while (at <= len) {
+    int64_t start = ((TsReFn)fn)(d, len, at, caps);
+    if (start < 0 || start >= len) break;
+    if (caps[1] == start) {
+      // An empty match splits between characters rather than at one.
+      at = after(d, len, start, caps[1]);
+      if (start == from) continue;
+      TsString **slot = ts_array_push_slot(parts);
+      *slot = tsi_str_sub(s, from, start);
+      from = start;
+      continue;
+    }
+    TsString **slot = ts_array_push_slot(parts);
+    *slot = tsi_str_sub(s, from, start);
+    from = caps[1];
+    at = caps[1];
+  }
+  TsString **slot = ts_array_push_slot(parts);
+  *slot = tsi_str_sub(s, from, len);
+  return parts;
+}
+
+// What `String.prototype.match` answers without `g`: the whole match and each
+// group, or nothing.
+TsArray *ts_re_match(TsString *s, void *fn, int32_t ngroups) {
+  // A match that is not there is the program's `null`, which is a singleton
+  // the emitted module owns rather than the null pointer: that one is
+  // `undefined`, and a program can tell the two apart.
+  if (!s) return tsi_null;
+  const char *d = ts_str_flatten(s);
+  int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
+  if (((TsReFn)fn)(d, s->len, 0, caps) < 0) return tsi_null;
+  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  for (int g = 0; g <= ngroups; g++) {
+    TsString **slot = ts_array_push_slot(out);
+    int64_t a = caps[2 * g], b = caps[2 * g + 1];
+    *slot = a < 0 ? NULL : tsi_str_sub(s, a, b);
+  }
+  return out;
+}
+
+// Every match, which is what `match` with `g` answers: the matched text alone,
+// with no groups.
+TsArray *ts_re_match_all(TsString *s, void *fn) {
+  if (!s) return tsi_null;
+  const char *d = ts_str_flatten(s);
+  int64_t len = s->len;
+  int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
+  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  int64_t at = 0;
+  int any = 0;
+  while (at <= len) {
+    int64_t start = ((TsReFn)fn)(d, len, at, caps);
+    if (start < 0) break;
+    any = 1;
+    TsString **slot = ts_array_push_slot(out);
+    *slot = tsi_str_sub(s, caps[0], caps[1]);
+    at = after(d, len, start, caps[1]);
+  }
+  if (!any) {
+    ts_array_drop(out);
+    return tsi_null;
+  }
+  return out;
+}
+
+// A replacement whose replacer is a function, which the standard calls with
+// the match, then each group, then where the match was and the whole subject.
+//
+// The arity is a case per group count rather than anything variadic: the
+// compiler gives the lambda the full parameter list from the pattern, so the
+// two agree by construction, and a call through a pointer has to know its
+// signature. Five groups is where the cases stop, and a pattern with more is
+// refused where it is written.
+#define TS_RE_FN_MAX_GROUPS 4
+
+static TsString *call_replacer(TsClosureRef c, int32_t n, TsString **g, double at,
+                               TsString *s) {
+  void *e = c.env;
+  switch (n) {
+    case 0: {
+      TsString *(*f)(void *, TsString *, double, TsString *) = (TsString * (*)(void *, TsString *, double, TsString *)) c.code;
+      return f(e, g[0], at, s);
+    }
+    case 1: {
+      TsString *(*f)(void *, TsString *, TsString *, double, TsString *) = (TsString * (*)(void *, TsString *, TsString *, double, TsString *)) c.code;
+      return f(e, g[0], g[1], at, s);
+    }
+    case 2: {
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, double, TsString *) = (TsString * (*)(void *, TsString *, TsString *, TsString *, double, TsString *)) c.code;
+      return f(e, g[0], g[1], g[2], at, s);
+    }
+    case 3: {
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, double, TsString *) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, double, TsString *)) c.code;
+      return f(e, g[0], g[1], g[2], g[3], at, s);
+    }
+    default: {
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *)) c.code;
+      return f(e, g[0], g[1], g[2], g[3], g[4], at, s);
+    }
+  }
+}
+
+TsString *ts_re_replace_fn(TsString *s, void *fn, int32_t ngroups, void *closure,
+                           int32_t global) {
+  if (!s || !closure) return s;
+  TsClosureRef c = *(TsClosureRef *)closure;
+  const char *d = ts_str_flatten(s);
+  int64_t len = s->len;
+  int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
+  TsBuf out = {0};
+  int64_t at = 0;
+  int any = 0;
+  while (at <= len) {
+    int64_t start = ((TsReFn)fn)(d, len, at, caps);
+    if (start < 0) break;
+    any = 1;
+    tsi_buf_put(&out, d + at, (size_t)(start - at));
+    // The pieces the replacer is handed. A group that did not take part is
+    // `undefined`, which is the null pointer here.
+    TsString *g[TS_RE_FN_MAX_GROUPS + 2];
+    g[0] = tsi_str_sub(s, caps[0], caps[1]);
+    for (int k = 1; k <= ngroups && k <= TS_RE_FN_MAX_GROUPS + 1; k++) {
+      int64_t a = caps[2 * k], b = caps[2 * k + 1];
+      g[k] = a < 0 ? NULL : tsi_str_sub(s, a, b);
+    }
+    TsString *rep = call_replacer(c, ngroups, g, (double)tsi_str_u16_at(s, caps[0]), s);
+    if (rep) {
+      tsi_buf_put(&out, ts_str_flatten(rep), (size_t)rep->len);
+      ts_str_drop(rep);
+    }
+    for (int k = 0; k <= ngroups && k <= TS_RE_FN_MAX_GROUPS + 1; k++) ts_str_drop(g[k]);
+    int64_t nxt = after(d, len, start, caps[1]);
+    if (caps[1] == start && nxt <= len && nxt > start) {
+      tsi_buf_put(&out, d + start, (size_t)(nxt - start));
+    }
+    at = nxt;
+    if (!global) break;
+  }
+  if (!any) {
+    free(out.data);
+    ts_str_dup(s);
+    return s;
+  }
+  if (at < len) tsi_buf_put(&out, d + at, (size_t)(len - at));
+  return tsi_str_alloc(out.data, (int64_t)out.len);
+}

@@ -7,6 +7,7 @@ mod emit;
 mod infer;
 mod api;
 mod rc;
+mod regex;
 mod rt;
 mod ty;
 mod verify;
@@ -94,6 +95,20 @@ fn main() {
             Cmd::Emit
         }
         Some("abi-check") => return abi_check(),
+        // Prints the matcher for one pattern and stops. The generator is below
+        // the mid-level representation and answers in LLVM IR, so this is how
+        // it is exercised without a program around it.
+        Some("regex-ir") => {
+            let pat = args.get(1).cloned().unwrap_or_default();
+            let flags = args.get(2).cloned().unwrap_or_default();
+            match regex::parse(&pat, &flags) {
+                Ok(re) => {
+                    print!("{}", regex::emit::matcher(&re, "ts.re.test"));
+                    return;
+                }
+                Err(e) => fail(&e),
+            }
+        }
         _ => Cmd::Build,
     };
 
@@ -739,10 +754,11 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 22] = [
+const RUNTIME_UNITS: [&str; 23] = [
     "core.c", "text.c", "encoding.c", "collections.c", "bytes.c", "except.c",
     "poll.c", "pool.c", "sys.c", "fs.c", "net.c", "stream.c", "http.c",
     "url.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
+    "regex.c",
 ];
 
 /// The vendored ones, which are somebody else's code and are compiled without

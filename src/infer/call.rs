@@ -1593,6 +1593,14 @@ impl<'a> Infer<'a> {
                 self.err(m.span, format!("`{recv}` has no method `{prop}`"));
                 return Ty::Num;
             }
+            // A pattern's own members, and the string members that take one.
+            // They are not in the table because what they lower to is the
+            // matcher emitted for that pattern rather than a helper with the
+            // arguments rearranged, and because `replace` means two different
+            // things depending on whether its first argument is a pattern.
+            if let Some(t) = self.tc_regex_call(&recv, &prop, c, m.span) {
+                return t;
+            }
             // Every receiver surface is in the table now, so this is the only
             // place a method's signature comes from. A type the table does not
             // name falls through to the arms below, which is where the

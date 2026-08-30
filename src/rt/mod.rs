@@ -106,6 +106,7 @@ mod fs;
 mod http;
 mod iter;
 mod json;
+mod regex;
 mod math;
 mod net;
 mod path;
@@ -129,6 +130,7 @@ static TABLES: &[&[Rt]] = &[
     http::MEMBERS,
     iter::MEMBERS,
     json::MEMBERS,
+    regex::MEMBERS,
     math::MEMBERS,
     net::MEMBERS,
     path::MEMBERS,
@@ -148,9 +150,10 @@ pub fn count() -> usize {
     all().count()
 }
 
-/// The two the C tests in `runtime/tests` link against. Neither is compiler
-/// surface, so neither belongs in the table, and neither can be `static`.
-const TEST_ONLY: &[&str] = &["ts_stats_live", "ts_str_flatten"];
+/// What the C tests in `runtime/tests` link against and the compiler does not
+/// call. It is not compiler surface, so it does not belong in the table, and
+/// it cannot be `static`.
+const TEST_ONLY: &[&str] = &["ts_stats_live"];
 
 /// Checks this table against what the runtime actually compiles to.
 ///

@@ -102,6 +102,13 @@ pub enum Ty {
     /// same `kind` word. It is a variant of its own rather than an interned
     /// member list because it is recursive: two of the six are made of it.
     Unknown,
+    /// A regular expression whose pattern is known where it is written.
+    ///
+    /// It has no runtime object: what a use of it compiles to is a call to the
+    /// matcher emitted for that pattern, which is the whole point. A regular
+    /// expression whose pattern is not known is a compile error naming it,
+    /// because there is nothing to compile.
+    Regex,
     /// What a `function*` returns: a suspended state machine that hands back
     /// one value per `next()`. Unlike `Iter`, which is a snapshot the runtime
     /// already built, this is lazy and may never end.
@@ -583,6 +590,7 @@ impl std::fmt::Display for Ty {
             Ty::Union(i) => write!(f, "union#{i}"),
             Ty::Sum(i) => write!(f, "sum#{i}"),
             Ty::Unknown => f.write_str("unknown"),
+            Ty::Regex => f.write_str("RegExp"),
             Ty::StrLit(v) => write!(f, "\"{v}\""),
             Ty::StrSet(vs) => {
                 for (i, v) in vs.iter().enumerate() {

@@ -30,6 +30,7 @@ use crate::ty::{Nullish, Repr, Ty};
 mod util;
 mod decl;
 mod generic;
+mod regex;
 mod check;
 mod call;
 mod expr;
@@ -273,6 +274,15 @@ pub struct Analysis {
     /// type arguments picked, and inference is where that is worked out, so
     /// this is where the answer is written down rather than worked out twice.
     pub call_target: HashMap<(u32, NodeId), String>,
+    /// Every pattern the program writes, and which one each literal and each
+    /// `const` bound to one is.
+    ///
+    /// A pattern is compiled where it is written, so what a use of it needs is
+    /// the index: the emitter writes one matcher per entry and a call site
+    /// names it.
+    pub regexes: Vec<crate::regex::Regex>,
+    pub regex_at: HashMap<NodeId, u32>,
+    pub regex_of: HashMap<SymbolId, u32>,
     /// Which generic declaration and arguments produced each layout.
     ///
     /// It is the reverse of interning, and what reads it is inference: given a

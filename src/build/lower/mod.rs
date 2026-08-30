@@ -52,6 +52,7 @@ pub mod array;
 pub mod bytes;
 pub mod collection;
 pub mod dict;
+pub mod regex;
 pub mod console;
 pub mod date;
 pub mod globals;

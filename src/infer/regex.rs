@@ -1,0 +1,137 @@
+//! What a pattern can be asked, and what a string can be asked with one.
+//!
+//! Separate from the table because neither is a member with a signature: a
+//! pattern's `test` lowers to the matcher emitted for that pattern, and
+//! `replace` means one thing given a string and another given a pattern.
+
+use super::*;
+
+impl<'a> Infer<'a> {
+    /// A method on a pattern, or a string method whose first argument is one.
+    pub(super) fn tc_regex_call(
+        &mut self,
+        recv: &Ty,
+        prop: &str,
+        c: &'a CallExpression<'a>,
+        span: Span,
+    ) -> Option<Ty> {
+        if *recv == Ty::Regex {
+            let subject = |me: &mut Self| {
+                if let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) {
+                    let t = me.tc_expr(e, Some(&Ty::Str));
+                    me.check_assign(e.span(), &t, &Ty::Str);
+                }
+            };
+            return Some(match prop {
+                "test" => {
+                    subject(self);
+                    Ty::Bool
+                }
+                // What node answers is an array carrying `index`, `input` and
+                // `groups` as properties, and an array with properties on it
+                // is not a type this compiler has. Answering the plain array
+                // would print differently, which is the one thing that is not
+                // allowed, so it says so instead.
+                "exec" => {
+                    subject(self);
+                    self.err(
+                        span,
+                        "`exec` answers an array carrying `index` and `input`, which is \
+                         not a type here yet; `test` and `match` with `g` are, and \
+                         `search` answers the offset",
+                    );
+                    Ty::Num
+                }
+                other => {
+                    self.err(span, format!("`RegExp` has no method `{other}` here"));
+                    Ty::Num
+                }
+            });
+        }
+        if *recv.inner() != Ty::Str {
+            return None;
+        }
+        // Only when the first argument is a pattern: everything else is the
+        // string member the table declares.
+        let first = c.arguments.first().and_then(|a| a.as_expression())?;
+        if !matches!(prop, "replace" | "replaceAll" | "split" | "match" | "matchAll" | "search") {
+            return None;
+        }
+        let at = self.tc_expr(first, None);
+        if at != Ty::Regex {
+            // `split` and `match` over a string are the table's, and so is a
+            // `replace` whose pattern is a plain string.
+            return None;
+        }
+        let global = self.regex_at(first).is_some_and(|i| self.a.regexes[i as usize].flags.global);
+        Some(match prop {
+            "replace" | "replaceAll" => {
+                let Some(rep) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
+                    self.err(span, format!("`{prop}` needs a replacement"));
+                    return Some(Ty::Str);
+                };
+                // The replacement is a string or a function of the match and
+                // its groups. The callback's parameters are typed from the
+                // pattern, which is what makes `(_, c) => c.toUpperCase()`
+                // compile without an annotation on `c`.
+                let groups = self
+                    .regex_at(first)
+                    .map_or(0, |i| self.a.regexes[i as usize].groups as usize);
+                let mut params = vec![Ty::Str; groups + 1];
+                // node hands the offset and the whole subject after the
+                // groups, and a callback may take them.
+                params.push(Ty::Num);
+                params.push(Ty::Str);
+                let hint = Ty::Fn(Box::new(crate::ty::FnTy { params, ret: Ty::Str }));
+                let rt = self.tc_expr(rep, Some(&hint));
+                if !matches!(rt.inner(), Ty::Fn(_)) {
+                    self.check_assign(rep.span(), &rt, &Ty::Str);
+                }
+                if prop == "replaceAll" && !global {
+                    self.err(
+                        span,
+                        "`replaceAll` needs a pattern with the `g` flag, which is what \
+                         node throws for",
+                    );
+                }
+                Ty::Str
+            }
+            "split" => Ty::Array(Box::new(Ty::Str)),
+            // With `g` it is every match, which is a plain array. Without, it
+            // is what `exec` answers, and that carries properties an array
+            // cannot have here.
+            // Every element is a match, so none of them is missing. Typing
+            // them `string | undefined` made `join` format each as an object,
+            // the element kind being what the runtime joins by.
+            "match" if global => Ty::Array(Box::new(Ty::Str)).opt_with(Nullish::NULL),
+            "match" => {
+                self.err(
+                    span,
+                    "`match` without the `g` flag answers an array carrying `index` and \
+                     `input`, which is not a type here yet; add `g`, or use `search`",
+                );
+                Ty::Num
+            }
+            "matchAll" => {
+                self.err(span, "`matchAll` is not built yet; `match` with `g` answers every match");
+                Ty::Num
+            }
+            "search" => Ty::Num,
+            _ => unreachable!("the list above"),
+        })
+    }
+
+    /// Which pattern an expression is, where it is one written down.
+    ///
+    /// A literal is itself and a `const` bound to one is what it was bound to.
+    /// Anything else is a pattern this compiler cannot compile, because there
+    /// is nothing to compile until it runs.
+    pub(super) fn regex_at(&self, e: &Expression<'a>) -> Option<u32> {
+        if let Some(i) = self.a.regex_at.get(&e.node_id()) {
+            return Some(*i);
+        }
+        let Expression::Identifier(id) = e else { return None };
+        let sym = self.sym_of(id)?;
+        self.a.regex_of.get(&sym).copied()
+    }
+}

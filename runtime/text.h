@@ -14,6 +14,8 @@ TsString *tsi_str_known(char *data, int64_t len, int64_t u16len);
 // in cache.
 TsString *tsi_str_own(char *data, int64_t len, int64_t u16len);
 TsString *tsi_str_sub(TsString *s, int64_t from, int64_t to);
+int64_t tsi_str_u16_at(TsString *s, int64_t byte);
+int64_t ts_str_bytes(TsString *s);
 TsString *ts_str_substr(TsString *s, double from, double count, int32_t has_count);
 TsString *ts_str_at(TsString *s, double i);
 TsString *ts_str_new_lit(const char *lit);

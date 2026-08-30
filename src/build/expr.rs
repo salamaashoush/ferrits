@@ -17,6 +17,13 @@ impl<'a> Builder<'a> {
                 };
                 Ok((RValue::Use(Operand::Const(c)), ty, repr))
             }
+            // A pattern is not a value: what a use of it compiles to is the
+            // matcher emitted for it, which the call site reaches by the index
+            // rather than through anything the expression produced. So this is
+            // a placeholder, and a local holding one is never read.
+            Expression::RegExpLiteral(_) => {
+                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Regex, Repr::F64))
+            }
             Expression::BooleanLiteral(b) => {
                 Ok((RValue::Use(Operand::Const(Const::Bool(b.value))), Ty::Bool, Repr::Int))
             }

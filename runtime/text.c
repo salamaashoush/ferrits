@@ -265,6 +265,19 @@ static int64_t u16_at(const TsString *s, int64_t byte) {
   return u16_len_of(s->data, byte);
 }
 
+// The same, for a caller outside this file. A regular expression works in byte
+// offsets, because that is what the bytes are; a program counts in the units
+// the specification does, and the two only differ once a string is not ASCII.
+// How many bytes a string is, which is what a compiled pattern walks. A
+// program counts in UTF-16 units and this does not; the two only differ once a
+// string is not ASCII, and `tsi_str_u16_at` is what converts between them.
+int64_t ts_str_bytes(TsString *s) { return s ? s->len : 0; }
+
+int64_t tsi_str_u16_at(TsString *s, int64_t byte) {
+  ts_str_flatten(s);
+  return u16_at(s, byte);
+}
+
 // Releasing a string releases whatever it borrows: a view holds its owner
 // alive, a rope holds both children, and a flat string owns its bytes.
 //

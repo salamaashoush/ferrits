@@ -847,7 +847,10 @@ pub fn rc_managed(ty: &Ty) -> bool {
         // and a value never does: what a body answers is the value or the
         // promise, and it is counted as whichever it is.
         Ty::Awaitable(inner) => rc_managed(inner),
-        Ty::Num | Ty::Bool | Ty::Void | Ty::Never | Ty::Null | Ty::Undef => false,
+        // A pattern has no runtime object: it is the matcher emitted for it,
+        // and a matcher is code rather than a value.
+        Ty::Regex
+        | Ty::Num | Ty::Bool | Ty::Void | Ty::Never | Ty::Null | Ty::Undef => false,
     }
 }
 

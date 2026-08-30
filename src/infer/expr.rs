@@ -84,6 +84,24 @@ impl<'a> Infer<'a> {
                 }
                 _ => Ty::Str,
             },
+            // A pattern is parsed where it is written, and refused there
+            // too: what a matcher cannot be emitted for is named at the
+            // pattern rather than at the call that would have used it.
+            Expression::RegExpLiteral(r) => {
+                let src = r.regex.pattern.text.as_str().to_string();
+                let flags = r.regex.flags.to_string();
+                match crate::regex::parse(&src, &flags) {
+                    Ok(re) => {
+                        let i = self.intern_regex(re);
+                        self.a.regex_at.insert(e.node_id(), i);
+                        Ty::Regex
+                    }
+                    Err(msg) => {
+                        self.err(r.span, format!("this pattern is not supported: {msg}"));
+                        Ty::Regex
+                    }
+                }
+            }
             Expression::TemplateLiteral(t) => {
                 for x in &t.expressions {
                     let ty = self.tc_expr(x, None);
@@ -707,9 +725,7 @@ impl<'a> Infer<'a> {
                     Expression::NewTarget(_) => {
                         Some("`new.target` is the class as a value, and a class is not a value here")
                     }
-                    Expression::RegExpLiteral(_) => {
-                        Some("regular expressions are not supported")
-                    }
+                    Expression::RegExpLiteral(_) => None,
                     Expression::BigIntLiteral(_) => Some("`bigint` is not supported"),
                     Expression::YieldExpression(_) => None,
                     _ => None,

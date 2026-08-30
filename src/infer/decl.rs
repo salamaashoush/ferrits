@@ -990,6 +990,23 @@ impl<'a> Infer<'a> {
         Some(out)
     }
 
+    /// One pattern, reusing an entry when the same pattern was written before.
+    ///
+    /// Two spellings of one pattern are one matcher, which is what makes a
+    /// pattern in a loop cost one function rather than one per use.
+    pub(super) fn intern_regex(&mut self, re: crate::regex::Regex) -> u32 {
+        if let Some(i) = self
+            .a
+            .regexes
+            .iter()
+            .position(|r| r.source == re.source && r.flags == re.flags)
+        {
+            return i as u32;
+        }
+        self.a.regexes.push(re);
+        self.a.regexes.len() as u32 - 1
+    }
+
     /// The tags for `unknown`'s six shapes.    /// The tags for `unknown`'s six shapes.
     ///
     /// They go in the same table every other sum member's tag comes from, so a

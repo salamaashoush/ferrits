@@ -700,6 +700,24 @@ impl<'a> Infer<'a> {
                 self.err(d.span, "cannot declare a variable of type void");
             }
             if let Some(s) = self.binding_sym(id) {
+                // A pattern has no runtime value, so a name bound to one is
+                // the pattern rather than something holding it. Only a `const`:
+                // a name that can be reassigned is not one pattern.
+                if ty == Ty::Regex {
+                    let bound = (decl.kind == VariableDeclarationKind::Const)
+                        .then(|| d.init.as_ref().and_then(|e| self.regex_at(e)))
+                        .flatten();
+                    match bound {
+                        Some(i) => {
+                            self.a.regex_of.insert(s, i);
+                        }
+                        None => self.err(
+                            d.span,
+                            "a pattern is compiled where it is written, so it has to be a \
+                             `const` bound to one written down",
+                        ),
+                    }
+                }
                 self.set_var_ty(s, ty);
                 self.a
                     .var_mut
