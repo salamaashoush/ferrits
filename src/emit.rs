@@ -1035,7 +1035,7 @@ impl<'a> Emitter<'a> {
             arms.join(" ")
         ));
         for (m, d) in &drops {
-            self.body.push_str(&format!("m{m}:\n"));
+            let _ = writeln!(self.body, "m{m}:");
             self.line(format!("call void @{d}(ptr %p)"));
             self.line("br label %done");
         }
@@ -1185,7 +1185,7 @@ impl<'a> Emitter<'a> {
                 let live = format!("vd{}", self.tmp);
                 let after = format!("vda{}", self.tmp);
                 self.line(format!("br i1 {notnull}, label %{live}, label %{after}"));
-                self.body.push_str(&format!("{live}:\n"));
+                let _ = writeln!(self.body, "{live}:");
                 let vp = self.t();
                 self.line(format!("{vp} = getelementptr inbounds %C.{c}, ptr {v}, i32 0, i32 0"));
                 let vt = self.t();
@@ -1194,7 +1194,7 @@ impl<'a> Emitter<'a> {
                 self.line(format!("{f} = load ptr, ptr {vt}"));
                 self.line(format!("call void {f}(ptr {v})"));
                 self.line(format!("br label %{after}"));
-                self.body.push_str(&format!("{after}:\n"));
+                let _ = writeln!(self.body, "{after}:");
                 return;
             }
         }
@@ -1995,7 +1995,7 @@ impl<'a> Emitter<'a> {
         match func {
             Callee::Runtime(name) => {
                 let Some(sig) = rt::find(name) else {
-                    unimplemented!("unknown runtime helper {name}")
+                    panic!("internal: no runtime helper named `{name}`")
                 };
                 self.rt_used(sig.name);
                 let mut parts = Vec::new();
@@ -2312,7 +2312,7 @@ impl<'a> Emitter<'a> {
                 }
                 self.line(format!("br label %{}", label(*ret)));
             }
-            other => unimplemented!("emit: terminator {other}"),
+            other => panic!("internal: terminator `{other}` reached the emitter"),
         }
     }
 }

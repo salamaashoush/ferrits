@@ -139,7 +139,7 @@ impl<'a> Builder<'a> {
             ty.clone(),
             Repr::F64,
         );
-        Ok((call, ty.clone(), repr))
+        Ok((call, ty, repr))
     }
 
     /// Await the step, then build what `next()` answers with.

@@ -315,7 +315,7 @@ impl<'a> Builder<'a> {
             };
             self.used_rt.insert(thunk);
             let fnty = Ty::Fn(Box::new(crate::ty::FnTy {
-                params: vec![inner.clone()],
+                params: vec![inner],
                 ret: Ty::Void,
             }));
             let rv = self.rt_call(

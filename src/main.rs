@@ -245,8 +245,7 @@ fn main() {
         (Some(o), _) => o.clone(),
         (None, false) => input.with_extension(""),
         (None, true) => {
-            let mut p = std::env::temp_dir();
-            p.push("tsllvm-cache");
+            let mut p = std::env::temp_dir().join("tsllvm-cache");
             let _ = std::fs::create_dir_all(&p);
             p.push(input.file_stem().unwrap_or_default());
             p
@@ -357,7 +356,7 @@ fn main() {
     }
 
     if run {
-        let path = if exe.is_absolute() { exe.clone() } else { PathBuf::from(".").join(&exe) };
+        let path = if exe.is_absolute() { exe } else { PathBuf::from(".").join(&exe) };
         let code = Command::new(path)
             .args(&program_args)
             .status()

@@ -1609,7 +1609,7 @@ impl<'a> Infer<'a> {
             c.ctor_repr = b.ctor_repr.clone();
             c.ctor_min = b.ctor_min;
         }
-        let mut slots = b.vslots.clone();
+        let mut slots = b.vslots;
         let mut extra: Vec<String> = c
             .methods
             .keys()

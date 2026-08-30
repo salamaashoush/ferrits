@@ -339,7 +339,7 @@ impl<'a> Builder<'a> {
                 let elem_ty = if e.is_num() { Ty::Num } else { e };
                 let want = elem_ty.clone().opt();
                 let out = self.temp(want.clone(), Repr::F64);
-                let len = self.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
+                let len = self.into_temp(RValue::Len(src), Ty::Num, Repr::Int);
                 let in_range = self.into_temp(
                     RValue::Binary(BinOp::Lt, Operand::Const(Const::Int(at as i64)), len),
                     Ty::Bool,
@@ -865,7 +865,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
 
         self.start(head);
-        let len = self.into_temp(RValue::Len(subject.clone()), Ty::Num, Repr::Int);
+        let len = self.into_temp(RValue::Len(subject), Ty::Num, Repr::Int);
         let more = self.into_temp(
             RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
             Ty::Bool,
@@ -1158,7 +1158,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
 
         self.start(head);
-        let len = self.into_temp(RValue::Len(subject.clone()), Ty::Num, Repr::Int);
+        let len = self.into_temp(RValue::Len(subject), Ty::Num, Repr::Int);
         let more = self.into_temp(
             RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
             Ty::Bool,
@@ -1255,12 +1255,12 @@ impl<'a> Builder<'a> {
                 Ty::Promise(t) => (**t).clone(),
                 other => other.clone(),
             };
-            let p = self.into_temp(load, elem.clone(), Repr::F64);
+            let p = self.into_temp(load, elem, Repr::F64);
             let ir = self.elem_r(&inner);
             let (rv, t, r) = self.await_value(p, inner, ir)?;
             (rv, t, r)
         } else {
-            let got = if elem.is_num() { Ty::Num } else { elem.clone() };
+            let got = if elem.is_num() { Ty::Num } else { elem };
             // A typed array holds bytes and the load widens them, so its
             // element arrives as an integer whatever the whole program settled
             // on for a `number` element elsewhere.

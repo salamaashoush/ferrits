@@ -1360,7 +1360,7 @@ fn place_after_call(body: &mut Body, b: BlockId, dying: Vec<LocalId>, report: &m
     // way back leaked it on the way out: `await` of a promise that rejects
     // took the unwind edge every time, and the promise, the error it held and
     // that error's message went with it, once per rejection.
-    for edge in [ret].into_iter().chain(unwind) {
+    for edge in std::iter::once(ret).chain(unwind) {
         place_on_edge(body, b, edge, &dying, report);
     }
 }

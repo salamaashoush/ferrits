@@ -328,7 +328,7 @@ fn rewrite_await(
             Term::Call {
                 func: Callee::Runtime("ts_await_value"),
                 args: vec![p],
-                dest: dest.clone(),
+                dest,
                 ret,
                 unwind,
             }

@@ -361,7 +361,7 @@ impl<'a> Builder<'a> {
         let call = self.rt_call(open, vec![w.clone()], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(call));
 
-        let len = self.into_temp(RValue::Len(v.clone()), Ty::Num, Repr::Int);
+        let len = self.into_temp(RValue::Len(v), Ty::Num, Repr::Int);
         let idx = self.body.new_temp(Ty::Num, Repr::Int);
         self.emit(StmtKind::Assign(
             Place::Local(idx),

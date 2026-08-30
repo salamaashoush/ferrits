@@ -7,6 +7,7 @@
 
 #![allow(dead_code)]
 
+use std::fmt::Write as _;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -353,13 +354,14 @@ pub fn declarations(used: &BTreeSet<&'static str>) -> String {
         if r.flags.has(Flag::COLD) {
             attrs.push_str(" cold");
         }
-        out.push_str(&format!(
-            "declare {} @{}({}){}\n",
+        let _ = writeln!(
+            out,
+            "declare {} @{}({}){}",
             r.ret,
             r.name,
             r.params.join(", "),
             attrs
-        ));
+        );
     }
     out
 }

@@ -465,7 +465,7 @@ impl<'a> Infer<'a> {
                     Some(Ty::Array(e)) => Some((**e).clone()),
                     _ => None,
                 };
-                let mut inferred = elem.clone();
+                let mut inferred = elem;
                 for el in &a.elements {
                     if let ArrayExpressionElement::SpreadElement(sp) = el {
                         let t = self.tc_expr(&sp.argument, None);

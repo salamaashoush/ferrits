@@ -27,7 +27,7 @@ impl<'a> Builder<'a> {
         let Some(&shape) = self.a.tuple_shape.get(&items) else {
             return err(self.file, span, "this tuple type has no layout");
         };
-        let pair = Ty::Tuple(items.clone());
+        let pair = Ty::Tuple(items);
         let kt = Ty::Array(Box::new(k.clone()));
         let vt = Ty::Array(Box::new(v.clone()));
         let arr_ty = Ty::Array(Box::new(pair.clone()));
@@ -42,7 +42,7 @@ impl<'a> Builder<'a> {
             return err(self.file, span, "this map is not supported yet in the MIR builder");
         };
 
-        let len = self.into_temp(RValue::Len(keys.clone()), Ty::Num, Repr::Int);
+        let len = self.into_temp(RValue::Len(keys), Ty::Num, Repr::Int);
         let out = self.temp(arr_ty.clone(), Repr::F64);
         let seed = self.rt_call(
             "ts_array_new",
@@ -51,7 +51,7 @@ impl<'a> Builder<'a> {
                 len.clone(),
                 elem_ops_operand(&pair),
             ],
-            arr_ty.clone(),
+            arr_ty,
             Repr::F64,
         );
         self.emit(StmtKind::Assign(Place::Local(out), seed));
@@ -132,7 +132,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
 
         self.start(head);
-        let len = self.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
+        let len = self.into_temp(RValue::Len(src), Ty::Num, Repr::Int);
         let more = self.into_temp(
             RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
             Ty::Bool,

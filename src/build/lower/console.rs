@@ -256,7 +256,7 @@ impl<'a> Builder<'a> {
                 ));
                 self.terminate(Term::Goto(after));
                 self.start(small);
-                self.emit(StmtKind::Assign(Place::Local(stop), RValue::Use(len.clone())));
+                self.emit(StmtKind::Assign(Place::Local(stop), RValue::Use(len)));
                 self.emit(StmtKind::Assign(
                     Place::Local(more),
                     RValue::Use(Operand::Const(Const::Int(0))),
@@ -485,7 +485,6 @@ impl<'a> Builder<'a> {
 
     /// The entries of a map or a set. With a value array the entries are
     /// `key => value`; without one they are the elements themselves.
-    #[allow(clippy::too_many_arguments)]
     fn ins_pairs(
         &mut self,
         keys: Option<LocalId>,
@@ -681,7 +680,7 @@ impl<'a> Builder<'a> {
                     let order: Vec<String> = if shape.keys.is_empty() {
                         shape.fields.iter().map(|f| f.name.clone()).collect()
                     } else {
-                        shape.keys.clone()
+                        shape.keys
                     };
                     Row::Fields(*sh, order)
                 }

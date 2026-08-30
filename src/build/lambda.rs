@@ -460,7 +460,7 @@ impl<'a> Builder<'a> {
                 index: 0,
                 owner: FieldOwner::Frame(frame),
             });
-            let this = self.body.new_local(ty.clone(), Repr::F64, Some("this".into()));
+            let this = self.body.new_local(ty, Repr::F64, Some("this".into()));
             self.emit(StmtKind::Assign(Place::Local(this), read));
             self.this_local = Some(this);
         }

@@ -553,7 +553,7 @@ impl<'a> Infer<'a> {
                             ty.inner().clone()
                         }
                     }
-                    _ => ty.clone(),
+                    _ => ty,
                 };
                 let got = self.tc_expr(&ap.right, Some(&inner));
                 self.check_assign(ap.right.span(), &got, &inner);

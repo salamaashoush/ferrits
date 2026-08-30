@@ -195,12 +195,12 @@ impl<'a> Builder<'a> {
                 let same = if *elem == Ty::Str {
                     self.rt_call(
                         "ts_str_eq",
-                        vec![item, needle.clone()],
+                        vec![item, needle],
                         Ty::Bool,
                         Repr::Int,
                     )
                 } else {
-                    RValue::Binary(BinOp::Eq, item, needle.clone())
+                    RValue::Binary(BinOp::Eq, item, needle)
                 };
                 let hit_c = self.materialise(same, Ty::Bool, Repr::Int);
                 let hit = self.fresh();
@@ -288,7 +288,7 @@ impl<'a> Builder<'a> {
                         base,
                         index: Box::new(Operand::Copy(Place::Local(idx))),
                     },
-                    RValue::Use(v.clone()),
+                    RValue::Use(v),
                 ));
                 self.emit(StmtKind::Assign(
                     Place::Local(idx),
@@ -381,7 +381,7 @@ impl<'a> Builder<'a> {
             "reduce" => {
                 self.emit(StmtKind::Assign(
                     Place::Local(out),
-                    RValue::Use(seed.clone().expect("reduce has a seed")),
+                    RValue::Use(seed.expect("reduce has a seed")),
                 ));
             }
             "some" | "every" => {
@@ -420,7 +420,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
 
         self.start(head);
-        let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+        let len = self.into_temp(RValue::Len(recv), Ty::Num, Repr::Int);
         let more = self.into_temp(
             RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
             Ty::Bool,
@@ -443,8 +443,8 @@ impl<'a> Builder<'a> {
         );
 
         let call_args = match prop {
-            "reduce" => vec![Operand::Copy(Place::Local(out)), arg_item.clone()],
-            _ => vec![arg_item.clone(), index_arg],
+            "reduce" => vec![Operand::Copy(Place::Local(out)), arg_item],
+            _ => vec![arg_item, index_arg],
         };
         let cb_ret = match prop {
             "map" => ty.inner().clone().into_elem().unwrap_or(Ty::Num),
@@ -453,7 +453,7 @@ impl<'a> Builder<'a> {
             _ => Ty::Bool,
         };
         let _ = &cb_ret;
-        let callee = Callee::Closure(cb.clone());
+        let callee = Callee::Closure(cb);
         let rv = self.indirect_call(callee, call_args, cb_ret.clone(), Repr::F64);
 
         match prop {
@@ -493,7 +493,7 @@ impl<'a> Builder<'a> {
                         let call = self.rt_call(
                             "ts_array_push_slot",
                             vec![Operand::Copy(Place::Local(out))],
-                            elem_ty.clone(),
+                            elem_ty,
                             elem_repr,
                         );
                         self.emit(StmtKind::Assign(Place::Local(slot), call));
@@ -510,8 +510,8 @@ impl<'a> Builder<'a> {
                     "find" => {
                         // find stops at the first hit and yields the element.
                         let (widened, _, _) = self.convert(
-                            RValue::Use(item.clone()),
-                            elem_ty.clone(),
+                            RValue::Use(item),
+                            elem_ty,
                             elem_repr,
                             &ty,
                             repr,

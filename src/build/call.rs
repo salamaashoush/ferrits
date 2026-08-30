@@ -454,7 +454,7 @@ impl<'a> Builder<'a> {
                                         pty.clone(),
                                         Repr::F64,
                                     );
-                                    let p = self.materialise(prv, pty.clone(), Repr::F64);
+                                    let p = self.materialise(prv, pty, Repr::F64);
                                     let resolve = self.resolve_closure(&p, &inner);
                                     let reject = self.reject_closure(&p);
                                     let mut fields: Vec<(usize, Operand)> = vec![
@@ -838,7 +838,7 @@ impl<'a> Builder<'a> {
         let node = t.node_id();
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
-        let rv = self.user_call(sig.ll_name.clone(), args, ty.clone(), repr);
+        let rv = self.user_call(sig.ll_name, args, ty.clone(), repr);
         Ok((rv, ty, repr))
     }
 
@@ -1359,7 +1359,7 @@ impl<'a> Builder<'a> {
                 let what = format!("{surface}.{prop}");
                 let args =
                     self.table_args(spec, &args, given, None, None, c.span, &what)?;
-                let ret = sig.ret.clone();
+                let ret = sig.ret;
                 let rv = self.rt_call(rt.name, args, ret.clone(), Repr::F64);
                 Ok(self.convert(rv, ret, Repr::F64, &ty, repr))
             }
@@ -1556,7 +1556,7 @@ impl<'a> Builder<'a> {
                 let (Some(kbase), Some(vbase)) = (keys.local(), vals.local()) else {
                     return err(self.file, m_span, "`forEach` on this expression is not supported yet in the MIR builder");
                 };
-                let len = self.into_temp(RValue::Len(keys.clone()), Ty::Num, Repr::Int);
+                let len = self.into_temp(RValue::Len(keys), Ty::Num, Repr::Int);
                 let idx = self.body.new_temp(Ty::Num, Repr::Int);
                 self.emit(StmtKind::Assign(
                     Place::Local(idx),
@@ -1586,7 +1586,7 @@ impl<'a> Builder<'a> {
                     Repr::F64,
                 );
                 let call = self.indirect_call(
-                    Callee::Closure(cb.clone()),
+                    Callee::Closure(cb),
                     vec![vv, kv],
                     Ty::Void,
                     Repr::F64,

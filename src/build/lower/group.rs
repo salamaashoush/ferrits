@@ -113,7 +113,7 @@ impl<'a> Builder<'a> {
             gty.clone(),
             Repr::F64,
         );
-        let g = self.body.new_local(gty.clone(), Repr::F64, Some("group".into()));
+        let g = self.body.new_local(gty, Repr::F64, Some("group".into()));
         self.emit(StmtKind::Assign(Place::Local(g), gnew));
 
         // Where an exception leaving the body goes: cancel what the group
@@ -143,7 +143,7 @@ impl<'a> Builder<'a> {
         self.start(pad);
         let err_ty = Ty::Class("Error".into());
         let exc = self.rt_call("ts_current_exc", vec![], err_ty.clone(), Repr::F64);
-        let e = self.into_temp(exc, err_ty.clone(), Repr::F64);
+        let e = self.into_temp(exc, err_ty, Repr::F64);
         let abandon =
             self.rt_call("ts_group_abandon", vec![Operand::Copy(Place::Local(g))], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(abandon));

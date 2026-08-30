@@ -169,7 +169,7 @@ impl<'a> Builder<'a> {
             "ts_spawn_reaction",
             vec![
                 Operand::Const(Const::FnRef(format!("{name}.body"))),
-                fr.clone(),
+                fr,
                 Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame_idx}"))),
                 Operand::Const(Const::ElemOps(result)),
                 src,
@@ -257,7 +257,7 @@ impl<'a> Builder<'a> {
         };
         let raw = self.into_temp(
             RValue::FromBits(Operand::Copy(Place::Local(bits)), value.clone()),
-            value.clone(),
+            value,
             Repr::F64,
         );
         match kind {
@@ -293,7 +293,7 @@ impl<'a> Builder<'a> {
             self.start(pad);
             let err_ty = Ty::Class("Error".into());
             let exc = self.rt_call("ts_current_exc", vec![], err_ty.clone(), Repr::F64);
-            let e = self.into_temp(exc, err_ty.clone(), Repr::F64);
+            let e = self.into_temp(exc, err_ty, Repr::F64);
             match kind {
                 Reaction::Catch => {
                     let out = self.indirect_call(
@@ -361,12 +361,12 @@ impl<'a> Builder<'a> {
         // runtime already took.
         self.start(ok_b);
         let winner = self.into_temp(
-            RValue::Load(Place::Index { base: ps_l, index: Box::new(won.clone()) }),
+            RValue::Load(Place::Index { base: ps_l, index: Box::new(won) }),
             Ty::Promise(Box::new(value.clone())),
             Repr::F64,
         );
         let bits = self.into_temp(
-            self.rt_call_args("ts_promise_take_value", vec![winner.clone()]),
+            self.rt_call_args("ts_promise_take_value", vec![winner]),
             Ty::Num,
             Repr::Int,
         );
@@ -377,7 +377,7 @@ impl<'a> Builder<'a> {
         // value stops carrying its liveness.
         let rv = self.rt_call(
             "ts_promise_resolved_owned",
-            vec![bits.clone(), Operand::Const(Const::ElemOps(value.clone()))],
+            vec![bits, Operand::Const(Const::ElemOps(value.clone()))],
             ty.clone(),
             Repr::F64,
         );
@@ -388,7 +388,7 @@ impl<'a> Builder<'a> {
         // `AggregateError` over them, which is what node does.
         self.start(none_b);
         let errs_ty = Ty::Array(Box::new(Ty::Class("Error".into())));
-        let n = self.into_temp(RValue::Len(ps.clone()), Ty::Num, Repr::Int);
+        let n = self.into_temp(RValue::Len(ps), Ty::Num, Repr::Int);
         let errs_rv = self.rt_call(
             "ts_array_new",
             vec![
@@ -399,7 +399,7 @@ impl<'a> Builder<'a> {
             errs_ty.clone(),
             Repr::F64,
         );
-        let errs = self.materialise(errs_rv, errs_ty.clone(), Repr::F64);
+        let errs = self.materialise(errs_rv, errs_ty, Repr::F64);
         let Some(errs_l) = errs.local() else {
             return err(self.file, span, "the reasons array needs a local");
         };
@@ -415,7 +415,7 @@ impl<'a> Builder<'a> {
 
         self.start(head);
         let more = self.into_temp(
-            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), n.clone()),
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), n),
             Ty::Bool,
             Repr::Int,
         );
@@ -427,11 +427,11 @@ impl<'a> Builder<'a> {
                 base: ps_l,
                 index: Box::new(Operand::Copy(Place::Local(i))),
             }),
-            Ty::Promise(Box::new(value.clone())),
+            Ty::Promise(Box::new(value)),
             Repr::F64,
         );
         let reason = self.into_temp(
-            self.rt_call_args("ts_promise_take_error", vec![p.clone()]),
+            self.rt_call_args("ts_promise_take_error", vec![p]),
             Ty::Class("Error".into()),
             Repr::F64,
         );
@@ -494,7 +494,7 @@ impl<'a> Builder<'a> {
         ));
         let rv = self.rt_call(
             "ts_promise_rejected",
-            vec![agg.clone(), Operand::Const(Const::ElemOps(agg_ty))],
+            vec![agg, Operand::Const(Const::ElemOps(agg_ty))],
             ty.clone(),
             Repr::F64,
         );
@@ -547,7 +547,7 @@ impl<'a> Builder<'a> {
 
         // The output is as long as the input and its payload starts zeroed, so
         // the store into each slot releases nothing.
-        let n = self.into_temp(RValue::Len(ps.clone()), Ty::Num, Repr::Int);
+        let n = self.into_temp(RValue::Len(ps), Ty::Num, Repr::Int);
         let arr_ty = Ty::Array(Box::new(elem.clone()));
         // `ts_array_new` takes the element size first, not a capacity. Every
         // element here is a pointer to a member layout, so eight bytes.
@@ -573,7 +573,7 @@ impl<'a> Builder<'a> {
         ));
         // One local for the object either arm builds, so the two paths join
         // without needing a phi the MIR does not have.
-        let obj = self.body.new_local(elem.clone(), Repr::F64, Some("settled".into()));
+        let obj = self.body.new_local(elem, Repr::F64, Some("settled".into()));
 
         let head = self.fresh();
         let body_b = self.fresh();
@@ -588,7 +588,7 @@ impl<'a> Builder<'a> {
             RValue::Binary(
                 BinOp::Lt,
                 Operand::Copy(Place::Local(i)),
-                n.clone(),
+                n,
             ),
             Ty::Bool,
             Repr::Int,
@@ -613,7 +613,7 @@ impl<'a> Builder<'a> {
         let settled_o = self.into_temp(
             RValue::Binary(
                 BinOp::Eq,
-                state.clone(),
+                state,
                 Operand::Const(Const::Int(1)),
             ),
             Ty::Bool,
@@ -631,12 +631,12 @@ impl<'a> Builder<'a> {
         );
         self.used_rt.insert("ts_promise_take_value");
         let raw = self.into_temp(
-            RValue::FromBits(bits.clone(), ok_value_ty.clone()),
+            RValue::FromBits(bits, ok_value_ty.clone()),
             ok_value_ty.clone(),
             Repr::F64,
         );
         let (vrv, _, _) = self.convert(
-            RValue::Use(raw.clone()),
+            RValue::Use(raw),
             ok_value_ty.clone(),
             Repr::F64,
             &ok_value_ty,
@@ -653,7 +653,7 @@ impl<'a> Builder<'a> {
         let made = self.into_temp(built, Ty::Shape(ok_shape), Repr::F64);
         self.emit(StmtKind::Assign(
             Place::Local(obj),
-            RValue::Use(made.clone()),
+            RValue::Use(made),
         ));
         self.terminate(Term::Goto(store_b));
 
@@ -661,14 +661,14 @@ impl<'a> Builder<'a> {
         // throw, which is what separates this from `Promise.all`.
         self.start(bad_b);
         let e = self.into_temp(
-            self.rt_call_args("ts_promise_take_error", vec![p.clone()]),
-            bad_reason_ty.clone(),
+            self.rt_call_args("ts_promise_take_error", vec![p]),
+            bad_reason_ty,
             bad_reason_r,
         );
         self.used_rt.insert("ts_promise_take_error");
         let mut bad_fields: Vec<(u32, Operand)> = vec![
             (bad_status_i, Operand::Const(Const::Str(bad_lit))),
-            (bad_reason_i, e.clone()),
+            (bad_reason_i, e),
         ];
         bad_fields.sort_by_key(|(i, _)| *i);
         let built = RValue::Object {
@@ -678,7 +678,7 @@ impl<'a> Builder<'a> {
         let made = self.into_temp(built, Ty::Shape(bad_shape), Repr::F64);
         self.emit(StmtKind::Assign(
             Place::Local(obj),
-            RValue::Use(made.clone()),
+            RValue::Use(made),
         ));
         self.terminate(Term::Goto(store_b));
 
@@ -708,7 +708,7 @@ impl<'a> Builder<'a> {
         // is a place the pass already knows to release after.
         let rv = self.rt_call(
             "ts_promise_resolved_obj",
-            vec![out.clone(), Operand::Const(Const::ElemOps(arr_ty))],
+            vec![out, Operand::Const(Const::ElemOps(arr_ty))],
             ty.clone(),
             repr,
         );

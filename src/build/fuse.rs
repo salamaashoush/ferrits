@@ -115,7 +115,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
 
         self.start(head);
-        let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+        let len = self.into_temp(RValue::Len(recv), Ty::Num, Repr::Int);
         let more = self.into_temp(
             RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
             Ty::Bool,

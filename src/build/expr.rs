@@ -157,7 +157,7 @@ impl<'a> Builder<'a> {
                 } else {
                     let held = Ty::Promise(Box::new(pt.clone()));
                     let rv =
-                        self.resolved_promise(p, pt.clone(), pr, held.clone(), Repr::F64);
+                        self.resolved_promise(p, pt, pr, held.clone(), Repr::F64);
                     self.materialise(rv, held, Repr::F64)
                 };
                 // A terminator, because `coro.rs` splits the body here: the

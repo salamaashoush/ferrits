@@ -127,7 +127,7 @@ impl<'a> Builder<'a> {
                         };
                         let guarded = named.is_some_and(|sy| self.no_grow.contains(&sy));
                         if !guarded && !self.a.unchecked.contains(&t.node_id()) {
-                            self.ensure_capacity(o.clone(), idx.clone());
+                            self.ensure_capacity(o, idx.clone());
                         }
                         Ok((
                             Place::Index { base: base_local, index: Box::new(idx) },
@@ -171,7 +171,7 @@ impl<'a> Builder<'a> {
                     let (vrv, vt, vr) = self.expr_as(&a.right, &want, wr)?;
                     let v = self.materialise(vrv, vt, vr);
                     let rv = self.user_call(
-                        st.ll_name.clone(),
+                        st.ll_name,
                         vec![recv, v.clone()],
                         Ty::Void,
                         Repr::Int,
@@ -227,7 +227,7 @@ impl<'a> Builder<'a> {
                         "this assignment target is not supported yet in the MIR builder",
                     );
                 };
-                let len = self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int);
+                let len = self.into_temp(RValue::Len(o), Ty::Num, Repr::Int);
                 let nonneg = self.into_temp(
                     RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))),
                     Ty::Bool,

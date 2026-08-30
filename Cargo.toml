@@ -4,13 +4,13 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-oxc_allocator = "=0.146.0"
-oxc_ast = "=0.146.0"
-oxc_ast_visit = "=0.146.0"
-oxc_parser = "=0.146.0"
-oxc_semantic = "=0.146.0"
-oxc_span = "=0.146.0"
-oxc_syntax = "=0.146.0"
+oxc_allocator = "=0.147.0"
+oxc_ast = "=0.147.0"
+oxc_ast_visit = "=0.147.0"
+oxc_parser = "=0.147.0"
+oxc_semantic = "=0.147.0"
+oxc_span = "=0.147.0"
+oxc_syntax = "=0.147.0"
 # The same hasher oxc already pulls in. Keys here are node, symbol and block
 # ids, which are small integers: SipHash exists to survive hostile keys and
 # these come from the file being compiled. It is also seeded rather than
@@ -22,9 +22,52 @@ rustc-hash = "=2.1.3"
 # it by the warning set rather than hidden behind a Rust block.
 [lints.rust]
 unsafe_code = "forbid"
+absolute_paths_not_starting_with_crate = "deny"
+non_ascii_idents = "deny"
+unit_bindings = "deny"
+unused_unsafe = "deny"
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }
+# The individually chosen half of oxc's set, at the level the rest of this file
+# holds things to. The groups themselves are not on: `pedantic` and `nursery`
+# together report a thousand things here, most of them `as` casts whose range
+# the surrounding code proves, and a warning nobody acts on is worse than no
+# warning at all.
+allow_attributes = "deny"
+clone_on_ref_ptr = "deny"
+dbg_macro = "deny"
+empty_enum_variants_with_brackets = "deny"
+empty_structs_with_brackets = "deny"
+error_impl_error = "deny"
+filetype_is_file = "deny"
+fn_to_numeric_cast_any = "deny"
+format_push_string = "deny"
+get_unwrap = "deny"
+inefficient_to_string = "deny"
+infinite_loop = "deny"
+iter_on_single_items = "deny"
+map_with_unused_argument_over_ranges = "deny"
+non_zero_suggestions = "deny"
+pathbuf_init_then_push = "deny"
+precedence_bits = "deny"
+pub_underscore_fields = "deny"
+rc_buffer = "deny"
+rc_mutex = "deny"
+# The one nursery lint that is about what the compiler does rather than how it
+# reads: a clone the borrow checker did not need is a copy of a `Ty`, and this
+# walks types constantly.
+redundant_clone = "deny"
+rest_pat_in_fully_bound_structs = "deny"
+significant_drop_in_scrutinee = "deny"
+suspicious_operation_groupings = "deny"
+todo = "deny"
+too_long_first_doc_paragraph = "deny"
+try_err = "deny"
+unimplemented = "deny"
+unnecessary_self_imports = "deny"
+unused_peekable = "deny"
+unused_result_ok = "deny"
 # `self` is the builder here, and the value being converted is the argument, so
 # `into_temp(rv)` reads correctly where clippy expects `into_temp(self)`.
 wrong_self_convention = "allow"
@@ -41,3 +84,6 @@ codegen-units = 1
 # The compiler exits through `std::process::exit`; a panic is a bug in it, and
 # nothing catches one.
 panic = "abort"
+# Nothing reads a backtrace out of a released build, and the symbols are a
+# third of what ships.
+strip = "symbols"

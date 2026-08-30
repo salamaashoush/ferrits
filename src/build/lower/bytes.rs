@@ -26,7 +26,7 @@ impl<'a> Builder<'a> {
             return err(self.file, span, "`at` needs an index");
         };
         let idx = self.to_int(idx);
-        let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+        let len = self.into_temp(RValue::Len(recv), Ty::Num, Repr::Int);
 
         // `at(-1)` is the last element, so a negative index is folded back
         // before the range test rather than failing it. That fold is the whole

@@ -463,13 +463,13 @@ impl<'a> Builder<'a> {
                 // `T | undefined` and going outside yields undefined, which
                 // means the read itself is a branch.
                 if !ty.is_opt() || self.a.unchecked.contains(&node) {
-                    self.bounds_check(o.clone(), idx.clone(), node);
+                    self.bounds_check(o, idx.clone(), node);
                     let load = RValue::Load(Place::Index { base: l, index: Box::new(idx) });
                     return Ok(self.convert(load, elem_ty, er, &ty, repr));
                 }
 
                 let out = self.temp(ty.clone(), repr);
-                let len = self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int);
+                let len = self.into_temp(RValue::Len(o), Ty::Num, Repr::Int);
                 let below = self.into_temp(
                     RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))),
                     Ty::Bool,
