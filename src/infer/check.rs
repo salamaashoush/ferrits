@@ -361,14 +361,14 @@ impl<'a> Infer<'a> {
                 let saved = self.narrow(&s.test, true);
                 self.tc_stmt(&s.consequent);
                 let after_then = std::mem::replace(&mut self.narrowed, before.clone());
-                let then_exits = stmt_returns(&s.consequent);
+                let then_exits = stmt_exits(&s.consequent);
                 drop(saved);
 
                 let saved = self.narrow(&s.test, false);
                 let mut else_exits = false;
                 if let Some(a) = &s.alternate {
                     self.tc_stmt(a);
-                    else_exits = stmt_returns(a);
+                    else_exits = stmt_exits(a);
                 }
                 let after_else = std::mem::replace(&mut self.narrowed, before.clone());
                 drop(saved);
@@ -796,6 +796,25 @@ fn join_branches(
 /// without building a CFG.
 pub(super) fn always_returns(stmts: &[Statement<'_>]) -> bool {
     stmts.iter().any(stmt_returns)
+}
+
+/// Whether nothing after this statement in its block can be reached.
+///
+/// Wider than `stmt_returns`, and for a different question: that one asks
+/// whether a function answered, which `continue` does not, and this asks
+/// whether the rest of the block runs, which it does not. It is what makes
+/// `if (x === undefined) continue;` narrow the rest of a loop body the way an
+/// early `return` narrows the rest of a function.
+pub(super) fn stmt_exits(s: &Statement<'_>) -> bool {
+    match s {
+        Statement::BreakStatement(_) | Statement::ContinueStatement(_) => true,
+        Statement::BlockStatement(b) => b.body.iter().any(stmt_exits),
+        Statement::IfStatement(i) => {
+            i.alternate.as_ref().is_some_and(|a| stmt_exits(&i.consequent) && stmt_exits(a))
+        }
+        Statement::LabeledStatement(l) => stmt_exits(&l.body),
+        other => stmt_returns(other),
+    }
 }
 
 pub(super) fn stmt_returns(s: &Statement<'_>) -> bool {

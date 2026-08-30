@@ -395,6 +395,19 @@ impl<'a> Infer<'a> {
             Expression::ConditionalExpression(c) => {
                 self.tc_cond(&c.test);
                 let saved = self.narrow(&c.test, true);
+                // An arm that is an empty list says nothing about what it
+                // holds, and the other arm is what a reader reads it from:
+                // `cond ? [] : [x]` is a list of whatever `x` is. So the arm
+                // that can be typed goes first.
+                let empty_first = hint.is_none() && is_empty_array(&c.consequent);
+                let (a, b);
+                if empty_first {
+                    let alt = self.tc_expr(&c.alternate, None);
+                    a = self.tc_expr(&c.consequent, Some(&alt));
+                    self.unnarrow(saved);
+                    b = alt;
+                    return if self.compatible(&a, &b) { b } else { self.either(c.span, &a, &b) };
+                }
                 let a = self.tc_expr(&c.consequent, hint);
                 self.unnarrow(saved);
                 let saved = self.narrow(&c.test, false);
@@ -421,8 +434,16 @@ impl<'a> Infer<'a> {
                         return h.clone();
                     }
                 }
-                self.check(c.alternate.span(), &b, &a);
-                a
+                // One arm or the other, so where neither stands in for the
+                // other the answer is both. Before there was a general union
+                // that had to be an error.
+                if self.compatible(&b, &a) {
+                    return a;
+                }
+                if self.compatible(&a, &b) {
+                    return b;
+                }
+                self.either(c.span, &a, &b)
             }
             Expression::AssignmentExpression(a) => {
                 let target = self.tc_target(&a.left);
@@ -1929,4 +1950,9 @@ fn union_tag_test<'a>(
         m.property.name.as_str().to_string(),
         sl.value.as_str().to_string(),
     ))
+}
+
+/// `[]`, which is a list with nothing in it to read a type from.
+fn is_empty_array(e: &Expression<'_>) -> bool {
+    matches!(e, Expression::ArrayExpression(a) if a.elements.is_empty())
 }
