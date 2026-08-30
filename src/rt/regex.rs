@@ -40,6 +40,8 @@ pub static MEMBERS: &[Rt] = &[
     // be one no engine here will match and the program has to be told which
     // construct that was.
     rt("ts_regexp_new", "ptr", &["ptr", "ptr"], Flag::NONE),
+    // The pattern was parsed where it was written, so this one cannot throw.
+    rt("ts_regexp_new_compiled", "ptr", &["ptr", "ptr", "ptr", "i32"], Flag::NOUNWIND),
     rt("ts_regexp_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_regexp_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_regexp_test", "i32", &["ptr", "ptr"], Flag::NOUNWIND),

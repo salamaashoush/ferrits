@@ -123,7 +123,16 @@ struct TsRegExp {
   int64_t last_index, last_byte;
   Block *blocks;
   uint32_t nblocks, capblocks;
+  // The matcher the compiler emitted, when the pattern was known where it was
+  // written. `new RegExp("^-\\d")` is as statically known as `/^-\\d/` and
+  // gets the same function: what makes it an object rather than a bare pattern
+  // is `lastIndex` and being passed around, not how it matches. Null when the
+  // pattern really did arrive as a string and had to be parsed.
+  void *fn;
+  int32_t fn_groups;
 };
+
+typedef int64_t (*TsReFn)(const char *d, int64_t len, int64_t from, int64_t *caps);
 
 // ----------------------------------------------------------------- the parser
 
@@ -974,6 +983,52 @@ const char *tsi_regexp_error(void) {
   return g_regexp_err ? g_regexp_err : "this pattern is not supported";
 }
 
+// The flags as a program reads them back: alphabetical, whatever order they
+// were written in. `new RegExp("a", "mig").flags` is "gim" in node, so keeping
+// the string the caller passed would answer differently for the same pattern.
+static TsString *canon_flags(TsRegExp *r) {
+  char buf[8];
+  int n = 0;
+  if (r->global) buf[n++] = 'g';
+  if (r->ignore_case) buf[n++] = 'i';
+  if (r->multiline) buf[n++] = 'm';
+  if (r->dot_all) buf[n++] = 's';
+  buf[n] = 0;
+  char *out = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
+  memcpy(out, buf, (size_t)n + 1);
+  return tsi_str_known(out, n, n);
+}
+
+// The same object, over a matcher the compiler already wrote.
+//
+// Only the flags are read here: the pattern was parsed where it was written,
+// and refused there if it could not be, so there is nothing left to reject and
+// nothing to allocate for a tree.
+TsRegExp *ts_regexp_new_compiled(TsString *source, TsString *flags, void *fn, int32_t groups) {
+  g_regexp_err = NULL;
+  TsRegExp *r = tsi_bump_k(sizeof(TsRegExp), TS_K_OBJECT);
+  memset(r, 0, sizeof(TsRegExp));
+  r->rc = 1;
+  r->kind = TS_OBJ_REGEXP;
+  r->fn = fn;
+  r->fn_groups = groups;
+  const char *fd = ts_str_flatten(flags);
+  int64_t fn_len = ts_str_bytes(flags);
+  for (int64_t k = 0; k < fn_len; k++) {
+    switch (fd[k]) {
+      case 'g': r->global = 1; break;
+      case 'i': r->ignore_case = 1; break;
+      case 'm': r->multiline = 1; break;
+      case 's': r->dot_all = 1; break;
+      default: break;
+    }
+  }
+  ts_str_dup(source);
+  r->source = source;
+  r->flags_text = canon_flags(r);
+  return r;
+}
+
 TsRegExp *ts_regexp_new(TsString *source, TsString *flags) {
   g_regexp_err = NULL;
   TsRegExp *r = tsi_bump_k(sizeof(TsRegExp), TS_K_OBJECT);
@@ -1031,9 +1086,8 @@ TsRegExp *ts_regexp_new(TsString *source, TsString *flags) {
   find_line_start(r);
   find_anchored(r);
   ts_str_dup(source);
-  ts_str_dup(flags);
   r->source = source;
-  r->flags_text = flags;
+  r->flags_text = canon_flags(r);
   return r;
 }
 
@@ -1072,7 +1126,9 @@ static void tsi_regexp_seek(TsRegExp *r, const char *d, int64_t n, int ascii);
 int32_t ts_regexp_test(TsRegExp *r, TsString *subject) {
   const char *d = ts_str_flatten(subject);
   int64_t n = ts_str_bytes(subject);
+  int64_t caps[2 + 2 * 16];
   if (!r->global) {
+    if (r->fn) return ((TsReFn)r->fn)(d, n, 0, caps) >= 0;
     int64_t end;
     return search_from(r, (const unsigned char *)d, n, 0, subject->u16len == subject->len, NULL, &end) >= 0;
   }
@@ -1083,7 +1139,14 @@ int32_t ts_regexp_test(TsRegExp *r, TsString *subject) {
     return 0;
   }
   int64_t end;
-  int64_t at = search_from(r, (const unsigned char *)d, n, r->last_byte, subject->u16len == subject->len, NULL, &end);
+  int64_t at;
+  if (r->fn) {
+    at = ((TsReFn)r->fn)(d, n, r->last_byte, caps);
+    end = at < 0 ? 0 : caps[1];
+  } else {
+    at = search_from(r, (const unsigned char *)d, n, r->last_byte,
+                     subject->u16len == subject->len, NULL, &end);
+  }
   if (at < 0) {
     r->last_index = 0;
     r->last_byte = 0;
@@ -1162,6 +1225,7 @@ int64_t ts_regexp_search(TsRegExp *r, TsString *subject) {
 int64_t tsi_regexp_find(TsRegExp *r, const char *d, int64_t len, int64_t from, int ascii,
                         int64_t *caps) {
   if (from > len) return -1;
+  if (r->fn) return ((TsReFn)r->fn)(d, len, from, caps);
   for (uint32_t k = 0; k <= r->groups; k++) {
     caps[2 * k] = -1;
     caps[2 * k + 1] = -1;
@@ -1174,10 +1238,25 @@ int64_t tsi_regexp_find(TsRegExp *r, const char *d, int64_t len, int64_t from, i
   return at;
 }
 
-int32_t tsi_regexp_groups(TsRegExp *r) { return (int32_t)r->groups; }
+int32_t tsi_regexp_groups(TsRegExp *r) {
+  return r->fn ? r->fn_groups : (int32_t)r->groups;
+}
 
-TsString *ts_regexp_source(TsRegExp *r) { return r->source; }
-TsString *ts_regexp_flags(TsRegExp *r) { return r->flags_text; }
+// Both hand back a string the object goes on holding, so both take a reference
+// for the caller: the convention is that what a helper returns is the caller's
+// to release, and handing over the one the object keeps frees it underneath.
+// Nothing showed while these were interned literals, which are persistent and
+// ignore a release; the moment the flags became a built string it was a
+// use-after-free.
+TsString *ts_regexp_source(TsRegExp *r) {
+  ts_str_dup(r->source);
+  return r->source;
+}
+
+TsString *ts_regexp_flags(TsRegExp *r) {
+  ts_str_dup(r->flags_text);
+  return r->flags_text;
+}
 int32_t ts_regexp_global(TsRegExp *r) { return r->global; }
 int32_t ts_regexp_ignore_case(TsRegExp *r) { return r->ignore_case; }
 int32_t ts_regexp_multiline(TsRegExp *r) { return r->multiline; }

@@ -25,6 +25,29 @@ pub struct Flags {
     pub dot_all: bool,
 }
 
+impl Flags {
+    /// The flags as a program reads them back, in the order the specification
+    /// lists them, which is what `RegExp.prototype.flags` answers.
+    pub fn text(&self) -> String {
+        // Alphabetical, which is the order the specification lists them in and
+        // what a program reads back whatever order it wrote them.
+        let mut out = String::new();
+        if self.global {
+            out.push('g');
+        }
+        if self.ignore_case {
+            out.push('i');
+        }
+        if self.multiline {
+            out.push('m');
+        }
+        if self.dot_all {
+            out.push('s');
+        }
+        out
+    }
+}
+
 /// One character position's test, as the set of code points that pass it.
 ///
 /// Ranges rather than a bitmap: a class is written once and tested many times,

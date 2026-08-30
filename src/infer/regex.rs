@@ -162,6 +162,36 @@ impl<'a> Infer<'a> {
     /// Which pattern an expression is, where it is one written down.
     ///
     /// A literal is itself and a `const` bound to one is what it was bound to.
+    /// The pattern and flags of a `new RegExp(...)` both of which are known
+    /// here, as the text to parse.
+    ///
+    /// A string literal, or a pattern written down and handed to the
+    /// constructor, which is what `new RegExp(/x/, "g")` is. Anything computed
+    /// answers `None` and is parsed when it arrives instead.
+    pub(super) fn static_pattern(
+        &mut self,
+        n: &'a NewExpression<'a>,
+    ) -> Option<(String, String, Span)> {
+        let first = n.arguments.first().and_then(|a| a.as_expression())?;
+        let (src, span) = match first {
+            Expression::StringLiteral(l) => (l.value.as_str().to_string(), l.span),
+            Expression::RegExpLiteral(r) => {
+                (r.regex.pattern.text.as_str().to_string(), r.span)
+            }
+            _ => return None,
+        };
+        let flags = match n.arguments.get(1).and_then(|a| a.as_expression()) {
+            None => match first {
+                // A pattern handed over whole keeps its own flags.
+                Expression::RegExpLiteral(r) => r.regex.flags.to_string(),
+                _ => String::new(),
+            },
+            Some(Expression::StringLiteral(l)) => l.value.as_str().to_string(),
+            Some(_) => return None,
+        };
+        Some((src, flags, span))
+    }
+
     /// Anything else is a pattern this compiler cannot compile, because there
     /// is nothing to compile until it runs.
     pub(super) fn regex_at(&self, e: &Expression<'a>) -> Option<u32> {

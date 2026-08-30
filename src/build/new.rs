@@ -216,6 +216,29 @@ impl<'a> Builder<'a> {
         // reads both, and handing it a null pointer for the second would be a
         // read through nothing on the first flag it looked at.
         if cname == "RegExp" {
+            // A pattern the checker could read is one the emitter wrote a
+            // matcher for, so the object is built over that function instead of
+            // over a parse. `source` and `flags` are still the strings the
+            // program will read back, and `lastIndex` still moves, so nothing
+            // about it being an object changes.
+            if let Some(i) = self.a.regex_at.get(&n.node_id()).copied() {
+                let re = self.a.regexes[i as usize].clone();
+                let src = self.intern(&re.source);
+                let flags = self.intern(&re.flags.text());
+                let fnref = self.matcher(i);
+                let rv = self.rt_call(
+                    "ts_regexp_new_compiled",
+                    vec![
+                        Operand::Const(Const::Str(src)),
+                        Operand::Const(Const::Str(flags)),
+                        fnref,
+                        Operand::Const(Const::Int(i64::from(re.groups))),
+                    ],
+                    Ty::RegExp,
+                    Repr::F64,
+                );
+                return Ok((rv, Ty::RegExp, Repr::F64));
+            }
             let mut args = Vec::new();
             for i in 0..2 {
                 args.push(match n.arguments.get(i).and_then(|a| a.as_expression()) {

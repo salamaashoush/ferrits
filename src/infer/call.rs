@@ -759,12 +759,35 @@ impl<'a> Infer<'a> {
         if cname == "RegExp" {
             for i in 0..2 {
                 if let Some(e) = n.arguments.get(i).and_then(|a| a.as_expression()) {
+                    // The first may be a pattern written down, which is what
+                    // `new RegExp(/x/, "g")` is; the flags are always a string.
+                    if i == 0 && matches!(e, Expression::RegExpLiteral(_)) {
+                        self.tc_expr(e, None);
+                        continue;
+                    }
                     let got = self.tc_expr(e, Some(&Ty::Str));
                     if got.inner() != &Ty::Str {
                         self.err(
                             e.span(),
                             format!("`new RegExp` takes strings here; this is a {got}"),
                         );
+                    }
+                }
+            }
+            // A pattern and flags that are both known here are as static as a
+            // literal, so they are parsed and compiled now rather than parsed
+            // again every time the program runs. What that buys is the emitted
+            // matcher instead of a walk of a tree, and a pattern this compiler
+            // cannot match becomes an error at the constructor rather than a
+            // `SyntaxError` when it is reached.
+            if let Some((src, flags, span)) = self.static_pattern(n) {
+                match crate::regex::parse(&src, &flags) {
+                    Ok(re) => {
+                        let i = self.intern_regex(re);
+                        self.a.regex_at.insert(n.node_id(), i);
+                    }
+                    Err(msg) => {
+                        self.err(span, format!("this pattern is not supported: {msg}"));
                     }
                 }
             }

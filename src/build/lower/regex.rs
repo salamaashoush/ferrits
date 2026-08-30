@@ -252,7 +252,7 @@ impl<'a> Builder<'a> {
     }
 
     /// The matcher for a pattern, as the function pointer a helper is handed.
-    fn matcher(&mut self, i: u32) -> Operand {
+    pub(in crate::build) fn matcher(&mut self, i: u32) -> Operand {
         Operand::Const(Const::FnRef(format!("ts.re.{i}")))
     }
 

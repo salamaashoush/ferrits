@@ -35,6 +35,10 @@ typedef struct TsRegExp TsRegExp;
 // The caller turns that into the thrown `SyntaxError`.
 TsRegExp *ts_regexp_new(TsString *source, TsString *flags);
 
+// The same object over a matcher the compiler wrote, for a pattern that was
+// statically known even though it was spelled as a constructor call.
+TsRegExp *ts_regexp_new_compiled(TsString *source, TsString *flags, void *fn, int32_t groups);
+
 // What `runtime/regex.c` runs a dynamic pattern through. `caps` takes the whole
 // match and every group as byte offsets, exactly as an emitted matcher fills it.
 int64_t tsi_regexp_find(TsRegExp *r, const char *d, int64_t len, int64_t from, int ascii,
