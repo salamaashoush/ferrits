@@ -1,0 +1,368 @@
+//! Object, array and template literals, and the string concatenation a `+`
+//! chain lowers to.
+
+use super::*;
+
+impl<'a> Builder<'a> {
+    pub(in crate::build) fn object_lit(&mut self, o: &'a ObjectExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let node = o.node_id();
+        let ty = self.node_ty(node);
+        let Ty::Shape(idx) = ty.inner().clone() else {
+            return err(self.file, o.span, "an object literal of this type is not supported yet in the MIR builder");
+        };
+        let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
+            return err(self.file, o.span, "unknown object layout");
+        };
+
+        // Fields are written in layout order, not source order, so a literal
+        // that lists them the other way round still lands in the right slots.
+        let mut values: Vec<Option<Operand>> = vec![None; shape.fields.len()];
+        for prop in &o.properties {
+            // A spread is the source's fields read out one by one, because
+            // both layouts are known here. Nothing enumerates at run time and
+            // a later property of the same name simply overwrites the slot.
+            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                let ObjectPropertyKind::SpreadProperty(sp) = prop else {
+                    return err(self.file, o.span, "this object literal entry is not supported yet in the MIR builder");
+                };
+                let (rv, sty, sr) = self.expr(&sp.argument)?;
+                let src = self.materialise(rv, sty.clone(), sr);
+                let Ty::Shape(si) = sty.inner().clone() else {
+                    return err(self.file, sp.span, format!("spreading `{sty}` needs a declared layout"));
+                };
+                let Some(sshape) = self.a.shapes.get(si as usize).cloned() else {
+                    return err(self.file, sp.span, "unknown object layout");
+                };
+                let Some(base) = src.local() else {
+                    return err(self.file, sp.span, "a spread source has to be in a local");
+                };
+                for (j, f) in sshape.fields.iter().enumerate() {
+                    let Some(at) = shape.fields.iter().position(|g| g.name == f.name) else {
+                        continue;
+                    };
+                    let load = RValue::Load(Place::Field {
+                        base,
+                        index: j as u32,
+                        owner: FieldOwner::Shape(si),
+                    });
+                    let want = shape.fields[at].clone();
+                    let (rv, t, r) = self.convert(load, f.ty.clone(), f.repr, &want.ty, want.repr);
+                    values[at] = Some(self.materialise(rv, t, r));
+                }
+                continue;
+            };
+            let Some(name) = crate::infer::prop_name(&p.key) else {
+                return err(self.file, o.span, "a computed key is not supported yet in the MIR builder");
+            };
+            let Some(at) = shape.fields.iter().position(|f| f.name == name) else {
+                return err(self.file, o.span, format!("this layout has no field `{name}`"));
+            };
+            let f = shape.fields[at].clone();
+            let (rv, t, r) = self.expr_as(&p.value, &f.ty, f.repr)?;
+            values[at] = Some(self.materialise(rv, t, r));
+        }
+
+        let mut fields = Vec::new();
+        for (i, v) in values.into_iter().enumerate() {
+            fields.push(match v {
+                Some(o) => o,
+                None => zero_of(&shape.fields[i].ty, shape.fields[i].repr),
+            });
+        }
+        Ok((RValue::Object { shape: idx, fields }, ty, Repr::F64))
+    }
+
+    pub(in crate::build) fn array_lit(&mut self, a: &'a ArrayExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let node = a.node_id();
+        let ty = self.node_ty(node);
+        if let Ty::Tuple(items) = ty.inner().clone() {
+            let Some(&shape) = self.a.tuple_shape.get(&items) else {
+                return err(self.file, a.span, "unknown tuple layout");
+            };
+            let mut fields = Vec::new();
+            for (i, el) in a.elements.iter().enumerate() {
+                let Some(e) = el.as_expression() else {
+                    return err(self.file, a.span, "a hole in a tuple is not supported yet in the MIR builder");
+                };
+                let want = items.get(i).cloned().unwrap_or(Ty::Void);
+                let (rv, t, r) = self.expr_as(e, &want, Repr::F64)?;
+                let o = self.materialise(rv, t.clone(), r);
+                let later =
+                    self.rest_impure(a.elements[i + 1..].iter().map(|x| x.as_expression()));
+                fields.push(self.snapshot(o, &t, r, later));
+            }
+            return Ok((RValue::Tuple { shape, items: fields }, ty, Repr::F64));
+        }
+        let Ty::Array(elem) = ty.inner().clone() else {
+            return err(self.file, a.span, "an array literal of this type is not supported yet in the MIR builder");
+        };
+        let elem_repr = self.elem_r(&elem);
+        // A literal with no spread is built in one go, which is the common case
+        // and lets the elements be stored straight into the payload.
+        if !a.elements.iter().any(|e| matches!(e, ArrayExpressionElement::SpreadElement(_))) {
+            let mut items = Vec::new();
+            for el in &a.elements {
+                let Some(e) = el.as_expression() else {
+                    return err(self.file, 
+                        a.span,
+                        "holes in array literals are not supported yet in the MIR builder",
+                    );
+                };
+                let (rv, t, r) = self.elem_as(e, &elem, elem_repr)?;
+                let o = self.materialise(rv, t.clone(), r);
+                let seen = items.len();
+                let later =
+                    self.rest_impure(a.elements[seen + 1..].iter().map(|x| x.as_expression()));
+                items.push(self.snapshot(o, &t, r, later));
+            }
+            return Ok((RValue::Array { elem: (*elem).clone(), elem_repr, items }, ty, Repr::F64));
+        }
+
+        // With a spread the length is not known until it is run, so the array
+        // is grown as it goes.
+        let out = self.temp(ty.clone(), Repr::F64);
+        let (size, _) = elem.layout(elem_repr);
+        let seed = self.rt_call(
+            "ts_array_new",
+            vec![
+                Operand::Const(Const::Int(size as i64)),
+                Operand::Const(Const::Int(0)),
+                elem_ops_operand(&elem),
+            ],
+            ty.clone(),
+            Repr::F64,
+        );
+        self.emit(StmtKind::Assign(Place::Local(out), seed));
+        for el in &a.elements {
+            match el {
+                ArrayExpressionElement::SpreadElement(sp) => {
+                    let (rv, st, sr) = self.expr(&sp.argument)?;
+                    let src = self.materialise(rv, st.clone(), sr);
+                    // Spreading a string walks it by code point, which is what
+                    // the iterator protocol does; splitting on "" would give
+                    // UTF-16 code units instead and break outside the BMP.
+                    let src = if st.inner() == &Ty::Str {
+                        let chars = self.rt_call(
+                            "ts_str_chars",
+                            vec![src],
+                            Ty::Array(Box::new(Ty::Str)),
+                            Repr::F64,
+                        );
+                        self.materialise(chars, Ty::Array(Box::new(Ty::Str)), Repr::F64)
+                    } else if matches!(st.inner(), Ty::Array(_) | Ty::TypedArray(_)) {
+                        // A typed array is walked by index like any other, and
+                        // the load out of its payload is what widens a byte
+                        // into the `number` the destination holds.
+                        src
+                    } else if matches!(st.inner(), Ty::Iter(_)) {
+                        self.runtime_array(&elem, "spreading", sp.span)?;
+                        let arr = self.rt_call(
+                            "ts_iter_rest",
+                            vec![src],
+                            Ty::Array(elem.clone()),
+                            Repr::F64,
+                        );
+                        self.materialise(arr, Ty::Array(elem.clone()), Repr::F64)
+                    } else if matches!(st.inner(), Ty::Map(..) | Ty::Set(_)) {
+                        // Spreading a Set yields its elements and spreading a
+                        // Map its entries; the runtime's dense snapshot is
+                        // already in that order.
+                        let helper: &'static str = if matches!(st.inner(), Ty::Set(_)) {
+                            "ts_map_keys"
+                        } else {
+                            "ts_map_values"
+                        };
+                        self.runtime_array(&elem, "spreading", sp.span)?;
+                        let arr = self.rt_call(
+                            helper,
+                            vec![src],
+                            Ty::Array(elem.clone()),
+                            Repr::F64,
+                        );
+                        self.materialise(arr, Ty::Array(elem.clone()), Repr::F64)
+                    } else {
+                        return err(self.file, 
+                            sp.span,
+                            format!("spreading {st} is not supported yet in the MIR builder"),
+                        );
+                    };
+                    self.append_all(out, src, &elem, elem_repr, sp.span)?;
+                }
+                other => {
+                    let Some(e) = other.as_expression() else {
+                        return err(self.file, 
+                            a.span,
+                            "holes in array literals are not supported yet in the MIR builder",
+                        );
+                    };
+                    let (rv, t, r) = self.elem_as(e, &elem, elem_repr)?;
+                    let v = self.materialise(rv, t, r);
+                    let slot = self.slot_temp(
+                        (*elem).clone(),
+                        elem_repr,
+                        &Operand::Copy(Place::Local(out)),
+                    );
+                    let call = self.rt_call(
+                        "ts_array_push_slot",
+                        vec![Operand::Copy(Place::Local(out))],
+                        (*elem).clone(),
+                        elem_repr,
+                    );
+                    self.emit(StmtKind::Assign(Place::Local(slot), call));
+                    self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
+                }
+            }
+        }
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, Repr::F64))
+    }
+
+    /// A template literal is a left-to-right fold of concatenations, with each
+    /// interpolation converted by what it is.
+    pub(in crate::build) fn template(&mut self, t: &'a TemplateLiteral<'a>) -> R<(RValue, Ty, Repr)> {
+        let mut parts: Vec<Operand> = Vec::new();
+        let mut exprs = t.expressions.iter();
+        let mut seen = 0usize;
+        for (i, q) in t.quasis.iter().enumerate() {
+            let raw = q.value.cooked.as_ref().map(|c| c.to_string()).unwrap_or_default();
+            if !raw.is_empty() || (i == 0 && t.quasis.len() == 1) {
+                let s = self.intern(&raw);
+                parts.push(Operand::Const(Const::Str(s)));
+            }
+            if let Some(e) = exprs.next() {
+                let (rv, ety, er) = self.expr(e)?;
+                let o = self.materialise(rv, ety.clone(), er);
+                // The quasis are constants, so only a later hole can move this
+                // read: `${i++}${i}` is two values and not one twice.
+                let later = self.rest_impure(t.expressions[seen + 1..].iter().map(Some));
+                let o = self.snapshot(o, &ety, er, later);
+                parts.push(self.to_string_op(o, &ety, er, e.span())?);
+                seen += 1;
+            }
+        }
+        Ok(self.join_parts(parts))
+    }
+
+    /// The pieces of a concatenation as one value.
+    ///
+    /// Three or more go over together: folding them pairwise allocates a
+    /// string per operator that nothing but the next operator reads, and each
+    /// one rescans for a UTF-16 length both its operands already carry.
+    pub(in crate::build) fn join_parts(&mut self, mut parts: Vec<Operand>) -> (RValue, Ty, Repr) {
+        // An empty literal contributes nothing, and `"" + n` is how a program
+        // spells `String(n)`. Dropping it here is what stops that being a call
+        // whose whole job is to hand back its second argument.
+        if parts.len() > 1 {
+            let empty = self.intern("");
+            parts.retain(|o| !matches!(o, Operand::Const(Const::Str(s)) if *s == empty));
+        }
+        match parts.len() {
+            0 => {
+                let s = self.intern("");
+                (RValue::Use(Operand::Const(Const::Str(s))), Ty::Str, Repr::F64)
+            }
+            1 => (RValue::Use(parts.pop().expect("one part")), Ty::Str, Repr::F64),
+            2 => {
+                let r = parts.pop().expect("two parts");
+                let l = parts.pop().expect("two parts");
+                (RValue::Binary(BinOp::Concat, l, r), Ty::Str, Repr::F64)
+            }
+            _ => (RValue::ConcatN(parts), Ty::Str, Repr::F64),
+        }
+    }
+
+    /// Whether `place = <right>` is `x = x + ...`, which the runtime can
+    /// append to rather than copy past.
+    ///
+    /// Three things have to hold. The target is a plain local, so no closure
+    /// and no cell holds the same string. The leftmost operand of the chain is
+    /// that same local, so the value being read is the one being overwritten.
+    /// And everything else in the chain is pure, because these operands are
+    /// read where the call is rather than where the source wrote them, and
+    /// `acc += f()` with an `f` that assigns to `acc` would otherwise take the
+    /// value from the wrong side of the call.
+    pub(in crate::build) fn appends_to(&mut self, place: &Place, right: &'a Expression<'a>) -> bool {
+        let Place::Local(target) = place else { return false };
+        let mut e = right.without_parentheses();
+        loop {
+            match e {
+                Expression::BinaryExpression(b)
+                    if b.operator == BinaryOperator::Addition
+                        && self.node_ty(node_id_of_binary(b)) == Ty::Str =>
+                {
+                    if !self.pure_expr(&b.right) {
+                        return false;
+                    }
+                    e = b.left.without_parentheses();
+                }
+                Expression::Identifier(id) => {
+                    return matches!(self.ident_place(id), Ok((Place::Local(l), Ty::Str, _)) if l == *target);
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// The leaves of a left-leaning `+` chain that concatenates, in the order
+    /// the source wrote them.
+    ///
+    /// Only a sub-expression that is itself a string concatenation is
+    /// descended into: `1 + 2 + "x"` adds before it concatenates, and the
+    /// checker's type for the inner node is what says so.
+    pub(in crate::build) fn concat_leaves(&mut self, e: &'a Expression<'a>, out: &mut Vec<&'a Expression<'a>>) {
+        if let Expression::BinaryExpression(b) = e {
+            if b.operator == BinaryOperator::Addition
+                && self.node_ty(node_id_of_binary(b)) == Ty::Str
+            {
+                self.concat_leaves(&b.left, out);
+                self.concat_leaves(&b.right, out);
+                return;
+            }
+        }
+        out.push(e);
+    }
+
+    /// Those leaves as string operands, evaluated left to right.
+    pub(in crate::build) fn concat_operands(&mut self, leaves: &[&'a Expression<'a>]) -> R<Vec<Operand>> {
+        let mut out = Vec::new();
+        for (i, leaf) in leaves.iter().enumerate() {
+            let (rv, ty, r) = self.expr(leaf)?;
+            let o = self.materialise(rv, ty.clone(), r);
+            let later = self.rest_impure(leaves[i + 1..].iter().map(|x| Some(*x)));
+            let o = self.snapshot(o, &ty, r, later);
+            out.push(self.to_string_op(o, &ty, r, leaf.span())?);
+        }
+        Ok(out)
+    }
+
+    /// The string form of a value.
+    ///
+    /// This used to answer a type it had no conversion for with the value
+    /// unchanged, so `String(x)` over an array handed a raw pointer to
+    /// something that then read it as a string and faulted, a long way from
+    /// the cause. A type with no string form is named here instead.
+    pub(in crate::build) fn to_string_op(&mut self, o: Operand, ty: &Ty, repr: Repr, span: Span) -> R<Operand> {
+        let helper: &'static str = match (ty, repr) {
+            // A literal string type and a union of them are held exactly as a
+            // `string` is, so they are already in string form.
+            (Ty::Str | Ty::StrLit(_) | Ty::StrSet(_), _) => return Ok(o),
+            (Ty::Bool, _) => "ts_bool_to_str",
+            (Ty::Num, Repr::Int) => "ts_int_to_str",
+            (Ty::Num, Repr::F64) => "ts_num_to_str",
+            // An error's string form is its name and its message, the way
+            // `Error.prototype.toString` builds it. Nothing else has a
+            // `toString` here, so nothing else converts.
+            (Ty::Class(c), _) if crate::infer::Infer::derives_from(self.a, c, "Error") => {
+                "ts_error_to_str"
+            }
+            _ => {
+                return err(
+                    self.file,
+                    span,
+                    format!("there is no string form of a `{ty}` yet"),
+                )
+            }
+        };
+        let rv = self.rt_call(helper, vec![o], Ty::Str, Repr::F64);
+        Ok(self.into_temp(rv, Ty::Str, Repr::F64))
+    }
+}

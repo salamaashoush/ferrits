@@ -1,0 +1,522 @@
+//! The bodies a program compiles to: its top level, its functions, its classes
+//! and the constructors and methods on them.
+
+use super::*;
+
+impl<'a> Builder<'a> {
+    /// Build the module's top level as a body named `main`.
+    /// A top-level binding that no function reads can live in main's frame,
+    /// where it stays in a register. One that a function does read has to be a
+    /// module global, because the function has no other way to reach it.
+    pub fn declare_globals(&mut self) {
+        for f in self.code_files() {
+            self.file = f;
+            let body = &self.graph.unit(f).program.body;
+            for stmt in crate::loader::top_level(body) {
+                let Some(Statement::VariableDeclaration(decl)) = stmt.as_stmt() else { continue };
+                for d in &decl.declarations {
+                    let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
+                    let Some(sym) = self.sym_of(id) else { continue };
+                    if !self.a.captured.contains(&sym) || self.globals.contains_key(&sym) {
+                        continue;
+                    }
+                    let ty = self.var_ty(sym);
+                    let repr = self.var_repr(sym);
+                    let name = self.unique_global(id.name.as_str());
+                    self.globals.insert(sym, (name, ty, repr));
+                }
+            }
+        }
+    }
+
+    /// A static field's initialiser runs where the class declaration sits,
+    /// which is when JavaScript evaluates the class body.
+    fn static_inits(&mut self, class: &'a Class<'a>, name: &str) -> R<()> {
+        let Some(cname) = self.class_key(name).cloned() else { return Ok(()) };
+        for el in &class.body.body {
+            let ClassElement::PropertyDefinition(p) = el else { continue };
+            if !p.r#static {
+                continue;
+            }
+            let Some(name) = crate::infer::field_name(&p.key) else { continue };
+            let Some((owner, f)) = self.a.static_field(&cname, &name) else { continue };
+            let g = Analysis::static_global(&owner, &name);
+            let rv = match &p.value {
+                Some(e) => self.expr_as(e, &f.ty, f.repr)?.0,
+                None => RValue::Use(zero_of(&f.ty, f.repr)),
+            };
+            self.emit(StmtKind::Assign(Place::Global(g), rv));
+        }
+        Ok(())
+    }
+
+    /// Every static field, as a module global. A static is one variable the
+    /// class owns, so a subclass reading it reads the same one.
+    pub fn declare_statics(&mut self) {
+        for name in &self.a.class_order {
+            let Some(ci) = self.a.classes.get(name) else { continue };
+            for f in &ci.statics {
+                let g = Analysis::static_global(name, &f.name);
+                self.static_globals.insert(g.clone(), f.ty.ll_repr(f.repr));
+            }
+        }
+    }
+
+    /// Two files may each have a top-level `count`, and they are two
+    /// variables. The first keeps the plain name so a program of one file
+    /// names its globals exactly as it always did.
+    fn unique_global(&mut self, name: &str) -> String {
+        let base = format!("g.{}", sanitise(name));
+        if self.taken_globals.insert(base.clone()) {
+            return base;
+        }
+        let mut n = 2;
+        loop {
+            let k = format!("{base}.{n}");
+            if self.taken_globals.insert(k.clone()) {
+                return k;
+            }
+            n += 1;
+        }
+    }
+
+    /// Every module global, for the emitter to define.
+    pub fn global_defs(&self) -> Vec<(String, &'static str)> {
+        let mut out: Vec<(String, &'static str)> = self
+            .globals
+            .values()
+            .map(|(n, t, r)| (n.clone(), t.ll_repr(*r)))
+            .collect();
+        out.extend(self.static_globals.iter().map(|(n, t)| (n.clone(), *t)));
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Every module's top level, in dependency order, as one body. A module
+    /// that another one imports has to have run before the statement that
+    /// reads what it produced, and that order is the only thing that makes a
+    /// top-level binding readable across the boundary without a global.
+    pub fn build_main(&mut self) -> R<Body> {
+        self.body = Body::new("main".into(), (Ty::Void, Repr::Int));
+        self.body.is_entry = true;
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+        for f in self.code_files() {
+            self.file = f;
+            let body = &self.graph.unit(f).program.body;
+            for top in crate::loader::top_level(body) {
+                // A class body is evaluated where it is written, and what that
+                // runs is its static initialisers.
+                if let Some((class, name)) = top.as_class() {
+                    self.static_inits(class, name)?;
+                    continue;
+                }
+                // Declarations are emitted as their own bodies elsewhere.
+                let Some(stmt) = top.as_stmt() else { continue };
+                if matches!(
+                    stmt,
+                    Statement::ImportDeclaration(_)
+                        | Statement::ExportNamedDeclaration(_)
+                        | Statement::ExportFromDeclaration(_)
+                        | Statement::ExportAllDeclaration(_)
+                        | Statement::ExportDefaultDeclaration(_)
+                        | Statement::TSTypeAliasDeclaration(_)
+                        | Statement::TSInterfaceDeclaration(_)
+                        | Statement::TSEnumDeclaration(_)
+                ) {
+                    continue;
+                }
+                self.stmt(stmt)?;
+            }
+        }
+        self.terminate(Term::Return(None));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// Every function declaration in the module, as its own body. Nested
+    /// declarations are reached the same way, since a function body is just
+    /// more statements.
+    pub fn build_functions(&mut self) -> R<Vec<Body>> {
+        self.each_file(|me, body| {
+            let mut out = Vec::new();
+            for f in crate::loader::top_level(body).iter().filter_map(|t| t.as_fn()) {
+                let Some(id) = &f.id else { continue };
+                let Some(sig) = me.fn_sig(id.name.as_str()).cloned() else { continue };
+                let Some(fbody) = &f.body else { continue };
+                out.push(me.build_one(&sig, &f.params, fbody, f.span)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Constructors and methods, one body each. A method's receiver is its
+    /// first local, which is what makes `this` an ordinary place rather than
+    /// something the emitter has to special-case.
+    pub fn build_classes(&mut self) -> R<Vec<Body>> {
+        self.each_file(Self::classes_of)
+    }
+
+    fn classes_of(&mut self, body: &'a [Statement<'a>]) -> R<Vec<Body>> {
+        let mut out = Vec::new();
+        for (class, name) in crate::loader::top_level(body).iter().filter_map(|t| t.as_class()) {
+            let Some(cname) = self.class_key(name).cloned() else { continue };
+            let Some(info) = self.a.classes.get(&cname).cloned() else { continue };
+
+            let mut declared_ctor = None;
+            for el in &class.body.body {
+                let ClassElement::MethodDefinition(m) = el else { continue };
+                if m.r#static {
+                    continue;
+                }
+                let Some(fbody) = &m.value.body else { continue };
+                match m.kind {
+                    MethodDefinitionKind::Constructor => declared_ctor = Some((&**m, &**fbody)),
+                    MethodDefinitionKind::Method => {
+                        let Some(mname) = crate::infer::prop_name(&m.key) else { continue };
+                        let Some(sig) = info.methods.get(&mname).cloned() else { continue };
+                        // An inherited method belongs to the class that declared
+                        // it; only that class emits a body.
+                        if sig.ll_name != format!("@ts.{cname}.{mname}") {
+                            continue;
+                        }
+                        out.push(self.build_method(
+                            &cname,
+                            &sig,
+                            &m.value.params,
+                            fbody,
+                            m.span,
+                        )?);
+                    }
+                    // An accessor is an ordinary method under a mangled name.
+                    // Reading or writing the property becomes a call to it.
+                    MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
+                        let Some(pname) = crate::infer::prop_name(&m.key) else { continue };
+                        let is_get = m.kind == MethodDefinitionKind::Get;
+                        let table = if is_get {
+                            info.getters.get(&pname).cloned()
+                        } else {
+                            info.setters.get(&pname).cloned()
+                        };
+                        let Some(sig) = table else { continue };
+                        let want = format!(
+                            "@ts.{cname}.{}{pname}",
+                            if is_get { "get$" } else { "set$" }
+                        );
+                        if sig.ll_name != want {
+                            continue;
+                        }
+                        out.push(self.build_method(
+                            &cname,
+                            &sig,
+                            &m.value.params,
+                            fbody,
+                            m.span,
+                        )?);
+                    }
+                }
+            }
+
+            for el in &class.body.body {
+                let ClassElement::MethodDefinition(m) = el else { continue };
+                if !m.r#static {
+                    continue;
+                }
+                let Some(fbody) = &m.value.body else { continue };
+                let Some(mname) = crate::infer::prop_name(&m.key) else { continue };
+                let Some(sig) = self.a.static_method(&cname, &mname) else { continue };
+                // A static method has no receiver, so it is an ordinary
+                // function under a name only the class can reach.
+                out.push(self.build_one(&sig, &m.value.params, fbody, m.span)?);
+            }
+
+            if info.has_ctor {
+                out.push(self.build_ctor(&cname, class, declared_ctor)?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn build_ctor(
+        &mut self,
+        cname: &str,
+        class: &'a Class<'a>,
+        declared: Option<(&'a MethodDefinition<'a>, &'a FunctionBody<'a>)>,
+    ) -> R<Body> {
+        let info = self.a.classes[cname].clone();
+        self.body = Body::new(format!("ts.{cname}.ctor"), (Ty::Void, Repr::Int));
+        self.body.self_class = Some(cname.to_string());
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+
+        let this = self.body.new_local(
+            Ty::Class(cname.to_string()),
+            Repr::F64,
+            Some("this".into()),
+        );
+        self.body.params.push(this);
+        self.this_local = Some(this);
+
+        if let Some((m, _)) = declared {
+            let params = info.ctor.clone().unwrap_or_default();
+            for (i, p) in m.value.params.items.iter().enumerate() {
+                let ty = params.get(i).cloned().unwrap_or(Ty::Void);
+                let repr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
+                self.bind_param(&p.pattern, ty, repr);
+            }
+        }
+
+        // A derived class with no constructor of its own gets the implicit
+        // `constructor(...args) { super(...args); }`. `ClassInfo::ctor` is
+        // inherited from the base, so every call site already passes the
+        // base's arguments; without this the body took none of them, dropped
+        // them on the floor and never ran the base at all.
+        //
+        // What decides it is whether the base has a body to run rather than
+        // whether it takes parameters. A base whose only constructor is its
+        // field initialisers has one and takes none, and asking the second
+        // question left those fields at the zero the allocation gave them.
+        let base_has_ctor = info
+            .base
+            .as_ref()
+            .and_then(|b| self.a.classes.get(b))
+            .is_some_and(|b| b.has_ctor);
+        let forwards = declared.is_none() && base_has_ctor;
+        let mut forwarded: Vec<LocalId> = Vec::new();
+        if forwards {
+            let params = info.ctor.clone().unwrap_or_default();
+            for (i, ty) in params.iter().enumerate() {
+                let repr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
+                let l = self.body.new_local(ty.clone(), repr, Some(format!("arg{i}")));
+                self.body.params.push(l);
+                forwarded.push(l);
+            }
+            // The trailing count an optional parameter needs travels with them.
+            if params.len() > info.ctor_min {
+                let argc = self.body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
+                self.body.params.push(argc);
+                forwarded.push(argc);
+            }
+        }
+
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+        // A constructor's parameters can be captured too, and the cells they
+        // need are owed here rather than left for whichever body is built
+        // next.
+        self.create_param_cells();
+        self.flush_param_cells();
+        self.unpack_params()?;
+        if let Some((m, _)) = declared {
+            let params = info.ctor.clone().unwrap_or_default();
+            self.bind_defaults(&m.value.params, &params, &info.ctor_repr, info.ctor_min)?;
+        }
+        // `super(...)` comes first, so the base has built its half of the
+        // object before a field initialiser can read it.
+        if forwards {
+            let base = info.base.clone().expect("a forwarding ctor has a base");
+            let mut args = vec![Operand::Copy(Place::Local(this))];
+            args.extend(forwarded.iter().map(|l| Operand::Copy(Place::Local(*l))));
+            let rv = self.user_call(format!("ts.{base}.ctor"), args, Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+        }
+        // Field initialisers run before the constructor body, as they do in
+        // JavaScript.
+        for el in &class.body.body {
+            let ClassElement::PropertyDefinition(pd) = el else { continue };
+            let Some(init) = &pd.value else { continue };
+            let Some(fname) = crate::infer::prop_name(&pd.key) else { continue };
+            let Some(index) = info.fields.iter().position(|f| f.name == fname) else {
+                continue;
+            };
+            let f = &info.fields[index];
+            let (rv, _, _) = self.expr_as(init, &f.ty.clone(), f.repr)?;
+            self.emit(StmtKind::Assign(
+                Place::Field {
+                    base: this,
+                    index: index as u32,
+                    owner: FieldOwner::Class(cname.to_string()),
+                },
+                rv,
+            ));
+        }
+        if let Some((_, fbody)) = declared {
+            for st in &fbody.statements {
+                self.stmt(st)?;
+            }
+        }
+        self.terminate(Term::Return(None));
+        self.this_local = None;
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    fn build_method(
+        &mut self,
+        cname: &str,
+        sig: &FnSig,
+        params: &'a FormalParameters<'a>,
+        fbody: &'a FunctionBody<'a>,
+        span: Span,
+    ) -> R<Body> {
+        let name = sig.ll_name.trim_start_matches('@').to_string();
+        if sig.is_async {
+            return self.build_coroutine(sig, &name, params, fbody, span, Some(cname));
+        }
+        self.body = Body::new(name, (sig.ret.clone(), sig.ret_repr));
+        self.body.self_class = Some(cname.to_string());
+        self.body.is_async = sig.is_async;
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+
+        let this = self.body.new_local(
+            Ty::Class(cname.to_string()),
+            Repr::F64,
+            Some("this".into()),
+        );
+        self.body.params.push(this);
+        self.this_local = Some(this);
+
+        for (i, p) in params.items.iter().enumerate() {
+            let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            self.bind_param(&p.pattern, ty, repr);
+        }
+        if let Some(rest) = &params.rest {
+            let i = params.items.len();
+            let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            self.bind_param(&rest.rest.argument, ty, repr);
+        }
+
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+        self.create_param_cells();
+        self.flush_param_cells();
+        self.unpack_params()?;
+        self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
+        for st in &fbody.statements {
+            self.stmt(st)?;
+        }
+        if sig.ret == Ty::Void {
+            self.terminate(Term::Return(None));
+        } else {
+            self.terminate(Term::Unreachable);
+        }
+        self.this_local = None;
+        let _ = span;
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// Defaults are evaluated in the callee, so a default may name an earlier
+    /// parameter. The caller passes a slot for every parameter plus the count
+    /// it actually supplied, and each defaulted parameter is overwritten when
+    /// the count says it was not given.
+    fn bind_defaults(
+        &mut self,
+        params: &'a FormalParameters<'a>,
+        tys: &[Ty],
+        reprs: &[Repr],
+        min_args: usize,
+    ) -> R<()> {
+        if min_args >= tys.len() {
+            return Ok(());
+        }
+        let argc = self.body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
+        self.body.params.push(argc);
+
+        for (i, p) in params.items.iter().enumerate() {
+            if i < min_args {
+                continue;
+            }
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
+            let Some(sym) = self.sym_of(id) else { continue };
+            let Some(&l) = self.vars.get(&sym) else { continue };
+            let ty = tys.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = reprs.get(i).copied().unwrap_or(Repr::F64);
+
+            let missing = self.into_temp(
+                RValue::Binary(
+                    BinOp::Le,
+                    Operand::Copy(Place::Local(argc)),
+                    Operand::Const(Const::Int(i as i64)),
+                ),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let use_default = self.fresh();
+            let done = self.fresh();
+            self.terminate(Term::If { cond: missing, then: use_default, else_: done });
+            self.start(use_default);
+            let rv = match &p.initializer {
+                Some(init) => self.expr_as(init, &ty, repr)?.0,
+                // `x?: T` with no initialiser is undefined when omitted.
+                None => RValue::Use(Operand::Const(Const::Undef)),
+            };
+            self.emit(StmtKind::Assign(Place::Local(l), rv));
+            self.terminate(Term::Goto(done));
+            self.start(done);
+        }
+        Ok(())
+    }
+
+    fn build_one(
+        &mut self,
+        sig: &FnSig,
+        params: &'a FormalParameters<'a>,
+        fbody: &'a FunctionBody<'a>,
+        span: Span,
+    ) -> R<Body> {
+        let name = sig.ll_name.trim_start_matches('@').to_string();
+        if sig.is_async || sig.is_generator {
+            return self.build_coroutine(sig, &name, params, fbody, span, None);
+        }
+        self.body = Body::new(name, (sig.ret.clone(), sig.ret_repr));
+        self.body.is_async = sig.is_async;
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+
+        for (i, p) in params.items.iter().enumerate() {
+            let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            self.bind_param(&p.pattern, ty, repr);
+        }
+        // The rest is the last parameter, and the call site already packed it.
+        if let Some(rest) = &params.rest {
+            let i = params.items.len();
+            let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            self.bind_param(&rest.rest.argument, ty, repr);
+        }
+
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+        self.create_param_cells();
+        self.flush_param_cells();
+        self.unpack_params()?;
+        self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
+        for st in &fbody.statements {
+            self.stmt(st)?;
+        }
+        // Falling off the end is only legal when nothing was promised.
+        if sig.ret == Ty::Void {
+            self.terminate(Term::Return(None));
+        } else {
+            self.terminate(Term::Unreachable);
+        }
+        let _ = span;
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+}

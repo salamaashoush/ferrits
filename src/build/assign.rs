@@ -1,0 +1,472 @@
+//! Assignment: where a target lives, and what a compound operator reads before
+//! it writes.
+
+use super::*;
+
+impl<'a> Builder<'a> {
+    /// Resolve an assignment target to the place it writes and the type that
+    /// place holds.
+    /// The place a `o.p` names, for an assignment and for `delete`.
+    ///
+    /// Both need the same field lookup and the same errors, and having it
+    /// twice is how the two would come to disagree about which properties
+    /// exist.
+    pub(in crate::build) fn member_place(&mut self, m: &'a StaticMemberExpression<'a>) -> R<(Place, Ty, Repr)> {
+            let prop = m.property.name.as_str().to_string();
+            if let Some(c) = self.class_value(&m.object) {
+                let Some((owner, f)) = self.a.static_field(&c, &prop) else {
+                    return err(self.file, m.span, format!("`{c}` has no static `{prop}`"));
+                };
+                let g = Analysis::static_global(&owner, &prop);
+                return Ok((Place::Global(g), f.ty, f.repr));
+            }
+            let (orv, ot, or_) = self.expr(&m.object)?;
+            let o = self.materialise(orv, ot.clone(), or_);
+            let Some(base_local) = o.local() else {
+                return err(self.file, m.span, "this assignment target is not supported yet in the MIR builder");
+            };
+            match ot.inner() {
+                Ty::Shape(idx) => {
+                    let Some(shape) = self.a.shapes.get(*idx as usize).cloned() else {
+                        return err(self.file, m.span, "unknown object layout");
+                    };
+                    let Some(index) = shape.fields.iter().position(|f| f.name == prop)
+                    else {
+                        return err(self.file, m.span, format!("this object has no field `{prop}`"));
+                    };
+                    let f = shape.fields[index].clone();
+                    Ok((
+                        Place::Field {
+                            base: base_local,
+                            index: index as u32,
+                            owner: FieldOwner::Shape(*idx),
+                        },
+                        f.ty,
+                        f.repr,
+                    ))
+                }
+                Ty::Class(name) => {
+                    let Some(info) = self.a.classes.get(name) else {
+                        return err(self.file, m.span, format!("unknown class `{name}`"));
+                    };
+                    let Some(index) = info.fields.iter().position(|f| f.name == prop) else {
+                        return err(self.file, m.span, format!("`{name}` has no field `{prop}`"));
+                    };
+                    let f = info.fields[index].clone();
+                    Ok((
+                        Place::Field {
+                            base: base_local,
+                            index: index as u32,
+                            owner: FieldOwner::Class(name.clone()),
+                        },
+                        f.ty,
+                        f.repr,
+                    ))
+                }
+                other => err(self.file, 
+                    m.span,
+                    format!("assigning to a field of {other} is not supported yet in the MIR builder"),
+                ),
+            }
+    }
+
+    fn target_place(&mut self, t: &'a AssignmentTarget<'a>) -> R<(Place, Ty, Repr)> {
+        match t {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => self.ident_place(id),
+            AssignmentTarget::PrivateFieldExpression(p) => {
+                let prop = format!("#{}", p.field.name);
+                let (orv, ot, or_) = self.expr(&p.object)?;
+                let o = self.materialise(orv, ot.clone(), or_);
+                let Some(base_local) = o.local() else {
+                    return err(self.file, p.span, "this assignment target is not supported yet in the MIR builder");
+                };
+                let Ty::Class(cname) = ot.inner().clone() else {
+                    return err(self.file, p.span, format!("`{ot}` has no field `{prop}`"));
+                };
+                let Some(ci) = self.a.classes.get(&cname) else {
+                    return err(self.file, p.span, format!("unknown class `{cname}`"));
+                };
+                let Some((index, f)) = ci.field(&prop) else {
+                    return err(self.file, p.span, format!("`{cname}` has no field `{prop}`"));
+                };
+                let (fty, frepr) = (f.ty.clone(), f.repr);
+                Ok((
+                    Place::Field {
+                        base: base_local,
+                        index: index as u32,
+                        owner: FieldOwner::Class(cname),
+                    },
+                    fty,
+                    frepr,
+                ))
+            }
+            AssignmentTarget::StaticMemberExpression(m) => self.member_place(m),
+            AssignmentTarget::ComputedMemberExpression(m) => {
+                let (orv, ot, or_) = self.expr(&m.object)?;
+                let o = self.materialise(orv, ot.clone(), or_);
+                let (irv, it, ir) = self.expr(&m.expression)?;
+                let idx = self.materialise(irv, it, ir);
+                let Some(base_local) = o.local() else {
+                    return err(self.file, m.span, "this assignment target is not supported yet in the MIR builder");
+                };
+                match ot.inner() {
+                    Ty::Array(elem) => {
+                        let e = (**elem).clone();
+                        let repr = self.elem_r(&e);
+                        let idx = self.to_int(idx);
+                        // A store past the end grows the array, and growing it
+                        // moves the payload, so the call has to stay inside the
+                        // loop and every element pointer has to be reloaded
+                        // after it. Where `infer.rs` already proved the index
+                        // inside the array, or the loop was split on a test
+                        // that says this array is long enough, there is nothing
+                        // to grow.
+                        let named = match &m.object {
+                            Expression::Identifier(id) => self.sym_of_ref(id),
+                            _ => None,
+                        };
+                        let guarded = named.is_some_and(|sy| self.no_grow.contains(&sy));
+                        if !guarded && !self.a.unchecked.contains(&t.node_id()) {
+                            self.ensure_capacity(o.clone(), idx.clone());
+                        }
+                        Ok((
+                            Place::Index { base: base_local, index: Box::new(idx) },
+                            e,
+                            repr,
+                        ))
+                    }
+                    other => err(self.file, 
+                        m.span,
+                        format!("assigning into {other} is not supported yet in the MIR builder"),
+                    ),
+                }
+            }
+            other => err(self.file, 
+                other.span(),
+                "this assignment target is not supported yet in the MIR builder",
+            ),
+        }
+    }
+
+    pub(in crate::build) fn assign(&mut self, a: &'a AssignmentExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        // A property backed by a setter is a call, not a store, so the target
+        // is resolved before anything asks for a place it does not have.
+        if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
+            let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+            if let Some(Ty::Class(cname)) = obj_ty.map(|t| t.inner().clone()) {
+                let prop = m.property.name.as_str();
+                if let Some(st) =
+                    self.a.classes.get(&cname).and_then(|c| c.setters.get(prop)).cloned()
+                {
+                    if a.operator != AssignmentOperator::Assign {
+                        return err(self.file, 
+                            a.span,
+                            "compound assignment through a setter is not supported yet in the MIR builder",
+                        );
+                    }
+                    let (orv, ot, or_) = self.expr(&m.object)?;
+                    let recv = self.materialise(orv, ot, or_);
+                    let want = st.params.first().cloned().unwrap_or(Ty::Num);
+                    let wr = st.param_repr.first().copied().unwrap_or(Repr::F64);
+                    let (vrv, vt, vr) = self.expr_as(&a.right, &want, wr)?;
+                    let v = self.materialise(vrv, vt, vr);
+                    let rv = self.user_call(
+                        st.ll_name.clone(),
+                        vec![recv, v.clone()],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Eval(rv));
+                    return Ok((RValue::Use(v), want, wr));
+                }
+            }
+            // The same shape for a property the table declares a write half
+            // for, which is a call rather than a store for the same reason: a
+            // `URL`'s components are held by the parser and not as fields.
+            let recv_ty = self.a.ty.get(&m.object.node_id()).cloned();
+            if let Some(t) = recv_ty {
+                let prop = m.property.name.as_str();
+                if let Some(st) = crate::api::setter_on(t.inner(), prop) {
+                    if a.operator != AssignmentOperator::Assign {
+                        return err(self.file, a.span,
+                            "compound assignment through a setter is not supported yet in the MIR builder");
+                    }
+                    let sig = st.sig(t.inner());
+                    let want = sig.params.first().cloned().unwrap_or(Ty::Str);
+                    let (orv, ot, or_) = self.expr(&m.object)?;
+                    let recv = self.materialise(orv, ot, or_);
+                    let (vrv, vt, vr) = self.expr_as(&a.right, &want, Repr::F64)?;
+                    let v = self.materialise(vrv, vt, vr);
+                    let crate::api::Lower::Rt(name, _) = st.lower else {
+                        return err(self.file, a.span,
+                            format!("`{prop}` is declared but not implemented yet"));
+                    };
+                    let rv = self.rt_call(name, vec![recv, v.clone()], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(rv));
+                    return Ok((RValue::Use(v), want, Repr::F64));
+                }
+            }
+        }
+        // A typed array is fixed length, so a store outside it is dropped: it
+        // neither grows the array the way `Array` does nor traps the way a
+        // checked read does. The right hand side is still evaluated, because
+        // `a[9] = f()` calls `f`, and the expression still yields it
+        // untruncated, because that is the value node hands back.
+        if let AssignmentTarget::ComputedMemberExpression(m) = &a.left {
+            let obj_ty = self.a.ty.get(&m.object.node_id()).map(|t| t.inner().clone());
+            if matches!(obj_ty, Some(Ty::TypedArray(_))) {
+                let (orv, ot, or_) = self.expr(&m.object)?;
+                let o = self.materialise(orv, ot, or_);
+                let (irv, it, ir) = self.expr(&m.expression)?;
+                let idx = self.materialise(irv, it, ir);
+                let idx = self.to_int(idx);
+                let Some(base) = o.local() else {
+                    return err(
+                        self.file,
+                        m.span,
+                        "this assignment target is not supported yet in the MIR builder",
+                    );
+                };
+                let len = self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int);
+                let nonneg = self.into_temp(
+                    RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let below = self.into_temp(
+                    RValue::Binary(BinOp::Lt, idx.clone(), len),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let in_range = self.into_temp(
+                    RValue::Binary(BinOp::BitAnd, nonneg, below),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let node = a.node_id();
+                let want = self.node_ty(node);
+                let wr = self.node_repr(node);
+
+                if a.operator == AssignmentOperator::Assign {
+                    // The value is held the way the source wrote it and
+                    // narrowed only on its way into the payload, so
+                    // `b[0] = 3.7` stores 3 and answers 3.7, which is the
+                    // pair node gives. Narrowing first answered 3 twice.
+                    let rr = self.node_repr(a.right.node_id());
+                    let (vrv, vt, vr) = self.expr_as(&a.right, &Ty::Num, rr)?;
+                    let v = self.materialise(vrv, vt, vr);
+                    let stored = self.to_int(v.clone());
+                    let store = self.fresh();
+                    let join = self.fresh();
+                    self.terminate(Term::If { cond: in_range, then: store, else_: join });
+                    self.start(store);
+                    self.emit(StmtKind::Assign(
+                        Place::Index { base, index: Box::new(idx) },
+                        RValue::Use(stored),
+                    ));
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                    return Ok(self.convert(RValue::Use(v), Ty::Num, vr, &want, wr));
+                }
+
+                let bin = match a.operator {
+                    AssignmentOperator::Addition => BinOp::Add,
+                    AssignmentOperator::Subtraction => BinOp::Sub,
+                    AssignmentOperator::Multiplication => BinOp::Mul,
+                    AssignmentOperator::Division => BinOp::Div,
+                    AssignmentOperator::Remainder => BinOp::Rem,
+                    other => {
+                        return err(
+                            self.file,
+                            a.span,
+                            format!(
+                                "`{}` into a typed array is not supported yet in the MIR builder",
+                                other.as_str()
+                            ),
+                        )
+                    }
+                };
+                // Read, then operate, then store, and the read is what makes
+                // this more than the plain store: outside the array it is
+                // `undefined`, so the arithmetic is on a NaN and the answer is
+                // one, which is what node prints for `b[9] += 1`. The whole
+                // thing runs in doubles for that reason and narrows only on
+                // the branch that stores.
+                let old = self.temp(Ty::Num, Repr::F64);
+                let have = self.fresh();
+                let missing = self.fresh();
+                let read = self.fresh();
+                self.terminate(Term::If { cond: in_range.clone(), then: have, else_: missing });
+
+                self.start(have);
+                let load = RValue::Load(Place::Index {
+                    base,
+                    index: Box::new(idx.clone()),
+                });
+                let (widened, _, _) =
+                    self.convert(load, Ty::Num, Repr::Int, &Ty::Num, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(old), widened));
+                self.terminate(Term::Goto(read));
+
+                self.start(missing);
+                self.emit(StmtKind::Assign(
+                    Place::Local(old),
+                    RValue::Use(Operand::Const(Const::F64(f64::NAN.to_bits()))),
+                ));
+                self.terminate(Term::Goto(read));
+
+                self.start(read);
+                // JavaScript reads the element before it evaluates the right
+                // hand side, so this is where the right hand side goes.
+                let (rrv, rt, rr) = self.expr_as(&a.right, &Ty::Num, Repr::F64)?;
+                let rhs = self.materialise(rrv, rt, rr);
+                let res = self.into_temp(
+                    RValue::Binary(bin, Operand::Copy(Place::Local(old)), rhs),
+                    Ty::Num,
+                    Repr::F64,
+                );
+                let stored = self.to_int(res.clone());
+                let store = self.fresh();
+                let join = self.fresh();
+                self.terminate(Term::If { cond: in_range, then: store, else_: join });
+                self.start(store);
+                self.emit(StmtKind::Assign(
+                    Place::Index { base, index: Box::new(idx) },
+                    RValue::Use(stored),
+                ));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                return Ok(self.convert(RValue::Use(res), Ty::Num, Repr::F64, &want, wr));
+            }
+        }
+        let (place, ty, repr) = self.target_place(&a.left)?;
+
+        let elem_store = matches!(place, Place::Index { .. });
+        let rv = match a.operator {
+            AssignmentOperator::Assign if elem_store => {
+                self.elem_as(&a.right, &ty, repr)?.0
+            }
+            // `acc = acc + x` is what a string built in a loop looks like, and
+            // the runtime can append to the buffer rather than build a rope
+            // node over it, because the value being read is the one this
+            // statement is about to overwrite.
+            AssignmentOperator::Assign if ty == Ty::Str && self.appends_to(&place, &a.right) => {
+                let mut leaves = Vec::new();
+                self.concat_leaves(&a.right, &mut leaves);
+                let parts = self.concat_operands(&leaves)?;
+                RValue::AppendN(parts)
+            }
+            AssignmentOperator::Assign => self.expr_as(&a.right, &ty, repr)?.0,
+            // The target is read once, and the right hand side is evaluated
+            // only on the branch that stores, so `a[f()] ??= g()` calls `f`
+            // once and `g` only when it stores.
+            AssignmentOperator::LogicalAnd
+            | AssignmentOperator::LogicalOr
+            | AssignmentOperator::LogicalNullish => {
+                let old = self.into_temp(RValue::Load(place.clone()), ty.clone(), repr);
+                let store_when_true = a.operator != AssignmentOperator::LogicalOr;
+                let cond = if a.operator == AssignmentOperator::LogicalNullish {
+                    self.is_nullish(old, &ty)
+                } else {
+                    self.truthy(old, &ty)
+                };
+                let store = self.fresh();
+                let join = self.fresh();
+                if store_when_true {
+                    self.terminate(Term::If { cond, then: store, else_: join });
+                } else {
+                    self.terminate(Term::If { cond, then: join, else_: store });
+                }
+                self.start(store);
+                let (rrv, _, _) = self.expr_as(&a.right, &ty, repr)?;
+                self.emit(StmtKind::Assign(place.clone(), rrv));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                let node = a.node_id();
+                let want = self.node_ty(node);
+                let wr = self.node_repr(node);
+                return Ok(self.convert(RValue::Load(place), ty, repr, &want, wr));
+            }
+            op => {
+                // `x op= y` is `x = x op y`, so every operator the binary
+                // form has belongs here. Five of the twelve were missing, so
+                // `a &= 1` and `a **= 2` were refused where `a & 1` and
+                // `a ** 2` were not.
+                let bin = match op {
+                    AssignmentOperator::Addition if ty == Ty::Str => BinOp::Concat,
+                    AssignmentOperator::Addition => BinOp::Add,
+                    AssignmentOperator::Subtraction => BinOp::Sub,
+                    AssignmentOperator::Multiplication => BinOp::Mul,
+                    AssignmentOperator::Division => BinOp::Div,
+                    AssignmentOperator::Remainder => BinOp::Rem,
+                    AssignmentOperator::BitwiseAnd => BinOp::BitAnd,
+                    AssignmentOperator::BitwiseOR => BinOp::BitOr,
+                    AssignmentOperator::BitwiseXOR => BinOp::BitXor,
+                    AssignmentOperator::ShiftLeft => BinOp::Shl,
+                    AssignmentOperator::ShiftRight => BinOp::Shr,
+                    AssignmentOperator::ShiftRightZeroFill => BinOp::UShr,
+                    // Exponentiation is an intrinsic rather than a `BinOp`,
+                    // and `Math.pow` is the same call with the same reduction
+                    // for a squaring.
+                    AssignmentOperator::Exponential => {
+                        let old = self.into_temp(RValue::Load(place.clone()), ty.clone(), repr);
+                        let old = self.coerce(old, Ty::Num, repr, Repr::F64);
+                        let (rrv, rt, rr) = self.expr_as(&a.right, &Ty::Num, Repr::F64)?;
+                        let r = self.materialise(rrv, rt, rr);
+                        let call = RValue::Call {
+                            func: Callee::Intrinsic("llvm.pow.f64".into(), "double"),
+                            args: vec![old, r],
+                        };
+                        let (rv, _, _) = self.convert(call, Ty::Num, Repr::F64, &ty, repr);
+                        self.emit(StmtKind::Assign(place.clone(), rv));
+                        return Ok((RValue::Use(Operand::Copy(place)), ty, repr));
+                    }
+                    other => {
+                        return err(self.file, a.span, format!("`{}` is not supported yet in the MIR builder", other.as_str()))
+                    }
+                };
+                // `acc += x` is the same append as `acc = acc + x`, and it
+                // needs the target read once rather than into a temporary the
+                // append would then see a second reference through.
+                if bin == BinOp::Concat
+                    && matches!(place, Place::Local(_))
+                    && self.pure_expr(&a.right)
+                {
+                    let (rrv, rt, rr) = self.expr(&a.right)?;
+                    let r = self.materialise(rrv, rt.clone(), rr);
+                    let r = self.to_string_op(r, &rt, rr, a.right.span())?;
+                    let rv = RValue::AppendN(vec![Operand::Copy(place.clone()), r]);
+                    self.emit(StmtKind::Assign(place.clone(), rv));
+                    return Ok((RValue::Use(Operand::Copy(place)), ty, repr));
+                }
+                // JavaScript reads the target before it evaluates the right
+                // hand side, so `acc += f()` uses the value `acc` had on the
+                // way in even when `f` assigns to it. Reading it in the
+                // statement that stores the result would read it afterwards.
+                let old = self.into_temp(RValue::Load(place.clone()), ty.clone(), repr);
+                let (rrv, rt, rr) = if bin == BinOp::Concat {
+                    self.expr(&a.right)?
+                } else if elem_store {
+                    self.elem_as(&a.right, &ty, repr)?
+                } else {
+                    self.expr_as(&a.right, &ty, repr)?
+                };
+                let r = self.materialise(rrv, rt.clone(), rr);
+                let r = if bin == BinOp::Concat {
+                    self.to_string_op(r, &rt, rr, a.right.span())?
+                } else {
+                    r
+                };
+                if is_bitwise(bin) {
+                    let (rv, _, _) =
+                        self.bitwise(bin, (old, ty.clone(), repr), (r, rt, rr), ty.clone(), repr);
+                    rv
+                } else {
+                    RValue::Binary(bin, old, r)
+                }
+            }
+        };
+        self.emit(StmtKind::Assign(place.clone(), rv));
+        Ok((RValue::Use(Operand::Copy(place)), ty, repr))
+    }
+}

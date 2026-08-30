@@ -1,0 +1,585 @@
+//! Member access: `a.b`, `a[i]`, and the optional chain that stops at the first
+//! `null` rather than reading through it.
+
+use super::*;
+
+impl<'a> Builder<'a> {
+    /// `a?.b.c` stops at the first nullish link and yields undefined for the
+    /// whole chain, rather than for that one step. The bail block is shared by
+    /// every link, so a chain of any length is one branch per link and one
+    /// join at the end.
+    pub(in crate::build) fn chain(&mut self, c: &'a ChainExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let node = c.node_id();
+        let ty = self.node_ty(node);
+        let repr = self.node_repr(node);
+        let out = self.temp(ty.clone(), repr);
+        let bail = self.fresh();
+        let join = self.fresh();
+
+        let inner = self.chain_element(&c.expression, bail)?;
+        let (irv, ity, ir) = inner;
+        let (conv, _, _) = self.convert(irv, ity, ir, &ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), conv));
+        self.terminate(Term::Goto(join));
+
+        self.start(bail);
+        self.emit(StmtKind::Assign(
+            Place::Local(out),
+            RValue::Use(Operand::Const(Const::Undef)),
+        ));
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+    }
+
+    fn chain_element(
+        &mut self,
+        e: &'a ChainElement<'a>,
+        bail: BlockId,
+    ) -> R<(RValue, Ty, Repr)> {
+        match e {
+            ChainElement::StaticMemberExpression(m) => {
+                let base = self.chain_base(&m.object, m.optional, bail)?;
+                self.member_on(base, m.property.name.as_str(), m.node_id(), m.span)
+            }
+            ChainElement::ComputedMemberExpression(m) => {
+                let base = self.chain_base(&m.object, m.optional, bail)?;
+                self.index_on(base, &m.expression, m.node_id(), m.span)
+            }
+            ChainElement::CallExpression(call) => {
+                if let Expression::StaticMemberExpression(m) = &call.callee {
+                    let base = self.chain_base(&m.object, m.optional, bail)?;
+                    // `o.m?.()` puts the link on the property rather than on
+                    // the object in front of it, so what is tested is the
+                    // function the field holds and not `o`.
+                    if call.optional {
+                        if let Some(r) = self.optional_field_call(&base, m, call, bail)? {
+                            return Ok(r);
+                        }
+                    }
+                    let node = call.node_id();
+                    let ty = self.node_ty(node);
+                    let repr = self.node_repr(node);
+                    return self.method_on(base, m.property.name.as_str(), call, ty, repr, m.span);
+                }
+                // `f?.(x)`, where the callee is the optional link rather than
+                // an object in front of it. The value is tested and the call
+                // is on the branch where it is there.
+                if call.optional {
+                    let (callee, cty, _) = self.chain_base(&call.callee, true, bail)?;
+                    let Ty::Fn(f) = cty.inner().clone() else {
+                        return err(self.file, call.span, format!("`{cty}` is not callable"));
+                    };
+                    let args = self.args_as(call, &f.params, &vec![Repr::F64; f.params.len()])?;
+                    let Some(place) = callee.place().cloned() else {
+                        return err(self.file, call.span, "this call form is not supported yet in the MIR builder");
+                    };
+                    let rv = self.indirect_call(
+                        Callee::Closure(Operand::Copy(place)),
+                        args,
+                        f.ret.clone(),
+                        Repr::F64,
+                    );
+                    return Ok((rv, f.ret.clone(), Repr::F64));
+                }
+                self.call(call)
+            }
+            other => err(self.file, other.span(), "this optional chain is not supported yet in the MIR builder"),
+        }
+    }
+
+    /// `o.m?.()`, where the property holds a function that may be absent.
+    ///
+    /// Answers `None` where the property is not an optional function, which is
+    /// every other shape of optional call and leaves them to the paths that
+    /// already handle them.
+    fn optional_field_call(
+        &mut self,
+        base: &(Operand, Ty, Repr),
+        m: &'a StaticMemberExpression<'a>,
+        call: &'a CallExpression<'a>,
+        bail: BlockId,
+    ) -> R<Option<(RValue, Ty, Repr)>> {
+        let (recv, bty, _) = base;
+        let prop = m.property.name.as_str();
+        let field = match bty.inner() {
+            Ty::Shape(i) => self
+                .a
+                .shapes
+                .get(*i as usize)
+                .and_then(|sh| sh.field(prop))
+                .map(|(n, f)| (n as u32, FieldOwner::Shape(*i), f.ty.clone())),
+            Ty::Class(name) => self
+                .a
+                .classes
+                .get(name)
+                .and_then(|ci| ci.field(prop))
+                .map(|(n, f)| (n as u32, FieldOwner::Class(name.clone()), f.ty.clone())),
+            _ => None,
+        };
+        let Some((index, owner, fty)) = field else { return Ok(None) };
+        if !fty.is_opt() || !matches!(fty.inner(), Ty::Fn(_)) {
+            return Ok(None);
+        }
+        let Some(l) = recv.local() else {
+            return err(self.file, m.span, "this optional call is not supported yet in the MIR builder");
+        };
+        let held = self.into_temp(
+            RValue::Load(Place::Field { base: l, index, owner }),
+            fty.clone(),
+            Repr::F64,
+        );
+        let nullish = self.is_nullish(held.clone(), &fty);
+        let present = self.fresh();
+        self.terminate(Term::If { cond: nullish, then: bail, else_: present });
+        self.start(present);
+        let Ty::Fn(f) = fty.inner().clone() else {
+            return err(self.file, m.span, "an optional call needs a function");
+        };
+        let args = self.args_as(call, &f.params, &vec![Repr::F64; f.params.len()])?;
+        let rv = self.indirect_call(Callee::Closure(held), args, f.ret.clone(), Repr::F64);
+        Ok(Some((rv, f.ret.clone(), Repr::F64)))
+    }
+
+    /// Evaluate the object a link is applied to, jumping to `bail` when the
+    /// link is optional and the object is nullish.
+    fn chain_base(
+        &mut self,
+        object: &'a Expression<'a>,
+        optional: bool,
+        bail: BlockId,
+    ) -> R<(Operand, Ty, Repr)> {
+        let (rv, ty, repr) = match object {
+            Expression::ChainExpression(c) => self.chain_element(&c.expression, bail)?,
+            other => self.expr(other)?,
+        };
+        let o = self.materialise(rv, ty.clone(), repr);
+        if !optional {
+            return Ok((o, ty, repr));
+        }
+        let nullish = self.is_nullish(o.clone(), &ty);
+        let present = self.fresh();
+        self.terminate(Term::If { cond: nullish, then: bail, else_: present });
+        self.start(present);
+        // Past the test the value cannot be nullish, so the rest of the chain
+        // sees the narrowed type.
+        Ok((o, ty.inner().clone(), repr))
+    }
+
+    pub(in crate::build) fn static_member(&mut self, m: &'a StaticMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let node = m.node_id();
+        let _ty = self.node_ty(node);
+        let _repr = self.node_repr(node);
+        let prop = m.property.name.as_str();
+        if let Some(e) = self.enum_value(&m.object) {
+            let Some(v) = self.a.enums[&e].value(prop).cloned() else {
+                return err(self.file, m.span, format!("`{e}` has no member `{prop}`"));
+            };
+            let (rv, t, r) = self.enum_const(&v);
+            let node = m.node_id();
+            let want = self.node_ty(node);
+            let wr = self.node_repr(node);
+            return Ok(self.convert(rv, t, r, &want, wr));
+        }
+        if let Some(c) = self.class_value(&m.object) {
+            if let Some((owner, f)) = self.a.static_field(&c, prop) {
+                let g = Analysis::static_global(&owner, prop);
+                return Ok((RValue::Load(Place::Global(g)), f.ty, f.repr));
+            }
+            if let Some(sig) = self.a.static_method(&c, prop) {
+                let key = sig.ll_name.trim_start_matches('@').to_string();
+                return Ok(self.fn_as_value(&key, &sig));
+            }
+            return err(self.file, m.span, format!("`{c}` has no static `{prop}`"));
+        }
+        if matches!(&m.object, Expression::ImportMeta(_)) {
+            let Some(text) = self.graph.unit(self.file).meta(prop) else {
+                return err(self.file, m.span, format!("`import.meta.{prop}` is not supported"));
+            };
+            let i = self.intern(&text);
+            return Ok((RValue::Use(Operand::Const(Const::Str(i))), Ty::Str, Repr::F64));
+        }
+        if let Some(module) = self.module_of(&m.object) {
+            return self.module_property(module, prop, m.span);
+        }
+        // Math.PI and friends are constants read as properties, not calls.
+        if let Expression::Identifier(obj) = &m.object {
+            if self.sym_of_ref(obj).is_none() {
+                if let Some(k) = numeric_constant(obj.name.as_str(), prop) {
+                    let node = m.node_id();
+                    let repr = self.node_repr(node);
+                    let c = if repr == Repr::Int && k.fract() == 0.0 {
+                        Const::Int(k as i64)
+                    } else {
+                        Const::F64(k.to_bits())
+                    };
+                    return Ok((RValue::Use(Operand::Const(c)), Ty::Num, repr));
+                }
+            }
+        }
+        let (orv, ot, or_) = self.expr(&m.object)?;
+        let o = self.materialise(orv, ot.clone(), or_);
+        self.member_on((o, ot, or_), prop, node, m.span)
+    }
+
+    /// Read a property off a receiver that has already been evaluated. Shared
+    /// with the optional-chain lowering, which has to evaluate the object
+    /// itself so it can test it first.
+    pub(in crate::build) fn member_on(
+        &mut self,
+        recv: (Operand, Ty, Repr),
+        prop: &str,
+        node: NodeId,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (o, ot, _or) = recv;
+        let ty = self.node_ty(node);
+        let repr = self.node_repr(node);
+        let base = ot.inner().clone();
+
+        // A property the table declares, which is how a `Stats` answers its
+        // fourteen numbers and a `FileHandle` its descriptor. The same table
+        // the methods come from, so the two halves of a type cannot disagree
+        // about which surface they belong to.
+        if let Some(m) = crate::api::property_on(&base, prop) {
+            let what = format!("{}.{}", m.surface, m.name);
+            match m.lower {
+                crate::api::Lower::Rt(name, spec) => {
+                    let Some(rt) = crate::rt::find(name) else {
+                        return err(self.file, span, format!("the runtime has no `{name}`"));
+                    };
+                    let args =
+                        self.table_args(spec, &[], 0, Some(&o), Some(&base), span, &what)?;
+                    let out_repr = if rt.ret == "i64" { Repr::Int } else { Repr::F64 };
+                    let out = (m.ret)(&base);
+                    let rv = self.rt_call(rt.name, args, out.clone(), out_repr);
+                    return Ok(self.convert(rv, out, out_repr, &ty, repr));
+                }
+                crate::api::Lower::Todo => {
+                    return err(
+                        self.file,
+                        span,
+                        format!("`{what}` is declared but not implemented yet"),
+                    )
+                }
+                _ => {
+                    return err(
+                        self.file,
+                        span,
+                        format!("`{what}` needs a lowering the table cannot spell"),
+                    )
+                }
+            }
+        }
+
+        if matches!(base, Ty::Controller | Ty::Signal) {
+            match prop {
+                // One object, two types: reading `.signal` off a controller is
+                // the identity, and the only thing it changes is what the type
+                // checker will accept next.
+                "signal" => return Ok((RValue::Use(o), Ty::Signal, Repr::F64)),
+                "aborted" => {
+                    let rv = self.rt_call("ts_signal_aborted", vec![o], Ty::Bool, Repr::Int);
+                    return Ok(self.convert(rv, Ty::Bool, Repr::Int, &ty, repr));
+                }
+                "reason" => {
+                    let t = Ty::Class("Error".into()).opt();
+                    let rv = self.rt_call("ts_signal_reason", vec![o], t.clone(), Repr::F64);
+                    return Ok(self.convert(rv, t, Repr::F64, &ty, repr));
+                }
+                _ => return err(self.file, span, format!("`{base}` has no property `{prop}`")),
+            }
+        }
+
+        if prop == "size" && matches!(base, Ty::Map(..) | Ty::Set(_)) {
+            let rv = self.rt_call("ts_map_size", vec![o], Ty::Num, Repr::F64);
+            return Ok(self.convert(rv, Ty::Num, Repr::F64, &ty, repr));
+        }
+
+        if prop == "length" {
+            // A length is a plain integer whatever the surrounding expression
+            // wants it as, so it is produced as one and widened after. Claiming
+            // the wanted type here would hand a raw i64 to something expecting
+            // a pointer.
+            let rv = match base {
+                // A string's length is in UTF-16 code units, which is only the
+                // byte count when it is all ASCII, so the runtime decides.
+                Ty::Str => self.rt_call("ts_str_u16_len", vec![o], Ty::Num, Repr::Int),
+                Ty::Array(_) | Ty::TypedArray(_) => RValue::Len(o),
+                // A tuple's arity is fixed by its type.
+                Ty::Tuple(items) => {
+                    RValue::Use(Operand::Const(Const::Int(items.len() as i64)))
+                }
+                other => {
+                    return err(self.file, 
+                        span,
+                        format!("`{other}.length` is not supported yet in the MIR builder"),
+                    )
+                }
+            };
+            return Ok(self.convert(rv, Ty::Num, Repr::Int, &ty, repr));
+        }
+
+        // Before it narrows, the only thing readable off a union is its
+        // discriminant, and that comes from the tag rather than from a field:
+        // the members are laid out separately, so the field has no shared
+        // offset. Interning the literals here is what puts them in the string
+        // table for the constant the emitter indexes.
+        if let Ty::Union(u) = &base {
+            let info = self.a.unions[*u as usize].clone();
+            if prop != info.tag {
+                return err(
+                    self.file,
+                    span,
+                    format!(
+                        "`{prop}` needs `{}` narrowed to one member first",
+                        info.tag
+                    ),
+                );
+            }
+            for (lit, _) in &info.members {
+                self.intern(lit);
+            }
+            let rv = RValue::UnionTag { value: o, union: *u };
+            return Ok(self.convert(rv, Ty::Str, Repr::F64, &ty, repr));
+        }
+
+        if let Ty::Shape(idx) = &base {
+            let Some(shape) = self.a.shapes.get(*idx as usize).cloned() else {
+                return err(self.file, span, "unknown object layout");
+            };
+            let Some(index) = shape.fields.iter().position(|f| f.name == prop) else {
+                return err(self.file, span, format!("this object has no field `{prop}`"));
+            };
+            let Some(l) = o.local() else {
+                return err(self.file, span, "this field access is not supported yet in the MIR builder");
+            };
+            let place =
+                Place::Field { base: l, index: index as u32, owner: FieldOwner::Shape(*idx) };
+            let f = shape.fields[index].clone();
+            return Ok(self.convert(RValue::Load(place), f.ty, f.repr, &ty, repr));
+        }
+        if let Ty::Class(name) = &base {
+            let Some(info) = self.a.classes.get(name) else {
+                return err(self.file, span, format!("unknown class `{name}`"));
+            };
+            if let Some(g) = info.getters.get(prop).cloned() {
+                let rv = self.user_call(g.ll_name.clone(), vec![o], g.ret.clone(), g.ret_repr);
+                return Ok(self.convert(rv, g.ret, g.ret_repr, &ty, repr));
+            }
+            let Some(index) = info.fields.iter().position(|f| f.name == prop) else {
+                return err(self.file, span, format!("`{name}` has no field `{prop}`"));
+            };
+            let Some(l) = o.local() else {
+                return err(self.file, span, "this field access is not supported yet in the MIR builder");
+            };
+            let place = Place::Field {
+                base: l,
+                index: index as u32,
+                owner: FieldOwner::Class(name.clone()),
+            };
+            let f = info.fields[index].clone();
+            return Ok(self.convert(RValue::Load(place), f.ty, f.repr, &ty, repr));
+        }
+        err(self.file, span, format!("reading `{prop}` off {base} is not supported yet in the MIR builder"))
+    }
+
+    pub(in crate::build) fn computed_member(&mut self, m: &'a ComputedMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        if let Some(e) = self.enum_value(&m.object) {
+            let info = self.a.enums[&e].clone();
+            if let Expression::StringLiteral(name) = &m.expression {
+                let Some(v) = info.value(name.value.as_str()).cloned() else {
+                    return err(self.file, m.span, format!("`{e}` has no member `{}`", name.value));
+                };
+                return Ok(self.enum_const(&v));
+            }
+            // `E[n]` is the reverse lookup, which is a constant array of the
+            // member names indexed by their values.
+            let Some(names) = info.dense_names() else {
+                return err(self.file, m.span, format!("`{e}` has no reverse lookup"));
+            };
+            let items: Vec<Operand> = names
+                .iter()
+                .map(|n| {
+                    let i = self.intern(n);
+                    Operand::Const(Const::Str(i))
+                })
+                .collect();
+            let arr_ty = Ty::Array(Box::new(Ty::Str));
+            let table = self.into_temp(
+                RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
+                arr_ty.clone(),
+                Repr::F64,
+            );
+            return self.index_on(
+                (table, arr_ty, Repr::F64),
+                &m.expression,
+                m.node_id(),
+                m.span,
+            );
+        }
+        let (orv, ot, or_) = self.expr(&m.object)?;
+        let o = self.materialise(orv, ot.clone(), or_);
+        self.index_on((o, ot, or_), &m.expression, m.node_id(), m.span)
+    }
+
+    fn index_on(
+        &mut self,
+        recv: (Operand, Ty, Repr),
+        index: &'a Expression<'a>,
+        node: NodeId,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (o, ot, _or) = recv;
+        let ty = self.node_ty(node);
+        let repr = self.node_repr(node);
+        let (irv, it, ir) = self.expr(index)?;
+        let idx = self.materialise(irv, it, ir);
+        let Some(l) = o.local() else {
+            return err(self.file, span, "this index expression is not supported yet in the MIR builder");
+        };
+        let m_span = span;
+        match ot.inner() {
+            Ty::Array(_) | Ty::TypedArray(_) => {
+                let (elem_ty, er) = match ot.inner() {
+                    Ty::Array(elem) => {
+                        let e = (**elem).clone();
+                        let e = if e.is_num() { Ty::Num } else { e };
+                        let r = self.elem_r(&e);
+                        (e, r)
+                    }
+                    // A typed array's element is a `number` held as an
+                    // integer whatever its width in the payload, and the
+                    // load is what widens it.
+                    _ => (Ty::Num, Repr::Int),
+                };
+                let idx = self.to_int(idx);
+
+                // Two different readings of the same syntax. Where the index
+                // was proved in range, or where the program asked for
+                // TypeScript's default typing, the read is a plain element and
+                // going outside traps. Under noUncheckedIndexedAccess it is
+                // `T | undefined` and going outside yields undefined, which
+                // means the read itself is a branch.
+                if !ty.is_opt() || self.a.unchecked.contains(&node) {
+                    self.bounds_check(o.clone(), idx.clone(), node);
+                    let load = RValue::Load(Place::Index { base: l, index: Box::new(idx) });
+                    return Ok(self.convert(load, elem_ty, er, &ty, repr));
+                }
+
+                let out = self.temp(ty.clone(), repr);
+                let len = self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int);
+                let below = self.into_temp(
+                    RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let above = self.into_temp(
+                    RValue::Binary(BinOp::Lt, idx.clone(), len),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let in_range =
+                    self.into_temp(RValue::Binary(BinOp::BitAnd, below, above), Ty::Bool, Repr::Int);
+                let have = self.fresh();
+                let missing = self.fresh();
+                let join = self.fresh();
+                self.terminate(Term::If { cond: in_range, then: have, else_: missing });
+
+                self.start(have);
+                let load = RValue::Load(Place::Index { base: l, index: Box::new(idx) });
+                let (widened, _, _) = self.convert(load, elem_ty, er, &ty, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), widened));
+                self.terminate(Term::Goto(join));
+
+                self.start(missing);
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(Operand::Const(Const::Undef)),
+                ));
+                self.terminate(Term::Goto(join));
+
+                self.start(join);
+                Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+            }
+            // A tuple's positions have different types, so the index has to be
+            // known here. TypeScript says the same: `t[i]` for a variable `i`
+            // is not a tuple element read.
+            Ty::Tuple(items) => {
+                let Expression::NumericLiteral(n) = index else {
+                    return err(self.file, 
+                        m_span,
+                        "a tuple index has to be a literal in the MIR builder",
+                    );
+                };
+                let at = n.value as usize;
+                let Some(ety) = items.get(at).cloned() else {
+                    return err(self.file, m_span, format!("this tuple has no element {at}"));
+                };
+                let Some(&shape) = self.a.tuple_shape.get(items) else {
+                    return err(self.file, m_span, "this tuple type has no layout");
+                };
+                let Some(l) = o.local() else {
+                    return err(self.file, m_span, "this tuple is not supported yet in the MIR builder");
+                };
+                let load = RValue::Load(Place::Field {
+                    base: l,
+                    index: at as u32,
+                    owner: FieldOwner::Tuple(shape),
+                });
+                Ok(self.convert(load, ety, Repr::F64, &ty, repr))
+            }
+            other => err(self.file, m_span, format!("indexing {other} is not supported yet in the MIR builder")),
+        }
+    }
+
+    /// Assigning at or past the end of an array extends it, so the payload has
+    /// to be grown before the store. The branch is built here rather than in
+    /// the emitter because it is control flow, and control flow belongs in the
+    /// graph: it is what lets a later pass remove the check when the index is
+    /// provably in range.
+    pub(in crate::build) fn ensure_capacity(&mut self, arr: Operand, index: Operand) {
+        let len = self.into_temp(RValue::Len(arr.clone()), Ty::Num, Repr::Int);
+        let in_range =
+            self.into_temp(RValue::Binary(BinOp::Lt, index.clone(), len), Ty::Bool, Repr::Int);
+        let grow = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond: in_range, then: join, else_: grow });
+        self.start(grow);
+        let rv = self.rt_call("ts_array_ensure", vec![arr, index], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+    }
+
+    /// A read outside the array traps. `infer.rs` marks the accesses it proved
+    /// in range, and those skip the check entirely.
+    fn bounds_check(&mut self, arr: Operand, index: Operand, node: NodeId) {
+        if self.a.unchecked.contains(&node) {
+            return;
+        }
+        let len = self.into_temp(RValue::Len(arr), Ty::Num, Repr::Int);
+        let in_range = self.into_temp(
+            RValue::Binary(BinOp::Lt, index.clone(), len.clone()),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let nonneg = self.into_temp(
+            RValue::Binary(BinOp::Ge, index.clone(), Operand::Const(Const::Int(0))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let ok = self.fresh();
+        let oob = self.fresh();
+        let lower_ok = self.fresh();
+        self.terminate(Term::If { cond: nonneg, then: lower_ok, else_: oob });
+        self.start(lower_ok);
+        self.terminate(Term::If { cond: in_range, then: ok, else_: oob });
+        self.start(oob);
+        let rv = self.rt_call("ts_oob", vec![index, len], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        self.terminate(Term::Unreachable);
+        self.start(ok);
+    }
+}

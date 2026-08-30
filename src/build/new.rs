@@ -1,0 +1,441 @@
+//! `new C(...)`, for both the program's own classes and the builtin types that
+//! have a constructor.
+
+use super::*;
+
+impl<'a> Builder<'a> {
+    pub(in crate::build) fn new_expr(&mut self, n: &'a NewExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let cname = match &n.callee {
+            Expression::Identifier(id) => {
+                let local = id.name.as_str();
+                self.class_key(local).cloned().unwrap_or_else(|| local.to_string())
+            }
+            Expression::StaticMemberExpression(m) => {
+                let key = match self.module_of(&m.object) {
+                    Some(Dep::File(f)) => self.a.exports[f as usize]
+                        .get(m.property.name.as_str())
+                        .and_then(|e| e.class.clone()),
+                    _ => None,
+                };
+                match key {
+                    Some(k) => k,
+                    None => {
+                        return err(
+                            self.file,
+                            n.span,
+                            "this `new` form is not supported yet in the MIR builder",
+                        )
+                    }
+                }
+            }
+            _ => {
+                return err(
+                    self.file,
+                    n.span,
+                    "this `new` form is not supported yet in the MIR builder",
+                )
+            }
+        };
+        if cname == "AbortController" {
+            let rv = self.rt_call_pure("ts_signal_new");
+            self.used_rt.insert("ts_signal_new");
+            return Ok((rv, Ty::Controller, Repr::F64));
+        }
+        // `new TextDecoder(label, { fatal, ignoreBOM })`. The options are read
+        // off the literal here and passed as the two flags they are, so the
+        // runtime is never handed an object whose layout it would have to be
+        // told. A non-literal options argument is refused rather than ignored.
+        if cname == "TextDecoder" {
+            let label = match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let (rv, ty, repr) = self.expr(e)?;
+                    self.materialise(rv, ty, repr)
+                }
+                None => {
+                    let i = self.intern("utf-8");
+                    Operand::Const(Const::Str(i))
+                }
+            };
+            let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+            let fatal = self.literal_flag(opts, "fatal", n.span)?;
+            let ignore = self.literal_flag(opts, "ignoreBOM", n.span)?;
+            let rv = self.rt_call(
+                "ts_decoder_new",
+                vec![label, Operand::Const(Const::Bool(fatal)),
+                     Operand::Const(Const::Bool(ignore))],
+                Ty::TextDecoder,
+                Repr::F64,
+            );
+            return Ok((rv, Ty::TextDecoder, Repr::F64));
+        }
+        // No arguments reads the clock; one is an instant in milliseconds;
+        // more is a local civil time, which the runtime turns into an instant
+        // by taking the zone off after the fact.
+        if cname == "Date" {
+            let n_args = n.arguments.len();
+            if n_args == 0 {
+                let rv = self.rt_call_pure("ts_date_now");
+                self.used_rt.insert("ts_date_now");
+                return Ok((rv, Ty::Date, Repr::F64));
+            }
+            let mut parts: Vec<Operand> = Vec::new();
+            for a in &n.arguments {
+                let Some(e) = a.as_expression() else {
+                    return err(self.file, n.span, "`new Date` takes numbers");
+                };
+                let (rv, t, r) = self.expr_as(e, &Ty::Num, Repr::F64)?;
+                parts.push(self.materialise(rv, t, r));
+            }
+            let ms = if n_args == 1 {
+                parts[0].clone()
+            } else {
+                // The defaults the specification gives: the day of the month
+                // is one and everything else is zero.
+                let d = |i: usize, fallback: f64| -> Operand {
+                    parts.get(i).cloned().unwrap_or(Operand::Const(Const::F64(fallback.to_bits())))
+                };
+                let args = vec![
+                    d(0, 0.0), d(1, 0.0), d(2, 1.0), d(3, 0.0),
+                    d(4, 0.0), d(5, 0.0), d(6, 0.0),
+                ];
+                let rv = self.rt_call("ts_date_local", args, Ty::Num, Repr::F64);
+                self.materialise(rv, Ty::Num, Repr::F64)
+            };
+            let rv = self.rt_call("ts_date_new", vec![ms], Ty::Date, Repr::F64);
+            return Ok((rv, Ty::Date, Repr::F64));
+        }
+        if cname == "Console" {
+            let mut args: Vec<Operand> = Vec::new();
+            for a in &n.arguments {
+                let Some(e) = a.as_expression() else {
+                    return err(self.file, n.span, "`new Console` takes streams");
+                };
+                let (rv, t, r) = self.expr(e)?;
+                args.push(self.materialise(rv, t, r));
+            }
+            // With one stream both halves go to it, which is what node does
+            // when only `stdout` is given.
+            let out = args.first().cloned().unwrap_or(Operand::Const(Const::Undef));
+            let errs = args.get(1).cloned().unwrap_or_else(|| out.clone());
+            let indent = Operand::Const(Const::F64(2f64.to_bits()));
+            let rv = self.rt_call(
+                "ts_console_new",
+                vec![out, errs, indent],
+                Ty::Console,
+                Repr::F64,
+            );
+            return Ok((rv, Ty::Console, Repr::F64));
+        }
+        if cname == "TextEncoder" {
+            let rv = self.rt_call_pure("ts_encoder_new");
+            self.used_rt.insert("ts_encoder_new");
+            return Ok((rv, Ty::TextEncoder, Repr::F64));
+        }
+        if cname == "Headers" {
+            let rv = self.rt_call_pure("ts_headers_new");
+            self.used_rt.insert("ts_headers_new");
+            return Ok((rv, Ty::Headers, Repr::F64));
+        }
+        // `new ReadableStream({ start, pull, cancel })`. Each field is lowered
+        // to a closure here and handed over by position, so nothing at run
+        // time looks anything up by name: the literal is read where it was
+        // written, which is the same rule the response init follows.
+        // The three constructors that take a literal of callbacks. What each
+        // stream carries came off the type argument in `infer.rs`, and the
+        // element operations for it go over as a constant: the promise a read
+        // answers is given the pair that releases a chunk, so a stream of
+        // strings and a stream of bytes differ by nothing else.
+        if cname == "ReadableStream" {
+            let ty = self.node_ty(n.node_id()).inner().clone();
+            let elem = crate::api::elem_of(&ty);
+            let mut parts =
+                self.callback_literal(n.arguments.first(), &["start", "pull", "cancel"])?;
+            parts.push(self.literal_num(n.arguments.get(1), "highWaterMark")?);
+            parts.push(Operand::Const(Const::ElemOps(elem)));
+            let rv = self.rt_call("ts_stream_new_from", parts, ty.clone(), Repr::F64);
+            return Ok((rv, ty, Repr::F64));
+        }
+        if cname == "WritableStream" {
+            let ty = self.node_ty(n.node_id()).inner().clone();
+            let elem = crate::api::elem_of(&ty);
+            let mut parts = self
+                .callback_literal(n.arguments.first(), &["start", "write", "close", "abort"])?;
+            parts.push(self.literal_num(n.arguments.get(1), "highWaterMark")?);
+            parts.push(Operand::Const(Const::ElemOps(elem)));
+            let rv = self.rt_call("ts_writable_new_from", parts, ty.clone(), Repr::F64);
+            return Ok((rv, ty, Repr::F64));
+        }
+        if cname == "TransformStream" {
+            let ty = self.node_ty(n.node_id()).inner().clone();
+            let mut parts =
+                self.callback_literal(n.arguments.first(), &["start", "transform", "flush"])?;
+            // The readable half's mark, which is what the writable half's
+            // backpressure is read off: the second strategy the standard takes
+            // is the writable's, and a synchronous sink never queues.
+            parts.push(self.literal_num(n.arguments.get(1), "highWaterMark")?);
+            parts.push(Operand::Const(Const::ElemOps(crate::api::in_of(&ty))));
+            parts.push(Operand::Const(Const::ElemOps(crate::api::out_of(&ty))));
+            let rv = self.rt_call("ts_transform_new_from", parts, ty.clone(), Repr::F64);
+            return Ok((rv, ty, Repr::F64));
+        }
+        if cname == "ReadableStreamDefaultReader" || cname == "WritableStreamDefaultWriter" {
+            let ty = self.node_ty(n.node_id()).inner().clone();
+            let readable = matches!(ty, Ty::StreamReader(_));
+            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(self.file, n.span, format!("`new {cname}` needs a stream"));
+            };
+            let (rv, sty, srepr) = self.expr(e)?;
+            let s = self.materialise(rv, sty, srepr);
+            let helper =
+                if readable { "ts_stream_get_reader" } else { "ts_writable_get_writer" };
+            let rv = self.rt_call(helper, vec![s], ty.clone(), Repr::F64);
+            return Ok((rv, ty, Repr::F64));
+        }
+        if cname == "TextDecoderStream" {
+            let label = match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let (rv, ty, repr) = self.expr(e)?;
+                    self.materialise(rv, ty, repr)
+                }
+                None => Operand::Const(Const::Undef),
+            };
+            let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+            let fatal = self.literal_flag(opts, "fatal", n.span)?;
+            let ignore = self.literal_flag(opts, "ignoreBOM", n.span)?;
+            let rv = self.rt_call(
+                "ts_decoder_stream_new",
+                vec![label, Operand::Const(Const::Bool(fatal)),
+                     Operand::Const(Const::Bool(ignore))],
+                Ty::TextDecoderStream,
+                Repr::F64,
+            );
+            return Ok((rv, Ty::TextDecoderStream, Repr::F64));
+        }
+        if cname == "URL" || cname == "URLSearchParams" {
+            let ty = if cname == "URL" { Ty::Url } else { Ty::SearchParams };
+            let most = if cname == "URL" { 2 } else { 1 };
+            let mut args = Vec::new();
+            for i in 0..most {
+                args.push(match n.arguments.get(i).and_then(|a| a.as_expression()) {
+                    Some(e) => {
+                        let (rv, aty, arepr) = self.expr(e)?;
+                        self.materialise(rv, aty, arepr)
+                    }
+                    None => Operand::Const(Const::Undef),
+                });
+            }
+            let helper = if cname == "URL" { "ts_url_new" } else { "ts_params_new" };
+            let rv = self.rt_call(helper, args, ty.clone(), Repr::F64);
+            return Ok((rv, ty, Repr::F64));
+        }
+        if cname == "TextEncoderStream" {
+            let rv = self.rt_call_pure("ts_encoder_stream_new");
+            self.used_rt.insert("ts_encoder_stream_new");
+            return Ok((rv, Ty::TextEncoderStream, Repr::F64));
+        }
+        // `new Response(body)`. The status is the specification's default and
+        // the serialiser supplies it, so nothing is passed for it. Which of
+        // the two helpers is called is what decides the media type: a string
+        // body gets `text/plain;charset=UTF-8` and a byte body gets none,
+        // which is the same rule the standard's body extraction states.
+        if cname == "Response" {
+            let mut which = "ts_response_new";
+            let body = match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let (rv, ty, repr) = self.expr(e)?;
+                    which = match ty.inner() {
+                        Ty::TypedArray(_) => "ts_response_new_bytes",
+                        // A body with no length to declare, so it goes out
+                        // chunked and a chunk at a time. That is what makes a
+                        // large answer not a large allocation.
+                        Ty::ReadableStream(_) => "ts_response_new_stream",
+                        _ => "ts_response_new",
+                    };
+                    self.materialise(rv, ty, repr)
+                }
+                None => Operand::Const(Const::Undef),
+            };
+            let f = which;
+            let rv = self.rt_call(f, vec![body], Ty::Response, Repr::F64);
+            let Some(init) = n.arguments.get(1).and_then(|a| a.as_expression()) else {
+                return Ok((rv, Ty::Response, Repr::F64));
+            };
+            // An init, so the response lands in a local and the options are
+            // applied to it. Nothing here runs for a response built without
+            // one, which is what keeps the answer that reads nothing free.
+            let res = self.into_temp(rv, Ty::Response, Repr::F64);
+            self.response_init(&res, init)?;
+            return Ok((RValue::Use(res), Ty::Response, Repr::F64));
+        }
+        // A typed array is an ordinary `TsArray` with a one-byte element and
+        // no element operations, so it allocates through the same helper. The
+        // payload arrives zeroed, which is what `new Uint8Array(n)` promises.
+        if let Some(p) = crate::ty::Prim::from_name(&cname) {
+            let ty = Ty::TypedArray(p);
+            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(self.file, n.span, "a typed array needs a length");
+            };
+            let (lrv, lty, lrepr) = self.expr(e)?;
+            let len = self.materialise(lrv, lty, lrepr);
+            let len = self.to_int(len);
+            let rv = self.rt_call(
+                "ts_array_new",
+                vec![
+                    Operand::Const(Const::Int(p.size())),
+                    len,
+                    Operand::Const(Const::ElemOps(Ty::Num)),
+                ],
+                ty.clone(),
+                Repr::F64,
+            );
+            return Ok((rv, ty, Repr::F64));
+        }
+        if cname == "Promise" {
+            let node = n.node_id();
+            let ty = self.node_ty(node);
+            let inner = match ty.inner() {
+                Ty::Promise(t) => (**t).clone(),
+                _ => Ty::Void,
+            };
+            let rv = self.rt_call(
+                "ts_promise_new_of",
+                vec![Operand::Const(Const::ElemOps(inner.clone()))],
+                ty.clone(),
+                Repr::F64,
+            );
+            let p = self.materialise(rv, ty.clone(), Repr::F64);
+            // `resolve` is a closure whose environment is the promise itself,
+            // and whose code is the runtime function that stores into it.
+            let thunk: &'static str = if inner == Ty::Void {
+                "ts_resolve_void"
+            } else if inner.is_ptr() {
+                "ts_resolve_ptr"
+            } else {
+                "ts_resolve_f64"
+            };
+            self.used_rt.insert(thunk);
+            let fnty = Ty::Fn(Box::new(crate::ty::FnTy {
+                params: vec![inner.clone()],
+                ret: Ty::Void,
+            }));
+            let rv = self.rt_call(
+                "ts_promise_closure",
+                vec![Operand::Const(Const::Global(thunk)), p.clone()],
+                fnty.clone(),
+                Repr::F64,
+            );
+            let resolve = self.materialise(rv, fnty, Repr::F64);
+            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(self.file, n.span, "`new Promise` takes an executor");
+            };
+            let (erv, et, er) = self.expr(e)?;
+            // How many arguments the executor actually declares. A closure is
+            // called through a pointer with the arguments built at the site,
+            // so handing one more than it takes is undefined rather than
+            // ignored: an executor naming only `resolve` gets only `resolve`.
+            let wants_reject = match et.inner() {
+                Ty::Fn(f) => f.params.len() >= 2,
+                _ => false,
+            };
+            let exec = self.materialise(erv, et, er);
+            let mut args = vec![resolve];
+            if wants_reject {
+                args.push(self.reject_closure(&p));
+            }
+            let call =
+                self.indirect_call(Callee::Closure(exec), args, Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+            return Ok((RValue::Use(p), ty, Repr::F64));
+        }
+        if cname == "Map" || cname == "Set" {
+            let node = n.node_id();
+            let ty = self.node_ty(node);
+            // An initialiser argument was accepted and then dropped, so
+            // `new Set([1, 2])` built an empty set and every later question
+            // about it answered as if the program had never written it.
+            if !n.arguments.is_empty() {
+                return err(
+                    self.file,
+                    n.span,
+                    format!(
+                        "`new {cname}` with an initial collection is not supported yet in the \
+                         MIR builder; build it empty and add the entries"
+                    ),
+                );
+            }
+            // The runtime keeps string keys and numeric keys apart, because
+            // hashing and comparing them are different operations.
+            let key_is_string = matches!(
+                ty.inner(),
+                Ty::Map(k, _) if **k == Ty::Str
+            ) || matches!(ty.inner(), Ty::Set(t) if **t == Ty::Str);
+            let vty = match ty.inner() {
+                Ty::Map(_, v) => (**v).clone(),
+                _ => Ty::Void,
+            };
+            let rv = self.rt_call(
+                "ts_map_new",
+                vec![
+                    Operand::Const(Const::Bool(key_is_string)),
+                    elem_ops_operand(&vty),
+                ],
+                ty.clone(),
+                Repr::F64,
+            );
+            return Ok((rv, ty, Repr::F64));
+        }
+        let Some(info) = self.a.classes.get(&cname).cloned() else {
+            return err(self.file, n.span, format!("`new {cname}` is not supported yet in the MIR builder"));
+        };
+        let params = info.ctor.clone().unwrap_or_default();
+        let mut args = Vec::new();
+        for (i, arg) in n.arguments.iter().enumerate() {
+            let Some(e) = arg.as_expression() else {
+                return err(self.file, n.span, "spread arguments are not supported yet in the MIR builder");
+            };
+            let want = params.get(i).cloned().unwrap_or(Ty::Void);
+            let wr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
+            let (rv, t, r) = self.expr_as(e, &want, wr)?;
+            let o = self.materialise(rv, t, r);
+            args.push(o);
+        }
+        // A caller that left optional arguments off still has to pass slots for
+        // them, plus the count, so the constructor can apply its defaults.
+        if params.len() > info.ctor_min {
+            let given = n.arguments.len();
+            for (t, r) in params.iter().zip(&info.ctor_repr).skip(given) {
+                args.push(zero_of(t, *r));
+            }
+            args.push(Operand::Const(Const::Int(given as i64)));
+        }
+        let on_stack = self.a.stack_new.contains(&n.node_id());
+        let ty = Ty::Class(cname.clone());
+        if !info.has_ctor {
+            return Ok((
+                RValue::New { class: cname, args, on_stack, ctor: true },
+                ty,
+                Repr::F64,
+            ));
+        }
+        // A constructor runs the program's own code, so it can throw, and a
+        // `new` inside a `try` has to be caught by it. That needs the call to
+        // be a terminator with an unwind edge, which it cannot be while it is
+        // buried inside the allocation. The object is allocated zeroed, so a
+        // pad reached part way through releases null fields.
+        let obj = self.into_temp(
+            RValue::New { class: cname.clone(), args: Vec::new(), on_stack, ctor: false },
+            ty.clone(),
+            Repr::F64,
+        );
+        let mut cargs = vec![obj.clone()];
+        cargs.extend(args);
+        let call = self.call_with(
+            Callee::Static(format!("ts.{cname}.ctor")),
+            cargs,
+            Ty::Void,
+            Repr::Int,
+        );
+        self.emit(StmtKind::Eval(call));
+        Ok((RValue::Use(obj), ty, Repr::F64))
+    }
+}

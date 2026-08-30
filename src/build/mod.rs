@@ -1,0 +1,499 @@
+//! AST to MIR.
+//!
+//! Everything type-directed was decided in `infer.rs`; this file only turns
+//! the tree into a graph. The work it does that the old direct-to-LLVM walk
+//! did not is make control flow explicit: a `break` becomes a jump to a block,
+//! a `try` gives every call inside it an unwind successor, and a `finally`
+//! becomes a block that each exit path routes through. Those are the points
+//! reference counting has to place a release at, and they only exist once the
+//! graph does.
+//!
+//! No `Dup` or `Drop` is emitted here. Every read is a `Copy`, which is the
+//! conservative reading, and `rc.rs` turns the last read of a value into a
+//! `Move` and inserts the counting operations.
+
+#![allow(dead_code)]
+
+
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use oxc_ast::ast::*;
+use oxc_semantic::Semantic;
+use oxc_span::{GetSpan, Span};
+use oxc_syntax::node::NodeId;
+use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator};
+use oxc_syntax::symbol::SymbolId;
+
+use crate::infer::{Analysis, Error, FnSig};
+use crate::loader::{Dep, FileId, Graph};
+use crate::mir::*;
+use crate::ty::{Repr, Ty};
+
+type R<T> = Result<T, Error>;
+
+fn err<T>(file: FileId, span: Span, msg: impl Into<String>) -> R<T> {
+    Err(Error { file, span, msg: msg.into() })
+}
+
+/// What a lambda's body is written as.
+enum LamBody<'x> {
+    Block(&'x FunctionBody<'x>),
+    Arrow(&'x ArrowFunctionExpression<'x>),
+}
+
+/// Builder state parked while a lifted body is built.
+struct SavedState<'a> {
+    body: Body,
+    cur: BlockId,
+    vars: HashMap<SymbolId, LocalId>,
+    loops: Vec<LoopTargets>,
+    labels: HashMap<String, LoopTargets>,
+    unwind: Vec<BlockId>,
+    cleanups: Vec<Cleanup<'a>>,
+    this_local: Option<LocalId>,
+    reachable: HashSet<BlockId>,
+    dead: bool,
+}
+
+/// Work that has to run on every way out of a `try`, innermost last.
+///
+/// Leaving by falling off the end is the easy case. A return, a break or a
+/// continue also leaves, and each has to run any finally on the way out or it
+/// silently does not happen.
+#[derive(Clone, Copy)]
+enum Cleanup<'x> {
+    Finally(&'x BlockStatement<'x>),
+}
+
+/// The runtime helpers one stepping loop is written against.
+///
+/// `for await` is one lowering over two surfaces: an async generator and a
+/// `ReadableStream` both answer a promise per step and a question about
+/// whether that promise ended the sequence, which is the whole of what the
+/// loop needs. What a stream adds is the lock the specification requires and
+/// the cancel a `break` owes it, and a generator has neither.
+#[derive(Clone, Copy)]
+struct StepPair {
+    next: &'static str,
+    done: &'static str,
+    lock: Option<&'static str>,
+    unlock: Option<&'static str>,
+    cancel: Option<&'static str>,
+}
+
+impl StepPair {
+    const AGEN: StepPair = StepPair {
+        next: "ts_agen_step",
+        done: "ts_agen_step_done",
+        lock: None,
+        unlock: None,
+        cancel: None,
+    };
+    const STREAM: StepPair = StepPair {
+        next: "ts_stream_read",
+        done: "ts_stream_read_done",
+        lock: Some("ts_stream_lock"),
+        unlock: Some("ts_stream_unlock"),
+        cancel: Some("ts_stream_cancel"),
+    };
+    /// A reader steps its stream through its own lock, so it takes none of its
+    /// own: `read()` is one step rather than a loop, and the lock it needs is
+    /// the one `getReader` already took.
+    const READER: StepPair = StepPair {
+        next: "ts_reader_read",
+        done: "ts_reader_read_done",
+        lock: None,
+        unlock: None,
+        cancel: None,
+    };
+}
+
+/// Where `break` and `continue` go for one enclosing loop or switch.
+#[derive(Clone)]
+struct LoopTargets {
+    brk: BlockId,
+    cont: Option<BlockId>,
+    /// How deep the `finally` stack was on entry, so an exit knows how many to
+    /// run on the way out.
+    finally_depth: usize,
+}
+
+/// What a `%` placeholder asks for, and the literal text between them.
+#[derive(Clone, Debug)]
+enum FmtKind {
+    /// `%s`: a string, or the value inspected shallowly if it is not one.
+    Str,
+    /// `%d`: the value as a number.
+    Num,
+    /// `%i`: the value truncated to an integer.
+    Int,
+    /// `%f`: the value as a float.
+    Float,
+    /// `%j`: the value as JSON.
+    Json,
+    /// `%o` and `%O`: the value inspected.
+    Inspect,
+    /// `%c`: a CSS rule, which has no terminal to apply to and so writes
+    /// nothing while still consuming its argument. That is node's behaviour
+    /// and not a shortcut.
+    Css,
+}
+
+#[derive(Clone, Debug)]
+enum FmtPiece {
+    Text(String),
+    Slot(FmtKind),
+}
+
+pub struct Builder<'a> {
+    a: &'a Analysis,
+    graph: &'a Graph<'a>,
+    /// The file whose statements are being lowered. Symbol resolution and the
+    /// name-keyed scopes both read it.
+    file: FileId,
+    body: Body,
+    /// Block currently being appended to.
+    cur: BlockId,
+    vars: HashMap<SymbolId, LocalId>,
+    /// Arrays a store in the loop being lowered may index without checking
+    /// whether it grows them, because the loop was split on a test that says
+    /// they are already long enough. See `for_stmt`.
+    no_grow: HashSet<SymbolId>,
+    loops: Vec<LoopTargets>,
+    labels: HashMap<String, LoopTargets>,
+    pending_label: Option<String>,
+    /// Source position for statements emitted right now.
+    span: Span,
+    /// No edge reaches the current point, so nothing more is written down.
+    dead: bool,
+    /// Blocks some terminator names. Anything else is unreachable, and a join
+    /// both arms left by returning is exactly that.
+    reachable: HashSet<BlockId>,
+    /// The receiver of the method being built, which is its first local.
+    this_local: Option<LocalId>,
+    /// Top-level bindings some function body reads, which live at module scope
+    /// rather than in main's frame.
+    globals: HashMap<SymbolId, (String, Ty, Repr)>,
+    /// Captured-environment layouts, one per lambda, in assignment order.
+    pub envs: Vec<Vec<crate::mir::EnvSlot>>,
+    /// Coroutine frame layouts, one per async function.
+    pub frames: Vec<Vec<FrameSlot>>,
+    /// Which frame belongs to which async function.
+    pub frame_of: HashMap<String, u32>,
+    /// Bodies lifted out of expressions, emitted alongside the rest.
+    pub extra: Vec<Body>,
+    /// Parameters that have to be moved into a cell once the entry block
+    /// exists, because a closure captures and assigns them.
+    param_cells: Vec<(LocalId, LocalId)>,
+    /// Parameters that a closure captures, and so need a cell. Recorded while
+    /// the parameters are declared and turned into locals once they all are.
+    param_boxes: Vec<(LocalId, SymbolId, Ty, Repr)>,
+    /// Destructured parameters, unpacked once the entry block exists.
+    param_patterns: Vec<(&'a BindingPattern<'a>, LocalId, Ty, Repr)>,
+    /// Innermost-last stack of blocks a throw unwinds to. Empty means the
+    /// throw leaves the function.
+    unwind: Vec<BlockId>,
+    /// The block that installed each of those handlers, which is where
+    /// `longjmp` actually resumes.
+    unwind_entry: Vec<BlockId>,
+    /// Handler pops and finally blocks owed by the enclosing `try`s.
+    cleanups: Vec<Cleanup<'a>>,
+    /// Top-level functions used as values, each of which needs a closure
+    /// thunk emitted for it.
+    pub fn_thunks: std::collections::BTreeSet<String>,
+    /// Interned string literals, shared across every body in the module.
+    pub strings: Vec<String>,
+    string_index: HashMap<String, u32>,
+    /// Runtime helpers this module calls, so only those are declared.
+    pub used_rt: std::collections::BTreeSet<&'static str>,
+    taken_globals: HashSet<String>,
+    /// Globals a static field lives in, named by the class that declared it.
+    static_globals: std::collections::BTreeMap<String, &'static str>,
+    /// The `JSON.stringify` being lowered writes the compact form, so a
+    /// property's separator is decided here rather than by the writer. Set
+    /// only where the spacing argument is one the checker settled.
+    json_compact: bool,
+}
+
+mod assign;
+mod body;
+mod call;
+mod expr;
+mod fuse;
+mod lambda;
+mod lit;
+mod member;
+mod new;
+mod plumb;
+mod stmt;
+mod lower;
+
+/// The numeric constants `Math` and `Number` expose. These are values, not
+/// calls, so they fold into the instruction that uses them.
+fn numeric_constant(object: &str, name: &str) -> Option<f64> {
+    Some(match (object, name) {
+        ("Math", "PI") => std::f64::consts::PI,
+        ("Math", "E") => std::f64::consts::E,
+        ("Math", "LN2") => std::f64::consts::LN_2,
+        ("Math", "LN10") => std::f64::consts::LN_10,
+        ("Math", "LOG2E") => std::f64::consts::LOG2_E,
+        ("Math", "LOG10E") => std::f64::consts::LOG10_E,
+        ("Math", "SQRT2") => std::f64::consts::SQRT_2,
+        ("Math", "SQRT1_2") => std::f64::consts::FRAC_1_SQRT_2,
+        // 2^53 - 1: the largest integer a double represents exactly.
+        ("Number", "MAX_SAFE_INTEGER") => 9007199254740991.0,
+        ("Number", "MIN_SAFE_INTEGER") => -9007199254740991.0,
+        ("Number", "MAX_VALUE") => f64::MAX,
+        ("Number", "MIN_VALUE") => 5e-324,
+        ("Number", "EPSILON") => f64::EPSILON,
+        ("Number", "POSITIVE_INFINITY") => f64::INFINITY,
+        ("Number", "NEGATIVE_INFINITY") => f64::NEG_INFINITY,
+        ("Number", "NaN") => f64::NAN,
+        _ => return None,
+    })
+}
+
+/// A source name, made safe for an LLVM symbol.
+fn sanitise(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
+}
+
+/// Whether any field carries an initialiser, which means a constructor has to
+/// exist even where the class declared none.
+/// Names the construct in a diagnostic, so "not supported yet" says what.
+fn expr_kind(e: &Expression<'_>) -> &'static str {
+    match e {
+        Expression::ArrowFunctionExpression(_) => "an arrow function",
+        Expression::FunctionExpression(_) => "a function expression",
+        Expression::AwaitExpression(_) => "await",
+        Expression::NewExpression(_) => "new",
+        Expression::ObjectExpression(_) => "an object literal",
+        Expression::ThisExpression(_) => "this",
+        Expression::ChainExpression(_) => "optional chaining",
+        Expression::Super(_) => "super",
+        Expression::TaggedTemplateExpression(_) => "a tagged template",
+        Expression::SequenceExpression(_) => "a comma expression",
+        Expression::RegExpLiteral(_) => "a regular expression",
+        Expression::BigIntLiteral(_) => "a bigint literal",
+        _ => "this expression",
+    }
+}
+
+fn stmt_kind(s: &Statement<'_>) -> &'static str {
+    match s {
+        Statement::ForOfStatement(_) => "for-of",
+        Statement::ForInStatement(_) => "for-in",
+        Statement::SwitchStatement(_) => "switch",
+        Statement::TryStatement(_) => "try",
+        Statement::ClassDeclaration(_) => "a class declaration",
+        Statement::ImportDeclaration(_) => "an import",
+        _ => "this statement",
+    }
+}
+
+/// The all-zero value of a type, used to fill in a parameter the caller left
+/// off so the callee can supply its default.
+fn zero_of(t: &Ty, r: Repr) -> Operand {
+    Operand::Const(match t {
+        Ty::Num if r == Repr::Int => Const::Int(0),
+        Ty::Num => Const::F64(0),
+        Ty::Bool => Const::Bool(false),
+        _ => Const::Undef,
+    })
+}
+
+// oxc exposes node ids through the AST nodes rather than the enum, so these
+// pull the id out of whichever variant is in hand.
+/// One argument of a call after a tuple spread has been written out.
+enum ArgSrc<'a> {
+    Expr(&'a Expression<'a>),
+    /// An element of a tuple that was evaluated into `base`.
+    Field(LocalId, u32, u32, Ty),
+}
+
+/// What `typeof` answers for a type that cannot be nullish.
+fn type_of_name(t: &Ty) -> &'static str {
+    match t {
+        Ty::Num => "number",
+        Ty::Str => "string",
+        Ty::Bool => "boolean",
+        Ty::Undef | Ty::Void | Ty::Never => "undefined",
+        Ty::Fn(_) => "function",
+        _ => "object",
+    }
+}
+
+fn node_id_of(e: &Expression<'_>) -> NodeId {
+    e.node_id()
+}
+fn node_id_of_binary(b: &BinaryExpression<'_>) -> NodeId {
+    b.node_id()
+}
+fn node_id_of_unary(u: &UnaryExpression<'_>) -> NodeId {
+    u.node_id()
+}
+fn node_id_of_logical(l: &LogicalExpression<'_>) -> NodeId {
+    l.node_id()
+}
+fn node_id_of_cond(c: &ConditionalExpression<'_>) -> NodeId {
+    c.node_id()
+}
+
+
+/// One link of a fused adapter chain.
+enum Adapter<'a> {
+    Map { cb: &'a Expression<'a>, out: Ty },
+    Filter { cb: &'a Expression<'a> },
+}
+
+impl<'a> Adapter<'a> {
+    fn cb(&self) -> &'a Expression<'a> {
+        match self {
+            Adapter::Map { cb, .. } | Adapter::Filter { cb } => cb,
+        }
+    }
+}
+
+/// What a fused chain ends in.
+enum Sink<'a> {
+    /// The chain produces an array, so the elements that survive are collected.
+    Collect,
+    Reduce { cb: &'a Expression<'a>, seed: &'a Expression<'a> },
+    ForEach { cb: &'a Expression<'a> },
+    /// Stops at the first element the callback answers for, so the loop needs
+    /// a way out rather than running to the end.
+    Search { cb: &'a Expression<'a>, kind: Search },
+}
+
+/// The four searching sinks, which differ only in what a hit and a miss
+/// answer with.
+#[derive(Clone, Copy, PartialEq)]
+enum Search {
+    Some,
+    Every,
+    Find,
+    FindIndex,
+}
+
+impl Search {
+    /// What the sink answers when nothing matched, which is also what the
+    /// accumulator starts at.
+    fn miss(self) -> Const {
+        match self {
+            Search::Some => Const::Bool(false),
+            Search::Every => Const::Bool(true),
+            Search::Find => Const::Undef,
+            Search::FindIndex => Const::Int(-1),
+        }
+    }
+
+    /// `every` stops on the first callback that says no; the rest stop on the
+    /// first that says yes.
+    fn stops_on(self) -> bool {
+        self != Search::Every
+    }
+}
+
+struct Chain<'a> {
+    source: &'a Expression<'a>,
+    adapters: Vec<Adapter<'a>>,
+    sink: Sink<'a>,
+}
+
+/// A body that is nothing but `return e`, which is the one block shape a
+/// fused callback is built from rather than called.
+fn single_return<'a>(stmts: &'a [Statement<'a>]) -> Option<&'a Expression<'a>> {
+    match stmts {
+        [Statement::ReturnStatement(r)] => r.argument.as_ref(),
+        _ => None,
+    }
+}
+
+/// The element operations an array of this type walks its payload with, as the
+/// third argument to `ts_array_new`. The emitter resolves it to a constant, or
+/// to null where the elements are not counted, which is also where nothing
+/// retained them.
+/// The order a layout's properties were written in, which is what JSON key
+/// order is and what the layout itself does not hold: two literals spelling
+/// the same fields differently share one set of offsets. `keys` is what the
+/// checker recorded per spelling, and a layout written more than one way is
+/// refused rather than answered in whichever order the offsets came out.
+/// A property name as it appears in the document: quoted, and escaped by the
+/// same rules the runtime uses for a value.
+/// One past the last argument that can write to something an earlier one read,
+/// so an argument at a lower index has to be taken where it is written.
+fn arg_impure_from<'x>(
+    flat: &[ArgSrc<'x>],
+    pure: impl Fn(&Expression<'x>) -> bool,
+) -> usize {
+    let mut last = 0;
+    for (i, src) in flat.iter().enumerate() {
+        let clean = match src {
+            ArgSrc::Expr(e) => pure(e),
+            // Already read out of a tuple the spread built.
+            ArgSrc::Field(..) => true,
+        };
+        if !clean {
+            last = i + 1;
+        }
+    }
+    last
+}
+
+/// The operators that work on 32-bit integers rather than on doubles.
+fn is_bitwise(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr
+    )
+}
+
+fn json_quoted(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 2);
+    out.push('"');
+    for c in name.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_key_order(sh: &crate::infer::Shape) -> Vec<String> {
+    if sh.keys.is_empty() {
+        return sh.fields.iter().map(|f| f.name.clone()).collect();
+    }
+    sh.keys.clone()
+}
+
+fn elem_ops_operand(elem: &Ty) -> Operand {
+    Operand::Const(Const::ElemOps(elem.clone()))
+}
+
+/// Which of `then`, `catch` and `finally` a reaction is. All three are the same
+/// task awaiting the same promise; they differ only in which settlement runs
+/// the callback and what the chained promise answers with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reaction {
+    Then,
+    Catch,
+    Finally,
+}
+
+impl Reaction {
+    fn tag(self) -> &'static str {
+        match self {
+            Reaction::Then => "then",
+            Reaction::Catch => "catch",
+            Reaction::Finally => "finally",
+        }
+    }
+}

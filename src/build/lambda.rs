@@ -1,0 +1,679 @@
+//! Lambdas, the frames they capture into, and the coroutines an async body
+//! becomes. A spawner is the entry a task starts at.
+
+use super::*;
+
+impl<'a> Builder<'a> {
+    /// An object literal takes the layout `infer.rs` assigned it. Two literals
+    /// with the same field list share a layout, which is what makes a
+    /// structural type have a fixed offset at all.
+    /// An arrow function or function expression becomes a lifted body plus a
+    /// closure pair: the code pointer and an environment holding the free
+    /// variables. The body is built here and now, with the builder's state
+    /// saved around it, so a lambda inside a lambda works without a queue.
+    pub(in crate::build) fn lambda(
+        &mut self,
+        node: NodeId,
+        params: &'a FormalParameters<'a>,
+        body: LamBody<'a>,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(lam) = self.a.lambdas.get(&node).cloned() else {
+            return err(self.file, span, "this function value is not supported yet in the MIR builder");
+        };
+
+        // The environment layout is one slot per capture, each held in the
+        // widest form so the lambda's view does not depend on the frame's.
+        let env_shape = self.envs.len() as u32;
+        self.envs.push(
+            lam.captures
+                .iter()
+                .map(|sym| {
+                    let ty = self.var_ty(*sym);
+                    if self.a.boxed.contains(sym) {
+                        // The slot holds the cell, not the value: the lambda
+                        // and the frame both write through it.
+                        crate::mir::EnvSlot { ll: "ptr", ty, cell: true }
+                    } else if ty.is_num() {
+                        crate::mir::EnvSlot { ll: "double", ty: Ty::Num, cell: false }
+                    } else {
+                        crate::mir::EnvSlot { ll: ty.ll_repr(Repr::F64), ty, cell: false }
+                    }
+                })
+                .collect(),
+        );
+
+        // Read each capture out of the enclosing frame before the state swap.
+        let mut env_values = Vec::new();
+        for sym in &lam.captures {
+            if let Some((name, ty, repr)) = self.globals.get(sym).cloned() {
+                let v = self.into_temp(RValue::Load(Place::Global(name)), ty.clone(), repr);
+                let widened = self.coerce(v, ty, repr, Repr::F64);
+                env_values.push(widened);
+                continue;
+            }
+            let Some(&l) = self.vars.get(sym) else {
+                return err(self.file, span, "a capture from an enclosing scope is not supported yet in the MIR builder");
+            };
+            let ty = self.body.ty_of(l).clone();
+            let repr = self.body.repr_of(l);
+            // A captured, assigned variable lives in a heap cell shared with
+            // the frame, so what travels is the cell and not a copy.
+            let o = if self.body.locals[l as usize].boxed {
+                Operand::Copy(Place::Local(l))
+            } else {
+                let v = Operand::Copy(Place::Local(l));
+                self.coerce(v, ty, repr, Repr::F64)
+            };
+            env_values.push(o);
+        }
+
+        // An `async` lambda is a coroutine like an `async function`: the body
+        // is a state machine over a heap frame and the name a caller reaches is
+        // a spawner that fills that frame in and hands back the promise. Its
+        // frame carries the environment in slot zero and the parameters after
+        // it, so the body reads all of them the same way.
+        let frame = lam.is_async.then(|| {
+            let f = self.frames.len() as u32;
+            let mut slots = vec![FrameSlot { ll: "ptr", ty: Ty::Undef, cell: false }];
+            for (i, t) in lam.params.iter().enumerate() {
+                let r = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
+                slots.push(FrameSlot { ll: t.ll_repr(r), ty: t.clone(), cell: false });
+            }
+            self.frames.push(slots);
+            f
+        });
+
+        let saved = self.swap_out();
+        let built = self.build_lambda_body(&lam, env_shape, params, body, frame);
+        self.swap_in(saved);
+        let lifted = built?;
+        self.extra.push(lifted);
+
+        let ret = if let Some(frame) = frame {
+            let saved = self.swap_out();
+            let spawner = self.build_lambda_spawner(&lam, frame);
+            self.swap_in(saved);
+            self.extra.push(spawner?);
+            Ty::Promise(Box::new(lam.ret.clone()))
+        } else {
+            lam.ret.clone()
+        };
+
+        let ty = Ty::Fn(Box::new(crate::ty::FnTy {
+            params: lam.params.clone(),
+            ret,
+        }));
+        Ok((
+            RValue::Closure {
+                func: lam.ll_name.trim_start_matches('@').to_string(),
+                env: env_values,
+                env_shape,
+            },
+            ty,
+            Repr::F64,
+        ))
+    }
+
+    /// The spawner half of an `async` lambda: the name a caller reaches.
+    ///
+    /// The same shape `spawner_for` builds for a named `async function`, with
+    /// the environment taking slot zero the way a method's receiver does.
+    fn build_lambda_spawner(&mut self, lam: &crate::infer::Lambda, frame: u32) -> R<Body> {
+        let out = Ty::Promise(Box::new(lam.ret.clone()));
+        self.body = Body::new(
+            lam.ll_name.trim_start_matches('@').to_string(),
+            (out.clone(), Repr::F64),
+        );
+        self.vars.clear();
+        let env = self.body.new_local(Ty::Undef, Repr::F64, Some("env".into()));
+        self.body.params.push(env);
+        let mut args = vec![env];
+        for (i, t) in lam.params.iter().enumerate() {
+            let r = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            let l = self.body.new_local(t.clone(), r, None);
+            self.body.params.push(l);
+            args.push(l);
+        }
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+
+        let fr = self.into_temp(
+            RValue::Call {
+                func: Callee::Runtime("ts_alloc"),
+                args: vec![Operand::Const(Const::FrameSize(frame))],
+            },
+            Ty::Undef,
+            Repr::F64,
+        );
+        self.used_rt.insert("ts_alloc");
+        let Some(frl) = fr.local() else {
+            return err(self.file, Span::default(), "the lambda frame needs a local");
+        };
+        for (i, &a) in args.iter().enumerate() {
+            self.emit(StmtKind::Assign(
+                Place::Field { base: frl, index: i as u32, owner: FieldOwner::Frame(frame) },
+                RValue::Use(Operand::Copy(Place::Local(a))),
+            ));
+        }
+        self.used_rt.insert("ts_spawn");
+        let call = self.rt_call(
+            "ts_spawn",
+            vec![
+                Operand::Const(Const::FnRef(format!(
+                    "{}.body",
+                    lam.ll_name.trim_start_matches('@')
+                ))),
+                fr,
+                Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame}"))),
+                Operand::Const(Const::ElemOps(lam.ret.clone())),
+            ],
+            out.clone(),
+            Repr::F64,
+        );
+        let promise = self.into_temp(call, out, Repr::F64);
+        self.terminate(Term::Return(Some(promise)));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    fn build_lambda_body(
+        &mut self,
+        lam: &crate::infer::Lambda,
+        env_shape: u32,
+        params: &'a FormalParameters<'a>,
+        body: LamBody<'a>,
+        frame: Option<u32>,
+    ) -> R<Body> {
+        let name = lam.ll_name.trim_start_matches('@').to_string();
+        let env;
+        match frame {
+            // A coroutine takes its frame and reads everything out of it.
+            Some(f) => {
+                let mut param_lls = vec!["ptr"];
+                for (i, t) in lam.params.iter().enumerate() {
+                    param_lls.push(t.ll_repr(lam.param_repr.get(i).copied().unwrap_or(Repr::F64)));
+                }
+                self.body = Body::new(format!("{name}.body"), (lam.ret.clone(), lam.ret_repr));
+                self.body.is_async = true;
+                self.body.coroutine = Some(Coroutine { frame: f, param_lls, state_slot: None });
+                self.body.env_shape = Some(env_shape);
+                let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
+                self.body.params.push(fr);
+                let entry = self.fresh();
+                self.reachable.clear();
+                self.start_entry(entry);
+                env = self.body.new_local(Ty::Undef, Repr::F64, Some("env".into()));
+                self.emit(StmtKind::Assign(
+                    Place::Local(env),
+                    RValue::Load(Place::Field { base: fr, index: 0, owner: FieldOwner::Frame(f) }),
+                ));
+                for (i, p) in params.items.iter().enumerate() {
+                    let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
+                    let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
+                    let read = RValue::Load(Place::Field {
+                        base: fr,
+                        index: (i + 1) as u32,
+                        owner: FieldOwner::Frame(f),
+                    });
+                    let v = self.into_temp(read, ty.clone(), repr);
+                    self.bind_pattern(&p.pattern, v, &ty, repr)?;
+                }
+            }
+            None => {
+                self.body = Body::new(name, (lam.ret.clone(), lam.ret_repr));
+                self.body.env_shape = Some(env_shape);
+
+                // The environment is an opaque pointer as far as the body is
+                // concerned; only the field reads know its layout.
+                env = self.body.new_local(Ty::Undef, Repr::F64, Some("env".into()));
+                self.body.params.push(env);
+
+                for (i, p) in params.items.iter().enumerate() {
+                    let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
+                    let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
+                    self.bind_param(&p.pattern, ty, repr);
+                }
+                // A callback routinely ignores trailing parameters and the
+                // type it was checked against keeps them, so the lifted
+                // function takes them too and gives them no name. The caller
+                // and the callee have to agree about the signature, and here
+                // the caller is often the runtime, which cannot look at what
+                // the source wrote: `write(chunk)` against a sink whose
+                // `write` is handed a chunk and a controller is the shape that
+                // walks it. The coroutine half was already right, because a
+                // spawner's arity comes from the same list this now reads.
+                for i in params.items.len()..lam.params.len() {
+                    let ty = lam.params[i].clone();
+                    let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
+                    let l = self.body.new_local(ty, repr, Some(format!("unnamed{i}")));
+                    self.body.params.push(l);
+                }
+
+                let entry = self.fresh();
+                self.reachable.clear();
+                self.start_entry(entry);
+                self.create_param_cells();
+                self.flush_param_cells();
+                self.unpack_params()?;
+            }
+        }
+
+        // A closure's ABI passes every number as a double. Where the fixpoint
+        // settled on holding one of them as an integer, the narrowing happens
+        // once here rather than at every use, and the parameter's own slot
+        // keeps the shape the ABI gave it. A coroutine's parameters arrive
+        // through the frame, which already holds them in the body's own shape.
+        for (i, p) in params.items.iter().enumerate().take(if frame.is_some() { 0 } else { usize::MAX }) {
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
+            let Some(sym) = self.sym_of(id) else { continue };
+            let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
+            let abi = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            let want = self.var_repr(sym);
+            if !ty.is_num() || want == abi || self.a.boxed.contains(&sym) {
+                continue;
+            }
+            let from = self.vars[&sym];
+            let held = self.body.new_local(Ty::Num, want, Some(format!("{}.n", id.name)));
+            let (rv, _, _) = self.convert(
+                RValue::Use(Operand::Copy(Place::Local(from))),
+                Ty::Num,
+                abi,
+                &Ty::Num,
+                want,
+            );
+            self.emit(StmtKind::Assign(Place::Local(held), rv));
+            self.vars.insert(sym, held);
+        }
+
+        // Captures are read out of the environment into ordinary locals, so
+        // the rest of the body does not have to know where they came from.
+        for (i, sym) in lam.captures.iter().enumerate() {
+            let ty = self.var_ty(*sym);
+            let repr = self.var_repr(*sym);
+            let boxed = self.a.boxed.contains(sym);
+            let l = self.body.new_local(ty.clone(), repr, None);
+            self.body.locals[l as usize].boxed = boxed;
+            self.body.locals[l as usize].cell = boxed;
+            let read = RValue::Load(Place::Field {
+                base: env,
+                index: i as u32,
+                owner: FieldOwner::Env(env_shape),
+            });
+            // Every captured slot is held in the widest form, so a number
+            // arrives as a double and narrows here. Anything else is already
+            // what the body wants: reading it into a number first put a
+            // pointer in a slot holding a double.
+            let rv = if boxed || !ty.is_num() {
+                read
+            } else {
+                let v = self.into_temp(read, Ty::Num, Repr::F64);
+                let (c, _, _) = self.convert(RValue::Use(v), Ty::Num, Repr::F64, &ty, repr);
+                c
+            };
+            self.emit(StmtKind::Assign(Place::Local(l), rv));
+            self.vars.insert(*sym, l);
+        }
+
+        match body {
+            LamBody::Block(fb) => {
+                for st in &fb.statements {
+                    self.stmt(st)?;
+                }
+                if lam.ret == Ty::Void {
+                    self.terminate(Term::Return(None));
+                } else {
+                    self.terminate(Term::Unreachable);
+                }
+            }
+            LamBody::Arrow(f) => match &f.body {
+                // `x => e` carries the expression directly; its value is the
+                // result.
+                ArrowFunctionBody::FunctionBody(fb) => {
+                    for st in &fb.statements {
+                        self.stmt(st)?;
+                    }
+                    if lam.ret == Ty::Void {
+                        self.terminate(Term::Return(None));
+                    } else {
+                        self.terminate(Term::Unreachable);
+                    }
+                }
+                body => {
+                    let e = body.as_expression().expect("an arrow body is a body or an expression");
+                    let (rv, t, r) = self.expr_as(e, &lam.ret.clone(), lam.ret_repr)?;
+                    let o = self.materialise(rv, t, r);
+                    self.terminate(Term::Return(Some(o)));
+                }
+            },
+        }
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// Declare one parameter. A destructured parameter still occupies one slot
+    /// in the signature; the names inside it are pulled out of that slot once
+    /// the entry block exists.
+    pub(in crate::build) fn bind_param(
+        &mut self,
+        pattern: &'a BindingPattern<'a>,
+        ty: Ty,
+        repr: Repr,
+    ) -> LocalId {
+        match pattern {
+            BindingPattern::BindingIdentifier(id) => {
+                let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
+                self.body.params.push(l);
+                if let Some(sym) = self.sym_of(id) {
+                    self.vars.insert(sym, l);
+                    if self.a.boxed.contains(&sym) {
+                        // A captured parameter moves into a cell on entry so
+                        // the closure and the frame share one location. The
+                        // cell is a local like any other and cannot be
+                        // declared here: every parameter has to be declared
+                        // before anything else, or a later one stops being the
+                        // local its own position names. `(v, ms) => ...` with
+                        // `v` captured is enough to reach that.
+                        self.param_boxes.push((l, sym, ty, repr));
+                    }
+                }
+                l
+            }
+            other => {
+                let l = self.body.new_local(ty.clone(), repr, None);
+                self.body.params.push(l);
+                self.param_patterns.push((other, l, ty, repr));
+                l
+            }
+        }
+    }
+
+    /// Pull the names out of every destructured parameter, once the entry
+    /// block exists to hold the loads.
+    pub(in crate::build) fn unpack_params(&mut self) -> R<()> {
+        for (pattern, l, ty, repr) in std::mem::take(&mut self.param_patterns) {
+            self.bind_pattern(pattern, Operand::Copy(Place::Local(l)), &ty, repr)?;
+        }
+        Ok(())
+    }
+
+    /// The body of an async function. It is an ordinary body whose parameters
+    /// arrive in a heap frame instead of registers, and whose return resolves
+    /// the promise the spawner already handed the caller.
+    pub(in crate::build) fn build_coroutine(
+        &mut self,
+        sig: &FnSig,
+        name: &str,
+        params: &'a FormalParameters<'a>,
+        fbody: &'a FunctionBody<'a>,
+        span: Span,
+        self_class: Option<&str>,
+    ) -> R<Body> {
+        let frame = self.frames.len() as u32;
+        // A receiver travels in the frame like every other argument, and takes
+        // slot zero so the declared parameters keep their own order after it.
+        let recv: Vec<(Ty, Repr)> = self_class
+            .map(|c| (Ty::Class(c.to_string()), Repr::F64))
+            .into_iter()
+            .collect();
+        let all: Vec<(Ty, Repr)> = recv
+            .iter()
+            .cloned()
+            .chain(
+                sig.params
+                    .iter()
+                    .cloned()
+                    .zip(sig.param_repr.iter().copied().chain(std::iter::repeat(Repr::F64))),
+            )
+            .collect();
+        let param_lls: Vec<&'static str> = all.iter().map(|(t, r)| t.ll_repr(*r)).collect();
+        let slots: Vec<FrameSlot> = all
+            .iter()
+            .map(|(t, r)| FrameSlot { ll: t.ll_repr(*r), ty: t.clone(), cell: false })
+            .collect();
+        self.frames.push(slots);
+        self.frame_of.insert(name.to_string(), frame);
+
+        self.body = Body::new(format!("{name}.body"), (sig.ret.clone(), sig.ret_repr));
+        self.body.is_async = sig.is_async;
+        self.body.is_generator = sig.is_generator;
+        self.body.self_class = self_class.map(|c| c.to_string());
+        self.body.coroutine = Some(Coroutine { frame, param_lls, state_slot: None });
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+        self.cleanups.clear();
+
+        let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
+        self.body.params.push(fr);
+
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+
+        let shift = if self_class.is_some() { 1 } else { 0 };
+        if let Some(c) = self_class {
+            let ty = Ty::Class(c.to_string());
+            let read = RValue::Load(Place::Field {
+                base: fr,
+                index: 0,
+                owner: FieldOwner::Frame(frame),
+            });
+            let this = self.body.new_local(ty.clone(), Repr::F64, Some("this".into()));
+            self.emit(StmtKind::Assign(Place::Local(this), read));
+            self.this_local = Some(this);
+        }
+        for (i, p) in params.items.iter().enumerate() {
+            let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            let read = RValue::Load(Place::Field {
+                base: fr,
+                index: (i + shift) as u32,
+                owner: FieldOwner::Frame(frame),
+            });
+            let v = self.into_temp(read, ty.clone(), repr);
+            self.bind_pattern(&p.pattern, v, &ty, repr)?;
+        }
+
+        for st in &fbody.statements {
+            self.stmt(st)?;
+        }
+        self.terminate(Term::Return(None));
+        self.this_local = None;
+        let _ = span;
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// The spawner half: pack the arguments into a frame, start the coroutine,
+    /// and hand back the promise it will settle.
+    pub fn build_spawners(&mut self) -> R<Vec<Body>> {
+        self.each_file(Self::spawners_of)
+    }
+
+    fn spawners_of(&mut self, body: &'a [Statement<'a>]) -> R<Vec<Body>> {
+        let mut out = Vec::new();
+        for t in crate::loader::top_level(body).iter() {
+            if let Some(f) = t.as_fn() {
+                let Some(id) = &f.id else { continue };
+                let Some(sig) = self.fn_sig(id.name.as_str()).cloned() else { continue };
+                if let Some(b) = self.spawner_for(&sig, None)? {
+                    out.push(b);
+                }
+                continue;
+            }
+            let Some((class, name)) = t.as_class() else { continue };
+            let Some(cname) = self.class_key(name).cloned() else { continue };
+            let Some(info) = self.a.classes.get(&cname).cloned() else { continue };
+            for el in &class.body.body {
+                let ClassElement::MethodDefinition(m) = el else { continue };
+                if m.kind != MethodDefinitionKind::Method || m.value.body.is_none() {
+                    continue;
+                }
+                let Some(mname) = crate::infer::prop_name(&m.key) else { continue };
+                let sig = if m.r#static {
+                    let key = format!("{cname}.static.{mname}");
+                    self.a.fns.get(&key).cloned()
+                } else {
+                    info.methods.get(&mname).cloned()
+                };
+                let Some(sig) = sig else { continue };
+                // An inherited method belongs to the class that declared it.
+                let owned = if m.r#static {
+                    sig.ll_name == format!("@ts.{cname}.static.{mname}")
+                } else {
+                    sig.ll_name == format!("@ts.{cname}.{mname}")
+                };
+                if !owned {
+                    continue;
+                }
+                let recv = (!m.r#static).then(|| cname.clone());
+                if let Some(b) = self.spawner_for(&sig, recv.as_deref())? {
+                    out.push(b);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The spawner half of one async function or method: pack the arguments
+    /// into a frame, start the task, and hand back the promise it will settle.
+    ///
+    /// A method's receiver is an argument like any other and takes slot zero,
+    /// which is what lets `build_coroutine` read `this` back out of the frame.
+    fn spawner_for(&mut self, sig: &FnSig, self_class: Option<&str>) -> R<Option<Body>> {
+        {
+            if !sig.is_async && !sig.is_generator {
+                return Ok(None);
+            }
+            let name = sig.ll_name.trim_start_matches('@').to_string();
+            let Some(&frame) = self.frame_of.get(&name) else { return Ok(None) };
+
+            // A generator hands back a suspended state machine; an async
+            // function hands back the promise its task will settle. An async
+            // generator is the first: what it hands back is stepped, and each
+            // step is a promise of its own.
+            let out_ty = match (sig.is_generator, sig.is_async) {
+                (true, false) => Ty::Gen(Box::new(sig.yields.clone())),
+                (true, true) => Ty::AsyncGen(Box::new(sig.yields.clone())),
+                (false, _) => Ty::Promise(Box::new(sig.ret.clone())),
+            };
+            self.body = Body::new(name.clone(), (out_ty.clone(), Repr::F64));
+            self.body.self_class = self_class.map(|c| c.to_string());
+            self.vars.clear();
+            let mut args = Vec::new();
+            if let Some(c) = self_class {
+                let l = self.body.new_local(Ty::Class(c.to_string()), Repr::F64, Some("this".into()));
+                self.body.params.push(l);
+                args.push(l);
+            }
+            for (i, t) in sig.params.iter().enumerate() {
+                let r = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+                let l = self.body.new_local(t.clone(), r, None);
+                self.body.params.push(l);
+                args.push(l);
+            }
+            let entry = self.fresh();
+            self.reachable.clear();
+            self.start_entry(entry);
+
+            let fr = self.into_temp(
+                RValue::Call {
+                    func: Callee::Runtime("ts_alloc"),
+                    args: vec![Operand::Const(Const::FrameSize(frame))],
+                },
+                Ty::Undef,
+                Repr::F64,
+            );
+            self.used_rt.insert("ts_alloc");
+            let Some(frl) = fr.local() else { return Ok(None) };
+            for (i, &a) in args.iter().enumerate() {
+                self.emit(StmtKind::Assign(
+                    Place::Field { base: frl, index: i as u32, owner: FieldOwner::Frame(frame) },
+                    RValue::Use(Operand::Copy(Place::Local(a))),
+                ));
+            }
+            // Whichever it is owns the frame, so it is handed the frame's
+            // release too: what a suspension spilled is released when the task
+            // ends or the generator is dropped, and nothing else knows the
+            // layout. `ts_gen_new` does not run the body; `ts_spawn` does,
+            // because JavaScript runs an async body up to its first `await`.
+            let helper = match (sig.is_generator, sig.is_async) {
+                (true, false) => "ts_gen_new",
+                (true, true) => "ts_agen_new",
+                (false, _) => "ts_spawn",
+            };
+            // What it settles or yields is its own until it is dropped, so it
+            // is handed the counting operations for that type here, where the
+            // type is still known.
+            let held = if sig.is_generator { sig.yields.clone() } else { sig.ret.clone() };
+            let call = self.rt_call(
+                helper,
+                vec![
+                    Operand::Const(Const::FnRef(format!("{name}.body"))),
+                    fr,
+                    Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame}"))),
+                    Operand::Const(Const::ElemOps(held)),
+                ],
+                out_ty.clone(),
+                Repr::F64,
+            );
+            let promise = self.into_temp(call, out_ty, Repr::F64);
+            self.used_rt.insert(helper);
+            self.terminate(Term::Return(Some(promise)));
+            Ok(Some(std::mem::replace(
+                &mut self.body,
+                Body::new(String::new(), (Ty::Void, Repr::Int)),
+            )))
+        }
+    }
+
+    /// Declare the cells captured parameters need, now that every parameter is
+    /// a local and none of them can move.
+    pub(in crate::build) fn create_param_cells(&mut self) {
+        for (l, sym, ty, repr) in std::mem::take(&mut self.param_boxes) {
+            let cell = self.body.new_local(ty, repr, None);
+            self.body.locals[cell as usize].boxed = true;
+            self.body.locals[cell as usize].cell = true;
+            self.param_cells.push((l, cell));
+            self.vars.insert(sym, cell);
+        }
+    }
+
+    pub(in crate::build) fn flush_param_cells(&mut self) {
+        for (from, cell) in std::mem::take(&mut self.param_cells) {
+            self.emit(StmtKind::Assign(
+                Place::Local(cell),
+                RValue::NewCell(Operand::Copy(Place::Local(from))),
+            ));
+        }
+    }
+
+    pub(in crate::build) fn swap_out(&mut self) -> SavedState<'a> {
+        SavedState {
+            reachable: std::mem::take(&mut self.reachable),
+            dead: self.dead,
+            body: std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))),
+            cur: self.cur,
+            vars: std::mem::take(&mut self.vars),
+            loops: std::mem::take(&mut self.loops),
+            labels: std::mem::take(&mut self.labels),
+            unwind: std::mem::take(&mut self.unwind),
+            cleanups: std::mem::take(&mut self.cleanups),
+            this_local: self.this_local.take(),
+        }
+    }
+
+    pub(in crate::build) fn swap_in(&mut self, s: SavedState<'a>) {
+        self.body = s.body;
+        self.cur = s.cur;
+        self.vars = s.vars;
+        self.loops = s.loops;
+        self.labels = s.labels;
+        self.unwind = s.unwind;
+        self.cleanups = s.cleanups;
+        self.this_local = s.this_local;
+        self.reachable = s.reachable;
+        self.dead = s.dead;
+    }
+}

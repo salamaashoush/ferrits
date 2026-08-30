@@ -1,0 +1,146 @@
+//! The `Object` statics.
+
+use super::super::*;
+
+impl<'a> Builder<'a> {
+    /// `Object.keys`, `Object.values` and `Object.entries` over a structural
+    /// object are settled at compile time: the layout is fixed, so the answer
+    /// is the fields in layout order. Over a Map they are the runtime's
+    /// snapshots.
+    pub(in crate::build) fn object_static(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        prop: &str,
+        ty: Ty,
+        repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) else {
+            return err(self.file, c.span, format!("`Object.{prop}` takes one argument"));
+        };
+        let (rv, at, ar) = self.expr(arg)?;
+        let o = self.materialise(rv, at.clone(), ar);
+        if let Ty::Map(k, v) = at.inner() {
+            let rv = match prop {
+                "keys" | "values" => {
+                    let e = match ty.inner() {
+                        Ty::Iter(e) | Ty::Array(e) => (**e).clone(),
+                        _ => Ty::Void,
+                    };
+                    self.runtime_array(&e, prop, c.span)?;
+                    let helper =
+                        if prop == "keys" { "ts_map_keys" } else { "ts_map_values" };
+                    self.rt_call(helper, vec![o], ty.clone(), repr)
+                }
+                "entries" => {
+                    let (k, v) = ((**k).clone(), (**v).clone());
+                    self.map_entries(o, &k, &v, c.span)?
+                }
+                other => {
+                    return err(self.file, 
+                        c.span,
+                        format!("`Object.{other}` is not supported yet in the MIR builder"),
+                    )
+                }
+            };
+            return Ok((rv, ty, repr));
+        }
+        let Ty::Shape(idx) = at.inner().clone() else {
+            return err(self.file, 
+                c.span,
+                format!("`Object.{prop}` over {at} is not supported yet in the MIR builder"),
+            );
+        };
+        let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
+            return err(self.file, c.span, "unknown object layout");
+        };
+        // `Object.keys` answers in JavaScript's enumeration order, not in the
+        // order the fields are laid out. One layout can only carry one such
+        // order, so a program that wrote this object's keys two ways has no
+        // single right answer here.
+        if shape.key_conflict {
+            return err(
+                self.file,
+                c.span,
+                format!(
+                    "`Object.{prop}` needs one property order, and this layout was written with more than one"
+                ),
+            );
+        }
+        let order: Vec<usize> = shape
+            .keys
+            .iter()
+            .filter_map(|k| shape.fields.iter().position(|f| &f.name == k))
+            .collect();
+        if prop == "keys" {
+            let mut items = Vec::new();
+            for &i in &order {
+                let s = self.intern(&shape.fields[i].name);
+                items.push(Operand::Const(Const::Str(s)));
+            }
+            return Ok((
+                RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
+                ty,
+                Repr::F64,
+            ));
+        }
+        let Some(base) = o.local() else {
+            return err(self.file, c.span, "this object is not supported yet in the MIR builder");
+        };
+        let Ty::Array(elem) = ty.inner().clone() else {
+            return err(self.file, c.span, format!("`Object.{prop}` should produce an array"));
+        };
+        let elem = (*elem).clone();
+        match prop {
+            "values" => {
+                let mut items = Vec::new();
+                for &i in &order {
+                    let f = &shape.fields[i].clone();
+                    let load = RValue::Load(Place::Field {
+                        base,
+                        index: i as u32,
+                        owner: FieldOwner::Shape(idx),
+                    });
+                    let (conv, _, _) =
+                        self.convert(load, f.ty.clone(), f.repr, &elem, Repr::F64);
+                    items.push(self.materialise(conv, elem.clone(), Repr::F64));
+                }
+                Ok((RValue::Array { elem, elem_repr: Repr::F64, items }, ty, Repr::F64))
+            }
+            "entries" => {
+                let Ty::Tuple(parts) = elem.inner().clone() else {
+                    return err(self.file, c.span, "`Object.entries` should produce pairs");
+                };
+                let Some(&tshape) = self.a.tuple_shape.get(&parts) else {
+                    return err(self.file, c.span, "this tuple type has no layout");
+                };
+                let vty = parts.get(1).cloned().unwrap_or(Ty::Num);
+                let mut items = Vec::new();
+                for &i in &order {
+                    let f = &shape.fields[i].clone();
+                    let name = self.intern(&f.name);
+                    let load = RValue::Load(Place::Field {
+                        base,
+                        index: i as u32,
+                        owner: FieldOwner::Shape(idx),
+                    });
+                    let (conv, _, _) = self.convert(load, f.ty.clone(), f.repr, &vty, Repr::F64);
+                    let v = self.materialise(conv, vty.clone(), Repr::F64);
+                    let pair = self.into_temp(
+                        RValue::Tuple {
+                            shape: tshape,
+                            items: vec![Operand::Const(Const::Str(name)), v],
+                        },
+                        elem.clone(),
+                        Repr::F64,
+                    );
+                    items.push(pair);
+                }
+                Ok((RValue::Array { elem, elem_repr: Repr::F64, items }, ty, Repr::F64))
+            }
+            other => err(self.file, 
+                c.span,
+                format!("`Object.{other}` is not supported yet in the MIR builder"),
+            ),
+        }
+    }
+}

@@ -1,0 +1,1147 @@
+//! Expressions: operators, conversions between representations, and the
+//! ownership rules that decide when a value is copied and when it is borrowed.
+
+use super::*;
+
+impl<'a> Builder<'a> {
+    /// Lower an expression, returning its rvalue and the type it produced.
+    pub(in crate::build) fn expr(&mut self, e: &'a Expression<'a>) -> R<(RValue, Ty, Repr)> {
+        self.span = e.span();
+        match e {
+            Expression::NumericLiteral(n) => {
+                let ty = Ty::Num;
+                let repr = self.node_repr(node_id_of(e));
+                let c = match repr {
+                    Repr::Int => Const::Int(n.value as i64),
+                    Repr::F64 => Const::F64(n.value.to_bits()),
+                };
+                Ok((RValue::Use(Operand::Const(c)), ty, repr))
+            }
+            Expression::BooleanLiteral(b) => {
+                Ok((RValue::Use(Operand::Const(Const::Bool(b.value))), Ty::Bool, Repr::Int))
+            }
+            Expression::StringLiteral(s) => {
+                let i = self.intern(s.value.as_str());
+                Ok((RValue::Use(Operand::Const(Const::Str(i))), Ty::Str, Repr::Int))
+            }
+            Expression::NullLiteral(_) => {
+                Ok((RValue::Use(Operand::Const(Const::Null)), Ty::Null, Repr::Int))
+            }
+            Expression::ParenthesizedExpression(p) => self.expr(&p.expression),
+            // `as`, `as const` and `satisfies` are all checks: what they lower
+            // to is what they were applied to.
+            Expression::TSAsExpression(t) => self.expr(&t.expression),
+            Expression::TSSatisfiesExpression(t) => self.expr(&t.expression),
+            // `x!` strips the nullish part, which for a payload that is not a
+            // pointer means reading the value back out of its box. Forwarding
+            // the inner expression unchanged left the box in hand and used it
+            // as the number.
+            Expression::TSNonNullExpression(t) => {
+                let node = e.node_id();
+                let want = self.node_ty(node);
+                let wr = self.node_repr(node);
+                let (rv, ty, repr) = self.expr(&t.expression)?;
+                Ok(self.convert(rv, ty, repr, &want, wr))
+            }
+            Expression::Identifier(id)
+                if matches!(id.name.as_str(), "NaN" | "Infinity")
+                    && self
+                        .sem()
+                        .scoping()
+                        .get_reference(id.reference_id())
+                        .symbol_id()
+                        .is_none() =>
+            {
+                let v = if id.name == "NaN" { f64::NAN } else { f64::INFINITY };
+                Ok((
+                    RValue::Use(Operand::Const(Const::F64(v.to_bits()))),
+                    Ty::Num,
+                    Repr::F64,
+                ))
+            }
+            Expression::Identifier(id)
+                if id.name == "undefined"
+                    && self
+                        .sem()
+                        .scoping()
+                        .get_reference(id.reference_id())
+                        .symbol_id()
+                        .is_none() =>
+            {
+                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64))
+            }
+            Expression::Identifier(id) => self.ident(id),
+            Expression::BinaryExpression(b) => self.binary(b),
+            Expression::LogicalExpression(l) => self.logical(l),
+            Expression::PrivateFieldExpression(p) => {
+                let (orv, ot, or_) = self.expr(&p.object)?;
+                let o = self.materialise(orv, ot.clone(), or_);
+                let name = format!("#{}", p.field.name);
+                self.member_on((o, ot, or_), &name, p.node_id(), p.span)
+            }
+            // A tagged template is a call whose first argument is a constant:
+            // the cooked strings are known here, so nothing builds them at run
+            // time.
+            Expression::TaggedTemplateExpression(t) => self.tagged(t),
+            // A comma expression evaluates each operand and is the last one.
+            // The rest land in temporaries nothing reads, which is where the
+            // release pass lets them go.
+            Expression::SequenceExpression(sq) => {
+                let Some((last, rest)) = sq.expressions.split_last() else {
+                    return err(self.file, sq.span, "an empty comma expression has no value");
+                };
+                for e in rest {
+                    let (rv, t, r) = self.expr(e)?;
+                    let _ = self.materialise(rv, t, r);
+                }
+                self.expr(last)
+            }
+            Expression::UnaryExpression(u) => self.unary(u),
+            Expression::AssignmentExpression(a) => self.assign(a),
+            Expression::ConditionalExpression(c) => self.conditional(c),
+            Expression::UpdateExpression(u) => self.update(u),
+            Expression::CallExpression(c) => self.call(c),
+            Expression::StaticMemberExpression(m) => self.static_member(m),
+            Expression::ComputedMemberExpression(m) => self.computed_member(m),
+            Expression::ArrayExpression(a) => self.array_lit(a),
+            Expression::TemplateLiteral(t) => self.template(t),
+            Expression::NewExpression(n) => self.new_expr(n),
+            Expression::ObjectExpression(o) => self.object_lit(o),
+            Expression::ChainExpression(c) => self.chain(c),
+            Expression::YieldExpression(y) => {
+                // A `yield` always suspends, so it is a terminator like an
+                // `await` and `coro.rs` splits the body here. What comes back
+                // in is `undefined`: `next()` takes no argument.
+                let ty = self.node_ty(y.node_id());
+                if y.delegate {
+                    let Some(inner) = &y.argument else {
+                        return err(self.file, y.span, "`yield*` needs something to delegate to");
+                    };
+                    self.yield_delegate(inner, y.span)?;
+                    return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, Repr::F64));
+                }
+                // A generator carries its value as raw bits and reads them
+                // back as a double, so an integer widens before it is packed.
+                // Without that, `yield i * 10` handed over its own bit
+                // pattern and 10 came out as 5e-323.
+                let value = match &y.argument {
+                    Some(e) => {
+                        let (rv, t, r) = self.expr(e)?;
+                        let o = self.owned(rv, t.clone(), r);
+                        self.coerce(o, t, r, Repr::F64)
+                    }
+                    None => Operand::Const(Const::Undef),
+                };
+                let next = self.fresh();
+                self.terminate(Term::Yield { value, ret: next });
+                self.start(next);
+                Ok((RValue::Use(Operand::Const(Const::Undef)), ty, Repr::F64))
+            }
+            Expression::AwaitExpression(aw) => {
+                // The body has a real stack, so awaiting is a call that parks
+                // it and resumes where it left off. The promise carries its
+                // value as raw bits.
+                let node = aw.node_id();
+                let ty = self.node_ty(node);
+                let repr = self.node_repr(node);
+                let (rv, pt, pr) = self.expr(&aw.argument)?;
+                let p = self.materialise(rv, pt.clone(), pr);
+                // `await` of something that is not a promise still suspends.
+                // JavaScript wraps it in a resolved one, so a body that awaits
+                // a plain value comes back on the next turn rather than
+                // running straight through, and `console.log` between the two
+                // lands where node puts it. Handing the value to `ts_await`
+                // unwrapped produced IR that did not verify.
+                let p = if matches!(pt.inner(), Ty::Promise(_)) {
+                    p
+                } else {
+                    let held = Ty::Promise(Box::new(pt.clone()));
+                    let rv =
+                        self.resolved_promise(p, pt.clone(), pr, held.clone(), Repr::F64);
+                    self.materialise(rv, held, Repr::F64)
+                };
+                // A terminator, because `coro.rs` splits the body here: the
+                // half after the `await` becomes a resume target. Awaiting a
+                // rejected promise throws, so it carries an unwind edge like
+                // any other call that can.
+                let dest = self.temp(Ty::Num, Repr::Int);
+                let next = self.fresh();
+                let unwind = self.unwind_target();
+                self.terminate(Term::Await {
+                    promise: p,
+                    dest: Some(Place::Local(dest)),
+                    ret: next,
+                    unwind,
+                });
+                self.start(next);
+                let bits = Operand::Copy(Place::Local(dest));
+                // `await Promise.reject(e)` has no value type: it throws.
+                // There is nothing to unpack and no slot to unpack it into.
+                if matches!(ty, Ty::Void | Ty::Never) {
+                    return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, repr));
+                }
+                let v = self.into_temp(RValue::FromBits(bits, ty.clone()), ty.clone(), Repr::F64);
+                Ok(self.convert(RValue::Use(v), ty.clone(), Repr::F64, &ty, repr))
+            }
+            Expression::ArrowFunctionExpression(f) => {
+                self.lambda(f.node_id(), &f.params, LamBody::Arrow(f), f.span)
+            }
+            Expression::FunctionExpression(f) => match &f.body {
+                Some(fb) => self.lambda(f.node_id(), &f.params, LamBody::Block(fb), f.span),
+                None => err(self.file, f.span, "a function expression needs a body"),
+            },
+            Expression::ThisExpression(t) => match self.this_local {
+                Some(l) => {
+                    let ty = self.body.ty_of(l).clone();
+                    let repr = self.body.repr_of(l);
+                    Ok((RValue::Use(Operand::Copy(Place::Local(l))), ty, repr))
+                }
+                None => err(self.file, t.span, "`this` outside a method"),
+            },
+            other => err(self.file, 
+                other.span(),
+                format!("{} is not supported yet in the MIR builder", expr_kind(other)),
+            ),
+        }
+    }
+
+    /// Lower an expression and convert it to the wanted type and machine
+    /// representation.
+    pub(in crate::build) fn expr_as(&mut self, e: &'a Expression<'a>, want: &Ty, wr: Repr) -> R<(RValue, Ty, Repr)> {
+        let (rv, ty, repr) = self.expr(e)?;
+        Ok(self.convert(rv, ty, repr, want, wr))
+    }
+
+    /// The one place a value changes type. Widening into an option boxes when
+    /// the payload is not already a pointer, narrowing out of one reads the box
+    /// back, and anything else is a representation change.
+    pub(in crate::build) fn convert(
+        &mut self,
+        rv: RValue,
+        ty: Ty,
+        repr: Repr,
+        want: &Ty,
+        wr: Repr,
+    ) -> (RValue, Ty, Repr) {
+        if matches!(want, Ty::Void | Ty::Never) || (ty == *want && repr == wr) {
+            return (rv, ty, repr);
+        }
+        // A literal null or undefined flowing into a slot that cannot hold one
+        // only happens on a branch the condition already excluded, but the
+        // value still has to be well typed.
+        match ty {
+            Ty::Null if !want.is_opt() && !want.is_ptr() => {
+                return (RValue::Use(zero_of(want, wr)), want.clone(), wr)
+            }
+            Ty::Undef if !want.is_opt() && !want.is_ptr() => {
+                return (RValue::Use(zero_of(want, wr)), want.clone(), wr)
+            }
+            Ty::Null | Ty::Undef => return (rv, want.clone(), wr),
+            _ => {}
+        }
+        match (want, &ty) {
+            // Fields are laid out base first, so a `Derived*` is a valid
+            // `Base*` and, once a test has proved which it is, back again.
+            (Ty::Class(_), Ty::Class(_)) => (rv, want.clone(), wr),
+            // A union and one of its members are the same pointer. Narrowing
+            // has decided which layout it is and widening back forgets it
+            // again; neither moves anything. Falling through instead kept the
+            // original type, so a narrowed read went on looking like a union.
+            (Ty::Shape(_), Ty::Union(_)) | (Ty::Union(_), Ty::Shape(_)) => {
+                (rv, want.clone(), wr)
+            }
+            (Ty::Opt(inner, _), got) if !got.is_opt() => {
+                if inner.is_ptr() {
+                    (rv, want.clone(), wr)
+                } else {
+                    let o = self.materialise(rv, ty.clone(), repr);
+                    let o = self.coerce(o, ty, repr, Repr::F64);
+                    (RValue::Box(o), want.clone(), wr)
+                }
+            }
+            (w, Ty::Opt(inner, _)) if !w.is_opt() => {
+                if inner.is_ptr() {
+                    (rv, w.clone(), wr)
+                } else {
+                    let o = self.materialise(rv, ty.clone(), repr);
+                    let unboxed = self.into_temp(RValue::Unbox(o), Ty::Num, Repr::F64);
+                    let out = self.coerce(unboxed, Ty::Num, Repr::F64, wr);
+                    (RValue::Use(out), w.clone(), wr)
+                }
+            }
+            _ => {
+                if ty.is_num() && want.is_num() && repr != wr {
+                    let o = self.materialise(rv, ty, repr);
+                    let op = if wr == Repr::F64 { CastOp::IntToF64 } else { CastOp::F64ToInt };
+                    (RValue::Cast { op, val: o }, want.clone(), wr)
+                } else {
+                    (rv, ty, repr)
+                }
+            }
+        }
+    }
+
+    /// How an element of `T[]` is held. Only `number` has a choice, and it is
+    /// a whole-program one: see `Analysis::num_elem`.
+    pub(in crate::build) fn elem_r(&self, elem: &Ty) -> Repr {
+        self.a.elem_repr(elem)
+    }
+
+    /// `convert` for a value on its way into an array's payload.
+    ///
+    /// The element representation is what `infer.rs` demotes on the first
+    /// store it cannot prove integral, so a double arriving at an `i64`
+    /// element means that fixpoint missed this site. Truncating it here would
+    /// answer `a[0] = 0.5; a[0]` with `0`, so it names the expression instead.
+    fn elem_convert(
+        &mut self,
+        rv: RValue,
+        ty: Ty,
+        repr: Repr,
+        elem: &Ty,
+        elem_repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        if elem_repr == Repr::Int && ty.is_num() && repr == Repr::F64 {
+            return err(
+                self.file,
+                span,
+                "this value is a double, but the array holds its numbers as \
+                 integers: the element representation fixpoint missed this write",
+            );
+        }
+        Ok(self.convert(rv, ty, repr, elem, elem_repr))
+    }
+
+
+    pub(in crate::build) fn runtime_array(&self, elem: &Ty, what: &str, span: Span) -> R<()> {
+        if elem.is_num() && self.a.elem_repr(elem) == Repr::Int {
+            return err(
+                self.file,
+                span,
+                format!(
+                    "`{what}` hands back an array of doubles, but the program \
+                     holds array numbers as integers: the element representation \
+                     fixpoint missed this snapshot"
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// `expr_as` for a value on its way into an array's payload.
+    pub(in crate::build) fn elem_as(
+        &mut self,
+        e: &'a Expression<'a>,
+        elem: &Ty,
+        elem_repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (rv, ty, repr) = self.expr(e)?;
+        self.elem_convert(rv, ty, repr, elem, elem_repr, e.span())
+    }
+
+    /// Force an rvalue into an operand, introducing a temporary when it is not
+    /// already one.
+    /// A promise already resolved with `value`.
+    ///
+    /// A pointer goes over as a pointer rather than as bits, and that is the
+    /// whole of it. `RValue::ToBits` makes the conversion the value's last
+    /// read, so the release pass puts the release *there*, before the promise
+    /// it was on its way to has taken its own reference: `await
+    /// Promise.resolve("a" + b)` freed the string and then resolved with it,
+    /// and only a heap one showed it, because a literal's count is zero and a
+    /// release of one does nothing. Passing the pointer means the value dies at
+    /// the call, which is a place the pass knows to release after.
+    ///
+    /// A number or a boolean is not counted and has no such problem, and has to
+    /// go over as bits because that is the only way a double fits.
+    pub(in crate::build) fn resolved_promise(
+        &mut self,
+        o: Operand,
+        vt: Ty,
+        vr: Repr,
+        ty: Ty,
+        repr: Repr,
+    ) -> RValue {
+        let ops = Operand::Const(Const::ElemOps(vt.clone()));
+        if vt.ll() == "ptr" {
+            self.used_rt.insert("ts_promise_resolved_obj");
+            return self.rt_call("ts_promise_resolved_obj", vec![o, ops], ty, repr);
+        }
+        let o = self.coerce(o, vt, vr, Repr::F64);
+        let bits = self.into_temp(RValue::ToBits(o), Ty::Num, Repr::Int);
+        self.used_rt.insert("ts_promise_resolved");
+        self.rt_call("ts_promise_resolved", vec![bits, ops], ty, repr)
+    }
+
+    /// Awaiting a promise, wherever the `await` came from.
+    ///
+    /// A terminator, because `coro.rs` splits the body here: the half after it
+    /// becomes a resume target. Awaiting a rejected promise throws, so it
+    /// carries an unwind edge like any other call that can. The promise
+    /// carries its value as raw bits.
+    pub(in crate::build) fn await_value(&mut self, p: Operand, ty: Ty, repr: Repr) -> R<(RValue, Ty, Repr)> {
+        let dest = self.temp(Ty::Num, Repr::Int);
+        let next = self.fresh();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Await {
+            promise: p,
+            dest: Some(Place::Local(dest)),
+            ret: next,
+            unwind,
+        });
+        self.start(next);
+        let bits = Operand::Copy(Place::Local(dest));
+        self.used_rt.insert("ts_await");
+        // `await Promise.reject(e)` has no value type: it throws. There is
+        // nothing to unpack and no slot to unpack it into.
+        if matches!(ty, Ty::Void | Ty::Never) {
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, repr));
+        }
+        let v = self.into_temp(RValue::FromBits(bits, ty.clone()), ty.clone(), Repr::F64);
+        Ok(self.convert(RValue::Use(v), ty.clone(), Repr::F64, &ty, repr))
+    }
+
+    pub(in crate::build) fn materialise(&mut self, rv: RValue, ty: Ty, repr: Repr) -> Operand {
+        match rv {
+            RValue::Use(o) => o,
+            other => self.into_temp(other, ty, repr),
+        }
+    }
+
+    /// A place read taken now rather than where it is used.
+    ///
+    /// JavaScript evaluates a list left to right, so `f(i++, i)` passes 5 and
+    /// 6. A bare local reads through its place, and the place is read where the
+    /// call is rather than where the source wrote it, so both arguments saw the
+    /// same value: `f(i++, i, ++i)` answered "5,7,7" against node's "5,6,7".
+    ///
+    /// Only a list with something impure still to come pays for the temporary.
+    /// Everywhere else nothing can move the read, which is every argument list
+    /// in the benchmarks.
+    pub(in crate::build) fn snapshot(&mut self, o: Operand, ty: &Ty, repr: Repr, rest_impure: bool) -> Operand {
+        if !rest_impure || o.place().is_none() {
+            return o;
+        }
+        self.into_temp(RValue::Use(o), ty.clone(), repr)
+    }
+
+    /// Whether anything left in a list can write to a place an earlier element
+    /// read.
+    pub(in crate::build) fn rest_impure(&self, rest: impl Iterator<Item = Option<&'a Expression<'a>>>) -> bool {
+        for e in rest {
+            match e {
+                Some(e) if self.pure_expr(e) => {}
+                _ => return true,
+            }
+        }
+        false
+    }
+
+    /// An operand for a position that takes ownership of what it is given: a
+    /// `return`, or a `throw`.
+    ///
+    /// A read through a cell borrows, because the cell goes on holding what it
+    /// holds. Handing that straight to a caller gives away a reference nobody
+    /// gave up, and the caller releases it: the next read of the captured
+    /// variable is then a read of freed memory. Every other kind of place read
+    /// already arrives through a temporary, where the ordinary rules take a
+    /// reference for it; this makes the cell read do the same.
+    pub(in crate::build) fn owned(&mut self, rv: RValue, ty: Ty, repr: Repr) -> Operand {
+        if let RValue::Use(o) = &rv {
+            if matches!(o.place(), Some(Place::Cell(_))) {
+                return self.into_temp(RValue::Load(o.place().expect("just matched").clone()), ty, repr);
+            }
+        }
+        self.materialise(rv, ty, repr)
+    }
+
+    fn ident(&mut self, id: &'a IdentifierReference<'a>) -> R<(RValue, Ty, Repr)> {
+        let Some(sym) = self.sym_of_ref(id) else {
+            return err(self.file, 
+                id.span,
+                format!("`{}` is not supported yet in the MIR builder", id.name),
+            );
+        };
+        if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
+            return Ok((RValue::Load(Place::Global(name)), ty, repr));
+        }
+        let Some(&l) = self.vars.get(&sym) else {
+            // A named function used as a value. A closure's ABI takes an
+            // environment pointer and passes every number as a double, which a
+            // function with integer parameters does not, so it is reached
+            // through a thunk rather than directly.
+            if let Some(sig) = self.fn_sig(id.name.as_str()).cloned() {
+                let name = self.fn_key(id.name.as_str()).cloned().unwrap_or_default();
+                return Ok(self.fn_as_value(&name, &sig));
+            }
+            return err(self.file, 
+                id.span,
+                format!("`{}` is not supported yet in the MIR builder", id.name),
+            );
+        };
+        let ty = self.body.ty_of(l).clone();
+        let repr = self.body.repr_of(l);
+        let place =
+            if self.body.locals[l as usize].boxed { Place::Cell(l) } else { Place::Local(l) };
+        let rv = RValue::Use(Operand::Copy(place));
+
+        // A control flow narrowing gives this use a tighter type than the
+        // declaration has. Reading `number | undefined` as `number` after the
+        // undefined case is excluded has to read the box, so the narrowed type
+        // is what the read produces.
+        let node = id.node_id();
+        match self.a.ty.get(&node).cloned() {
+            Some(narrowed) if narrowed != ty => {
+                let wr = self.a.repr.get(&node).copied().unwrap_or(repr);
+                Ok(self.convert(rv, ty, repr, &narrowed, wr))
+            }
+            _ => Ok((rv, ty, repr)),
+        }
+    }
+
+    fn binary(&mut self, b: &'a BinaryExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let node = node_id_of_binary(b);
+        let ty = self.node_ty(node);
+        let repr = self.node_repr(node);
+
+        // `+` on strings concatenates and allocates; it is not the same
+        // operation as numeric addition and the release pass has to see that.
+        // Either side may be a number or a boolean, which has to become a
+        // string before the concatenation, by what it is rather than by what
+        // the result type says. A chain of them is one concatenation rather
+        // than one per operator, which is what `concat_parts` gathers.
+        if b.operator == BinaryOperator::Addition && ty == Ty::Str {
+            let mut leaves = Vec::new();
+            self.concat_leaves(&b.left, &mut leaves);
+            self.concat_leaves(&b.right, &mut leaves);
+            let parts = self.concat_operands(&leaves)?;
+            return Ok(self.join_parts(parts));
+        }
+
+        // `x instanceof C`. The hierarchy answers most of these outright: a
+        // value already typed as a `C` is one, and a value of an unrelated
+        // class can never become one.
+        if b.operator == BinaryOperator::Instanceof {
+            let Some(target) = self.class_value(&b.right) else {
+                return err(self.file, b.span, "`instanceof` needs a class name on the right");
+            };
+            let (lrv, lt, lr) = self.expr(&b.left)?;
+            let v = self.materialise(lrv, lt.clone(), lr);
+            let Ty::Class(base) = lt.inner().clone() else {
+                return Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int));
+            };
+            let settled = if crate::infer::Infer::derives_from(self.a, &base, &target) {
+                Some(true)
+            } else if !crate::infer::Infer::derives_from(self.a, &target, &base) {
+                Some(false)
+            } else {
+                None
+            };
+            // Null is not an instance of anything, so a type that admits it
+            // keeps a test even where the hierarchy settled the rest.
+            let nullish = self.is_nullish(v.clone(), &lt);
+            if let Some(answer) = settled {
+                if !answer || !lt.is_opt() {
+                    return Ok((
+                        RValue::Use(Operand::Const(Const::Bool(answer))),
+                        Ty::Bool,
+                        Repr::Int,
+                    ));
+                }
+                return Ok((RValue::Unary(UnOp::Not, nullish), Ty::Bool, Repr::Int));
+            }
+            let test = RValue::IsInstance { value: v, base, class: target };
+            if !lt.is_opt() {
+                return Ok((test, Ty::Bool, Repr::Int));
+            }
+            // A null pointer has no vtable to read, so the test only runs on
+            // the branch where there is an object.
+            let out = self.temp(Ty::Bool, Repr::Int);
+            let empty = self.fresh();
+            let probe = self.fresh();
+            let join = self.fresh();
+            self.terminate(Term::If { cond: nullish, then: empty, else_: probe });
+            self.start(empty);
+            self.emit(StmtKind::Assign(
+                Place::Local(out),
+                RValue::Use(Operand::Const(Const::Bool(false))),
+            ));
+            self.terminate(Term::Goto(join));
+            self.start(probe);
+            self.emit(StmtKind::Assign(Place::Local(out), test));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok((
+                RValue::Use(Operand::Copy(Place::Local(out))),
+                Ty::Bool,
+                Repr::Int,
+            ));
+        }
+
+        // `k in m` is a slot lookup on a map and a constant on a layout, where
+        // the property either has an offset or does not exist at all.
+        if b.operator == BinaryOperator::In {
+            let (orv, ot, or_) = self.expr(&b.right)?;
+            let _ = self.materialise(orv, ot.clone(), or_);
+            let name = match &b.left {
+                Expression::StringLiteral(s) => s.value.as_str().to_string(),
+                _ => return err(self.file, b.span, "`in` over an object needs a literal property name"),
+            };
+            let present = match ot.inner() {
+                Ty::Shape(i) => self
+                    .a
+                    .shapes
+                    .get(*i as usize)
+                    .is_some_and(|sh| sh.field(&name).is_some()),
+                Ty::Class(c) => {
+                    self.a.classes.get(c).is_some_and(|ci| ci.field(&name).is_some())
+                }
+                _ => return err(self.file, b.span, format!("`in` is not defined for `{ot}`")),
+            };
+            return Ok((
+                RValue::Use(Operand::Const(Const::Bool(present))),
+                Ty::Bool,
+                Repr::Int,
+            ));
+        }
+
+        // `x == null` is a nullish test, not an identity test: it is true for
+        // undefined as well. `===` stays strict and keeps the two apart.
+        let loose = matches!(
+            b.operator,
+            BinaryOperator::Equality | BinaryOperator::Inequality
+        );
+        if loose {
+            let against_nullish = |e: &Expression<'_>| {
+                matches!(e, Expression::NullLiteral(_))
+                    || matches!(e, Expression::Identifier(id) if id.name == "undefined")
+            };
+            let other = if against_nullish(&b.right) {
+                Some(&b.left)
+            } else if against_nullish(&b.left) {
+                Some(&b.right)
+            } else {
+                None
+            };
+            if let Some(e) = other {
+                let (rv, t, r) = self.expr(e)?;
+                let o = self.materialise(rv, t.clone(), r);
+                let test = self.is_nullish(o, &t);
+                return Ok(match b.operator {
+                    BinaryOperator::Equality => (RValue::Use(test), Ty::Bool, Repr::Int),
+                    _ => (RValue::Unary(UnOp::Not, test), Ty::Bool, Repr::Int),
+                });
+            }
+        }
+
+        let op = match b.operator {
+            BinaryOperator::Addition => BinOp::Add,
+            BinaryOperator::Subtraction => BinOp::Sub,
+            BinaryOperator::Multiplication => BinOp::Mul,
+            BinaryOperator::Division => BinOp::Div,
+            BinaryOperator::Remainder => BinOp::Rem,
+            BinaryOperator::Exponential => {
+                let (lrv, lt, lr) = self.expr(&b.left)?;
+                let l = self.materialise(lrv, lt, lr);
+                let (rrv, rt, rr) = self.expr(&b.right)?;
+                let r = self.materialise(rrv, rt, rr);
+                return Ok((
+                    RValue::Call {
+                        func: Callee::Intrinsic("llvm.pow.f64".into(), "double"),
+                        args: vec![l, r],
+                    },
+                    ty,
+                    Repr::F64,
+                ));
+            }
+            BinaryOperator::LessThan => BinOp::Lt,
+            BinaryOperator::LessEqualThan => BinOp::Le,
+            BinaryOperator::GreaterThan => BinOp::Gt,
+            BinaryOperator::GreaterEqualThan => BinOp::Ge,
+            BinaryOperator::StrictEquality | BinaryOperator::Equality => BinOp::Eq,
+            BinaryOperator::StrictInequality | BinaryOperator::Inequality => BinOp::Ne,
+            BinaryOperator::BitwiseAnd => BinOp::BitAnd,
+            BinaryOperator::BitwiseOR => BinOp::BitOr,
+            BinaryOperator::BitwiseXOR => BinOp::BitXor,
+            BinaryOperator::ShiftLeft => BinOp::Shl,
+            BinaryOperator::ShiftRight => BinOp::Shr,
+            BinaryOperator::ShiftRightZeroFill => BinOp::UShr,
+            other => {
+                return err(self.file, b.span, format!("`{}` is not supported yet in the MIR builder", other.as_str()));
+            }
+        };
+
+        // Comparisons take their operand representation from the operands, not
+        // from the boolean they produce.
+        let want_repr = if matches!(
+            op,
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne
+        ) {
+            self.node_repr(node_id_of(&b.left)).join(self.node_repr(node_id_of(&b.right)))
+        } else {
+            repr
+        };
+
+        let (lrv, lt, lr) = self.expr(&b.left)?;
+        let l = self.materialise(lrv, lt.clone(), lr);
+        let (rrv, rt, rr) = self.expr(&b.right)?;
+        let r = self.materialise(rrv, rt.clone(), rr);
+
+        // Strings order by content. Comparing the pointers would order them by
+        // where they happen to sit in memory.
+        if lt.inner() == &Ty::Str && rt.inner() == &Ty::Str {
+            if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                let c = self.rt_call("ts_str_cmp", vec![l, r], Ty::Num, Repr::Int);
+                let c = self.materialise(c, Ty::Num, Repr::Int);
+                return Ok((
+                    RValue::Binary(op, c, Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                ));
+            }
+            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                let e = self.rt_call("ts_str_eq", vec![l, r], Ty::Bool, Repr::Int);
+                return Ok(match op {
+                    BinOp::Eq => (e, Ty::Bool, Repr::Int),
+                    _ => {
+                        let v = self.materialise(e, Ty::Bool, Repr::Int);
+                        (RValue::Unary(UnOp::Not, v), Ty::Bool, Repr::Int)
+                    }
+                });
+            }
+        }
+
+        if is_bitwise(op) {
+            return Ok(self.bitwise(op, (l, lt, lr), (r, rt, rr), ty, repr));
+        }
+
+        let l = self.coerce(l, lt, lr, want_repr);
+        let r = self.coerce(r, rt, rr, want_repr);
+        Ok((RValue::Binary(op, l, r), ty, repr))
+    }
+
+    /// The bitwise operators, which work on 32-bit integers whatever the
+    /// operands were. `>>>` produces an unsigned one, which is why `-1 >>> 0`
+    /// is 4294967295 rather than -1.
+    ///
+    /// `a &= b` needs every bit of this and had none of it: it was emitted as
+    /// a plain `BinOp` and `c >>>= 2` on -16 answered 4611686018427387900
+    /// where the same expression written out answered 1073741820.
+    pub(in crate::build) fn bitwise(
+        &mut self,
+        op: BinOp,
+        left: (Operand, Ty, Repr),
+        right: (Operand, Ty, Repr),
+        ty: Ty,
+        repr: Repr,
+    ) -> (RValue, Ty, Repr) {
+        let (l, lt, lr) = left;
+        let (r, rt, rr) = right;
+        let li = self.coerce(l, lt, lr, Repr::Int);
+        let ri = self.coerce(r, rt, rr, Repr::Int);
+        let wrap = if op == BinOp::UShr { UnOp::ToUint32 } else { UnOp::Trunc32 };
+        let a = self.into_temp(RValue::Unary(wrap, li), Ty::Num, Repr::Int);
+        // Only the low five bits of a shift count are used.
+        let b_op = if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::UShr) {
+            self.into_temp(
+                RValue::Binary(BinOp::BitAnd, ri, Operand::Const(Const::Int(31))),
+                Ty::Num,
+                Repr::Int,
+            )
+        } else {
+            self.into_temp(RValue::Unary(UnOp::Trunc32, ri), Ty::Num, Repr::Int)
+        };
+        let raw = self.into_temp(RValue::Binary(op, a, b_op), Ty::Num, Repr::Int);
+        let out = if op == BinOp::UShr {
+            RValue::Unary(UnOp::ToUint32, raw)
+        } else {
+            RValue::Unary(UnOp::Trunc32, raw)
+        };
+        self.convert(out, Ty::Num, Repr::Int, &ty, repr)
+    }
+
+    /// An index is an integer regardless of how the expression that produced
+    /// it was represented, but converting one that is already an integer would
+    /// emit an fptosi over an i64.
+    pub(in crate::build) fn to_int(&mut self, o: Operand) -> Operand {
+        if self.operand_repr(&o) == Repr::Int {
+            return o;
+        }
+        self.into_temp(RValue::Cast { op: CastOp::F64ToInt, val: o }, Ty::Num, Repr::Int)
+    }
+
+    /// How an operand is actually held. A constant carries its own answer; a
+    /// place takes it from the local it names.
+    pub(in crate::build) fn operand_repr(&self, o: &Operand) -> Repr {
+        match o {
+            Operand::Const(Const::Int(_)) | Operand::Const(Const::Bool(_)) => Repr::Int,
+            Operand::Const(_) => Repr::F64,
+            _ => match o.place() {
+                Some(Place::Local(l)) | Some(Place::Cell(l)) => self.body.repr_of(*l),
+                Some(Place::Index { base, .. }) => {
+                    match self.body.locals[*base as usize].ty.inner() {
+                        Ty::Array(e) => self.a.elem_repr(e),
+                        _ => Repr::F64,
+                    }
+                }
+                Some(Place::Field { owner: FieldOwner::Class(c), index, .. }) => self
+                    .a
+                    .classes
+                    .get(c)
+                    .and_then(|i| i.fields.get(*index as usize))
+                    .map(|f| f.repr)
+                    .unwrap_or(Repr::F64),
+                _ => Repr::F64,
+            },
+        }
+    }
+
+    pub(in crate::build) fn coerce(&mut self, o: Operand, ty: Ty, from: Repr, to: Repr) -> Operand {
+        if !ty.is_num() || from == to {
+            return o;
+        }
+        let op = if to == Repr::F64 { CastOp::IntToF64 } else { CastOp::F64ToInt };
+        self.into_temp(RValue::Cast { op, val: o }, Ty::Num, to)
+    }
+
+    fn unary(&mut self, u: &'a UnaryExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let node = node_id_of_unary(u);
+        let ty = self.node_ty(node);
+        let repr = self.node_repr(node);
+        let op = match u.operator {
+            UnaryOperator::UnaryNegation => UnOp::Neg,
+            UnaryOperator::LogicalNot => UnOp::Not,
+            UnaryOperator::BitwiseNot => UnOp::BitNot,
+            UnaryOperator::UnaryPlus => return self.expr(&u.argument),
+            UnaryOperator::Typeof => {
+                let (rv, t, r) = self.expr(&u.argument)?;
+                return self.type_of(rv, t, r);
+            }
+            // `void e` evaluates `e` for its effects and is `undefined`. The
+            // value lands in a temporary nothing reads, which is what tells the
+            // release pass to let it go here.
+            UnaryOperator::Void => {
+                let (rv, t, r) = self.expr(&u.argument)?;
+                let _ = self.materialise(rv, t, r);
+                return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64));
+            }
+            // The checker has already established that the property admits
+            // `undefined`, so this is the store that says so. `delete` answers
+            // true for a property it removed, and every one that reaches here
+            // is one.
+            UnaryOperator::Delete => {
+                let Expression::StaticMemberExpression(m) = &u.argument else {
+                    return err(self.file, u.span, "`delete` is only defined on a declared property here");
+                };
+                let (place, fty, frepr) = self.member_place(m)?;
+                let undef = self.convert(
+                    RValue::Use(Operand::Const(Const::Undef)),
+                    Ty::Undef,
+                    Repr::F64,
+                    &fty,
+                    frepr,
+                );
+                self.emit(StmtKind::Assign(place, undef.0));
+                return Ok(self.convert(
+                    RValue::Use(Operand::Const(Const::Bool(true))),
+                    Ty::Bool,
+                    Repr::Int,
+                    &ty,
+                    repr,
+                ));
+            }
+        };
+        let (rv, t, r) = self.expr(&u.argument)?;
+        let v = self.materialise(rv, t.clone(), r);
+        if matches!(op, UnOp::BitNot) {
+            // Like the binary bitwise operators, complement is 32-bit.
+            let i = self.coerce(v, t, r, Repr::Int);
+            let w = self.into_temp(RValue::Unary(UnOp::Trunc32, i), Ty::Num, Repr::Int);
+            let n = self.into_temp(RValue::Unary(UnOp::BitNot, w), Ty::Num, Repr::Int);
+            return Ok(self.convert(
+                RValue::Unary(UnOp::Trunc32, n),
+                Ty::Num,
+                Repr::Int,
+                &ty,
+                repr,
+            ));
+        }
+        // `!x` is the negation of what `x` is worth as a condition, not of
+        // its bits: a number, a string and a reference are each falsy in their
+        // own way. Complementing the operand directly emitted an `xor i1` over
+        // a double, which the verifier rejects.
+        if matches!(op, UnOp::Not) {
+            let b = self.truthy(v, &t);
+            return Ok(self.convert(RValue::Unary(UnOp::Not, b), Ty::Bool, Repr::Int, &ty, repr));
+        }
+        // Negation keeps the operand's representation, so the operand has to be
+        // brought to the one the result is held in first.
+        let v = if matches!(op, UnOp::Neg) { self.coerce(v, t, r, repr) } else { v };
+        Ok((RValue::Unary(op, v), ty, repr))
+    }
+
+    /// What `typeof` answers.
+    ///
+    /// The static type decides it, so the usual case is a constant and the
+    /// operand is evaluated only for its effects. A nullish type is the one
+    /// case with two answers: `undefined` is its own word, and `null` reports
+    /// `object` as it does in JavaScript.
+    fn type_of(&mut self, rv: RValue, t: Ty, r: Repr) -> R<(RValue, Ty, Repr)> {
+        let base = type_of_name(t.inner());
+        let n = t.nullish();
+        let test_undef = n.is_some_and(|n| n.undef) && base != "undefined";
+        let test_null = n.is_some_and(|n| n.null) && base != "object";
+
+        let v = self.materialise(rv, t.clone(), r);
+        if !test_undef && !test_null {
+            let i = self.intern(base);
+            return Ok((RValue::Use(Operand::Const(Const::Str(i))), Ty::Str, Repr::F64));
+        }
+        let out = self.temp(Ty::Str, Repr::F64);
+        let join = self.fresh();
+        for (probe, answer) in [(Const::Undef, "undefined"), (Const::Null, "object")] {
+            let wanted = match probe {
+                Const::Undef => test_undef,
+                _ => test_null,
+            };
+            if !wanted {
+                continue;
+            }
+            let cond = self.into_temp(
+                RValue::Binary(BinOp::Eq, v.clone(), Operand::Const(probe)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let yes = self.fresh();
+            let no = self.fresh();
+            self.terminate(Term::If { cond, then: yes, else_: no });
+            self.start(yes);
+            let i = self.intern(answer);
+            self.emit(StmtKind::Assign(
+                Place::Local(out),
+                RValue::Use(Operand::Const(Const::Str(i))),
+            ));
+            self.terminate(Term::Goto(join));
+            self.start(no);
+        }
+        let i = self.intern(base);
+        self.emit(StmtKind::Assign(
+            Place::Local(out),
+            RValue::Use(Operand::Const(Const::Str(i))),
+        ));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Str, Repr::F64))
+    }
+
+    /// `&&`, `||` and `??` short-circuit, so each side lands in its own block
+    /// and the result is a local both sides write.
+    ///
+    /// `??` is not `||`. It tests only for null and undefined, so `0 ?? 7` is
+    /// 0 and `"" ?? "x"` is the empty string. That also means the left operand
+    /// has to be evaluated at its own type rather than at the result type: the
+    /// whole point of the test is that the left is the wider one.
+    fn logical(&mut self, l: &'a LogicalExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let node = node_id_of_logical(l);
+        let ty = self.node_ty(node);
+        let repr = self.node_repr(node);
+        let out = self.temp(ty.clone(), repr);
+
+        let rhs = self.fresh();
+        let take_left = self.fresh();
+        let join = self.fresh();
+
+        if l.operator == LogicalOperator::Coalesce {
+            let (lrv, lt, lr) = self.expr(&l.left)?;
+            let lv = self.materialise(lrv, lt.clone(), lr);
+            let cond = self.is_nullish(lv.clone(), &lt);
+            self.terminate(Term::If { cond, then: rhs, else_: take_left });
+
+            self.start(take_left);
+            // The left is the wider type, so keeping it means narrowing out of
+            // the option, which for a number reads the box. A representation
+            // change alone would store the pointer.
+            let (kept, _, _) = self.convert(RValue::Use(lv), lt, lr, &ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), kept));
+            self.terminate(Term::Goto(join));
+        } else {
+            let (lrv, lt, lr) = self.expr_as(&l.left, &ty, repr)?;
+            let lv = self.materialise(lrv, lt.clone(), lr);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(lv.clone())));
+            let cond = self.truthy(lv, &lt);
+            match l.operator {
+                LogicalOperator::And => {
+                    self.terminate(Term::If { cond, then: rhs, else_: join })
+                }
+                _ => self.terminate(Term::If { cond, then: join, else_: rhs }),
+            }
+        }
+
+        self.start(rhs);
+        let (rrv, _, _) = self.expr_as(&l.right, &ty, repr)?;
+        self.emit(StmtKind::Assign(Place::Local(out), rrv));
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+    }
+
+    /// True when a value is null or undefined. `undefined` is the null pointer
+    /// and `null` is a distinct singleton address, so a type that can be either
+    /// has to be tested against both.
+    pub(in crate::build) fn is_nullish(&mut self, o: Operand, ty: &Ty) -> Operand {
+        let Some(n) = ty.nullish() else {
+            // Nothing about this type can be nullish, so the test is constant.
+            return Operand::Const(Const::Bool(false));
+        };
+        let undef = if n.undef {
+            Some(self.into_temp(
+                RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            ))
+        } else {
+            None
+        };
+        let null = if n.null {
+            Some(self.into_temp(
+                RValue::Binary(BinOp::Eq, o, Operand::Const(Const::Null)),
+                Ty::Bool,
+                Repr::Int,
+            ))
+        } else {
+            None
+        };
+        match (undef, null) {
+            (Some(u), Some(nl)) => {
+                self.into_temp(RValue::Binary(BinOp::BitOr, u, nl), Ty::Bool, Repr::Int)
+            }
+            (Some(u), None) => u,
+            (None, Some(nl)) => nl,
+            (None, None) => Operand::Const(Const::Bool(false)),
+        }
+    }
+
+    pub(in crate::build) fn truthy(&mut self, o: Operand, ty: &Ty) -> Operand {
+        if *ty == Ty::Bool {
+            return o;
+        }
+        // An empty string is falsy even though its pointer is not null, so the
+        // test is on the length rather than on the reference.
+        if ty.inner() == &Ty::Str && !ty.is_opt() {
+            let len = self.rt_call("ts_str_u16_len", vec![o], Ty::Num, Repr::Int);
+            let len = self.materialise(len, Ty::Num, Repr::Int);
+            return self.into_temp(
+                RValue::Binary(BinOp::Ne, len, Operand::Const(Const::Int(0))),
+                Ty::Bool,
+                Repr::Int,
+            );
+        }
+        // Everything else compares against its own zero, which for a pointer is
+        // null and for a number is the zero of whichever representation it is
+        // held in.
+        let zero = if ty.is_ptr() || ty.is_opt() {
+            Const::Undef
+        } else if self.operand_repr(&o) == Repr::Int {
+            Const::Int(0)
+        } else {
+            Const::F64(0)
+        };
+        self.into_temp(
+            RValue::Binary(BinOp::Ne, o, Operand::Const(zero)),
+            Ty::Bool,
+            Repr::Int,
+        )
+    }
+
+    fn conditional(&mut self, c: &'a ConditionalExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let node = node_id_of_cond(c);
+        let ty = self.node_ty(node);
+        let repr = self.node_repr(node);
+        let out = self.temp(ty.clone(), repr);
+
+        let (trv, tt, tr) = self.expr(&c.test)?;
+        let tv = self.materialise(trv, tt.clone(), tr);
+        let cond = self.truthy(tv, &tt);
+        let a = self.fresh();
+        let b = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond, then: a, else_: b });
+
+        self.start(a);
+        let (arv, _, _) = self.expr_as(&c.consequent, &ty, repr)?;
+        self.emit(StmtKind::Assign(Place::Local(out), arv));
+        self.terminate(Term::Goto(join));
+
+        self.start(b);
+        let (brv, _, _) = self.expr_as(&c.alternate, &ty, repr)?;
+        self.emit(StmtKind::Assign(Place::Local(out), brv));
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+    }
+
+    /// Where a name written on the left of an assignment lives.
+    ///
+    /// A module-level binding is a global rather than a local of the function
+    /// touching it, so the global table has to be asked first; a function's own
+    /// binding is a local, and one a lambda captured is a cell. `n++` used to
+    /// ask only about locals and answered "`n` is not in scope" for a
+    /// module-level `let` that `n = n + 1` assigned to perfectly well. The two
+    /// paths share this now, which is what stops them disagreeing again.
+    pub(in crate::build) fn ident_place(&mut self, id: &IdentifierReference<'a>) -> R<(Place, Ty, Repr)> {
+        let Some(sym) = self.sym_of_ref(id) else {
+            return err(self.file, id.span, format!("`{}` is not a value", id.name));
+        };
+        if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
+            return Ok((Place::Global(name), ty, repr));
+        }
+        let Some(&l) = self.vars.get(&sym) else {
+            return err(
+                self.file,
+                id.span,
+                format!("`{}` is not supported yet in the MIR builder", id.name),
+            );
+        };
+        let ty = self.body.ty_of(l).clone();
+        let repr = self.body.repr_of(l);
+        let place =
+            if self.body.locals[l as usize].boxed { Place::Cell(l) } else { Place::Local(l) };
+        Ok((place, ty, repr))
+    }
+
+    /// `x++` and `--x`. The prefix form yields the new value and the postfix
+    /// form the old, so the old one is kept in a temporary when it is wanted.
+    fn update(&mut self, u: &'a UpdateExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument else {
+            return err(self.file, u.span, "this update target is not supported yet in the MIR builder");
+        };
+        let (place, ty, repr) = self.ident_place(id)?;
+
+        let old = if u.prefix {
+            None
+        } else {
+            Some(self.into_temp(RValue::Use(Operand::Copy(place.clone())), ty.clone(), repr))
+        };
+        let one = match repr {
+            Repr::Int => Const::Int(1),
+            Repr::F64 => Const::F64(1.0f64.to_bits()),
+        };
+        let op = if u.operator == oxc_syntax::operator::UpdateOperator::Increment {
+            BinOp::Add
+        } else {
+            BinOp::Sub
+        };
+        self.emit(StmtKind::Assign(
+            place.clone(),
+            RValue::Binary(op, Operand::Copy(place.clone()), Operand::Const(one)),
+        ));
+        let result = match old {
+            Some(o) => o,
+            None => Operand::Copy(place),
+        };
+        Ok((RValue::Use(result), ty, repr))
+    }
+}

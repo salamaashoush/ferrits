@@ -1,0 +1,556 @@
+//! `Array.prototype`, and the iteration its methods share.
+
+use super::super::*;
+
+impl<'a> Builder<'a> {
+    pub(in crate::build) fn array_method(
+        &mut self,
+        prop: &str,
+        recv: Operand,
+        elem: &Ty,
+        c: &'a CallExpression<'a>,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let elem_repr = self.elem_r(elem);
+        if matches!(
+            prop,
+            "map" | "filter" | "reduce" | "forEach" | "some" | "every" | "findIndex" | "find"
+        ) {
+            return self.array_iter(prop, recv, elem, c, ty, repr, span);
+        }
+        match prop {
+            "push" => {
+                // The runtime grows the array and returns the slot to fill, so
+                // the value is written through that pointer.
+                let mut last = None;
+                for arg in &c.arguments {
+                    let Some(e) = arg.as_expression() else {
+                        return err(self.file, span, "spread arguments are not supported yet in the MIR builder");
+                    };
+                    let (rv, t, r) = self.elem_as(e, elem, elem_repr)?;
+                    let v = self.materialise(rv, t, r);
+                    let slot = self.slot_temp(elem.clone(), elem_repr, &recv);
+                    let call =
+                        self.rt_call("ts_array_push_slot", vec![recv.clone()], elem.clone(), elem_repr);
+                    self.emit(StmtKind::Assign(Place::Local(slot), call));
+                    self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
+                    last = Some(());
+                }
+                let _ = last;
+                Ok((RValue::Len(recv), Ty::Num, Repr::Int))
+            }
+            // The same shape as `push`, at the other end. The runtime moves
+            // the payload up and hands back the slot that opened at the front.
+            "unshift" => {
+                let mut n = 0;
+                for arg in c.arguments.iter().rev() {
+                    let Some(e) = arg.as_expression() else {
+                        return err(self.file, span, "spread arguments are not supported yet in the MIR builder");
+                    };
+                    let (rv, t, r) = self.elem_as(e, elem, elem_repr)?;
+                    let v = self.materialise(rv, t, r);
+                    let slot = self.slot_temp(elem.clone(), elem_repr, &recv);
+                    let call = self.rt_call(
+                        "ts_array_unshift_slot",
+                        vec![recv.clone()],
+                        elem.clone(),
+                        elem_repr,
+                    );
+                    self.emit(StmtKind::Assign(Place::Local(slot), call));
+                    self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
+                    n += 1;
+                }
+                let _ = n;
+                Ok((RValue::Len(recv), Ty::Num, Repr::Int))
+            }
+            "pop" | "shift" => {
+                // The runtime hands back the payload pointer for an empty
+                // array rather than null, and expects the length to have been
+                // checked first. That check is what makes the result
+                // `T | undefined`, so it happens before the call and not after.
+                let helper: &'static str =
+                    if prop == "pop" { "ts_array_pop_slot" } else { "ts_array_shift_slot" };
+                let out = self.temp(ty.clone(), repr);
+                let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+                let have = self.into_temp(
+                    RValue::Binary(BinOp::Gt, len, Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let hit = self.fresh();
+                let miss = self.fresh();
+                let join = self.fresh();
+                self.terminate(Term::If { cond: have, then: hit, else_: miss });
+
+                self.start(hit);
+                let slot = self.slot_temp(elem.clone(), elem_repr, &recv);
+                let call = self.rt_call(helper, vec![recv], elem.clone(), elem_repr);
+                self.emit(StmtKind::Assign(Place::Local(slot), call));
+                let got = RValue::Use(Operand::Move(Place::Cell(slot)));
+                let (conv, _, _) = self.convert(got, elem.clone(), elem_repr, &ty, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), conv));
+                self.terminate(Term::Goto(join));
+
+                self.start(miss);
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(Operand::Const(Const::Undef)),
+                ));
+                self.terminate(Term::Goto(join));
+
+                self.start(join);
+                Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+            }
+            "join" => {
+                let sep = match c.arguments.first().and_then(|a| a.as_expression()) {
+                    Some(e) => {
+                        let (rv, t, r) = self.expr_as(e, &Ty::Str, Repr::F64)?;
+                        self.materialise(rv, t, r)
+                    }
+                    None => {
+                        let i = self.intern(",");
+                        Operand::Const(Const::Str(i))
+                    }
+                };
+                let kind = crate::rt::elem_kind(elem, elem_repr == Repr::Int);
+                let rv = self.rt_call(
+                    "ts_array_join",
+                    vec![recv, sep, Operand::Const(Const::Int(kind as i64))],
+                    ty.clone(),
+                    repr,
+                );
+                Ok((rv, ty, repr))
+            }
+            "reverse" => {
+                let rv = self.rt_call("ts_array_reverse", vec![recv.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                Ok((RValue::Use(recv), ty, repr))
+            }
+            "slice" => {
+                let zero = Operand::Const(Const::F64(0f64.to_bits()));
+                let got = c.arguments.len();
+                let params = vec![Ty::Num; got];
+                let args = self.args_as(c, &params, &vec![Repr::F64; got])?;
+                let from = args.first().cloned().unwrap_or(zero.clone());
+                let to = args.get(1).cloned().unwrap_or(zero);
+                let rv = self.rt_call(
+                    "ts_array_slice",
+                    vec![recv, from, to, Operand::Const(Const::Bool(got > 1))],
+                    ty.clone(),
+                    repr,
+                );
+                Ok((rv, ty, repr))
+            }
+            "indexOf" | "lastIndexOf" | "includes" => {
+                // A linear scan, inlined: the comparison depends on the element
+                // type, which a generic runtime helper would have to branch on.
+                let args = self.elem_args(c, elem, elem_repr)?;
+                let Some(needle) = args.first().cloned() else {
+                    return err(self.file, span, format!("`{prop}` needs a value"));
+                };
+                let want_index = prop != "includes";
+                let out = self.temp(ty.clone(), repr);
+                let seed = if want_index {
+                    Operand::Const(Const::Int(-1))
+                } else {
+                    Operand::Const(Const::Bool(false))
+                };
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(seed)));
+
+                let idx = self.body.new_temp(Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(
+                    Place::Local(idx),
+                    RValue::Use(Operand::Const(Const::Int(0))),
+                ));
+                let head = self.fresh();
+                let body_b = self.fresh();
+                let step_b = self.fresh();
+                let exit = self.fresh();
+                self.terminate(Term::Goto(head));
+
+                self.start(head);
+                let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+                let more = self.into_temp(
+                    RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+
+                self.start(body_b);
+                let Some(base) = recv.local() else {
+                    return err(self.file, span, format!("`{prop}` on this expression is not supported yet"));
+                };
+                let item = self.into_temp(
+                    RValue::Load(Place::Index {
+                        base,
+                        index: Box::new(Operand::Copy(Place::Local(idx))),
+                    }),
+                    elem.clone(),
+                    elem_repr,
+                );
+                // Strings compare by content, everything else by value.
+                let same = if *elem == Ty::Str {
+                    self.rt_call(
+                        "ts_str_eq",
+                        vec![item, needle.clone()],
+                        Ty::Bool,
+                        Repr::Int,
+                    )
+                } else {
+                    RValue::Binary(BinOp::Eq, item, needle.clone())
+                };
+                let hit_c = self.materialise(same, Ty::Bool, Repr::Int);
+                let hit = self.fresh();
+                let after = self.fresh();
+                self.terminate(Term::If { cond: hit_c, then: hit, else_: after });
+
+                self.start(hit);
+                let found = if want_index {
+                    Operand::Copy(Place::Local(idx))
+                } else {
+                    Operand::Const(Const::Bool(true))
+                };
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(found)));
+                // lastIndexOf keeps looking; the others stop at the first hit.
+                if prop == "lastIndexOf" {
+                    self.terminate(Term::Goto(after));
+                } else {
+                    self.terminate(Term::Goto(exit));
+                }
+                self.start(after);
+                self.terminate(Term::Goto(step_b));
+
+                self.start(step_b);
+                self.emit(StmtKind::Assign(
+                    Place::Local(idx),
+                    RValue::Binary(
+                        BinOp::Add,
+                        Operand::Copy(Place::Local(idx)),
+                        Operand::Const(Const::Int(1)),
+                    ),
+                ));
+                self.terminate(Term::Goto(head));
+
+                self.start(exit);
+                Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+            }
+            "sort" => {
+                // With no comparator the runtime uses its own ordering for the
+                // element kind, which is why the kind is passed either way.
+                let cmp = match c.arguments.first().and_then(|a| a.as_expression()) {
+                    Some(e) => {
+                        let (rv, t, r) = self.expr(e)?;
+                        self.materialise(rv, t, r)
+                    }
+                    None => Operand::Const(Const::Undef),
+                };
+                let kind = crate::rt::elem_kind(elem, elem_repr == Repr::Int);
+                let rv = self.rt_call(
+                    "ts_array_sort",
+                    vec![recv.clone(), cmp, Operand::Const(Const::Int(kind as i64))],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(rv));
+                Ok((RValue::Use(recv), ty, repr))
+            }
+            "fill" => {
+                let args = self.elem_args(c, elem, elem_repr)?;
+                let Some(v) = args.first().cloned() else {
+                    return err(self.file, span, "`fill` needs a value");
+                };
+                let idx = self.body.new_temp(Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(
+                    Place::Local(idx),
+                    RValue::Use(Operand::Const(Const::Int(0))),
+                ));
+                let head = self.fresh();
+                let body_b = self.fresh();
+                let exit = self.fresh();
+                self.terminate(Term::Goto(head));
+                self.start(head);
+                let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+                let more = self.into_temp(
+                    RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+                self.start(body_b);
+                let Some(base) = recv.local() else {
+                    return err(self.file, span, "`fill` on this expression is not supported yet");
+                };
+                self.emit(StmtKind::Assign(
+                    Place::Index {
+                        base,
+                        index: Box::new(Operand::Copy(Place::Local(idx))),
+                    },
+                    RValue::Use(v.clone()),
+                ));
+                self.emit(StmtKind::Assign(
+                    Place::Local(idx),
+                    RValue::Binary(
+                        BinOp::Add,
+                        Operand::Copy(Place::Local(idx)),
+                        Operand::Const(Const::Int(1)),
+                    ),
+                ));
+                self.terminate(Term::Goto(head));
+                self.start(exit);
+                Ok((RValue::Use(recv), ty, repr))
+            }
+            "concat" => {
+                let args = self.args_as(c, std::slice::from_ref(&ty), &[Repr::F64])?;
+                let rv = self.rt_call(
+                    "ts_array_concat",
+                    vec![recv, args[0].clone()],
+                    ty.clone(),
+                    repr,
+                );
+                Ok((rv, ty, repr))
+            }
+            other => err(self.file, 
+                span,
+                format!("`Array.{other}` is not supported yet in the MIR builder"),
+            ),
+        }
+    }
+
+
+    /// The callback-taking array methods are inlined loops rather than runtime
+    /// calls. The callback is still an indirect call, but the traversal, the
+    /// element load and the accumulation are ordinary blocks, which is what
+    /// lets the optimiser see through the whole thing.
+    fn array_iter(
+        &mut self,
+        prop: &str,
+        recv: Operand,
+        elem: &Ty,
+        c: &'a CallExpression<'a>,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) else {
+            return err(self.file, span, format!("`Array.{prop}` needs a callback"));
+        };
+        // reduce takes its seed second, and it is evaluated before the loop.
+        let seed = match prop {
+            "reduce" => match c.arguments.get(1).and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let (rv, t, r) = self.expr_as(e, &ty, repr)?;
+                    Some(self.materialise(rv, t, r))
+                }
+                None => return err(self.file, span, "`Array.reduce` without a seed is not supported yet"),
+            },
+            _ => None,
+        };
+        let (frv, fty, fr) = self.expr(arg)?;
+        let cb = self.materialise(frv, fty, fr);
+
+        let elem_ty = if elem.is_num() { Ty::Num } else { elem.clone() };
+        let elem_repr = self.elem_r(&elem_ty);
+        let out_elem = ty.inner().clone().into_elem().unwrap_or(Ty::Num);
+        let out_repr = self.elem_r(&out_elem);
+        let Some(base) = recv.local() else {
+            return err(self.file, span, format!("`Array.{prop}` on this expression is not supported yet"));
+        };
+
+        // The result, seeded by what the method produces.
+        let out = self.temp(ty.clone(), repr);
+        match prop {
+            "map" | "filter" => {
+                let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+                let cap = if prop == "map" { len } else { Operand::Const(Const::Int(0)) };
+                let (size, _) = out_elem.layout(out_repr);
+                let rv = self.rt_call(
+                    "ts_array_new",
+                    vec![
+                        Operand::Const(Const::Int(size as i64)),
+                        cap,
+                        elem_ops_operand(&out_elem),
+                    ],
+                    ty.clone(),
+                    repr,
+                );
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+            }
+            "reduce" => {
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(seed.clone().expect("reduce has a seed")),
+                ));
+            }
+            "some" | "every" => {
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(Operand::Const(Const::Bool(prop == "every"))),
+                ));
+            }
+            "findIndex" => {
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(Operand::Const(Const::Int(-1))),
+                ));
+            }
+            "find" => {
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(Operand::Const(Const::Undef)),
+                ));
+            }
+            "forEach" => {}
+            other => {
+                return err(self.file, 
+                    span,
+                    format!("`Array.{other}` is not supported yet in the MIR builder"),
+                )
+            }
+        }
+
+        let idx = self.body.new_temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(Operand::Const(Const::Int(0)))));
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let step_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+
+        self.start(body_b);
+        let load = RValue::Load(Place::Index {
+            base,
+            index: Box::new(Operand::Copy(Place::Local(idx))),
+        });
+        let item = self.into_temp(load, elem_ty.clone(), elem_repr);
+        let arg_item = self.coerce(item.clone(), elem_ty.clone(), elem_repr, Repr::F64);
+        let index_arg = self.coerce(
+            Operand::Copy(Place::Local(idx)),
+            Ty::Num,
+            Repr::Int,
+            Repr::F64,
+        );
+
+        let call_args = match prop {
+            "reduce" => vec![Operand::Copy(Place::Local(out)), arg_item.clone()],
+            _ => vec![arg_item.clone(), index_arg],
+        };
+        let cb_ret = match prop {
+            "map" => ty.inner().clone().into_elem().unwrap_or(Ty::Num),
+            "reduce" => ty.clone(),
+            "forEach" => Ty::Void,
+            _ => Ty::Bool,
+        };
+        let _ = &cb_ret;
+        let callee = Callee::Closure(cb.clone());
+        let rv = self.indirect_call(callee, call_args, cb_ret.clone(), Repr::F64);
+
+        match prop {
+            "map" => {
+                let (conv, ct, cr) = self.convert(rv, cb_ret, Repr::F64, &out_elem, out_repr);
+                let v = self.materialise(conv, ct, cr);
+                self.emit(StmtKind::Assign(
+                    Place::Index {
+                        base: out,
+                        index: Box::new(Operand::Copy(Place::Local(idx))),
+                    },
+                    RValue::Use(v),
+                ));
+            }
+            "reduce" => {
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+            }
+            "forEach" => {
+                self.emit(StmtKind::Eval(rv));
+            }
+            _ => {
+                let keep = self.materialise(rv, Ty::Bool, Repr::Int);
+                let hit = self.fresh();
+                let after = self.fresh();
+                match prop {
+                    "every" => self.terminate(Term::If { cond: keep, then: after, else_: hit }),
+                    _ => self.terminate(Term::If { cond: keep, then: hit, else_: after }),
+                }
+                self.start(hit);
+                match prop {
+                    "filter" => {
+                        let slot = self.slot_temp(
+                            elem_ty.clone(),
+                            elem_repr,
+                            &Operand::Copy(Place::Local(out)),
+                        );
+                        let call = self.rt_call(
+                            "ts_array_push_slot",
+                            vec![Operand::Copy(Place::Local(out))],
+                            elem_ty.clone(),
+                            elem_repr,
+                        );
+                        self.emit(StmtKind::Assign(Place::Local(slot), call));
+                        self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(item)));
+                        self.terminate(Term::Goto(after));
+                    }
+                    "some" | "every" => {
+                        self.emit(StmtKind::Assign(
+                            Place::Local(out),
+                            RValue::Use(Operand::Const(Const::Bool(prop == "some"))),
+                        ));
+                        self.terminate(Term::Goto(exit));
+                    }
+                    "find" => {
+                        // find stops at the first hit and yields the element.
+                        let (widened, _, _) = self.convert(
+                            RValue::Use(item.clone()),
+                            elem_ty.clone(),
+                            elem_repr,
+                            &ty,
+                            repr,
+                        );
+                        self.emit(StmtKind::Assign(Place::Local(out), widened));
+                        self.terminate(Term::Goto(exit));
+                    }
+                    _ => {
+                        // findIndex stops at the first hit.
+                        self.emit(StmtKind::Assign(
+                            Place::Local(out),
+                            RValue::Use(Operand::Copy(Place::Local(idx))),
+                        ));
+                        self.terminate(Term::Goto(exit));
+                    }
+                }
+                self.start(after);
+            }
+        }
+        self.terminate(Term::Goto(step_b));
+
+        self.start(step_b);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(idx)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+
+        self.start(exit);
+        if ty == Ty::Void {
+            // `forEach` produces nothing, and the accumulator was never
+            // written. Reading it back emits a load of void, which the LLVM
+            // verifier rejects.
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, repr));
+        }
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+    }
+}

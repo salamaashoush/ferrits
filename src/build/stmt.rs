@@ -1,0 +1,1418 @@
+//! Statements. Control flow, loops and the iteration protocols behind `for..of`,
+//! including what a generator and an async generator hand over.
+
+use super::*;
+
+impl<'a> Builder<'a> {
+    pub(in crate::build) fn stmt(&mut self, stmt: &'a Statement<'a>) -> R<()> {
+        self.span = stmt.span();
+        match stmt {
+            Statement::VariableDeclaration(d) => self.var_decl(d),
+            Statement::ExpressionStatement(e) => {
+                let (rv, ty, repr) = self.expr(&e.expression)?;
+                // A discarded value is still a value, and a counted one has to
+                // be released. A call that can unwind is already a terminator
+                // with a destination, so it lands in a local and the release
+                // pass sees it die; one that cannot unwind stays an rvalue, and
+                // evaluating it in place gave the reference it produced nowhere
+                // to go. `b.fill(0);` as a statement leaked the array it
+                // answers, once per call, and `b.slice(0, 2);` leaked the one
+                // it built.
+                if crate::mir::rc_managed(&ty) {
+                    let o = self.into_temp(rv, ty, repr);
+                    self.emit(StmtKind::Eval(RValue::Use(o)));
+                } else {
+                    self.emit(StmtKind::Eval(rv));
+                }
+                Ok(())
+            }
+            Statement::BlockStatement(b) => {
+                for s in &b.body {
+                    self.stmt(s)?;
+                }
+                Ok(())
+            }
+            Statement::EmptyStatement(_) => Ok(()),
+            Statement::IfStatement(s) => self.if_stmt(s),
+            Statement::WhileStatement(s) => self.while_stmt(s),
+            Statement::DoWhileStatement(s) => self.do_while(s),
+            Statement::ForStatement(s) => self.for_stmt(s),
+            Statement::ReturnStatement(s) => self.return_stmt(s),
+            Statement::BreakStatement(s) => self.break_stmt(s),
+            Statement::ContinueStatement(s) => self.continue_stmt(s),
+            Statement::ThrowStatement(s) => {
+                let (rv, ty, repr) = self.expr(&s.argument)?;
+                let o = self.owned(rv, ty, repr);
+                self.used_rt.insert("ts_throw");
+                // A throw caught by a `try` in this same function reaches that
+                // handler's pad, so it is an edge like any other and liveness
+                // follows it. Outside a `try` there is nothing left in this
+                // frame to release: everything it owned is dead by the throw
+                // and `rc.rs` has already placed those releases above it.
+                let unwind = self.catch_target();
+                self.terminate(Term::Throw { value: o, unwind });
+                self.stop();
+                Ok(())
+            }
+            Statement::TryStatement(s) => self.try_stmt(s),
+            Statement::ForOfStatement(s) => self.for_of(s),
+            Statement::ForInStatement(s) => self.for_in(s),
+            Statement::SwitchStatement(s) => self.switch_stmt(s),
+            Statement::LabeledStatement(s) => {
+                self.pending_label = Some(s.label.name.to_string());
+                self.stmt(&s.body)
+            }
+            other => err(self.file, 
+                other.span(),
+                format!("{} is not supported yet in the MIR builder", stmt_kind(other)),
+            ),
+        }
+    }
+
+    fn var_decl(&mut self, decl: &'a VariableDeclaration<'a>) -> R<()> {
+        self.var_decl_boxed(decl)?;
+        Ok(())
+    }
+
+    /// Declares, and reports which of the new bindings live in a heap cell.
+    fn var_decl_boxed(&mut self, decl: &'a VariableDeclaration<'a>) -> R<Vec<LocalId>> {
+        let mut boxed_locals = Vec::new();
+        for d in &decl.declarations {
+            // A declarator that names a module was resolved at compile time
+            // and has nothing to store.
+            if self.module_binding(d) {
+                continue;
+            }
+            let BindingPattern::BindingIdentifier(id) = &d.id else {
+                // A destructuring binding evaluates its source once and then
+                // pulls each name out of it.
+                let Some(init) = &d.init else {
+                    return err(self.file, d.span, "a destructuring binding needs an initialiser");
+                };
+                let (rv, t, r) = self.expr(init)?;
+                let src = self.materialise(rv, t.clone(), r);
+                self.bind_pattern(&d.id, src, &t, r)?;
+                continue;
+            };
+            let Some(sym) = self.sym_of(id) else { continue };
+            if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
+                if let Some(init) = &d.init {
+                    let (rv, _, _) = self.expr_as(init, &ty, repr)?;
+                    self.emit(StmtKind::Assign(Place::Global(name), rv));
+                }
+                continue;
+            }
+            let ty = self.var_ty(sym);
+            let repr = self.var_repr(sym);
+            let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
+            let boxed = self.a.boxed.contains(&sym);
+            self.body.locals[l as usize].boxed = boxed;
+            self.body.locals[l as usize].cell = boxed;
+            self.vars.insert(sym, l);
+            self.emit(StmtKind::StorageLive(l));
+            let init_val = match &d.init {
+                Some(init) => {
+                    let (rv, t, r) = self.expr_as(init, &ty, repr)?;
+                    Some(self.materialise(rv, t, r))
+                }
+                None => None,
+            };
+            if boxed {
+                // The cell exists whether or not there was an initialiser, so
+                // a closure taking the variable before it is assigned still
+                // shares the same storage.
+                let seed = init_val.clone().unwrap_or_else(|| zero_of(&ty, repr));
+                self.emit(StmtKind::Assign(Place::Local(l), RValue::NewCell(seed)));
+            } else if let Some(v) = init_val {
+                self.emit(StmtKind::Assign(Place::Local(l), RValue::Use(v)));
+            }
+            if boxed {
+                boxed_locals.push(l);
+            }
+        }
+        Ok(boxed_locals)
+    }
+
+    /// `for (let i = ...)` gives every iteration its own `i`, so a closure made
+    /// in one turn keeps the value it saw rather than following the counter.
+    ///
+    /// The copy goes after the body and before the update, which is the order
+    /// the specification uses. Copying at the top of the body instead would
+    /// hand the closure a cell the update then walks on, and three closures
+    /// over `i` would read 1, 2, 3 rather than 0, 1, 2.
+    fn fresh_iteration_cells(&mut self, cells: &[LocalId]) {
+        for &l in cells {
+            let ty = self.body.ty_of(l).clone();
+            let repr = self.body.repr_of(l);
+            let cur = self.into_temp(RValue::Load(Place::Cell(l)), ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(l), RValue::NewCell(cur)));
+        }
+    }
+
+    /// Bind every name in a pattern to the matching part of `src`.
+    ///
+    /// The source is read once and each name is a field or an index into it,
+    /// so `const { x, y } = p` costs two loads rather than two evaluations of
+    /// p. Nested patterns recurse, which is what makes `[{ a }, b]` work.
+    pub(in crate::build) fn bind_pattern(
+        &mut self,
+        pattern: &'a BindingPattern<'a>,
+        src: Operand,
+        src_ty: &Ty,
+        src_repr: Repr,
+    ) -> R<()> {
+        match pattern {
+            BindingPattern::BindingIdentifier(id) => {
+                let Some(sym) = self.sym_of(id) else { return Ok(()) };
+                let ty = self.var_ty(sym);
+                let repr = self.var_repr(sym);
+                let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
+                let boxed = self.a.boxed.contains(&sym);
+                self.body.locals[l as usize].boxed = boxed;
+                self.body.locals[l as usize].cell = boxed;
+            self.body.locals[l as usize].cell = boxed;
+                self.vars.insert(sym, l);
+                let (conv, _, _) =
+                    self.convert(RValue::Use(src), src_ty.clone(), src_repr, &ty, repr);
+                let rv = if boxed {
+                    let v = self.materialise(conv, ty.clone(), repr);
+                    RValue::NewCell(v)
+                } else {
+                    conv
+                };
+                self.emit(StmtKind::Assign(Place::Local(l), rv));
+                Ok(())
+            }
+            BindingPattern::ObjectPattern(o) => {
+                for prop in &o.properties {
+                    let Some(name) = crate::infer::prop_name(&prop.key) else {
+                        return err(self.file, o.span, "a computed key is not supported yet in the MIR builder");
+                    };
+                    let (rv, fty, fr) =
+                        self.member_of(src.clone(), src_ty, &name, o.span)?;
+                    let v = self.materialise(rv, fty.clone(), fr);
+                    self.bind_pattern(&prop.value, v, &fty, fr)?;
+                }
+                if o.rest.is_some() {
+                    return err(self.file, o.span, "a rest binding is not supported yet in the MIR builder");
+                }
+                Ok(())
+            }
+            BindingPattern::ArrayPattern(a) => {
+                for (i, el) in a.elements.iter().enumerate() {
+                    let Some(el) = el else { continue };
+                    let (rv, ety, er) = self.element_of(src.clone(), src_ty, i, a.span)?;
+                    let v = self.materialise(rv, ety.clone(), er);
+                    self.bind_pattern(el, v, &ety, er)?;
+                }
+                // The rest is what `slice` answers from where the named
+                // elements stopped, which is one call rather than a loop.
+                if let Some(rest) = &a.rest {
+                    let Ty::Array(elem) = src_ty.inner().clone() else {
+                        return err(self.file, rest.span, format!("a rest element of `{src_ty}` is not supported"));
+                    };
+                    let from = Operand::Const(Const::F64((a.elements.len() as f64).to_bits()));
+                    let arr_ty = Ty::Array(elem);
+                    let rv = self.rt_call(
+                        "ts_array_slice",
+                        vec![src, from, Operand::Const(Const::F64(0f64.to_bits())), Operand::Const(Const::Bool(false))],
+                        arr_ty.clone(),
+                        Repr::F64,
+                    );
+                    let v = self.into_temp(rv, arr_ty.clone(), Repr::F64);
+                    self.bind_pattern(&rest.argument, v, &arr_ty, Repr::F64)?;
+                }
+                Ok(())
+            }
+            BindingPattern::AssignmentPattern(p) => {
+                // `{ x = 1 }` takes the default when the field is undefined.
+                let is_missing = self.is_nullish(src.clone(), src_ty);
+                let out = self.temp(src_ty.clone(), src_repr);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(src)));
+                let use_default = self.fresh();
+                let done = self.fresh();
+                self.terminate(Term::If { cond: is_missing, then: use_default, else_: done });
+                self.start(use_default);
+                let (rv, _, _) = self.expr_as(&p.right, src_ty, src_repr)?;
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(done));
+                self.start(done);
+                self.bind_pattern(
+                    &p.left,
+                    Operand::Copy(Place::Local(out)),
+                    src_ty,
+                    src_repr,
+                )
+            }
+        }
+    }
+
+    /// One named field of a value, for a destructuring binding.
+    fn member_of(
+        &mut self,
+        src: Operand,
+        src_ty: &Ty,
+        name: &str,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(base) = src.local() else {
+            return err(self.file, span, "this destructuring source is not supported yet in the MIR builder");
+        };
+        match src_ty.inner() {
+            Ty::Shape(idx) => {
+                let Some(shape) = self.a.shapes.get(*idx as usize).cloned() else {
+                    return err(self.file, span, "unknown object layout");
+                };
+                let Some(at) = shape.fields.iter().position(|f| f.name == name) else {
+                    return err(self.file, span, format!("this object has no field `{name}`"));
+                };
+                let f = shape.fields[at].clone();
+                Ok((
+                    RValue::Load(Place::Field {
+                        base,
+                        index: at as u32,
+                        owner: FieldOwner::Shape(*idx),
+                    }),
+                    f.ty,
+                    f.repr,
+                ))
+            }
+            Ty::Class(cname) => {
+                let Some(info) = self.a.classes.get(cname).cloned() else {
+                    return err(self.file, span, format!("unknown class `{cname}`"));
+                };
+                let Some(at) = info.fields.iter().position(|f| f.name == name) else {
+                    return err(self.file, span, format!("`{cname}` has no field `{name}`"));
+                };
+                let f = info.fields[at].clone();
+                Ok((
+                    RValue::Load(Place::Field {
+                        base,
+                        index: at as u32,
+                        owner: FieldOwner::Class(cname.clone()),
+                    }),
+                    f.ty,
+                    f.repr,
+                ))
+            }
+            other => err(self.file, 
+                span,
+                format!("destructuring {other} is not supported yet in the MIR builder"),
+            ),
+        }
+    }
+
+    /// One positional element, for an array or tuple destructuring binding.
+    fn element_of(
+        &mut self,
+        src: Operand,
+        src_ty: &Ty,
+        at: usize,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(base) = src.local() else {
+            return err(self.file, span, "this destructuring source is not supported yet in the MIR builder");
+        };
+        match src_ty.inner() {
+            // A tuple has a fixed layout, so each position is a field.
+            Ty::Tuple(items) => {
+                let Some(ety) = items.get(at).cloned() else {
+                    return err(self.file, span, format!("this tuple has no element {at}"));
+                };
+                let Some(&shape) = self.a.tuple_shape.get(items) else {
+                    return err(self.file, span, "unknown tuple layout");
+                };
+                Ok((
+                    RValue::Load(Place::Field {
+                        base,
+                        index: at as u32,
+                        owner: FieldOwner::Tuple(shape),
+                    }),
+                    ety,
+                    Repr::F64,
+                ))
+            }
+            Ty::Array(elem) => {
+                // Reading past the end gives undefined, as an ordinary index
+                // read does.
+                let e = (**elem).clone();
+                let elem_ty = if e.is_num() { Ty::Num } else { e };
+                let want = elem_ty.clone().opt();
+                let out = self.temp(want.clone(), Repr::F64);
+                let len = self.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
+                let in_range = self.into_temp(
+                    RValue::Binary(BinOp::Lt, Operand::Const(Const::Int(at as i64)), len),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let have = self.fresh();
+                let miss = self.fresh();
+                let join = self.fresh();
+                self.terminate(Term::If { cond: in_range, then: have, else_: miss });
+                self.start(have);
+                let load = RValue::Load(Place::Index {
+                    base,
+                    index: Box::new(Operand::Const(Const::Int(at as i64))),
+                });
+                let er = self.elem_r(&elem_ty);
+                let (conv, _, _) = self.convert(load, elem_ty, er, &want, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), conv));
+                self.terminate(Term::Goto(join));
+                self.start(miss);
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(Operand::Const(Const::Undef)),
+                ));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                Ok((RValue::Use(Operand::Copy(Place::Local(out))), want, Repr::F64))
+            }
+            other => err(self.file, 
+                span,
+                format!("destructuring {other} is not supported yet in the MIR builder"),
+            ),
+        }
+    }
+
+    fn if_stmt(&mut self, s: &'a IfStatement<'a>) -> R<()> {
+        let (rv, ty, repr) = self.expr(&s.test)?;
+        let cond = self.materialise(rv, ty, repr);
+        let then_b = self.fresh();
+        let else_b = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond, then: then_b, else_: else_b });
+
+        self.start(then_b);
+        self.stmt(&s.consequent)?;
+        self.terminate(Term::Goto(join));
+
+        self.start(else_b);
+        if let Some(alt) = &s.alternate {
+            self.stmt(alt)?;
+        }
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        Ok(())
+    }
+
+    fn while_stmt(&mut self, s: &'a WhileStatement<'a>) -> R<()> {
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let (rv, ty, repr) = self.expr(&s.test)?;
+        let cond = self.materialise(rv, ty, repr);
+        self.terminate(Term::If { cond, then: body_b, else_: exit });
+
+        self.push_loop(head, exit);
+        self.start(body_b);
+        self.stmt(&s.body)?;
+        self.terminate(Term::Goto(head));
+        self.pop_loop();
+
+        self.start(exit);
+        Ok(())
+    }
+
+    fn do_while(&mut self, s: &'a DoWhileStatement<'a>) -> R<()> {
+        let body_b = self.fresh();
+        let test_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(body_b));
+
+        self.push_loop(test_b, exit);
+        self.start(body_b);
+        self.stmt(&s.body)?;
+        self.terminate(Term::Goto(test_b));
+        self.pop_loop();
+
+        self.start(test_b);
+        let (rv, ty, repr) = self.expr(&s.test)?;
+        let cond = self.materialise(rv, ty, repr);
+        self.terminate(Term::If { cond, then: body_b, else_: exit });
+
+        self.start(exit);
+        Ok(())
+    }
+
+    /// A `for` loop whose stores can be freed from growing their arrays is
+    /// emitted twice, once behind a length test and once as it always was.
+    ///
+    /// `a[i] = v` calls `ts_array_ensure` on every turn. The call is opaque and
+    /// it moves the payload, so LLVM reloads the length and the data pointer
+    /// after it and can hoist neither out of the loop. Where the index is the
+    /// loop's own variable, the store cannot grow an array that is already as
+    /// long as the loop's bound, and that is a question one test outside the
+    /// loop answers.
+    ///
+    /// Splitting rather than growing up front is what keeps this exact. Growing
+    /// `b` in the preheader would leave it longer than JavaScript would on any
+    /// path that breaks, throws, or never runs; the test does not touch it, and
+    /// the slow copy is the program as it was.
+    fn for_stmt(&mut self, s: &'a ForStatement<'a>) -> R<()> {
+        let guard = self.a.loop_guards.get(&s.node_id()).cloned();
+        let Some(guard) = guard else { return self.for_loop(s, &[]) };
+        let Some(cond) = self.long_enough(&guard)? else { return self.for_loop(s, &[]) };
+
+        let fast = self.fresh();
+        let slow = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond, then: fast, else_: slow });
+
+        self.start(fast);
+        self.for_loop(s, &guard.guarded)?;
+        self.terminate(Term::Goto(join));
+
+        self.start(slow);
+        self.for_loop(s, &[])?;
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        Ok(())
+    }
+
+    /// `every guarded array is at least as long as the loop's bound`, or
+    /// `None` where one of them is not a local this frame can name.
+    fn long_enough(&mut self, guard: &crate::infer::LoopGuard) -> R<Option<Operand>> {
+        let Some(bound) = self.array_by_symbol(guard.bound) else { return Ok(None) };
+        let bound_len = self.into_temp(RValue::Len(bound), Ty::Num, Repr::Int);
+        let mut cond: Option<Operand> = None;
+        for g in &guard.guarded {
+            let Some(arr) = self.array_by_symbol(*g) else { return Ok(None) };
+            let len = self.into_temp(RValue::Len(arr), Ty::Num, Repr::Int);
+            let ok = self.into_temp(
+                RValue::Binary(BinOp::Ge, len, bound_len.clone()),
+                Ty::Bool,
+                Repr::Int,
+            );
+            cond = Some(match cond {
+                None => ok,
+                Some(prev) => {
+                    self.into_temp(RValue::Binary(BinOp::BitAnd, prev, ok), Ty::Bool, Repr::Int)
+                }
+            });
+        }
+        Ok(cond)
+    }
+
+    /// The value of an array-typed variable, named by its symbol rather than
+    /// by an expression, because the loop guard is not written in the program.
+    fn array_by_symbol(&mut self, sym: SymbolId) -> Option<Operand> {
+        if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
+            return Some(self.into_temp(RValue::Load(Place::Global(name)), ty, repr));
+        }
+        let l = *self.vars.get(&sym)?;
+        if self.body.locals[l as usize].boxed {
+            return None;
+        }
+        Some(Operand::Copy(Place::Local(l)))
+    }
+
+    fn for_loop(&mut self, s: &'a ForStatement<'a>, no_grow: &[SymbolId]) -> R<()> {
+        let saved = std::mem::replace(&mut self.no_grow, no_grow.iter().copied().collect());
+        let r = self.for_loop_inner(s);
+        self.no_grow = saved;
+        r
+    }
+
+    fn for_loop_inner(&mut self, s: &'a ForStatement<'a>) -> R<()> {
+        let mut per_iter: Vec<LocalId> = Vec::new();
+        match &s.init {
+            Some(ForStatementInit::VariableDeclaration(d)) => {
+                let boxed = self.var_decl_boxed(d)?;
+                // Only `let` and `const` are re-bound each turn; `var` has one
+                // binding for the whole function.
+                if d.kind != VariableDeclarationKind::Var {
+                    per_iter = boxed;
+                }
+            }
+            Some(e) => {
+                let ex = e.as_expression().expect("for-init is an expression");
+                let (rv, _, _) = self.expr(ex)?;
+                self.emit(StmtKind::Eval(rv));
+            }
+            None => {}
+        }
+        // The first iteration gets its own binding too, before the first test.
+        self.fresh_iteration_cells(&per_iter);
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let step_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        match &s.test {
+            Some(t) => {
+                let (rv, ty, repr) = self.expr(t)?;
+                let cond = self.materialise(rv, ty, repr);
+                self.terminate(Term::If { cond, then: body_b, else_: exit });
+            }
+            None => self.terminate(Term::Goto(body_b)),
+        }
+
+        self.push_loop(step_b, exit);
+        self.start(body_b);
+        self.stmt(&s.body)?;
+        self.terminate(Term::Goto(step_b));
+        self.pop_loop();
+
+        self.start(step_b);
+        self.fresh_iteration_cells(&per_iter);
+        if let Some(u) = &s.update {
+            let (rv, _, _) = self.expr(u)?;
+            self.emit(StmtKind::Eval(rv));
+        }
+        self.terminate(Term::Goto(head));
+
+        self.start(exit);
+        Ok(())
+    }
+
+    /// `try` / `catch` / `finally`.
+    ///
+    /// The handler block is a landing pad: every call in the body carries an
+    /// unwind edge to it, the unwinder walks DWARF CFI to find it, and nothing
+    /// at all is written on the way in. A `try` that does not throw therefore
+    /// costs exactly what the same code without it costs.
+    fn try_stmt(&mut self, t: &'a TryStatement<'a>) -> R<()> {
+        let body_b = self.fresh();
+        let catch_b = self.fresh();
+        let end_b = self.fresh();
+
+        // Whether this pad stops the exception is not simply whether this `try`
+        // has a `catch`. A bare `finally` nested inside one that does catch is
+        // still in a frame that handles the exception, and the unwinder decides
+        // per frame, in a first pass, whether to unwind to it at all: a pad
+        // that says only `cleanup` is passed over, and the outer `catch` in
+        // this same function is then never reached. So the answer is
+        // inherited, and it has to be settled before the body is built because
+        // a `try` inside that body asks the same question of this one.
+        let enclosing_catches = self
+            .unwind
+            .last()
+            .is_some_and(|b| self.body.blocks[*b as usize].catches);
+        self.body.blocks[catch_b as usize].catches = t.handler.is_some() || enclosing_catches;
+
+        self.terminate(Term::Goto(body_b));
+
+        // Inside the block, a call that throws lands in the handler.
+        self.start(body_b);
+        self.unwind.push(catch_b);
+        let depth = self.cleanups.len();
+        if let Some(f) = &t.finalizer {
+            self.cleanups.push(Cleanup::Finally(f));
+        }
+        for st in &t.block.body {
+            self.stmt(st)?;
+        }
+        // Falling off the end owes the same work every other exit does.
+        self.run_cleanups(depth)?;
+        self.cleanups.truncate(depth);
+        self.unwind.pop();
+        self.terminate(Term::Goto(end_b));
+
+        // Reached with the frame intact, which is what lets the handler read
+        // what the body still held.
+        self.start(catch_b);
+        let catch_depth = self.cleanups.len();
+        if let Some(f) = &t.finalizer {
+            self.cleanups.push(Cleanup::Finally(f));
+        }
+        if let Some(handler) = &t.handler {
+            if let Some(param) = &handler.param {
+                let BindingPattern::BindingIdentifier(id) = &param.pattern else {
+                    return err(self.file, t.span, "a destructured catch binding is not supported yet");
+                };
+                if let Some(sym) = self.sym_of(id) {
+                    let ty = self.var_ty(sym);
+                    let repr = self.var_repr(sym);
+                    let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
+                    self.vars.insert(sym, l);
+                    let exc = self.rt_call("ts_current_exc", vec![], ty, repr);
+                    self.emit(StmtKind::Assign(Place::Local(l), exc));
+                }
+            }
+            for st in &handler.body.body {
+                self.stmt(st)?;
+            }
+        }
+        self.run_cleanups(catch_depth)?;
+        self.cleanups.truncate(catch_depth);
+        // With no catch clause the exception carries on after the finally has
+        // run: to the next handler out in this function where there is one,
+        // and out of the frame entirely where there is not.
+        if t.handler.is_none() {
+            match self.unwind.last().copied() {
+                Some(outer) => self.terminate(Term::Goto(outer)),
+                None => self.terminate(Term::Resume),
+            }
+        } else {
+            self.terminate(Term::Goto(end_b));
+        }
+
+        self.start(end_b);
+        Ok(())
+    }
+
+    /// A runtime call with no arguments that cannot throw.
+    pub(in crate::build) fn rt_call_pure(&self, name: &'static str) -> RValue {
+        RValue::Call { func: Callee::Runtime(name), args: vec![] }
+    }
+
+    /// `for (const x of xs)`. Over an array this is an index loop rather than
+    /// an iterator: the length is read once per turn and the element is loaded
+    /// directly, which is what lets the bounds check fall away.
+    /// `for (const v of gen())`, one `next()` per turn.
+    fn for_of_generator(
+        &mut self,
+        s: &'a ForOfStatement<'a>,
+        d: &'a VariableDeclarator<'a>,
+        subject: Operand,
+        elem: Ty,
+    ) -> R<()> {
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let end = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let call = self.rt_call("ts_gen_next", vec![subject.clone()], Ty::Bool, Repr::Int);
+        let got = self.into_temp(call, Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: got, then: body_b, else_: end });
+
+        self.start(body_b);
+        let bits = self.into_temp(
+            self.rt_call_args("ts_gen_value", vec![subject]),
+            Ty::Num,
+            Repr::Int,
+        );
+        self.used_rt.insert("ts_gen_value");
+        let er = self.elem_r(&elem);
+        let raw = self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64);
+        let v = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &elem, er);
+        let v = self.materialise(v.0, elem.clone(), er);
+        self.bind_pattern(&d.id, v, &elem, er)?;
+
+        self.loops.push(LoopTargets { brk: end, cont: Some(head), finally_depth: self.cleanups.len() });
+        self.stmt(&s.body)?;
+        self.loops.pop();
+        self.terminate(Term::Goto(head));
+
+        self.start(end);
+        Ok(())
+    }
+
+    /// `for await (const v of asyncGen())`, one step per turn.
+    ///
+    /// A step is a promise rather than a value, because the body may `await`
+    /// between two yields. The `await` is inside the loop, so the enclosing
+    /// body parks here like anywhere else and the index, the generator and the
+    /// step promise all land in its frame.
+    fn for_of_async_generator(
+        &mut self,
+        s: &'a ForOfStatement<'a>,
+        d: &'a VariableDeclarator<'a>,
+        subject: Operand,
+        elem: Ty,
+        step: StepPair,
+    ) -> R<()> {
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let end = self.fresh();
+        // The lock the specification requires, held for the length of the
+        // loop. Two consumers reading alternate chunks is a wrong answer
+        // rather than a missing feature, and a second one is refused by name.
+        if let Some(lock) = step.lock {
+            let rv = self.rt_call_args(lock, vec![subject.clone()]);
+            self.emit(StmtKind::Eval(rv));
+            self.used_rt.insert(lock);
+        }
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let (p, bits) = self.agen_step(subject.clone(), &elem, s.span, step.next)?;
+        let done = self.into_temp(
+            self.rt_call_args(step.done, vec![p]),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.used_rt.insert(step.done);
+        self.terminate(Term::If { cond: done, then: end, else_: body_b });
+
+        self.start(body_b);
+        let er = self.elem_r(&elem);
+        let raw = self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64);
+        let v = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &elem, er);
+        let v = self.materialise(v.0, elem.clone(), er);
+        self.bind_pattern(&d.id, v, &elem, er)?;
+
+        self.loops.push(LoopTargets {
+            brk: end,
+            cont: Some(head),
+            finally_depth: self.cleanups.len(),
+        });
+        self.stmt(&s.body)?;
+        self.loops.pop();
+        self.terminate(Term::Goto(head));
+
+        self.start(end);
+        // Both ways out of the loop land here, which is what makes one pair of
+        // calls enough. Unlocking is unconditional; cancelling is not, and it
+        // does not have to be tested for: a loop that ran to the end left the
+        // stream closed and cancelling one of those does nothing, while a
+        // `break` left it open and this is what stops the source.
+        if let Some(unlock) = step.unlock {
+            let rv = self.rt_call_args(unlock, vec![subject.clone()]);
+            self.emit(StmtKind::Eval(rv));
+            self.used_rt.insert(unlock);
+        }
+        if let Some(cancel) = step.cancel {
+            let rv = self.rt_call(cancel, vec![subject], Ty::Promise(Box::new(Ty::Void)), Repr::F64);
+            let _ = self.into_temp(rv, Ty::Promise(Box::new(Ty::Void)), Repr::F64);
+            self.used_rt.insert(cancel);
+        }
+        Ok(())
+    }
+
+    /// Ask an async generator for one more value and wait for it.
+    ///
+    /// Answers with the step promise, still live, and the raw bits the await
+    /// produced. The promise is what says whether the step ended the body, so
+    /// it is read again after the `await` and stays live across it.
+    fn agen_step(
+        &mut self,
+        subject: Operand,
+        elem: &Ty,
+        span: Span,
+        next: &'static str,
+    ) -> R<(Operand, Operand)> {
+        let pty = Ty::Promise(Box::new(elem.clone()));
+        let rv = self.rt_call(next, vec![subject], pty.clone(), Repr::F64);
+        let p = self.into_temp(rv, pty, Repr::F64);
+        self.used_rt.insert(next);
+        let Some(p_l) = p.local() else {
+            return err(self.file, span, "an async generator step needs its promise in a local");
+        };
+        let dest = self.temp(Ty::Num, Repr::Int);
+        let next = self.fresh();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Await {
+            promise: Operand::Copy(Place::Local(p_l)),
+            dest: Some(Place::Local(dest)),
+            ret: next,
+            unwind,
+        });
+        self.start(next);
+        Ok((Operand::Copy(Place::Local(p_l)), Operand::Copy(Place::Local(dest))))
+    }
+
+    /// `yield* inner`: hand over everything `inner` hands over, one at a time.
+    ///
+    /// A loop around the inner generator rather than a transfer of control,
+    /// which is all the difference there is here: `return` out of a generator
+    /// and `next(v)` into one are both compile errors, and a generator has no
+    /// `throw` or `return` method to pass through, so there is nothing a
+    /// transfer would carry that this loop drops.
+    pub(in crate::build) fn yield_delegate(&mut self, inner: &'a Expression<'a>, span: Span) -> R<()> {
+        let (rv, ity, ir) = self.expr(inner)?;
+        let subject = self.materialise(rv, ity.clone(), ir);
+        match ity.inner().clone() {
+            Ty::Gen(e) => self.delegate_generator(subject, *e),
+            Ty::AsyncGen(e) => self.delegate_async_generator(subject, *e, span),
+            _ => self.delegate_snapshot(subject, ity, span),
+        }
+    }
+
+    /// Whatever a `for...of` would walk by index: an array, and the dense
+    /// snapshot the runtime builds for the rest.
+    fn delegate_snapshot(&mut self, subject: Operand, ity: Ty, span: Span) -> R<()> {
+        let (subject, elem) = match ity.inner().clone() {
+            Ty::Array(e) => (subject, *e),
+            Ty::Iter(e) => {
+                self.runtime_array(&e, "iterating", span)?;
+                let arr = Ty::Array(e.clone());
+                let rv = self.rt_call("ts_iter_rest", vec![subject], arr.clone(), Repr::F64);
+                (self.materialise(rv, arr, Repr::F64), *e)
+            }
+            Ty::Set(e) => {
+                self.runtime_array(&e, "iterating", span)?;
+                let arr = Ty::Array(e.clone());
+                let rv = self.rt_call("ts_map_keys", vec![subject], arr.clone(), Repr::F64);
+                (self.materialise(rv, arr, Repr::F64), *e)
+            }
+            Ty::Str => {
+                let arr = Ty::Array(Box::new(Ty::Str));
+                let rv = self.rt_call("ts_str_chars", vec![subject], arr.clone(), Repr::F64);
+                (self.materialise(rv, arr, Repr::F64), Ty::Str)
+            }
+            other => {
+                return err(self.file, span, format!("`yield* {other}` is not supported yet in the MIR builder"));
+            }
+        };
+        let Some(base) = subject.local() else {
+            return err(self.file, span, "`yield*` needs its subject in a local");
+        };
+        let idx = self.body.new_temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(Operand::Const(Const::Int(0)))));
+
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let len = self.into_temp(RValue::Len(subject.clone()), Ty::Num, Repr::Int);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+
+        self.start(body_b);
+        let er = self.elem_r(&elem);
+        let load = RValue::Load(Place::Index {
+            base,
+            index: Box::new(Operand::Copy(Place::Local(idx))),
+        });
+        let v = self.into_temp(load, elem.clone(), er);
+        self.hand_over(v, elem, er);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(idx)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+
+        self.start(exit);
+        Ok(())
+    }
+
+    fn delegate_generator(&mut self, subject: Operand, elem: Ty) -> R<()> {
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let call = self.rt_call("ts_gen_next", vec![subject.clone()], Ty::Bool, Repr::Int);
+        let got = self.into_temp(call, Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: got, then: body_b, else_: exit });
+
+        self.start(body_b);
+        let bits = self.into_temp(
+            self.rt_call_args("ts_gen_value", vec![subject]),
+            Ty::Num,
+            Repr::Int,
+        );
+        self.used_rt.insert("ts_gen_value");
+        let v = self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64);
+        self.hand_over(v, elem, Repr::F64);
+        self.terminate(Term::Goto(head));
+
+        self.start(exit);
+        Ok(())
+    }
+
+    fn delegate_async_generator(&mut self, subject: Operand, elem: Ty, span: Span) -> R<()> {
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let (p, bits) = self.agen_step(subject, &elem, span, "ts_agen_step")?;
+        let done = self.into_temp(
+            self.rt_call_args("ts_agen_step_done", vec![p]),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.used_rt.insert("ts_agen_step_done");
+        self.terminate(Term::If { cond: done, then: exit, else_: body_b });
+
+        self.start(body_b);
+        let v = self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64);
+        self.hand_over(v, elem, Repr::F64);
+        self.terminate(Term::Goto(head));
+
+        self.start(exit);
+        Ok(())
+    }
+
+    /// One `yield` of an already-evaluated value, as the delegation loops need
+    /// it. The value widens to a double first, because that is how a generator
+    /// carries what it hands over.
+    fn hand_over(&mut self, v: Operand, ty: Ty, repr: Repr) {
+        let value = self.coerce(v, ty, repr, Repr::F64);
+        let next = self.fresh();
+        self.terminate(Term::Yield { value, ret: next });
+        self.start(next);
+    }
+
+    fn for_of(&mut self, s: &'a ForOfStatement<'a>) -> R<()> {
+        let ForStatementLeft::VariableDeclaration(decl) = &s.left else {
+            return err(self.file, s.span, "this for-of binding is not supported yet in the MIR builder");
+        };
+        let Some(d) = decl.declarations.first() else {
+            return err(self.file, s.span, "for-of without a binding");
+        };
+        let (rv, subject_ty, sr) = self.expr(&s.right)?;
+        let subject = self.materialise(rv, subject_ty.clone(), sr);
+        // An iterator is drained into an array once, rather than resumed per
+        // turn: the runtime already builds the backing array, and walking it by
+        // index keeps the loop the same shape as any other for-of.
+        // A generator is walked lazily: it may be endless, and running it to
+        // the end to build an array would not terminate. Every other subject
+        // here is a snapshot the runtime already has.
+        if let Ty::Gen(e) = subject_ty.inner().clone() {
+            return self.for_of_generator(s, d, subject, *e);
+        }
+        if let Ty::AsyncGen(e) = subject_ty.inner().clone() {
+            return self.for_of_async_generator(s, d, subject, *e, StepPair::AGEN);
+        }
+        // The same loop, against a different pair of helpers. From the loop's
+        // side an async generator and a stream are the same thing: a promise
+        // per step and a question about whether it was the last.
+        if let Ty::ReadableStream(e) = subject_ty.inner().clone() {
+            return self.for_of_async_generator(s, d, subject, *e, StepPair::STREAM);
+        }
+        let (subject, subject_ty) = match subject_ty.inner().clone() {
+            Ty::Iter(e) => {
+                self.runtime_array(&e, "iterating", s.span)?;
+                let arr_ty = Ty::Array(e);
+                let rv = self.rt_call("ts_iter_rest", vec![subject], arr_ty.clone(), Repr::F64);
+                let v = self.materialise(rv, arr_ty.clone(), Repr::F64);
+                (v, arr_ty)
+            }
+            Ty::Str => {
+                let arr_ty = Ty::Array(Box::new(Ty::Str));
+                let rv = self.rt_call("ts_str_chars", vec![subject], arr_ty.clone(), Repr::F64);
+                let v = self.materialise(rv, arr_ty.clone(), Repr::F64);
+                (v, arr_ty)
+            }
+            // Iterating a Set yields its elements and a Map its entries, which
+            // is the same dense snapshot `values()` and `entries()` build.
+            Ty::Set(e) => {
+                self.runtime_array(&e, "iterating", s.span)?;
+                let arr_ty = Ty::Array(e);
+                let rv = self.rt_call("ts_map_keys", vec![subject], arr_ty.clone(), Repr::F64);
+                let v = self.materialise(rv, arr_ty.clone(), Repr::F64);
+                (v, arr_ty)
+            }
+            Ty::Map(k, v) => {
+                let pair = Ty::Tuple(vec![(*k).clone(), (*v).clone()]);
+                let arr_ty = Ty::Array(Box::new(pair));
+                let rv = self.map_entries(subject, &k, &v, s.span)?;
+                let val = self.materialise(rv, arr_ty.clone(), Repr::F64);
+                (val, arr_ty)
+            }
+            // A query walks as its pairs, which is the same zip a `Map` gets
+            // over a different pair of helpers.
+            Ty::SearchParams => {
+                let pair = Ty::Tuple(vec![Ty::Str, Ty::Str]);
+                let arr_ty = Ty::Array(Box::new(pair));
+                let rv = self.zip_entries(
+                    subject,
+                    "ts_params_keys",
+                    "ts_params_values",
+                    &Ty::Str,
+                    &Ty::Str,
+                    s.span,
+                )?;
+                let val = self.materialise(rv, arr_ty.clone(), Repr::F64);
+                (val, arr_ty)
+            }
+            _ => (subject, subject_ty),
+        };
+        let elem = match subject_ty.inner().clone() {
+            Ty::Array(elem) => (*elem).clone(),
+            Ty::TypedArray(_) => Ty::Num,
+            other => {
+                return err(self.file, 
+                    s.span,
+                    format!("iterating {other} is not supported yet in the MIR builder"),
+                )
+            }
+        };
+        self.iterate_array(subject, elem, &d.id, &s.body, s.span, s.r#await)
+    }
+
+    /// `for...in` enumerates property names. A layout's are known at compile
+    /// time, so the loop walks a constant array of strings; an array's are its
+    /// indices, which JavaScript hands out as strings rather than numbers.
+    fn for_in(&mut self, s: &'a ForInStatement<'a>) -> R<()> {
+        let ForStatementLeft::VariableDeclaration(decl) = &s.left else {
+            return err(self.file, s.span, "this for-in binding is not supported yet in the MIR builder");
+        };
+        let Some(d) = decl.declarations.first() else {
+            return err(self.file, s.span, "for-in without a binding");
+        };
+        let (rv, ot, or_) = self.expr(&s.right)?;
+        let subject = self.materialise(rv, ot.clone(), or_);
+
+        if let Ty::Array(_) = ot.inner() {
+            return self.for_in_array(subject, &d.id, &s.body, s.span);
+        }
+        let names = self.enum_names(ot.inner(), s.span)?;
+        let _ = subject;
+        let items: Vec<Operand> = names
+            .iter()
+            .map(|n| {
+                let i = self.intern(n);
+                Operand::Const(Const::Str(i))
+            })
+            .collect();
+        let arr_ty = Ty::Array(Box::new(Ty::Str));
+        let keys = self.into_temp(
+            RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
+            arr_ty,
+            Repr::F64,
+        );
+        self.iterate_array(keys, Ty::Str, &d.id, &s.body, s.span, false)
+    }
+
+    /// The property names of a layout, in the order JavaScript enumerates
+    /// them, or why that order is not something the layout decides.
+    fn enum_names(&self, ty: &Ty, span: Span) -> R<Vec<String>> {
+        let (fields, keys, conflict) = match ty {
+            Ty::Shape(i) => {
+                let Some(sh) = self.a.shapes.get(*i as usize) else {
+                    return err(self.file, span, "unknown object layout");
+                };
+                (&sh.fields, sh.keys.clone(), sh.key_conflict)
+            }
+            // A class declares its properties once and in one order, and a
+            // base class's come first because that is the order the
+            // constructors assign them in.
+            Ty::Class(c) => {
+                let Some(ci) = self.a.classes.get(c) else {
+                    return err(self.file, span, format!("unknown class `{c}`"));
+                };
+                // A `#private` field is not a property, so nothing enumerates
+                // it. The mangled name is what keeps the two apart.
+                let keys: Vec<String> = ci
+                    .fields
+                    .iter()
+                    .map(|f| f.name.clone())
+                    .filter(|n| !n.starts_with('#'))
+                    .collect();
+                (&ci.fields, keys, false)
+            }
+            other => {
+                return err(self.file, span, format!("`{other}` has no property names to enumerate"))
+            }
+        };
+        if conflict {
+            return err(
+                self.file,
+                span,
+                "this layout was written with more than one property order, so it has no single one to enumerate",
+            );
+        }
+        // An optional property is in the layout whether or not it was ever
+        // written, and JavaScript only lists the ones that were.
+        if let Some(f) = fields.iter().find(|f| f.ty.nullish().is_some_and(|n| n.undef)) {
+            return err(
+                self.file,
+                span,
+                format!(
+                    "`{}` is optional, so whether it is a property is not something the layout records",
+                    f.name
+                ),
+            );
+        }
+        Ok(keys)
+    }
+
+    /// `for (const k in a)` over an array hands out `"0"`, `"1"`, and so on.
+    fn for_in_array(
+        &mut self,
+        subject: Operand,
+        binding: &'a BindingPattern<'a>,
+        body: &'a Statement<'a>,
+        span: Span,
+    ) -> R<()> {
+        let BindingPattern::BindingIdentifier(id) = binding else {
+            return err(self.file, span, "this for-in binding is not supported yet in the MIR builder");
+        };
+        let Some(sym) = self.sym_of(id) else { return Ok(()) };
+        let item = self.body.new_local(Ty::Str, Repr::F64, Some(id.name.to_string()));
+        self.vars.insert(sym, item);
+
+        let idx = self.body.new_temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Use(Operand::Const(Const::Int(0))),
+        ));
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let step_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let len = self.into_temp(RValue::Len(subject.clone()), Ty::Num, Repr::Int);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+
+        self.push_loop(step_b, exit);
+        self.start(body_b);
+        let text =
+            self.to_string_op(Operand::Copy(Place::Local(idx)), &Ty::Num, Repr::Int, span)?;
+        self.emit(StmtKind::Assign(Place::Local(item), RValue::Use(text)));
+        self.stmt(body)?;
+        self.terminate(Term::Goto(step_b));
+        self.pop_loop();
+
+        self.start(step_b);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(idx)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+        self.start(exit);
+        Ok(())
+    }
+
+    /// The loop both `for...of` and `for...in` reduce to: walk a dense array
+    /// by index, binding one element per turn.
+    fn iterate_array(
+        &mut self,
+        subject: Operand,
+        elem: Ty,
+        binding: &'a BindingPattern<'a>,
+        loop_body: &'a Statement<'a>,
+        span: Span,
+        awaited: bool,
+    ) -> R<()> {
+        let s_span = span;
+        // A plain name is bound once and reassigned each turn; a pattern is
+        // taken apart inside the body, where the element it destructures has
+        // already been read.
+        let bound = match binding {
+            BindingPattern::BindingIdentifier(id) => {
+                let Some(sym) = self.sym_of(id) else { return Ok(()) };
+                let var_ty = self.a.var_ty.get(&sym).cloned().unwrap_or(elem.clone());
+                let var_repr = self.var_repr(sym);
+                let l = self.body.new_local(var_ty.clone(), var_repr, Some(id.name.to_string()));
+                self.vars.insert(sym, l);
+                Some((l, var_ty, var_repr))
+            }
+            _ => None,
+        };
+
+        let idx = self.body.new_temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Use(Operand::Const(Const::Int(0))),
+        ));
+
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let step_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let len = self.into_temp(RValue::Len(subject.clone()), Ty::Num, Repr::Int);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+
+        self.push_loop(step_b, exit);
+        self.start(body_b);
+        let Some(base) = subject.local() else {
+            return err(self.file, s_span, "iterating this expression is not supported yet in the MIR builder");
+        };
+        let load = RValue::Load(Place::Index {
+            base,
+            index: Box::new(Operand::Copy(Place::Local(idx))),
+        });
+        let (load, got, er) = if awaited {
+            // `for await` waits on each element in turn. The suspension is
+            // inside the loop, so a body that parks here comes back to the
+            // same turn, with the index in the frame like any other local
+            // live across an `await`.
+            let inner = match elem.inner() {
+                Ty::Promise(t) => (**t).clone(),
+                other => other.clone(),
+            };
+            let p = self.into_temp(load, elem.clone(), Repr::F64);
+            let ir = self.elem_r(&inner);
+            let (rv, t, r) = self.await_value(p, inner, ir)?;
+            (rv, t, r)
+        } else {
+            let got = if elem.is_num() { Ty::Num } else { elem.clone() };
+            // A typed array holds bytes and the load widens them, so its
+            // element arrives as an integer whatever the whole program settled
+            // on for a `number` element elsewhere.
+            let er = match self.body.locals[base as usize].ty.inner() {
+                Ty::TypedArray(_) => Repr::Int,
+                _ => self.elem_r(&got),
+            };
+            (load, got, er)
+        };
+        match &bound {
+            Some((item, var_ty, var_repr)) => {
+                let (conv, _, _) = self.convert(load, got, er, var_ty, *var_repr);
+                self.emit(StmtKind::Assign(Place::Local(*item), conv));
+            }
+            None => {
+                let v = self.into_temp(load, got.clone(), er);
+                self.bind_pattern(binding, v, &got, er)?;
+            }
+        }
+        self.stmt(loop_body)?;
+        self.terminate(Term::Goto(step_b));
+        self.pop_loop();
+
+        self.start(step_b);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(idx)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+
+        self.start(exit);
+        Ok(())
+    }
+
+    /// `switch` falls through, so each clause's body flows into the next
+    /// unless it breaks. The tests run first, in source order, and the bodies
+    /// are chained afterwards.
+    fn switch_stmt(&mut self, s: &'a SwitchStatement<'a>) -> R<()> {
+        let (rv, dty, dr) = self.expr(&s.discriminant)?;
+        let subject = self.materialise(rv, dty.clone(), dr);
+
+        let exit = self.fresh();
+        let bodies: Vec<BlockId> = s.cases.iter().map(|_| self.fresh()).collect();
+        let mut default_target = exit;
+
+        // Tests first: a chain of comparisons ending at the default.
+        for (i, case) in s.cases.iter().enumerate() {
+            let Some(test) = &case.test else {
+                default_target = bodies[i];
+                continue;
+            };
+            let (trv, tt, tr) = self.expr_as(test, &dty, dr)?;
+            let tv = self.materialise(trv, tt, tr);
+            let hit = self.into_temp(
+                RValue::Binary(BinOp::Eq, subject.clone(), tv),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let next = self.fresh();
+            self.terminate(Term::If { cond: hit, then: bodies[i], else_: next });
+            self.start(next);
+        }
+        self.terminate(Term::Goto(default_target));
+
+        // Bodies second, each falling into the one after it.
+        self.loops.push(LoopTargets { brk: exit, cont: None, finally_depth: self.cleanups.len() });
+        for (i, case) in s.cases.iter().enumerate() {
+            self.start(bodies[i]);
+            for st in &case.consequent {
+                self.stmt(st)?;
+            }
+            let fallthrough = bodies.get(i + 1).copied().unwrap_or(exit);
+            self.terminate(Term::Goto(fallthrough));
+        }
+        self.loops.pop();
+
+        self.start(exit);
+        Ok(())
+    }
+
+    fn return_stmt(&mut self, s: &'a ReturnStatement<'a>) -> R<()> {
+        // The value is computed before the cleanups run, because a finally can
+        // see and change the state the expression read.
+        let val = match &s.argument {
+            None => None,
+            Some(e) => {
+                let (ty, repr) = self.body.ret.clone();
+                let (rv, t, r) = self.expr_as(e, &ty, repr)?;
+                Some(self.owned(rv, t, r))
+            }
+        };
+        self.run_cleanups(0)?;
+        self.terminate(Term::Return(val));
+        self.stop();
+        Ok(())
+    }
+
+    fn break_stmt(&mut self, s: &'a BreakStatement<'a>) -> R<()> {
+        let target = match &s.label {
+            Some(l) => self.labels.get(l.name.as_str()).cloned(),
+            None => self.loops.last().cloned(),
+        };
+        let Some(t) = target else {
+            return err(self.file, s.span, "break outside a loop or switch");
+        };
+        self.run_cleanups(t.finally_depth)?;
+        self.terminate(Term::Goto(t.brk));
+        self.stop();
+        Ok(())
+    }
+
+    fn continue_stmt(&mut self, s: &'a ContinueStatement<'a>) -> R<()> {
+        let target = match &s.label {
+            Some(l) => self.labels.get(l.name.as_str()).cloned(),
+            None => self.loops.last().cloned(),
+        };
+        let Some(t) = target.and_then(|t| t.cont.map(|c| (c, t.finally_depth))) else {
+            return err(self.file, s.span, "continue outside a loop");
+        };
+        self.run_cleanups(t.1)?;
+        self.terminate(Term::Goto(t.0));
+        self.stop();
+        Ok(())
+    }
+
+    /// Run everything owed above `depth`, innermost first.
+    fn run_cleanups(&mut self, depth: usize) -> R<()> {
+        for i in (depth..self.cleanups.len()).rev() {
+            match self.cleanups[i] {
+                Cleanup::Finally(block) => {
+                    for st in &block.body {
+                        self.stmt(st)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn push_loop(&mut self, cont: BlockId, brk: BlockId) {
+        let t = LoopTargets { brk, cont: Some(cont), finally_depth: self.cleanups.len() };
+        if let Some(name) = self.pending_label.take() {
+            self.labels.insert(name, t.clone());
+        }
+        self.loops.push(t);
+    }
+
+    fn pop_loop(&mut self) {
+        self.loops.pop();
+    }
+}

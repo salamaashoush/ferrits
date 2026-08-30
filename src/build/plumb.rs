@@ -1,0 +1,342 @@
+//! Blocks, temporaries, locals and the lookups into `Analysis`: what every
+//! lowering below needs and none of it is about any particular syntax.
+
+use super::*;
+
+impl<'a> Builder<'a> {
+    pub fn new(a: &'a Analysis, graph: &'a Graph<'a>) -> Builder<'a> {
+        Builder {
+            a,
+            graph,
+            file: 0,
+            body: Body::new(String::new(), (Ty::Void, Repr::Int)),
+            cur: 0,
+            vars: HashMap::default(),
+            no_grow: HashSet::default(),
+            loops: Vec::new(),
+            labels: HashMap::default(),
+            pending_label: None,
+            span: Span::default(),
+            dead: false,
+            reachable: HashSet::default(),
+            this_local: None,
+            unwind: Vec::new(),
+            unwind_entry: Vec::new(),
+            fn_thunks: std::collections::BTreeSet::new(),
+            cleanups: Vec::new(),
+            strings: Vec::new(),
+            string_index: HashMap::default(),
+            used_rt: std::collections::BTreeSet::new(),
+            globals: HashMap::default(),
+            envs: Vec::new(),
+            frames: Vec::new(),
+            frame_of: HashMap::default(),
+            extra: Vec::new(),
+            param_cells: Vec::new(),
+            param_boxes: Vec::new(),
+            param_patterns: Vec::new(),
+            taken_globals: HashSet::default(),
+            static_globals: std::collections::BTreeMap::new(),
+            json_compact: false,
+        }
+    }
+
+
+    pub(in crate::build) fn emit(&mut self, k: StmtKind) {
+        // Nothing after a return, a break or a throw can run, so it is not
+        // written down. Emitting it anyway leaves statements in a block no edge
+        // reaches, which the verifier rejects and the backend would emit for
+        // nothing.
+        if self.dead {
+            return;
+        }
+        let b = self.cur;
+        let span = self.span;
+        self.body.block(b).stmts.push(Stmt::new(k, span));
+    }
+
+    pub(in crate::build) fn terminate(&mut self, t: Term) {
+        if self.dead {
+            return;
+        }
+        let b = self.cur;
+        let span = self.span;
+        if matches!(self.body.blocks[b as usize].term, Term::Unreachable) {
+            // Naming a block as a successor is what makes it reachable, and a
+            // block nothing named is one no statement should be written into.
+            for succ in t.successors() {
+                self.reachable.insert(succ);
+            }
+            let blk = self.body.block(b);
+            blk.term = t;
+            blk.span = span;
+        }
+    }
+
+    pub(in crate::build) fn start(&mut self, b: BlockId) {
+        self.cur = b;
+        self.dead = !self.reachable.contains(&b);
+    }
+
+    /// Begin a body at a block nothing jumps to, because control arrives from
+    /// outside the graph.
+    pub(in crate::build) fn start_entry(&mut self, b: BlockId) {
+        self.reachable.insert(b);
+        self.start(b);
+    }
+
+    /// Everything from here to the next block start is unreachable.
+    pub(in crate::build) fn stop(&mut self) {
+        let dead = self.fresh();
+        self.start(dead);
+        self.dead = true;
+    }
+
+    pub(in crate::build) fn fresh(&mut self) -> BlockId {
+        self.body.new_block()
+    }
+
+    pub(in crate::build) fn temp(&mut self, ty: Ty, repr: Repr) -> LocalId {
+        self.body.new_temp(ty, repr)
+    }
+
+    pub(in crate::build) fn intern(&mut self, s: &str) -> u32 {
+        if let Some(i) = self.string_index.get(s) {
+            return *i;
+        }
+        let i = self.strings.len() as u32;
+        self.strings.push(s.to_string());
+        self.string_index.insert(s.to_string(), i);
+        i
+    }
+
+    pub(in crate::build) fn node_ty(&self, id: NodeId) -> Ty {
+        self.a.ty.get(&id).cloned().unwrap_or(Ty::Void)
+    }
+
+    /// How a variable is held. One place decides, because a caller defaulting
+    /// to an integer while a lambda defaults to a double stores i64 into a
+    /// slot the other reads as a double.
+    ///
+    /// The default is Int, which is where the demotion fixpoint starts: a
+    /// symbol with no entry was never forced to a double. Defaulting the other
+    /// way is not just slower, it stops an integer loop folding to its closed
+    /// form and turns a benchmark that finished instantly into a hundred
+    /// million float iterations.
+    pub(in crate::build) fn var_repr(&self, sym: SymbolId) -> Repr {
+        self.a.var_repr.get(&sym).copied().unwrap_or(Repr::Int)
+    }
+
+    pub(in crate::build) fn var_ty(&self, sym: SymbolId) -> Ty {
+        self.a.var_ty.get(&sym).cloned().unwrap_or(Ty::Void)
+    }
+
+    pub(in crate::build) fn node_repr(&self, id: NodeId) -> Repr {
+        self.a.repr.get(&id).copied().unwrap_or(Repr::Int)
+    }
+
+    pub(in crate::build) fn sem(&self) -> &'a Semantic<'a> {
+        &self.graph.units[self.file as usize].semantic
+    }
+
+    fn global_sym(&self, s: SymbolId) -> SymbolId {
+        SymbolId::from_usize(s.index() + self.graph.unit(self.file).sym_base)
+    }
+
+    pub(in crate::build) fn sym_of(&self, id: &BindingIdentifier) -> Option<SymbolId> {
+        Some(self.global_sym(id.symbol_id.get()?))
+    }
+
+    /// The binding a reference names, with an imported one resolved to the
+    /// binding it was exported from.
+    pub(in crate::build) fn sym_of_ref(&self, id: &IdentifierReference) -> Option<SymbolId> {
+        let s = self.sem().scoping().get_reference(id.reference_id()).symbol_id()?;
+        let g = self.global_sym(s);
+        Some(self.a.alias.get(&g).copied().unwrap_or(g))
+    }
+
+    pub(in crate::build) fn fn_key(&self, name: &str) -> Option<&String> {
+        self.a.fn_scope[self.file as usize].get(name)
+    }
+
+    pub(in crate::build) fn fn_sig(&self, name: &str) -> Option<&FnSig> {
+        self.a.fns.get(self.fn_key(name)?)
+    }
+
+    pub(in crate::build) fn class_key(&self, name: &str) -> Option<&String> {
+        self.a.class_scope[self.file as usize].get(name)
+    }
+
+    /// The enum an expression names.
+    pub(in crate::build) fn enum_value(&self, e: &Expression<'_>) -> Option<String> {
+        let Expression::Identifier(id) = e else { return None };
+        if self.sym_of_ref(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) {
+            return None;
+        }
+        self.a.enum_scope[self.file as usize].get(id.name.as_str()).cloned()
+    }
+
+    /// A member's value as a constant, which is all an enum ever becomes.
+    pub(in crate::build) fn enum_const(&mut self, val: &crate::infer::EnumVal) -> (RValue, Ty, Repr) {
+        match val {
+            crate::infer::EnumVal::Num(x) => {
+                if crate::infer::is_integral(*x) {
+                    (
+                        RValue::Use(Operand::Const(Const::Int(*x as i64))),
+                        Ty::Num,
+                        Repr::Int,
+                    )
+                } else {
+                    (
+                        RValue::Use(Operand::Const(Const::F64(x.to_bits()))),
+                        Ty::Num,
+                        Repr::F64,
+                    )
+                }
+            }
+            crate::infer::EnumVal::Str(t) => {
+                let i = self.intern(t);
+                (RValue::Use(Operand::Const(Const::Str(i))), Ty::Str, Repr::F64)
+            }
+        }
+    }
+
+    /// The class an expression names, when it is the class itself rather than
+    /// an instance of one.
+    pub(in crate::build) fn class_value(&self, e: &Expression<'_>) -> Option<String> {
+        let Expression::Identifier(id) = e else { return None };
+        if self.sym_of_ref(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) {
+            return None;
+        }
+        self.class_key(id.name.as_str()).cloned()
+    }
+
+    pub(in crate::build) fn module_binding(&self, d: &VariableDeclarator<'_>) -> bool {
+        d.init
+            .as_ref()
+            .and_then(crate::loader::module_specifier)
+            .is_some_and(|s| self.graph.unit(self.file).dep(s).is_some())
+    }
+
+    /// The files with code in them, in the order their bodies run. A `.d.ts`
+    /// has no code, only signatures, so nothing here visits one.
+    pub(in crate::build) fn code_files(&self) -> Vec<FileId> {
+        self.graph
+            .order
+            .iter()
+            .copied()
+            .filter(|f| !self.graph.unit(*f).declaration)
+            .collect()
+    }
+
+    /// Runs over every file with code in it, in dependency order, with `file`
+    /// set.
+    pub(in crate::build) fn each_file<T>(
+        &mut self,
+        mut pass: impl FnMut(&mut Self, &'a [Statement<'a>]) -> R<Vec<T>>,
+    ) -> R<Vec<T>> {
+        let mut out = Vec::new();
+        for f in self.code_files() {
+            self.file = f;
+            let body = &self.graph.unit(f).program.body;
+            out.extend(pass(self, body)?);
+        }
+        Ok(out)
+    }
+
+    /// Assign an rvalue into a fresh temporary and return it as an operand.
+    pub(in crate::build) fn into_temp(&mut self, rv: RValue, ty: Ty, repr: Repr) -> Operand {
+        let t = self.temp(ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(t), rv));
+        Operand::Copy(Place::Local(t))
+    }
+
+    /// Every module global, with what it holds. A store into one replaces a
+    /// value nothing else is holding, so the release pass needs the type.
+    pub fn global_types(&self) -> Vec<(String, Ty)> {
+        self.globals.values().map(|(n, t, _)| (n.clone(), t.clone())).collect()
+    }
+
+    /// The pad in this function that a `throw` at the current point is caught
+    /// by, which is only ever an enclosing `try`.
+    pub(in crate::build) fn catch_target(&mut self) -> Option<BlockId> {
+        if let Some(b) = self.unwind.last() {
+            return Some(*b);
+        }
+        // A coroutine's stack came from `makecontext` and does not chain back
+        // to the scheduler, so an exception with no pad in this body would
+        // unwind off the end of it. The catch-all turns it into a rejection.
+        if self.body.coroutine.is_some() {
+            return Some(self.fallback_pad());
+        }
+        None
+    }
+
+    /// The block a call at the current point unwinds to.
+    ///
+    /// Inside a `try` that is the handler. Outside one it is this body's
+    /// fallback pad, because the frame may still own counted values that an
+    /// exception passing through would otherwise strand: that is the whole of
+    /// the leak in `examples/leaks/throw_across_frames.ts`. Whether the pad is
+    /// worth emitting is decided in `rc.rs` once it is known what actually
+    /// dies on the edge, so recording it here costs nothing when the answer is
+    /// nothing.
+    pub(in crate::build) fn unwind_target(&mut self) -> Option<BlockId> {
+        if let Some(b) = self.unwind.last() {
+            return Some(*b);
+        }
+        Some(self.fallback_pad())
+    }
+
+    /// This body's fallback pad, made on first use. A coroutine's is a
+    /// catch-all rather than a `Resume`: its stack came from `makecontext` and
+    /// does not chain back to the scheduler, so an exception that walked out of
+    /// the body would have nowhere to go. `finish_coroutine_pad` fills it in.
+    fn fallback_pad(&mut self) -> BlockId {
+        if let Some(b) = self.body.fallback_pad {
+            return b;
+        }
+        let b = self.body.new_block();
+        if self.body.coroutine.is_some() {
+            self.used_rt.insert("ts_task_reject_current");
+            let rv = RValue::Call {
+                func: Callee::Runtime("ts_task_reject_current"),
+                args: Vec::new(),
+            };
+            let blk = &mut self.body.blocks[b as usize];
+            blk.catches = true;
+            blk.stmts.push(Stmt::new(StmtKind::Eval(rv), Span::default()));
+            // The promise is already settled by the line above, and settling
+            // twice is a no-op, so this is only how the body returns.
+            blk.term = Term::Return(None);
+        } else {
+            self.body.blocks[b as usize].term = Term::Resume;
+        }
+        self.body.fallback_pad = Some(b);
+        b
+    }
+
+
+    /// A temporary whose slot holds a pointer to a value rather than the value.
+    /// The runtime hands back a slot to write into for push and friends, and
+    /// this is how the graph names "the thing that pointer points at".
+    fn boxed_temp(&mut self, ty: Ty, repr: Repr) -> LocalId {
+        let l = self.body.new_temp(ty, repr);
+        self.body.locals[l as usize].boxed = true;
+        l
+    }
+
+    /// A boxed temporary holding an interior pointer into `base`, which is what
+    /// every runtime helper that hands back a slot returns. The container has
+    /// to outlive the load or store that goes through it.
+    pub(in crate::build) fn slot_temp(&mut self, ty: Ty, repr: Repr, base: &Operand) -> LocalId {
+        let l = self.boxed_temp(ty, repr);
+        self.body.locals[l as usize].borrows = base.local();
+        l
+    }
+
+
+    pub(in crate::build) fn rt_call_args(&self, name: &'static str, args: Vec<Operand>) -> RValue {
+        RValue::Call { func: Callee::Runtime(name), args }
+    }
+}
