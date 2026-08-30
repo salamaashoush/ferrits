@@ -1,6 +1,7 @@
 //! `Map` and `Set`, and the pair sequence both walk as.
 
 use super::super::*;
+use super::Cx;
 
 impl<'a> Builder<'a> {
     /// `map.entries()` and `for...of` over a Map both want an array of `[K, V]`
@@ -357,4 +358,12 @@ impl<'a> Builder<'a> {
             (n, Operand::Const(Const::Undef))
         }
     }
+}
+
+/// `Map` and `Set` together: the receiver is what says which, and the two
+/// share every member whose name they share.
+pub fn method<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let base = cx.recv_ty.clone();
+    b.collection_method(cx.name(), recv, &base, cx.call, cx.ty, cx.repr, cx.span)
 }

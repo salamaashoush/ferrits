@@ -30,7 +30,7 @@ members! {
         // chunk: the flag is read off the literal at the call site, exactly as
         // the constructor's two are, so it is `Custom` rather than a position
         // in the list below.
-        opt0 decode(Bytes, Bool) -> Str = Lower::Custom;
+        opt0 decode(Bytes, Bool) -> Str = Lower::Custom(crate::build::lower::text::decode);
 
         // Answers `{ read, written }`, which is an object layout the runtime
         // would have to be given.

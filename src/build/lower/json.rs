@@ -4,6 +4,7 @@
 //! dispatch per value: the walk is emitted where the call is.
 
 use super::super::*;
+use super::Cx;
 
 impl<'a> Builder<'a> {
     /// `JSON.stringify(value, null, space)`, as the walk over the value's type.
@@ -409,4 +410,8 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Eval(call));
         Ok(())
     }
+}
+
+pub fn stringify<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    b.json_stringify(cx.call, cx.span)
 }

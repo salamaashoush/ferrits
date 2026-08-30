@@ -5,12 +5,12 @@ use super::*;
 
 members! {
     "Set.prototype" {
-        fn add(Elem) -> Self = Lower::Custom;
-        fn has(Elem) -> Bool = Lower::Custom;
-        fn delete(Elem) -> Bool = Lower::Custom;
-        fn clear() -> Void = Lower::Custom;
-        fn keys() -> (Iter<Elem>) = Lower::Custom;
-        fn values() -> (Iter<Elem>) = Lower::Custom;
-        fn entries() -> (Iter<(Tuple<Elem, Elem>)>) = Lower::Custom;
+        fn add(Elem) -> Self = Lower::Custom(crate::build::lower::collection::method);
+        fn has(Elem) -> Bool = Lower::Custom(crate::build::lower::collection::method);
+        fn delete(Elem) -> Bool = Lower::Custom(crate::build::lower::collection::method);
+        fn clear() -> Void = Lower::Custom(crate::build::lower::collection::method);
+        fn keys() -> (Iter<Elem>) = Lower::Custom(crate::build::lower::collection::method);
+        fn values() -> (Iter<Elem>) = Lower::Custom(crate::build::lower::collection::method);
+        fn entries() -> (Iter<(Tuple<Elem, Elem>)>) = Lower::Custom(crate::build::lower::collection::method);
     }
 }

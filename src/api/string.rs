@@ -87,8 +87,8 @@ members! {
         // A string is already itself, which is what both of these answer.
         // They are here because a program written against the standard calls
         // them, and refusing a no-op is a stop for nothing.
-        fn valueOf() -> Str = Lower::Custom;
-        fn toString() -> Str = Lower::Custom;
+        fn valueOf() -> Str = Lower::Custom(crate::build::lower::string::identity);
+        fn toString() -> Str = Lower::Custom(crate::build::lower::string::identity);
 
         // Strings here are UTF-8, which cannot hold a lone surrogate, so every
         // one of them is well formed and the repair is the identity.

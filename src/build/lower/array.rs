@@ -1,6 +1,7 @@
 //! `Array.prototype`, and the iteration its methods share.
 
 use super::super::*;
+use super::Cx;
 
 impl<'a> Builder<'a> {
     pub(in crate::build) fn array_method(
@@ -553,4 +554,15 @@ impl<'a> Builder<'a> {
         }
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
     }
+}
+
+/// Every `Array.prototype` member the table marks `Custom`.
+///
+/// One entry rather than nineteen, because the lowering is one `match` over a
+/// receiver that has already been evaluated: splitting it would mean nineteen
+/// copies of that preamble.
+pub fn method<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let elem = crate::api::elem_of(&cx.recv_ty);
+    b.array_method(cx.name(), recv, &elem, cx.call, cx.ty, cx.repr, cx.span)
 }

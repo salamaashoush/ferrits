@@ -2,6 +2,7 @@
 //! the format specifiers that change it.
 
 use super::super::*;
+use super::Cx;
 
 impl<'a> Builder<'a> {
     fn console_log(&mut self, c: &'a CallExpression<'a>, to_err: bool) -> R<(RValue, Ty, Repr)> {
@@ -1211,3 +1212,28 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 }
+
+/// Every `console` member, and the same walk for a method on a `Console`.
+pub fn member<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    b.console_member(cx.name(), cx.call, cx.span)
+}
+
+/// `util.format` and `util.inspect`, which are the console's own walk with
+/// the result kept rather than written.
+pub fn util_text<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    b.util_text(cx.name(), cx.call)
+}
+
+/// A method on a `Console`, which is the global's run against that object's
+/// own streams: bind it, run the same walk `console` runs, and put the
+/// previous one back. One implementation, which is what node has too.
+pub fn bound_member<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let was = b.rt_call("ts_console_bind", vec![recv], Ty::Undef, Repr::F64);
+    let was = b.into_temp(was, Ty::Undef, Repr::F64);
+    let out = b.console_member(cx.name(), cx.call, cx.span)?;
+    let back = b.rt_call("ts_console_unbind", vec![was], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(back));
+    Ok(out)
+}
+

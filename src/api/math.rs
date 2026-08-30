@@ -61,17 +61,17 @@ members! {
         // half, and past 2^52. `runtime/math.c` says what each of those is.
         fn round(Num) -> Num = Lower::Rt("ts_math_round", &[At(0)]);
         // `imul` and `sign` are arithmetic rather than a call.
-        fn sign(Num) -> Num = Lower::Custom;
-        fn imul(Num, Num) -> Num = Lower::Custom;
-        fn random() -> Num = Lower::Custom;
+        fn sign(Num) -> Num = Lower::Custom(crate::build::lower::math::custom);
+        fn imul(Num, Num) -> Num = Lower::Custom(crate::build::lower::math::custom);
+        fn random() -> Num = Lower::Custom(crate::build::lower::math::custom);
 
         // Any number of arguments, and the arity decides the answer rather
         // than only the work: `hypot` has one reduction for three arguments
         // and another for four, and V8 branches on the same boundary.
-        rest min(Num) -> Num = Lower::Custom;
-        rest max(Num) -> Num = Lower::Custom;
-        rest hypot(Num) -> Num = Lower::Custom;
-        rest pow(Num, Num) -> Num = Lower::Custom;
+        rest min(Num) -> Num = Lower::Custom(crate::build::lower::math::custom);
+        rest max(Num) -> Num = Lower::Custom(crate::build::lower::math::custom);
+        rest hypot(Num) -> Num = Lower::Custom(crate::build::lower::math::custom);
+        rest pow(Num, Num) -> Num = Lower::Custom(crate::build::lower::math::custom);
 
         // ES2026, and node has neither yet. `sumPrecise` is the exactly
         // rounded sum, so the order of the arguments cannot move it.

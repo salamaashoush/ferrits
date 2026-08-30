@@ -33,6 +33,6 @@ members! {
         fn toLocaleString() -> Str = Lower::Todo;
 
         // A number is already itself.
-        fn valueOf() -> Num = Lower::Custom;
+        fn valueOf() -> Num = Lower::Custom(crate::build::lower::number::value_of);
     }
 }

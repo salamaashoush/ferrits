@@ -1,6 +1,7 @@
 //! The `Object` statics.
 
 use super::super::*;
+use super::Cx;
 
 impl<'a> Builder<'a> {
     /// `Object.keys`, `Object.values` and `Object.entries` over a structural
@@ -143,4 +144,8 @@ impl<'a> Builder<'a> {
             ),
         }
     }
+}
+
+pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    b.object_static(cx.call, cx.name(), cx.ty, cx.repr)
 }

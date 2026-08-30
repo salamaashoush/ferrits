@@ -26,6 +26,6 @@ members! {
         // test is a branch and only the branch that has an element allocates.
         // A negative index counts back from the end, which is the whole
         // difference between this and `b[i]`.
-        fn at(Num) -> (Opt<Num>) = Lower::Custom;
+        fn at(Num) -> (Opt<Num>) = Lower::Custom(crate::build::lower::bytes::method);
     }
 }

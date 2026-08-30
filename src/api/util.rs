@@ -14,14 +14,14 @@ use super::*;
 members! {
     "util" {
         // The walk `console.log` uses, with the sink swapped for a buffer.
-        rest format() -> Str = Lower::Custom;
+        rest format() -> Str = Lower::Custom(crate::build::lower::console::util_text);
         // Declared and not built: the options are what makes it different from
         // `format`, and `colors` and `depth` both change the output. Accepting
         // the object and ignoring it would answer something node does not.
         rest formatWithOptions() -> Str = Lower::Todo;
         // One value, written as it would appear inside a container: a string
         // comes back quoted, which is the difference from `format("%s", x)`.
-        rest inspect() -> Str = Lower::Custom;
+        rest inspect() -> Str = Lower::Custom(crate::build::lower::console::util_text);
 
         // Pure string work, and none of it needs a type the checker has to
         // narrow first.
@@ -67,47 +67,47 @@ members! {
     // program that guards on one has no test left in it at all. node has to
     // look at the value.
     "util.types" {
-        fn isAnyArrayBuffer(Str) -> Bool = Lower::Custom;
-        fn isArrayBuffer(Str) -> Bool = Lower::Custom;
-        fn isArgumentsObject(Str) -> Bool = Lower::Custom;
-        fn isArrayBufferView(Str) -> Bool = Lower::Custom;
-        fn isAsyncFunction(Str) -> Bool = Lower::Custom;
-        fn isBigInt64Array(Str) -> Bool = Lower::Custom;
-        fn isBigUint64Array(Str) -> Bool = Lower::Custom;
-        fn isBooleanObject(Str) -> Bool = Lower::Custom;
-        fn isBoxedPrimitive(Str) -> Bool = Lower::Custom;
-        fn isCryptoKey(Str) -> Bool = Lower::Custom;
-        fn isDataView(Str) -> Bool = Lower::Custom;
-        fn isDate(Str) -> Bool = Lower::Custom;
-        fn isExternal(Str) -> Bool = Lower::Custom;
-        fn isFloat16Array(Str) -> Bool = Lower::Custom;
-        fn isFloat32Array(Str) -> Bool = Lower::Custom;
-        fn isFloat64Array(Str) -> Bool = Lower::Custom;
-        fn isGeneratorFunction(Str) -> Bool = Lower::Custom;
-        fn isGeneratorObject(Str) -> Bool = Lower::Custom;
-        fn isInt8Array(Str) -> Bool = Lower::Custom;
-        fn isInt16Array(Str) -> Bool = Lower::Custom;
-        fn isInt32Array(Str) -> Bool = Lower::Custom;
-        fn isKeyObject(Str) -> Bool = Lower::Custom;
-        fn isMap(Str) -> Bool = Lower::Custom;
-        fn isMapIterator(Str) -> Bool = Lower::Custom;
-        fn isModuleNamespaceObject(Str) -> Bool = Lower::Custom;
-        fn isNativeError(Str) -> Bool = Lower::Custom;
-        fn isNumberObject(Str) -> Bool = Lower::Custom;
-        fn isPromise(Str) -> Bool = Lower::Custom;
-        fn isProxy(Str) -> Bool = Lower::Custom;
-        fn isRegExp(Str) -> Bool = Lower::Custom;
-        fn isSet(Str) -> Bool = Lower::Custom;
-        fn isSetIterator(Str) -> Bool = Lower::Custom;
-        fn isSharedArrayBuffer(Str) -> Bool = Lower::Custom;
-        fn isStringObject(Str) -> Bool = Lower::Custom;
-        fn isSymbolObject(Str) -> Bool = Lower::Custom;
-        fn isTypedArray(Str) -> Bool = Lower::Custom;
-        fn isUint8Array(Str) -> Bool = Lower::Custom;
-        fn isUint8ClampedArray(Str) -> Bool = Lower::Custom;
-        fn isUint16Array(Str) -> Bool = Lower::Custom;
-        fn isUint32Array(Str) -> Bool = Lower::Custom;
-        fn isWeakMap(Str) -> Bool = Lower::Custom;
-        fn isWeakSet(Str) -> Bool = Lower::Custom;
+        fn isAnyArrayBuffer(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isArrayBuffer(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isArgumentsObject(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isArrayBufferView(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isAsyncFunction(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isBigInt64Array(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isBigUint64Array(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isBooleanObject(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isBoxedPrimitive(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isCryptoKey(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isDataView(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isDate(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isExternal(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isFloat16Array(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isFloat32Array(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isFloat64Array(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isGeneratorFunction(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isGeneratorObject(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isInt8Array(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isInt16Array(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isInt32Array(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isKeyObject(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isMap(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isMapIterator(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isModuleNamespaceObject(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isNativeError(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isNumberObject(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isPromise(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isProxy(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isRegExp(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isSet(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isSetIterator(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isSharedArrayBuffer(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isStringObject(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isSymbolObject(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isTypedArray(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isUint8Array(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isUint8ClampedArray(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isUint16Array(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isUint32Array(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isWeakMap(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isWeakSet(Str) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
     }
 }

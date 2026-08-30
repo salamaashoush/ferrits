@@ -87,14 +87,14 @@ members! {
         // the zip of them. A tuple is a layout the compiler lays out and the
         // runtime knows nothing about, so `entries` is `Custom` for the same
         // reason `map.entries()` is.
-        fn keys() -> (Iter<Str>) = Lower::Custom;
-        fn values() -> (Iter<Str>) = Lower::Custom;
-        fn entries() -> (Iter<(Tuple<Str, Str>)>) = Lower::Custom;
+        fn keys() -> (Iter<Str>) = Lower::Custom(crate::build::lower::url::iterate);
+        fn values() -> (Iter<Str>) = Lower::Custom(crate::build::lower::url::iterate);
+        fn entries() -> (Iter<(Tuple<Str, Str>)>) = Lower::Custom(crate::build::lower::url::iterate);
 
         // The value first and the name second, which is the standard's order
         // and the opposite of the one a reader expects. It is `Custom` because
         // it is a loop around a closure rather than a call: the two snapshots
         // are walked together the way `entries` zips them.
-        fn forEach((Fn(Str, Str) -> Void)) -> Void = Lower::Custom;
+        fn forEach((Fn(Str, Str) -> Void)) -> Void = Lower::Custom(crate::build::lower::url::for_each);
     }
 }

@@ -226,7 +226,7 @@ mod member;
 mod new;
 mod plumb;
 mod stmt;
-mod lower;
+pub mod lower;
 
 /// The numeric constants `Math` and `Number` expose. These are values, not
 /// calls, so they fold into the instruction that uses them.

@@ -1,6 +1,7 @@
 //! `Promise`: its combinators, and the reaction a `then` or an `await` installs.
 
 use super::super::*;
+use super::Cx;
 
 impl<'a> Builder<'a> {
     /// An array the runtime built rather than the compiler.
@@ -714,4 +715,185 @@ impl<'a> Builder<'a> {
         );
         Ok((rv, ty.clone(), repr))
     }
+
+    /// The `Promise` statics. Each is control flow rather than a call: what a
+    /// combinator answers depends on how many promises it was given and what
+    /// they hold, which is a shape the table cannot describe.
+    pub(in crate::build) fn promise_static(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        prop: &str,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+            let rv = match prop {
+                "all" => {
+                    let Some(e) =
+                        c.arguments.first().and_then(|a| a.as_expression())
+                    else {
+                        return err(self.file, span, "`Promise.all` takes an array");
+                    };
+                    let (arv, at, ar) = self.expr(e)?;
+                    let arr = self.materialise(arv, at, ar);
+                    if let Ty::Promise(inner) = ty.inner() {
+                        if let Ty::Array(el) = inner.inner() {
+                            self.runtime_array(el, "Promise.all", span)?;
+                        }
+                    }
+                    self.rt_call("ts_promise_all", vec![arr], ty.clone(), repr)
+                }
+                "withResolvers" => {
+                    // The promise and the two closures over
+                    // it, packed into the object the caller
+                    // destructures. Nothing here is new: this
+                    // is `new Promise`'s pieces without the
+                    // executor to hand them to.
+                    let Ty::Shape(shape) = ty.inner().clone() else {
+                        return err(
+                            self.file,
+                            span,
+                            "`Promise.withResolvers` answers with an object",
+                        );
+                    };
+                    let sh = self.a.shapes[shape as usize].clone();
+                    let (_, pf) =
+                        sh.field("promise").expect("a promise field");
+                    let pty = pf.ty.clone();
+                    let inner = match pty.inner() {
+                        Ty::Promise(t) => (**t).clone(),
+                        _ => Ty::Void,
+                    };
+                    let prv = self.rt_call(
+                        "ts_promise_new_of",
+                        vec![Operand::Const(Const::ElemOps(inner.clone()))],
+                        pty.clone(),
+                        Repr::F64,
+                    );
+                    let p = self.materialise(prv, pty, Repr::F64);
+                    let resolve = self.resolve_closure(&p, &inner);
+                    let reject = self.reject_closure(&p);
+                    let mut fields: Vec<(usize, Operand)> = vec![
+                        (sh.field("promise").expect("promise").0, p),
+                        (sh.field("reject").expect("reject").0, reject),
+                        (sh.field("resolve").expect("resolve").0, resolve),
+                    ];
+                    fields.sort_by_key(|(i, _)| *i);
+                    RValue::Object {
+                        shape,
+                        fields: fields.into_iter().map(|(_, o)| o).collect(),
+                    }
+                }
+                "any" => {
+                    let Some(e) =
+                        c.arguments.first().and_then(|a| a.as_expression())
+                    else {
+                        return err(
+                            self.file,
+                            span,
+                            "`Promise.any` takes an array",
+                        );
+                    };
+                    return self.promise_any(e, &ty, repr, span);
+                }
+                "allSettled" => {
+                    let Some(e) =
+                        c.arguments.first().and_then(|a| a.as_expression())
+                    else {
+                        return err(
+                            self.file,
+                            span,
+                            "`Promise.allSettled` takes an array",
+                        );
+                    };
+                    return self.all_settled(e, &ty, repr, span);
+                }
+                "resolve" => {
+                    let held = match ty.inner() {
+                        Ty::Promise(t) => (**t).clone(),
+                        _ => Ty::Void,
+                    };
+                    match c.arguments.first().and_then(|a| a.as_expression())
+                    {
+                        Some(e) => {
+                            let (rv, t, r) = self.expr(e)?;
+                            let o = self.materialise(rv, t.clone(), r);
+                            self.resolved_promise(o, t, r, ty.clone(), repr)
+                        }
+                        None => self.rt_call(
+                            "ts_promise_resolved",
+                            vec![
+                                Operand::Const(Const::Int(0)),
+                                Operand::Const(Const::ElemOps(held)),
+                            ],
+                            ty.clone(),
+                            repr,
+                        ),
+                    }
+                }
+                "reject" => {
+                    let Some(e) =
+                        c.arguments.first().and_then(|a| a.as_expression())
+                    else {
+                        return err(self.file, span, "`Promise.reject` takes a value");
+                    };
+                    let (rv, t, r) = self.expr(e)?;
+                    let o = self.materialise(rv, t.clone(), r);
+                    self.rt_call(
+                        "ts_promise_rejected",
+                        vec![o, Operand::Const(Const::ElemOps(t))],
+                        ty.clone(),
+                        repr,
+                    )
+                }
+                "race" => {
+                    let Some(e) =
+                        c.arguments.first().and_then(|a| a.as_expression())
+                    else {
+                        return err(self.file, span, "`Promise.race` takes an array");
+                    };
+                    let (arv, at, ar) = self.expr(e)?;
+                    let arr = self.materialise(arv, at, ar);
+                    let held = match ty.inner() {
+                        Ty::Promise(t) => (**t).clone(),
+                        _ => Ty::Void,
+                    };
+                    self.rt_call(
+                        "ts_promise_race",
+                        vec![arr, Operand::Const(Const::ElemOps(held))],
+                        ty.clone(),
+                        repr,
+                    )
+                }
+                other => {
+                    return err(self.file, 
+                        span,
+                        format!("`Promise.{other}` is not supported yet in the MIR builder"),
+                    )
+                }
+        };
+        Ok((rv, ty, repr))
+    }
 }
+
+pub fn reaction<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let (c, ty, repr, m_span) = (cx.call, cx.ty.clone(), cx.repr, cx.span);
+    let prop = cx.name();
+    let value = crate::api::elem_of(&cx.recv_ty);
+    let kind = match prop {
+                "then" => Reaction::Then,
+                "catch" => Reaction::Catch,
+                _ => Reaction::Finally,
+            };
+            let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(b.file, m_span, format!("`{prop}` takes a callback"));
+            };
+            b.promise_reaction(recv, &value, e, &ty, repr, m_span, kind)
+}
+
+/// The `Promise` statics, from the table rather than from a case in `call`.
+pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    b.promise_static(cx.call, cx.name(), cx.ty.clone(), cx.repr, cx.span)
+}
+

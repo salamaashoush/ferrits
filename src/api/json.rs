@@ -25,7 +25,7 @@ use super::*;
 
 members! {
     "JSON" {
-        opt1 stringify(Str, Str, Num) -> Str = Lower::Custom;
+        opt1 stringify(Str, Str, Num) -> Str = Lower::Custom(crate::build::lower::json::stringify);
         fn parse(Str) -> Str = Lower::Todo;
     }
 }

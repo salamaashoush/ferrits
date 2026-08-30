@@ -8,14 +8,14 @@ use super::*;
 
 members! {
     "" {
-        opt1 parseInt(Str, Num) -> Num = Lower::Custom;
-        fn parseFloat(Str) -> Num = Lower::Custom;
-        fn isNaN(Num) -> Bool = Lower::Custom;
-        fn isFinite(Num) -> Bool = Lower::Custom;
-        fn String(Num) -> Str = Lower::Custom;
-        fn Number(Str) -> Num = Lower::Custom;
-        fn setTimeout((Fn() -> Void), Num) -> Void = Lower::Custom;
-        fn queueMicrotask((Fn() -> Void)) -> Void = Lower::Custom;
+        opt1 parseInt(Str, Num) -> Num = Lower::Custom(crate::build::lower::globals::call);
+        fn parseFloat(Str) -> Num = Lower::Custom(crate::build::lower::globals::call);
+        fn isNaN(Num) -> Bool = Lower::Custom(crate::build::lower::globals::call);
+        fn isFinite(Num) -> Bool = Lower::Custom(crate::build::lower::globals::call);
+        fn String(Num) -> Str = Lower::Custom(crate::build::lower::globals::call);
+        fn Number(Str) -> Num = Lower::Custom(crate::build::lower::globals::call);
+        fn setTimeout((Fn() -> Void), Num) -> Void = Lower::Custom(crate::build::lower::globals::call);
+        fn queueMicrotask((Fn() -> Void)) -> Void = Lower::Custom(crate::build::lower::globals::call);
 
         opt1 setInterval((Fn() -> Void), Num) -> Num = Lower::Todo;
         fn clearTimeout(Num) -> Void = Lower::Todo;

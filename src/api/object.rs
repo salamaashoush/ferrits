@@ -7,9 +7,9 @@ members! {
     "Object" {
         // The property order these three agree on is the layout order, which
         // is what `for...in` walks too.
-        fn keys(Str) -> [Str] = Lower::Custom;
-        fn values(Str) -> [Str] = Lower::Custom;
-        fn entries(Str) -> [(Tuple<Str, Str>)] = Lower::Custom;
+        fn keys(Str) -> [Str] = Lower::Custom(crate::build::lower::object::statik);
+        fn values(Str) -> [Str] = Lower::Custom(crate::build::lower::object::statik);
+        fn entries(Str) -> [(Tuple<Str, Str>)] = Lower::Custom(crate::build::lower::object::statik);
 
         fn assign(Str, Str) -> Str = Lower::Todo;
         fn freeze(Str) -> Str = Lower::Todo;

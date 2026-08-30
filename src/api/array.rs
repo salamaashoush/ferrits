@@ -15,27 +15,27 @@ use super::*;
 
 members! {
     "Array.prototype" {
-        fn push(Elem) -> Num = Lower::Custom;
+        fn push(Elem) -> Num = Lower::Custom(crate::build::lower::array::method);
         // The lib types these as `T | undefined`, and they are.
-        fn pop() -> (Opt<Elem>) = Lower::Custom;
-        fn shift() -> (Opt<Elem>) = Lower::Custom;
-        fn unshift(Elem) -> Num = Lower::Custom;
+        fn pop() -> (Opt<Elem>) = Lower::Custom(crate::build::lower::array::method);
+        fn shift() -> (Opt<Elem>) = Lower::Custom(crate::build::lower::array::method);
+        fn unshift(Elem) -> Num = Lower::Custom(crate::build::lower::array::method);
 
-        fn indexOf(Elem) -> Num = Lower::Custom;
-        fn lastIndexOf(Elem) -> Num = Lower::Custom;
-        fn includes(Elem) -> Bool = Lower::Custom;
+        fn indexOf(Elem) -> Num = Lower::Custom(crate::build::lower::array::method);
+        fn lastIndexOf(Elem) -> Num = Lower::Custom(crate::build::lower::array::method);
+        fn includes(Elem) -> Bool = Lower::Custom(crate::build::lower::array::method);
 
-        opt0 join(Str) -> Str = Lower::Custom;
-        opt0 slice(Num, Num) -> Self = Lower::Custom;
-        fn concat(Self) -> Self = Lower::Custom;
-        fn reverse() -> Self = Lower::Custom;
-        fn fill(Elem) -> Self = Lower::Custom;
+        opt0 join(Str) -> Str = Lower::Custom(crate::build::lower::array::method);
+        opt0 slice(Num, Num) -> Self = Lower::Custom(crate::build::lower::array::method);
+        fn concat(Self) -> Self = Lower::Custom(crate::build::lower::array::method);
+        fn reverse() -> Self = Lower::Custom(crate::build::lower::array::method);
+        fn fill(Elem) -> Self = Lower::Custom(crate::build::lower::array::method);
 
-        fn forEach((Fn(Elem, Num) -> Void)) -> Void = Lower::Custom;
-        fn filter((Fn(Elem, Num) -> Bool)) -> Self = Lower::Custom;
-        fn findIndex((Fn(Elem, Num) -> Bool)) -> Num = Lower::Custom;
-        fn some((Fn(Elem, Num) -> Bool)) -> Bool = Lower::Custom;
-        fn every((Fn(Elem, Num) -> Bool)) -> Bool = Lower::Custom;
-        opt0 sort((Fn(Elem, Elem) -> Num)) -> Self = Lower::Custom;
+        fn forEach((Fn(Elem, Num) -> Void)) -> Void = Lower::Custom(crate::build::lower::array::method);
+        fn filter((Fn(Elem, Num) -> Bool)) -> Self = Lower::Custom(crate::build::lower::array::method);
+        fn findIndex((Fn(Elem, Num) -> Bool)) -> Num = Lower::Custom(crate::build::lower::array::method);
+        fn some((Fn(Elem, Num) -> Bool)) -> Bool = Lower::Custom(crate::build::lower::array::method);
+        fn every((Fn(Elem, Num) -> Bool)) -> Bool = Lower::Custom(crate::build::lower::array::method);
+        opt0 sort((Fn(Elem, Elem) -> Num)) -> Self = Lower::Custom(crate::build::lower::array::method);
     }
 }

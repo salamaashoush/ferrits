@@ -1,6 +1,7 @@
 //! The `Number` statics.
 
 use super::super::*;
+use super::Cx;
 
 impl<'a> Builder<'a> {
     /// `Number.isInteger` and friends, which are tests rather than calls into
@@ -89,4 +90,22 @@ impl<'a> Builder<'a> {
             ),
         }
     }
+}
+
+/// `Number.prototype.valueOf`, which is the receiver.
+pub fn value_of<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    Ok(b.convert(RValue::Use(recv), Ty::Num, cx.repr, &cx.ty, cx.repr))
+}
+
+/// The `Number` statics, which the checker has already given a type.
+pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    b.number_static(cx.call, cx.name(), cx.ty, cx.repr)
+}
+
+pub fn value_of_arm<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let (_, ty, repr, _) = (cx.call, cx.ty.clone(), cx.repr, cx.span);
+            let r = b.operand_repr(&recv);
+            Ok(b.convert(RValue::Use(recv), Ty::Num, r, &ty, repr))
 }

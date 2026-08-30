@@ -10,13 +10,13 @@ use super::*;
 
 members! {
     "Map.prototype" {
-        fn get(Key) -> (Opt<Val>) = Lower::Custom;
-        fn set(Key, Val) -> Self = Lower::Custom;
-        fn has(Key) -> Bool = Lower::Custom;
-        fn delete(Key) -> Bool = Lower::Custom;
-        fn clear() -> Void = Lower::Custom;
-        fn keys() -> (Iter<Key>) = Lower::Custom;
-        fn values() -> (Iter<Val>) = Lower::Custom;
-        fn entries() -> (Iter<(Tuple<Key, Val>)>) = Lower::Custom;
+        fn get(Key) -> (Opt<Val>) = Lower::Custom(crate::build::lower::collection::method);
+        fn set(Key, Val) -> Self = Lower::Custom(crate::build::lower::collection::method);
+        fn has(Key) -> Bool = Lower::Custom(crate::build::lower::collection::method);
+        fn delete(Key) -> Bool = Lower::Custom(crate::build::lower::collection::method);
+        fn clear() -> Void = Lower::Custom(crate::build::lower::collection::method);
+        fn keys() -> (Iter<Key>) = Lower::Custom(crate::build::lower::collection::method);
+        fn values() -> (Iter<Val>) = Lower::Custom(crate::build::lower::collection::method);
+        fn entries() -> (Iter<(Tuple<Key, Val>)>) = Lower::Custom(crate::build::lower::collection::method);
     }
 }

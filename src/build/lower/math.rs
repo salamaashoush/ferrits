@@ -1,6 +1,7 @@
 //! The `Math` members that are not one intrinsic.
 
 use super::super::*;
+use super::Cx;
 
 impl<'a> Builder<'a> {
     /// The members whose lowering is not a call: an ordering, a fold, or
@@ -164,4 +165,21 @@ impl<'a> Builder<'a> {
             _ => err(self.file, c.span, format!("`Math.{prop}` is declared and not built yet")),
         }
     }
+}
+
+/// The `Math` members node does not compute the way an intrinsic would.
+///
+/// Every argument is a number, so they are evaluated here rather than in each
+/// arm below.
+pub fn custom<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let sig = cx.member.sig(&Ty::Void);
+    let last = sig.params.last().cloned().unwrap_or(Ty::Num);
+    let params: Vec<Ty> = if cx.member.is_variadic {
+        vec![last; cx.call.arguments.len()]
+    } else {
+        sig.params
+    };
+    let reprs = vec![Repr::F64; params.len()];
+    let args = b.args_as(cx.call, &params, &reprs)?;
+    b.math_custom(cx.call, cx.name(), args, cx.ty, cx.repr)
 }

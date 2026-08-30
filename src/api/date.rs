@@ -27,7 +27,7 @@ const UTC: Lit = B(true);
 
 members! {
     "Date" {
-        fn now() -> Num = Lower::Custom;
+        fn now() -> Num = Lower::Custom(crate::build::lower::date::now);
 
         // Every argument past the year defaults, and they overflow into each
         // other rather than clamping: month 12 is January of the next year.

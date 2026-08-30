@@ -1,6 +1,7 @@
 //! `Uint8Array`. Every method is a memset, a memcpy or a memchr.
 
 use super::super::*;
+use super::Cx;
 
 impl<'a> Builder<'a> {
     /// The typed-array methods whose lowering is control flow rather than a
@@ -90,4 +91,9 @@ impl<'a> Builder<'a> {
         self.start(join);
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
     }
+}
+
+pub fn method<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    b.bytes_method(cx.name(), recv, cx.call, cx.ty, cx.repr, cx.span)
 }

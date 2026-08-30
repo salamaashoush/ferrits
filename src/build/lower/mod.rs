@@ -1,15 +1,70 @@
 //! The lowerings the API table marks `Custom`: the members whose lowering is
 //! control flow rather than a call to a runtime helper.
+//!
+//! A `Custom` member names its lowering on the line that declares it, so the
+//! two cannot drift and neither can be reached without the other. What used to
+//! stand here instead was a `match` on the receiver's type in `call.rs`, which
+//! every new surface had to be added to by hand and which said nothing about
+//! the member it was lowering.
 
-mod array;
-mod bytes;
-mod collection;
-mod console;
-mod group;
-mod http;
-mod iter;
-mod json;
-mod math;
-mod number;
-mod object;
-mod promise;
+use super::*;
+
+/// What a `Custom` lowering is handed.
+///
+/// One shape for every member, so the table can name any of them. The member
+/// itself comes along because its name is what a surface with more than one
+/// `Custom` member dispatches on, and its signature is what the lowering
+/// checks its arguments against.
+pub struct Cx<'a> {
+    pub member: &'static crate::api::Member,
+    pub call: &'a CallExpression<'a>,
+    /// The object the method was called on. A static or a module function has
+    /// none, and a lowering that needs one says so rather than assuming.
+    pub recv: Option<Operand>,
+    pub recv_ty: Ty,
+    pub ty: Ty,
+    pub repr: Repr,
+    pub span: Span,
+}
+
+impl<'a> Cx<'a> {
+    pub fn name(&self) -> &'static str {
+        self.member.name
+    }
+
+    /// The receiver, for a lowering that only makes sense with one.
+    pub fn receiver(&self, b: &Builder<'a>) -> R<Operand> {
+        match &self.recv {
+            Some(o) => Ok(o.clone()),
+            None => err(b.file, self.span, format!("`{}` needs a receiver", self.member.name)),
+        }
+    }
+}
+
+/// A member whose lowering is control flow rather than a call.
+///
+/// Higher-ranked over the arena's lifetime, which is why these are free
+/// functions and not methods: a method of `impl<'a> Builder<'a>` is bound to
+/// one `'a` and cannot be named by a `'static` table.
+pub type Lowering = for<'a> fn(&mut Builder<'a>, Cx<'a>) -> R<(RValue, Ty, Repr)>;
+
+pub mod array;
+pub mod bytes;
+pub mod collection;
+pub mod console;
+pub mod date;
+pub mod globals;
+pub mod group;
+pub mod http;
+pub mod iter;
+pub mod json;
+pub mod math;
+pub mod number;
+pub mod object;
+pub mod path;
+pub mod promise;
+pub mod stream;
+pub mod string;
+pub mod text;
+pub mod url;
+pub mod util;

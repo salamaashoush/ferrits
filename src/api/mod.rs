@@ -70,8 +70,11 @@ pub enum Lower {
     Rt(&'static str, &'static [Arg]),
     /// Read a runtime value that takes no arguments, such as `process.argv`.
     Value(&'static str),
-    /// The builder handles it: the lowering is control flow, not a call.
-    Custom,
+    /// The lowering is control flow rather than a call, and this is where it
+    /// is. Naming it here is what stops a member being declared with nothing
+    /// behind it, or a lowering surviving the member it was written for: both
+    /// are `rustc` errors now rather than something a program finds.
+    Custom(crate::build::lower::Lowering),
     /// An LLVM intrinsic over doubles, named without its `llvm.` and `.f64`.
     /// These fold at compile time for a constant argument and become one
     /// instruction otherwise, which is why they are not runtime calls.
@@ -499,6 +502,10 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         Ty::Array(_) => Some("Array.prototype"),
         Ty::Map(..) => Some("Map.prototype"),
         Ty::Set(_) => Some("Set.prototype"),
+        // `then`, `catch` and `finally`, which the table names now: they used
+        // to be an arm of the receiver match in `build/call.rs` and the doc
+        // above said so.
+        Ty::Promise(_) => Some("Promise.prototype"),
         Ty::Stats => Some("Stats.prototype"),
         Ty::Date => Some("Date.prototype"),
         Ty::Stdio => Some("WriteStream.prototype"),

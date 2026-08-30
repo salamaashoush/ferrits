@@ -52,7 +52,7 @@ members! {
         // Two branches over one source. The runtime answers an array of two
         // and the builder reads the pair out of it, because a tuple is a
         // layout the compiler lays out and the runtime knows nothing about.
-        fn tee() -> (Tuple<(Stream<Elem>), (Stream<Elem>)>) = Lower::Custom;
+        fn tee() -> (Tuple<(Stream<Elem>), (Stream<Elem>)>) = Lower::Custom(crate::build::lower::stream::tee);
 
         // Everything this reads into a sink, settling when the source runs out
         // and the sink has been closed. Both ends are locked for the length of
@@ -63,7 +63,7 @@ members! {
         // The readable half of a transform this is piped into. What it answers
         // depends on its argument rather than on its receiver, which is the one
         // signature here the table cannot spell, so `infer.rs` has the arm.
-        fn pipeThrough((Transform<Elem, Elem>)) -> (Stream<Elem>) = Lower::Custom;
+        fn pipeThrough((Transform<Elem, Elem>)) -> (Stream<Elem>) = Lower::Custom(crate::build::lower::stream::pipe_through);
 
         // The async iterator `for await` already is. Spelling it out would
         // answer an object with `next` on it, which is the lowering rather than
