@@ -458,9 +458,21 @@ impl<'a> Builder<'a> {
             return Ok((self.dict_get(o, key, &v, ty.clone(), repr), ty, repr));
         }
         if matches!(ot.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
-            let (irv, it, ir) = self.expr_as(index, &Ty::Num, Repr::F64)?;
-            let i = self.materialise(irv, it, ir);
-            let rv = self.rt_call("ts_str_index", vec![o, i], ty.clone(), repr);
+            // Not the runtime helper: the module's own form of it, so the
+            // fast path inlines into the caller and a scan pays no call per
+            // character. An index already held as an integer goes to the form
+            // that takes one, because turning it into a double to turn it back
+            // cost more than the load it guards.
+            let (irv, it, ir) = self.expr(index)?;
+            self.str_index_used = true;
+            let (i, which) = if ir == Repr::Int && it.is_num() {
+                (self.materialise(irv, it, ir), "ts.str.index.i")
+            } else {
+                let (rv, t, r) = self.convert(irv, it, ir, &Ty::Num, Repr::F64);
+                (self.materialise(rv, t, r), "ts.str.index")
+            };
+            let rv =
+                RValue::Call { func: Callee::Static(which.to_string()), args: vec![o, i] };
             return Ok((rv, ty, repr));
         }
         let (irv, it, ir) = self.expr(index)?;

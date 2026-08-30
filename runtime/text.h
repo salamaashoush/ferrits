@@ -20,6 +20,9 @@ TsString *ts_str_substr(TsString *s, double from, double count, int32_t has_coun
 TsString *ts_str_at(TsString *s, double i);
 TsString *ts_str_index(TsString *s, double i);
 void tsi_ascii_init(void);
+// The one-character strings, indexed by the byte. The emitter reads this table
+// directly; see `ts_str_index`.
+extern TsString tsi_ascii_strs[128];
 TsString *ts_str_new_lit(const char *lit);
 TsString *ts_str_concat(TsString *a, TsString *b);
 // The same, for the k pieces of a template literal or an `a + b + c` chain,

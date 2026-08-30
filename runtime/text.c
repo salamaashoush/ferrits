@@ -1520,19 +1520,22 @@ TsString *ts_str_char_at(TsString *s, double i) {
 // and a release: four times bun over a scan, where the same loop with the
 // table is level with it. V8 keeps the same table for the same reason.
 static char ascii_bytes[256];
-static TsString ascii_strs[128];
+// Not static: the emitter indexes this table directly, which is what lets
+// `s[i]` be a load rather than a call. `runtime/text.h` declares it and
+// `abi-check` holds the layout the emitter indexes it by.
+TsString tsi_ascii_strs[128];
 
 void tsi_ascii_init(void) {
   for (int i = 0; i < 128; i++) {
     ascii_bytes[i * 2] = (char)i;
     ascii_bytes[i * 2 + 1] = 0;
-    ascii_strs[i].rc = TS_RC_PERSISTENT;
-    ascii_strs[i].kind = TS_STR_FLAT;
-    ascii_strs[i].len = 1;
-    ascii_strs[i].u16len = 1;
-    ascii_strs[i].data = &ascii_bytes[i * 2];
-    ascii_strs[i].left = NULL;
-    ascii_strs[i].right = NULL;
+    tsi_ascii_strs[i].rc = TS_RC_PERSISTENT;
+    tsi_ascii_strs[i].kind = TS_STR_FLAT;
+    tsi_ascii_strs[i].len = 1;
+    tsi_ascii_strs[i].u16len = 1;
+    tsi_ascii_strs[i].data = &ascii_bytes[i * 2];
+    tsi_ascii_strs[i].left = NULL;
+    tsi_ascii_strs[i].right = NULL;
   }
 }
 
@@ -1541,7 +1544,7 @@ void tsi_ascii_init(void) {
 static TsString *char_at_byte(TsString *s, int64_t from, int64_t to) {
   if (to - from == 1) {
     unsigned char c = (unsigned char)s->data[from];
-    if (c < 128) return &ascii_strs[c];
+    if (c < 128) return &tsi_ascii_strs[c];
   }
   return tsi_str_sub(s, from, to);
 }
@@ -1558,7 +1561,7 @@ TsString *ts_str_index(TsString *s, double i) {
   if ((double)k == i && s->data && s->len == s->u16len) {
     if (k < 0 || k >= s->len) return NULL;
     unsigned char c = (unsigned char)s->data[k];
-    if (c < 128) return &ascii_strs[c];
+    if (c < 128) return &tsi_ascii_strs[c];
   }
   ts_str_flatten(s);
   k = to_integer(i);

@@ -59,6 +59,8 @@ pub struct Emitter<'a> {
     drops: std::collections::BTreeMap<String, FieldOwner>,
     /// Cell releases asked for, by the type each cell holds.
     cells: std::collections::BTreeMap<String, Ty>,
+    /// Whether anything indexed a string, so the inline form is written.
+    pub used_str_index: bool,
     /// Unions whose discriminant table has been emitted.
     union_tables: std::collections::BTreeSet<u32>,
     /// Constants a body asked for while it was being written, which cannot go
@@ -128,6 +130,7 @@ impl<'a> Emitter<'a> {
             envs: Vec::new(),
             frames: Vec::new(),
             fn_thunks: BTreeSet::new(),
+            used_str_index: false,
             fast_math: false,
             drops: std::collections::BTreeMap::new(),
             cells: std::collections::BTreeMap::new(),
@@ -281,6 +284,17 @@ impl<'a> Emitter<'a> {
             self.rt_used("ts_str_flatten");
             self.rt_used("ts_str_bytes");
             m.push_str(&crate::regex::emit::matcher(re, &format!("ts.re.{i}")));
+        }
+
+        // `s[i]`, inline. The whole of it for a string that is already flat
+        // and all ASCII is a load and an index into the shared characters, and
+        // the call it replaces cost more than the work: a scan was three times
+        // bun and the call was all of the difference. Anything else is the
+        // runtime's, which this tails into.
+        if self.used_str_index {
+            self.rt_used("ts_str_index");
+            m.push_str("\n@tsi_ascii_strs = external global [128 x %TsString]\n");
+            m.push_str(&str_index_thunk());
         }
 
         for name in self.fn_thunks.clone() {
@@ -2750,6 +2764,68 @@ pub const PRELUDE: &str = r#"
 @ts.null.blk = internal unnamed_addr global { [8 x i8], %TsString } { [8 x i8] zeroinitializer, %TsString { i32 0, i32 0, i64 0, ptr null, ptr null, ptr null, i64 0, i32 0, i32 0 } }
 "#;
 
+/// `s[i]` as one function in the module, so it inlines into the caller.
+///
+/// The fields it reads are `%TsString`'s, which this file also declares: the
+/// bytes at 3, the length at 2 and the UTF-16 length at 6. A string whose two
+/// lengths agree is all ASCII, so the index is the byte offset and the
+/// character is one of the shared ones. Everything else is the runtime's.
+fn str_index_thunk() -> String {
+    // Two forms, because an index is usually a loop counter held as an integer
+    // and turning it into a double to turn it back cost more than the load it
+    // guards.
+    let int_form = "\ndefine internal ptr @ts.str.index.i(ptr noundef %s, i64 %k) #0 {\nentry:\n  \
+     %lenp = getelementptr inbounds %TsString, ptr %s, i32 0, i32 2\n  \
+     %len = load i64, ptr %lenp\n  \
+     %u16p = getelementptr inbounds %TsString, ptr %s, i32 0, i32 6\n  \
+     %u16 = load i64, ptr %u16p\n  \
+     %flat = icmp eq i64 %len, %u16\n  \
+     %datap = getelementptr inbounds %TsString, ptr %s, i32 0, i32 3\n  \
+     %data = load ptr, ptr %datap\n  \
+     %has = icmp ne ptr %data, null\n  \
+     %inside = icmp ult i64 %k, %len\n  \
+     %a1 = and i1 %flat, %has\n  \
+     %ok = and i1 %a1, %inside\n  \
+     br i1 %ok, label %fast, label %slow\nfast:\n  \
+     %bp = getelementptr inbounds i8, ptr %data, i64 %k\n  \
+     %b = load i8, ptr %bp\n  \
+     %z = zext i8 %b to i64\n  \
+     %ascii = icmp ult i64 %z, 128\n  \
+     br i1 %ascii, label %shared, label %slow\nshared:\n  \
+     %c = getelementptr inbounds [128 x %TsString], ptr @tsi_ascii_strs, i64 0, i64 %z\n  \
+     ret ptr %c\nslow:\n  \
+     %d = sitofp i64 %k to double\n  \
+     %r = call ptr @ts_str_index(ptr %s, double %d)\n  ret ptr %r\n}\n";
+    let double_form = "\ndefine internal ptr @ts.str.index(ptr noundef %s, double %i) #0 {\nentry:\n  \
+     %k = fptosi double %i to i64\n  \
+     %back = sitofp i64 %k to double\n  \
+     %whole = fcmp oeq double %back, %i\n  \
+     %lenp = getelementptr inbounds %TsString, ptr %s, i32 0, i32 2\n  \
+     %len = load i64, ptr %lenp\n  \
+     %u16p = getelementptr inbounds %TsString, ptr %s, i32 0, i32 6\n  \
+     %u16 = load i64, ptr %u16p\n  \
+     %flat = icmp eq i64 %len, %u16\n  \
+     %datap = getelementptr inbounds %TsString, ptr %s, i32 0, i32 3\n  \
+     %data = load ptr, ptr %datap\n  \
+     %has = icmp ne ptr %data, null\n  \
+     %lo = icmp sge i64 %k, 0\n  \
+     %hi = icmp slt i64 %k, %len\n  \
+     %a1 = and i1 %whole, %flat\n  \
+     %a2 = and i1 %a1, %has\n  \
+     %a3 = and i1 %a2, %lo\n  \
+     %ok = and i1 %a3, %hi\n  \
+     br i1 %ok, label %fast, label %slow\nfast:\n  \
+     %bp = getelementptr inbounds i8, ptr %data, i64 %k\n  \
+     %b = load i8, ptr %bp\n  \
+     %z = zext i8 %b to i64\n  \
+     %ascii = icmp ult i64 %z, 128\n  \
+     br i1 %ascii, label %shared, label %slow\nshared:\n  \
+     %c = getelementptr inbounds [128 x %TsString], ptr @tsi_ascii_strs, i64 0, i64 %z\n  \
+     ret ptr %c\nslow:\n  \
+     %r = call ptr @ts_str_index(ptr %s, double %i)\n  ret ptr %r\n}\n";
+    format!("{int_form}{double_form}")
+}
+
 #[cfg(test)]
 mod hash_tests {
     /// The vectors `runtime/tests/hash_test.c` asserts.
@@ -2777,3 +2853,4 @@ mod hash_tests {
         }
     }
 }
+

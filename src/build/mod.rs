@@ -205,6 +205,9 @@ pub struct Builder<'a> {
     /// Top-level functions used as values, each of which needs a closure
     /// thunk emitted for it.
     pub fn_thunks: std::collections::BTreeSet<String>,
+    /// Whether anything indexed a string, so the emitter writes the inline
+    /// form of it.
+    pub str_index_used: bool,
     /// Interned string literals, shared across every body in the module.
     pub strings: Vec<String>,
     string_index: HashMap<String, u32>,
