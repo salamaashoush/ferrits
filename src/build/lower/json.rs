@@ -184,10 +184,19 @@ impl<'a> Builder<'a> {
                 }
                 self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int)
             }
+            // An `unknown` is the one type this cannot write out here: two of
+            // its six shapes are made of it, so the switch would have no end.
+            // The runtime walks it instead, over the same explicit stack the
+            // reader uses, which is what lets a document go back out as deep
+            // as it came in.
+            Ty::Unknown => {
+                let call = self.rt_call("ts_json_unknown", vec![w.clone(), v], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
+                return Ok(());
+            }
             // A tagged value is whichever of its shapes the tag says, so this
-            // is a switch and one arm per shape. An `unknown` that came out of
-            // a parse goes back out the way it came in.
-            Ty::Sum(_) | Ty::Unknown => {
+            // is a switch and one arm per shape.
+            Ty::Sum(_) => {
                 let of = ty.clone();
                 let members = self.a.tagged_members(&of).unwrap_or_default();
                 // `undefined` is the null pointer, and the standard drops a
@@ -546,4 +555,32 @@ impl<'a> Builder<'a> {
 
 pub fn stringify<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.json_stringify(cx.call, cx.span)
+}
+
+/// `JSON.parse(text)`.
+///
+/// One call, and the type is the whole of what makes it one: an `unknown` is a
+/// tagged pointer, so the reader builds the document into the same
+/// representation the compiler emits for a sum and nothing translates between
+/// them afterwards.
+///
+/// The reviver is declared and not built. It is a function called for every
+/// name and every value in the document with `this` bound to the holder, which
+/// is a walk back over the tree with a dynamic call in it; answering it wrongly
+/// would be a divergence, so a program that writes one is told which argument
+/// is missing rather than having it ignored.
+pub fn parse<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    if let Some(second) = cx.call.arguments.get(1) {
+        return err(
+            b.file,
+            second.span(),
+            "`JSON.parse`'s reviver is not implemented; parse and walk the result instead",
+        );
+    }
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`JSON.parse` needs a document");
+    };
+    let (rv, ty, repr) = b.expr(e)?;
+    let text = b.materialise(rv, ty, repr);
+    Ok((b.rt_call("ts_json_parse", vec![text], Ty::Unknown, Repr::F64), Ty::Unknown, Repr::F64))
 }

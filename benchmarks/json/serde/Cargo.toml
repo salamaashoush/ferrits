@@ -1,0 +1,26 @@
+# The reference the parser is measured against, rather than a dependency of
+# anything: `serde_json` is what "fast JSON" means outside a JavaScript engine,
+# and a number that beats node and bun and loses to it has not finished.
+#
+# Its own workspace, so `cargo build` at the top of the tree does not build it
+# and the compiler's lockfile does not grow a dependency it never links.
+[workspace]
+
+[package]
+name = "json-reference"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "json-reference"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

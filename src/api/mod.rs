@@ -48,6 +48,16 @@ pub enum Arg {
     /// Not the same question as what it was: `s.slice(2)` runs to the end and
     /// `s.slice(2, 0)` is empty, so a default of zero cannot stand in for it.
     Have(usize),
+    /// The counting operations for what this member's result carries: a
+    /// `Promise` and an `Array` are both unwrapped, so `Promise<[Mx]>` and
+    /// `Promise<Mx>` each answer the operations for an `Mx`.
+    ///
+    /// This is what lets the runtime build a value whose layout the compiler
+    /// owns. A shape's id is interning order and varies per program, so the
+    /// runtime can never name one; what it can be handed is the `dup`/`drop`
+    /// pair the emitter wrote for that shape, which is a pointer like any
+    /// other argument. `src/api/record.rs` is the other half.
+    Ops,
     /// Every argument from the n-th, as an array of the declared parameter
     /// type. What a variadic member's helper takes, so `fromCharCode` and
     /// `hypot` each stay one line here rather than a case in the emitter.
@@ -272,6 +282,13 @@ macro_rules! t {
     ($r:expr, FileHandle) => { Ty::FileHandle };
     ($r:expr, Socket) => { Ty::Socket };
     ($r:expr, Listener) => { Ty::Listener };
+    ($r:expr, UdpSocket) => { Ty::UdpSocket };
+    ($r:expr, NetServer) => { Ty::NetServer };
+    ($r:expr, NetSocket) => { Ty::NetSocket };
+    ($r:expr, DgramSocket) => { Ty::DgramSocket };
+    ($r:expr, HttpServer) => { Ty::HttpServer };
+    ($r:expr, IncomingMessage) => { Ty::IncomingMessage };
+    ($r:expr, ServerResponse) => { Ty::ServerResponse };
     ($r:expr, Server) => { Ty::Server };
     ($r:expr, Request) => { Ty::Request };
     ($r:expr, Response) => { Ty::Response };
@@ -282,6 +299,9 @@ macro_rules! t {
     ($r:expr, SearchParams) => { Ty::SearchParams };
     ($r:expr, RegExp) => { Ty::RegExp };
     ($r:expr, MatchResult) => { Ty::MatchResult };
+    // What a listener taking a failure is handed. The program's own `Error`,
+    // which is the one the runtime lays out from `ts_set_error_layout`.
+    ($r:expr, Error) => { Ty::Class("Error".into()) };
     ($r:expr, Stream<$inner:tt>) => { Ty::ReadableStream(Box::new(t!($r, $inner))) };
     ($r:expr, Reader<$inner:tt>) => { Ty::StreamReader(Box::new(t!($r, $inner))) };
     ($r:expr, Controller<$inner:tt>) => {
@@ -313,6 +333,10 @@ macro_rules! t {
     // The bytes a socket reads into and writes from. A width is storage, so
     // there is one spelling here and `Prim` is what would grow.
     ($r:expr, Bytes) => { Ty::TypedArray(crate::ty::Prim::U8) };
+    // What a value that came from outside the program is: the six shapes
+    // `ty::unknown_members` names, narrowed by `typeof`, `Array.isArray` or a
+    // comparison with `null`. `JSON.parse` is what answers one.
+    ($r:expr, Unknown) => { Ty::Unknown };
     // The receiver itself, for a method that answers the thing it was called
     // on: `fill`, `set`, `sort`, `reverse`.
     ($r:expr, Self) => { $r.clone() };
@@ -408,7 +432,7 @@ const fn min_of(kind: &str, params: &[&str]) -> usize {
     }
 }
 
-use Arg::{At, AtOr, AtOrLen, Const, Given, Have, Recv, RestFrom};
+use Arg::{At, AtOr, AtOrLen, Const, Given, Have, Ops, Recv, RestFrom};
 use Lit::Bool as B;
 use Lit::F64 as F;
 use Lit::Int as I;
@@ -424,7 +448,10 @@ mod child_process;
 mod console;
 mod crypto;
 mod date;
+mod dgram;
+mod dns;
 mod error;
+pub mod event;
 mod events;
 mod filehandle;
 mod fs;
@@ -444,6 +471,7 @@ mod os;
 mod path;
 mod process;
 mod promise;
+pub mod record;
 mod proxy;
 mod reflect;
 mod regexp;
@@ -473,6 +501,8 @@ static TABLES: &[&[Member]] = &[
     console::MEMBERS,
     crypto::MEMBERS,
     date::MEMBERS,
+    dgram::MEMBERS,
+    dns::MEMBERS,
     error::MEMBERS,
     events::MEMBERS,
     filehandle::MEMBERS,
@@ -520,6 +550,10 @@ pub static MODULES: &[&str] = &[
     "buffer",
     "child_process",
     "crypto",
+    "dgram",
+    "dgram/promises",
+    "dns",
+    "dns/promises",
     "events",
     "fs",
     "fs/promises",
@@ -664,6 +698,22 @@ pub fn member_reprs(
     let Lower::Rt(name, spec) = m.lower else { return None };
     let sig = crate::rt::find(name)?;
     Some((rt_arg_reprs(spec, sig, n), rt_ret_repr(sig)))
+}
+
+/// `net.Socket` and the rest: a builtin type named through the module that
+/// exports it.
+///
+/// The surface is the pair spelled out, so `net` and `Socket` find
+/// `net.Socket.prototype` and nothing else can be reached by accident. A type
+/// whose surface is not qualified that way, which is every one that predates
+/// two modules wanting the same name, is not reachable here yet and is an
+/// error naming the pair rather than a guess at which module meant it.
+pub fn builtin_type(module: &str, name: &str) -> Option<crate::ty::Ty> {
+    let want = format!("{module}.{name}.prototype");
+    crate::ty::BUILTINS
+        .iter()
+        .find(|b| b.surface == Some(want.as_str()))
+        .map(|b| b.ty.clone())
 }
 
 pub fn surface_of(t: &Ty) -> Option<&'static str> {

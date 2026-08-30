@@ -248,6 +248,16 @@ void ts_ins_pre(TsString *s) {
 void ts_ins_key(TsString *s) {
   const char *d = ts_str_flatten(s);
   size_t n = (size_t)s->len;
+  // The one name node brackets rather than quotes. Writing `__proto__: 1` in
+  // an object literal sets the prototype instead of adding a property, so
+  // what node prints is spelling that says the same object back. A table can
+  // hold the name like any other, which is what `JSON.parse` makes reachable.
+  if (n == 9 && memcmp(d, "__proto__", 9) == 0) {
+    pending_off = arena_put("['__proto__']: ", 15);
+    pending_len = 15;
+    has_pending = 1;
+    return;
+  }
   int bare = n > 0;
   for (size_t i = 0; i < n && bare; i++) {
     char c = d[i];

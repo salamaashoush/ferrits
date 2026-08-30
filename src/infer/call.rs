@@ -147,12 +147,16 @@ impl<'a> Infer<'a> {
             Ty::Sum(_) | Ty::Unknown => {
                 let inner = t.inner().clone();
                 let members = self.a.tagged_members(&inner)?;
-                // A type made of itself needs a writer that calls itself, and
-                // what is emitted here is the shapes written out one after
-                // another. `unknown` is the case: an array of them and a
-                // record of them are two of the six, so the walk would have no
-                // end. Naming it is the answer until there is a recursive
-                // writer to call instead.
+                // A type made of itself cannot be written out at the call: an
+                // `unknown` holds an array of them and a record of them, so
+                // the walk would have no end. That one is `ts_json_unknown`,
+                // which is the same six shapes as a loop over an explicit
+                // stack, so the depth it can write is the depth `JSON.parse`
+                // can read. Nothing else is made of itself, and a `Sum` that
+                // somehow were would be named here rather than emitted.
+                if inner == Ty::Unknown {
+                    return None;
+                }
                 if members.iter().any(|m| Self::mentions(m, &inner)) {
                     return Some(format!(
                         "`JSON.stringify` of a `{inner}` needs a writer that calls itself, \
@@ -166,6 +170,50 @@ impl<'a> Infer<'a> {
                 "`JSON.stringify` of a {other} is not written yet; the standard makes it `{{}}` or drops it, which is never what a program meant"
             )),
         }
+    }
+
+    /// The `Map` an array literal of pairs makes, where the program said
+    /// nothing about the types.
+    ///
+    /// Only the first pair is read here, and only to decide what the table
+    /// holds; every pair including that one is typed again below against the
+    /// answer, so a second pair of another shape is an error naming it rather
+    /// than something this quietly widened.
+    fn map_pairs_ty(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
+        let Expression::ArrayExpression(a) = e.without_parentheses() else { return None };
+        let first = a.elements.first()?.as_expression()?;
+        let Expression::ArrayExpression(pair) = first.without_parentheses() else { return None };
+        if pair.elements.len() != 2 {
+            return None;
+        }
+        let k = pair.elements[0].as_expression()?;
+        let v = pair.elements[1].as_expression()?;
+        let kt = self.tc_expr(k, None).widen_lits();
+        let vt = self.tc_expr(v, None).widen_lits();
+        Some(Ty::Map(Box::new(kt), Box::new(vt)))
+    }
+
+    /// What an initialiser for this collection looks like, so an array
+    /// literal at the call is typed against the entries it is going to become
+    /// rather than against nothing.
+    fn init_hint(t: &Ty) -> Ty {
+        match t {
+            Ty::Set(e) => Ty::Array(e.clone()),
+            Ty::Map(k, v) => Ty::Array(Box::new(Ty::Tuple(vec![(**k).clone(), (**v).clone()]))),
+            other => other.clone(),
+        }
+    }
+
+    /// Whether the initialiser holds what the collection was declared to.
+    fn check_init(&mut self, want: &Ty, got: &Ty, span: Span) {
+        if matches!(got, Ty::Never) || self.compatible(got, want) {
+            return;
+        }
+        let entries = Self::init_hint(want);
+        if self.compatible(got, &entries) {
+            return;
+        }
+        self.err(span, format!("a `{want}` is built from a `{entries}`, and this is a `{got}`"));
     }
 
     /// A literal of callbacks at a call site, checked against the names the
@@ -486,6 +534,127 @@ impl<'a> Infer<'a> {
             if !matches!(p.value, Expression::BooleanLiteral(_)) {
                 self.err(e.span(), format!("`{name}` has to be written as `true` or `false` here"));
             }
+        }
+    }
+
+    /// `emitter.on("name", listener)`, whose second argument is typed from the
+    /// first.
+    ///
+    /// The name has to be written out. A computed one has no listener
+    /// signature this could check, and guessing one would accept a callback
+    /// the runtime is about to call through a pointer of a different type,
+    /// which is undefined whatever the ABI happens to do.
+    fn tc_listener(
+        &mut self,
+        surface: &'static str,
+        recv: &Ty,
+        c: &'a CallExpression<'a>,
+        what: &str,
+        span: Span,
+    ) -> Ty {
+        let known = crate::api::event::names_on(surface).join("`, `");
+        if c.arguments.len() != 2 {
+            self.err(span, format!("`{what}` takes an event name and a listener"));
+            return recv.clone();
+        }
+        let Some(name_expr) = c.arguments[0].as_expression() else {
+            self.err(span, "an event name cannot be spread".to_string());
+            return recv.clone();
+        };
+        // The literal as written, and then as a type: `on("data", ...)` is the
+        // ordinary spelling, and a `const` holding one is still decidable
+        // because its type is the literal. Typing the argument with no hint
+        // widens it to `string`, which is why the source is read first.
+        let name = match name_expr {
+            Expression::StringLiteral(l) => Some(l.value.to_string()),
+            _ => match self.tc_expr(name_expr, None).inner() {
+                Ty::StrLit(l) => Some(l.clone()),
+                _ => None,
+            },
+        };
+        let Some(name) = name else {
+            self.err(
+                name_expr.span(),
+                format!(
+                    "an event name has to be written out here, because it is \
+                     what decides the listener's parameters. One of `{known}`"
+                ),
+            );
+            return recv.clone();
+        };
+        let Some(ev) = crate::api::event::find(surface, &name) else {
+            self.err(
+                name_expr.span(),
+                format!("`{recv}` has no `{name}` event. One of `{known}`"),
+            );
+            return recv.clone();
+        };
+        // The same context a member's `from` rule gets, because one of these
+        // parameters is a record and a record is interned rather than named.
+        let want = {
+            let mut cx = RetCtx { inf: self, args: Vec::new(), type_args: Vec::new() };
+            crate::api::event::listener_ty(&mut cx, ev)
+        };
+        if let Some(e) = c.arguments[1].as_expression() {
+            let got = self.tc_expr(e, Some(&want));
+            self.check_assign(e.span(), &got, &want);
+        }
+        // Node answers the emitter so that registrations chain.
+        recv.clone()
+    }
+
+    /// `server.listen(port[, host][, callback])`.
+    ///
+    /// Node overloads the second argument and this reads which was written,
+    /// exactly as the lowering does. The callback takes nothing: node hands it
+    /// no arguments and registers it as a one-time `listening` listener.
+    fn tc_net_listen(
+        &mut self,
+        recv: &Ty,
+        c: &'a CallExpression<'a>,
+        span: Span,
+    ) -> Ty {
+        self.tc_port_host_callback(c, span, "listen");
+        recv.clone()
+    }
+
+    /// `(port[, host][, callback])`, which `listen`, `connect` and
+    /// `createConnection` all take and which a declared parameter list cannot
+    /// describe: the second argument is a string or a function, and a union of
+    /// the two would accept a string where the callback belongs.
+    ///
+    /// A function written at the call is the callback and anything else is the
+    /// host, which is the same rule the lowering applies. It has to be the
+    /// source shape rather than the type, because there is nothing to have
+    /// typed the argument against yet.
+    pub(super) fn tc_port_host_callback(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        span: Span,
+        what: &str,
+    ) {
+        if c.arguments.is_empty() || c.arguments.len() > 3 {
+            self.err(
+                span,
+                format!("`{what}` takes a port, and optionally a host and a callback"),
+            );
+            return;
+        }
+        let cb_ty = Ty::Fn(Box::new(crate::ty::FnTy { params: vec![], ret: Ty::Void }));
+        for (i, a) in c.arguments.iter().enumerate() {
+            let Some(e) = a.as_expression() else { continue };
+            let want = if i == 0 {
+                Ty::Num
+            } else if matches!(
+                e,
+                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+            ) {
+                cb_ty.clone()
+            } else {
+                Ty::Str
+            };
+            let got = self.tc_expr(e, Some(&want));
+            self.check_assign(e.span(), &got, &want);
         }
     }
 
@@ -906,27 +1075,100 @@ impl<'a> Infer<'a> {
             _ => cname,
         };
         if cname == "Map" || cname == "Set" {
-            for arg in &n.arguments {
-                if let Some(e) = arg.as_expression() {
-                    self.tc_expr(e, None);
-                }
-            }
             let args: Vec<Ty> = match &n.type_arguments {
                 Some(a) => a.params.iter().map(|p| self.resolve(p)).collect(),
                 None => Vec::new(),
             };
+            // What the entries are, where the program wrote them out. The type
+            // arguments come first where there are any, because `new
+            // Set<string>(["a"])` is the program saying what it wants; without
+            // them the initialiser is the only thing that can say, and node's
+            // own types infer from it the same way.
+            let want = if cname == "Set" {
+                args.first().map(|t| Ty::Set(Box::new(t.clone())))
+            } else if args.len() >= 2 {
+                Some(Ty::Map(Box::new(args[0].clone()), Box::new(args[1].clone())))
+            } else {
+                None
+            };
+            // `new Map([["a", 1]])` with nothing said about it. The literal
+            // has to be read as pairs before it is typed at all: an array of
+            // arrays unifies its elements, and `["a", 1]` unified is
+            // `string[]`, which is not what anybody wrote. So the first pair
+            // decides, and the rest are typed against it.
+            let want = match (&want, n.arguments.first().and_then(|a| a.as_expression())) {
+                (None, Some(e)) if cname == "Map" => self.map_pairs_ty(e),
+                _ => want,
+            };
+            let mut init = None;
+            for arg in &n.arguments {
+                if let Some(e) = arg.as_expression() {
+                    let hint = want.as_ref().map(Self::init_hint);
+                    let got = self.tc_expr(e, hint.as_ref());
+                    if init.is_none() {
+                        init = Some((got, e.span()));
+                    }
+                }
+            }
+            if let Some(t) = want {
+                if let Some((got, span)) = init {
+                    self.check_init(&t, &got, span);
+                }
+                return t;
+            }
+            // No type arguments, so the initialiser is what says what this
+            // holds. A refusal here names the member rather than answering a
+            // collection of the wrong type.
+            let Some((got, span)) = init else {
+                let which = if cname == "Set" {
+                    "`new Set` needs a type argument here"
+                } else {
+                    "`new Map` needs two type arguments here"
+                };
+                self.err(n.span, which.to_string());
+                return if cname == "Set" {
+                    Ty::Set(Box::new(Ty::Num))
+                } else {
+                    Ty::Map(Box::new(Ty::Str), Box::new(Ty::Num))
+                };
+            };
             if cname == "Set" {
-                let t = args.first().cloned().unwrap_or_else(|| {
-                    self.err(n.span, "`new Set` needs a type argument here");
-                    Ty::Num
-                });
-                return Ty::Set(Box::new(t));
+                return match got.inner() {
+                    Ty::Array(e) => Ty::Set(e.clone()),
+                    Ty::Set(e) => Ty::Set(e.clone()),
+                    other => {
+                        self.err(
+                            span,
+                            format!(
+                                "`new Set` reads its entries from an array or another `Set`, not from `{other}`"
+                            ),
+                        );
+                        Ty::Set(Box::new(Ty::Num))
+                    }
+                };
             }
-            if args.len() < 2 {
-                self.err(n.span, "`new Map` needs two type arguments here");
-                return Ty::Map(Box::new(Ty::Str), Box::new(Ty::Num));
-            }
-            return Ty::Map(Box::new(args[0].clone()), Box::new(args[1].clone()));
+            return match got.inner() {
+                Ty::Array(e) => match e.inner() {
+                    Ty::Tuple(items) if items.len() == 2 => {
+                        Ty::Map(Box::new(items[0].clone()), Box::new(items[1].clone()))
+                    }
+                    other => {
+                        self.err(
+                            span,
+                            format!("`new Map` reads its entries from an array of `[key, value]` pairs, and this is an array of `{other}`"),
+                        );
+                        Ty::Map(Box::new(Ty::Str), Box::new(Ty::Num))
+                    }
+                },
+                Ty::Map(k, v) => Ty::Map(k.clone(), v.clone()),
+                other => {
+                    self.err(
+                        span,
+                        format!("`new Map` reads its entries from an array of pairs or another `Map`, not from `{other}`"),
+                    );
+                    Ty::Map(Box::new(Ty::Str), Box::new(Ty::Num))
+                }
+            };
         }
         if cname == "Array" {
             let elem = match &n.type_arguments {
@@ -1077,6 +1319,10 @@ impl<'a> Infer<'a> {
                 // what is declared and not built. Reaching one of those is an
                 // error naming it rather than a member that is silently not
                 // there, which is the difference between a gap and a mystery.
+                if g == "net" && (prop == "connect" || prop == "createConnection") {
+                    self.tc_port_host_callback(c, c.span, &prop);
+                    return Ty::NetSocket;
+                }
                 if let Some(entry) = crate::api::find(&g, &prop) {
                     if matches!(entry.lower, crate::api::Lower::Todo) {
                         self.err(
@@ -1660,11 +1906,60 @@ impl<'a> Infer<'a> {
             if let Some(t) = self.tc_regex_call(&recv, &prop, c, m.span) {
                 return t;
             }
+            // A listener's signature is decided by the event name written at
+            // the call, so it cannot come from the member's declared
+            // parameters the way every other callback's does: `data` is handed
+            // bytes and `close` is handed nothing, and one line of table
+            // cannot say both.
+            // Node's five spellings of two operations: `addListener` is `on`
+            // and `removeListener` is `off`, which node documents as aliases
+            // and programs use interchangeably.
+            if matches!(prop.as_str(), "on" | "once" | "off" | "addListener" | "removeListener") {
+                if let Some(surface) = crate::api::surface_of(&recv) {
+                    if !crate::api::event::names_on(surface).is_empty() {
+                        return self.tc_listener(surface, &recv, c, &prop, m.span);
+                    }
+                }
+            }
+            // `listen(port[, host][, callback])`, whose second argument is
+            // either. One line of table cannot declare a parameter that is a
+            // string or a function without making it a union, which would then
+            // accept a string where the callback belongs.
+            if prop == "listen"
+                && matches!(recv.inner(), Ty::NetServer | Ty::HttpServer)
+            {
+                return self.tc_net_listen(&recv, c, m.span);
+            }
             // Every receiver surface is in the table now, so this is the only
             // place a method's signature comes from. A type the table does not
             // name falls through to the arms below, which is where the
             // iterator, generator, promise and group methods still are.
-            if let Some(sg) = crate::api::method(&recv, &prop).map(|m| m.sig(&recv)) {
+            if let Some(member) = crate::api::method(&recv, &prop) {
+                let sg = member.sig(&recv);
+                // A member with a `from` rule declares `_`, which is `void`:
+                // what it answers is what the rule computes. The static half
+                // and the module half both consult this and the method half
+                // did not, so `socket.address()` typed as `void`.
+                if let Some(rule) = member.ret_from {
+                    let args: Vec<Ty> = c
+                        .arguments
+                        .iter()
+                        .filter_map(|a| a.as_expression())
+                        .map(|e| self.tc_expr(e, None))
+                        .collect();
+                    let type_args = match &c.type_arguments {
+                        Some(a) => a.params.iter().map(|t| self.resolve(t)).collect(),
+                        None => Vec::new(),
+                    };
+                    let mut cx = RetCtx { inf: self, args, type_args };
+                    return match rule(&mut cx) {
+                        Ok(t) => if make_opt { t.opt() } else { t },
+                        Err(msg) => {
+                            self.err(c.span, msg);
+                            Ty::Num
+                        }
+                    };
+                }
                 let n = c.arguments.len();
                 if n < sg.min || (!sg.variadic && n > sg.params.len()) {
                     self.err(
@@ -1752,6 +2047,12 @@ impl<'a> Infer<'a> {
             let name = id.name.as_str().to_string();
             if let Some(sym) = self.sym_of(id) {
                 if let Some((module, member)) = self.a.imports.get(&sym).cloned() {
+                    // `connect(port[, host][, callback])`, whose optional tail
+                    // node overloads. See `tc_port_host_callback`.
+                    if module == "net" && (member == "connect" || member == "createConnection") {
+                        self.tc_port_host_callback(c, c.span, &member);
+                        return Ty::NetSocket;
+                    }
                     let Some(sg) = crate::api::callable(&module, &member) else {
                         self.err(c.span, format!("`{module}.{member}` is not callable"));
                         return Ty::Num;
@@ -1759,6 +2060,32 @@ impl<'a> Infer<'a> {
                     let n = c.arguments.len();
                     if n < sg.min || (!sg.variadic && n > sg.params.len()) {
                         self.err(c.span, format!("`{member}` takes {}..{} argument(s)", sg.min, sg.params.len()));
+                    }
+                    // A member whose result the receiver cannot describe says
+                    // so with a rule, and a module function has no receiver at
+                    // all: `dns.lookup` answers a record, which is a shape the
+                    // rule interns and the signature has no way to spell. This
+                    // path used to read `sg.ret` alone, so every such member
+                    // answered the `_` its line declares, which is `void`.
+                    if let Some(rule) = crate::api::find(&module, &member).and_then(|m| m.ret_from) {
+                        let args: Vec<Ty> = c
+                            .arguments
+                            .iter()
+                            .filter_map(|a| a.as_expression())
+                            .map(|e| self.tc_expr(e, None))
+                            .collect();
+                        let type_args = match &c.type_arguments {
+                            Some(a) => a.params.iter().map(|t| self.resolve(t)).collect(),
+                            None => Vec::new(),
+                        };
+                        let mut cx = RetCtx { inf: self, args, type_args };
+                        return match rule(&mut cx) {
+                            Ok(t) => t,
+                            Err(msg) => {
+                                self.err(c.span, msg);
+                                Ty::Num
+                            }
+                        };
                     }
                     for (arg, want) in c.arguments.iter().zip(&sg.params) {
                         if let Some(e) = arg.as_expression() {

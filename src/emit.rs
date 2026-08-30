@@ -57,6 +57,11 @@ pub struct Emitter<'a> {
     used_rt: BTreeSet<&'static str>,
     /// Whether the entry point has to drain the event loop before it returns.
     drains_loop: bool,
+    /// Whether the program reaches a helper that builds an `unknown`, and so
+    /// has to hand the runtime that type's encoding before anything runs.
+    builds_unknown: bool,
+    /// Whether the tag table that call points at has been written.
+    unknown_tags_written: bool,
     /// Types the module needs, emitted once at the top.
     globals: String,
     /// Intrinsic declarations, deduplicated.
@@ -163,6 +168,8 @@ impl<'a> Emitter<'a> {
             drops: std::collections::BTreeMap::new(),
             cells: std::collections::BTreeMap::new(),
             union_tables: std::collections::BTreeSet::new(),
+            builds_unknown: false,
+            unknown_tags_written: false,
             pending_globals: Vec::new(),
             tbaa: HashMap::default(),
             rt_eops_used: std::collections::BTreeSet::new(),
@@ -217,6 +224,7 @@ impl<'a> Emitter<'a> {
 
     pub fn module(&mut self, bodies: &[Body], module_name: &str) -> String {
         self.drains_loop = drains_loop(bodies);
+        self.builds_unknown = builds_unknown(bodies);
         let mut m = String::new();
         let _ = writeln!(m, "; ModuleID = '{module_name}'");
         m.push_str(PRELUDE);
@@ -618,6 +626,22 @@ impl<'a> Emitter<'a> {
             // a task is cancelled with no reason of its own. It is a subclass,
             // so it has a vtable of its own and a size the base's does not
             // give; only the compiler knows either.
+            // How an `unknown` is held: the two boolean singletons, the tags
+            // `ty::sum_slots` handed out and the counting operations for one.
+            // A helper such as `ts_json_parse` builds the same tagged pointer
+            // the emitter builds for a sum, and none of the three is something
+            // it could know. Only a program that reaches such a helper pays
+            // for it, which is what keeps a hello world from linking the
+            // collections through `ts.drop.Unknown`.
+            if self.builds_unknown {
+                self.rt_used("ts_set_unknown_layout");
+                let ops = self.elem_ops_symbol(&Ty::Unknown);
+                let tags = self.unknown_tags();
+                let _ = writeln!(
+                    entry,
+                    "  call void @ts_set_unknown_layout(ptr {TRUE_VALUE}, ptr {FALSE_VALUE}, ptr {tags}, ptr {ops})"
+                );
+            }
             if let Some((c_off, c_size, c_vt, c_ops)) = self.cancel_layout() {
                 self.rt_used("ts_set_cancel_layout");
                 let _ = writeln!(
@@ -1022,6 +1046,31 @@ impl<'a> Emitter<'a> {
         let vt = if info.polymorphic { "@vt.Error".to_string() } else { "null".into() };
         let ops = self.elem_ops_symbol(&Ty::Class("Error".into()));
         (off, name_off, info.size, vt, ops)
+    }
+
+    /// The tags `unknown`'s six members carry, as a constant the startup call
+    /// points at.
+    ///
+    /// Computed from `ty::sum_slots` rather than written down: it hands them
+    /// out by what retaining each member costs, so the numbers would move if
+    /// the member list or `rc_before_pointer` did, and a copy in the runtime
+    /// would be a second source that could not be checked against this one.
+    fn unknown_tags(&mut self) -> String {
+        let sym = "@ts.unknown.tags";
+        if self.unknown_tags_written {
+            return sym.to_string();
+        }
+        self.unknown_tags_written = true;
+        let members = crate::ty::unknown_members();
+        let slots = crate::ty::sum_slots(&members).expect("`unknown` fits in a tagged pointer");
+        let tags: Vec<String> =
+            slots.iter().map(|(_, _, tag)| format!("i32 {tag}")).collect();
+        self.pending_globals.push(format!(
+            "{sym} = internal unnamed_addr constant [{} x i32] [{}]\n",
+            tags.len(),
+            tags.join(", ")
+        ));
+        sym.to_string()
     }
 
     /// `CancellationError`'s layout, when the program can reach one.
@@ -2977,6 +3026,35 @@ fn drains_loop(bodies: &[Body]) -> bool {
         }
     }
     false
+}
+
+/// Whether the program reaches a helper that builds an `unknown`.
+///
+/// The same shape as `drains_loop` and for the same reason: the answer is a
+/// flag in the runtime table rather than a list here, so a helper added later
+/// carries it on the line that declares it. Being wrong the permissive way
+/// costs a hello world the element operations for a type it never holds; being
+/// wrong the other way is a null pointer where the tags should be, which is
+/// why the flag is checked by `abi-check` against the helpers that have one.
+fn builds_unknown(bodies: &[Body]) -> bool {
+    bodies.iter().any(|body| {
+        body.blocks.iter().any(|blk| {
+            blk.stmts
+                .iter()
+                .filter_map(|s| match &s.kind {
+                    StmtKind::Assign(_, RValue::Call { func: Callee::Runtime(n), .. })
+                    | StmtKind::Eval(RValue::Call { func: Callee::Runtime(n), .. }) => Some(*n),
+                    _ => None,
+                })
+                .chain(match &blk.term {
+                    Term::Call { func: Callee::Runtime(n), .. } => Some(*n),
+                    _ => None,
+                })
+                .any(|n| {
+                    crate::rt::find(n).is_some_and(|r| r.flags.has(crate::rt::Flag::UNKNOWN))
+                })
+        })
+    })
 }
 
 /// Whether a helper can leave work on the loop, from the table rather than

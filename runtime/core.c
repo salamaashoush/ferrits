@@ -71,6 +71,25 @@ uint64_t ts_stats_live(void) { return 0; }
 #define tsi_stat_release(n)  ((void)0)
 #endif
 
+// The same block with its bytes left alone, for a caller that writes the ones
+// it is going to read.
+//
+// A table is the caller this exists for: it now carries room for its first
+// eight entries and its index inside itself, and `calloc` of that is four
+// hundred bytes of zeroing where only the index has to be zero. A page of
+// records is a hundred tables, so it was a hundred pointless memsets per
+// parse.
+void *tsi_xalloc_uninit_k(size_t n, [[maybe_unused]] enum TsAllocKind k) {
+  void *p = malloc(n ? n : 1);
+  if (!p) {
+    fputs("tsllvm: out of memory\n", stderr);
+    exit(1);
+  }
+  tsi_stat_req_k(n ? n : 1, k);
+  tsi_stat_reserve(n ? n : 1);
+  return p;
+}
+
 void *tsi_xalloc_k(size_t n, [[maybe_unused]] enum TsAllocKind k) {
   void *p = calloc(1, n ? n : 1);
   if (!p) {
@@ -266,6 +285,27 @@ void ts_set_null(void *singleton) {
   // Every program calls this once before anything else runs, which is where
   // the one-character strings are built.
   tsi_ascii_init();
+}
+
+// The `unknown` encoding, handed over at startup for the reason the `Error`
+// layout is: the tags fall out of `ty::sum_slots` and the singletons are
+// globals of the emitted module, so neither is something this side could
+// write down without becoming a second source for it.
+uintptr_t tsi_unknown_tag[TSI_UNK__N];
+unsigned char tsi_unknown_slot[8];
+void *tsi_unknown_true = NULL;
+void *tsi_unknown_false = NULL;
+const TsElemOps *tsi_unknown_ops = NULL;
+
+void ts_set_unknown_layout(void *true_v, void *false_v, const int32_t *tags,
+                           const TsElemOps *ops) {
+  tsi_unknown_true = true_v;
+  tsi_unknown_false = false_v;
+  for (int i = 0; i < TSI_UNK__N; i++) {
+    tsi_unknown_tag[i] = (uintptr_t)tags[i];
+    tsi_unknown_slot[tags[i] & 7] = (unsigned char)i;
+  }
+  tsi_unknown_ops = ops;
 }
 
 void *ts_alloc(int64_t size) {

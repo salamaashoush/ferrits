@@ -34,6 +34,14 @@ impl Flag {
     /// before its callback runs, so the two halves are compared rather than
     /// trusted.
     pub const LOOP: Flag = Flag(32);
+    /// The helper builds an `unknown`, so the module has to hand the runtime
+    /// that type's encoding before anything runs: the two boolean singletons,
+    /// the tags `ty::sum_slots` computed and the element operations the
+    /// emitter wrote for it. None of the three is something the runtime could
+    /// write down, and a program that reaches none of these helpers pays for
+    /// none of it, which is what keeps a hello world from linking the
+    /// collections.
+    pub const UNKNOWN: Flag = Flag(64);
 
     pub fn has(self, f: Flag) -> bool {
         self.0 & f.0 != 0
@@ -102,6 +110,8 @@ mod collection;
 mod console;
 mod core;
 mod date;
+mod dgram;
+mod dns;
 mod fs;
 mod http;
 mod iter;
@@ -126,6 +136,8 @@ static TABLES: &[&[Rt]] = &[
     console::MEMBERS,
     core::MEMBERS,
     date::MEMBERS,
+    dgram::MEMBERS,
+    dns::MEMBERS,
     fs::MEMBERS,
     http::MEMBERS,
     iter::MEMBERS,
@@ -229,7 +241,8 @@ pub fn check_abi(ir: &str) -> Vec<String> {
 /// `sys.c` is not either, though it reads files: its `readFileSync` and the
 /// rest are blocking syscalls that return before they answer, which is a
 /// different thing from work the loop has to come back to.
-const LOOP_UNITS: &[&str] = &["async.c", "fs.c", "http.c", "net.c", "stream.c"];
+const LOOP_UNITS: &[&str] =
+    &["async.c", "dgram.c", "dns.c", "fs.c", "http.c", "net.c", "stream.c"];
 
 /// Whether every helper's `LOOP` flag agrees with the unit that defines it.
 ///

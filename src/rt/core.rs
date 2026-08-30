@@ -23,6 +23,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_alloc_raw", "ptr", &["i64", "i32"], Flag::NOUNWIND),
     rt("ts_oob", "void", &["i64", "i64"], f3(Flag::NORETURN, Flag::COLD, Flag::NOUNWIND)),
     rt("ts_current_exc", "ptr", &[], Flag::NOUNWIND),
+    // What a handler with no binding does instead of taking the value: see
+    // `ts_discard_exc` in `except.c`.
+    rt("ts_discard_exc", "void", &[], Flag::NOUNWIND),
     // `String(e)`, which for an error is its name and its message. It reads
     // the message through the offset `ts_set_error_layout` installed, so it
     // works for a subclass without knowing the layout.
@@ -43,5 +46,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     // can know. A size of zero means the program has no `Error` of the
     // expected shape.
     rt("ts_set_error_layout", "void", &["i64", "i64", "i64", "ptr", "ptr"], Flag::NOUNWIND),
+    // The same for `unknown`, whose encoding is a tagged pointer rather than a
+    // layout: the `true` and `false` singletons, the six tags `ty::sum_slots`
+    // handed out, and the counting operations the emitter wrote for one.
+    // Nothing here is a constant the runtime could know, and only a program
+    // that reaches a helper building an `unknown` calls it.
+    rt("ts_set_unknown_layout", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_closure_new", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
 ];

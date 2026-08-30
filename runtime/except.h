@@ -24,4 +24,16 @@ void tsi_print_error(const char *what, void *exc);
 // this reports and stops instead.
 [[noreturn]] void tsi_throw_message(const char *message);
 
+// The same, filling in the `name` node's own error would have had:
+// `SyntaxError` for a document that does not parse. A program that declared an
+// `Error` with no `name` field has nowhere to put it, and falls back to the
+// message alone.
+[[noreturn]] void tsi_throw_named(const char *name, const char *message);
+
+// The same object without the throw, for a runtime that has to hand an `Error`
+// to a listener rather than raise one. Answers NULL where the program declares
+// no `Error`, which is a program that could not have registered a listener
+// taking one either.
+void *tsi_error_new(const char *message);
+
 #endif

@@ -1,6 +1,6 @@
 //! `JSON.stringify`, as a writer the compiler drives.
 
-use super::{Flag, Rt, rt};
+use super::{Flag, Rt, f, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
     // `JSON.stringify`, as a writer the compiler drives. Nothing here walks a
@@ -35,4 +35,14 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_json_arr_open", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_json_arr_close", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_json_end", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The reader, which is the one call here that walks a value rather than a
+    // layout: nothing knows a document's shape until it has been read. It
+    // throws on anything that is not JSON, so it is the only member of this
+    // table that can unwind.
+    rt("ts_json_parse", "ptr", &["ptr"], Flag::UNKNOWN),
+    // And the way back out. Every other type is walked where the call is,
+    // the layout being known there; an `unknown` holds an array of them and a
+    // record of them, so the walk has no end at compile time and is a loop at
+    // run time instead.
+    rt("ts_json_unknown", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
 ];

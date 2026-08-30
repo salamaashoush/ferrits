@@ -43,6 +43,26 @@ static void exc_cleanup(_Unwind_Reason_Code r, struct _Unwind_Exception *e) {
 
 void *ts_current_exc(void) { return tsi_exc; }
 
+// The same value, for a handler that does not name it.
+//
+// `catch (e)` gives the reference `ts_throw` handed over to a local, and the
+// release pass drops it when that local dies. `catch { }` binds nothing, so
+// without this nobody ever takes it and every caught exception leaks the value
+// it carried: 128 bytes a throw, invisible to `--rc-check` because no count
+// goes wrong, only one that never comes back down.
+//
+// The ops rather than a type is what makes this the runtime's job. A `throw`
+// site knows what it threw and a bare `catch` does not, and the pair is
+// already here because a rejected promise hands the same value to every
+// `await` of it.
+void ts_discard_exc(void) {
+  void *e = tsi_exc;
+  const TsElemOps *ops = tsi_exc_ops;
+  tsi_exc = NULL;
+  tsi_exc_ops = NULL;
+  if (e && ops && ops->drop) ops->drop(e);
+}
+
 // A catch pad's first act, and the reason libc++abi's own handler stack is
 // deliberately not involved. `__cxa_begin_catch` held across a handler body
 // calls `std::terminate` as soon as that body raises again, and
@@ -129,6 +149,15 @@ void tsi_print_error(const char *what, void *exc) {
   fputc('\n', stderr);
 }
 
+void *tsi_error_new(const char *message) {
+  if (!tsi_error_size) return NULL;
+  TsString *msg = ts_str_new_lit(message);
+  void *e = ts_alloc((int64_t)tsi_error_size);
+  if (tsi_error_vtable) memcpy(e, &tsi_error_vtable, sizeof tsi_error_vtable);
+  memcpy((char *)e + tsi_error_msg_off, &msg, sizeof msg);
+  return e;
+}
+
 [[noreturn]] void ts_throw(void *exc, const TsElemOps *ops) {
   tsi_exc = exc;
   tsi_exc_ops = ops;
@@ -141,6 +170,25 @@ void tsi_print_error(const char *what, void *exc) {
   // place an uncaught throw can be reported from.
   tsi_print_error("Uncaught Error", exc);
   exit(1);
+}
+
+// The same, carrying the name node's own error would have had.
+//
+// There is one `Error` class here and no `SyntaxError` to be an instance of,
+// so what a program can read is `e.name` and what an uncaught one prints; both
+// come from this field, and filling it is the difference between a message
+// that reads like node's and one that says `Error` where node says
+// `SyntaxError`. `e instanceof SyntaxError` is a compile error naming the
+// class, which is the contract rather than a gap.
+[[noreturn]] void tsi_throw_named(const char *name, const char *message) {
+  if (!tsi_error_size || !tsi_error_name_off) tsi_throw_message(message);
+  TsString *msg = ts_str_new_lit(message);
+  void *err = ts_alloc((int64_t)tsi_error_size);
+  if (tsi_error_vtable) memcpy(err, &tsi_error_vtable, sizeof tsi_error_vtable);
+  memcpy((char *)err + tsi_error_msg_off, &msg, sizeof msg);
+  TsString *own = ts_str_new_lit(name);
+  memcpy((char *)err + tsi_error_name_off, &own, sizeof own);
+  ts_throw(err, tsi_error_ops);
 }
 
 [[noreturn]] void tsi_throw_message(const char *message) {

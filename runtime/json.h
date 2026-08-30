@@ -60,4 +60,15 @@ void ts_json_arr_close(void *w);
 
 TsString *ts_json_end(void *w);
 
+// `JSON.parse`, which is the half no layout can be known for: what comes back
+// is an `unknown`, the six shapes `ty::unknown_members` names under the tags
+// `ts_set_unknown_layout` handed over. A document that does not parse is a
+// `SyntaxError` carrying node's own wording.
+void *ts_json_parse(TsString *text);
+
+// `JSON.stringify` of one. The compiler walks every other type where the call
+// is, the layout being known there; an `unknown` is made of itself, so the
+// walk has to be a loop at run time and this is it.
+void ts_json_unknown(void *w, void *v);
+
 #endif

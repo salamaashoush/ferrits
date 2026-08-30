@@ -66,6 +66,8 @@ enum {
   TS_OBJ_STDIO = 0x4C,
   TS_OBJ_CONSOLE = 0x51,
   TS_OBJ_REGEXP = 0x5B,
+  TS_OBJ_UDP = 0x5C,
+  TS_OBJ_DNSQ = 0x5D,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*
@@ -399,6 +401,9 @@ uint64_t ts_stats_live(void);
 #endif
 
 void *tsi_xalloc_k(size_t n, enum TsAllocKind k);
+// The same, with the bytes left as they came: for a caller that writes every
+// byte it will read, which a hash table's inline entries are.
+void *tsi_xalloc_uninit_k(size_t n, enum TsAllocKind k);
 #define xalloc(n) tsi_xalloc_k((n), TS_K_MISC)
 void *tsi_bump_k(size_t n, enum TsAllocKind k);
 #define bump(n) tsi_bump_k((n), TS_K_MISC)
@@ -418,6 +423,59 @@ void tsi_big_free(void *p, size_t n);
 // Handed over at startup, exactly as the `Error` layout is.
 extern void *tsi_null;
 void ts_set_null(void *singleton);
+
+// How an `unknown` holds its member, which is the encoding `src/ty.rs` calls a
+// sum: a pointer whose low three bits name one of six shapes. A string, an
+// array and a record carry the tag in themselves and allocate nothing; `null`
+// is the singleton above, whose low bits are already zero; `true` and `false`
+// are two more singletons the emitted module owns; and a `number` keeps an
+// eight-byte cell because it needs all sixty-four bits.
+//
+// The numbers are `ty::sum_slots`'s and not chosen here. It hands tags out by
+// what retaining each member costs, so that a retain is two comparisons rather
+// than a table, and the answer would move if the member list or
+// `rc_before_pointer` did. The emitter passes them at startup exactly as it
+// passes the `Error` layout, so there is no second source to drift.
+enum {
+  TSI_UNK_STR,
+  TSI_UNK_NUM,
+  TSI_UNK_BOOL,
+  TSI_UNK_NULL,
+  TSI_UNK_ARR,
+  TSI_UNK_REC,
+  TSI_UNK__N
+};
+extern uintptr_t tsi_unknown_tag[TSI_UNK__N];
+// The same mapping the other way, so reading a value is one load and a switch
+// rather than a compare against each of the six in turn.
+extern unsigned char tsi_unknown_slot[8];
+extern void *tsi_unknown_true;
+extern void *tsi_unknown_false;
+// The element operations the compiler emitted for an `unknown`, which is what
+// an array or a record of them walks its payload through. Nothing here could
+// write that pair: releasing one is a switch over the tags above and the
+// member's own release, both of which are the emitter's.
+extern const TsElemOps *tsi_unknown_ops;
+void ts_set_unknown_layout(void *true_v, void *false_v, const int32_t *tags,
+                           const TsElemOps *ops);
+
+// Whether the emitter handed the encoding over.
+//
+// It does that for a program that reaches a helper carrying `Flag::UNKNOWN`,
+// and nothing checks the two halves against each other: a helper that builds
+// an `unknown` without the flag would find the tags all zero and the counting
+// operations null, which is a document read as six `null`s and a leak rather
+// than a crash. So the helpers that build one ask, and a missing flag is a
+// message naming itself.
+static inline int tsi_unknown_ready(void);
+
+// A pointer under one of those tags. The block is sixteen-byte aligned and the
+// payload eight past one, so the bits are free.
+static inline void *tsi_unknown(const void *p, int slot) {
+  return (void *)((uintptr_t)p | tsi_unknown_tag[slot]);
+}
+
+static inline int tsi_unknown_ready(void) { return tsi_unknown_ops != NULL; }
 
 void *ts_alloc(int64_t size);
 void *ts_alloc_raw(int64_t size, int32_t kind);

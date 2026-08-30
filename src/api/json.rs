@@ -16,16 +16,25 @@
 //! takes is any type at all and what it does with one depends on which, so
 //! both halves are in `infer.rs` and `build.rs` the way `Array.from`'s are.
 //!
-//! `parse` is the other half and is not built. It answers a value whose type
-//! is not known ahead of time, which is exactly what this compiler refuses to
-//! have; the honest version answers a declared shape and refuses anything
-//! else, and that wants deciding before the code.
+//! `parse` is the other half and cannot be any of that: nothing knows a
+//! document's shape until it has been read. What it answers is `unknown`,
+//! which `ty.rs` describes as the closed set of shapes a value from outside
+//! the program can have, and a program narrows one by `typeof`,
+//! `Array.isArray` or a comparison with `null`. The reader is
+//! `runtime/json.c`, beside the writer, and it builds the same tagged pointer
+//! the emitter builds for a sum, so nothing translates between the two
+//! afterwards.
 
 use super::*;
 
 members! {
     "JSON" {
         opt1 stringify(Str, Str, Num) -> Str = Lower::Custom(crate::build::lower::json::stringify);
-        fn parse(Str) -> Str = Lower::Todo;
+        // The reviver is the second argument, declared so the surface says
+        // what node's is and refused by name rather than ignored: it is a call
+        // per name and per value with `this` bound to the holder, and a
+        // document parsed as if it were not there is a divergence.
+        opt1 parse(Str, (Fn(Str, Unknown) -> Unknown)) -> Unknown =
+            Lower::Custom(crate::build::lower::json::parse);
     }
 }

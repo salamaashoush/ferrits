@@ -10,10 +10,12 @@
 // written, which is why every value call starts by paying whatever it owes.
 #include "json.h"
 
+#include "collections.h"
 #include "except.h"
 #include "rt.h"
 #include "text.h"
 
+#include <locale.h>
 #include <math.h>
 #include "buf.h"
 
@@ -148,6 +150,32 @@ static const unsigned char ESCAPE_LEN[32] = {
     6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
 };
 
+// Sixteen bytes of a string, asked the three questions that end one.
+//
+// A JSON string stops at a quote, has to be decoded at a backslash, and is
+// malformed at anything below a space. Asking those a byte at a time was half
+// of every parse of a document made of text, which is what a feed or a set of
+// records is. The compiler's vector types are SSE2 on x86-64 and NEON on
+// aarch64, both baseline, so this is one compare each on either platform and
+// needs neither an intrinsic header nor a runtime check for what the machine
+// has.
+typedef unsigned char v16 __attribute__((vector_size(16)));
+#define V16(c) \
+  ((v16){(c), (c), (c), (c), (c), (c), (c), (c), (c), (c), (c), (c), (c), (c), (c), (c)})
+
+// The offset of the first byte that ends the run, or 16.
+static inline int json_stop16(v16 x) {
+  // A byte at or above 0x80 is not below 0x20 unsigned, so the third test
+  // leaves the whole of UTF-8 alone and nothing has to be decoded to scan.
+  v16 hit = (x == V16('"')) | (x == V16('\\')) | (x < V16(0x20));
+  uint64_t a, b;
+  memcpy(&a, &hit, 8);
+  memcpy(&b, (const char *)&hit + 8, 8);
+  if (a) return __builtin_ctzll(tsi_le64(a)) >> 3;
+  if (b) return 8 + (__builtin_ctzll(tsi_le64(b)) >> 3);
+  return 16;
+}
+
 // Eight bytes at a time, and the whole of the trick is that the answer is
 // almost always no. The three tests are the standard word tricks: a byte below
 // 0x20 anywhere, a byte equal to the quote, and one equal to the backslash,
@@ -169,8 +197,19 @@ static inline int needs_escape_byte(unsigned char c) {
 // Testing and copying used to be one loop, so a plain value was copied eight
 // bytes at a time and then its tail again. Answering first and copying once is
 // a single `tsi_copy_small` for the short value a document is made of.
+//
+// Sixteen bytes at a time where there are sixteen: the question is the reader's
+// exactly, so it is `json_stop16` and not a second opinion about which bytes a
+// JSON string may hold.
 static inline size_t plain_run(const char *p, size_t n) {
   size_t i = 0;
+  while (i + 16 <= n) {
+    v16 x;
+    memcpy(&x, p + i, sizeof x);
+    int k = json_stop16(x);
+    if (k < 16) return i + (size_t)k;
+    i += 16;
+  }
   while (i + 8 <= n) {
     uint64_t w;
     memcpy(&w, p + i, 8);
@@ -239,7 +278,7 @@ void ts_json_str(void *w, TsString *s) {
     return;
   }
   j->ascii &= s->u16len == s->len;
-  write_bytes(j, ts_str_flatten(s), (size_t)s->len);
+  write_bytes(j, tsi_bytes(s), (size_t)s->len);
 }
 
 // A number is what `String(n)` answers, which is written down once in
@@ -294,7 +333,7 @@ void ts_json_key(void *w, TsString *k) {
   char *o = reserve(j, sep_room(j) + n + 2);
   o = sep_at(j, o);
   if (n) {
-    o = tsi_copy_small(o, ts_str_flatten(k), n);
+    o = tsi_copy_small(o, tsi_bytes(k), n);
     j->ascii &= k->u16len == k->len;
   }
   *o++ = ':';
@@ -313,7 +352,7 @@ static inline char *key_at(Json *j, char *o, TsString *k) {
   o = sep_at(j, o);
   size_t n = k ? (size_t)k->len : 0;
   if (n) {
-    o = tsi_copy_small(o, ts_str_flatten(k), n);
+    o = tsi_copy_small(o, tsi_bytes(k), n);
     j->ascii &= k->u16len == k->len;
   }
   *o++ = ':';
@@ -356,7 +395,7 @@ void ts_json_field_str(void *w, TsString *k, TsString *v) {
   o = key_at(j, o, k);
   *o++ = '"';
   if (n) {
-    const char *p = ts_str_flatten(v);
+    const char *p = tsi_bytes(v);
     size_t plain = plain_run(p, n);
     o = tsi_copy_small(o, p, plain);
     j->b.len = (size_t)(o - j->b.data);
@@ -422,7 +461,7 @@ void ts_json_lit_str(void *w, TsString *pre, TsString *v) {
   *o++ = '"';
   if (n) {
     j->ascii &= v->u16len == v->len;
-    const char *p = ts_str_flatten(v);
+    const char *p = tsi_bytes(v);
     size_t plain = plain_run(p, n);
     o = tsi_copy_small(o, p, plain);
     j->b.len = (size_t)(o - j->b.data);
@@ -574,7 +613,7 @@ void ts_json_arr_str(void *w, TsArray *a) {
     size_t m = s ? (size_t)s->len : 0;
     if (m) {
       j->ascii &= s->u16len == s->len;
-      const char *p = ts_str_flatten(s);
+      const char *p = tsi_bytes(s);
       size_t plain = plain_run(p, m);
       o = tsi_copy_small(o, p, plain);
       if (plain != m) {
@@ -665,4 +704,904 @@ TsString *ts_json_end(void *w) {
   }
   free(j);
   return out;
+}
+
+// ------------------------------------------------------------ JSON.parse
+//
+// The reader, which is the half the type information cannot pay for. The
+// writer above walks a layout the compiler knows; a document's shape is not
+// known until it has been read, so what comes back is an `unknown`: the six
+// shapes `ty::unknown_members` names, held as a pointer whose low three bits
+// say which. `rt.h` carries the encoding and `ts_set_unknown_layout` is where
+// the tags arrive from.
+//
+// What it can still do is read the bytes where they lie, which is what the
+// HTTP server does with a request. A string with no escape in it is a view
+// over the document rather than a copy, so a body of a few kilobytes is one
+// buffer however many strings come out of it.
+//
+// Containers are an explicit stack rather than recursion. `[[[[[...` is what a
+// hostile body looks like and it is a stack overflow in a recursive descent
+// parser, so reading one costs a frame in an array this owns rather than one
+// on the C stack.
+//
+// What is still recursive is letting the document go: releasing an `unknown`
+// runs the member's release, and for an array or a record that is the
+// runtime's, which walks back into it. So a document nested past
+// TSI_JSON_MAX_DEPTH is refused rather than read, because reading it would
+// segfault several statements later at a place with nothing to do with JSON.
+// Node and bun both accept a million, having a collector rather than counts;
+// this is the one number in the file that is ours and not theirs, and
+// `ROADMAP.md` says so. Ten thousand is four hundred times the deepest
+// document anything sends and a fortieth of what the smallest stack here
+// survives.
+
+#define TSI_JSON_MAX_DEPTH 10000
+
+typedef struct {
+  // The `TsArray` or `TsMap` being filled.
+  void *box;
+  // The property name read but not yet stored, which is the one thing a
+  // half-built object holds that is not in the box.
+  TsString *key;
+  int32_t is_obj;
+} JsonFrame;
+
+typedef struct {
+  const char *base;
+  const char *p;
+  const char *end;
+  // The document, kept as the owner of every string borrowed out of it.
+  TsString *src;
+  JsonFrame *st;
+  int64_t n;
+  int64_t cap;
+  // Nesting that far needs no allocation, which is every document anything
+  // sends.
+  JsonFrame small[32];
+} JsonR;
+
+static void json_release(JsonR *r) {
+  for (int64_t i = 0; i < r->n; i++) {
+    JsonFrame *f = &r->st[i];
+    if (f->is_obj) {
+      ts_map_drop(f->box);
+      if (f->key) ts_str_drop(f->key);
+    } else {
+      ts_array_drop(f->box);
+    }
+  }
+  r->n = 0;
+  if (r->st != r->small) free(r->st);
+  r->st = r->small;
+}
+
+// The UTF-16 offset of a byte offset. Every position in these messages is one:
+// node's are V8's, and V8 indexes a string by code unit.
+static int64_t json_u16(const JsonR *r, const char *at) {
+  return u16_len_of(r->base, at - r->base);
+}
+
+// The byte a UTF-16 offset names, for slicing the window a message quotes.
+static const char *json_at_u16(const JsonR *r, int64_t want) {
+  const char *p = r->base;
+  int64_t u = 0;
+  while (p < r->end && u < want) {
+    int adv = utf8_adv((unsigned char)*p);
+    u += adv == 4 ? 2 : 1;
+    p += adv;
+  }
+  return p;
+}
+
+[[noreturn]] static void json_fail(JsonR *r, const char *msg) {
+  json_release(r);
+  tsi_throw_named("SyntaxError", msg);
+}
+
+// The one refusal that is not about the document's syntax. `RangeError` is
+// what V8 names every limit it has, including the call depth this one stands
+// in for.
+[[noreturn]] static void json_deep(JsonR *r) {
+  json_release(r);
+  tsi_throw_named("RangeError", "JSON.parse: nesting deeper than 10000");
+}
+
+// A message that names where it happened, which is most of them. The line is
+// the newlines before the position and the column the code units since the
+// last one, both one-based, exactly as node prints them.
+//
+// `what` is the whole of the sentence before the position, because one of
+// node's does not end in "in JSON": the one about what follows a document
+// already says "after JSON" and reads wrongly with a second one appended.
+[[noreturn]] static void json_at(JsonR *r, const char *at, const char *what) {
+  int64_t pos = json_u16(r, at);
+  int64_t line = 1;
+  const char *sol = r->base;
+  for (const char *q = r->base; q < at; q++) {
+    if (*q == '\n') {
+      line++;
+      sol = q + 1;
+    }
+  }
+  int64_t col = pos - json_u16(r, sol) + 1;
+  char buf[192];
+  snprintf(buf, sizeof buf, "%s at position %lld (line %lld column %lld)", what,
+           (long long)pos, (long long)line, (long long)col);
+  json_fail(r, buf);
+}
+
+// The other family, which quotes the document instead of pointing into it.
+//
+// Twenty code units or fewer and the whole of it is shown; past that it is ten
+// either side of the offending character, with an ellipsis on each side that
+// was cut. `undefined`, `Infinity` and `NaN` are the three V8 names outright,
+// because `JSON.parse(String(x))` on one of them is the mistake this message
+// exists for.
+[[noreturn]] static void json_token(JsonR *r, const char *at) {
+  int64_t len = r->src->u16len;
+  int64_t pos = json_u16(r, at);
+  const char *from = r->base;
+  const char *to = r->end;
+  int lead = 0, trail = 0;
+  if (len > 20) {
+    lead = pos >= 10;
+    trail = pos + 10 < len;
+    from = json_at_u16(r, pos - 10 < 0 ? 0 : pos - 10);
+    to = json_at_u16(r, pos + 10);
+  }
+  int64_t span = to - from;
+  if (span > 96) span = 96;
+
+  char buf[256];
+  int64_t whole = r->end - r->base;
+  if (whole == 9 && memcmp(r->base, "undefined", 9) == 0) {
+    snprintf(buf, sizeof buf, "\"undefined\" is not valid JSON");
+  } else if (whole == 8 && memcmp(r->base, "Infinity", 8) == 0) {
+    snprintf(buf, sizeof buf, "\"Infinity\" is not valid JSON");
+  } else if (whole == 3 && memcmp(r->base, "NaN", 3) == 0) {
+    snprintf(buf, sizeof buf, "\"NaN\" is not valid JSON");
+  } else {
+    int adv = at < r->end ? utf8_adv((unsigned char)*at) : 1;
+    if (at + adv > r->end) adv = (int)(r->end - at);
+    snprintf(buf, sizeof buf, "Unexpected token '%.*s', %s\"%.*s\"%s is not valid JSON", adv,
+             at, lead ? "..." : "", (int)span, from, trail ? "..." : "");
+  }
+  json_fail(r, buf);
+}
+
+static inline int json_ws(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+static inline void json_skip(JsonR *r) {
+  while (r->p < r->end && json_ws(*r->p)) r->p++;
+}
+
+// The exact powers of ten, which is what makes the fast path correct rather
+// than close: every one of these is a double with no rounding in it, so a
+// significand under 2^53 times one of them is a single rounding and therefore
+// the answer `strtod` would have given.
+static const double JSON_POW10[23] = {
+    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+
+// The last resort, which nothing on a hot path reaches: `tsi_dec_to_double`
+// answers every number whose significand fits in sixty-four bits, and only a
+// longer one whose dropped digits decide the last bit gets here.
+//
+// `strtod` reads the decimal point out of the process's locale, and
+// `ts_init_argv` calls `setlocale`, so under a locale that spells it with a
+// comma the token has to be written the way that locale reads it. A document
+// does not care what the user's locale is; `strtod` does.
+static double json_strtod(const char *from, const char *to) {
+  char stack[128];
+  size_t n = (size_t)(to - from);
+  char *buf = n + 1 <= sizeof stack ? stack : xalloc(n + 1);
+  memcpy(buf, from, n);
+  buf[n] = '\0';
+  char point = *localeconv()->decimal_point;
+  if (point != '.') {
+    for (size_t i = 0; i < n; i++)
+      if (buf[i] == '.') buf[i] = point;
+  }
+  double v = strtod(buf, NULL);
+  if (buf != stack) free(buf);
+  return v;
+}
+
+static double json_number(JsonR *r) {
+  const char *start = r->p;
+  const char *p = start;
+  int neg = 0;
+  if (*p == '-') {
+    p++;
+    if (p == r->end || *p < '0' || *p > '9') {
+      r->p = p;
+      json_at(r, p, "No number after minus sign in JSON");
+    }
+    neg = 1;
+  }
+  uint64_t sig = 0;
+  int nd = 0;
+  int64_t exp10 = 0;
+  int truncated = 0;
+  if (*p == '0') {
+    p++;
+    // A second digit after a leading zero is not a number the grammar has, and
+    // node reports it at the digit rather than at the zero.
+    if (p < r->end && *p >= '0' && *p <= '9') {
+      r->p = p;
+      json_at(r, p, "Unexpected number in JSON");
+    }
+  } else {
+    while (p < r->end && *p >= '0' && *p <= '9') {
+      if (nd < 19) {
+        sig = sig * 10 + (uint64_t)(*p - '0');
+        nd++;
+      } else {
+        exp10++;
+        truncated |= *p != '0';
+      }
+      p++;
+    }
+  }
+  if (p < r->end && *p == '.') {
+    p++;
+    if (p == r->end || *p < '0' || *p > '9') {
+      r->p = p;
+      json_at(r, p, "Unterminated fractional number in JSON");
+    }
+    while (p < r->end && *p >= '0' && *p <= '9') {
+      if (nd < 19) {
+        sig = sig * 10 + (uint64_t)(*p - '0');
+        // A zero before the first significant digit shifts the point without
+        // being a digit of the answer, which is what `0.0001` is.
+        if (sig) nd++;
+        exp10--;
+      } else {
+        truncated |= *p != '0';
+      }
+      p++;
+    }
+  }
+  if (p < r->end && (*p == 'e' || *p == 'E')) {
+    p++;
+    int esign = 1;
+    if (p < r->end && (*p == '+' || *p == '-')) {
+      esign = *p == '-' ? -1 : 1;
+      p++;
+    }
+    if (p == r->end || *p < '0' || *p > '9') {
+      r->p = p;
+      json_at(r, p, "Exponent part is missing a number in JSON");
+    }
+    int64_t e = 0;
+    while (p < r->end && *p >= '0' && *p <= '9') {
+      if (e < 100000) e = e * 10 + (*p - '0');
+      p++;
+    }
+    exp10 += esign * e;
+  }
+  r->p = p;
+
+  // Clinger's exact case first, which is most numbers a document holds: a
+  // significand a double can hold outright times a power of ten a double can
+  // hold outright is one rounding and so is the answer. It is two
+  // instructions where the general case is a multiply and a table lookup.
+  if (!truncated && sig < (1ull << 53)) {
+    if (exp10 == 0) return neg ? -(double)sig : (double)sig;
+    if (exp10 > 0 && exp10 <= 22) {
+      double v = (double)sig * JSON_POW10[exp10];
+      return neg ? -v : v;
+    }
+    if (exp10 < 0 && exp10 >= -22) {
+      double v = (double)sig / JSON_POW10[-exp10];
+      return neg ? -v : v;
+    }
+  }
+  double v;
+  if (tsi_dec_to_double(sig, exp10, truncated, &v)) return neg ? -v : v;
+  // Two doubles are still possible, which needs an exact answer rather than a
+  // near one. `strtod` is that, and it is reached by about one number in a
+  // million: a significand of more than nineteen digits whose twentieth
+  // decides the last bit.
+  return json_strtod(start, p);
+}
+
+// A string over the document's own bytes rather than a copy of them.
+//
+// `data[len]` is the closing quote, which is what `tsi_cstr` needs to be able
+// to read, and the owner is kept alive for as long as the view is. Reading a
+// body of a few kilobytes therefore costs one buffer however many strings come
+// out of it.
+static TsString *json_view(JsonR *r, const char *from, int64_t n, int ascii) {
+  TsString *v = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+  v->rc = 1;
+  v->kind = TS_STR_VIEW;
+  v->len = n;
+  v->data = from;
+  v->left = r->src;
+  ts_str_dup(r->src);
+  v->right = NULL;
+  v->u16len = ascii ? n : u16_len_of(from, n);
+  v->hash = 0;
+  return v;
+}
+
+// One `\uXXXX`, answering the code point or -1 with `bad` set to which of the
+// four stopped it. Node reports the first character that is not a hexadecimal
+// digit, and the end of the string counts as one.
+static int32_t json_hex4(const char *p, const char *end, int *bad) {
+  int32_t v = 0;
+  for (int i = 0; i < 4; i++) {
+    if (p + i >= end) {
+      *bad = i;
+      return -1;
+    }
+    char c = p[i];
+    int d;
+    if (c >= '0' && c <= '9') d = c - '0';
+    else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+    else {
+      *bad = i;
+      return -1;
+    }
+    v = v * 16 + d;
+  }
+  return v;
+}
+
+// The escaped case, which is out of line because most strings have none: the
+// scan above proved that in one pass and this one rebuilds only the strings
+// that need it.
+//
+// What it is not is a loop over code points. Everything between two escapes
+// goes over in one piece, found by `memchr` and copied by `memcpy`, both of
+// which are the C library's vector routines; a string with one escape in it
+// is otherwise two `memcpy`s. Walking it a code point at a time was a tenth
+// of every parse of a document that quotes anything, which is most of them.
+static TsString *json_string_escaped(JsonR *r, const char *from, const char *quote) {
+  // Every escape shrinks except `\uXXXX` for an astral pair, which is twelve
+  // bytes in and four out, so the source length is an upper bound.
+  size_t cap = (size_t)(quote - from) + 1;
+  char *out = tsi_bump_k(cap, TS_K_STR_DATA);
+  char *o = out;
+  int64_t u16 = 0;
+  const char *p = from;
+  while (p < quote) {
+    if (*p != '\\') {
+      const char *next = memchr(p, '\\', (size_t)(quote - p));
+      const char *stop = next ? next : quote;
+      size_t n = (size_t)(stop - p);
+      memcpy(o, p, n);
+      u16 += u16_len_of(p, (int64_t)n);
+      o += n;
+      p = stop;
+      continue;
+    }
+    {
+      p++;
+      if (p >= quote) json_at(r, p, "Bad escaped character in JSON");
+      char e = *p++;
+      char lit = 0;
+      switch (e) {
+        case '"': lit = '"'; break;
+        case '\\': lit = '\\'; break;
+        case '/': lit = '/'; break;
+        case 'b': lit = '\b'; break;
+        case 'f': lit = '\f'; break;
+        case 'n': lit = '\n'; break;
+        case 'r': lit = '\r'; break;
+        case 't': lit = '\t'; break;
+        case 'u': {
+          int bad = 0;
+          int32_t cp = json_hex4(p, quote, &bad);
+          if (cp < 0) json_at(r, p + bad, "Bad Unicode escape in JSON");
+          p += 4;
+          if (cp >= 0xD800 && cp <= 0xDBFF && quote - p >= 6 && p[0] == '\\' && p[1] == 'u') {
+            int32_t lo = json_hex4(p + 2, quote, &bad);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+              cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+              p += 6;
+            }
+          }
+          // A surrogate that never found its pair. These strings are UTF-8,
+          // which cannot spell a lone one at all, so it becomes the
+          // replacement character; `ts_str_from_code_point` does the same and
+          // `isWellFormed` is why.
+          if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+          u16 += cp > 0xFFFF ? 2 : 1;
+          o += tsi_utf8_encode((uint32_t)cp, o);
+          continue;
+        }
+        default:
+          json_at(r, p - 1, "Bad escaped character in JSON");
+      }
+      *o++ = lit;
+      u16++;
+    }
+  }
+  *o = '\0';
+  return tsi_str_known(out, o - out, u16);
+}
+
+// Object names, interned into a table that is never emptied.
+//
+// A document is a list of records with the same names in every one of them:
+// fifty rows of seven fields is three hundred and fifty names read as three
+// hundred and fifty strings, three hundred and fifty hashes and three hundred
+// and fifty releases, for seven distinct pieces of text. V8 internalises them
+// and this is the same move.
+//
+// Every entry is persistent, so retaining one is nothing, releasing one is
+// nothing, and the hash it arrives with is the one the table wanted. The
+// mapping is direct and the first name in a slot keeps it: a name that
+// collides is read as an ordinary view, which costs that name what it always
+// cost. Nothing is ever replaced, so what this holds is bounded by the table
+// and is a constant rather than a leak — which is the thing `examples/leaks/`
+// measures and would otherwise report.
+#define TSI_KEY_SLOTS 1024
+#define TSI_KEY_MAX 48
+static TsString *tsi_keys[TSI_KEY_SLOTS];
+
+// Two names, where both are short. A property name is four to eight bytes and
+// `memcmp` of a length nothing can see is a call into the C library that costs
+// more than the bytes do; two overlapping loads cover everything up to sixteen,
+// which is nearly every name there is.
+static inline int json_same(const char *a, const char *b, int64_t n) {
+  if (n > 16) return memcmp(a, b, (size_t)n) == 0;
+  if (n >= 8) {
+    uint64_t x, y, x2, y2;
+    memcpy(&x, a, 8);
+    memcpy(&y, b, 8);
+    memcpy(&x2, a + n - 8, 8);
+    memcpy(&y2, b + n - 8, 8);
+    return x == y && x2 == y2;
+  }
+  if (n >= 4) {
+    uint32_t x, y, x2, y2;
+    memcpy(&x, a, 4);
+    memcpy(&y, b, 4);
+    memcpy(&x2, a + n - 4, 4);
+    memcpy(&y2, b + n - 4, 4);
+    return x == y && x2 == y2;
+  }
+  for (int64_t i = 0; i < n; i++)
+    if (a[i] != b[i]) return 0;
+  return 1;
+}
+
+static TsString *json_intern(const char *p, int64_t n, uint32_t h) {
+  TsString **slot = &tsi_keys[h & (TSI_KEY_SLOTS - 1)];
+  TsString *have = *slot;
+  if (have) {
+    if (have->len == n && (uint32_t)have->hash == h && json_same(have->data, p, n)) {
+      return have;
+    }
+    return NULL;
+  }
+  char *bytes = tsi_xalloc_k((size_t)n + 1, TS_K_STR_DATA);
+  memcpy(bytes, p, (size_t)n);
+  bytes[n] = '\0';
+  TsString *s = tsi_xalloc_k(sizeof(TsString), TS_K_STR_HDR);
+  s->rc = TS_RC_PERSISTENT;
+  s->kind = TS_STR_FLAT;
+  s->len = n;
+  s->data = bytes;
+  s->left = NULL;
+  s->right = NULL;
+  s->u16len = n;
+  s->hash = (int32_t)h;
+  *slot = s;
+  return s;
+}
+
+// A string, from the byte after the opening quote.
+//
+// The scan proves three things at once: where the closing quote is, whether
+// anything in between has to be decoded, and whether the bytes are ASCII. A
+// string with no escape in it is then a view over the document, which is what
+// makes reading a body cost one buffer rather than one per field.
+//
+// `key` asks for two more things, because a name is not read the way a value
+// is: it is looked up in a table straight afterwards, so its hash is filled in
+// here where the bytes are still in cache, and it is interned, because the
+// same seven names arrive once per record.
+static TsString *json_string(JsonR *r, int key) {
+  const char *from = ++r->p;
+  const char *p = from;
+  int esc = 0;
+  // Whether every byte so far had its top bit clear, which is what makes the
+  // UTF-16 length the byte length and saves a second pass over the string.
+  // Accumulated where the bytes already are: folding it into a scalar cost
+  // four instructions for every sixteen bytes and this costs one.
+  uint64_t tops = 0;
+  v16 acc = V16(0);
+  for (;;) {
+    while (r->end - p >= 16) {
+      v16 x;
+      memcpy(&x, p, sizeof x);
+      int k = json_stop16(x);
+      // The whole word goes into the accumulator, including the bytes past the
+      // one that stopped this. Those belong to whatever follows the string, so
+      // a non-ASCII byte there makes this say non-ASCII when the string was
+      // not, and what that costs is one exact pass over the bytes rather than
+      // none. Masking the word instead was a loop per string.
+      acc |= x;
+      if (k < 16) {
+        p += k;
+        goto stopped;
+      }
+      p += 16;
+    }
+    while (p < r->end) {
+      unsigned char c = (unsigned char)*p;
+      if (c == '"' || c == '\\' || c < 0x20) goto stopped;
+      tops |= c;
+      p++;
+    }
+  stopped:
+    if (p >= r->end) {
+      r->p = r->end;
+      json_at(r, r->end, "Unterminated string in JSON");
+    }
+    if (*p == '"') break;
+    // Everything below a space is a control character, which the grammar says
+    // has to be escaped, and node reports the character rather than the string.
+    if (*p != '\\') {
+      r->p = p;
+      json_at(r, p, "Bad control character in string literal in JSON");
+    }
+    esc = 1;
+    p++;
+    if (p >= r->end) {
+      r->p = r->end;
+      json_at(r, r->end, "Unterminated string in JSON");
+    }
+    p++;
+  }
+  r->p = p + 1;
+  if (esc) return json_string_escaped(r, from, p);
+
+  uint64_t a0, a1;
+  memcpy(&a0, &acc, 8);
+  memcpy(&a1, (const char *)&acc + 8, 8);
+  tops |= a0 | a1;
+  int64_t n = p - from;
+  int ascii = !(tops & 0x8080808080808080ull);
+  if (key) {
+    uint32_t h = tsi_hash_bytes(from, n);
+    if (ascii && n <= TSI_KEY_MAX) {
+      TsString *interned = json_intern(from, n, h);
+      if (interned) return interned;
+    }
+    TsString *v = json_view(r, from, n, ascii);
+    v->hash = (int32_t)h;
+    return v;
+  }
+  return json_view(r, from, n, ascii);
+}
+
+// One of `true`, `false` or `null`. Node reports the byte that stopped it
+// rather than the one the word started at, so `nan` is an unexpected `a`.
+static int json_word(JsonR *r, const char *word, int n) {
+  for (int i = 0; i < n; i++) {
+    if (r->p + i >= r->end) json_fail(r, "Unexpected end of JSON input");
+    if (r->p[i] != word[i]) json_token(r, r->p + i);
+  }
+  r->p += n;
+  return 1;
+}
+
+static void json_push(JsonR *r, void *box, int is_obj) {
+  if (r->n == TSI_JSON_MAX_DEPTH) {
+    if (is_obj) ts_map_drop(box);
+    else ts_array_drop(box);
+    json_deep(r);
+  }
+  if (r->n == r->cap) {
+    int64_t cap = r->cap * 2;
+    JsonFrame *st = r->st == r->small ? xalloc(sizeof(JsonFrame) * (size_t)cap)
+                                      : realloc(r->st, sizeof(JsonFrame) * (size_t)cap);
+    if (!st) trap("out of memory");
+    if (r->st == r->small) memcpy(st, r->small, sizeof(JsonFrame) * (size_t)r->n);
+    r->st = st;
+    r->cap = cap;
+  }
+  r->st[r->n].box = box;
+  r->st[r->n].key = NULL;
+  r->st[r->n].is_obj = is_obj;
+  r->n++;
+}
+
+// The name of a property and the colon after it, left in the frame for the
+// value that follows. Both halves of the loop below reach a name and node has
+// a different message for each, which is why the wanted one comes in.
+static void json_member(JsonR *r, const char *want) {
+  if (r->p == r->end || *r->p != '"') json_at(r, r->p, want);
+  r->st[r->n - 1].key = json_string(r, 1);
+  json_skip(r);
+  if (r->p == r->end || *r->p != ':') json_at(r, r->p, "Expected ':' after property name in JSON");
+  r->p++;
+}
+
+void *ts_json_parse(TsString *text) {
+  if (!tsi_unknown_ready()) {
+    trap("the `unknown` encoding was never handed over: `ts_json_parse` needs "
+         "`Flag::UNKNOWN` in `src/rt/json.rs`");
+  }
+  JsonR r;
+  r.base = tsi_bytes(text);
+  r.p = r.base;
+  r.end = r.base + text->len;
+  r.src = text;
+  r.st = r.small;
+  r.n = 0;
+  r.cap = (int64_t)(sizeof r.small / sizeof r.small[0]);
+
+  // The cursor is a local, and `r.p` is only what it is across a call.
+  //
+  // `r` has its address taken, so every read of `r.p` is a load and every step
+  // a store, and the whitespace skip wrote the cursor back to the stack once a
+  // byte. Everything below therefore moves `p` and hands it over only where
+  // something else is going to read it, which is the three places that take
+  // the reader rather than the cursor.
+  //
+  // Worth saying plainly: on the documents in `benchmarks/json/` this measured
+  // as nothing, those being what `JSON.stringify` wrote and so having no
+  // whitespace in them at all. It is here for the indented document, where the
+  // skip is most of the parse, and it is the shape rather than the number that
+  // is the argument.
+  const char *p = r.base;
+  const char *const end = r.end;
+#define JSON_ENTER() (r.p = p)
+#define JSON_LEAVE() (p = r.p)
+#define JSON_SKIP()                             \
+  do {                                          \
+    while (p < end && json_ws(*p)) p++;          \
+  } while (0)
+
+  JSON_SKIP();
+  if (p == end) {
+    r.p = p;
+    json_fail(&r, "Unexpected end of JSON input");
+  }
+
+  // One loop with two halves: read a value, then put it where it belongs. A
+  // container read is a push and a jump back to the first half, and a
+  // container closed is a value the second half places into whatever holds
+  // it, which is what recursion would have done with the C stack.
+  void *value = NULL;
+  int have = 0;
+  for (;;) {
+    if (!have) {
+      JSON_SKIP();
+      if (p == end) {
+        r.p = p;
+        json_fail(&r, "Unexpected end of JSON input");
+      }
+      char c = *p;
+      if (c == '{') {
+        p++;
+        JSON_ENTER();
+        json_push(&r, ts_map_new(1, NULL, tsi_unknown_ops), 1);
+        JSON_SKIP();
+        if (p < end && *p == '}') {
+          p++;
+          value = tsi_unknown(r.st[--r.n].box, TSI_UNK_REC);
+          have = 1;
+        } else {
+          JSON_ENTER();
+          json_member(&r, "Expected property name or '}' in JSON");
+          JSON_LEAVE();
+          continue;
+        }
+      } else if (c == '[') {
+        p++;
+        JSON_ENTER();
+        json_push(&r, ts_array_new(8, 0, tsi_unknown_ops), 0);
+        JSON_SKIP();
+        if (p < end && *p == ']') {
+          p++;
+          value = tsi_unknown(r.st[--r.n].box, TSI_UNK_ARR);
+          have = 1;
+        } else {
+          continue;
+        }
+      } else if (c == '"') {
+        JSON_ENTER();
+        value = tsi_unknown(json_string(&r, 0), TSI_UNK_STR);
+        JSON_LEAVE();
+        have = 1;
+      } else if (c == '-' || (c >= '0' && c <= '9')) {
+        JSON_ENTER();
+        double v = json_number(&r);
+        JSON_LEAVE();
+        void *cell = ts_alloc_raw(8, TS_OBJ_PLAIN);
+        memcpy(cell, &v, sizeof v);
+        value = tsi_unknown(cell, TSI_UNK_NUM);
+        have = 1;
+      } else if (c == 't') {
+        JSON_ENTER();
+        json_word(&r, "true", 4);
+        JSON_LEAVE();
+        value = tsi_unknown(tsi_unknown_true, TSI_UNK_BOOL);
+        have = 1;
+      } else if (c == 'f') {
+        JSON_ENTER();
+        json_word(&r, "false", 5);
+        JSON_LEAVE();
+        value = tsi_unknown(tsi_unknown_false, TSI_UNK_BOOL);
+        have = 1;
+      } else if (c == 'n') {
+        JSON_ENTER();
+        json_word(&r, "null", 4);
+        JSON_LEAVE();
+        value = tsi_unknown(tsi_null, TSI_UNK_NULL);
+        have = 1;
+      } else {
+        r.p = p;
+        json_token(&r, p);
+      }
+    }
+
+    if (r.n == 0) break;
+    JsonFrame *f = &r.st[r.n - 1];
+    if (f->is_obj) {
+      // The last of a repeated name wins, which is what node does and what
+      // `ts_map_insert` already arranges: it lets go of the value that was
+      // there and hands back the same slot. `__proto__` is a name like any
+      // other here, which is also what `JSON.parse` does and what an object
+      // literal does not.
+      uint64_t *slot = ts_map_insert(f->box, 0, f->key);
+      memcpy(slot, &value, sizeof value);
+      ts_str_drop(f->key);
+      f->key = NULL;
+      JSON_SKIP();
+      if (p < end && *p == ',') {
+        p++;
+        JSON_SKIP();
+        JSON_ENTER();
+        json_member(&r, "Expected double-quoted property name in JSON");
+        JSON_LEAVE();
+        have = 0;
+        continue;
+      }
+      if (p == end || *p != '}') {
+        r.p = p;
+        json_at(&r, p, "Expected ',' or '}' after property value in JSON");
+      }
+      p++;
+      value = tsi_unknown(f->box, TSI_UNK_REC);
+    } else {
+      memcpy(ts_array_push_slot(f->box), &value, sizeof value);
+      JSON_SKIP();
+      if (p < end && *p == ',') {
+        p++;
+        have = 0;
+        continue;
+      }
+      if (p == end || *p != ']') {
+        r.p = p;
+        json_at(&r, p, "Expected ',' or ']' after array element in JSON");
+      }
+      p++;
+      value = tsi_unknown(f->box, TSI_UNK_ARR);
+    }
+    r.n--;
+  }
+
+  JSON_SKIP();
+  if (p != end) {
+    // The stack is empty here, so the document itself is what has to go back
+    // before the throw unwinds past it.
+    r.p = p;
+    tsi_unknown_ops->drop(value);
+    json_at(&r, p, "Unexpected non-whitespace character after JSON");
+  }
+  if (r.st != r.small) free(r.st);
+  return value;
+#undef JSON_ENTER
+#undef JSON_LEAVE
+#undef JSON_SKIP
+}
+
+// ------------------------------------------------- JSON.stringify of one
+//
+// The one value the writer above cannot be emitted for. Every other type is
+// walked at the call site, where the layout is known and the field names are
+// constants; an `unknown` holds an array of `unknown` and a record of them, so
+// the walk would have no end at compile time and has to be a loop at run time.
+//
+// It is the same explicit stack the reader uses and for the same reason: node
+// stringifies a document a million deep, and recursion here would be a stack
+// overflow on what it parsed.
+
+typedef struct {
+  void *box;
+  int64_t i;
+  int32_t is_obj;
+} JsonW;
+
+void ts_json_unknown(void *w, void *v) {
+  if (!tsi_unknown_ready()) {
+    trap("the `unknown` encoding was never handed over: `ts_json_unknown` needs "
+         "`Flag::UNKNOWN` in `src/rt/json.rs`");
+  }
+  JsonW small[32];
+  JsonW *st = small;
+  int64_t n = 0;
+  int64_t cap = (int64_t)(sizeof small / sizeof small[0]);
+
+  for (;;) {
+    uintptr_t bits = (uintptr_t)v;
+    void *bare = (void *)(bits & ~(uintptr_t)7);
+    // Tag zero is `null` and the null pointer is `undefined`, and JSON writes
+    // the same word for both in a value position.
+    int slot = bare ? tsi_unknown_slot[bits & 7] : TSI_UNK_NULL;
+    if (slot == TSI_UNK_NULL) {
+      ts_json_null(w);
+    } else if (slot == TSI_UNK_STR) {
+      ts_json_str(w, bare);
+    } else if (slot == TSI_UNK_NUM) {
+      double d;
+      memcpy(&d, bare, sizeof d);
+      ts_json_num(w, d);
+    } else if (slot == TSI_UNK_BOOL) {
+      ts_json_bool(w, bare == tsi_unknown_true);
+    } else {
+      int is_obj = slot == TSI_UNK_REC;
+      if (is_obj) ts_json_obj_open(w);
+      else ts_json_arr_open(w);
+      if (n == cap) {
+        int64_t grown = cap * 2;
+        JsonW *next = st == small ? xalloc(sizeof(JsonW) * (size_t)grown)
+                                  : realloc(st, sizeof(JsonW) * (size_t)grown);
+        if (!next) trap("out of memory");
+        if (st == small) memcpy(next, small, sizeof(JsonW) * (size_t)n);
+        st = next;
+        cap = grown;
+      }
+      st[n].box = bare;
+      st[n].i = 0;
+      st[n].is_obj = is_obj;
+      n++;
+    }
+
+    // Whatever comes next: the following element of the container on top, or
+    // the close of it and then the same question of the one under it.
+    for (;;) {
+      if (n == 0) {
+        if (st != small) free(st);
+        return;
+      }
+      JsonW *f = &st[n - 1];
+      if (f->is_obj) {
+        TsString *key = NULL;
+        void *val = NULL;
+        int64_t slots = tsi_map_slots(f->box);
+        while (f->i < slots && !tsi_map_at(f->box, f->i, &key, &val)) f->i++;
+        if (f->i == slots) {
+          ts_json_obj_close(w);
+          n--;
+          continue;
+        }
+        f->i++;
+        ts_json_key_str(w, key);
+        v = val;
+        break;
+      }
+      TsArray *a = f->box;
+      if (f->i == a->len) {
+        ts_json_arr_close(w);
+        n--;
+        continue;
+      }
+      memcpy(&v, a->data + f->i * 8, sizeof v);
+      f->i++;
+      break;
+    }
+  }
 }

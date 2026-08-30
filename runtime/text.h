@@ -45,6 +45,16 @@ int64_t tsi_uint_to_buf(uint64_t v, char *out);
 // `significand * 10^exponent`. Dragonbox, in `dtoa.cpp`; the caller has
 // already dealt with the sign, with zero and with what is not a number.
 void tsi_shortest_digits(double x, uint64_t *significand, int32_t *exponent);
+// The digits of a decimal as the double nearest it: the significand, the
+// power of ten it is multiplied by, and whether digits past the significand's
+// sixty-four bits were dropped. Answers zero where a truncated significand
+// leaves two possible doubles, which is when the caller has to fall back to
+// something exact; every other input is answered correctly rounded.
+//
+// This is `tsi_shortest_digits`' inverse and is the reason nothing on a hot
+// path calls `strtod`, which is slow and reads the decimal point out of the
+// process's locale.
+int tsi_dec_to_double(uint64_t sig, int64_t exp10, int truncated, double *out);
 TsString *ts_num_to_str(double x);
 // The same, into a caller's buffer and without allocating. 32 bytes is enough
 // for every double; `JSON.stringify` writes straight into the document it is
@@ -57,6 +67,16 @@ TsString *ts_str_from_code_point(TsArray *a);
 int32_t ts_str_is_well_formed(TsString *s);
 TsString *ts_str_to_well_formed(TsString *s);
 const char *ts_str_flatten(TsString *s);
+
+// The same, without the call where there is nothing to do.
+//
+// Every string but an unflattened concatenation already has its bytes, which
+// is the test `ts_str_flatten` starts with and then returns. Making that test
+// the caller's took a tenth off writing a document, where the writer asks it
+// once per string and the answer is always yes.
+static inline const char *tsi_bytes(TsString *s) {
+  return s->data ? s->data : ts_str_flatten(s);
+}
 const char *tsi_cstr(TsString *s);
 void ts_str_dup(TsString *s);
 void ts_str_drop(TsString *s);
