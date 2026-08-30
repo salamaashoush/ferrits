@@ -1720,6 +1720,23 @@ impl<'a> Infer<'a> {
             Some(t) => t.clone(),
             None => self.path_ty(target),
         };
+        // A tagged value carries `null` as one of its shapes rather than as an
+        // option around it, so `x !== null` is the same narrowing
+        // `Array.isArray` is: it keeps that shape or drops it. Without this a
+        // `JSON.parse` result could be narrowed by `typeof` and by
+        // `Array.isArray` and never by the test that tells `null` from an
+        // object, which is the one JavaScript needs, `typeof null` being
+        // `"object"`.
+        //
+        // Only the strict tests. `x != null` rules out `undefined` as well,
+        // and for a tagged type that is the null pointer rather than a member,
+        // so there would be nothing left to say it had gone.
+        if remove.null && !remove.undef && matches!(cur.inner(), Ty::Sum(_) | Ty::Unknown) {
+            let keep = want_nonnull != positive;
+            if let Some(r) = self.narrow_shape(target, keep, |t| matches!(t, Ty::Null)) {
+                return r;
+            }
+        }
         if !cur.is_opt() || matches!(cur, Ty::Null | Ty::Undef) {
             return Vec::new();
         }
