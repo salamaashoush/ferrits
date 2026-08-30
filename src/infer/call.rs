@@ -1655,6 +1655,30 @@ impl<'a> Infer<'a> {
                 }
             }
 
+            // A typed array's element is a `number` whatever its width, so
+            // every callback method it has can be spelled in the table except
+            // these two: an accumulator is the callback's to decide and no
+            // signature can say what it will be.
+            if let Ty::TypedArray(p) = &recv {
+                if matches!(prop.as_str(), "reduce" | "reduceRight") {
+                    let e = p.elem_ty();
+                    let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
+                        self.err(c.span, format!("`{prop}` needs an initial value here"));
+                        return Ty::Num;
+                    };
+                    let acc = self.tc_expr(init, None);
+                    let hint = Ty::Fn(Box::new(crate::ty::FnTy {
+                        params: vec![acc.clone(), e, Ty::Num],
+                        ret: acc.clone(),
+                    }));
+                    if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
+                        let got = self.tc_expr(cb, Some(&hint));
+                        self.check_assign(cb.span(), &got, &hint);
+                    }
+                    return acc;
+                }
+            }
+
             // `p.then(f)` is `await` through a different door: it becomes a
             // task that awaits `p` and calls `f`, so there is one suspension
             // mechanism rather than two. The chained promise is the task's own.

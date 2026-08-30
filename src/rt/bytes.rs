@@ -11,6 +11,21 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_bytes_slice", "ptr", &["ptr", "double", "double"], Flag::NOUNWIND),
     rt("ts_bytes_index_of", "i64", &["ptr", "double", "double", "i64"], Flag::NOUNWIND),
     rt("ts_bytes_includes", "i32", &["ptr", "double", "double", "i64"], Flag::NOUNWIND),
+    // Moving elements rather than converting them, so `elem_size` is the whole
+    // of what they need and the width does not reach them.
+    rt("ts_bytes_copy_within", "ptr", &["ptr", "double", "double", "double"], Flag::NOUNWIND),
+    rt("ts_bytes_reverse", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_bytes_to_reversed", "ptr", &["ptr"], Flag::NOUNWIND),
+    // Reading an element back as a `number`, which is where signedness lives,
+    // so these do take the width.
+    rt("ts_bytes_sort", "ptr", &["ptr", "i64"], Flag::NOUNWIND),
+    rt("ts_bytes_to_sorted", "ptr", &["ptr", "i64"], Flag::NOUNWIND),
+    rt("ts_bytes_last_index_of", "i64", &["ptr", "double", "double", "i64"], Flag::NOUNWIND),
+    rt("ts_bytes_join", "ptr", &["ptr", "ptr", "i64"], Flag::NOUNWIND),
+    // The one that refuses rather than clamps: `with` has to answer an array
+    // of the same length, so an index outside it has no answer and throws.
+    rt("ts_bytes_with", "ptr", &["ptr", "double", "double", "i64"], Flag::NONE),
+    rt("ts_bytes_truncate", "void", &["ptr", "i64"], Flag::NOUNWIND),
     // `ToInt64`, which the hardware conversion is not: a double outside an
     // `i64`'s range is poison under `fptosi` and defined in JavaScript, so
     // every store of one that is not already an integer comes through here.

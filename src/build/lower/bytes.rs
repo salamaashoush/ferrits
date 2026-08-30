@@ -16,16 +16,59 @@ impl<'a> Builder<'a> {
         repr: Repr,
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
-        if prop != "at" {
+        // The callback-taking methods are the array loop with a different
+        // element width, which `array_iter` reads off the receiver, so there
+        // is one traversal here rather than a second copy of it.
+        if matches!(
+            prop,
+            "forEach"
+                | "map"
+                | "filter"
+                | "some"
+                | "every"
+                | "find"
+                | "findIndex"
+                | "findLast"
+                | "findLastIndex"
+                | "reduce"
+                | "reduceRight"
+        ) {
+            return self.array_method(prop, recv, &Ty::Num, c, ty, repr, span);
+        }
+        if !matches!(prop, "at" | "sort" | "toSorted") {
             return err(self.file, span, format!("a typed array has no method `{prop}`"));
         }
         let Some(base) = recv.local() else {
             return err(self.file, span, "this receiver is not supported yet in the MIR builder");
         };
-        let elem_repr = match self.body.locals[base as usize].ty.inner() {
-            Ty::TypedArray(p) => p.repr(),
-            _ => Repr::Int,
+        let prim = match self.body.locals[base as usize].ty.inner() {
+            Ty::TypedArray(p) => *p,
+            _ => return err(self.file, span, "this receiver is not a typed array"),
         };
+        let elem_repr = prim.repr();
+
+        // The default order is numeric and the runtime has it. A comparator
+        // calls back into the program once per comparison, which is a loop
+        // around an indirect call rather than an argument to `qsort`, and it
+        // is not built: saying which of the two this is beats sorting by the
+        // wrong order.
+        if prop == "sort" || prop == "toSorted" {
+            if !c.arguments.is_empty() {
+                return err(
+                    self.file,
+                    span,
+                    format!("`{prop}` with a comparator is not built yet; it sorts numerically without one"),
+                );
+            }
+            let helper = if prop == "sort" { "ts_bytes_sort" } else { "ts_bytes_to_sorted" };
+            let rv = self.rt_call(
+                helper,
+                vec![recv, Operand::Const(Const::Int(prim.tag()))],
+                ty.clone(),
+                repr,
+            );
+            return Ok((rv, ty, repr));
+        }
         let args = self.args_as(c, &[Ty::Num], &[Repr::Int])?;
         let Some(idx) = args.into_iter().next() else {
             return err(self.file, span, "`at` needs an index");

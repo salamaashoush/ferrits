@@ -114,3 +114,24 @@ for (let i = 0; i < N; i++) {
   if (held !== undefined) floats = (floats + held) % 251;
 }
 console.log(floats);
+
+// The rest of the surface, every member of which allocates. `map` and `filter`
+// build an array, the copying pair builds one, `with` builds one and `join`
+// builds a string, and a callback method allocates a closure per turn on top
+// of that. `filter` is the one to watch: it fills an array of the receiver's
+// length and cuts it back, so what it hands over is longer than what it holds.
+let methods = 0;
+for (let i = 0; i < N; i++) {
+  const t = new Int32Array(8).fill(i);
+  methods = (methods + t.map((v) => v + 1).length) % 251;
+  methods = (methods + t.filter((v) => v > 0).length) % 251;
+  methods = (methods + t.toSorted().length + t.toReversed().length) % 251;
+  methods = (methods + t.with(0, 1).length + t.join(",").length) % 251;
+  methods = (methods + t.reduce((acc, v) => acc + v, 0)) % 251;
+  // Answered and dropped on the spot rather than bound, which is the case
+  // that has its own release path.
+  t.toSorted();
+  t.map((v) => v);
+  methods = (methods + (t.find((v) => v > 0) ?? 0)) % 251;
+}
+console.log(methods);

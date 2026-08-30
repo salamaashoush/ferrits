@@ -17,7 +17,17 @@ impl<'a> Builder<'a> {
         let elem_repr = self.elem_r(elem);
         if matches!(
             prop,
-            "map" | "filter" | "reduce" | "forEach" | "some" | "every" | "findIndex" | "find"
+            "map"
+                | "filter"
+                | "reduce"
+                | "reduceRight"
+                | "forEach"
+                | "some"
+                | "every"
+                | "findIndex"
+                | "find"
+                | "findLast"
+                | "findLastIndex"
         ) {
             return self.array_iter(prop, recv, elem, c, ty, repr, span);
         }
@@ -359,7 +369,7 @@ impl<'a> Builder<'a> {
         };
         // reduce takes its seed second, and it is evaluated before the loop.
         let seed = match prop {
-            "reduce" => match c.arguments.get(1).and_then(|a| a.as_expression()) {
+            "reduce" | "reduceRight" => match c.arguments.get(1).and_then(|a| a.as_expression()) {
                 Some(e) => {
                     let (rv, t, r) = self.expr_as(e, &ty, repr)?;
                     Some(self.materialise(rv, t, r))
@@ -371,12 +381,32 @@ impl<'a> Builder<'a> {
         let (frv, fty, fr) = self.expr(arg)?;
         let cb = self.materialise(frv, fty, fr);
 
-        let elem_ty = if elem.is_num() { Ty::Num } else { elem.clone() };
-        let elem_repr = self.elem_r(&elem_ty);
-        let out_elem = ty.inner().clone().into_elem().unwrap_or(Ty::Num);
-        let out_repr = self.elem_r(&out_elem);
         let Some(base) = recv.local() else {
             return err(self.file, span, format!("`Array.{prop}` on this expression is not supported yet"));
+        };
+        let elem_ty = if elem.is_num() { Ty::Num } else { elem.clone() };
+        // A typed array's element is held at whatever its width reads back as
+        // rather than at what the whole program settled on for a `number`, and
+        // what `map` and `filter` answer is another typed array of the same
+        // width, whose store narrows from a representation its load does not
+        // produce. Both ends of that differ from an ordinary array's, so both
+        // are asked of the width rather than of the element type.
+        let recv_prim = match self.body.locals[base as usize].ty.inner() {
+            Ty::TypedArray(p) => Some(*p),
+            _ => None,
+        };
+        let out_prim = match ty.inner() {
+            Ty::TypedArray(p) => Some(*p),
+            _ => None,
+        };
+        let elem_repr = match recv_prim {
+            Some(p) => p.repr(),
+            None => self.elem_r(&elem_ty),
+        };
+        let out_elem = ty.inner().clone().into_elem().unwrap_or(Ty::Num);
+        let out_repr = match out_prim {
+            Some(p) => p.store_repr(),
+            None => self.elem_r(&out_elem),
         };
 
         // The result, seeded by what the method produces.
@@ -384,12 +414,22 @@ impl<'a> Builder<'a> {
         match prop {
             "map" | "filter" => {
                 let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
-                let cap = if prop == "map" { len } else { Operand::Const(Const::Int(0)) };
-                let (size, _) = out_elem.layout(out_repr);
+                // A typed array is fixed length, so `filter` fills one of the
+                // receiver's length and cuts it back to what it kept. An
+                // ordinary array grows a slot at a time and starts empty.
+                let cap = if prop == "map" || out_prim.is_some() {
+                    len
+                } else {
+                    Operand::Const(Const::Int(0))
+                };
+                let size = match out_prim {
+                    Some(p) => p.size(),
+                    None => out_elem.layout(out_repr).0 as i64,
+                };
                 let rv = self.rt_call(
                     "ts_array_new",
                     vec![
-                        Operand::Const(Const::Int(size as i64)),
+                        Operand::Const(Const::Int(size)),
                         cap,
                         elem_ops_operand(&out_elem),
                     ],
@@ -398,7 +438,7 @@ impl<'a> Builder<'a> {
                 );
                 self.emit(StmtKind::Assign(Place::Local(out), rv));
             }
-            "reduce" => {
+            "reduce" | "reduceRight" => {
                 self.emit(StmtKind::Assign(
                     Place::Local(out),
                     RValue::Use(seed.expect("reduce has a seed")),
@@ -410,13 +450,13 @@ impl<'a> Builder<'a> {
                     RValue::Use(Operand::Const(Const::Bool(prop == "every"))),
                 ));
             }
-            "findIndex" => {
+            "findIndex" | "findLastIndex" => {
                 self.emit(StmtKind::Assign(
                     Place::Local(out),
                     RValue::Use(Operand::Const(Const::Int(-1))),
                 ));
             }
-            "find" => {
+            "find" | "findLast" => {
                 self.emit(StmtKind::Assign(
                     Place::Local(out),
                     RValue::Use(Operand::Const(Const::Undef)),
@@ -431,8 +471,31 @@ impl<'a> Builder<'a> {
             }
         }
 
+        // `filter` over a typed array writes at a running count rather than
+        // pushing, because the array it is filling is already its full length.
+        let kept = self.body.new_temp(Ty::Num, Repr::Int);
+        if out_prim.is_some() && prop == "filter" {
+            self.emit(StmtKind::Assign(
+                Place::Local(kept),
+                RValue::Use(Operand::Const(Const::Int(0))),
+            ));
+        }
+
+        // The three that walk from the end. Only the start, the test and the
+        // step differ, so they share everything between.
+        let backward = matches!(prop, "findLast" | "findLastIndex" | "reduceRight");
         let idx = self.body.new_temp(Ty::Num, Repr::Int);
-        self.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(Operand::Const(Const::Int(0)))));
+        let start = if backward {
+            let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+            self.into_temp(
+                RValue::Binary(BinOp::Sub, len, Operand::Const(Const::Int(1))),
+                Ty::Num,
+                Repr::Int,
+            )
+        } else {
+            Operand::Const(Const::Int(0))
+        };
+        self.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(start)));
         let head = self.fresh();
         let body_b = self.fresh();
         let step_b = self.fresh();
@@ -440,12 +503,24 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
 
         self.start(head);
-        let len = self.into_temp(RValue::Len(recv), Ty::Num, Repr::Int);
-        let more = self.into_temp(
-            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
-            Ty::Bool,
-            Repr::Int,
-        );
+        let more = if backward {
+            self.into_temp(
+                RValue::Binary(
+                    BinOp::Ge,
+                    Operand::Copy(Place::Local(idx)),
+                    Operand::Const(Const::Int(0)),
+                ),
+                Ty::Bool,
+                Repr::Int,
+            )
+        } else {
+            let len = self.into_temp(RValue::Len(recv), Ty::Num, Repr::Int);
+            self.into_temp(
+                RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+                Ty::Bool,
+                Repr::Int,
+            )
+        };
         self.terminate(Term::If { cond: more, then: body_b, else_: exit });
 
         self.start(body_b);
@@ -463,12 +538,23 @@ impl<'a> Builder<'a> {
         );
 
         let call_args = match prop {
-            "reduce" => vec![Operand::Copy(Place::Local(out)), arg_item],
+            // The index is the third argument, and leaving it off is what made
+            // `[1, 2, 3].reduce((acc, v, i) => acc + v * i, 0)` answer 0 here
+            // against node's 8: the callback read a parameter nothing had
+            // written. Every other method on this loop already passes one more
+            // argument than a one-parameter callback declares.
+            "reduce" | "reduceRight" => {
+                vec![Operand::Copy(Place::Local(out)), arg_item, index_arg]
+            }
             _ => vec![arg_item, index_arg],
         };
         let cb_ret = match prop {
+            // A typed array's `map` answers one of the same width, so what the
+            // callback returns is a `number` rather than the element type of an
+            // array that has none.
+            "map" if out_prim.is_some() => Ty::Num,
             "map" => ty.inner().clone().into_elem().unwrap_or(Ty::Num),
-            "reduce" => ty.clone(),
+            "reduce" | "reduceRight" => ty.clone(),
             "forEach" => Ty::Void,
             _ => Ty::Bool,
         };
@@ -488,7 +574,7 @@ impl<'a> Builder<'a> {
                     RValue::Use(v),
                 ));
             }
-            "reduce" => {
+            "reduce" | "reduceRight" => {
                 self.emit(StmtKind::Assign(Place::Local(out), rv));
             }
             "forEach" => {
@@ -504,6 +590,29 @@ impl<'a> Builder<'a> {
                 }
                 self.start(hit);
                 match prop {
+                    // A typed array is already its full length, so the kept
+                    // element goes at the running count and the array is cut
+                    // back at the end. Pushing would write at the element
+                    // representation rather than at the payload width, which
+                    // is eight bytes into a `Float32Array`'s four.
+                    "filter" if out_prim.is_some() => {
+                        self.emit(StmtKind::Assign(
+                            Place::Index {
+                                base: out,
+                                index: Box::new(Operand::Copy(Place::Local(kept))),
+                            },
+                            RValue::Use(item),
+                        ));
+                        self.emit(StmtKind::Assign(
+                            Place::Local(kept),
+                            RValue::Binary(
+                                BinOp::Add,
+                                Operand::Copy(Place::Local(kept)),
+                                Operand::Const(Const::Int(1)),
+                            ),
+                        ));
+                        self.terminate(Term::Goto(after));
+                    }
                     "filter" => {
                         let slot = self.slot_temp(
                             elem_ty.clone(),
@@ -527,7 +636,7 @@ impl<'a> Builder<'a> {
                         ));
                         self.terminate(Term::Goto(exit));
                     }
-                    "find" => {
+                    "find" | "findLast" => {
                         // find stops at the first hit and yields the element.
                         let (widened, _, _) = self.convert(
                             RValue::Use(item),
@@ -559,12 +668,23 @@ impl<'a> Builder<'a> {
             RValue::Binary(
                 BinOp::Add,
                 Operand::Copy(Place::Local(idx)),
-                Operand::Const(Const::Int(1)),
+                Operand::Const(Const::Int(if backward { -1 } else { 1 })),
             ),
         ));
         self.terminate(Term::Goto(head));
 
         self.start(exit);
+        // What `filter` kept, which is the array's length now that the loop
+        // has finished counting.
+        if out_prim.is_some() && prop == "filter" {
+            let cut = self.rt_call(
+                "ts_bytes_truncate",
+                vec![Operand::Copy(Place::Local(out)), Operand::Copy(Place::Local(kept))],
+                Ty::Void,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Eval(cut));
+        }
         if ty == Ty::Void {
             // `forEach` produces nothing, and the accumulator was never
             // written. Reading it back emits a load of void, which the LLVM

@@ -11,6 +11,10 @@ const nums = [5, 3, 9, 1, 7];
 console.log("map:", nums.map((n) => n * 2).join(","));
 console.log("filter:", nums.filter((n) => n > 4).join(","));
 console.log("reduce:", nums.reduce((a, n) => a + n, 0));
+// The index is the callback's third parameter, and the lowering used to pass
+// only two: this answered 0 while node answered 65, because `i` was a
+// parameter nothing had written.
+console.log("reduce index:", nums.reduce((a, n, i) => a + n * i, 0));
 console.log("some/every:", nums.some((n) => n > 8), nums.every((n) => n > 0));
 console.log("find/findIndex:", nums.find((n) => n > 4), nums.findIndex((n) => n > 4));
 console.log("indexOf/includes:", nums.indexOf(9), nums.includes(4));

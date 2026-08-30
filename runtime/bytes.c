@@ -11,9 +11,12 @@
 // carries, and it is a constant at every call site because the width is the
 // receiver's type.
 #include "collections.h"
+#include "except.h"
 #include "rt.h"
+#include "text.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 // The index a method's start or end argument names, clamped the way
@@ -245,4 +248,176 @@ int32_t ts_bytes_includes(TsArray *a, double v, double from, int64_t width) {
     return 0;
   }
   return ts_bytes_index_of(a, v, from, width) >= 0;
+}
+
+// ------------------------------------------------------------- the rest
+//
+// Everything below moves elements rather than converting them, which is why
+// most of it needs `elem_size` and not the width. The two that do need the
+// width are the ones that read an element back as a `number`: sorting compares
+// them and joining spells them.
+
+// One element's worth of bytes, which is the widest any of them is. A swap and
+// a rotate both need somewhere to put an element while its slot is written.
+typedef union TsElemBuf {
+  char bytes[8];
+  double align;
+} TsElemBuf;
+
+TsArray *ts_bytes_copy_within(TsArray *a, double target, double start, double end) {
+  int64_t t = elem_bound(target, a->len);
+  int64_t s = elem_bound(start, a->len);
+  int64_t e = elem_bound(end, a->len);
+  int64_t n = e - s;
+  if (n > a->len - t) n = a->len - t;
+  // The ranges are allowed to overlap and usually do, which is the whole
+  // reason this exists rather than a `set` of a `slice`.
+  if (n > 0) {
+    int64_t sz = a->elem_size;
+    memmove(a->data + t * sz, a->data + s * sz, (size_t)(n * sz));
+  }
+  ts_array_dup(a);
+  return a;
+}
+
+static void reverse_in_place(TsArray *a) {
+  int64_t sz = a->elem_size;
+  TsElemBuf tmp;
+  for (int64_t i = 0, j = a->len - 1; i < j; i++, j--) {
+    memcpy(tmp.bytes, a->data + i * sz, (size_t)sz);
+    memcpy(a->data + i * sz, a->data + j * sz, (size_t)sz);
+    memcpy(a->data + j * sz, tmp.bytes, (size_t)sz);
+  }
+}
+
+TsArray *ts_bytes_reverse(TsArray *a) {
+  reverse_in_place(a);
+  ts_array_dup(a);
+  return a;
+}
+
+// A copy of the array with the same payload, which `toReversed` and `toSorted`
+// both start from and `slice` cannot be reused for: it takes a range and these
+// take none.
+static TsArray *copy_of(TsArray *a) {
+  TsArray *out = ts_array_new(a->elem_size, a->len, NULL);
+  if (a->len > 0) memcpy(out->data, a->data, (size_t)(a->len * a->elem_size));
+  return out;
+}
+
+TsArray *ts_bytes_to_reversed(TsArray *a) {
+  TsArray *out = copy_of(a);
+  reverse_in_place(out);
+  return out;
+}
+
+// The default order for a typed array is numeric, which is the one place its
+// `sort` differs from an ordinary array's: `[10, 9].sort()` is `[10, 9]` and
+// `new Int32Array([10, 9]).sort()` is `[9, 10]`.
+//
+// NaN sorts last and -0 sorts before +0, neither of which falls out of `<`.
+static int cmp_num(const void *x, const void *y) {
+  double a, b;
+  memcpy(&a, x, sizeof a);
+  memcpy(&b, y, sizeof b);
+  if (a != a) return b != b ? 0 : 1;
+  if (b != b) return -1;
+  if (a < b) return -1;
+  if (a > b) return 1;
+  // Equal under `<` and `>`, so the only pair left that is not the same value
+  // is the two zeroes. `signbit` is what tells them apart, `-0.0 == 0.0`
+  // being true.
+  int sa = signbit(a) != 0, sb = signbit(b) != 0;
+  if (sa != sb) return sa ? -1 : 1;
+  return 0;
+}
+
+// Every width round-trips exactly through a double: the widest integer here is
+// a `Uint32Array`'s and the widest float is already one. So the elements are
+// lifted, sorted as numbers, and written back through the same conversion a
+// store uses, rather than a comparator per width.
+static void sort_in_place(TsArray *a, TsPrim p) {
+  if (a->len < 2) return;
+  double *tmp = tsi_xalloc_uninit_k((size_t)a->len * sizeof(double), TS_K_MISC);
+  int64_t sz = a->elem_size;
+  for (int64_t i = 0; i < a->len; i++) tmp[i] = tsi_prim_load(a->data + i * sz, p);
+  qsort(tmp, (size_t)a->len, sizeof(double), cmp_num);
+  for (int64_t i = 0; i < a->len; i++) tsi_prim_store(a->data + i * sz, p, tmp[i]);
+  tsi_stat_release((size_t)a->len * sizeof(double));
+  free(tmp);
+}
+
+TsArray *ts_bytes_sort(TsArray *a, int64_t width) {
+  sort_in_place(a, (TsPrim)width);
+  ts_array_dup(a);
+  return a;
+}
+
+TsArray *ts_bytes_to_sorted(TsArray *a, int64_t width) {
+  TsArray *out = copy_of(a);
+  sort_in_place(out, (TsPrim)width);
+  return out;
+}
+
+int64_t ts_bytes_last_index_of(TsArray *a, double v, double from, int64_t width) {
+  // Strict equality again, so a `NaN` is in no array. The default start is the
+  // last element rather than the first, and a negative one counts back from
+  // the end the way `indexOf`'s does.
+  if (v != v) return -1;
+  int64_t s = from >= (double)a->len ? a->len - 1 : elem_bound(from, a->len);
+  TsPrim p = (TsPrim)width;
+  int64_t sz = a->elem_size;
+  for (int64_t i = s; i >= 0; i--)
+    if (tsi_prim_load(a->data + i * sz, p) == v) return i;
+  return -1;
+}
+
+TsString *ts_bytes_join(TsArray *a, TsString *sep, int64_t width) {
+  if (a->len == 0) return ts_str_new_lit("");
+  TsPrim p = (TsPrim)width;
+  const char *sd = ts_str_flatten(sep);
+  int64_t gaps = a->len - 1;
+  if (a->len > (INT64_MAX - 1) / (TS_NUM_BUF + sep->len + 1)) {
+    trap("joined string is too long");
+  }
+  char *data;
+  TsString *s = tsi_str_grow(a->len * (TS_NUM_BUF + sep->len) + 1, &data);
+  char *o = data;
+  int64_t sz = a->elem_size;
+  for (int64_t i = 0; i < a->len; i++) {
+    if (i) o = tsi_copy_small(o, sd, (size_t)sep->len);
+    // No holes and no `undefined`, which is the whole difference from an
+    // ordinary array's join: every element spells as a number.
+    o += tsi_num_to_buf(tsi_prim_load(a->data + i * sz, p), o);
+  }
+  *o = 0;
+  s->len = o - data;
+  // Every number is ASCII, so the two lengths can only differ by a separator
+  // that is not.
+  s->u16len = s->len - gaps * (sep->len - sep->u16len);
+  return s;
+}
+
+TsArray *ts_bytes_with(TsArray *a, double index, double value, int64_t width) {
+  double at = index < 0 ? (double)a->len + index : index;
+  // The one method here that refuses rather than clamps. `with` has to answer
+  // an array of the same length, so an index outside it has no answer at all,
+  // where `fill` and `slice` both have the empty range.
+  if (!(at >= 0) || at >= (double)a->len || at != (double)(int64_t)at) {
+    tsi_throw_named("RangeError", "Invalid index");
+  }
+  TsArray *out = copy_of(a);
+  tsi_prim_store(out->data + (int64_t)at * out->elem_size, (TsPrim)width, value);
+  return out;
+}
+
+// What `filter` needs and an ordinary array does not.
+//
+// An array grows a slot at a time through `ts_array_push_slot`, which writes
+// at the element representation rather than at the payload width and so writes
+// eight bytes into a `Float32Array`'s four. A typed array is filled to its
+// length instead and cut back to what was kept, which is one pass over the
+// elements either way and runs the callback exactly once each.
+void ts_bytes_truncate(TsArray *a, int64_t len) {
+  if (len >= 0 && len <= a->len) a->len = len;
 }
