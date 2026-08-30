@@ -2,6 +2,11 @@
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum Ty {
     Num,
+    /// `bigint`. An integer of no fixed width, so it is not a `number` at any
+    /// size and JavaScript refuses to mix the two: `1n + 1` is a `TypeError`
+    /// rather than 2. Counted, because the value spills to a heap limb array
+    /// once it leaves the range a machine word holds.
+    BigInt,
     Bool,
     Str,
     Void,
@@ -17,6 +22,30 @@ pub enum Ty {
     /// with `elem_size` set from `Prim` and no element operations, so the
     /// runtime needs nothing of its own to allocate or release one.
     TypedArray(Prim),
+    /// The bytes a view is a view of, and the only object here that owns a
+    /// payload without saying how to read it.
+    ///
+    /// Resizable and transferable, so what a view caches has to be told when
+    /// either happens: the buffer holds a list of its live views and rewrites
+    /// their `data` and `len` itself. That is what keeps `a[i]` one load and a
+    /// GEP, and it is why the buffer is a type of its own rather than a field
+    /// on the arrays that share it.
+    ArrayBuffer,
+    /// A view that carries no width of its own: every read and write names one
+    /// and names its byte order too.
+    ///
+    /// Separate from `TypedArray` because it is not indexable and not
+    /// iterable. `dv[0]` is `undefined` in JavaScript rather than the first
+    /// byte, and a type that admitted the subscript would have to answer it.
+    DataView,
+    /// Node's `Buffer`. A `Uint8Array` in every runtime sense, under a surface
+    /// of its own that predates the standard one.
+    ///
+    /// Its own variant rather than `TypedArray(Prim::U8)` because the surfaces
+    /// differ in both directions: `readUInt32BE` is a `Buffer`'s and not a
+    /// `Uint8Array`'s, and answering one where node answers the other changes
+    /// what `console.log` prints.
+    Buffer,
     Class(String),
     /// A structural object type: an `interface`, a type alias for an object
     /// type, or the type of an object literal. The index is into
@@ -305,43 +334,173 @@ pub enum Ty {
     Group(Box<Ty>),
 }
 
-/// A typed array's element width. It decides how many bytes an element takes
-/// and nothing else: what a read produces is a `number` like any other, so
-/// `Repr` stays the two cases it has always had.
+/// A typed array's element width, which decides three things: how many bytes
+/// an element occupies, how a load widens one into a value, and how a store
+/// narrows one back.
 ///
-/// The store truncates, which is `ToUint8` exactly, so `a[0] = 300` reads back
-/// as 44 the way it does under node without a case for it anywhere.
+/// It used to decide only the first, because a byte was the only width and a
+/// byte's answers are the degenerate ones: the load is a `zext` and the store
+/// is a `trunc`, which is `ToUint8` exactly. Neither generalises. A signed
+/// width sign-extends, a float width is not an integer at either end, and
+/// `Uint8ClampedArray` shares `Uint8Array`'s byte and stores differently.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum Prim {
+    I8,
     U8,
+    /// The same byte as `U8` under a different store: out of range clamps to 0
+    /// or 255 and a fraction rounds half to even, where `U8` wraps modulo 256.
+    /// `ll` and `size` cannot tell them apart, which is why neither is what
+    /// the store asks.
+    U8C,
+    I16,
+    U16,
+    I32,
+    U32,
+    F32,
+    F64,
+    /// The `BigInt64Array` pair, whose element is a `bigint` and not a
+    /// `number`. Here so that the widths are one list rather than two; what a
+    /// program may do with one waits on `Ty::BigInt`.
+    I64,
+    U64,
 }
 
 impl Prim {
+    /// Every width, so nothing that has to cover all of them keeps a second
+    /// list that can fall behind this one. `DataView` and the surface table
+    /// both walk it.
+    pub const ALL: [Prim; 11] = [
+        Prim::I8,
+        Prim::U8,
+        Prim::U8C,
+        Prim::I16,
+        Prim::U16,
+        Prim::I32,
+        Prim::U32,
+        Prim::F32,
+        Prim::F64,
+        Prim::I64,
+        Prim::U64,
+    ];
+
     /// The LLVM type of one element in the payload, which is not the type the
     /// value has once loaded.
     pub fn ll(self) -> &'static str {
         match self {
-            Prim::U8 => "i8",
+            Prim::I8 | Prim::U8 | Prim::U8C => "i8",
+            Prim::I16 | Prim::U16 => "i16",
+            Prim::I32 | Prim::U32 => "i32",
+            Prim::F32 => "float",
+            Prim::F64 => "double",
+            Prim::I64 | Prim::U64 => "i64",
         }
     }
 
     pub fn size(self) -> i64 {
         match self {
-            Prim::U8 => 1,
+            Prim::I8 | Prim::U8 | Prim::U8C => 1,
+            Prim::I16 | Prim::U16 => 2,
+            Prim::I32 | Prim::U32 | Prim::F32 => 4,
+            Prim::F64 | Prim::I64 | Prim::U64 => 8,
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
+            Prim::I8 => "Int8Array",
             Prim::U8 => "Uint8Array",
+            Prim::U8C => "Uint8ClampedArray",
+            Prim::I16 => "Int16Array",
+            Prim::U16 => "Uint16Array",
+            Prim::I32 => "Int32Array",
+            Prim::U32 => "Uint32Array",
+            Prim::F32 => "Float32Array",
+            Prim::F64 => "Float64Array",
+            Prim::I64 => "BigInt64Array",
+            Prim::U64 => "BigUint64Array",
         }
     }
 
+    /// Off `name` rather than a second table, so a width cannot be spelled one
+    /// way by the resolver and another by the error that reports it.
     pub fn from_name(n: &str) -> Option<Prim> {
-        match n {
-            "Uint8Array" => Some(Prim::U8),
-            _ => None,
+        Prim::ALL.into_iter().find(|p| p.name() == n)
+    }
+
+    /// Whether a program may name this width yet.
+    ///
+    /// The `BigInt64Array` pair is the whole of what is left: its element is a
+    /// `bigint`, and there is no such value here yet. Refusing them by name is
+    /// what stops one being reached with a `number`-shaped lowering, which
+    /// would be a wrong answer rather than a missing one.
+    pub fn built(self) -> bool {
+        !self.is_big()
+    }
+
+    /// What the runtime calls this width, as the `TsPrim` in `runtime/rt.h`.
+    ///
+    /// Written out on both sides rather than derived from `ALL`'s order, so
+    /// that inserting a width here cannot silently renumber the C. The two
+    /// lists name each other and `examples/conformance/typed_widths.ts` is
+    /// what fails if they drift: `fill` reads this and a store does not, so a
+    /// wrong tag makes the two disagree at one width and nowhere else.
+    pub fn tag(self) -> i64 {
+        match self {
+            Prim::I8 => 0,
+            Prim::U8 => 1,
+            Prim::U8C => 2,
+            Prim::I16 => 3,
+            Prim::U16 => 4,
+            Prim::I32 => 5,
+            Prim::U32 => 6,
+            Prim::F32 => 7,
+            Prim::F64 => 8,
+            Prim::I64 => 9,
+            Prim::U64 => 10,
         }
+    }
+
+    /// Whether the payload holds a float. What a load does either side of this
+    /// is not the same instruction, so it is a question and not a size.
+    pub fn is_float(self) -> bool {
+        matches!(self, Prim::F32 | Prim::F64)
+    }
+
+    /// Whether a load sign-extends. False for every float width, which
+    /// extends by a different instruction and asks this of nothing.
+    pub fn is_signed(self) -> bool {
+        matches!(self, Prim::I8 | Prim::I16 | Prim::I32 | Prim::I64)
+    }
+
+    /// Whether an element is a `bigint`, which is the pair that waits on
+    /// `Ty::BigInt` rather than a property of the width.
+    pub fn is_big(self) -> bool {
+        matches!(self, Prim::I64 | Prim::U64)
+    }
+
+    /// What one element is once loaded. A width is storage, so every integer
+    /// width answers `number` and only the `BigInt64Array` pair does not.
+    pub fn elem_ty(self) -> Ty {
+        if self.is_big() { Ty::BigInt } else { Ty::Num }
+    }
+
+    /// The representation an element arrives in once loaded. A float width
+    /// cannot be held as an `i64`, so this is the one place a width reaches
+    /// representation selection rather than stopping at the payload.
+    pub fn repr(self) -> Repr {
+        if self.is_float() { Repr::F64 } else { Repr::Int }
+    }
+
+    /// The representation a value has to be in for the store to narrow it
+    /// correctly, which is not always the one a load produces.
+    ///
+    /// `Uint8ClampedArray` is the pair that differs. It reads back as an
+    /// integer like every other byte, and it stores by rounding half to even
+    /// and then clamping, so `c[0] = 3.7` is 4 and not 3. Truncating to an
+    /// `i64` first throws away the fraction the rounding needs, which is a
+    /// wrong answer rather than a lost optimisation.
+    pub fn store_repr(self) -> Repr {
+        if self.is_float() || self == Prim::U8C { Repr::F64 } else { Repr::Int }
     }
 }
 
@@ -648,6 +807,10 @@ impl std::fmt::Display for Ty {
             Ty::Union(i) => write!(f, "union#{i}"),
             Ty::Sum(i) => write!(f, "sum#{i}"),
             Ty::Unknown => f.write_str("unknown"),
+            Ty::BigInt => f.write_str("bigint"),
+            Ty::ArrayBuffer => f.write_str("ArrayBuffer"),
+            Ty::DataView => f.write_str("DataView"),
+            Ty::Buffer => f.write_str("Buffer"),
             Ty::Regex | Ty::RegExp => f.write_str("RegExp"),
             Ty::MatchResult => f.write_str("RegExpMatchArray"),
             Ty::StrLit(v) => write!(f, "\"{v}\""),

@@ -1295,11 +1295,13 @@ impl<'a> Builder<'a> {
             (rv, t, r)
         } else {
             let got = if elem.is_num() { Ty::Num } else { elem };
-            // A typed array holds bytes and the load widens them, so its
-            // element arrives as an integer whatever the whole program settled
-            // on for a `number` element elsewhere.
+            // A typed array's element arrives in the representation its width
+            // asks for, whatever the whole program settled on for a `number`
+            // element elsewhere. That is an integer for every integer width
+            // and a double for the two float ones, there being no `i64`
+            // holding what a `Float64Array` reads back.
             let er = match self.body.locals[base as usize].ty.inner() {
-                Ty::TypedArray(_) => Repr::Int,
+                Ty::TypedArray(p) => p.repr(),
                 _ => self.elem_r(&got),
             };
             (load, got, er)

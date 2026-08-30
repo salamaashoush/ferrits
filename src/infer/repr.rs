@@ -551,17 +551,22 @@ impl<'a> Infer<'a> {
                 if let Some(t) = arr_ty.clone() {
                     self.demote_for_snapshot(&t);
                 }
-                let bound_elem = match arr_ty {
+                let bound_f64 = match &arr_ty {
                     Some(Ty::Array(e))
                     | Some(Ty::Gen(e))
                     | Some(Ty::AsyncGen(e))
-                    | Some(Ty::ReadableStream(e)) => Some(e),
-                    _ => None,
+                    | Some(Ty::ReadableStream(e)) => e.is_num() && self.elem_r(e) == Repr::F64,
+                    // A float width reads back as a double, so the variable it
+                    // binds is one whatever the whole program settled on for a
+                    // `number` element elsewhere. Without this the loop
+                    // truncated every element it walked.
+                    Some(Ty::TypedArray(p)) => p.repr() == Repr::F64,
+                    _ => false,
                 };
-                if let (ForStatementLeft::VariableDeclaration(d), Some(e)) = (&s.left, bound_elem) {
-                    if let BindingPattern::BindingIdentifier(id) = &d.declarations[0].id {
-                        if let Some(sym) = self.binding_sym(id) {
-                            if e.is_num() && self.elem_r(&e) == Repr::F64 {
+                if let ForStatementLeft::VariableDeclaration(d) = &s.left {
+                    if bound_f64 {
+                        if let BindingPattern::BindingIdentifier(id) = &d.declarations[0].id {
+                            if let Some(sym) = self.binding_sym(id) {
                                 self.demote_var(sym);
                             }
                         }
@@ -864,6 +869,17 @@ impl<'a> Infer<'a> {
                 self.rp_expr(&m.object);
                 self.rp_expr(&m.expression);
                 let t = self.a.ty.get(&e.node_id()).cloned().unwrap_or(Ty::Num);
+                // A typed array's element comes back in the representation its
+                // width reads back as, not the one the whole program settled
+                // on for a `number` element: there is no `i64` holding what a
+                // `Float64Array` holds. A checked read is a boxed option and
+                // is a pointer either way, which is what `elem_r` answers.
+                if t == Ty::Num {
+                    if let Some(Ty::TypedArray(p)) = self.a.ty.get(&m.object.node_id()).map(Ty::inner)
+                    {
+                        return p.repr();
+                    }
+                }
                 self.elem_r(&t)
             }
             Expression::ChainExpression(ch) => {
@@ -935,13 +951,16 @@ impl<'a> Infer<'a> {
                         // agree by construction. Everything else is a dense
                         // snapshot the runtime built out of doubles.
                         let src = self.a.ty.get(&sp.argument.node_id()).cloned();
-                        // A typed array's payload widens to an integer, so
+                        // An integer width's payload widens to an integer, so
                         // it agrees with an integer element the same way an
-                        // array's own payload does.
-                        let from_array = matches!(
-                            src.as_ref().map(|t| t.inner()),
-                            Some(Ty::Array(_) | Ty::TypedArray(_))
-                        );
+                        // array's own payload does. A float width does not:
+                        // spreading a `Float32Array` into an array of integer
+                        // elements truncated every one of them.
+                        let from_array = match src.as_ref().map(|t| t.inner()) {
+                            Some(Ty::TypedArray(p)) => p.repr() == Repr::Int,
+                            Some(Ty::Array(_)) => true,
+                            _ => false,
+                        };
                         if num_elems && !from_array {
                             self.demote_elem();
                         }

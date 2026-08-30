@@ -957,6 +957,16 @@ impl<'a> Builder<'a> {
                     )
                 }
                 crate::api::Arg::Have(i) => Operand::Const(Const::Bool(*i < given)),
+                crate::api::Arg::RecvWidth => {
+                    let Some(Ty::TypedArray(p)) = recv_ty.map(Ty::inner) else {
+                        return err(
+                            self.file,
+                            span,
+                            format!("`{}.{}` asks for a width its receiver has not got", what.0, what.1),
+                        );
+                    };
+                    Operand::Const(Const::Int(p.tag()))
+                }
                 // The `dup`/`drop` pair for what the answer carries, which is
                 // what a helper building a value the compiler laid out needs
                 // and cannot name for itself. A `Promise` and an `Array` are

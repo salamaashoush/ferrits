@@ -671,6 +671,18 @@ impl<'a> Infer<'a> {
             );
             return Ty::Class("AggregateError".into());
         }
+        // Named refusals rather than the generic `has_surface` one below, so
+        // that the type is right while the member is missing: a program that
+        // writes `new DataView(b).getInt32(0)` is told `getInt32` is not built
+        // rather than that a `number` has no such member.
+        if cname == "ArrayBuffer" {
+            self.err(n.span, "`new ArrayBuffer` is not built yet");
+            return Ty::ArrayBuffer;
+        }
+        if cname == "DataView" {
+            self.err(n.span, "`new DataView` is not built yet");
+            return Ty::DataView;
+        }
         if cname == "Promise" {
             let t = match &n.type_arguments {
                 Some(a) => self.resolve(&a.params[0]),
@@ -1040,6 +1052,15 @@ impl<'a> Infer<'a> {
             return Ty::Response;
         }
         if let Some(p) = crate::ty::Prim::from_name(&cname) {
+            if !p.built() {
+                self.err(
+                    n.span,
+                    format!(
+                        "`new {}` is not built yet; `Uint8Array` is the width this compiler has",
+                        p.name()
+                    ),
+                );
+            }
             // A length, and only a length. The other constructors JavaScript
             // has take a buffer or an array to copy, and neither exists here
             // yet; naming that is better than accepting one and quietly

@@ -753,6 +753,9 @@ impl<'a> Emitter<'a> {
                     // answer rather than a slow one, and the builder is what
                     // is supposed to have refused it. Reaching here means the
                     // element representation fixpoint missed a write site.
+                    // `want` already carries a typed array's store
+                    // representation, so a double reaching an `i64` here is an
+                    // ordinary array's element and nothing else.
                     assert!(
                         !(matches!(place, Place::Index { .. }) && ll == "double" && want == "i64"),
                         "a double is being truncated into an integer array element"
@@ -1615,7 +1618,15 @@ impl<'a> Emitter<'a> {
             }
             Place::Cell(l) => b.locals[*l as usize].ty.ll_repr(b.repr_of(*l)).into(),
             Place::Field { owner, index, .. } => self.field_ll(owner, *index),
-            Place::Index { base, .. } => self.elem_ll(b, *base).into(),
+            // A store arrives in the representation the width narrows from,
+            // which is not always the one a load produces:
+            // `Uint8ClampedArray` reads back as an integer and stores from a
+            // double, because rounding half to even needs the fraction that
+            // truncating to an integer first would have discarded.
+            Place::Index { base, .. } => match b.locals[*base as usize].ty.inner() {
+                Ty::TypedArray(p) => p.store_repr().ll().into(),
+                _ => self.elem_ll(b, *base).into(),
+            },
             Place::Global(g) => self
                 .global_ll
                 .get(g.as_str())
@@ -1634,8 +1645,19 @@ impl<'a> Emitter<'a> {
     fn elem_ll(&self, b: &Body, base: LocalId) -> &'static str {
         match b.locals[base as usize].ty.inner() {
             Ty::Array(e) => e.ll_repr(self.a.elem_repr(e)),
-            Ty::TypedArray(_) => "i64",
+            // A width is storage and the element is a `number` either way, but
+            // which `number` is not the same: an integer width arrives as an
+            // `i64` and a float width cannot, there being no `i64` holding 3.7.
+            Ty::TypedArray(p) => p.repr().ll(),
             _ => "ptr",
+        }
+    }
+
+    /// The width a base indexes at, where it has one.
+    fn elem_prim(&self, b: &Body, base: LocalId) -> Option<crate::ty::Prim> {
+        match b.locals[base as usize].ty.inner() {
+            Ty::TypedArray(p) => Some(*p),
+            _ => None,
         }
     }
 
@@ -1670,13 +1692,7 @@ impl<'a> Emitter<'a> {
                 let sll = self.elem_store_ll(b, *base);
                 let p = self.elem_ptr(&arr, &idx, sll);
                 let tag = self.elem_tbaa(b, *base);
-                let v = if sll == ll {
-                    v.to_string()
-                } else {
-                    let t = self.t();
-                    self.line(format!("{t} = trunc {ll} {v} to {sll}"));
-                    t
-                };
+                let v = self.narrow(v, ll, sll, self.elem_prim(b, *base));
                 self.line(format!("store {sll} {v}, ptr {p}{tag}"));
             }
             Place::Global(g) => self.line(format!("store {ll} {v}, ptr @{g}")),
@@ -2218,10 +2234,18 @@ impl<'a> Emitter<'a> {
                 if sll == ll {
                     return (t, ll.into());
                 }
-                // Unsigned, so the byte widens with zeros: a `Uint8Array`
-                // never reads back negative.
+                // Which instruction widens the payload is the width's to say,
+                // and it used to be `zext` for everyone because a byte was the
+                // only width there was. A signed one has to sign-extend or
+                // `new Int8Array(1)` with 255 in it reads 255 rather than -1,
+                // and a `float` is not an integer at either end.
+                let how = match self.elem_prim(b, *base) {
+                    Some(p) if p.is_float() => "fpext",
+                    Some(p) if p.is_signed() => "sext",
+                    _ => "zext",
+                };
                 let w = self.t();
-                self.line(format!("{w} = zext {sll} {t} to {ll}"));
+                self.line(format!("{w} = {how} {sll} {t} to {ll}"));
                 (w, ll.into())
             }
             Place::Global(g) => {
@@ -2702,6 +2726,57 @@ impl<'a> Emitter<'a> {
 
     /// Bridge the compiler's types to the runtime's. Booleans are the common
     /// case: i1 inside, i32 across the boundary.
+    /// The value on its way into a payload narrower than the register holding
+    /// it, which is the reverse of what a load widens and not the same
+    /// instruction either.
+    ///
+    /// A truncation is `ToIntN` exactly, which is why every integer width is
+    /// one line. `Uint8ClampedArray` is neither a truncation nor a rounding
+    /// but both in an order, so it is the one width that does not appear here.
+    fn narrow(&mut self, v: &str, from: &str, to: &str, p: Option<crate::ty::Prim>) -> String {
+        if p == Some(crate::ty::Prim::U8C) {
+            return self.clamp_byte(v, from);
+        }
+        if from == to {
+            return v.to_string();
+        }
+        let t = self.t();
+        match (from, to) {
+            ("i64", "i8" | "i16" | "i32") => self.line(format!("{t} = trunc i64 {v} to {to}")),
+            ("double", "float") => self.line(format!("{t} = fptrunc double {v} to float")),
+            // Every pair a width can present is above. A store of the wrong
+            // shape reads back as garbage and nothing else would report it, so
+            // this is a hole rather than a conversion to guess at.
+            _ => panic!("no narrowing from {from} to {to}"),
+        }
+        t
+    }
+
+    /// `ToUint8Clamp`: round half to even, then clamp to 0 and 255.
+    ///
+    /// `llvm.rint` is the rounding because the default floating point
+    /// environment rounds to nearest even, which is what the specification
+    /// asks for here and is why 2.5 stores 2 while 3.5 stores 4. NaN needs no
+    /// case of its own: `fcmp ogt` is false against it, so it takes the zero
+    /// the low comparison already selects.
+    fn clamp_byte(&mut self, v: &str, from: &str) -> String {
+        let d = self.coerce(v, from, "double");
+        self.intrinsics.insert("declare double @llvm.rint.f64(double)".into());
+        let r = self.t();
+        self.line(format!("{r} = call double @llvm.rint.f64(double {d})"));
+        let lo = self.t();
+        self.line(format!("{lo} = fcmp ogt double {r}, 0.0"));
+        let above = self.t();
+        self.line(format!("{above} = select i1 {lo}, double {r}, double 0.0"));
+        let hi = self.t();
+        self.line(format!("{hi} = fcmp olt double {above}, 255.0"));
+        let bounded = self.t();
+        self.line(format!("{bounded} = select i1 {hi}, double {above}, double 255.0"));
+        let out = self.t();
+        self.line(format!("{out} = fptoui double {bounded} to i8"));
+        out
+    }
+
     fn coerce(&mut self, v: &str, from: &str, to: &str) -> String {
         if from == to {
             return v.to_string();

@@ -497,9 +497,12 @@ impl<'a> Builder<'a> {
                         let r = self.elem_r(&e);
                         (e, r)
                     }
-                    // A typed array's element is a `number` held as an
-                    // integer whatever its width in the payload, and the
-                    // load is what widens it.
+                    // A typed array's element is a `number` whatever its
+                    // width, and the load is what widens the payload into
+                    // one. Which `number` is the width's to say: an integer
+                    // for every integer width, and a double for the two float
+                    // ones, there being no `i64` holding 3.7.
+                    Ty::TypedArray(p) => (Ty::Num, p.repr()),
                     _ => (Ty::Num, Repr::Int),
                 };
                 let idx = self.to_int(idx);

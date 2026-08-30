@@ -803,6 +803,14 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Unknown
         | Ty::Array(_)
         | Ty::TypedArray(_)
+        // Counted before the runtime can count them, which is the staging
+        // `rc::runtime_counts` describes: the analysis reasons about every
+        // counted type, so widening that predicate is the whole of what
+        // building one of these later costs. None can be constructed yet.
+        | Ty::ArrayBuffer
+        | Ty::DataView
+        | Ty::Buffer
+        | Ty::BigInt
         | Ty::Class(_)
         | Ty::Shape(_)
         | Ty::Fn(_)

@@ -1009,6 +1009,46 @@ impl<'a> Builder<'a> {
         self.into_temp(RValue::Cast { op: CastOp::F64ToInt, val: o }, Ty::Num, Repr::Int)
     }
 
+    pub(in crate::build) fn to_f64(&mut self, o: Operand) -> Operand {
+        if self.operand_repr(&o) == Repr::F64 {
+            return o;
+        }
+        self.into_temp(RValue::Cast { op: CastOp::IntToF64, val: o }, Ty::Num, Repr::F64)
+    }
+
+    /// `ToInt64`, which `fptosi` is not.
+    ///
+    /// A double outside an `i64`'s range is poison under `fptosi`, and
+    /// JavaScript defines the answer for every finite one: truncate toward
+    /// zero, then reduce modulo 2^64. The two disagree at a width narrower
+    /// than the range that goes wrong, which is where this was found. Node
+    /// stores 2048 into a `Uint16Array` for `2 ** 63 + 2 ** 11` and the
+    /// hardware conversion stores 0.
+    ///
+    /// A value already held as an `i64` needs none of it: the truncation to
+    /// the payload is `ToIntN` exactly, which is what the byte width has
+    /// always relied on.
+    fn to_wrapped_int(&mut self, o: Operand) -> Operand {
+        if self.operand_repr(&o) == Repr::Int {
+            return o;
+        }
+        let rv = self.rt_call("ts_f64_wrap_i64", vec![o], Ty::Num, Repr::Int);
+        self.into_temp(rv, Ty::Num, Repr::Int)
+    }
+
+    /// The value on its way into a typed array's payload, in the
+    /// representation that width's store narrows from.
+    ///
+    /// A float width wants the double, and so does `Uint8ClampedArray`, whose
+    /// store rounds half to even before it clamps and so needs the fraction a
+    /// truncation would have thrown away first.
+    pub(in crate::build) fn to_elem(&mut self, p: crate::ty::Prim, o: Operand) -> Operand {
+        match p.store_repr() {
+            Repr::F64 => self.to_f64(o),
+            Repr::Int => self.to_wrapped_int(o),
+        }
+    }
+
     /// How an operand is actually held. A constant carries its own answer; a
     /// place takes it from the local it names.
     pub(in crate::build) fn operand_repr(&self, o: &Operand) -> Repr {
@@ -1020,6 +1060,7 @@ impl<'a> Builder<'a> {
                 Some(Place::Index { base, .. }) => {
                     match self.body.locals[*base as usize].ty.inner() {
                         Ty::Array(e) => self.a.elem_repr(e),
+                        Ty::TypedArray(p) => p.repr(),
                         _ => Repr::F64,
                     }
                 }

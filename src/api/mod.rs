@@ -58,6 +58,14 @@ pub enum Arg {
     /// pair the emitter wrote for that shape, which is a pointer like any
     /// other argument. `src/api/record.rs` is the other half.
     Ops,
+    /// The receiver's element width, as the tag `runtime/rt.h` spells
+    /// `TsPrim`. A constant at every call site, because the width is the
+    /// receiver's type rather than anything it holds.
+    ///
+    /// `elem_size` cannot stand in for it: it tells `Int8Array` from
+    /// `Int16Array` and not from `Uint8Array`, and `Float32Array` from
+    /// neither `Int32Array` nor `Uint32Array`.
+    RecvWidth,
     /// Every argument from the n-th, as an array of the declared parameter
     /// type. What a variadic member's helper takes, so `fromCharCode` and
     /// `hypot` each stay one line here rather than a case in the emitter.
@@ -208,8 +216,11 @@ pub fn elem_of(t: &Ty) -> Ty {
         | Ty::StreamWriter(e)
         | Ty::TransformController(e) => (**e).clone(),
         // A typed array's element is a number whatever its width, which is
-        // storage rather than type.
-        Ty::TypedArray(_) => Ty::Num,
+        // storage rather than type. The `BigInt64Array` pair is the exception
+        // that makes this a question: its element is a `bigint`, and a table
+        // line spelled `Elem` has to say so rather than answer `number` for a
+        // width whose values are not.
+        Ty::TypedArray(p) => p.elem_ty(),
         Ty::Str => Ty::Str,
         _ => Ty::Num,
     }
@@ -271,6 +282,24 @@ macro_rules! t {
     // bytes; naming the set is what turns that into an error naming it.
     // Sorted, because `StrSet` holds its members that way.
     ($r:expr, Enc) => { Ty::StrSet(vec!["utf-8".into(), "utf8".into()]) };
+    // The wider set node's `Buffer` takes, spelled out so that an encoding
+    // this runtime does not decode is a type error naming it rather than a
+    // string that is accepted and then read as UTF-8.
+    ($r:expr, BufEnc) => {
+        Ty::StrSet(vec![
+            "ascii".into(),
+            "base64".into(),
+            "base64url".into(),
+            "binary".into(),
+            "hex".into(),
+            "latin1".into(),
+            "ucs-2".into(),
+            "ucs2".into(),
+            "utf-8".into(),
+            "utf16le".into(),
+            "utf8".into(),
+        ])
+    };
     ($r:expr, Num) => { Ty::Num };
     ($r:expr, Bool) => { Ty::Bool };
     ($r:expr, Void) => { Ty::Void };
@@ -333,6 +362,14 @@ macro_rules! t {
     // The bytes a socket reads into and writes from. A width is storage, so
     // there is one spelling here and `Prim` is what would grow.
     ($r:expr, Bytes) => { Ty::TypedArray(crate::ty::Prim::U8) };
+    // The bytes themselves, with nothing said about how to read them, and the
+    // view that says so one access at a time.
+    ($r:expr, ArrayBuffer) => { Ty::ArrayBuffer };
+    ($r:expr, DataView) => { Ty::DataView };
+    // Node's `Buffer`, which is a `Uint8Array` at run time and a surface of
+    // its own to the type checker.
+    ($r:expr, Buffer) => { Ty::Buffer };
+    ($r:expr, BigInt) => { Ty::BigInt };
     // What a value that came from outside the program is: the six shapes
     // `ty::unknown_members` names, narrowed by `typeof`, `Array.isArray` or a
     // comparison with `null`. `JSON.parse` is what answers one.
@@ -432,7 +469,7 @@ const fn min_of(kind: &str, params: &[&str]) -> usize {
     }
 }
 
-use Arg::{At, AtOr, AtOrLen, Const, Given, Have, Ops, Recv, RestFrom};
+use Arg::{At, AtOr, AtOrLen, Const, Given, Have, Ops, Recv, RecvWidth, RestFrom};
 use Lit::Bool as B;
 use Lit::F64 as F;
 use Lit::Int as I;
@@ -447,6 +484,7 @@ mod bytes;
 mod child_process;
 mod console;
 mod crypto;
+mod dataview;
 mod date;
 mod dgram;
 mod dns;
@@ -500,6 +538,7 @@ static TABLES: &[&[Member]] = &[
     child_process::MEMBERS,
     console::MEMBERS,
     crypto::MEMBERS,
+    dataview::MEMBERS,
     date::MEMBERS,
     dgram::MEMBERS,
     dns::MEMBERS,
@@ -723,9 +762,15 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         return x.surface;
     }
     match t.inner() {
-        Ty::TypedArray(p) => Some(match p {
-            crate::ty::Prim::U8 => "Uint8Array.prototype",
-        }),
+        // One surface for every width, which is what the specification has:
+        // `%TypedArray%.prototype` is a single object and each width's own
+        // prototype inherits from it. `Self` and `Elem` in `t!` are what make
+        // one line serve all of them, so `slice` on a `Float64Array` answers a
+        // `Float64Array` from the line that also serves `Uint8Array`.
+        Ty::TypedArray(_) => Some("TypedArray.prototype"),
+        Ty::ArrayBuffer => Some("ArrayBuffer.prototype"),
+        Ty::DataView => Some("DataView.prototype"),
+        Ty::Buffer => Some("Buffer.prototype"),
         // A literal type is a string in every machine sense and the receiver
         // has been through `widen_lits` before it arrives here, so this covers
         // those too.

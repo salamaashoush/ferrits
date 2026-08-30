@@ -237,7 +237,7 @@ impl<'a> Builder<'a> {
         // untruncated, because that is the value node hands back.
         if let AssignmentTarget::ComputedMemberExpression(m) = &a.left {
             let obj_ty = self.a.ty.get(&m.object.node_id()).map(|t| t.inner().clone());
-            if matches!(obj_ty, Some(Ty::TypedArray(_))) {
+            if let Some(Ty::TypedArray(prim)) = obj_ty {
                 let (orv, ot, or_) = self.expr(&m.object)?;
                 let o = self.materialise(orv, ot, or_);
                 let (irv, it, ir) = self.expr(&m.expression)?;
@@ -278,7 +278,7 @@ impl<'a> Builder<'a> {
                     let rr = self.node_repr(a.right.node_id());
                     let (vrv, vt, vr) = self.expr_as(&a.right, &Ty::Num, rr)?;
                     let v = self.materialise(vrv, vt, vr);
-                    let stored = self.to_int(v.clone());
+                    let stored = self.to_elem(prim, v.clone());
                     let store = self.fresh();
                     let join = self.fresh();
                     self.terminate(Term::If { cond: in_range, then: store, else_: join });
@@ -327,7 +327,7 @@ impl<'a> Builder<'a> {
                     index: Box::new(idx.clone()),
                 });
                 let (widened, _, _) =
-                    self.convert(load, Ty::Num, Repr::Int, &Ty::Num, Repr::F64);
+                    self.convert(load, Ty::Num, prim.repr(), &Ty::Num, Repr::F64);
                 self.emit(StmtKind::Assign(Place::Local(old), widened));
                 self.terminate(Term::Goto(read));
 
@@ -348,7 +348,7 @@ impl<'a> Builder<'a> {
                     Ty::Num,
                     Repr::F64,
                 );
-                let stored = self.to_int(res.clone());
+                let stored = self.to_elem(prim, res.clone());
                 let store = self.fresh();
                 let join = self.fresh();
                 self.terminate(Term::If { cond: in_range, then: store, else_: join });

@@ -89,3 +89,28 @@ for (let i = 0; i < N; i++) {
   iterated = (iterated + [...t].length) % 251;
 }
 console.log(iterated);
+
+// The same again at a width that is not a byte, which is where the arithmetic
+// changes rather than the counting. `slice` allocates `elem_size` bytes an
+// element and used to allocate one, so a leak here is a payload the release
+// hands back at the wrong size rather than a reference nobody took.
+let wide = 0;
+for (let i = 0; i < N; i++) {
+  const t = new Int32Array(8).fill(i);
+  wide = (wide + t.slice(2, 6).length + (t.includes(i) ? 1 : 0)) % 251;
+  for (const v of t) wide = (wide + v) % 251;
+}
+console.log(wide);
+
+// A float width, which is the one that boxes. Its elements read back as
+// doubles rather than integers, so `at` puts a double in a box, spreading
+// builds an array of them, and both are allocations nothing else here makes.
+let floats = 0;
+for (let i = 0; i < N; i++) {
+  const t = new Float64Array(4).fill(i + 0.5);
+  floats = (floats + (t.at(1) ?? 0) + (t.at(9) ?? 0)) % 251;
+  floats = (floats + [...t].length) % 251;
+  const held = t.at(-1);
+  if (held !== undefined) floats = (floats + held) % 251;
+}
+console.log(floats);

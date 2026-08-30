@@ -1,4 +1,4 @@
-//! `Uint8Array`. Every method is a memset, a memcpy or a memchr.
+//! Typed arrays. Every method but `at` is a memset, a memcpy or a memchr.
 
 use super::super::*;
 use super::Cx;
@@ -17,10 +17,14 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
         if prop != "at" {
-            return err(self.file, span, format!("`Uint8Array` has no method `{prop}`"));
+            return err(self.file, span, format!("a typed array has no method `{prop}`"));
         }
         let Some(base) = recv.local() else {
             return err(self.file, span, "this receiver is not supported yet in the MIR builder");
+        };
+        let elem_repr = match self.body.locals[base as usize].ty.inner() {
+            Ty::TypedArray(p) => p.repr(),
+            _ => Repr::Int,
         };
         let args = self.args_as(c, &[Ty::Num], &[Repr::Int])?;
         let Some(idx) = args.into_iter().next() else {
@@ -70,14 +74,14 @@ impl<'a> Builder<'a> {
         self.terminate(Term::If { cond: in_range, then: have, else_: missing });
 
         self.start(have);
-        // The payload holds bytes and the load widens them, so the element
-        // arrives as an integer whatever the whole program decided a `number`
-        // element is; `convert` is what boxes it into the option.
+        // The element arrives in whatever representation its width reads back
+        // as, which is not what the whole program decided a `number` is;
+        // `convert` is what boxes it into the option.
         let load = RValue::Load(Place::Index {
             base,
             index: Box::new(Operand::Copy(Place::Local(at))),
         });
-        let (boxed, _, _) = self.convert(load, Ty::Num, Repr::Int, &ty, repr);
+        let (boxed, _, _) = self.convert(load, Ty::Num, elem_repr, &ty, repr);
         self.emit(StmtKind::Assign(Place::Local(out), boxed));
         self.terminate(Term::Goto(join));
 

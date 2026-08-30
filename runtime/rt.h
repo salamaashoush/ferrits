@@ -346,6 +346,32 @@ typedef struct TsElemOps {
   void (*drop)(void *);
 } TsElemOps;
 
+// A typed array's element width, as the compiler's `ty::Prim` numbers it.
+//
+// Written out on both sides rather than derived from an order, so that
+// inserting a width in one cannot silently renumber the other. `Prim::tag` in
+// `src/ty.rs` is the half that has to agree, and
+// `examples/conformance/typed_widths.ts` is what fails if the two drift: a
+// store reads the width from the type and `fill` reads it from here, so a
+// wrong tag makes those two disagree at one width and nowhere else.
+//
+// `elem_size` cannot stand in for this. It tells `Int8Array` from `Int16Array`
+// and not from `Uint8Array`, and `Float32Array` from neither of the other two
+// four-byte widths.
+typedef enum TsPrim {
+  TS_P_I8 = 0,
+  TS_P_U8 = 1,
+  TS_P_U8C = 2,
+  TS_P_I16 = 3,
+  TS_P_U16 = 4,
+  TS_P_I32 = 5,
+  TS_P_U32 = 6,
+  TS_P_F32 = 7,
+  TS_P_F64 = 8,
+  TS_P_I64 = 9,
+  TS_P_U64 = 10,
+} TsPrim;
+
 typedef struct TsArray {
   int32_t rc;
   int32_t kind;

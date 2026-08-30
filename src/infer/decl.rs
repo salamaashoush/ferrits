@@ -1454,6 +1454,15 @@ impl<'a> Infer<'a> {
                 // A typed array takes no type argument: its element width is
                 // the name.
                 if let Some(p) = crate::ty::Prim::from_name(&n) {
+                    if !p.built() {
+                        self.err(
+                            r.span,
+                            format!(
+                                "`{}` is not built yet; `Uint8Array` is the width this compiler has",
+                                p.name()
+                            ),
+                        );
+                    }
                     return Ty::TypedArray(p);
                 }
                 match n.as_str() {
