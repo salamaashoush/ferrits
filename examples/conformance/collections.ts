@@ -63,3 +63,49 @@ for (const w of ["a", "b", "a", "c", "a", "b"]) {
 const keys: string[] = [];
 for (const k of counts.keys()) keys.push(k);
 console.log("counts:", keys.map((k) => k + "=" + String(counts.get(k) ?? 0)).join(" "));
+
+// The rest of what a `Map` and a `Set` are, which is more than the four
+// members a program usually reaches for.
+//
+// The initialisers are the part worth pinning. `new Map([["a", 1]])` says what
+// it holds without a type argument, and the pairs are read where they are
+// written rather than built as an array of tuples first; `new Set(other)` is
+// a copy. The order of a set operation's answer is the second: `intersection`
+// walks whichever of the two sets is smaller, so the answer is in the shorter
+// one's order, which is what the standard says and is observable.
+//
+// Everything is joined rather than printed as an array, because the two
+// engines quote a string inside one differently and the order is what this is
+// about.
+const letters = new Set(["c", "a", "b", "a"]);
+const some = new Set(["b", "d"]);
+const show = (s: Set<string>): string => [...s].join("");
+console.log("set:", show(letters), letters.size, letters.has("a"), letters.has("z"));
+console.log("union:", show(letters.union(some)));
+console.log("inter:", show(letters.intersection(some)), show(some.intersection(letters)));
+console.log("diff:", show(letters.difference(some)), show(letters.symmetricDifference(some)));
+console.log(
+  "rel:",
+  some.isSubsetOf(letters),
+  letters.isSupersetOf(new Set(["a"])),
+  letters.isDisjointFrom(new Set(["z"])),
+);
+console.log("copy:", show(new Set(letters)), [...new Set([1, 2, 2, 3])].join(""));
+
+const prices = new Map([["apple", 3], ["pear", 5]]);
+const fromPairs: [string, number][] = [["plum", 7]];
+const more = new Map(fromPairs);
+const merged = new Map(prices);
+for (const [k, v] of more) merged.set(k, v);
+console.log("map:", merged.size, merged.get("plum"), merged.get("nope"));
+
+let seen = "";
+merged.forEach((v, k) => {
+  seen += k + "=" + String(v) + " ";
+});
+console.log("forEach:", seen.trim());
+let total = 0;
+letters.forEach((v, k) => {
+  total += v.length + k.length;
+});
+console.log("setForEach:", total);

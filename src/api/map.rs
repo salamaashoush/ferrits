@@ -18,5 +18,11 @@ members! {
         fn keys() -> (Iter<Key>) = Lower::Custom(crate::build::lower::collection::method);
         fn values() -> (Iter<Val>) = Lower::Custom(crate::build::lower::collection::method);
         fn entries() -> (Iter<(Tuple<Key, Val>)>) = Lower::Custom(crate::build::lower::collection::method);
+        prop size() -> Num = Lower::Rt("ts_map_size", &[Recv]);
+        // The value first and the key second, which is the order every
+        // collection's `forEach` uses and the one that surprises a reader who
+        // has just written `for (const [k, v] of m)`.
+        fn forEach((Fn(Val, Key) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::collection::method);
     }
 }

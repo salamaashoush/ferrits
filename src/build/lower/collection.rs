@@ -4,6 +4,263 @@ use super::super::*;
 use super::Cx;
 
 impl<'a> Builder<'a> {
+    /// `forEach`, over the snapshots `entries` and `for...of` already walk.
+    ///
+    /// A set's callback is handed its element twice, a map's the value and
+    /// then the key, which is the order the standard gives every collection
+    /// and the opposite of the one a destructured `for...of` reads in.
+    ///
+    /// The snapshot is what makes this the same walk `for (const x of m)` is,
+    /// and it carries the same difference from node: an entry added by the
+    /// callback is not visited, where node visits it. `ROADMAP.md` names that
+    /// once for both rather than this having a second answer.
+    fn collection_for_each(
+        &mut self,
+        recv: Operand,
+        cb: Operand,
+        kty: &Ty,
+        vty: &Ty,
+        is_set: bool,
+        span: Span,
+    ) -> R<()> {
+        self.runtime_array(kty, "walking a collection", span)?;
+        let kt = Ty::Array(Box::new(kty.clone()));
+        let krv = self.rt_call("ts_map_keys", vec![recv.clone()], kt.clone(), Repr::F64);
+        let keys = self.materialise(krv, kt, Repr::F64);
+        let Some(kbase) = keys.local() else {
+            return err(self.file, span, "this collection is not supported yet in the MIR builder");
+        };
+        // A set holds no value beside its key, so there is nothing to snapshot
+        // and the callback is handed the key twice.
+        let vals = if is_set {
+            None
+        } else {
+            self.runtime_array(vty, "walking a collection", span)?;
+            let vt = Ty::Array(Box::new(vty.clone()));
+            let vrv = self.rt_call("ts_map_values", vec![recv], vt.clone(), Repr::F64);
+            let v = self.materialise(vrv, vt, Repr::F64);
+            match v.local() {
+                Some(b) => Some(b),
+                None => {
+                    return err(
+                        self.file,
+                        span,
+                        "this collection is not supported yet in the MIR builder",
+                    );
+                }
+            }
+        };
+
+        let len = self.into_temp(RValue::Len(keys), Ty::Num, Repr::Int);
+        let idx = self.body.new_temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Use(Operand::Const(Const::Int(0))),
+        ));
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+
+        self.start(body_b);
+        let at = || Box::new(Operand::Copy(Place::Local(idx)));
+        let k = self.into_temp(
+            RValue::Load(Place::Index { base: kbase, index: at() }),
+            kty.clone(),
+            Repr::F64,
+        );
+        let v = match vals {
+            Some(vbase) => self.into_temp(
+                RValue::Load(Place::Index { base: vbase, index: at() }),
+                vty.clone(),
+                Repr::F64,
+            ),
+            None => k.clone(),
+        };
+        let call = self.indirect_call(Callee::Closure(cb), vec![v, k], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(idx)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+        self.start(exit);
+        Ok(())
+    }
+
+    /// The entries `new Map(...)` and `new Set(...)` were written with.
+    ///
+    /// Three shapes, and the first is nearly all of them. A literal is walked
+    /// where it is written, so `new Set(["a", "b"])` never builds the array:
+    /// the elements go straight into the table, exactly as an object literal
+    /// that is a `Record` never builds its own layout. A `Map` or a `Set` of
+    /// the same type is one call, the runtime already knowing how to copy a
+    /// table into another. Anything else that is an array is a loop over it.
+    ///
+    /// Nothing else is accepted. Node takes any iterable, and an iterable
+    /// whose element type this cannot see would be a table of the wrong type
+    /// rather than an error, which is the thing the contract refuses.
+    pub(in crate::build) fn collection_init(
+        &mut self,
+        recv: &Operand,
+        init: &'a Expression<'a>,
+        ty: &Ty,
+        kty: &Ty,
+        vty: &Ty,
+        span: Span,
+    ) -> R<()> {
+        let is_set = matches!(ty.inner(), Ty::Set(_));
+        if let Expression::ArrayExpression(a) = init.without_parentheses() {
+            for el in &a.elements {
+                let Some(e) = el.as_expression() else {
+                    return err(self.file, span, "a hole in a collection's entries has no value");
+                };
+                if is_set {
+                    let (rv, t, r) = self.expr_as(e, kty, Repr::F64)?;
+                    let o = self.materialise(rv, t, r);
+                    let (kn, ks) = self.map_key(o, kty);
+                    self.map_store(recv.clone(), kn, ks, vty, None);
+                    continue;
+                }
+                // A pair written out is two expressions, so neither the tuple
+                // nor an array for it is ever built.
+                let Expression::ArrayExpression(pair) = e.without_parentheses() else {
+                    return err(
+                        self.file,
+                        e.span(),
+                        "a `Map`'s entries are written as `[key, value]` pairs",
+                    );
+                };
+                let (Some(k), Some(v)) = (
+                    pair.elements.first().and_then(|x| x.as_expression()),
+                    pair.elements.get(1).and_then(|x| x.as_expression()),
+                ) else {
+                    return err(self.file, e.span(), "a `Map` entry is a key and a value");
+                };
+                let (krv, kt, kr) = self.expr_as(k, kty, Repr::F64)?;
+                let ko = self.materialise(krv, kt, kr);
+                let (kn, ks) = self.map_key(ko, kty);
+                let (vrv, vt, vr) = self.expr_as(v, vty, Repr::F64)?;
+                let vo = self.materialise(vrv, vt, vr);
+                self.map_store(recv.clone(), kn, ks, vty, Some(vo));
+            }
+            return Ok(());
+        }
+
+        let (rv, got, r) = self.expr(init)?;
+        let src = self.materialise(rv, got.clone(), r);
+        if matches!(got.inner(), Ty::Map(..) | Ty::Set(_)) {
+            let call =
+                self.rt_call("ts_map_extend", vec![recv.clone(), src], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+            return Ok(());
+        }
+        let Ty::Array(elem) = got.inner().clone() else {
+            return err(
+                self.file,
+                span,
+                format!("a `{ty}` is built from an array or another collection, not from a `{got}`"),
+            );
+        };
+        self.runtime_array(&elem, "a collection's entries", span)?;
+        let Some(base) = src.local() else {
+            return err(self.file, span, "these entries are not supported yet in the MIR builder");
+        };
+        let len = self.into_temp(RValue::Len(src), Ty::Num, Repr::Int);
+        let idx = self.body.new_temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Use(Operand::Const(Const::Int(0))),
+        ));
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+
+        self.start(body_b);
+        let at = || Box::new(Operand::Copy(Place::Local(idx)));
+        let elem = (*elem).clone();
+        let er = self.a.elem_repr(&elem);
+        let item =
+            self.into_temp(RValue::Load(Place::Index { base, index: at() }), elem.clone(), er);
+        if is_set {
+            let (o, t, r) = self.convert(RValue::Use(item), elem, er, kty, Repr::F64);
+            let o = self.materialise(o, t, r);
+            let (kn, ks) = self.map_key(o, kty);
+            self.map_store(recv.clone(), kn, ks, vty, None);
+        } else {
+            let Ty::Tuple(items) = elem.inner().clone() else {
+                return err(self.file, span, "a `Map`'s entries are `[key, value]` pairs");
+            };
+            if items.len() != 2 {
+                return err(self.file, span, "a `Map`'s entries are `[key, value]` pairs");
+            }
+            let Some(&shape) = self.a.tuple_shape.get(&items) else {
+                return err(self.file, span, "this tuple type has no layout");
+            };
+            let Some(pair) = item.local() else {
+                return err(self.file, span, "this pair is not supported yet in the MIR builder");
+            };
+            let kr = self.a.elem_repr(&items[0]);
+            let vr = self.a.elem_repr(&items[1]);
+            let k = self.into_temp(
+                RValue::Load(Place::Field {
+                    base: pair,
+                    index: 0,
+                    owner: FieldOwner::Tuple(shape),
+                }),
+                items[0].clone(),
+                kr,
+            );
+            let v = self.into_temp(
+                RValue::Load(Place::Field {
+                    base: pair,
+                    index: 1,
+                    owner: FieldOwner::Tuple(shape),
+                }),
+                items[1].clone(),
+                vr,
+            );
+            let (ko, kt, kr2) = self.convert(RValue::Use(k), items[0].clone(), kr, kty, Repr::F64);
+            let ko = self.materialise(ko, kt, kr2);
+            let (kn, ks) = self.map_key(ko, kty);
+            let (vo, vt, vr2) = self.convert(RValue::Use(v), items[1].clone(), vr, vty, Repr::F64);
+            let vo = self.materialise(vo, vt, vr2);
+            self.map_store(recv.clone(), kn, ks, vty, Some(vo));
+        }
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(idx)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+        self.start(exit);
+        Ok(())
+    }
+
     /// `map.entries()` and `for...of` over a Map both want an array of `[K, V]`
     /// pairs. The runtime builds the two snapshots but knows nothing of tuple
     /// layouts, so the pairs are zipped here.
@@ -277,13 +534,17 @@ impl<'a> Builder<'a> {
         };
         let is_set = matches!(base, Ty::Set(_));
 
+        // Only the members whose first argument is a key. `forEach`'s is a
+        // function, and building it here as well as in its own arm defined the
+        // same lambda twice, which is IR that does not assemble.
+        let takes_key = matches!(prop, "get" | "set" | "add" | "has" | "delete");
         let key = match c.arguments.first().and_then(|a| a.as_expression()) {
-            Some(e) => {
+            Some(e) if takes_key => {
                 let (rv, t, r) = self.expr_as(e, &kty, Repr::F64)?;
                 let o = self.materialise(rv, t, r);
                 Some(self.map_key(o, &kty))
             }
-            None => None,
+            _ => None,
         };
 
         match prop {
@@ -331,6 +592,23 @@ impl<'a> Builder<'a> {
                 };
                 let rv = self.rt_call("ts_map_delete", vec![recv, kn, ks], Ty::Bool, Repr::Int);
                 Ok((rv, Ty::Bool, Repr::Int))
+            }
+            "forEach" => {
+                let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                    return err(self.file, span, "`forEach` needs a function");
+                };
+                let want = Ty::Fn(Box::new(crate::ty::FnTy {
+                    params: if is_set {
+                        vec![kty.clone(), kty.clone()]
+                    } else {
+                        vec![vty.clone(), kty.clone()]
+                    },
+                    ret: Ty::Void,
+                }));
+                let (frv, ft, fr) = self.expr_as(e, &want, Repr::F64)?;
+                let cb = self.materialise(frv, ft, fr);
+                self.collection_for_each(recv, cb, &kty, &vty, is_set, span)?;
+                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
             }
             "clear" => {
                 let rv = self.rt_call("ts_map_clear", vec![recv], Ty::Void, Repr::Int);
@@ -382,7 +660,7 @@ impl<'a> Builder<'a> {
     /// compares it by identity rather than by its bytes. Coercing it to a
     /// number instead produced a `sitofp` of a pointer, which is IR that does
     /// not verify.
-    fn map_key(&mut self, o: Operand, kty: &Ty) -> (Operand, Operand) {
+    pub(in crate::build) fn map_key(&mut self, o: Operand, kty: &Ty) -> (Operand, Operand) {
         if matches!(kty, Ty::Num | Ty::Bool) {
             let held = self.operand_repr(&o);
             let n = self.coerce(o, Ty::Num, held, Repr::F64);

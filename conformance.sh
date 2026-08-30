@@ -52,11 +52,13 @@ if "$TSC" --noEmit --types node --target es2024 --lib es2024 /dev/null 2>&1 \
   echo "tsc cannot resolve @types/node: run \`bun install\`" >&2; exit 1
 fi
 
-# es2024 rather than es2022: `Promise.withResolvers` is an ES2024 addition, and
-# checking it against a library that predates it would report the method as
-# missing rather than checking how it is used.
+# The library is the newest one, and not the target: `Promise.withResolvers` is
+# an ES2024 addition and the `Set` operations are an ES2025 one, and checking
+# either against a library that predates it reports the method as missing
+# rather than checking how it is used. Both engines have both at run time,
+# which is what decides this rather than what the default happens to be.
 tsc_flags=(--strict --noUncheckedIndexedAccess --noEmit --target es2024
-           --lib es2024 --module esnext --moduleResolution bundler
+           --lib es2025 --module esnext --moduleResolution bundler
            --allowImportingTsExtensions --types node)
 
 # A file may name the diagnostics it knowingly diverges on, with the reason, in

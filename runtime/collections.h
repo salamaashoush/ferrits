@@ -15,10 +15,22 @@ void *ts_array_push_slot(TsArray *a);
 TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops);
 void tsi_map_persist(TsMap *m);
 uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks);
+// The pairs of a table, borrowed rather than copied: `i` runs over the entry
+// slots, tombstones included, and a slot that is not live answers zero.
+int64_t tsi_map_slots(const TsMap *m);
+int tsi_map_at(const TsMap *m, int64_t i, TsString **key, void **val);
+void ts_map_dup(TsMap *m);
+void ts_map_drop(TsMap *m);
 
 TsIter *ts_iter_new(TsArray *a);
 void ts_iter_dup(TsIter *it);
 void ts_iter_drop(TsIter *it);
+
+// The hash a table looks a string up by, for a caller that has the bytes in
+// cache already and would rather fill `TsString::hash` there than have the
+// table walk them a second time. `src/emit.rs::str_hash` computes the same
+// answer for a literal and `runtime/tests/hash.c` holds the two together.
+uint32_t tsi_hash_bytes(const char *p, int64_t n);
 
 extern const TsElemOps ts_elem_str;
 extern const TsElemOps ts_elem_array;
@@ -26,3 +38,14 @@ extern const TsElemOps ts_elem_iter;
 
 #endif
 void ts_map_extend(TsMap *into, TsMap *from);
+
+// The set operations the 2025 standard adds. Each answers a new set and
+// changes neither argument; `collections.c` carries which of the two decides
+// the order, which is not always the receiver.
+TsMap *ts_set_union(TsMap *a, TsMap *b);
+TsMap *ts_set_intersection(TsMap *a, TsMap *b);
+TsMap *ts_set_difference(TsMap *a, TsMap *b);
+TsMap *ts_set_symmetric_difference(TsMap *a, TsMap *b);
+int32_t ts_set_is_subset_of(TsMap *a, TsMap *b);
+int32_t ts_set_is_superset_of(TsMap *a, TsMap *b);
+int32_t ts_set_is_disjoint_from(TsMap *a, TsMap *b);

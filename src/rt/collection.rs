@@ -12,4 +12,14 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_map_size", "double", &["ptr"], Flag::NOUNWIND),
     rt("ts_map_keys", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_map_values", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The seven set operations the 2025 standard adds. Each answers a fresh
+    // set and changes neither argument, so each is a counted value the caller
+    // owns and none of them can throw.
+    rt("ts_set_union", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_set_intersection", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_set_difference", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_set_symmetric_difference", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_set_is_subset_of", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_set_is_superset_of", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_set_is_disjoint_from", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
 ];

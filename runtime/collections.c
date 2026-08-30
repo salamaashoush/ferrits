@@ -15,7 +15,10 @@ TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops) {
   // reproducibly, with the emitted code identical either way). Header reuse
   // belongs with Perceus's reuse analysis, where the allocator can be measured
   // as a whole rather than one object at a time.
-  TsArray *a = tsi_xalloc_k(sizeof(TsArray), TS_K_ARRAY_HDR);
+  // Every field of the header is assigned below, so the block does not have to
+  // arrive zeroed. Only the payload does, a slot past `len` being read as a
+  // hole and a counted one released.
+  TsArray *a = tsi_xalloc_uninit_k(sizeof(TsArray), TS_K_ARRAY_HDR);
   a->rc = 1;
   a->kind = TS_OBJ_ARRAY;
   a->len = len;
@@ -314,6 +317,8 @@ static int cmp_via_str(TsString *a, TsString *b) {
   return r;
 }
 
+static int32_t sort_inner = -1;
+
 static int cmp_default(const void *x, const void *y) {
   switch (sort_kind) {
     case K_F64:
@@ -325,6 +330,22 @@ static int cmp_default(const void *x, const void *y) {
     case K_STR:
       return ts_str_cmp(*(TsString *const *)x, *(TsString *const *)y);
     default:
+      // A sort with no comparator orders by the string each element converts
+      // to, and for an array that is its elements joined with commas. Without
+      // this every pointer element compared equal, so `[["b"], ["a"]].sort()`
+      // was a no-op: not a wrong order but no order at all.
+      //
+      // Answering zero is still right for the rest of what lands here. A plain
+      // object, a map and a class instance all convert to the same `[object
+      // ...]` whatever they hold, so every pair really is equal and the array
+      // really does keep the order it had, which is what both engines do.
+      if (sort_inner >= 0) {
+        TsString *sep = ts_str_new_lit(",");
+        TsString *a = ts_array_join(*(TsArray *const *)x, sep, sort_inner);
+        TsString *b = ts_array_join(*(TsArray *const *)y, sep, sort_inner);
+        ts_str_drop(sep);
+        return cmp_via_str(a, b);
+      }
       return 0;
   }
 }
@@ -341,8 +362,13 @@ static int cmp_closure(const void *x, const void *y) {
   return r < 0 ? -1 : (r > 0 ? 1 : 0);
 }
 
-void ts_array_sort(TsArray *a, void *closure, int32_t kind) {
+// `inner` is the element kind of what the elements themselves hold, for an
+// array of arrays, and -1 for everything else. The runtime cannot work it out:
+// a payload is uniform bytes and the compiler is the only side that knows what
+// they mean, which is what `kind` already exists to say one level up.
+void ts_array_sort(TsArray *a, void *closure, int32_t kind, int32_t inner) {
   sort_kind = kind;
+  sort_inner = inner;
   if (closure) {
     sort_cmp = *(TsClosureRef *)closure;
     qsort(a->data, (size_t)a->len, (size_t)a->elem_size, cmp_closure);
@@ -374,6 +400,21 @@ typedef struct {
 // value's and an array's `eops` names its elements'.
 enum { TS_MAP_KEY_NUM = 0, TS_MAP_KEY_STR = 1, TS_MAP_KEY_OBJ = 2 };
 
+// A small table keeps its entries and its index inside itself.
+//
+// The three allocations a table used to be were the whole cost of a small
+// one, and small is what a table nearly always is: an object in a document
+// has half a dozen names, and a parse of a page of records built four hundred
+// blocks and gave them all back again. The inline room is exactly what the
+// two allocations reserved anyway, so an empty table is the same number of
+// bytes and one call rather than three.
+//
+// A table that outgrows either goes to the heap for that half and never comes
+// back, which is what `entries != inline_entries` says. Only the three places
+// that allocate look at it.
+#define TS_MAP_INLINE 8
+#define TS_MAP_INDEX_INLINE 16
+
 typedef struct TsMap {
   int32_t rc;
   int32_t kind;
@@ -386,6 +427,8 @@ typedef struct TsMap {
   int64_t index_cap;
   const TsElemOps *kops;
   const TsElemOps *vops;
+  MapEntry inline_entries[TS_MAP_INLINE];
+  int64_t inline_index[TS_MAP_INDEX_INLINE];
 } TsMap;
 
 static void map_release_entry(TsMap *m, MapEntry *e) {
@@ -430,14 +473,12 @@ static inline uint64_t mumfold(uint64_t a, uint64_t b) {
   return (uint64_t)r ^ (uint64_t)(r >> 64);
 }
 
-// What `runtime/tests/hash_test.c` calls, because the hash itself is static.
-uint32_t tsi_hash_bytes_for_test(const char *p, int64_t n);
+// What `runtime/tests/hash_test.c` calls, and what the JSON reader calls to
+// fill a name's cached hash while its bytes are still in cache: a table that
+// hashes a key it was handed is doing the work twice.
+uint32_t tsi_hash_bytes_for_test(const char *p, int64_t n) { return tsi_hash_bytes(p, n); }
 
-static uint32_t hash_bytes(const char *p, int64_t n);
-
-uint32_t tsi_hash_bytes_for_test(const char *p, int64_t n) { return hash_bytes(p, n); }
-
-static uint32_t hash_bytes(const char *p, int64_t n) {
+uint32_t tsi_hash_bytes(const char *p, int64_t n) {
   const uint64_t s0 = 0xa0761d6478bd642full, s1 = 0xe7037ed1a0b428dbull,
                  s2 = 0x8ebc6af09c88c6e3ull;
   uint64_t len = (uint64_t)n;
@@ -487,13 +528,13 @@ static uint32_t map_hash(TsMap *m, double kn, TsString *ks) {
       // crash. Every way a string is built has to clear this field, and the
       // one that appends in place has to clear it again; this is what says so
       // rather than leaving it to be discovered.
-      if ((uint32_t)ks->hash != hash_bytes(ts_str_flatten(ks), ks->len)) {
+      if ((uint32_t)ks->hash != tsi_hash_bytes(ts_str_flatten(ks), ks->len)) {
         rc_fail("a string's cached hash is not the hash of its bytes", ks);
       }
 #endif
       return (uint32_t)ks->hash;
     }
-    uint32_t h = hash_bytes(ts_str_flatten(ks), ks->len);
+    uint32_t h = tsi_hash_bytes(ts_str_flatten(ks), ks->len);
     ks->hash = (int32_t)h;
     return h;
   }
@@ -521,24 +562,39 @@ static int map_eq(TsMap *m, MapEntry *e, double kn, TsString *ks) {
 void tsi_map_persist(TsMap *m) { m->rc = TS_RC_PERSISTENT; }
 
 TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops) {
-  TsMap *m = tsi_xalloc_k(sizeof(TsMap), TS_K_MAP);
+  // Only the index has to arrive zeroed, a zero there meaning an empty slot.
+  // The entries are bounded by `used` and every field below is assigned, so
+  // zeroing the whole block was four hundred bytes of memset per table.
+  TsMap *m = tsi_xalloc_uninit_k(sizeof(TsMap), TS_K_MAP);
+  memset(m->inline_index, 0, sizeof m->inline_index);
+  m->len = 0;
+  m->used = 0;
   m->rc = 1;
   m->kind = TS_OBJ_MAP;
   m->key_kind = key_kind;
   m->kops = kops;
   m->vops = vops;
-  m->cap = 8;
-  m->entries = tsi_xalloc_k(sizeof(MapEntry) * (size_t)m->cap, TS_K_MAP);
-  m->index_cap = 16;
-  m->index = tsi_xalloc_k(sizeof(int64_t) * (size_t)m->index_cap, TS_K_MAP);
+  m->cap = TS_MAP_INLINE;
+  m->entries = m->inline_entries;
+  m->index_cap = TS_MAP_INDEX_INLINE;
+  m->index = m->inline_index;
   return m;
 }
 
 static void map_reindex(TsMap *m, int64_t new_cap) {
-  tsi_stat_release(sizeof(int64_t) * (size_t)m->index_cap);
-  free(m->index);
+  if (m->index == m->inline_index) {
+    if (new_cap <= TS_MAP_INDEX_INLINE) {
+      memset(m->inline_index, 0, sizeof m->inline_index);
+      m->index_cap = new_cap;
+      goto refill;
+    }
+  } else {
+    tsi_stat_release(sizeof(int64_t) * (size_t)m->index_cap);
+    free(m->index);
+  }
   m->index_cap = new_cap;
   m->index = tsi_xalloc_k(sizeof(int64_t) * (size_t)new_cap, TS_K_MAP);
+refill:;
   for (int64_t i = 0; i < m->used; i++) {
     if (!m->entries[i].live) continue;
     uint64_t slot = m->entries[i].hash & (uint64_t)(new_cap - 1);
@@ -582,8 +638,14 @@ uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
     map_compact(m);
     if (m->used * 2 > m->cap) {
       m->cap *= 2;
-      m->entries = realloc(m->entries, sizeof(MapEntry) * (size_t)m->cap);
-      if (!m->entries) trap("out of memory");
+      if (m->entries == m->inline_entries) {
+        MapEntry *heap = tsi_xalloc_k(sizeof(MapEntry) * (size_t)m->cap, TS_K_MAP);
+        memcpy(heap, m->inline_entries, sizeof m->inline_entries);
+        m->entries = heap;
+      } else {
+        m->entries = realloc(m->entries, sizeof(MapEntry) * (size_t)m->cap);
+        if (!m->entries) trap("out of memory");
+      }
       tsi_stat_req_k(sizeof(MapEntry) * (size_t)m->cap / 2, TS_K_MAP);
       tsi_stat_reserve(sizeof(MapEntry) * (size_t)m->cap / 2);
     }
@@ -655,10 +717,14 @@ void ts_map_drop(TsMap *m) {
   if (--m->rc > 0) return;
   for (int64_t i = 0; i < m->used; i++)
     if (m->entries[i].live) map_release_entry(m, &m->entries[i]);
-  tsi_stat_release(sizeof(MapEntry) * (size_t)m->cap);
-  tsi_stat_release(sizeof(int64_t) * (size_t)m->index_cap);
-  free(m->entries);
-  free(m->index);
+  if (m->entries != m->inline_entries) {
+    tsi_stat_release(sizeof(MapEntry) * (size_t)m->cap);
+    free(m->entries);
+  }
+  if (m->index != m->inline_index) {
+    tsi_stat_release(sizeof(int64_t) * (size_t)m->index_cap);
+    free(m->index);
+  }
   m->entries = NULL;
   m->index = NULL;
   tsi_stat_release(sizeof(TsMap));
@@ -676,6 +742,27 @@ TS_ELEM_OPS(ts_elem_map, TsMap, ts_map_dup, ts_map_drop);
 /// reads the map for the last time when it builds this, so the map is released
 /// while the array is still being walked. The array therefore owns what it
 /// holds rather than borrowing it.
+// Walking a table in place, for a caller that wants the pairs and not two
+// arrays of them.
+//
+// `ts_map_keys` and `ts_map_values` each allocate an array and retain every
+// element, which is right for a program that asked for one and wrong for a
+// writer that is about to append the bytes and forget them. These borrow: the
+// key and the value belong to the table for as long as it is alive, and
+// nothing here takes a reference.
+//
+// The slots are the entry array's, tombstones included, which is why the walk
+// is by index and asks whether each is live.
+int64_t tsi_map_slots(const TsMap *m) { return m->used; }
+
+int tsi_map_at(const TsMap *m, int64_t i, TsString **key, void **val) {
+  const MapEntry *e = &m->entries[i];
+  if (!e->live) return 0;
+  *key = e->ks;
+  memcpy(val, &e->val, sizeof *val);
+  return 1;
+}
+
 TsArray *ts_map_keys(TsMap *m) {
   const TsElemOps *kops = m->key_kind == TS_MAP_KEY_STR ? &ts_elem_str
                         : m->key_kind == TS_MAP_KEY_OBJ ? m->kops
@@ -1086,6 +1173,98 @@ TsArray *ts_str_chars(TsString *s) {
 // Every entry of `from` written into `into`, which is what `{ ...a, ...b }`
 // over two records is. A key in both takes the later value, which is the order
 // the standard gives and the order the caller writes the spreads in.
+// ------------------------------------------------------- set operations
+//
+// The seven the 2025 standard adds. Each answers a new set rather than
+// changing either of its arguments, and each keeps the order the standard
+// gives it, which is not always the receiver's: `intersection` and
+// `isDisjointFrom` walk whichever of the two is smaller, so the answer to
+// `a.intersection(b)` is in `b`'s order when `b` is the shorter. That is
+// observable through `[...s]` and is what node does.
+//
+// A set holds no value, so `vops` is null and the slot each insert hands back
+// is left as it is; the key is what `ts_map_insert` takes a reference to.
+static TsMap *set_like(const TsMap *a) {
+  return ts_map_new(a->key_kind, a->kops, NULL);
+}
+
+static int set_has(TsMap *m, const MapEntry *e) {
+  return ts_map_slot(m, e->kn, e->ks) != NULL;
+}
+
+static void set_copy(TsMap *out, const TsMap *from) {
+  for (int64_t i = 0; i < from->used; i++) {
+    if (from->entries[i].live) ts_map_insert(out, from->entries[i].kn, from->entries[i].ks);
+  }
+}
+
+TsMap *ts_set_union(TsMap *a, TsMap *b) {
+  TsMap *out = set_like(a);
+  set_copy(out, a);
+  if (b) set_copy(out, b);
+  return out;
+}
+
+TsMap *ts_set_intersection(TsMap *a, TsMap *b) {
+  TsMap *out = set_like(a);
+  if (!b) return out;
+  // The shorter one is walked, which decides the order as well as the work.
+  TsMap *walk = a->len <= b->len ? a : b;
+  TsMap *ask = walk == a ? b : a;
+  for (int64_t i = 0; i < walk->used; i++) {
+    MapEntry *e = &walk->entries[i];
+    if (e->live && set_has(ask, e)) ts_map_insert(out, e->kn, e->ks);
+  }
+  return out;
+}
+
+TsMap *ts_set_difference(TsMap *a, TsMap *b) {
+  TsMap *out = set_like(a);
+  for (int64_t i = 0; i < a->used; i++) {
+    MapEntry *e = &a->entries[i];
+    if (e->live && (!b || !set_has(b, e))) ts_map_insert(out, e->kn, e->ks);
+  }
+  return out;
+}
+
+TsMap *ts_set_symmetric_difference(TsMap *a, TsMap *b) {
+  TsMap *out = set_like(a);
+  for (int64_t i = 0; i < a->used; i++) {
+    MapEntry *e = &a->entries[i];
+    if (e->live && (!b || !set_has(b, e))) ts_map_insert(out, e->kn, e->ks);
+  }
+  if (!b) return out;
+  for (int64_t i = 0; i < b->used; i++) {
+    MapEntry *e = &b->entries[i];
+    if (e->live && !set_has(a, e)) ts_map_insert(out, e->kn, e->ks);
+  }
+  return out;
+}
+
+int32_t ts_set_is_subset_of(TsMap *a, TsMap *b) {
+  if (!b || a->len > b->len) return 0;
+  for (int64_t i = 0; i < a->used; i++) {
+    MapEntry *e = &a->entries[i];
+    if (e->live && !set_has(b, e)) return 0;
+  }
+  return 1;
+}
+
+int32_t ts_set_is_superset_of(TsMap *a, TsMap *b) {
+  return b ? ts_set_is_subset_of(b, a) : 1;
+}
+
+int32_t ts_set_is_disjoint_from(TsMap *a, TsMap *b) {
+  if (!b) return 1;
+  TsMap *walk = a->len <= b->len ? a : b;
+  TsMap *ask = walk == a ? b : a;
+  for (int64_t i = 0; i < walk->used; i++) {
+    MapEntry *e = &walk->entries[i];
+    if (e->live && set_has(ask, e)) return 0;
+  }
+  return 1;
+}
+
 void ts_map_extend(TsMap *into, TsMap *from) {
   if (!into || !from) return;
   for (int64_t i = 0; i < from->used; i++) {

@@ -401,19 +401,6 @@ impl<'a> Builder<'a> {
         if cname == "Map" || cname == "Set" {
             let node = n.node_id();
             let ty = self.node_ty(node);
-            // An initialiser argument was accepted and then dropped, so
-            // `new Set([1, 2])` built an empty set and every later question
-            // about it answered as if the program had never written it.
-            if !n.arguments.is_empty() {
-                return err(
-                    self.file,
-                    n.span,
-                    format!(
-                        "`new {cname}` with an initial collection is not supported yet in the \
-                         MIR builder; build it empty and add the entries"
-                    ),
-                );
-            }
             // The runtime keeps the three kinds of key apart, because hashing
             // and comparing them are different operations: a number by value,
             // a string by its bytes, and anything else by identity, which is
@@ -446,7 +433,12 @@ impl<'a> Builder<'a> {
                 ty.clone(),
                 Repr::F64,
             );
-            return Ok((rv, ty, Repr::F64));
+            let Some(init) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                return Ok((rv, ty, Repr::F64));
+            };
+            let recv = self.into_temp(rv, ty.clone(), Repr::F64);
+            self.collection_init(&recv, init, &ty, &kty, &vty, n.span)?;
+            return Ok((RValue::Use(recv), ty, Repr::F64));
         }
         let Some(info) = self.a.classes.get(&cname).cloned() else {
             return err(self.file, n.span, format!("`new {cname}` is not supported yet in the MIR builder"));
