@@ -21,11 +21,23 @@ members! {
         fn clearTimeout(Num) -> Void = Lower::Todo;
         fn clearInterval(Num) -> Void = Lower::Todo;
         fn structuredClone(Str) -> Str = Lower::Todo;
-        fn encodeURIComponent(Str) -> Str = Lower::Todo;
-        fn decodeURIComponent(Str) -> Str = Lower::Todo;
-        fn encodeURI(Str) -> Str = Lower::Todo;
-        fn decodeURI(Str) -> Str = Lower::Todo;
-        fn atob(Str) -> Str = Lower::Todo;
-        fn btoa(Str) -> Str = Lower::Todo;
+
+        // One helper per direction, and a flag for which of the two members it
+        // is. The pair differs only in whether the reserved characters are
+        // structure or text, which is one bit at the call and a table shared
+        // by both ends in `runtime/encoding.c`.
+        fn encodeURIComponent(Str) -> Str =
+            Lower::Rt("ts_uri_encode", &[At(0), Const(B(true))]);
+        fn encodeURI(Str) -> Str =
+            Lower::Rt("ts_uri_encode", &[At(0), Const(B(false))]);
+        fn decodeURIComponent(Str) -> Str =
+            Lower::Rt("ts_uri_decode", &[At(0), Const(B(true))]);
+        fn decodeURI(Str) -> Str =
+            Lower::Rt("ts_uri_decode", &[At(0), Const(B(false))]);
+
+        // Named for the direction they go rather than for what they read like:
+        // `btoa` encodes and `atob` decodes.
+        fn btoa(Str) -> Str = Lower::Rt("ts_base64_encode", &[At(0)]);
+        fn atob(Str) -> Str = Lower::Rt("ts_base64_decode", &[At(0)]);
     }
 }

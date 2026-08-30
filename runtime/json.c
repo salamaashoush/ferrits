@@ -15,13 +15,13 @@
 #include "text.h"
 
 #include <math.h>
+#include "buf.h"
+
 #include <stdlib.h>
 #include <string.h>
 
 typedef struct {
-  char *buf;
-  size_t len;
-  size_t cap;
+  TsBuf b;
   // The standard's `space`, already clamped: ten characters at most, and
   // empty for the compact form.
   char indent[11];
@@ -57,8 +57,7 @@ typedef struct {
 // `stringify` inside a `stringify` argument is what the flag is for. The
 // nested one gets a buffer of its own rather than scribbling on the outer
 // one's, which is rare enough to cost nothing and wrong enough to matter.
-static char *shared_buf;
-static size_t shared_cap;
+static TsBuf shared_buf;
 static int shared_busy;
 
 // Room for `need` more bytes, and the cursor to write them through.
@@ -69,25 +68,14 @@ static int shared_busy;
 // and the capacity through a pointer the compiler could not keep in a
 // register: four memory operations to write one byte. That, and not the
 // walk and not the counting, was where `stringify` spent its time.
-static void grow_slow(Json *j, size_t need);
 static void close_at(Json *j, char c);
 
+// The buffer is `runtime/buf.h`'s, which `inspect.c` uses too: one growable
+// run of bytes that keeps its capacity between uses. The retention is what
+// the note above is about, and it now belongs to the buffer rather than to
+// this file.
 static inline char *reserve(Json *j, size_t need) {
-  if (j->len + need > j->cap) grow_slow(j, need);
-  return j->buf + j->len;
-}
-
-static void grow_slow(Json *j, size_t need) {
-  size_t want = j->cap ? j->cap * 2 : 4096;
-  while (want < j->len + need) want *= 2;
-  char *b = realloc(j->buf, want);
-  if (!b) trap("out of memory building JSON");
-  j->buf = b;
-  j->cap = want;
-  if (j->shared) {
-    shared_buf = b;
-    shared_cap = want;
-  }
+  return tsi_buf_tip(&j->b, need);
 }
 
 static inline size_t sep_room(const Json *j) { return j->sep_cost; }
@@ -125,8 +113,8 @@ void *ts_json_begin(double space, TsString *text) {
   if (!shared_busy) {
     shared_busy = 1;
     j->shared = 1;
-    j->buf = shared_buf;
-    j->cap = shared_cap;
+    j->b = shared_buf;
+    j->b.len = 0;
   }
   if (text) {
     // The first ten characters, which for a multi-byte one is the standard's
@@ -215,13 +203,13 @@ static void write_escaped_slow(Json *j, const char *p, size_t n, size_t at) {
       *o++ = '\\';
       *o++ = (char)c;
     }
-    j->len = (size_t)(o - j->buf);
+    j->b.len = (size_t)(o - j->b.data);
   }
   char *o = reserve(j, run + 1);
   memcpy(o, p + n - run, run);
   o += run;
   *o++ = '"';
-  j->len = (size_t)(o - j->buf);
+  j->b.len = (size_t)(o - j->b.data);
 }
 
 static void write_bytes(Json *j, const char *p, size_t n) {
@@ -230,11 +218,11 @@ static void write_bytes(Json *j, const char *p, size_t n) {
   *o++ = '"';
   size_t plain = plain_run(p, n);
   o = tsi_copy_small(o, p, plain);
-  j->len = (size_t)(o - j->buf);
+  j->b.len = (size_t)(o - j->b.data);
   if (plain == n) {
     o = reserve(j, 1);
     *o++ = '"';
-    j->len = (size_t)(o - j->buf);
+    j->b.len = (size_t)(o - j->b.data);
     return;
   }
   write_escaped_slow(j, p, n, plain);
@@ -247,7 +235,7 @@ void ts_json_str(void *w, TsString *s) {
     o = sep_at(j, o);
     *o++ = '"';
     *o++ = '"';
-    j->len = (size_t)(o - j->buf);
+    j->b.len = (size_t)(o - j->b.data);
     return;
   }
   j->ascii &= s->u16len == s->len;
@@ -268,7 +256,7 @@ void ts_json_num(void *w, double v) {
   } else {
     o += tsi_num_to_buf(v, o);
   }
-  j->len = (size_t)(o - j->buf);
+  j->b.len = (size_t)(o - j->b.data);
 }
 
 void ts_json_bool(void *w, int32_t v) {
@@ -282,7 +270,7 @@ void ts_json_bool(void *w, int32_t v) {
     memcpy(o, "false", 5);
     o += 5;
   }
-  j->len = (size_t)(o - j->buf);
+  j->b.len = (size_t)(o - j->b.data);
 }
 
 void ts_json_null(void *w) {
@@ -290,7 +278,7 @@ void ts_json_null(void *w) {
   char *o = reserve(j, sep_room(j) + 4);
   o = sep_at(j, o);
   memcpy(o, "null", 4);
-  j->len = (size_t)(o - j->buf) + 4;
+  j->b.len = (size_t)(o - j->b.data) + 4;
 }
 
 // A name, which arrives already quoted and already escaped.
@@ -311,7 +299,7 @@ void ts_json_key(void *w, TsString *k) {
   }
   *o++ = ':';
   if (j->indent_n) *o++ = ' ';
-  j->len = (size_t)(o - j->buf);
+  j->b.len = (size_t)(o - j->b.data);
   j->pending = 1;
 }
 
@@ -343,7 +331,7 @@ void ts_json_field_num(void *w, TsString *k, double v) {
   } else {
     o += tsi_num_to_buf(v, o);
   }
-  j->len = (size_t)(o - j->buf);
+  j->b.len = (size_t)(o - j->b.data);
 }
 
 void ts_json_field_bool(void *w, TsString *k, int32_t v) {
@@ -357,7 +345,7 @@ void ts_json_field_bool(void *w, TsString *k, int32_t v) {
     memcpy(o, "false", 5);
     o += 5;
   }
-  j->len = (size_t)(o - j->buf);
+  j->b.len = (size_t)(o - j->b.data);
 }
 
 void ts_json_field_str(void *w, TsString *k, TsString *v) {
@@ -371,7 +359,7 @@ void ts_json_field_str(void *w, TsString *k, TsString *v) {
     const char *p = ts_str_flatten(v);
     size_t plain = plain_run(p, n);
     o = tsi_copy_small(o, p, plain);
-    j->len = (size_t)(o - j->buf);
+    j->b.len = (size_t)(o - j->b.data);
     if (plain != n) {
       write_escaped_slow(j, p, n, plain);
       return;
@@ -379,7 +367,7 @@ void ts_json_field_str(void *w, TsString *k, TsString *v) {
     o = reserve(j, 1);
   }
   *o++ = '"';
-  j->len = (size_t)(o - j->buf);
+  j->b.len = (size_t)(o - j->b.data);
 }
 
 // A property's name with its punctuation already in front of it.
@@ -407,7 +395,7 @@ void ts_json_lit_num(void *w, TsString *pre, double v) {
   } else {
     o += tsi_num_to_buf(v, o);
   }
-  j->len = (size_t)(o - j->buf);
+  j->b.len = (size_t)(o - j->b.data);
   j->fresh = 0;
 }
 
@@ -422,7 +410,7 @@ void ts_json_lit_bool(void *w, TsString *pre, int32_t v) {
     memcpy(o, "false", 5);
     o += 5;
   }
-  j->len = (size_t)(o - j->buf);
+  j->b.len = (size_t)(o - j->b.data);
   j->fresh = 0;
 }
 
@@ -437,7 +425,7 @@ void ts_json_lit_str(void *w, TsString *pre, TsString *v) {
     const char *p = ts_str_flatten(v);
     size_t plain = plain_run(p, n);
     o = tsi_copy_small(o, p, plain);
-    j->len = (size_t)(o - j->buf);
+    j->b.len = (size_t)(o - j->b.data);
     if (plain != n) {
       write_escaped_slow(j, p, n, plain);
       j->fresh = 0;
@@ -446,7 +434,7 @@ void ts_json_lit_str(void *w, TsString *pre, TsString *v) {
     o = reserve(j, 1);
   }
   *o++ = '"';
-  j->len = (size_t)(o - j->buf);
+  j->b.len = (size_t)(o - j->b.data);
   j->fresh = 0;
 }
 
@@ -456,7 +444,7 @@ void ts_json_lit_key(void *w, TsString *pre) {
   Json *j = w;
   char *o = reserve(j, (size_t)pre->len);
   o = lit_at(o, pre);
-  j->len = (size_t)(o - j->buf);
+  j->b.len = (size_t)(o - j->b.data);
   j->fresh = 0;
   j->pending = 1;
 }
@@ -493,7 +481,7 @@ void ts_json_arr_f64(void *w, TsArray *a) {
       o += tsi_num_to_buf(v, o);
     }
   }
-  j->len = (size_t)(o - j->buf);
+  j->b.len = (size_t)(o - j->b.data);
   j->fresh = n == 0;
   close_at(j, ']');
 }
@@ -524,7 +512,7 @@ void ts_json_arr_i64(void *w, TsArray *a) {
       o += tsi_uint_to_buf((uint64_t)v, o);
     }
   }
-  j->len = (size_t)(o - j->buf);
+  j->b.len = (size_t)(o - j->b.data);
   j->fresh = n == 0;
   close_at(j, ']');
 }
@@ -575,7 +563,7 @@ void ts_json_arr_str(void *w, TsArray *a) {
       if (plain != m) {
         // The slow writer reserves for itself and closes the quote, so the
         // cursor and what is left to reserve both have to be taken again.
-        j->len = (size_t)(o - j->buf);
+        j->b.len = (size_t)(o - j->b.data);
         write_escaped_slow(j, p, m, plain);
         o = reserve(j, (size_t)(n - i) * per + bytes + 1);
         continue;
@@ -583,7 +571,7 @@ void ts_json_arr_str(void *w, TsArray *a) {
     }
     *o++ = '"';
   }
-  j->len = (size_t)(o - j->buf);
+  j->b.len = (size_t)(o - j->b.data);
   j->fresh = n == 0;
   close_at(j, ']');
 }
@@ -604,7 +592,7 @@ void ts_json_index(void *w, double i) {
   *o++ = '"';
   *o++ = ':';
   if (j->indent_n) *o++ = ' ';
-  j->len = (size_t)(o - j->buf);
+  j->b.len = (size_t)(o - j->b.data);
   j->pending = 1;
 }
 
@@ -612,7 +600,7 @@ static void open_at(Json *j, char c) {
   char *o = reserve(j, sep_room(j) + 1);
   o = sep_at(j, o);
   *o++ = c;
-  j->len = (size_t)(o - j->buf);
+  j->b.len = (size_t)(o - j->b.data);
   j->depth++;
   depth_moved(j);
   j->fresh = 1;
@@ -632,7 +620,7 @@ static void close_at(Json *j, char c) {
     }
   }
   *o++ = c;
-  j->len = (size_t)(o - j->buf);
+  j->b.len = (size_t)(o - j->b.data);
   j->fresh = 0;
 }
 
@@ -643,16 +631,21 @@ void ts_json_arr_close(void *w) { close_at(w, ']'); }
 
 TsString *ts_json_end(void *w) {
   Json *j = w;
-  char *b = tsi_bump_k(j->len + 1, TS_K_STR_DATA);
-  memcpy(b, j->buf, j->len);
-  b[j->len] = '\0';
+  char *b = tsi_bump_k(j->b.len + 1, TS_K_STR_DATA);
+  memcpy(b, j->b.data, j->b.len);
+  b[j->b.len] = '\0';
   // A document of ASCII has a UTF-16 length equal to its byte length, and
   // `tsi_str_alloc` would prove that by reading all twenty-seven kilobytes of
   // it again. Only a string that went in carrying non-ASCII can make it false.
-  TsString *out = j->ascii ? tsi_str_known(b, (int64_t)j->len, (int64_t)j->len)
-                           : tsi_str_alloc(b, (int64_t)j->len);
-  if (j->shared) shared_busy = 0;
-  else free(j->buf);
+  TsString *out = j->ascii ? tsi_str_known(b, (int64_t)j->b.len, (int64_t)j->b.len)
+                           : tsi_str_alloc(b, (int64_t)j->b.len);
+  if (j->shared) {
+    // Hand the buffer back to the loop with whatever capacity it reached.
+    shared_buf = j->b;
+    shared_busy = 0;
+  } else {
+    free(j->b.data);
+  }
   free(j);
   return out;
 }

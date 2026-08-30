@@ -1,0 +1,589 @@
+// `util.inspect`, which is what `console.log` prints a composite value with.
+//
+// Node's `console.log` is `util.format` over `util.inspect`, so an array or an
+// object printed here has to come out exactly as node's does, down to where it
+// decides to break a line. That decision is not simple and it is not ours: it
+// is `reduceToSingleString` and `groupArrayElements` in
+// `lib/internal/util/inspect.js`, ported here with their constants intact
+// (`breakLength: 80`, `compact: 3`, `depth: 2`, `maxArrayLength: 100`).
+//
+// What is split between the two halves, and why:
+//
+//   the compiler knows every type ahead of time, so the *walk* is emitted. It
+//     knows that a `{a: {b: {c: number}}}` is three levels deep and writes the
+//     `[Object]` at the depth limit as a constant, where node discovers the
+//     shape at run time and counts as it goes;
+//   the runtime knows the *rendered widths*, which nothing static can, since
+//     whether `{ a: 1, b: 2 }` fits on one line depends on how the numbers
+//     came out. So entries are accumulated here and joined here.
+//
+// The accumulation is a stack of frames. The compiler opens one per composite,
+// pushes each rendered child, and closes it; closing renders the frame and
+// pushes the result as a single entry of its parent.
+#include "buf.h"
+#include "collections.h"
+#include "rt.h"
+#include "text.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+enum { INS_OBJECT = 0, INS_ARRAY = 1, INS_MAP = 2, INS_SET = 3 };
+
+// node's `inspectDefaultOptions`, which is what `console.log` uses.
+#define INS_BREAK_LENGTH 80
+#define INS_COMPACT 3
+#define INS_MAX_ARRAY 100
+
+// Where the rendered pieces live.
+//
+// Every entry used to be its own `malloc`, freed when its frame closed. That
+// is a pair of allocator calls per field and it was most of what formatting
+// cost, so the pieces now go into one arena and an entry is an offset into it.
+// Offsets rather than pointers because the arena moves when it grows.
+//
+// The arena and the entry stack are both reset when a top-level value is
+// taken, so a program that logs in a loop reuses the same memory forever and
+// the steady state allocates nothing at all.
+typedef struct {
+  size_t off, len;
+} Entry;
+
+static TsBuf arena;
+static Entry *ents;
+static size_t ents_n, ents_cap;
+// Rendering reads the arena and writes a result that then goes into it, so it
+// builds here first: appending while reading could move what is being read.
+static TsBuf scratch;
+
+typedef struct {
+  // Where this frame's entries start in the shared stack.
+  size_t first;
+  int kind;
+  size_t base_off, base_len;
+  int64_t more;
+  // The deepest nesting reached inside this frame, which is what node's
+  // `ctx.currentDepth - recurseTimes < ctx.compact` test needs.
+  int depth;
+  // The key this frame is the value of, held while the frame is open so the
+  // entries inside it do not consume it. Without this `{ a: { b: 1 } }` loses
+  // the `a:` to the inner frame's first entry.
+  size_t key_off, key_len;
+  int has_key;
+} Frame;
+
+static Frame stack[32];
+static int top = -1;
+
+static void *xgrow(void *p, size_t n) {
+  void *q = realloc(p, n);
+  if (!q) trap("out of memory formatting a value for console");
+  return q;
+}
+
+static inline void arena_reserve(size_t n) { tsi_buf_reserve(&arena, n); }
+static inline size_t arena_put(const char *p, size_t n) {
+  return tsi_buf_put(&arena, p, n);
+}
+// Scratch is always written from the start, so its length stays zero and
+// `tip` answers the whole of it.
+static inline char *scratch_for(size_t n) { return tsi_buf_tip(&scratch, n); }
+
+static void ents_push(size_t off, size_t len) {
+  if (ents_n == ents_cap) {
+    ents_cap = ents_cap ? ents_cap * 2 : 32;
+    ents = xgrow(ents, ents_cap * sizeof(Entry));
+  }
+  ents[ents_n].off = off;
+  ents[ents_n].len = len;
+  ents_n++;
+}
+
+// ------------------------------------------------------------- the entries
+
+// A pending key, written before the next value as `key: `.
+static size_t pending_off, pending_len;
+static int has_pending;
+
+static void emit_entry(const char *body, size_t n) {
+  if (has_pending) {
+    // The key and the value become one entry, which is what the width
+    // calculation measures and what the join writes.
+    arena_reserve(pending_len + n);
+    size_t off = arena.len;
+    memcpy(arena.data + off, arena.data + pending_off, pending_len);
+    memcpy(arena.data + off + pending_len, body, n);
+    arena.len += pending_len + n;
+    has_pending = 0;
+    ents_push(off, pending_len + n);
+    return;
+  }
+  ents_push(arena_put(body, n), n);
+}
+
+void ts_ins_word(TsString *s) {
+  const char *d = ts_str_flatten(s);
+  emit_entry(d, (size_t)s->len);
+}
+
+void ts_ins_num(double x) {
+  char buf[40];
+  size_t n;
+  if (x == 0 && signbit(x)) {
+    memcpy(buf, "-0", 2);
+    n = 2;
+  } else {
+    n = (size_t)tsi_num_to_buf(x, buf);
+  }
+  emit_entry(buf, n);
+}
+
+void ts_ins_int(int64_t v) {
+  char buf[24];
+  size_t n = (size_t)tsi_int_to_buf(v, buf);
+  emit_entry(buf, n);
+}
+
+void ts_ins_bool(int32_t b) {
+  emit_entry(b ? "true" : "false", b ? 4u : 5u);
+}
+
+// node's `strEscape`: single quotes unless the text has one and no double
+// quote, then double; unless it has both and no backtick, then a backtick.
+// Only then does the escaping change, which is why the quote is chosen first.
+static int pick_quote(const char *d, size_t n) {
+  int has_single = 0, has_double = 0, has_back = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (d[i] == '\'') has_single = 1;
+    else if (d[i] == '"') has_double = 1;
+    else if (d[i] == '`') has_back = 1;
+  }
+  if (!has_single) return '\'';
+  if (!has_double) return '"';
+  if (!has_back) return '`';
+  return '\'';
+}
+
+static const char *const META[32] = {
+    "\\x00", "\\x01", "\\x02", "\\x03", "\\x04", "\\x05", "\\x06", "\\x07",
+    "\\b",   "\\t",   "\\n",   "\\x0B", "\\f",   "\\r",   "\\x0E", "\\x0F",
+    "\\x10", "\\x11", "\\x12", "\\x13", "\\x14", "\\x15", "\\x16", "\\x17",
+    "\\x18", "\\x19", "\\x1A", "\\x1B", "\\x1C", "\\x1D", "\\x1E", "\\x1F",
+};
+
+// Whether a run of bytes needs any escaping at all, which almost every string
+// does not: the common path is then one `memcpy` between two quotes.
+static int needs_escape(const char *d, size_t n, int q) {
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)d[i];
+    if (c < 32 || c == '\\' || (int)c == q || c == 0x7f) return 1;
+  }
+  return 0;
+}
+
+// The quoted form of a string as it appears *inside* a container, written into
+// `out`. A string logged on its own is written raw, which is the one place
+// `console.log("a")` and `console.log(["a"])` disagree.
+static size_t quote_into(char *out, const char *d, size_t n) {
+  int q = pick_quote(d, n);
+  char *o = out;
+  *o++ = (char)q;
+  if (!needs_escape(d, n, q)) {
+    memcpy(o, d, n);
+    o += n;
+  } else {
+    for (size_t i = 0; i < n; i++) {
+      unsigned char c = (unsigned char)d[i];
+      if (c < 32) {
+        size_t k = strlen(META[c]);
+        memcpy(o, META[c], k);
+        o += k;
+      } else if (c == '\\' || (int)c == q) {
+        *o++ = '\\';
+        *o++ = (char)c;
+      } else if (c == 0x7f) {
+        memcpy(o, "\\x7F", 4);
+        o += 4;
+      } else {
+        *o++ = (char)c;
+      }
+    }
+  }
+  *o++ = (char)q;
+  return (size_t)(o - out);
+}
+
+void ts_ins_str(TsString *s) {
+  const char *d = ts_str_flatten(s);
+  size_t n = (size_t)s->len;
+  char *buf = scratch_for(n * 6 + 3);
+  size_t k = quote_into(buf, d, n);
+  emit_entry(buf, k);
+}
+
+// A property name, which is bare when it is an identifier and quoted when it
+// is anything else, including a number.
+void ts_ins_key(TsString *s) {
+  const char *d = ts_str_flatten(s);
+  size_t n = (size_t)s->len;
+  int bare = n > 0;
+  for (size_t i = 0; i < n && bare; i++) {
+    char c = d[i];
+    int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+             || (i > 0 && c >= '0' && c <= '9');
+    if (!ok) bare = 0;
+  }
+  if (bare) {
+    arena_reserve(n + 2);
+    pending_off = arena.len;
+    memcpy(arena.data + arena.len, d, n);
+    memcpy(arena.data + arena.len + n, ": ", 2);
+    arena.len += n + 2;
+    pending_len = n + 2;
+  } else {
+    char *buf = scratch_for(n * 6 + 5);
+    size_t k = quote_into(buf, d, n);
+    memcpy(buf + k, ": ", 2);
+    pending_off = arena_put(buf, k + 2);
+    pending_len = k + 2;
+  }
+  has_pending = 1;
+}
+
+// A `Map` entry is `key => value`, and the key is rendered as a *value* rather
+// than as a property name: node writes `Map(1) { 'a' => 1 }` with the string
+// quoted, where an object's `{ a: 1 }` is bare. So the key goes in as an
+// ordinary entry and this turns the last one into the half before the arrow.
+void ts_ins_arrow(void) {
+  if (ents_n == 0) return;
+  Entry e = ents[--ents_n];
+  arena_reserve(e.len + 4);
+  size_t off = arena.len;
+  memcpy(arena.data + off, arena.data + e.off, e.len);
+  memcpy(arena.data + off + e.len, " => ", 4);
+  arena.len += e.len + 4;
+  pending_off = off;
+  pending_len = e.len + 4;
+  has_pending = 1;
+}
+
+// ------------------------------------------------------------- the frames
+
+void ts_ins_begin(int32_t kind) {
+  if (top + 1 >= (int)(sizeof stack / sizeof stack[0])) {
+    trap("console.log nested deeper than the formatter allows");
+  }
+  top++;
+  Frame *f = &stack[top];
+  f->first = ents_n;
+  f->kind = kind;
+  f->base_off = 0;
+  f->base_len = 0;
+  f->more = 0;
+  f->depth = 0;
+  f->key_off = pending_off;
+  f->key_len = pending_len;
+  f->has_key = has_pending;
+  has_pending = 0;
+}
+
+// `Map(2)` and `Set(3)`, which carry their size before the brace.
+void ts_ins_base(TsString *name, double count) {
+  Frame *f = &stack[top];
+  const char *d = ts_str_flatten(name);
+  size_t n = (size_t)name->len;
+  char num[24];
+  size_t k = (size_t)tsi_int_to_buf((int64_t)count, num);
+  char *buf = scratch_for(n + k + 3);
+  char *o = buf;
+  o = tsi_copy_small(o, d, n);
+  *o++ = '(';
+  o = tsi_copy_small(o, num, k);
+  *o++ = ')';
+  f->base_len = (size_t)(o - buf);
+  f->base_off = arena_put(buf, f->base_len);
+}
+
+void ts_ins_more(int64_t n) { stack[top].more = n; }
+
+static int has_newline(size_t first, size_t n);
+
+// `console.table` inspects each cell with `breakLength: Infinity` and
+// `maxArrayLength: 3`, so a cell never becomes several lines. Both are node's
+// own options for that call rather than a mode invented here.
+static int flat_mode;
+
+void ts_ins_flat(int32_t on) { flat_mode = on; }
+
+// node's `isBelowBreakLength`, including its `breakLength === Infinity` branch:
+// with no limit the only thing that forces a break is an entry that already
+// contains one.
+static int below_break(size_t first, size_t n, size_t start) {
+  if (flat_mode) return !has_newline(first, n);
+  size_t total = n + start;
+  if (total + n > INS_BREAK_LENGTH) return 0;
+  for (size_t i = 0; i < n; i++) {
+    total += ents[first + i].len;
+    if (total > INS_BREAK_LENGTH) return 0;
+  }
+  return 1;
+}
+
+static int has_newline(size_t first, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    if (memchr(arena.data + ents[first + i].off, '\n', ents[first + i].len)) return 1;
+  }
+  return 0;
+}
+
+// node's `groupArrayElements`: an array of more than six short entries is laid
+// out in columns, right-aligned when every entry is a number. The arithmetic is
+// theirs, including the 2.5 character aspect ratio and the bias.
+static int group_array(Frame *f, size_t indent) {
+  size_t first = f->first;
+  size_t n = ents_n - first;
+  size_t output_length = n;
+  if (f->more > 0 && output_length > 0) output_length--;
+  if (output_length == 0) return 0;
+  size_t total = 0, max_len = 0;
+  const size_t sep_space = 2;
+  int all_number = 1;
+  for (size_t i = 0; i < output_length; i++) {
+    size_t len = ents[first + i].len;
+    total += len + sep_space;
+    if (max_len < len) max_len = len;
+    const char *t = arena.data + ents[first + i].off;
+    for (size_t k = 0; k < len && all_number; k++) {
+      char c = t[k];
+      if (!((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.'
+            || c == 'e' || c == 'N' || c == 'a' || c == 'I' || c == 'n'
+            || c == 'f' || c == 'i' || c == 't' || c == 'y')) {
+        all_number = 0;
+      }
+    }
+  }
+  size_t actual_max = max_len + sep_space;
+  if (!(actual_max * 3 + indent < INS_BREAK_LENGTH
+        && ((double)total / (double)actual_max > 5.0 || max_len <= 6))) {
+    return 0;
+  }
+  double approx_height = 2.5;
+  double average_bias = sqrt((double)actual_max - (double)total / (double)n);
+  double biased_max = (double)actual_max - 3.0 - average_bias;
+  if (biased_max < 1.0) biased_max = 1.0;
+  double columns = sqrt(approx_height * biased_max * (double)output_length) / biased_max;
+  double cap_break = (double)((INS_BREAK_LENGTH - indent) / actual_max);
+  if (cap_break < columns) columns = cap_break;
+  if (columns > 15.0) columns = 15.0;
+  if ((double)(INS_COMPACT * 4) < columns) columns = (double)(INS_COMPACT * 4);
+  long cols = lround(columns);
+  if (cols <= 1) return 0;
+
+  // The width of each column is the widest entry that lands in it.
+  size_t *max_line = xgrow(NULL, (size_t)cols * sizeof(size_t));
+  for (long i = 0; i < cols; i++) {
+    size_t line_max = 0;
+    for (size_t j = (size_t)i; j < output_length; j += (size_t)cols) {
+      if (ents[first + j].len > line_max) line_max = ents[first + j].len;
+    }
+    max_line[i] = line_max + sep_space;
+  }
+  // The rows are built in scratch and then appended, because appending while
+  // reading the arena could move what is being read.
+  size_t need = total + n * (size_t)cols + 64;
+  char *buf = scratch_for(need);
+  size_t used = 0;
+  size_t row_first = ents_n;
+  size_t rows = 0;
+  // Row boundaries, recorded as (offset,len) into `buf` before anything is
+  // pushed, so `ents` is only touched once the text is final.
+  size_t *row_off = xgrow(NULL, (output_length / (size_t)cols + 2) * sizeof(size_t));
+  size_t *row_len = xgrow(NULL, (output_length / (size_t)cols + 2) * sizeof(size_t));
+  for (size_t i = 0; i < output_length; i += (size_t)cols) {
+    size_t line_start = used;
+    size_t last = i + (size_t)cols < output_length ? i + (size_t)cols : output_length;
+    for (size_t j = i; j < last; j++) {
+      size_t order = max_line[j - i];
+      size_t len = ents[first + j].len;
+      const char *t = arena.data + ents[first + j].off;
+      if (used + order + len + 8 > need) {
+        need = need * 2 + order + len + 64;
+        buf = scratch_for(need);
+      }
+      if (all_number) {
+        // Numbers are padded on the left so their digits line up.
+        for (size_t k = len + sep_space; k < order; k++) buf[used++] = ' ';
+        memcpy(buf + used, t, len);
+        used += len;
+        if (j + 1 < last) {
+          memcpy(buf + used, ", ", 2);
+          used += 2;
+        }
+      } else {
+        memcpy(buf + used, t, len);
+        used += len;
+        if (j + 1 < last) {
+          memcpy(buf + used, ", ", 2);
+          used += 2;
+          for (size_t k = len + sep_space; k < order; k++) buf[used++] = ' ';
+        }
+      }
+    }
+    row_off[rows] = line_start;
+    row_len[rows] = used - line_start;
+    rows++;
+  }
+  free(max_line);
+  // The trailing "... n more items" keeps its own row.
+  size_t more_off = 0, more_len = 0;
+  if (f->more > 0) {
+    more_off = ents[first + output_length].off;
+    more_len = ents[first + output_length].len;
+  }
+  ents_n = first;
+  for (size_t i = 0; i < rows; i++) {
+    ents_push(arena_put(buf + row_off[i], row_len[i]), row_len[i]);
+  }
+  if (f->more > 0) ents_push(more_off, more_len);
+  free(row_off);
+  free(row_len);
+  (void)row_first;
+  return 1;
+}
+
+// The indentation of the frame below this one, which node keeps in
+// `ctx.indentationLvl`. Each open frame is two spaces.
+static size_t indent_of(int level) { return (size_t)level * 2; }
+
+// node's `reduceToSingleString`, with `compact` a number and colours off.
+// Writes into scratch and answers its length.
+static size_t render(Frame *f, size_t indent, char **out) {
+  const char open = f->kind == INS_ARRAY ? '[' : '{';
+  const char close = f->kind == INS_ARRAY ? ']' : '}';
+  size_t first = f->first;
+  size_t n = ents_n - first;
+
+  if (n == 0) {
+    char *buf = scratch_for(f->base_len + 4);
+    char *o = buf;
+    if (f->base_len) {
+      memcpy(o, arena.data + f->base_off, f->base_len);
+      o += f->base_len;
+      *o++ = ' ';
+    }
+    *o++ = open;
+    *o++ = close;
+    *out = buf;
+    return (size_t)(o - buf);
+  }
+
+  int grouped = 0;
+  if (f->kind == INS_ARRAY && n > 6) {
+    grouped = group_array(f, indent);
+    n = ents_n - first;
+  }
+
+  size_t widest = 0;
+  for (size_t i = 0; i < n; i++) widest += ents[first + i].len;
+
+  // `ctx.currentDepth - recurseTimes < ctx.compact`, the rule that keeps
+  // `{ a: { b: { c: 1 } } }` on one line and breaks a shallower object that is
+  // merely wide.
+  if (f->depth < INS_COMPACT && !grouped) {
+    size_t start = n + indent + 1 + f->base_len + 10;
+    if (below_break(first, n, start) && !has_newline(first, n)) {
+      char *buf = scratch_for(widest + n * 2 + f->base_len + 8);
+      char *o = buf;
+      if (f->base_len) {
+        memcpy(o, arena.data + f->base_off, f->base_len);
+        o += f->base_len;
+        *o++ = ' ';
+      }
+      *o++ = open;
+      *o++ = ' ';
+      for (size_t i = 0; i < n; i++) {
+        if (i) {
+          memcpy(o, ", ", 2);
+          o += 2;
+        }
+        o = tsi_copy_small(o, arena.data + ents[first + i].off, ents[first + i].len);
+      }
+      *o++ = ' ';
+      *o++ = close;
+      *out = buf;
+      return (size_t)(o - buf);
+    }
+  }
+
+  // One entry a line, indented two past the brace.
+  char *buf = scratch_for(widest + n * (indent + 6) + indent + f->base_len + 8);
+  char *o = buf;
+  if (f->base_len) {
+    memcpy(o, arena.data + f->base_off, f->base_len);
+    o += f->base_len;
+    *o++ = ' ';
+  }
+  *o++ = open;
+  for (size_t i = 0; i < n; i++) {
+    if (i) *o++ = ',';
+    *o++ = '\n';
+    memset(o, ' ', indent + 2);
+    o += indent + 2;
+    o = tsi_copy_small(o, arena.data + ents[first + i].off, ents[first + i].len);
+  }
+  *o++ = '\n';
+  memset(o, ' ', indent);
+  o += indent;
+  *o++ = close;
+  *out = buf;
+  return (size_t)(o - buf);
+}
+
+void ts_ins_end(void) {
+  Frame *f = &stack[top];
+  if (f->more > 0) {
+    char b[48];
+    int k = snprintf(b, sizeof b, "... %lld more item%s", (long long)f->more,
+                     f->more == 1 ? "" : "s");
+    ents_push(arena_put(b, (size_t)k), (size_t)k);
+  }
+  char *text = NULL;
+  size_t len = render(f, indent_of(top), &text);
+  // The rendered text is in scratch, so it is copied into the arena before the
+  // frame's own entries are dropped.
+  size_t off = arena_put(text, len);
+  int child_depth = f->depth;
+  ents_n = f->first;
+  pending_off = f->key_off;
+  pending_len = f->key_len;
+  has_pending = f->has_key;
+  top--;
+  if (top >= 0 && stack[top].depth < child_depth + 1) {
+    stack[top].depth = child_depth + 1;
+  }
+  if (top < 0) {
+    // The top-level value: nothing to attach it to, so it is the answer.
+    ents_n = 0;
+    ents_push(off, len);
+    return;
+  }
+  emit_entry(arena.data + off, len);
+}
+
+// The finished value, handed to whatever is printing it. Everything the walk
+// allocated is released here by resetting the arena, so a program that logs in
+// a loop settles at a fixed footprint.
+TsString *ts_ins_take(void) {
+  size_t n = ents_n ? ents[ents_n - 1].len : 0;
+  const char *src = ents_n ? arena.data + ents[ents_n - 1].off : "";
+  char *bytes = tsi_bump_k(n + 1, TS_K_STR_DATA);
+  memcpy(bytes, src, n);
+  bytes[n] = 0;
+  arena.len = 0;
+  ents_n = 0;
+  has_pending = 0;
+  int64_t u16 = tsi_utf8_measure(bytes, n);
+  if (u16 < 0) u16 = (int64_t)n;
+  return tsi_str_known(bytes, (int64_t)n, u16);
+}

@@ -168,11 +168,41 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_str_from_code_point", "ptr", &["ptr"], Flag::NONE),
     rt("ts_str_is_well_formed", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_str_to_well_formed", "ptr", &["ptr"], Flag::NOUNWIND),
+    // `util`'s two string helpers. `styleText` throws on a format name it does
+    // not have, which is the one thing about it that can fail.
+    rt("ts_strip_vt", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_style_text", "ptr", &["ptr", "ptr"], Flag::NONE),
     rt("ts_array_new", "ptr", &["i64", "i64", "ptr"], Flag::NOUNWIND),
     rt("ts_array_ensure", "ptr", &["ptr", "i64"], Flag::NOUNWIND),
     rt("ts_array_push_slot", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_oob", "void", &["i64", "i64"], f3(Flag::NORETURN, Flag::COLD, Flag::NOUNWIND)),
     rt("ts_now_ms", "i64", &[], Flag::NOUNWIND),
+    // `Date`. One helper answers every getter, taking which field it is and
+    // whether the question was asked in UTC, so sixteen members are sixteen
+    // lines in `src/api/date.rs` and one function in the runtime.
+    //
+    // Only `toISOString` can throw, an instant that is not a date being a
+    // `RangeError` rather than a string.
+    rt("ts_date_new", "ptr", &["double"], Flag::NOUNWIND),
+    rt("ts_date_now", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_date_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_date_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_date_time", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_date_field", "double", &["ptr", "i32", "i32"], Flag::NOUNWIND),
+    rt("ts_date_tz_offset", "double", &["ptr"], Flag::NOUNWIND),
+    rt(
+        "ts_date_utc",
+        "double",
+        &["double", "double", "double", "double", "double", "double", "double"],
+        Flag::NOUNWIND,
+    ),
+    rt(
+        "ts_date_local",
+        "double",
+        &["double", "double", "double", "double", "double", "double", "double"],
+        Flag::NOUNWIND,
+    ),
+    rt("ts_date_iso", "ptr", &["ptr"], Flag::NONE),
     rt("ts_current_exc", "ptr", &[], Flag::NOUNWIND),
     // `String(e)`, which for an error is its name and its message. It reads
     // the message through the offset `ts_set_error_layout` installed, so it
@@ -562,6 +592,18 @@ pub static RUNTIME: &[Rt] = &[
     // nounwind either.
     rt("ts_decoder_decode", "ptr", &["ptr", "ptr", "i32"], Flag::NONE),
     rt("ts_encode_utf8", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The URI escapes and the two base64 functions. The `i32` on each pair is
+    // which of the two members it is: `encodeURIComponent` escapes the
+    // reserved characters and `encodeURI` does not, and `decodeURI` refuses to
+    // decode exactly what `encodeURI` refused to escape.
+    //
+    // Only the encoder cannot throw. Every decoder here can: a malformed
+    // escape is a `URIError` and a string that is not base64 is an
+    // `InvalidCharacterError`, and both arrive from outside the program.
+    rt("ts_uri_encode", "ptr", &["ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_uri_decode", "ptr", &["ptr", "i32"], Flag::NONE),
+    rt("ts_base64_encode", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_base64_decode", "ptr", &["ptr"], Flag::NONE),
     // The value a promise settles with is the promise's until it is dropped,
     // so it is given the counting operations for that value up front, where
     // the type is known.
@@ -628,6 +670,75 @@ pub static RUNTIME: &[Rt] = &[
     rt("ts_resolve_ptr", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_reject_error", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_resolve_void", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // `util.inspect`, as a stack of frames the compiler drives. The walk is
+    // emitted from the static type and the widths are measured here, which is
+    // the split `runtime/inspect.c` opens with.
+    rt("ts_ins_begin", "void", &["i32"], Flag::NOUNWIND),
+    rt("ts_ins_base", "void", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_ins_more", "void", &["i64"], Flag::NOUNWIND),
+    rt("ts_ins_key", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_ins_arrow", "void", &[], Flag::NOUNWIND),
+    rt("ts_ins_str", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_ins_word", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_ins_num", "void", &["double"], Flag::NOUNWIND),
+    rt("ts_ins_int", "void", &["i64"], Flag::NOUNWIND),
+    rt("ts_ins_bool", "void", &["i32"], Flag::NOUNWIND),
+    rt("ts_ins_end", "void", &[], Flag::NOUNWIND),
+    rt("ts_ins_take", "ptr", &[], Flag::NOUNWIND),
+    // `console.table` inspects each cell with no line-break budget, which is
+    // node's `breakLength: Infinity` for that call.
+    rt("ts_ins_flat", "void", &["i32"], Flag::NOUNWIND),
+    // The table itself: the compiler names the columns, having the shape of
+    // the rows, and this measures and draws.
+    rt("ts_table_begin", "void", &[], Flag::NOUNWIND),
+    rt("ts_table_col", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_table_row", "void", &[], Flag::NOUNWIND),
+    rt("ts_table_index", "void", &["i64"], Flag::NOUNWIND),
+    rt("ts_table_cell", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_table_end", "ptr", &[], Flag::NOUNWIND),
+    // The rest of `console`. The group indentation is written by `begin`, so
+    // these only move the counter; `count` and the timers keep a label table.
+    // The standard descriptors, as the stream objects node has. `isTTY`,
+    // `columns` and `rows` answer a pointer because node's are absent rather
+    // than false when the descriptor is not a terminal: the property lives on
+    // `tty.WriteStream` and a redirected descriptor is a `Socket`.
+    rt("ts_stdio", "ptr", &["double"], Flag::NOUNWIND),
+    rt("ts_stdio_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_write", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_write_bytes", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_fd", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_is_tty", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_columns", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_rows", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_color_depth", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_has_colors", "i32", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_stdio_end", "void", &["ptr"], Flag::NOUNWIND),
+    // `new Console(out, err)`, and the bracket a method on one runs inside.
+    rt("ts_console_new", "ptr", &["ptr", "ptr", "double"], Flag::NOUNWIND),
+    rt("ts_console_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_console_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_console_bind", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_console_unbind", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_console_group", "void", &[], Flag::NOUNWIND),
+    rt("ts_console_group_end", "void", &[], Flag::NOUNWIND),
+    rt("ts_console_indent_width", "void", &["double"], Flag::NOUNWIND),
+    rt("ts_console_count", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_console_count_reset", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_console_time", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_console_time_end", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_console_time_log", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_console_clear", "void", &[], Flag::NOUNWIND),
+    // The substituted pieces of a format string, which owe no separator.
+    // `util.format`, which is the console walk with the sink swapped for a
+    // buffer rather than a second implementation of the same pieces.
+    rt("ts_fmt_begin", "void", &[], Flag::NOUNWIND),
+    rt("ts_fmt_end", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_log_raw", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_log_raw_num", "void", &["double"], Flag::NOUNWIND),
+    rt("ts_log_raw_int", "void", &["double"], Flag::NOUNWIND),
+    rt("ts_log_raw_i64", "void", &["i64"], Flag::NOUNWIND),
+    rt("ts_log_raw_bool", "void", &["i32"], Flag::NOUNWIND),
     rt("ts_log_begin", "void", &[], Flag::NOUNWIND),
     rt("ts_log_end", "void", &[], Flag::NOUNWIND),
     rt("ts_log_str", "void", &["ptr"], Flag::NOUNWIND),

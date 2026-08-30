@@ -5,6 +5,8 @@
 #include "except.h"
 #include "text.h"
 
+#include <unistd.h>
+
 #include <ctype.h>
 #include <locale.h>
 #include <wchar.h>
@@ -1621,4 +1623,101 @@ TsString *ts_str_new_lit(const char *lit) {
   char *b = bump((size_t)n + 1);
   memcpy(b, lit, (size_t)n + 1);
   return tsi_str_alloc(b, n);
+}
+
+// `util.stripVTControlCharacters`: the escape sequences a terminal reads and a
+// file should not keep. The set is node's own regular expression, which is CSI
+// and OSC sequences and the two-character escapes.
+TsString *ts_strip_vt(TsString *s) {
+  const char *d = ts_str_flatten(s);
+  int64_t n = s->len;
+  char *out = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
+  char *o = out;
+  int64_t i = 0;
+  while (i < n) {
+    if ((unsigned char)d[i] != 0x1b || i + 1 >= n) {
+      *o++ = d[i++];
+      continue;
+    }
+    char k = d[i + 1];
+    if (k == '[') {
+      // CSI: parameters and intermediates, then one final byte.
+      int64_t j = i + 2;
+      while (j < n && (unsigned char)d[j] >= 0x20 && (unsigned char)d[j] <= 0x3f) j++;
+      while (j < n && (unsigned char)d[j] >= 0x20 && (unsigned char)d[j] <= 0x2f) j++;
+      if (j < n) j++;
+      i = j;
+    } else if (k == ']') {
+      // OSC: runs to a BEL or an ST.
+      int64_t j = i + 2;
+      while (j < n && (unsigned char)d[j] != 0x07
+             && !((unsigned char)d[j] == 0x1b && j + 1 < n && d[j + 1] == '\\')) {
+        j++;
+      }
+      if (j < n) j += ((unsigned char)d[j] == 0x07) ? 1 : 2;
+      i = j;
+    } else {
+      i += 2;
+    }
+  }
+  *o = 0;
+  int64_t len = o - out;
+  int64_t u16 = tsi_utf8_measure(out, (size_t)len);
+  if (u16 < 0) u16 = len;
+  return tsi_str_known(out, len, u16);
+}
+
+// `util.styleText(format, text)`. node writes the codes only where the
+// destination is a terminal, so to a pipe this is the text unchanged; that is
+// its `validateOptions` default and not a simplification.
+TsString *ts_style_text(TsString *fmt, TsString *text) {
+  if (!isatty(1)) return text;
+  static const struct {
+    const char *name;
+    const char *on;
+    const char *off;
+  } STYLES[] = {
+      {"reset", "\x1b[0m", "\x1b[0m"},
+      {"bold", "\x1b[1m", "\x1b[22m"},
+      {"dim", "\x1b[2m", "\x1b[22m"},
+      {"italic", "\x1b[3m", "\x1b[23m"},
+      {"underline", "\x1b[4m", "\x1b[24m"},
+      {"inverse", "\x1b[7m", "\x1b[27m"},
+      {"hidden", "\x1b[8m", "\x1b[28m"},
+      {"strikethrough", "\x1b[9m", "\x1b[29m"},
+      {"black", "\x1b[30m", "\x1b[39m"},
+      {"red", "\x1b[31m", "\x1b[39m"},
+      {"green", "\x1b[32m", "\x1b[39m"},
+      {"yellow", "\x1b[33m", "\x1b[39m"},
+      {"blue", "\x1b[34m", "\x1b[39m"},
+      {"magenta", "\x1b[35m", "\x1b[39m"},
+      {"cyan", "\x1b[36m", "\x1b[39m"},
+      {"white", "\x1b[37m", "\x1b[39m"},
+      {"gray", "\x1b[90m", "\x1b[39m"},
+      {"grey", "\x1b[90m", "\x1b[39m"},
+      {"bgBlack", "\x1b[40m", "\x1b[49m"},
+      {"bgRed", "\x1b[41m", "\x1b[49m"},
+      {"bgGreen", "\x1b[42m", "\x1b[49m"},
+      {"bgYellow", "\x1b[43m", "\x1b[49m"},
+      {"bgBlue", "\x1b[44m", "\x1b[49m"},
+      {"bgMagenta", "\x1b[45m", "\x1b[49m"},
+      {"bgCyan", "\x1b[46m", "\x1b[49m"},
+      {"bgWhite", "\x1b[47m", "\x1b[49m"},
+  };
+  const char *name = tsi_cstr(fmt);
+  for (size_t i = 0; i < sizeof STYLES / sizeof STYLES[0]; i++) {
+    if (strcmp(name, STYLES[i].name) != 0) continue;
+    size_t on = strlen(STYLES[i].on), off = strlen(STYLES[i].off);
+    int64_t n = (int64_t)on + text->len + (int64_t)off;
+    char *out = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
+    char *o = out;
+    memcpy(o, STYLES[i].on, on);
+    o += on;
+    memcpy(o, ts_str_flatten(text), (size_t)text->len);
+    o += text->len;
+    memcpy(o, STYLES[i].off, off);
+    o[off] = 0;
+    return tsi_str_known(out, n, text->u16len + (int64_t)on + (int64_t)off);
+  }
+  tsi_throw_message("The value of \"format\" is invalid for argument 'format'");
 }

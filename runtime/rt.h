@@ -62,6 +62,9 @@ enum {
   TS_OBJ_URL = 0x59,
   TS_OBJ_PARAMS = 0x5A,
   TS_OBJ_PLAIN = 0x4F,
+  TS_OBJ_DATE = 0x4A,
+  TS_OBJ_STDIO = 0x4C,
+  TS_OBJ_CONSOLE = 0x51,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

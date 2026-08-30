@@ -66,6 +66,29 @@ pub enum Ty {
     /// at `await` as well as at `yield`, so a step is a promise rather than a
     /// value and the scheduler drives the gaps between yields.
     AsyncGen(Box<Ty>),
+    /// A console: the pair of streams it writes to, and the group depth it
+    /// keeps. The global `console` is one of these over descriptors 1 and 2,
+    /// and `new Console(out, err)` is another; both run the same code, which
+    /// is what node does rather than keeping a second implementation for the
+    /// global one.
+    Console,
+    /// A standard descriptor, as the stream object node exposes.
+    ///
+    /// One type for all three rather than node's three classes, which differ
+    /// by what the descriptor happens to be connected to: `tty.WriteStream`
+    /// for a terminal, `Socket` for a pipe, `SyncWriteStream` for a file. A
+    /// program cannot know which it has before it runs, so the split buys
+    /// nothing here and the properties that only one of them carries answer
+    /// `undefined` instead, which is what reading them through a pipe does in
+    /// node too.
+    Stdio,
+    /// An instant, as the epoch millisecond the specification calls
+    /// `[[DateValue]]`. Counted and heap-allocated rather than an unboxed
+    /// double, because JavaScript compares two dates by identity:
+    /// `new Date(0) === new Date(0)` is false, and a double cannot be two
+    /// things. The calendar over it is arithmetic in `runtime/date.c` and the
+    /// zone is the operating system's, which is the table node reads too.
+    Date,
     /// What `stat` answers: a `struct stat`'s fields as the numbers node
     /// exposes, and the mode tests over them. Counted, and built by the
     /// completion on the loop thread like any other value a pool thread's work
@@ -314,6 +337,9 @@ impl Ty {
                 | Ty::Controller
                 | Ty::Signal
                 | Ty::Stats
+                | Ty::Date
+                | Ty::Stdio
+                | Ty::Console
                 | Ty::FileHandle
                 | Ty::Socket
                 | Ty::Listener
@@ -494,6 +520,9 @@ impl std::fmt::Display for Ty {
             Ty::Controller => f.write_str("AbortController"),
             Ty::Signal => f.write_str("AbortSignal"),
             Ty::Stats => f.write_str("Stats"),
+            Ty::Date => f.write_str("Date"),
+            Ty::Stdio => f.write_str("WriteStream"),
+            Ty::Console => f.write_str("Console"),
             Ty::FileHandle => f.write_str("FileHandle"),
             Ty::Socket => f.write_str("Socket"),
             Ty::Listener => f.write_str("Listener"),

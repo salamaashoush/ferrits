@@ -50,6 +50,9 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::Controller
             | Ty::Signal
             | Ty::Stats
+            | Ty::Date
+            | Ty::Stdio
+            | Ty::Console
             | Ty::FileHandle
             | Ty::Socket
             | Ty::Listener
@@ -106,6 +109,11 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         Ty::AsyncGen(_) => Some(("ts_agen_dup", "ts_agen_drop")),
         Ty::Controller | Ty::Signal => Some(("ts_signal_dup", "ts_signal_drop")),
         Ty::Stats => Some(("ts_stats_dup", "ts_stats_drop")),
+        Ty::Date => Some(("ts_date_dup", "ts_date_drop")),
+        // The three descriptors outlive every value that names them, so the
+        // pair is a no-op and the count never moves.
+        Ty::Stdio => Some(("ts_stdio_dup", "ts_stdio_drop")),
+        Ty::Console => Some(("ts_console_dup", "ts_console_drop")),
         // The drop closes the descriptor if `close` did not, which is what
         // makes a handle owned rather than a number that happens to be open.
         Ty::FileHandle => Some(("ts_fh_dup", "ts_fh_drop")),

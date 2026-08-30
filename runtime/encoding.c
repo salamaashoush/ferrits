@@ -598,3 +598,333 @@ TsString *ts_decoder_decode(TsCoder *c, TsArray *bytes, int32_t stream) {
   free(joined);
   return out;
 }
+
+// The six free functions that get between text and a wire format: the four
+// URI escapes ECMAScript has had since its third edition, and the two base64
+// ones it inherited from the web.
+//
+// They are here rather than in `text.c` because they are encodings and not
+// string operations: both halves of each pair have to agree about a table, and
+// putting the two encoders next to the two decoders is what stops them
+// drifting. `url.c` is a different question, being a parser rather than an
+// escape.
+//
+// All four count and then build, so every one of them allocates its answer at
+// exactly its size and none of them needs a scratch buffer. That matters more
+// here than it reads: a buffer taken from the bump allocator and then dropped
+// is never freed, because nothing counts it, so a megabyte through `atob`
+// would have cost a megabyte of arena nothing could reuse.
+
+// What the URI encoders leave alone, as one table read two ways.
+//
+// `encodeURIComponent` keeps the unescaped set and nothing else; `encodeURI`
+// also keeps the reserved characters, because escaping a `/` would change
+// which path a URI names rather than spell the same one differently. Read the
+// other way the second half is exactly what `decodeURI` refuses to decode, so
+// the two cannot disagree about which characters are structural, and that
+// agreement is the whole reason the pair round-trips.
+enum { URI_UNESCAPED = 1, URI_RESERVED = 2 };
+
+static int uri_class(unsigned char c) {
+  if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+    return URI_UNESCAPED;
+  switch (c) {
+    case '-': case '_': case '.': case '!': case '~': case '*': case '\'':
+    case '(': case ')':
+      return URI_UNESCAPED;
+    case ';': case '/': case '?': case ':': case '@': case '&': case '=':
+    case '+': case '$': case ',': case '#':
+      return URI_RESERVED;
+    default:
+      return 0;
+  }
+}
+
+// Whether an encoder with this flag writes the byte as it stands.
+static int uri_keeps(unsigned char c, int32_t component) {
+  int cls = uri_class(c);
+  return cls == URI_UNESCAPED || (!component && cls == URI_RESERVED);
+}
+
+static int uri_hex(unsigned char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  return -1;
+}
+
+// A lone surrogate is what the specification throws on here, and a string in
+// this runtime cannot hold one: UTF-8 has no spelling for half a pair, which
+// `examples/divergent/surrogates.ts` records. So the encoder has nothing to
+// check and the decoder has everything to, `%ED%A0%80` being a surrogate
+// written as bytes, which arrives from outside where a literal cannot.
+TsString *ts_uri_encode(TsString *s, int32_t component) {
+  const char *d = ts_str_flatten(s);
+  int64_t n = s->len;
+  int64_t len = 0;
+  for (int64_t i = 0; i < n; i++) {
+    len += uri_keeps((unsigned char)d[i], component) ? 1 : 3;
+    if (len < 0) trap("encoded URI is too long");
+  }
+  static const char HEX[] = "0123456789ABCDEF";
+  char *out = tsi_bump_k((size_t)len + 1, TS_K_STR_DATA);
+  char *o = out;
+  for (int64_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)d[i];
+    if (uri_keeps(c, component)) {
+      *o++ = (char)c;
+      continue;
+    }
+    *o++ = '%';
+    *o++ = HEX[c >> 4];
+    *o++ = HEX[c & 15];
+  }
+  *o = 0;
+  // Every byte written above is ASCII, escaped or not, so the two lengths are
+  // the same one.
+  return tsi_str_known(out, len, len);
+}
+
+// One escape, validated. Answers how many characters of the input it spans and
+// writes the bytes it stands for to `out` when there is one, so the counting
+// pass and the building pass cannot disagree about either.
+//
+// `keep` comes back true where `decodeURI` has to leave the escape alone; the
+// caller copies the source characters then, because node answers `%2f` for
+// `%2f` rather than normalising the case it never decoded.
+static int64_t uri_escape(const char *d, int64_t n, int64_t i, int32_t component,
+                          unsigned char *out, int *keep) {
+  *keep = 0;
+  if (i + 2 >= n) tsi_throw_message("URI malformed");
+  int hi = uri_hex((unsigned char)d[i + 1]);
+  int lo = uri_hex((unsigned char)d[i + 2]);
+  if (hi < 0 || lo < 0) tsi_throw_message("URI malformed");
+  unsigned char b = (unsigned char)(hi << 4 | lo);
+  if (b < 0x80) {
+    *keep = !component && uri_class(b) == URI_RESERVED;
+    if (out && !*keep) out[0] = b;
+    return 3;
+  }
+  // A byte with the high bit set opens a UTF-8 sequence, and every byte of it
+  // has to be written as an escape too: a raw continuation byte cannot finish
+  // one, which is what makes `%C3` followed by a literal character an error
+  // rather than a decode.
+  int need = 0;
+  for (unsigned char m = 0x80; b & m; m >>= 1) need++;
+  if (need < 2 || need > 4) tsi_throw_message("URI malformed");
+  unsigned char seq[4];
+  seq[0] = b;
+  for (int k = 1; k < need; k++) {
+    int64_t at = i + 3 * k;
+    if (at + 2 >= n || d[at] != '%') tsi_throw_message("URI malformed");
+    int h2 = uri_hex((unsigned char)d[at + 1]);
+    int l2 = uri_hex((unsigned char)d[at + 2]);
+    if (h2 < 0 || l2 < 0) tsi_throw_message("URI malformed");
+    seq[k] = (unsigned char)(h2 << 4 | l2);
+  }
+  // The strict validation, which is the one the decoder above this uses: an
+  // overlong form, a surrogate and anything above U+10FFFF are all refused
+  // rather than replaced, because `decodeURIComponent` throws where a
+  // `TextDecoder` substitutes.
+  int ok = 0, units = 0;
+  size_t used = tsi_utf8_step(seq, (size_t)need, &ok, &units, NULL);
+  if (!ok || used != (size_t)need) tsi_throw_message("URI malformed");
+  if (out) memcpy(out, seq, (size_t)need);
+  return 3 * need;
+}
+
+TsString *ts_uri_decode(TsString *s, int32_t component) {
+  const char *d = ts_str_flatten(s);
+  int64_t n = s->len;
+  // Both passes reject the same inputs, so everything below throws on the
+  // first of the two and the second only writes.
+  int64_t len = 0;
+  for (int64_t i = 0; i < n;) {
+    if (d[i] != '%') {
+      i++;
+      len++;
+      continue;
+    }
+    int keep = 0;
+    int64_t span = uri_escape(d, n, i, component, NULL, &keep);
+    i += span;
+    len += keep ? span : span / 3;
+  }
+  char *out = tsi_bump_k((size_t)len + 1, TS_K_STR_DATA);
+  char *o = out;
+  for (int64_t i = 0; i < n;) {
+    if (d[i] != '%') {
+      *o++ = d[i++];
+      continue;
+    }
+    int keep = 0;
+    unsigned char bytes[4];
+    int64_t span = uri_escape(d, n, i, component, bytes, &keep);
+    if (keep) {
+      memcpy(o, d + i, (size_t)span);
+      o += span;
+    } else {
+      memcpy(o, bytes, (size_t)span / 3);
+      o += span / 3;
+    }
+    i += span;
+  }
+  *o = 0;
+  int64_t u16 = tsi_utf8_measure(out, (size_t)len);
+  // The escaped bytes were validated above and the rest came out of a string
+  // that was already valid, so there is no third case.
+  if (u16 < 0) trap("decoded URI is not valid UTF-8");
+  return tsi_str_known(out, len, u16);
+}
+
+// `btoa` and `atob`, whose strings are octets wearing a string's clothes: each
+// code unit of `btoa`'s input is one octet, so anything above U+00FF is not a
+// byte and is refused. The messages are node's, which are the two Web IDL
+// gives `InvalidCharacterError`.
+static const char B64[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+// The octet a code point stands for, and how many bytes of UTF-8 it took.
+// U+0080 to U+00FF are two bytes and one octet; only 0xC2 and 0xC3 lead a
+// sequence that stays under U+0100, so anything else is a code point that is
+// not a byte.
+static int64_t b64_octet(const char *d, int64_t n, int64_t i, unsigned *out) {
+  unsigned char c = (unsigned char)d[i];
+  if (c < 0x80) {
+    if (out) *out = c;
+    return 1;
+  }
+  if ((c != 0xC2 && c != 0xC3) || i + 1 >= n) {
+    tsi_throw_message("Invalid character");
+  }
+  if (out) *out = (unsigned)((c & 0x1F) << 6 | ((unsigned char)d[i + 1] & 0x3F));
+  return 2;
+}
+
+TsString *ts_base64_encode(TsString *s) {
+  const char *d = ts_str_flatten(s);
+  int64_t n = s->len;
+  // Counting the octets is also where an input that is not octets is refused,
+  // so the loop that encodes them has nothing left to check.
+  int64_t m = 0;
+  for (int64_t i = 0; i < n; m++) i += b64_octet(d, n, i, NULL);
+  if (m > (INT64_MAX - 4) / 4 * 3) trap("encoded string is too long");
+  int64_t len = (m + 2) / 3 * 4;
+  char *out = tsi_bump_k((size_t)len + 1, TS_K_STR_DATA);
+  char *o = out;
+  int64_t i = 0;
+  while (i < n) {
+    uint32_t v = 0;
+    int have = 0;
+    for (; have < 3 && i < n; have++) {
+      unsigned oct = 0;
+      i += b64_octet(d, n, i, &oct);
+      v |= (uint32_t)oct << (16 - 8 * have);
+    }
+    *o++ = B64[v >> 18 & 63];
+    *o++ = B64[v >> 12 & 63];
+    *o++ = have > 1 ? B64[v >> 6 & 63] : '=';
+    *o++ = have > 2 ? B64[v & 63] : '=';
+  }
+  *o = 0;
+  return tsi_str_known(out, len, len);
+}
+
+static int b64_val(unsigned char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+// ASCII whitespace as the Infra standard defines it, which is not the set
+// `String.prototype.trim` uses: a vertical tab is whitespace to `trim` and an
+// invalid character here.
+static int b64_space(unsigned char c) {
+  return c == 0x09 || c == 0x0A || c == 0x0C || c == 0x0D || c == 0x20;
+}
+
+// The forgiving-base64 decode. Whitespace is ignored rather than removed, so
+// every pass below skips it and nothing is copied to make that true.
+TsString *ts_base64_decode(TsString *s) {
+  const char *d = ts_str_flatten(s);
+  int64_t n = s->len;
+  int64_t m = 0;
+  for (int64_t i = 0; i < n; i++) {
+    if (!b64_space((unsigned char)d[i])) m++;
+  }
+  int64_t pad = 0;
+  for (int64_t i = n - 1; i >= 0; i--) {
+    unsigned char c = (unsigned char)d[i];
+    if (b64_space(c)) continue;
+    if (c != '=') break;
+    pad++;
+  }
+  int64_t body = m - pad;
+  // The order of the four checks below is the whole of the difference between
+  // node's two messages, and it is not the order the standard's prose
+  // suggests. It was settled by enumerating every short string over
+  // {alphabet, `=`, invalid, space} against the engine, and
+  // `examples/conformance/base64_uri.ts` is what holds it there.
+  //
+  // A character outside the alphabet is reported before a length that cannot
+  // work, so `atob("Uno!F")` and `atob("abcde")` are five characters with
+  // different answers. `=` is outside the alphabet, which is what makes one in
+  // the middle an invalid character rather than misplaced padding.
+  int64_t seen = 0;
+  for (int64_t i = 0; i < n && seen < body; i++) {
+    unsigned char c = (unsigned char)d[i];
+    if (b64_space(c)) continue;
+    if (b64_val(c) < 0) tsi_throw_message("Invalid character");
+    seen++;
+  }
+  if (pad > 2) tsi_throw_message("Invalid character");
+  // A quad short of one character cannot have been produced by an encoder, and
+  // that is the failure node names separately. It outranks the padding check
+  // below: `a=` is "not correctly encoded" and `ab=` is "Invalid character".
+  if (body % 4 == 1) {
+    tsi_throw_message("The string to be decoded is not correctly encoded.");
+  }
+  // Padding may be absent; where it is present it has to finish the quad it
+  // starts, so `abcd=` is wrong and `aGVsbG9` is not.
+  if (pad && (body + pad) % 4 != 0) tsi_throw_message("Invalid character");
+  int64_t nbytes = body / 4 * 3 + (body % 4 ? body % 4 - 1 : 0);
+  // Every octet is one code point, and one above U+007F is two bytes of UTF-8,
+  // so the answer is counted rather than bounded.
+  int64_t len = 0;
+  seen = 0;
+  uint32_t acc = 0;
+  int held = 0;
+  for (int64_t i = 0; i < n && seen < body; i++) {
+    unsigned char c = (unsigned char)d[i];
+    if (b64_space(c)) continue;
+    acc = acc << 6 | (uint32_t)b64_val(c);
+    seen++;
+    held += 6;
+    if (held >= 8) {
+      held -= 8;
+      len += (acc >> held & 0xFF) < 0x80 ? 1 : 2;
+    }
+  }
+  char *out = tsi_bump_k((size_t)len + 1, TS_K_STR_DATA);
+  char *o = out;
+  seen = 0;
+  acc = 0;
+  held = 0;
+  for (int64_t i = 0; i < n && seen < body; i++) {
+    unsigned char c = (unsigned char)d[i];
+    if (b64_space(c)) continue;
+    acc = acc << 6 | (uint32_t)b64_val(c);
+    seen++;
+    held += 6;
+    if (held >= 8) {
+      held -= 8;
+      o += tsi_utf8_encode(acc >> held & 0xFF, o);
+    }
+  }
+  *o = 0;
+  // One UTF-16 code unit per octet, whatever it took to spell.
+  return tsi_str_known(out, len, nbytes);
+}

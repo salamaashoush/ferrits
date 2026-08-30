@@ -1,0 +1,55 @@
+// What the console needs from the standard descriptors.
+//
+// Named `fds` and not `stdio`, which is what it was: a header called `stdio.h`
+// beside the runtime is found by `#include <stdio.h>` in every unit compiled
+// with `-Iruntime`, so it shadowed the C standard one. That is a landmine
+// wherever the include order happens to differ, and it is what broke the
+// cross-platform check of `poll.c`.
+//
+// `console.log` writes through the same stream object `process.stdout.write`
+// does, and through the same buffer, which is what keeps the two in the order
+// the program wrote them. Two buffers would have shown them apart.
+#ifndef TS_FDS_H
+#define TS_FDS_H
+
+#include "rt.h"
+
+#include "buf.h"
+
+// Open here rather than behind a pointer because `console.log` appends to it
+// several times a line, and a call across a translation unit for four bytes
+// costs more than the bytes.
+typedef struct TsStdio {
+  int32_t rc;
+  int32_t kind;
+  int32_t fd;
+  // -1 until asked, then 0 or 1. `isatty` is a syscall and a program that
+  // colours its output asks once per line.
+  int32_t tty;
+  TsBuf buf;
+} TsStdio;
+
+#define TS_FDS_HIGH 8192
+
+// The stream for a standard descriptor. Only 0, 1 and 2 have one.
+TsStdio *ts_stdio(double fd);
+
+// Everything buffered is written out. Called at the end of every console line
+// and after every explicit write, which is what node does on POSIX.
+void tsi_stdio_flush(TsStdio *s);
+// Whatever a console line has built, written out. A stream write calls this
+// first so the two cannot get out of order.
+void tsi_log_flush(void);
+// A write too large to be worth buffering goes straight to the descriptor.
+void tsi_stdio_big(TsStdio *s, const char *p, size_t n);
+
+static inline void tsi_stdio_put(TsStdio *s, const char *p, size_t n) {
+  if (n >= TS_FDS_HIGH) {
+    tsi_stdio_big(s, p, n);
+    return;
+  }
+  if (s->buf.len + n > TS_FDS_HIGH) tsi_stdio_flush(s);
+  tsi_buf_put(&s->buf, p, n);
+}
+
+#endif

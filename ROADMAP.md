@@ -115,6 +115,70 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       758 thousand requests a second reading a 64-byte body against bun's 77
       and node's 61, which took holding a batch's answers until the loop would
       otherwise sleep and parsing the rest of a batch where it lies
+- [x] AH. The six free functions that get between text and a wire format:
+      `encodeURI`, `decodeURI`, `encodeURIComponent`, `decodeURIComponent`,
+      `btoa` and `atob`. Each pair shares one table of reserved characters read
+      from both ends, so what `encodeURI` declines to escape is what `decodeURI`
+      declines to decode and the round trip cannot drift. The decoders are
+      strict where a `TextDecoder` is forgiving: an overlong form, a surrogate
+      written as bytes and anything above U+10FFFF are refused rather than
+      replaced. `atob` has two messages rather than one, and which failure gets
+      which is not what the standard's prose suggests, so the order of the
+      checks was settled by enumerating every short string over
+      {alphabet, `=`, invalid, space} against node. All four count and then
+      build, so none of them takes a scratch buffer the arena could not reclaim.
+      A free function whose lowering is a runtime call now comes off the table
+      like a module member, so the four left in the builder are the four whose
+      lowering is control flow
+
+- [x] AI. `Date`, as an instant and the civil calendar over it. A counted object
+      holding one double, because JavaScript compares two dates by identity;
+      the calendar is Howard Hinnant's arithmetic here rather than another
+      `localtime_r`, and only the zone comes from the operating system, which
+      is the table node reads too. The offset is cached per date and again in
+      19-day segments, which is V8's own constant and V8's own assumption with
+      it, so a column of timestamps costs one zone lookup rather than one per
+      getter: 65 ms against node's 90 and bun's 96 over six getters on three
+      million dates, byte-identical including the extended-year ISO form.
+      `parse` is declared and not built, matching node there meaning V8's own
+      grammar
+- [x] AJ. `console.log` of a composite value, which is node's `util.inspect`
+      and not a formatting of our own: `reduceToSingleString` and
+      `groupArrayElements` ported with their constants, so an array of seven
+      numbers is columns and a wide object is one field a line, exactly where
+      node puts the breaks. The walk is emitted from the static type, so the
+      `[Object]` at the depth limit and the field names are constants; the
+      widths, which nothing static can know, are measured at run time. Arrays,
+      objects, tuples, maps, sets and nullable fields all print, and none of
+      them did before
+- [x] AK. The rest of `console` and the part of `node:util` it is written in
+      terms of. node defines its console as `util.format` over `util.inspect`
+      and so does this, one walk reached two ways: `format` is the console
+      emitter with the sink swapped for a buffer. The `%s %d %i %f %j %o %O %c`
+      substitutions are planned at compile time, the format string being a
+      literal, so nothing at run time reads it. `util.types` is 42 predicates
+      that all fold to constants, the checker having already answered what a
+      value is. Printing went from 45 ms to 25 ms for four hundred thousand
+      lines against node's 387 and bun's 107, by dropping `FILE *` locking for
+      one buffer and a write; the syscall count is unchanged, per-line flushing
+      being what node does on POSIX
+- [x] AL. `console.table`, which is node's `cli_table.js`: the box characters,
+      the layout, and the detail that makes a table line up at all, which is
+      that a column is as wide as its widest cell in *display* columns. A CJK
+      ideograph counts two and a combining mark none, over node's own ranges.
+      The columns come from the type of the rows rather than from walking them,
+      so the header is a list of constants; what is left for run time is the
+      widths. `node:console` resolves as a module and reaches the same members
+      the global does, being the same object in node
+- [x] AM. The standard descriptors as the stream objects node exposes, and the
+      `Console` class over a pair of them. `process.stdout` answers `.write`,
+      `.fd`, `.isTTY`, `.columns` and `.getColorDepth`, with the terminal-only
+      ones absent rather than false when the descriptor is a pipe, which is
+      what node's are: it puts them on `tty.WriteStream` and a redirected
+      descriptor is a `Socket`. `console.log` writes to the same descriptor
+      through the same path, so the two interleave as the program wrote them.
+      A `Console` is two streams and its own group depth, and its methods are
+      the global's run against it rather than a second implementation
 
 ## Not implemented
 

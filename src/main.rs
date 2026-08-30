@@ -50,6 +50,27 @@ const C_WARNINGS: &[&str] = &[
     "-Werror",
 ];
 
+/// What `-std=c23` takes away and the runtime needs back.
+///
+/// Pinning the standard sets `__STRICT_ANSI__`, and libc then hides
+/// `clock_gettime` behind a feature macro, so the runtime did not compile on
+/// Linux at all. `_POSIX_C_SOURCE` asks for POSIX 2008, which is most of what
+/// it uses, and the Darwin escape keeps kqueue visible once that narrows the
+/// namespace; it is an unknown macro on Linux. POSIX alone is still not
+/// enough, because glibc guards `realpath` behind `__USE_XOPEN_EXTENDED`,
+/// which POSIX 2008 does not set, so `_DEFAULT_SOURCE` is the Linux
+/// counterpart of the Darwin escape.
+///
+/// One list rather than three: these used to be literals in the build path,
+/// matched again by string where the C++ path drops them, and absent from
+/// `abi-check` entirely. That last omission is why `abi-check` could not
+/// compile `poll.c` on glibc while every other gate was green.
+const C_FEATURE_MACROS: &[&str] = &[
+    "-D_POSIX_C_SOURCE=200809L",
+    "-D_DARWIN_C_SOURCE",
+    "-D_DEFAULT_SOURCE",
+];
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -248,20 +269,8 @@ fn main() {
         // whatever the toolchain happened to default to, so a compiler upgrade
         // could change the language under it.
         "-std=c23".into(),
-        // Pinning the standard also sets `__STRICT_ANSI__`, and libc then
-        // hides `clock_gettime` behind a feature macro, so the runtime did not
-        // compile on Linux at all. This asks for POSIX 2008, which is most of
-        // what it uses, and the Darwin escape keeps kqueue visible once that
-        // narrows the namespace. The second is an unknown macro on Linux.
-        "-D_POSIX_C_SOURCE=200809L".into(),
-        "-D_DARWIN_C_SOURCE".into(),
-        // Asking for POSIX alone is not enough: glibc guards `realpath` behind
-        // `__USE_XOPEN_EXTENDED`, which POSIX 2008 does not set, so a Linux
-        // build failed to compile `fs.c` while macOS was happy. This is the
-        // Linux counterpart of the Darwin escape and it turns the ordinary
-        // declarations back on without giving up the standard.
-        "-D_DEFAULT_SOURCE".into(),
     ];
+    cflags.extend(C_FEATURE_MACROS.iter().map(|s| (*s).to_string()));
     cflags.extend(C_WARNINGS.iter().map(|s| (*s).to_string()));
     // C has no exceptions, so clang marks every function in the runtime
     // `nounwind`. Under LTO that is fatal rather than untidy: `ts_throw`
@@ -411,9 +420,19 @@ fn abi_check() {
     let c_units = locate_runtime();
     let c_end = c_units.len();
     for (i, unit) in c_units.into_iter().chain(cxx).enumerate() {
-        let std_flag = if i < c_end { "-std=c23" } else { "-std=c++20" };
+        // The same standard and the same feature macros the build uses, and
+        // for the C half the macros are not optional: without them glibc hides
+        // `clock_gettime` and this cannot compile `poll.c` at all, so the
+        // check that holds the ABI together never ran on Linux.
+        let mut flags: Vec<&str> = vec!["-S", "-emit-llvm", "-O0", "-o", "-"];
+        if i < c_end {
+            flags.push("-std=c23");
+            flags.extend(C_FEATURE_MACROS);
+        } else {
+            flags.push("-std=c++20");
+        }
         let out = Command::new(clang())
-            .args([std_flag, "-S", "-emit-llvm", "-O0", "-o", "-"])
+            .args(&flags)
             .args(vendor_include())
             .arg(&unit)
             .output();
@@ -479,15 +498,126 @@ fn clang_path() -> PathBuf {
 /// header. Miss one of those and a build links a stale runtime against fresh
 /// IR, which is a wrong answer rather than a slow build.
 fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
-    use std::hash::{Hash, Hasher};
-
     let sources = locate_runtime();
     let vendored = locate_vendor();
     let vendored_cxx = locate_vendor_cxx();
-    let dir = sources
-        .first()
-        .and_then(|p| p.parent())
-        .map_or_else(|| PathBuf::from("runtime"), Path::to_path_buf);
+
+    // The vendored ones are compiled from the same flags with this project's
+    // warnings taken back out, which is the only difference between them.
+    let vendor_flags: Vec<String> =
+        cflags.iter().filter(|f| !C_WARNINGS.contains(&f.as_str())).cloned().collect();
+    // The C++ ones take the same set again with the standard swapped and the
+    // feature macros dropped. Those narrow what libc's headers declare, which
+    // is what the C half wants and what libc++'s own headers are not written
+    // against; `ada` asks nothing of POSIX either way.
+    let cxx_flags: Vec<String> = vendor_flags
+        .iter()
+        .filter(|f| f.as_str() != "-std=c23" && !C_FEATURE_MACROS.contains(&f.as_str()))
+        .cloned()
+        .chain(["-std=c++20".to_string()])
+        .collect();
+
+    // Every unit, with the flags it takes and the name its object gets.
+    let mut units: Vec<Unit> = Vec::new();
+    for (i, p) in sources.iter().enumerate() {
+        units.push(Unit::new(p, RUNTIME_UNITS[i], cflags));
+    }
+    for (i, p) in vendored.iter().enumerate() {
+        units.push(Unit::new(p, VENDOR_UNITS[i], &vendor_flags));
+    }
+    for (i, p) in vendored_cxx.iter().enumerate() {
+        units.push(Unit::new(p, VENDOR_CXX_UNITS[i], &cxx_flags));
+    }
+
+    // Two caches, split by whether anyone here edits the source.
+    //
+    // `ada.cpp` is 4.7 seconds of a 5.3 second build and it has not changed
+    // since it was vendored. One cache over everything meant that editing any
+    // runtime file changed the key for all of it, so every edit paid for ada
+    // again: that was the whole of the iteration loop for anyone working on
+    // the C. Nothing under `runtime/vendor` includes a project header, which
+    // is what makes the split sound rather than merely convenient.
+    let (vendor_units, own_units): (Vec<&Unit>, Vec<&Unit>) =
+        units.iter().partition(|u| u.vendored);
+    let vendor_dir = object_cache(&vendor_units, "v");
+    let own_dir = object_cache(&own_units, "p");
+
+    // One archive rather than a list of objects, because the linker pulls a
+    // member out of an archive only when something still needs it. A hello
+    // world then contains the allocator, the strings and the console and none
+    // of the URL parser, the JSON writer or the collections: 4312 bytes of
+    // code became 2436, and the binary 53624 bytes became 51432.
+    let stem = format!(
+        "a-{}-{}",
+        vendor_dir.file_name().unwrap_or_default().to_string_lossy(),
+        own_dir.file_name().unwrap_or_default().to_string_lossy()
+    );
+    let cache = std::env::temp_dir().join("tsllvm-rt").join(stem);
+    let archive = cache.join(RUNTIME_ARCHIVE);
+    if archive.is_file() {
+        return vec![archive];
+    }
+    let staging = cache.with_extension(format!("{}", std::process::id()));
+    if let Err(e) = std::fs::create_dir_all(&staging) {
+        fail(&format!("creating {}: {e}", staging.display()));
+    }
+    let objects: Vec<PathBuf> = units
+        .iter()
+        .map(|u| if u.vendored { vendor_dir.join(&u.obj) } else { own_dir.join(&u.obj) })
+        .collect();
+    let staged_archive = staging.join(RUNTIME_ARCHIVE);
+    let status = Command::new("ar").arg("rcs").arg(&staged_archive).args(&objects).status();
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(_) => fail("ar failed to archive the runtime"),
+        Err(e) => fail(&format!("could not run ar: {e}")),
+    }
+    let _ = std::fs::create_dir_all(cache.parent().unwrap_or(&cache));
+    // Another build may have won the race, in which case its archive is as
+    // good as this one: the key is the content.
+    if std::fs::rename(&staging, &cache).is_err() && !archive.is_file() {
+        return vec![staged_archive];
+    }
+    vec![archive]
+}
+
+/// The runtime, as one archive. Named here because the cache checks for it and
+/// the build writes it.
+const RUNTIME_ARCHIVE: &str = "libtsruntime.a";
+
+/// One translation unit of the runtime: where it is, what it is compiled with,
+/// and whether anyone here edits it.
+struct Unit {
+    src: PathBuf,
+    obj: String,
+    flags: Vec<String>,
+    vendored: bool,
+}
+
+impl Unit {
+    fn new(src: &Path, name: &str, flags: &[String]) -> Unit {
+        Unit {
+            src: src.to_path_buf(),
+            obj: format!("{}.o", name.replace('/', "_")),
+            flags: flags.to_vec(),
+            // By path rather than by list: `dtoa.cpp` and `math.cpp` sit
+            // beside the vendored C++ in `VENDOR_CXX_UNITS` and are this
+            // project's own, so the list cannot answer this and the directory
+            // can.
+            vendored: src.components().any(|c| c.as_os_str() == "vendor"),
+        }
+    }
+}
+
+/// A set of objects, built once and kept under a key that is their contents.
+///
+/// The key covers the compiler, the flags, the unit names and every source and
+/// header those units can see. A header changes the objects of each unit that
+/// includes it and nothing here tracks which, so the whole directory is
+/// hashed; a unit added to the list changes nothing under `runtime/` that the
+/// content hash has already seen, which is why the names are in it too.
+fn object_cache(units: &[&Unit], tag: &str) -> PathBuf {
+    use std::hash::{Hash, Hasher};
 
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let cc = clang_path();
@@ -498,14 +628,20 @@ fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
             t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).ok().hash(&mut h);
         }
     }
-    cflags.hash(&mut h);
-
-    // Every source and every header, by content, `runtime/vendor` included: a
-    // header changes the objects of each unit that includes it and nothing here
-    // tracks which, and a vendored parser left out of the key would leave a
-    // build linking objects from the version before it was updated.
+    for u in units {
+        u.obj.hash(&mut h);
+        u.flags.hash(&mut h);
+    }
+    // Every source and header a unit in this set can reach. The two sets are
+    // rooted at different directories, so editing one does not disturb the
+    // other's key.
+    let dir = runtime_dir();
     let mut inputs: Vec<PathBuf> = Vec::new();
     collect_sources(&dir, &mut inputs);
+    inputs.retain(|p| {
+        let is_vendor = p.components().any(|c| c.as_os_str() == "vendor");
+        is_vendor == units.first().is_some_and(|u| u.vendored)
+    });
     inputs.sort();
     for p in &inputs {
         p.hash(&mut h);
@@ -517,103 +653,56 @@ fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
             Err(e) => fail(&format!("reading {}: {e}", p.display())),
         }
     }
-    let key = format!("{:016x}", h.finish());
-
-    let cache = std::env::temp_dir().join("tsllvm-rt").join(&key);
-    let names: Vec<String> = RUNTIME_UNITS
-        .iter()
-        .chain(VENDOR_UNITS.iter())
-        .chain(VENDOR_CXX_UNITS.iter())
-        .map(|u| format!("{}.o", u.replace('/', "_")))
-        .collect();
-    let objects: Vec<PathBuf> = names.iter().map(|n| cache.join(n)).collect();
-    let archive = cache.join(RUNTIME_ARCHIVE);
-    if archive.is_file() {
-        return vec![archive];
+    let cache = std::env::temp_dir()
+        .join("tsllvm-rt")
+        .join(format!("{tag}-{:016x}", h.finish()));
+    if units.iter().all(|u| cache.join(&u.obj).is_file()) {
+        return cache;
     }
 
-    // Built beside the destination and moved into place, so a half-written set
-    // is never the one another build picks up.
     let staging = cache.with_extension(format!("{}", std::process::id()));
     if let Err(e) = std::fs::create_dir_all(&staging) {
         fail(&format!("creating {}: {e}", staging.display()));
     }
-    // The vendored ones are compiled from the same flags with this project's
-    // warnings taken back out, which is the only difference between them.
-    let vendor_flags: Vec<String> =
-        cflags.iter().filter(|f| !C_WARNINGS.contains(&f.as_str())).cloned().collect();
-    // The C++ one takes the same set again with the standard swapped and the
-    // three feature macros dropped. Those narrow what libc's headers declare,
-    // which is what the C half wants and what libc++'s own headers are not
-    // written against; `ada` asks nothing of POSIX either way.
-    let cxx_flags: Vec<String> = vendor_flags
-        .iter()
-        .filter(|f| {
-            f.as_str() != "-std=c23"
-                && !f.starts_with("-D_POSIX_C_SOURCE")
-                && f.as_str() != "-D_DARWIN_C_SOURCE"
-                && f.as_str() != "-D_DEFAULT_SOURCE"
-        })
-        .cloned()
-        .chain(["-std=c++20".to_string()])
-        .collect();
-    let c_end = sources.len() + vendored.len();
-    for (i, src) in sources.iter().chain(vendored.iter()).chain(vendored_cxx.iter()).enumerate() {
-        let flags = if i < sources.len() {
-            cflags
-        } else if i < c_end {
-            &vendor_flags[..]
-        } else {
-            &cxx_flags[..]
-        };
-        let out = staging.join(&names[i]);
-        let status = Command::new(clang())
-            .args(flags)
+
+    // Every unit at once, rather than one after another. These are independent
+    // translation units and nothing about one is needed to compile the next,
+    // so doing them in turn was one core's worth of work on a machine with
+    // many. The longest is started first so the short ones fill in behind it.
+    let mut order: Vec<usize> = (0..units.len()).collect();
+    order.sort_by_key(|&i| {
+        std::fs::metadata(&units[i].src).map(|m| std::cmp::Reverse(m.len())).ok()
+    });
+    let mut running: Vec<(usize, std::process::Child)> = Vec::new();
+    for &i in &order {
+        let u = units[i];
+        match Command::new(clang())
+            .args(&u.flags)
             .args(vendor_include())
             .arg("-c")
-            .arg(src)
+            .arg(&u.src)
             .arg("-o")
-            .arg(&out)
-            .status();
-        match status {
-            Ok(s) if s.success() => {}
-            Ok(_) => fail(&format!("clang failed to compile {}", src.display())),
+            .arg(staging.join(&u.obj))
+            .spawn()
+        {
+            Ok(child) => running.push((i, child)),
             Err(e) => fail(&format!("could not run clang: {e}")),
         }
     }
-    // One archive rather than a list of objects, because the linker pulls a
-    // member out of an archive only when something still needs it. A hello
-    // world then contains the allocator, the strings and the console and none
-    // of the URL parser, the JSON writer or the collections: 4312 bytes of
-    // code became 2436, and the binary 53624 bytes became 51432.
-    let staged_objects: Vec<PathBuf> = names.iter().map(|n| staging.join(n)).collect();
-    let staged_archive = staging.join(RUNTIME_ARCHIVE);
-    let status = Command::new("ar")
-        .arg("rcs")
-        .arg(&staged_archive)
-        .args(&staged_objects)
-        .status();
-    match status {
-        Ok(s) if s.success() => {}
-        Ok(_) => fail("ar failed to archive the runtime"),
-        Err(e) => fail(&format!("could not run ar: {e}")),
+    for (i, mut child) in running {
+        match child.wait() {
+            Ok(s) if s.success() => {}
+            Ok(_) => fail(&format!("clang failed to compile {}", units[i].src.display())),
+            Err(e) => fail(&format!("could not wait for clang: {e}")),
+        }
     }
-
     let _ = std::fs::create_dir_all(cache.parent().unwrap_or(&cache));
-    // Another build may have won the race, in which case its set is as good as
-    // this one: the key is the content.
-    if std::fs::rename(&staging, &cache).is_err() && !archive.is_file() {
-        return vec![staged_archive];
+    if std::fs::rename(&staging, &cache).is_err() && !cache.is_dir() {
+        return staging;
     }
-    let _ = objects;
-    vec![archive]
+    cache
 }
 
-/// The runtime, as one archive. Named here because the cache checks for it and
-/// the build writes it.
-const RUNTIME_ARCHIVE: &str = "libtsruntime.a";
-
-/// Every `.c` and `.h` under the runtime, `vendor` included.
 fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
@@ -635,10 +724,10 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 17] = [
+const RUNTIME_UNITS: [&str; 22] = [
     "core.c", "text.c", "encoding.c", "collections.c", "bytes.c", "except.c",
     "poll.c", "pool.c", "sys.c", "fs.c", "net.c", "stream.c", "http.c",
-    "url.c", "json.c", "async.c", "math.c",
+    "url.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
 ];
 
 /// The vendored ones, which are somebody else's code and are compiled without

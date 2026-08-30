@@ -91,6 +91,13 @@ pub struct Sig {
     pub ret: Ty,
     /// Arguments that must be present; the rest are optional.
     pub min: usize,
+    /// True where the member takes any number of arguments, so `params` is a
+    /// lower bound and not an upper one.
+    ///
+    /// This used to be on `Member` and not here, so every arity check that
+    /// read a `Sig` lost it: `util.format("%s", x)` was "takes 0..0
+    /// argument(s)" because `rest` declares no parameters at all.
+    pub variadic: bool,
 }
 
 pub struct Member {
@@ -131,6 +138,7 @@ impl Member {
             params: (self.params)(recv),
             ret: (self.ret)(recv),
             min: self.min,
+            variadic: self.is_variadic,
         }
     }
 }
@@ -215,6 +223,9 @@ macro_rules! t {
     ($r:expr, Void) => { Ty::Void };
     ($r:expr, Never) => { Ty::Never };
     ($r:expr, Stats) => { Ty::Stats };
+    ($r:expr, Stdio) => { Ty::Stdio };
+    ($r:expr, Console) => { Ty::Console };
+    ($r:expr, Date) => { Ty::Date };
     ($r:expr, FileHandle) => { Ty::FileHandle };
     ($r:expr, Socket) => { Ty::Socket };
     ($r:expr, Listener) => { Ty::Listener };
@@ -380,6 +391,7 @@ mod reflect;
 mod regexp;
 mod set;
 mod stats;
+mod stdio;
 mod stream;
 mod string;
 mod symbol;
@@ -428,6 +440,7 @@ static TABLES: &[&[Member]] = &[
     regexp::MEMBERS,
     set::MEMBERS,
     stats::MEMBERS,
+    stdio::MEMBERS,
     stream::MEMBERS,
     string::MEMBERS,
     symbol::MEMBERS,
@@ -443,6 +456,9 @@ static TABLES: &[&[Member]] = &[
 /// statics live in the same table and are not among them.
 pub static MODULES: &[&str] = &[
     "assert",
+    // `node:console` is the same surface as the global, plus the class. A
+    // program that imports it gets the object it would have had anyway.
+    "console",
     "buffer",
     "child_process",
     "crypto",
@@ -484,6 +500,9 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         Ty::Map(..) => Some("Map.prototype"),
         Ty::Set(_) => Some("Set.prototype"),
         Ty::Stats => Some("Stats.prototype"),
+        Ty::Date => Some("Date.prototype"),
+        Ty::Stdio => Some("WriteStream.prototype"),
+        Ty::Console => Some("Console.prototype"),
         Ty::FileHandle => Some("FileHandle.prototype"),
         Ty::Socket => Some("Socket.prototype"),
         Ty::Listener => Some("Listener.prototype"),

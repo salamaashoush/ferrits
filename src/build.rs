@@ -117,6 +117,33 @@ struct LoopTargets {
     finally_depth: usize,
 }
 
+/// What a `%` placeholder asks for, and the literal text between them.
+#[derive(Clone, Debug)]
+enum FmtKind {
+    /// `%s`: a string, or the value inspected shallowly if it is not one.
+    Str,
+    /// `%d`: the value as a number.
+    Num,
+    /// `%i`: the value truncated to an integer.
+    Int,
+    /// `%f`: the value as a float.
+    Float,
+    /// `%j`: the value as JSON.
+    Json,
+    /// `%o` and `%O`: the value inspected.
+    Inspect,
+    /// `%c`: a CSS rule, which has no terminal to apply to and so writes
+    /// nothing while still consuming its argument. That is node's behaviour
+    /// and not a shortcut.
+    Css,
+}
+
+#[derive(Clone, Debug)]
+enum FmtPiece {
+    Text(String),
+    Slot(FmtKind),
+}
+
 pub struct Builder<'a> {
     a: &'a Analysis,
     graph: &'a Graph<'a>,
@@ -4557,6 +4584,33 @@ impl<'a> Builder<'a> {
                 let rv = self.user_call(sig.ll_name.clone(), args, ty.clone(), repr);
                 return Ok((rv, ty, repr));
             }
+            // `util.types.isDate(x)`. Every one of these is decided by the
+            // checker, so the call is a constant here and there is nothing left
+            // of it at run time.
+            if let Expression::StaticMemberExpression(outer) = &m.object {
+                if let Some(Dep::Builtin(base)) = self.module_of(&outer.object) {
+                    let nested = format!("{base}.{}", outer.property.name);
+                    if crate::api::has_surface(&nested) {
+                        if crate::api::find(&nested, &prop).is_none() {
+                            return err(self.file, m.span, format!("`{nested}.{prop}` is not supported"));
+                        }
+                        let at = match c.arguments.first().and_then(|a| a.as_expression()) {
+                            Some(e) => {
+                                let (rv, t, r) = self.expr(e)?;
+                                let _ = self.materialise(rv, t.clone(), r);
+                                t
+                            }
+                            None => Ty::Undef,
+                        };
+                        let answer = Self::util_type_is(&prop, &at);
+                        return Ok((
+                            RValue::Use(Operand::Const(Const::Bool(answer))),
+                            Ty::Bool,
+                            Repr::Int,
+                        ));
+                    }
+                }
+            }
             if let Some(module) = self.module_of(&m.object) {
                 return self.module_call(module, &prop, c, ty.clone(), repr);
             }
@@ -4569,12 +4623,41 @@ impl<'a> Builder<'a> {
             if let Expression::Identifier(obj) = &m.object {
                 if self.sym_of_ref(obj).is_none() {
                     match obj.name.as_str() {
-                        "console" if matches!(prop.as_str(), "log" | "error" | "warn" | "info") => {
-                            return self.console_log(c, prop != "log" && prop != "info");
+                        // Every `console` member, reached the same way whether
+                        // it came from the global or from `node:console`.
+                        "console" if crate::api::find("console", &prop).is_some() => {
+                            return self.console_member(&prop, c, m.span);
                         }
+                        // `now` is the clock read straight, and every
+                        // other `Date` static is whatever the table says.
                         "Date" if prop == "now" => {
                             let rv = self.rt_call("ts_now_ms", vec![], Ty::Num, Repr::Int);
                             return Ok((rv, Ty::Num, Repr::Int));
+                        }
+                        "Date" => {
+                            let Some(entry) = crate::api::find("Date", &prop) else {
+                                return err(self.file, m.span, format!("`Date.{prop}` is not a member of `Date`"));
+                            };
+                            let crate::api::Lower::Rt(helper, spec) = entry.lower else {
+                                return err(self.file, m.span, format!("`Date.{prop}` is declared but not implemented yet"));
+                            };
+                            let Some(rt) = crate::rt::find(helper) else {
+                                return err(self.file, m.span, format!("the runtime has no `{helper}`"));
+                            };
+                            let sig = entry.sig(&Ty::Void);
+                            let given = c.arguments.len();
+                            let supplied = self.args_as(
+                                c,
+                                &sig.params,
+                                &vec![Repr::F64; sig.params.len()],
+                            )?;
+                            let what = format!("Date.{prop}");
+                            let args = self.table_args(
+                                spec, &supplied, given, None, None, c.span, &what,
+                            )?;
+                            let ret = sig.ret.clone();
+                            let rv = self.rt_call(rt.name, args, ret.clone(), Repr::F64);
+                            return Ok((rv, ret, Repr::F64));
                         }
                         // The two ways to ask a URL without a `try`. Both take
                         // the same pair of arguments the constructor does, and
@@ -5045,6 +5128,25 @@ impl<'a> Builder<'a> {
             );
         }
         let sig = entry.sig(&Ty::Void);
+        // A global whose lowering is a runtime call needs nothing from here.
+        // The signature says what to coerce the arguments to and the lowering
+        // says how they line up, which is how the module half has always
+        // worked; without this every free function had to be a case below,
+        // and the four that are, are the four whose lowering is control flow
+        // rather than a call.
+        if let crate::api::Lower::Rt(helper, spec) = entry.lower {
+            let Some(rt) = crate::rt::find(helper) else {
+                return err(self.file, c.span, format!("the runtime has no `{helper}`"));
+            };
+            let given = c.arguments.len();
+            let supplied =
+                self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
+            let args =
+                self.table_args(spec, &supplied, given, None, None, c.span, name)?;
+            let ret = sig.ret.clone();
+            let rv = self.rt_call(rt.name, args, ret.clone(), Repr::F64);
+            return Ok(Some((rv, ret, Repr::F64)));
+        }
         // A local binding of the same name wins, and the caller already ruled
         // that out before reaching here.
         match name {
@@ -5276,6 +5378,17 @@ impl<'a> Builder<'a> {
                 format!("`{module}.{member}` is not supported yet in the MIR builder"),
             );
         };
+        // `node:console` is the same object as the global, so an import of it
+        // runs the same code rather than a second dispatch beside it.
+        if module == "console" {
+            return self.console_member(member, c, c.span);
+        }
+        // `util.format` and `util.inspect` want the arguments unevaluated: the
+        // format string is read at compile time and the walk over a value is
+        // emitted from its type, so neither can take them already materialised.
+        if module == "util" && matches!(member, "format" | "inspect") {
+            return self.util_text(member, c);
+        }
         let sig = m.sig(&Ty::Void);
         let ret = sig.ret.clone();
         // A runtime helper hands every number back as a double.
@@ -6083,8 +6196,18 @@ impl<'a> Builder<'a> {
         };
         let ret = (m.ret)(&Ty::Void);
         match m.lower {
-            crate::api::Lower::Value(helper) | crate::api::Lower::Rt(helper, _) => {
+            crate::api::Lower::Value(helper) => {
                 let rv = self.rt_call(helper, vec![], ret.clone(), Repr::F64);
+                Ok((rv, ret, Repr::F64))
+            }
+            // A property whose helper takes arguments, which until
+            // `process.stdout` there were none of: the spec was matched
+            // alongside `Value` and then thrown away, so the helper was called
+            // with nothing and answered whatever was in the register.
+            crate::api::Lower::Rt(helper, spec) => {
+                let what = format!("{module}.{name}");
+                let args = self.table_args(spec, &[], 0, None, None, span, &what)?;
+                let rv = self.rt_call(helper, args, ret.clone(), Repr::F64);
                 Ok((rv, ret, Repr::F64))
             }
             crate::api::Lower::Todo => err(
@@ -6111,6 +6234,18 @@ impl<'a> Builder<'a> {
     fn console_log(&mut self, c: &'a CallExpression<'a>, to_err: bool) -> R<(RValue, Ty, Repr)> {
         let begin = if to_err { "ts_err_begin" } else { "ts_log_begin" };
         let end = if to_err { "ts_err_end" } else { "ts_log_end" };
+
+        // A literal first argument holding placeholders is a format string, and
+        // the plan for it is made here rather than at run time.
+        let plan = match c.arguments.first().and_then(|a| a.as_expression()) {
+            Some(Expression::StringLiteral(sl)) => {
+                Self::format_plan(sl.value.as_str(), c.arguments.len() - 1)
+            }
+            _ => None,
+        };
+        if let Some((pieces, used)) = plan {
+            return self.console_format(c, to_err, &pieces, used);
+        }
 
         // Every argument is evaluated before the line is opened. That is the
         // order JavaScript uses, and it is what keeps a console.log inside an
@@ -6418,6 +6553,18 @@ impl<'a> Builder<'a> {
             self.start(done);
             return Ok(());
         }
+        // A composite goes through the formatter, which measures the widths
+        // and decides the line breaks, and comes back as one string. A string
+        // at the top level is written raw; the same string inside a container
+        // is quoted, which is the one place the two disagree.
+        if !Self::is_scalar_log(ty) {
+            self.ins_one(o, ty, repr, 0)?;
+            let built = self.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
+            let sv = self.materialise(built, Ty::Str, Repr::F64);
+            let rv = self.rt_call("ts_log_str", vec![sv], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            return Ok(());
+        }
         let helper: &'static str = match (ty, repr) {
             (Ty::Str, _) => "ts_log_str",
             (Ty::Bool, _) => "ts_log_bool",
@@ -6428,6 +6575,1084 @@ impl<'a> Builder<'a> {
         let rv = self.rt_call(helper, vec![o], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
         Ok(())
+    }
+
+    /// Whether `console.log` can print this without a formatter frame.
+    fn is_scalar_log(ty: &Ty) -> bool {
+        matches!(ty.inner(), Ty::Str | Ty::Bool | Ty::Num | Ty::Undef | Ty::Null)
+    }
+
+    /// The `util.inspect` walk, emitted from the static type.
+    ///
+    /// node discovers a value's shape as it goes and counts depth at run time;
+    /// here the shape is known, so the `[Object]` at the depth limit is a
+    /// constant and the field names are constants too. What the runtime is
+    /// left with is the part nothing static can answer, which is how wide each
+    /// rendered child came out.
+    fn ins_one(&mut self, o: Operand, ty: &Ty, repr: Repr, depth: u32) -> R<()> {
+        let call0 = |b: &mut Self, name: &'static str| {
+            let rv = b.rt_call(name, vec![], Ty::Void, Repr::Int);
+            b.emit(StmtKind::Eval(rv));
+        };
+        let word = |b: &mut Self, w: &str| {
+            let i = b.intern(w);
+            let rv = b.rt_call(
+                "ts_ins_word",
+                vec![Operand::Const(Const::Str(i))],
+                Ty::Void,
+                Repr::Int,
+            );
+            b.emit(StmtKind::Eval(rv));
+        };
+
+        if *ty == Ty::Undef {
+            word(self, "undefined");
+            return Ok(());
+        }
+        if *ty == Ty::Null {
+            word(self, "null");
+            return Ok(());
+        }
+        // `T | null` inside a container branches exactly as it does at the top
+        // level; only what is emitted on each arm differs.
+        if let Ty::Opt(inner, n) = ty {
+            let inner = (**inner).clone();
+            let done = self.fresh();
+            let present = self.fresh();
+            if n.undef {
+                let is_undef = self.into_temp(
+                    RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Undef)),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let b1 = self.fresh();
+                let next = self.fresh();
+                self.terminate(Term::If { cond: is_undef, then: b1, else_: next });
+                self.start(b1);
+                word(self, "undefined");
+                self.terminate(Term::Goto(done));
+                self.start(next);
+            }
+            if n.null {
+                let is_null = self.into_temp(
+                    RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Null)),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let b2 = self.fresh();
+                self.terminate(Term::If { cond: is_null, then: b2, else_: present });
+                self.start(b2);
+                word(self, "null");
+                self.terminate(Term::Goto(done));
+            } else {
+                self.terminate(Term::Goto(present));
+            }
+            self.start(present);
+            let (urv, ut, ur) =
+                self.convert(RValue::Use(o), ty.clone(), repr, &inner, Repr::F64);
+            let uo = self.materialise(urv, ut.clone(), ur);
+            self.ins_one(uo, &ut, ur, depth)?;
+            self.terminate(Term::Goto(done));
+            self.start(done);
+            return Ok(());
+        }
+
+        match ty.inner().clone() {
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                let rv = self.rt_call("ts_ins_str", vec![o], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+            }
+            Ty::Bool => {
+                let rv = self.rt_call("ts_ins_bool", vec![o], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+            }
+            Ty::Num => {
+                let helper = if repr == Repr::Int { "ts_ins_int" } else { "ts_ins_num" };
+                let rv = self.rt_call(helper, vec![o], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+            }
+            Ty::Array(elem) => {
+                // node stops at `depth: 2` and writes the kind in brackets.
+                if depth > 2 {
+                    word(self, "[Array]");
+                    return Ok(());
+                }
+                let elem_repr = self.a.elem_repr(&elem);
+                let begin = self.rt_call(
+                    "ts_ins_begin",
+                    vec![Operand::Const(Const::Int(1))],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(begin));
+                let len = self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int);
+                // `maxArrayLength: 100`, and the count of what was left out.
+                let cap = Operand::Const(Const::Int(100));
+                let over = self.into_temp(
+                    RValue::Binary(BinOp::Gt, len.clone(), cap.clone()),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let stop = self.temp(Ty::Num, Repr::Int);
+                let more = self.temp(Ty::Num, Repr::Int);
+                let big = self.fresh();
+                let small = self.fresh();
+                let after = self.fresh();
+                self.terminate(Term::If { cond: over, then: big, else_: small });
+                self.start(big);
+                self.emit(StmtKind::Assign(Place::Local(stop), RValue::Use(cap.clone())));
+                self.emit(StmtKind::Assign(
+                    Place::Local(more),
+                    RValue::Binary(BinOp::Sub, len.clone(), cap),
+                ));
+                self.terminate(Term::Goto(after));
+                self.start(small);
+                self.emit(StmtKind::Assign(Place::Local(stop), RValue::Use(len.clone())));
+                self.emit(StmtKind::Assign(
+                    Place::Local(more),
+                    RValue::Use(Operand::Const(Const::Int(0))),
+                ));
+                self.terminate(Term::Goto(after));
+                self.start(after);
+
+                let Some(base) = o.local() else {
+                    return err(self.file, Span::default(), "this array cannot be printed yet");
+                };
+                let idx = self.body.new_temp(Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(
+                    Place::Local(idx),
+                    RValue::Use(Operand::Const(Const::Int(0))),
+                ));
+                let head = self.fresh();
+                let body_b = self.fresh();
+                let exit = self.fresh();
+                self.terminate(Term::Goto(head));
+                self.start(head);
+                let cond = self.into_temp(
+                    RValue::Binary(
+                        BinOp::Lt,
+                        Operand::Copy(Place::Local(idx)),
+                        Operand::Copy(Place::Local(stop)),
+                    ),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                self.terminate(Term::If { cond, then: body_b, else_: exit });
+                self.start(body_b);
+                let ev = self.into_temp(
+                    RValue::Load(Place::Index {
+                        base,
+                        index: Box::new(Operand::Copy(Place::Local(idx))),
+                    }),
+                    (*elem).clone(),
+                    elem_repr,
+                );
+                self.ins_one(ev, &elem, elem_repr, depth + 1)?;
+                self.emit(StmtKind::Assign(
+                    Place::Local(idx),
+                    RValue::Binary(
+                        BinOp::Add,
+                        Operand::Copy(Place::Local(idx)),
+                        Operand::Const(Const::Int(1)),
+                    ),
+                ));
+                self.terminate(Term::Goto(head));
+                self.start(exit);
+                let rv = self.rt_call(
+                    "ts_ins_more",
+                    vec![Operand::Copy(Place::Local(more))],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(rv));
+                call0(self, "ts_ins_end");
+            }
+            Ty::Tuple(items) => {
+                if depth > 2 {
+                    word(self, "[Array]");
+                    return Ok(());
+                }
+                let Ty::Tuple(_) = ty.inner() else { unreachable!() };
+                let begin = self.rt_call(
+                    "ts_ins_begin",
+                    vec![Operand::Const(Const::Int(1))],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(begin));
+                let Some(base) = o.local() else {
+                    return err(self.file, Span::default(), "this tuple cannot be printed yet");
+                };
+                let Ty::Tuple(inner) = ty.inner().clone() else { unreachable!() };
+                let Some(&shape) = self.a.tuple_shape.get(&inner) else {
+                    return err(self.file, Span::default(), "this tuple type has no layout");
+                };
+                for (i, it) in items.iter().enumerate() {
+                    let r = self.a.elem_repr(it);
+                    let fv = self.into_temp(
+                        RValue::Load(Place::Field {
+                            base,
+                            index: i as u32,
+                            owner: FieldOwner::Shape(shape),
+                        }),
+                        it.clone(),
+                        r,
+                    );
+                    self.ins_one(fv, it, r, depth + 1)?;
+                }
+                call0(self, "ts_ins_end");
+            }
+            Ty::Shape(sh) => {
+                if depth > 2 {
+                    word(self, "[Object]");
+                    return Ok(());
+                }
+                let shape = match self.a.shapes.get(sh as usize) {
+                    Some(s) => s.clone(),
+                    None => return err(self.file, Span::default(), "unknown object layout"),
+                };
+                let begin = self.rt_call(
+                    "ts_ins_begin",
+                    vec![Operand::Const(Const::Int(0))],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(begin));
+                let Some(base) = o.local() else {
+                    return err(self.file, Span::default(), "this object cannot be printed yet");
+                };
+                // The order is the one `Object.keys` answers in, which is the
+                // order the keys were written and not the layout order.
+                let order: Vec<String> = if shape.keys.is_empty() {
+                    shape.fields.iter().map(|f| f.name.clone()).collect()
+                } else {
+                    shape.keys.clone()
+                };
+                for name in order {
+                    let Some((i, f)) = shape.field(&name) else { continue };
+                    let (fty, frepr) = (f.ty.clone(), f.repr);
+                    let key = self.intern(&name);
+                    let rv = self.rt_call(
+                        "ts_ins_key",
+                        vec![Operand::Const(Const::Str(key))],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Eval(rv));
+                    let fv = self.into_temp(
+                        RValue::Load(Place::Field {
+                            base,
+                            index: i as u32,
+                            owner: FieldOwner::Shape(sh),
+                        }),
+                        fty.clone(),
+                        frepr,
+                    );
+                    self.ins_one(fv, &fty, frepr, depth + 1)?;
+                }
+                call0(self, "ts_ins_end");
+            }
+            Ty::Map(kt, vt) => {
+                if depth > 2 {
+                    word(self, "[Object]");
+                    return Ok(());
+                }
+                let (kt, vt) = ((*kt).clone(), (*vt).clone());
+                let begin = self.rt_call(
+                    "ts_ins_begin",
+                    vec![Operand::Const(Const::Int(0))],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(begin));
+                self.ins_sized_base(o.clone(), "Map")?;
+                let ka = self.ins_snapshot(o.clone(), "ts_map_keys", &kt)?;
+                let va = self.ins_snapshot(o, "ts_map_values", &vt)?;
+                let kr = self.a.elem_repr(&kt);
+                let vr = self.a.elem_repr(&vt);
+                self.ins_pairs(ka, va, &kt, kr, &vt, vr, depth)?;
+                call0(self, "ts_ins_end");
+            }
+            Ty::Set(et) => {
+                if depth > 2 {
+                    word(self, "[Object]");
+                    return Ok(());
+                }
+                let et = (*et).clone();
+                let begin = self.rt_call(
+                    "ts_ins_begin",
+                    vec![Operand::Const(Const::Int(0))],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(begin));
+                self.ins_sized_base(o.clone(), "Set")?;
+                // A set's snapshot is its keys, the payload being a map whose
+                // values nothing reads.
+                let ea = self.ins_snapshot(o, "ts_map_keys", &et)?;
+                let er = self.a.elem_repr(&et);
+                self.ins_pairs(ea, None, &et, er, &et, er, depth)?;
+                call0(self, "ts_ins_end");
+            }
+            other => {
+                return err(
+                    self.file,
+                    Span::default(),
+                    format!("console.log cannot print a `{other}`"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// `Map(2)` and `Set(3)`, whose count is only known at run time.
+    fn ins_sized_base(&mut self, recv: Operand, name: &str) -> R<()> {
+        let i = self.intern(name);
+        let n = self.rt_call("ts_map_size", vec![recv], Ty::Num, Repr::F64);
+        let no = self.materialise(n, Ty::Num, Repr::F64);
+        let rv = self.rt_call(
+            "ts_ins_base",
+            vec![Operand::Const(Const::Str(i)), no],
+            Ty::Void,
+            Repr::Int,
+        );
+        self.emit(StmtKind::Eval(rv));
+        Ok(())
+    }
+
+    /// One of the dense snapshots a map keeps, as an array to walk.
+    fn ins_snapshot(
+        &mut self,
+        recv: Operand,
+        helper: &'static str,
+        elem: &Ty,
+    ) -> R<Option<LocalId>> {
+        self.runtime_array(elem, "printing", Span::default())?;
+        let ty = Ty::Array(Box::new(elem.clone()));
+        let rv = self.rt_call(helper, vec![recv], ty.clone(), Repr::F64);
+        let arr = self.materialise(rv, ty, Repr::F64);
+        Ok(arr.local())
+    }
+
+    /// The entries of a map or a set. With a value array the entries are
+    /// `key => value`; without one they are the elements themselves.
+    #[allow(clippy::too_many_arguments)]
+    fn ins_pairs(
+        &mut self,
+        keys: Option<LocalId>,
+        values: Option<LocalId>,
+        kt: &Ty,
+        kr: Repr,
+        vt: &Ty,
+        vr: Repr,
+        depth: u32,
+    ) -> R<()> {
+        let Some(kbase) = keys else {
+            return err(self.file, Span::default(), "this map cannot be printed yet");
+        };
+        let len = self.into_temp(
+            RValue::Len(Operand::Copy(Place::Local(kbase))),
+            Ty::Num,
+            Repr::Int,
+        );
+        let idx = self.body.new_temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Use(Operand::Const(Const::Int(0))),
+        ));
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+        self.start(head);
+        let cond = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond, then: body_b, else_: exit });
+        self.start(body_b);
+        let kv = self.into_temp(
+            RValue::Load(Place::Index {
+                base: kbase,
+                index: Box::new(Operand::Copy(Place::Local(idx))),
+            }),
+            kt.clone(),
+            kr,
+        );
+        self.ins_one(kv, kt, kr, depth + 1)?;
+        if let Some(vbase) = values {
+            let arrow = self.rt_call("ts_ins_arrow", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(arrow));
+            let vv = self.into_temp(
+                RValue::Load(Place::Index {
+                    base: vbase,
+                    index: Box::new(Operand::Copy(Place::Local(idx))),
+                }),
+                vt.clone(),
+                vr,
+            );
+            self.ins_one(vv, vt, vr, depth + 1)?;
+        }
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(idx)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+        self.start(exit);
+        Ok(())
+    }
+
+    /// Every `console` member, reached the same way whether the call came from
+    /// the global or from an import of `node:console`. The two are the same
+    /// object in node and the same table here, so they run the same code.
+    fn console_member(
+        &mut self,
+        prop: &str,
+        c: &'a CallExpression<'a>,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+                        // `debug` is `log` under another name and `dir`
+                        // prints one value, which is the same walk with the
+                        // argument list cut to its first.
+        if matches!(prop, "log" | "error" | "warn" | "info" | "debug") {
+                            return self.console_log(c, prop == "error" || prop == "warn");
+                        }
+        if prop == "dir" {
+                            return self.console_dir(c);
+                        }
+                        // The arguments print first and the indent moves after,
+                        // so the label of a group is not itself indented by it.
+        if prop == "group" || prop == "groupCollapsed" {
+                            if !c.arguments.is_empty() {
+                                self.console_log(c, false)?;
+                            }
+                            let rv =
+                                self.rt_call("ts_console_group", vec![], Ty::Void, Repr::Int);
+                            self.emit(StmtKind::Eval(rv));
+                            return Ok((
+                                RValue::Use(Operand::Const(Const::Undef)),
+                                Ty::Void,
+                                Repr::Int,
+                            ));
+                        }
+        if prop == "assert" {
+                            return self.console_assert(c);
+                        }
+        if prop == "table" {
+            return self.console_table(c);
+        }
+        // Everything else `console` has is a line of table.
+        let entry = crate::api::find("console", prop).expect("checked by the caller");
+        let crate::api::Lower::Rt(helper, spec) = entry.lower else {
+            return err(
+                self.file,
+                span,
+                format!("`console.{prop}` is declared but not implemented yet"),
+            );
+        };
+        let Some(rt) = crate::rt::find(helper) else {
+            return err(self.file, span, format!("the runtime has no `{helper}`"));
+        };
+        let sig = entry.sig(&Ty::Void);
+        let given = c.arguments.len();
+        let supplied = self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
+        let what = format!("console.{prop}");
+        let args = self.table_args(spec, &supplied, given, None, None, c.span, &what)?;
+        let rv = self.rt_call(rt.name, args, Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+    }
+
+    /// `console.table(rows)`.
+    ///
+    /// node walks every row to find the union of their keys. Here the rows have
+    /// a type, so the header is a list of constants and the walk is a loop with
+    /// a fixed body: an array of a shape has that shape's columns, an array of
+    /// anything else has one `Values` column, and a map has `Key` and `Values`.
+    fn console_table(&mut self, c: &'a CallExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        if c.arguments.len() > 1 {
+            return err(
+                self.file,
+                c.span,
+                "`console.table` with a column list is not supported yet; the columns come from the type of the rows",
+            );
+        }
+        let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+            return err(self.file, c.span, "`console.table` needs a value");
+        };
+        let (rv, ty, repr) = self.expr(e)?;
+        let o = self.materialise(rv, ty.clone(), repr);
+        // Anything that is not a collection prints as `console.log` prints it,
+        // which is what node does before it looks at any keys.
+        let inner = ty.inner().clone();
+        if !matches!(inner, Ty::Array(_) | Ty::Map(..) | Ty::Set(_)) {
+            let rvb = self.rt_call("ts_log_begin", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rvb));
+            self.log_one(o, &ty, repr)?;
+            let rve = self.rt_call("ts_log_end", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rve));
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+        }
+
+        let begin = self.rt_call("ts_table_begin", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(begin));
+        let col = |b: &mut Self, name: &str| {
+            let i = b.intern(name);
+            let rv = b.rt_call(
+                "ts_table_col",
+                vec![Operand::Const(Const::Str(i))],
+                Ty::Void,
+                Repr::Int,
+            );
+            b.emit(StmtKind::Eval(rv));
+        };
+        // An iterated collection numbers its rows differently from an indexed
+        // one, and says so in the header.
+        let indexed = matches!(inner, Ty::Array(_));
+        col(self, if indexed { "(index)" } else { "(iteration index)" });
+
+        // What each row contributes past the index.
+        enum Row {
+            Fields(u32, Vec<String>),
+            Value,
+            Pair,
+        }
+        let plan = match &inner {
+            Ty::Array(elem) => match elem.inner() {
+                Ty::Shape(sh) => {
+                    let shape = match self.a.shapes.get(*sh as usize) {
+                        Some(s) => s.clone(),
+                        None => return err(self.file, c.span, "unknown object layout"),
+                    };
+                    let order: Vec<String> = if shape.keys.is_empty() {
+                        shape.fields.iter().map(|f| f.name.clone()).collect()
+                    } else {
+                        shape.keys.clone()
+                    };
+                    Row::Fields(*sh, order)
+                }
+                _ => Row::Value,
+            },
+            Ty::Map(..) => Row::Pair,
+            _ => Row::Value,
+        };
+
+        // A cell is inspected with no line-break budget, which is node's
+        // `breakLength: Infinity` for this call and what keeps a row one line.
+        let flat = |b: &mut Self, on: bool| {
+            let rv = b.rt_call(
+                "ts_ins_flat",
+                vec![Operand::Const(Const::Bool(on))],
+                Ty::Void,
+                Repr::Int,
+            );
+            b.emit(StmtKind::Eval(rv));
+        };
+        flat(self, true);
+
+        // The values to walk: an array is itself, and a map or set is the dense
+        // snapshot iterating one takes.
+        let (kbase, vbase, kt, vt) = match &inner {
+            Ty::Array(elem) => {
+                let et = (**elem).clone();
+                (o.local(), None, et.clone(), et)
+            }
+            Ty::Map(k, v) => {
+                let (kt, vt) = ((**k).clone(), (**v).clone());
+                let ka = self.ins_snapshot(o.clone(), "ts_map_keys", &kt)?;
+                let va = self.ins_snapshot(o, "ts_map_values", &vt)?;
+                (ka, va, kt, vt)
+            }
+            Ty::Set(elem) => {
+                let et = (**elem).clone();
+                let ea = self.ins_snapshot(o, "ts_map_keys", &et)?;
+                (ea, None, et.clone(), et)
+            }
+            _ => unreachable!(),
+        };
+        let Some(base) = kbase else {
+            return err(self.file, c.span, "this collection cannot be tabulated yet");
+        };
+        let kr = self.a.elem_repr(&kt);
+        let vr = self.a.elem_repr(&vt);
+
+        let len = self.into_temp(
+            RValue::Len(Operand::Copy(Place::Local(base))),
+            Ty::Num,
+            Repr::Int,
+        );
+        // node derives the columns from the rows, so an empty collection has
+        // none past the index: `console.table([])` is one column wide.
+        let any = self.into_temp(
+            RValue::Binary(BinOp::Gt, len.clone(), Operand::Const(Const::Int(0))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let with_cols = self.fresh();
+        let after_cols = self.fresh();
+        self.terminate(Term::If { cond: any, then: with_cols, else_: after_cols });
+        self.start(with_cols);
+        match &plan {
+            Row::Fields(_, order) => {
+                for name in order.clone() {
+                    col(self, &name);
+                }
+            }
+            Row::Value => col(self, "Values"),
+            Row::Pair => {
+                col(self, "Key");
+                col(self, "Values");
+            }
+        }
+        self.terminate(Term::Goto(after_cols));
+        self.start(after_cols);
+
+        let idx = self.body.new_temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Use(Operand::Const(Const::Int(0))),
+        ));
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+        self.start(head);
+        let cond = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond, then: body_b, else_: exit });
+        self.start(body_b);
+        let rowc = self.rt_call("ts_table_row", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rowc));
+        let ic = self.rt_call(
+            "ts_table_index",
+            vec![Operand::Copy(Place::Local(idx))],
+            Ty::Void,
+            Repr::Int,
+        );
+        self.emit(StmtKind::Eval(ic));
+
+        let elem = self.into_temp(
+            RValue::Load(Place::Index {
+                base,
+                index: Box::new(Operand::Copy(Place::Local(idx))),
+            }),
+            kt.clone(),
+            kr,
+        );
+        match &plan {
+            Row::Fields(sh, order) => {
+                let shape = self.a.shapes[*sh as usize].clone();
+                for name in order {
+                    let Some((i, f)) = shape.field(name) else { continue };
+                    let (fty, frepr) = (f.ty.clone(), f.repr);
+                    let Some(eb) = elem.local() else {
+                        return err(self.file, c.span, "this row cannot be tabulated yet");
+                    };
+                    let fv = self.into_temp(
+                        RValue::Load(Place::Field {
+                            base: eb,
+                            index: i as u32,
+                            owner: FieldOwner::Shape(*sh),
+                        }),
+                        fty.clone(),
+                        frepr,
+                    );
+                    self.table_cell(fv, &fty, frepr)?;
+                }
+            }
+            Row::Value => self.table_cell(elem, &kt, kr)?,
+            Row::Pair => {
+                self.table_cell(elem, &kt, kr)?;
+                let Some(vb) = vbase else {
+                    return err(self.file, c.span, "this map cannot be tabulated yet");
+                };
+                let vv = self.into_temp(
+                    RValue::Load(Place::Index {
+                        base: vb,
+                        index: Box::new(Operand::Copy(Place::Local(idx))),
+                    }),
+                    vt.clone(),
+                    vr,
+                );
+                self.table_cell(vv, &vt, vr)?;
+            }
+        }
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(idx)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+        self.start(exit);
+        flat(self, false);
+        let built = self.rt_call("ts_table_end", vec![], Ty::Str, Repr::F64);
+        let sv = self.materialise(built, Ty::Str, Repr::F64);
+        let rvb = self.rt_call("ts_log_begin", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rvb));
+        let rv = self.rt_call("ts_log_str", vec![sv], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        let rve = self.rt_call("ts_log_end", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rve));
+        Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+    }
+
+    /// One cell, inspected at the depth node uses for a table: the value shows
+    /// one level and anything inside it is the kind in brackets.
+    fn table_cell(&mut self, o: Operand, ty: &Ty, repr: Repr) -> R<()> {
+        self.ins_one(o, ty, repr, 2)?;
+        let built = self.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
+        let sv = self.materialise(built, Ty::Str, Repr::F64);
+        let rv = self.rt_call("ts_table_cell", vec![sv], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        Ok(())
+    }
+
+    /// `console.dir(value)`, which prints one value and ignores the rest.
+    ///
+    /// Unlike `log` it never treats its first argument as a format string, so
+    /// `console.dir("%s")` prints the two characters.
+    /// What `util.types` answers for a value of this type.
+    ///
+    /// Every one is decided here rather than at run time, which is what having
+    /// the type ahead of time buys: node reads a hidden class and this reads
+    /// the checker. A predicate about something this compiler has no type for
+    /// is false, which is the right answer and not a gap: a program cannot
+    /// hold a `SharedArrayBuffer` here, so nothing it holds is one.
+    fn util_type_is(pred: &str, ty: &Ty) -> bool {
+        use crate::ty::Ty as T;
+        match pred {
+            "isDate" => matches!(ty.inner(), T::Date),
+            "isMap" => matches!(ty.inner(), T::Map(..)),
+            "isSet" => matches!(ty.inner(), T::Set(_)),
+            "isPromise" => matches!(ty.inner(), T::Promise(_)),
+            // The only typed array here is `Uint8Array`, so the three
+            // questions about one have the same answer.
+            "isTypedArray" | "isUint8Array" | "isArrayBufferView" => {
+                matches!(ty.inner(), T::TypedArray(_))
+            }
+            // `Map.keys()` and `Set.values()` both answer this snapshot, and
+            // neither of the two questions can tell them apart.
+            "isMapIterator" | "isSetIterator" => matches!(ty.inner(), T::Iter(_)),
+            "isGeneratorObject" => matches!(ty.inner(), T::Gen(_) | T::AsyncGen(_)),
+            "isRegExp" | "isProxy" | "isWeakMap" | "isWeakSet" => false,
+            _ => false,
+        }
+    }
+
+    /// `util.format` and `util.inspect`, which answer a string rather than
+    /// printing one.
+    ///
+    /// `format` is the console walk with the sink swapped, because that is what
+    /// node's console *is*: `console.log` is defined as this plus a write, and
+    /// running one over the other is what stops the two disagreeing about how
+    /// a value comes out.
+    fn util_text(
+        &mut self,
+        member: &str,
+        c: &'a CallExpression<'a>,
+    ) -> R<(RValue, Ty, Repr)> {
+        let begin = self.rt_call("ts_fmt_begin", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(begin));
+        if member == "format" {
+            self.console_log(c, false)?;
+        } else {
+            // `inspect` writes one value as it appears inside a container, so
+            // a string comes back quoted where `format("%s", s)` would not.
+            if let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) {
+                let (rv, t, r) = self.expr(e)?;
+                let o = self.materialise(rv, t.clone(), r);
+                self.ins_one(o, &t, r, 0)?;
+                let built = self.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
+                let sv = self.materialise(built, Ty::Str, Repr::F64);
+                let rv = self.rt_call("ts_log_raw", vec![sv], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+            }
+        }
+        let out = self.rt_call("ts_fmt_end", vec![], Ty::Str, Repr::F64);
+        Ok((out, Ty::Str, Repr::F64))
+    }
+
+    /// A `console.log` whose first argument was a format string.
+    ///
+    /// The substituted pieces make one run of output with no spaces between
+    /// them, and whatever arguments the placeholders did not consume follow
+    /// separated by spaces, exactly as an ordinary call prints them.
+    fn console_format(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        to_err: bool,
+        pieces: &[FmtPiece],
+        used: usize,
+    ) -> R<(RValue, Ty, Repr)> {
+        let begin = if to_err { "ts_err_begin" } else { "ts_log_begin" };
+        let end = if to_err { "ts_err_end" } else { "ts_log_end" };
+        // The arguments are evaluated before anything is written, which is the
+        // order JavaScript uses and what keeps a nested log out of this line.
+        let mut vals: Vec<(Operand, Ty, Repr)> = Vec::new();
+        for a in &c.arguments[1..] {
+            let Some(e) = a.as_expression() else {
+                return err(self.file, c.span, "spread arguments are not supported yet in the MIR builder");
+            };
+            let (rv, t, r) = self.expr(e)?;
+            let o = self.materialise(rv, t.clone(), r);
+            vals.push((o, t, r));
+        }
+        let rv = self.rt_call(begin, vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+
+        let mut next = 0usize;
+        for p in pieces {
+            match p {
+                FmtPiece::Text(t) if !t.is_empty() => {
+                    let i = self.intern(t);
+                    let rv = self.rt_call(
+                        "ts_log_raw",
+                        vec![Operand::Const(Const::Str(i))],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Eval(rv));
+                }
+                FmtPiece::Text(_) => {}
+                FmtPiece::Slot(kind) => {
+                    let Some((o, t, r)) = vals.get(next).cloned() else { continue };
+                    next += 1;
+                    self.log_formatted(o, &t, r, kind)?;
+                }
+            }
+        }
+        // Whatever the placeholders did not take prints as it would have on
+        // its own, which is what makes `console.log("%s", a, b)` two pieces.
+        for (o, t, r) in vals.into_iter().skip(used.max(next)) {
+            self.log_one(o, &t, r)?;
+        }
+        let rv = self.rt_call(end, vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+    }
+
+    /// One substituted value, converted the way its placeholder asks.
+    ///
+    /// Every one of these is decided from the static type, so the conversion
+    /// is chosen during compilation rather than by asking the value what it is.
+    fn log_formatted(
+        &mut self,
+        o: Operand,
+        ty: &Ty,
+        repr: Repr,
+        kind: &FmtKind,
+    ) -> R<()> {
+        match kind {
+            // `%c` takes its argument and writes nothing.
+            FmtKind::Css => Ok(()),
+            FmtKind::Str => {
+                // A string goes through unquoted; anything else is inspected,
+                // which for a scalar is the same text `log` would write.
+                if matches!(ty.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                    let rv = self.rt_call("ts_log_raw", vec![o], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(rv));
+                    return Ok(());
+                }
+                self.log_raw_one(o, ty, repr)
+            }
+            FmtKind::Num | FmtKind::Float => {
+                let (rv, t, r) =
+                    self.convert(RValue::Use(o), ty.clone(), repr, &Ty::Num, Repr::F64);
+                let n = self.materialise(rv, t, r);
+                let rv = self.rt_call("ts_log_raw_num", vec![n], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                Ok(())
+            }
+            FmtKind::Int => {
+                let (rv, t, r) =
+                    self.convert(RValue::Use(o), ty.clone(), repr, &Ty::Num, Repr::F64);
+                let n = self.materialise(rv, t, r);
+                let rv = self.rt_call("ts_log_raw_int", vec![n], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                Ok(())
+            }
+            FmtKind::Json => {
+                // The same writer `JSON.stringify` drives, so `%j` and
+                // `JSON.stringify` cannot disagree about a value.
+                let num = Operand::Const(Const::F64(0f64.to_bits()));
+                let text = Operand::Const(Const::Undef);
+                let w = self.rt_call("ts_json_begin", vec![num, text], Ty::Undef, Repr::F64);
+                let w = self.into_temp(w, Ty::Undef, Repr::F64);
+                let outer = std::mem::replace(&mut self.json_compact, true);
+                let written = self.json_write(&w, o, ty, repr, Span::default());
+                self.json_compact = outer;
+                written?;
+                let out = self.rt_call("ts_json_end", vec![w], Ty::Str, Repr::F64);
+                let sv = self.materialise(out, Ty::Str, Repr::F64);
+                let rv = self.rt_call("ts_log_raw", vec![sv], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                Ok(())
+            }
+            FmtKind::Inspect => {
+                self.ins_one(o, ty, repr, 0)?;
+                let built = self.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
+                let sv = self.materialise(built, Ty::Str, Repr::F64);
+                let rv = self.rt_call("ts_log_raw", vec![sv], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                Ok(())
+            }
+        }
+    }
+
+    /// A value written with no separator before it, which is what a
+    /// substitution is: `%s` glues to the text either side of it.
+    fn log_raw_one(&mut self, o: Operand, ty: &Ty, repr: Repr) -> R<()> {
+        if !Self::is_scalar_log(ty) {
+            self.ins_one(o, ty, repr, 0)?;
+            let built = self.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
+            let sv = self.materialise(built, Ty::Str, Repr::F64);
+            let rv = self.rt_call("ts_log_raw", vec![sv], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            return Ok(());
+        }
+        let helper: &'static str = match (ty.inner(), repr) {
+            (Ty::Bool, _) => "ts_log_raw_bool",
+            (Ty::Num, Repr::Int) => "ts_log_raw_i64",
+            (Ty::Num, Repr::F64) => "ts_log_raw_num",
+            _ => "ts_log_raw",
+        };
+        let rv = self.rt_call(helper, vec![o], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        Ok(())
+    }
+
+    /// One piece of a format string: literal text, or a placeholder and which
+    /// conversion it asks for.
+    ///
+    /// The plan is made at compile time because the format string is almost
+    /// always a literal, and then nothing at run time looks at it: node walks
+    /// the string on every call and this walks it once, during compilation.
+    fn format_plan(fmt: &str, argc: usize) -> Option<(Vec<FmtPiece>, usize)> {
+        if !fmt.contains('%') || argc == 0 {
+            return None;
+        }
+        let b = fmt.as_bytes();
+        let mut out: Vec<FmtPiece> = Vec::new();
+        let mut last = 0usize;
+        let mut used = 0usize;
+        let mut i = 0usize;
+        // node stops one short of the end: a trailing `%` is not a placeholder.
+        while i + 1 < b.len() {
+            if b[i] != b'%' {
+                i += 1;
+                continue;
+            }
+            let next = b[i + 1];
+            if next == b'%' {
+                out.push(FmtPiece::Text(fmt[last..=i].to_string()));
+                last = i + 2;
+                i += 2;
+                continue;
+            }
+            // Once the arguments run out the rest of the string is literal.
+            if used + 1 > argc.saturating_sub(1) + 1 || used >= argc {
+                i += 1;
+                continue;
+            }
+            let kind = match next {
+                b's' => FmtKind::Str,
+                b'd' => FmtKind::Num,
+                b'i' => FmtKind::Int,
+                b'f' => FmtKind::Float,
+                b'j' => FmtKind::Json,
+                b'o' | b'O' => FmtKind::Inspect,
+                b'c' => FmtKind::Css,
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            if last != i {
+                out.push(FmtPiece::Text(fmt[last..i].to_string()));
+            }
+            out.push(FmtPiece::Slot(kind));
+            used += 1;
+            last = i + 2;
+            i += 2;
+        }
+        if out.is_empty() {
+            return None;
+        }
+        if last < fmt.len() {
+            out.push(FmtPiece::Text(fmt[last..].to_string()));
+        }
+        Some((out, used))
+    }
+
+    fn console_dir(&mut self, c: &'a CallExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let rv = self.rt_call("ts_log_begin", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        if let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) {
+            let (rv, t, r) = self.expr(e)?;
+            let o = self.materialise(rv, t.clone(), r);
+            // `dir` quotes a bare string, which is where it differs from `log`
+            // handing the same string straight through.
+            self.ins_one(o, &t, r, 0)?;
+            let built = self.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
+            let sv = self.materialise(built, Ty::Str, Repr::F64);
+            let rv = self.rt_call("ts_log_str", vec![sv], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+        }
+        let rv = self.rt_call("ts_log_end", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+    }
+
+    /// `console.assert(cond, ...rest)`, which prints nothing when the
+    /// condition holds and writes node's prefix to stderr when it does not.
+    ///
+    /// Whether the prefix ends in a colon depends on whether the first of the
+    /// remaining arguments is a string, and that is a static question here.
+    fn console_assert(&mut self, c: &'a CallExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let Some(cond) = c.arguments.first().and_then(|a| a.as_expression()) else {
+            return err(self.file, c.span, "`console.assert` needs a condition");
+        };
+        let (crv, ct, cr) = self.expr(cond)?;
+        let co = self.materialise(crv, ct, cr);
+        let fail = self.fresh();
+        let done = self.fresh();
+        self.terminate(Term::If { cond: co, then: done, else_: fail });
+        self.start(fail);
+
+        let rest: Vec<&'a Expression<'a>> =
+            c.arguments[1..].iter().filter_map(|a| a.as_expression()).collect();
+        let first_is_str = match rest.first() {
+            Some(e) => matches!(
+                self.a.ty.get(&e.node_id()).map(crate::ty::Ty::inner),
+                Some(Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+            ),
+            None => false,
+        };
+        let rv = self.rt_call("ts_err_begin", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        let head = if first_is_str { "Assertion failed:" } else { "Assertion failed" };
+        self.log_word(head)?;
+        for e in rest {
+            let (rv, t, r) = self.expr(e)?;
+            let o = self.materialise(rv, t.clone(), r);
+            self.log_one(o, &t, r)?;
+        }
+        let rv = self.rt_call("ts_err_end", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        self.terminate(Term::Goto(done));
+        self.start(done);
+        Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
     }
 
     fn log_word(&mut self, word: &str) -> R<()> {
@@ -8366,6 +9591,18 @@ impl<'a> Builder<'a> {
             }
         }
 
+        // A method on a `Console` is the global's, run against that object's
+        // own streams: bind it, run the same walk `console` runs, and put the
+        // previous one back. One implementation, which is what node has too.
+        if matches!(base, Ty::Console) {
+            let was = self.rt_call("ts_console_bind", vec![recv], Ty::Undef, Repr::F64);
+            let was = self.into_temp(was, Ty::Undef, Repr::F64);
+            let out = self.console_member(&prop, c, m_span)?;
+            let back = self.rt_call("ts_console_unbind", vec![was], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(back));
+            return Ok(out);
+        }
+
         match &base {
             Ty::Array(elem) => {
                 let e = (**elem).clone();
@@ -9684,6 +10921,64 @@ impl<'a> Builder<'a> {
                 Repr::F64,
             );
             return Ok((rv, Ty::TextDecoder, Repr::F64));
+        }
+        // No arguments reads the clock; one is an instant in milliseconds;
+        // more is a local civil time, which the runtime turns into an instant
+        // by taking the zone off after the fact.
+        if cname == "Date" {
+            let n_args = n.arguments.len();
+            if n_args == 0 {
+                let rv = self.rt_call_pure("ts_date_now");
+                self.used_rt.insert("ts_date_now");
+                return Ok((rv, Ty::Date, Repr::F64));
+            }
+            let mut parts: Vec<Operand> = Vec::new();
+            for a in &n.arguments {
+                let Some(e) = a.as_expression() else {
+                    return err(self.file, n.span, "`new Date` takes numbers");
+                };
+                let (rv, t, r) = self.expr_as(e, &Ty::Num, Repr::F64)?;
+                parts.push(self.materialise(rv, t, r));
+            }
+            let ms = if n_args == 1 {
+                parts[0].clone()
+            } else {
+                // The defaults the specification gives: the day of the month
+                // is one and everything else is zero.
+                let d = |i: usize, fallback: f64| -> Operand {
+                    parts.get(i).cloned().unwrap_or(Operand::Const(Const::F64(fallback.to_bits())))
+                };
+                let args = vec![
+                    d(0, 0.0), d(1, 0.0), d(2, 1.0), d(3, 0.0),
+                    d(4, 0.0), d(5, 0.0), d(6, 0.0),
+                ];
+                let rv = self.rt_call("ts_date_local", args, Ty::Num, Repr::F64);
+                self.materialise(rv, Ty::Num, Repr::F64)
+            };
+            let rv = self.rt_call("ts_date_new", vec![ms], Ty::Date, Repr::F64);
+            return Ok((rv, Ty::Date, Repr::F64));
+        }
+        if cname == "Console" {
+            let mut args: Vec<Operand> = Vec::new();
+            for a in &n.arguments {
+                let Some(e) = a.as_expression() else {
+                    return err(self.file, n.span, "`new Console` takes streams");
+                };
+                let (rv, t, r) = self.expr(e)?;
+                args.push(self.materialise(rv, t, r));
+            }
+            // With one stream both halves go to it, which is what node does
+            // when only `stdout` is given.
+            let out = args.first().cloned().unwrap_or(Operand::Const(Const::Undef));
+            let errs = args.get(1).cloned().unwrap_or_else(|| out.clone());
+            let indent = Operand::Const(Const::F64(2f64.to_bits()));
+            let rv = self.rt_call(
+                "ts_console_new",
+                vec![out, errs, indent],
+                Ty::Console,
+                Repr::F64,
+            );
+            return Ok((rv, Ty::Console, Repr::F64));
         }
         if cname == "TextEncoder" {
             let rv = self.rt_call_pure("ts_encoder_new");

@@ -904,10 +904,19 @@ impl<'a> Infer<'a> {
     ) {
         let from = match dep {
             Dep::Builtin(module) => {
-                if crate::api::callable(module, name).is_none()
+                // A class is neither a member that is called nor one that is
+                // read: `import { Console } from "node:console"` binds a
+                // constructor, and the table names it by its prototype
+                // surface rather than by an entry on the module.
+                let is_class = crate::api::has_surface(&format!("{name}.prototype"));
+                if !is_class
+                    && crate::api::callable(module, name).is_none()
                     && crate::api::property(module, name).is_none()
                 {
                     self.err(span, format!("`{module}.{name}` is not supported"));
+                }
+                if is_class {
+                    return;
                 }
                 if let Some(sym) = self.binding_sym(binding) {
                     self.a.imports.insert(sym, (module.to_string(), name.to_string()));
@@ -1181,9 +1190,9 @@ impl<'a> Infer<'a> {
         c: &'a CallExpression<'a>,
         span: Span,
     ) -> Ty {
-        let (params, ret, min) = match dep {
+        let (params, ret, min, variadic) = match dep {
             Dep::Builtin(m) => match crate::api::callable(m, prop) {
-                Some(sg) => (sg.params, sg.ret, sg.min),
+                Some(sg) => (sg.params, sg.ret, sg.min, sg.variadic),
                 None => {
                     self.err(span, format!("`{m}.{prop}` is not supported"));
                     return Ty::Num;
@@ -1197,17 +1206,27 @@ impl<'a> Infer<'a> {
                 };
                 let sig = self.a.fns[k].clone();
                 let ret = if sig.is_async { Ty::Promise(Box::new(sig.ret)) } else { sig.ret };
-                (sig.params, ret, sig.min_args)
+                (sig.params, ret, sig.min_args, false)
             }
         };
         let n = c.arguments.len();
-        if n < min || n > params.len() {
+        if n < min || (!variadic && n > params.len()) {
             self.err(c.span, format!("`{prop}` takes {min}..{} argument(s)", params.len()));
         }
-        for (arg, want) in c.arguments.iter().zip(&params) {
-            if let Some(e) = arg.as_expression() {
-                let got = self.tc_expr(e, Some(want));
-                self.check_assign(e.span(), &got, want);
+        for (i, arg) in c.arguments.iter().enumerate() {
+            let Some(e) = arg.as_expression() else { continue };
+            match params.get(i) {
+                Some(want) => {
+                    let got = self.tc_expr(e, Some(want));
+                    self.check_assign(e.span(), &got, want);
+                }
+                // Past the declared parameters, which is where a variadic
+                // member's arguments live. They still have to be typed:
+                // `build.rs` reads the type of each to decide how to write it,
+                // and one nobody typed is a literal with no layout.
+                None => {
+                    self.tc_expr(e, None);
+                }
             }
         }
         ret
@@ -1697,6 +1716,9 @@ impl<'a> Infer<'a> {
                     // constructor, so naming one in an annotation is all a
                     // program can do with the name.
                     "Stats" | "BigIntStats" => return Ty::Stats,
+                    "Date" => return Ty::Date,
+                    "WriteStream" | "ReadStream" => return Ty::Stdio,
+                    "Console" => return Ty::Console,
                     "FileHandle" => return Ty::FileHandle,
                     // Both come out of `net/promises`, so naming one in an
                     // annotation is all a program can do with the name.
@@ -5390,6 +5412,57 @@ impl<'a> Infer<'a> {
             }
             return Ty::TextDecoder;
         }
+        // `new Date()` is the clock, `new Date(ms)` an instant, and
+        // `new Date(y, mo, ...)` a local civil time. The string form is absent
+        // for the reason `Date.parse` is: matching node means V8's own parser,
+        // and answering NaN where node answers a number is a divergence.
+        if cname == "Date" {
+            let n_args = n.arguments.len();
+            if n_args == 1 {
+                if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
+                    let got = self.tc_expr(e, Some(&Ty::Num));
+                    if got.inner() == &Ty::Str {
+                        self.err(
+                            e.span(),
+                            "`new Date(string)` is not built: parsing a date outside the ISO form is V8's own grammar, and answering NaN where node answers a number would be a divergence",
+                        );
+                    } else if got.inner() != &Ty::Num {
+                        self.err(e.span(), format!("`new Date` takes a number of milliseconds; this is a {got}"));
+                    }
+                }
+            } else {
+                for arg in &n.arguments {
+                    if let Some(e) = arg.as_expression() {
+                        self.tc_expr(e, Some(&Ty::Num));
+                    }
+                }
+                if n_args > 7 {
+                    self.err(n.span, "`new Date` takes at most a year through milliseconds");
+                }
+            }
+            return Ty::Date;
+        }
+        // `new Console(stdout, stderr)`. node also takes an options object;
+        // that form needs `inspectOptions`, none of which are honoured, so it
+        // is refused rather than accepted and ignored.
+        if cname == "Console" {
+            let n_args = n.arguments.len();
+            if n_args == 0 || n_args > 2 {
+                self.err(n.span, "`new Console` takes a stream to write to and optionally one for errors");
+            }
+            for arg in &n.arguments {
+                if let Some(e) = arg.as_expression() {
+                    let got = self.tc_expr(e, Some(&Ty::Stdio));
+                    if got.inner() != &Ty::Stdio {
+                        self.err(
+                            e.span(),
+                            format!("`new Console` takes a writable stream such as `process.stdout`; this is a {got}"),
+                        );
+                    }
+                }
+            }
+            return Ty::Console;
+        }
         if cname == "TextEncoder" {
             if !n.arguments.is_empty() {
                 self.err(n.span, "`new TextEncoder` takes no arguments; it is always UTF-8");
@@ -5746,6 +5819,36 @@ impl<'a> Infer<'a> {
                 }
                 return sig.ret;
             }
+            // `util.types.isDate(x)`, whose object is itself a member
+            // expression rather than a namespace. The surface is named for the
+            // pair, so nothing else has to know it is nested.
+            if let Expression::StaticMemberExpression(outer) = &m.object {
+                if let Some(Dep::Builtin(base)) = self.module_of(&outer.object) {
+                    let nested = format!("{base}.{}", outer.property.name);
+                    // `SURFACES` is per-file, so the table itself is what says
+                    // whether this pair names one.
+                    if crate::api::has_surface(&nested) {
+                        let Some(entry) = crate::api::find(&nested, &prop) else {
+                            self.err(m.span, format!("`{nested}.{prop}` is not supported"));
+                            return Ty::Num;
+                        };
+                        if matches!(entry.lower, crate::api::Lower::Todo) {
+                            self.err(
+                                m.span,
+                                format!("`{nested}.{prop}` is declared but not implemented yet"),
+                            );
+                            return Ty::Num;
+                        }
+                        let sg = entry.sig(&Ty::Void);
+                        for arg in &c.arguments {
+                            if let Some(e) = arg.as_expression() {
+                                self.tc_expr(e, None);
+                            }
+                        }
+                        return sg.ret;
+                    }
+                }
+            }
             if let Some(dep) = self.module_of(&m.object) {
                 return self.tc_module_call(dep, &prop, c, m.span);
             }
@@ -5782,19 +5885,53 @@ impl<'a> Infer<'a> {
                     // table: this checks the argument is a type the walk can
                     // write, and `build.rs` emits the walk.
                     "JSON" if prop == "stringify" => return self.json_stringify(c, m.span),
-                    "console" if prop == "log" || prop == "error" || prop == "warn" || prop == "info" => {
+                    // The members whose whole job is a counter or a label
+                    // table come off the table like any other; only the ones
+                    // that print their arguments are checked here, because
+                    // what console refuses to print is part of its surface.
+                    "console"
+                        if crate::api::find("console", &prop).is_some_and(|m| {
+                            matches!(m.lower, crate::api::Lower::Rt(..))
+                        }) =>
+                    {
+                        let entry = crate::api::find("console", &prop).expect("checked");
+                        let sg = entry.sig(&Ty::Void);
+                        let n = c.arguments.len();
+                        if !sg.variadic && n > sg.params.len() {
+                            self.err(
+                                c.span,
+                                format!(
+                                    "`console.{prop}` takes at most {} argument(s), got {n}",
+                                    sg.params.len()
+                                ),
+                            );
+                        }
+                        for (arg, want) in c.arguments.iter().zip(&sg.params) {
+                            if let Some(e) = arg.as_expression() {
+                                self.tc_expr(e, Some(want));
+                            }
+                        }
+                        return sg.ret;
+                    }
+                    "console"
+                        if matches!(
+                            prop.as_str(),
+                            "log" | "error" | "warn" | "info" | "debug" | "dir"
+                                | "group" | "groupCollapsed" | "assert"
+                                | "table"
+                        ) =>
+                    {
                         for arg in &c.arguments {
                             if let Some(e) = arg.as_expression() {
                                 let t = self.tc_expr(e, None);
+                                // An array, an object and a tuple print
+                                // through the `util.inspect` walk `build.rs`
+                                // emits. What is left here is what has no
+                                // written form yet, and each says so by name.
                                 if matches!(
                                     t.inner(),
-                                    Ty::Array(_)
-                                        | Ty::TypedArray(_)
-                                        | Ty::Class(_)
-                                        | Ty::Void
-                                        | Ty::Shape(_)
-                                )
-                                {
+                                    Ty::TypedArray(_) | Ty::Class(_) | Ty::Void
+                                ) {
                                     self.err(e.span(), format!("console.log cannot print a `{t}`"));
                                 }
                             }
@@ -5913,7 +6050,39 @@ impl<'a> Infer<'a> {
                             Ty::Url.opt_with(crate::ty::Nullish::NULL)
                         };
                     }
-                    "Date" if prop == "now" => return Ty::Num,
+                    // Every `Date` static off the table, so adding one is
+                    // a line in `src/api/date.rs` and nothing here.
+                    "Date" => {
+                        let Some(entry) = crate::api::find("Date", &prop) else {
+                            self.err(m.span, format!("`Date.{prop}` is not a member of `Date`"));
+                            return Ty::Num;
+                        };
+                        if matches!(entry.lower, crate::api::Lower::Todo) {
+                            self.err(
+                                m.span,
+                                format!("`Date.{prop}` is declared but not implemented yet"),
+                            );
+                            return Ty::Num;
+                        }
+                        let sg = entry.sig(&Ty::Void);
+                        let n = c.arguments.len();
+                        if n < sg.min || (!sg.variadic && n > sg.params.len()) {
+                            self.err(
+                                c.span,
+                                format!(
+                                    "`Date.{prop}` takes {}..{} argument(s), got {n}",
+                                    sg.min,
+                                    sg.params.len()
+                                ),
+                            );
+                        }
+                        for (arg, want) in c.arguments.iter().zip(&sg.params) {
+                            if let Some(e) = arg.as_expression() {
+                                self.tc_expr(e, Some(want));
+                            }
+                        }
+                        return sg.ret;
+                    }
                     "Promise" => {
                         let arg = c.arguments.first().and_then(|a| a.as_expression());
                         return match prop.as_str() {
@@ -6431,16 +6600,27 @@ impl<'a> Infer<'a> {
             // iterator, generator, promise and group methods still are.
             if let Some(sg) = crate::api::method(&recv, &prop).map(|m| m.sig(&recv)) {
                 let n = c.arguments.len();
-                if n < sg.min || n > sg.params.len() {
+                if n < sg.min || (!sg.variadic && n > sg.params.len()) {
                     self.err(
                         c.span,
                         format!("`{prop}` takes {}..{} argument(s), got {n}", sg.min, sg.params.len()),
                     );
                 }
-                for (arg, want) in c.arguments.iter().zip(&sg.params) {
-                    if let Some(e) = arg.as_expression() {
-                        let got = self.tc_expr(e, Some(want));
-                        self.check_assign(e.span(), &got, want);
+                for (i, arg) in c.arguments.iter().enumerate() {
+                    let Some(e) = arg.as_expression() else { continue };
+                    match sg.params.get(i) {
+                        Some(want) => {
+                            let got = self.tc_expr(e, Some(want));
+                            self.check_assign(e.span(), &got, want);
+                        }
+                        // Past the declared parameters, which is where a
+                        // variadic member's arguments live. They still have to
+                        // be typed: `build.rs` reads the type of each to decide
+                        // how to write it, and one nobody typed is a literal
+                        // with no layout.
+                        None => {
+                            self.tc_expr(e, None);
+                        }
                     }
                 }
                 return if make_opt { sg.ret.opt() } else { sg.ret };
@@ -6496,7 +6676,7 @@ impl<'a> Infer<'a> {
                         return Ty::Num;
                     };
                     let n = c.arguments.len();
-                    if n < sg.min || n > sg.params.len() {
+                    if n < sg.min || (!sg.variadic && n > sg.params.len()) {
                         self.err(c.span, format!("`{member}` takes {}..{} argument(s)", sg.min, sg.params.len()));
                     }
                     for (arg, want) in c.arguments.iter().zip(&sg.params) {
@@ -6527,7 +6707,7 @@ impl<'a> Infer<'a> {
                 }
                 if let Some(sg) = crate::api::callable("", &name) {
                     let n = c.arguments.len();
-                    if n < sg.min || n > sg.params.len() {
+                    if n < sg.min || (!sg.variadic && n > sg.params.len()) {
                         self.err(c.span, format!("`{name}` takes {}..{} argument(s)", sg.min, sg.params.len()));
                     }
                     for (arg, want) in c.arguments.iter().zip(&sg.params) {
@@ -7732,11 +7912,30 @@ impl<'a> Infer<'a> {
                         for arg in &c.arguments {
                             if let Some(e) = arg.as_expression() {
                                 self.rp_expr(e);
+                                // Printing a map or a set walks the same dense
+                                // snapshot iterating one does, and the runtime
+                                // hands those back as doubles whatever the
+                                // fixpoint decided about the element.
+                                if let Some(t) = self.a.ty.get(&e.node_id()).cloned() {
+                                    self.demote_for_snapshot(&t);
+                                }
                             }
                         }
                         return Repr::F64;
                     }
-                    "Date" => return Repr::Int,
+                    "Date" => {
+                        for arg in &c.arguments {
+                            if let Some(e) = arg.as_expression() {
+                                self.rp_expr(e);
+                            }
+                        }
+                        // `now` is the clock, which the runtime answers as an
+                        // i64. Every other static comes back from a helper
+                        // whose return type in `src/rt.rs` is a double, and an
+                        // epoch millisecond outside the integer range is
+                        // exactly what `Date.UTC` can produce.
+                        return if prop == "now" { Repr::Int } else { Repr::F64 };
+                    }
                     "Math" => {
                         // No arguments at all is not "every argument is an
                         // integer": `Math.min()` is +Infinity, which is the one
