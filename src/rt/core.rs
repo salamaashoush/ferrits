@@ -20,6 +20,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_obj_release", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_free", "void", &["ptr", "i64"], Flag::NOUNWIND),
     rt("ts_alloc", "ptr", &["i64"], Flag::NOUNWIND),
+    rt("ts_alloc_raw", "ptr", &["i64", "i32"], Flag::NOUNWIND),
     rt("ts_oob", "void", &["i64", "i64"], f3(Flag::NORETURN, Flag::COLD, Flag::NOUNWIND)),
     rt("ts_current_exc", "ptr", &[], Flag::NOUNWIND),
     // `String(e)`, which for an error is its name and its message. It reads

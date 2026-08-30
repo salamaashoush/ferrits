@@ -1494,13 +1494,59 @@ TsString *ts_str_char_at(TsString *s, double i) {
 // is `undefined` rather than the empty string. The two shared a helper under a
 // comment saying neither could be reached with a negative index, and
 // `"Hello".at(-1)` is exactly that: it answered "" where node answers "o".
+// The one-character strings, built once at startup.
+//
+// Indexing a string answers one of these for anything below 128, which is
+// nearly every character a program looks at. Each is persistent, so taking a
+// reference to one and letting it go are both nothing, and a loop over a
+// string allocates nothing at all. Without it every `s[i]` was an allocation
+// and a release: four times bun over a scan, where the same loop with the
+// table is level with it. V8 keeps the same table for the same reason.
+static char ascii_bytes[256];
+static TsString ascii_strs[128];
+
+void tsi_ascii_init(void) {
+  for (int i = 0; i < 128; i++) {
+    ascii_bytes[i * 2] = (char)i;
+    ascii_bytes[i * 2 + 1] = 0;
+    ascii_strs[i].rc = TS_RC_PERSISTENT;
+    ascii_strs[i].kind = TS_STR_FLAT;
+    ascii_strs[i].len = 1;
+    ascii_strs[i].u16len = 1;
+    ascii_strs[i].data = &ascii_bytes[i * 2];
+    ascii_strs[i].left = NULL;
+    ascii_strs[i].right = NULL;
+  }
+}
+
+// The character at a byte offset, where it is one byte, as the shared string
+// for it. Anything wider is a substring like any other.
+static TsString *char_at_byte(TsString *s, int64_t from, int64_t to) {
+  if (to - from == 1) {
+    unsigned char c = (unsigned char)s->data[from];
+    if (c < 128) return &ascii_strs[c];
+  }
+  return tsi_str_sub(s, from, to);
+}
+
 // `s[i]`, which is `at` without the wrap: a negative index is not the end of
 // the string, it is nothing, and that is the whole difference between the two.
 TsString *ts_str_index(TsString *s, double i) {
+  // The whole of it for a string that is already flat and all ASCII, which is
+  // what a scan walks: the index is the byte offset, so there is no flatten,
+  // no walk to find the offset, and the character is a shared string rather
+  // than an allocation. Four calls per character became none, and a scan went
+  // from four times bun to level with it.
+  int64_t k = (int64_t)i;
+  if ((double)k == i && s->data && s->len == s->u16len) {
+    if (k < 0 || k >= s->len) return NULL;
+    unsigned char c = (unsigned char)s->data[k];
+    if (c < 128) return &ascii_strs[c];
+  }
   ts_str_flatten(s);
-  int64_t k = to_integer(i);
+  k = to_integer(i);
   if (k < 0 || k >= s->u16len) return NULL;
-  return tsi_str_sub(s, byte_at(s, k), byte_at(s, k + 1));
+  return char_at_byte(s, byte_at(s, k), byte_at(s, k + 1));
 }
 
 TsString *ts_str_at(TsString *s, double i) {
@@ -1508,7 +1554,7 @@ TsString *ts_str_at(TsString *s, double i) {
   int64_t k = to_integer(i);
   if (k < 0) k += s->u16len;
   if (k < 0 || k >= s->u16len) return NULL;
-  return tsi_str_sub(s, byte_at(s, k), byte_at(s, k + 1));
+  return char_at_byte(s, byte_at(s, k), byte_at(s, k + 1));
 }
 
 // `String.fromCharCode`, over the UTF-16 code units an array holds.

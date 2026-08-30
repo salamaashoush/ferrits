@@ -371,6 +371,7 @@ extern void *tsi_null;
 void ts_set_null(void *singleton);
 
 void *ts_alloc(int64_t size);
+void *ts_alloc_raw(int64_t size, int32_t kind);
 void ts_free(void *p, int64_t size);
 void ts_obj_dup(void *p);
 int32_t ts_obj_release(void *p);

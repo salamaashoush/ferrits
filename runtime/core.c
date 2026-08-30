@@ -1,6 +1,7 @@
 // Reference counting, the bump allocator the counts hand blocks back to, and
 // the allocation statistics `--stats` reads.
 #include "rt.h"
+#include "text.h"
 
 #include <pthread.h>
 
@@ -260,7 +261,12 @@ void tsi_big_free(void *p, size_t n) {
 // something this side could define.
 void *tsi_null = NULL;
 
-void ts_set_null(void *singleton) { tsi_null = singleton; }
+void ts_set_null(void *singleton) {
+  tsi_null = singleton;
+  // Every program calls this once before anything else runs, which is where
+  // the one-character strings are built.
+  tsi_ascii_init();
+}
 
 void *ts_alloc(int64_t size) {
   char *raw = tsi_bump_k((size_t)size + TS_HDR, TS_K_OBJECT);
@@ -268,6 +274,21 @@ void *ts_alloc(int64_t size) {
   TsHeader *h = ts_header(raw + TS_HDR);
   h->rc = 1;
   h->kind = TS_OBJ_PLAIN;
+  return raw + TS_HDR;
+}
+
+// The same block with its payload left alone, for a caller that writes every
+// byte of it before anything reads one.
+//
+// A union's cell is that caller: it stores its member and its tag immediately,
+// so zeroing the eight bytes first is a write nothing reads. It is one call
+// per union a program builds, which is the whole of what a union costs over a
+// value an engine would have tagged in a register.
+void *ts_alloc_raw(int64_t size, int32_t kind) {
+  char *raw = tsi_bump_k((size_t)size + TS_HDR, TS_K_OBJECT);
+  TsHeader *h = ts_header(raw + TS_HDR);
+  h->rc = 1;
+  h->kind = kind;
   return raw + TS_HDR;
 }
 

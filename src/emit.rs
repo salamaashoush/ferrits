@@ -1769,9 +1769,15 @@ impl<'a> Emitter<'a> {
             // high bits of `kind` a discriminated union's member carries.
             RValue::SumNew { tag, value } => {
                 let (v, ll) = self.operand(b, value);
-                self.rt_used("ts_alloc");
+                // The tag goes in with the header and the payload is written
+                // straight after, so nothing reads the eight bytes before they
+                // are set and zeroing them first is a write for nobody.
+                self.rt_used("ts_alloc_raw");
                 let p = self.t();
-                self.line(format!("{p} = call ptr @ts_alloc(i64 8)"));
+                self.line(format!(
+                    "{p} = call ptr @ts_alloc_raw(i64 8, i32 {})",
+                    TS_OBJ_PLAIN | (*tag << 8)
+                ));
                 // A `boolean` is one bit in a register and eight bytes in the
                 // cell, so it widens on the way in and truncates on the way
                 // out. Storing the `i1` would leave seven bytes of whatever
@@ -1785,9 +1791,6 @@ impl<'a> Emitter<'a> {
                     (v, ll)
                 };
                 self.line(format!("store {ll} {v}, ptr {p}"));
-                let kp = self.t();
-                self.line(format!("{kp} = getelementptr inbounds i8, ptr {p}, i64 -4"));
-                self.line(format!("store i32 {}, ptr {kp}", TS_OBJ_PLAIN | (*tag << 8)));
                 (p, "ptr".into())
             }
             RValue::SumTag(o) => {
