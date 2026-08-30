@@ -120,6 +120,27 @@ impl<'a> Infer<'a> {
                 // narrowest type the expression can have, which for everything
                 // this compiler holds is the one it already has.
                 if is_const_assertion(&a.type_annotation) {
+                    // `[a, b] as const` is a pair rather than a list of
+                    // whatever the two have in common, which is the whole
+                    // reason a program writes it: without the assertion the
+                    // elements are joined and the positions are lost.
+                    if let Expression::ArrayExpression(arr) = &a.expression {
+                        if !arr.elements.is_empty() && hint.is_none() {
+                            let mut items = Vec::new();
+                            let mut ok = true;
+                            for el in &arr.elements {
+                                match el.as_expression() {
+                                    Some(x) => items.push(self.tc_expr(x, None)),
+                                    None => ok = false,
+                                }
+                            }
+                            if ok {
+                                let t = Ty::Tuple(items);
+                                self.set_ty(a.expression.node_id(), t.clone());
+                                return t;
+                            }
+                        }
+                    }
                     return self.tc_expr(&a.expression, hint);
                 }
                 let want = self.resolve(&a.type_annotation);

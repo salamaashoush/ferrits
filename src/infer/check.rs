@@ -279,6 +279,9 @@ impl<'a> Infer<'a> {
             // goes the other way: which member is in the cell is not known
             // until it narrows.
             (Ty::Undef | Ty::Null, Ty::Unknown) => true,
+            // A value that may be absent is one an `unknown` admits: absent is
+            // the null pointer there too, and what is present has to fit.
+            (Ty::Opt(inner, _), Ty::Unknown) => self.compatible(inner, want),
             (g, Ty::Sum(_) | Ty::Unknown) => match self.a.tagged_members(want) {
                 Some(ms) => ms.iter().any(|m| self.compatible(g, m)),
                 None => false,

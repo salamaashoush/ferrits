@@ -1630,9 +1630,15 @@ impl<'a> Infer<'a> {
                         // variadic member's arguments live. They still have to
                         // be typed: `build.rs` reads the type of each to decide
                         // how to write it, and one nobody typed is a literal
-                        // with no layout.
+                        // with no layout. The last declared parameter is what
+                        // they are, which is what makes `push` over a set of
+                        // string literals accept one.
                         None => {
-                            self.tc_expr(e, None);
+                            let want = sg.params.last().cloned();
+                            let got = self.tc_expr(e, want.as_ref());
+                            if let Some(w) = &want {
+                                self.check_assign(e.span(), &got, w);
+                            }
                         }
                     }
                 }

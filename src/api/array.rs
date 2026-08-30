@@ -15,11 +15,13 @@ use super::*;
 
 members! {
     "Array.prototype" {
-        fn push(Elem) -> Num = Lower::Custom(crate::build::lower::array::method);
+        // Variadic, as they are in JavaScript: `push(a, b)` appends both. The
+        // lowering already walked every argument; only the arity said one.
+        rest push(Elem) -> Num = Lower::Custom(crate::build::lower::array::method);
         // The lib types these as `T | undefined`, and they are.
         fn pop() -> (Opt<Elem>) = Lower::Custom(crate::build::lower::array::method);
         fn shift() -> (Opt<Elem>) = Lower::Custom(crate::build::lower::array::method);
-        fn unshift(Elem) -> Num = Lower::Custom(crate::build::lower::array::method);
+        rest unshift(Elem) -> Num = Lower::Custom(crate::build::lower::array::method);
 
         fn indexOf(Elem) -> Num = Lower::Custom(crate::build::lower::array::method);
         fn lastIndexOf(Elem) -> Num = Lower::Custom(crate::build::lower::array::method);
