@@ -8,6 +8,7 @@
 #include "rt.h"
 #include "text.h"
 #include "collections.h"
+#include "regexp.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -108,30 +109,49 @@ typedef int64_t (*TsReFn)(const char *d, int64_t len, int64_t from, int64_t *cap
 // with more is refused where it is written, so nothing here can overflow it.
 #define TS_RE_MAX_CAPS 16
 
-int32_t ts_re_test(TsString *s, void *fn) {
+// One matcher, whichever engine holds it.
+//
+// A pattern written down is a function the compiler emitted; one that arrived
+// as a string is an object the runtime parsed. Every operation below wants the
+// same thing from either, so it asks through here rather than knowing which it
+// has. `rx` is null for the emitted kind, and that is the whole of the
+// difference.
+static int64_t re_run(void *fn, TsRegExp *rx, TsString *s, const char *d, int64_t from,
+                      int64_t *caps) {
+  if (rx) return tsi_regexp_find(rx, d, s->len, from, s->u16len == s->len, caps);
+  return ((TsReFn)fn)(d, s->len, from, caps);
+}
+
+// How many groups the matcher fills, which the emitted kind is told and the
+// parsed kind knows.
+static int32_t re_groups(TsRegExp *rx, int32_t declared) {
+  return rx ? tsi_regexp_groups(rx) : declared;
+}
+
+int32_t ts_re_test(TsString *s, void *fn, TsRegExp *rx) {
   if (!s) return 0;
   int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
   const char *d = ts_str_flatten(s);
-  return ((TsReFn)fn)(d, s->len, 0, caps) >= 0;
+  return re_run(fn, rx, s, d, 0, caps) >= 0;
 }
 
 // Where a match begins, as the UTF-16 index a program counts in, or -1.
-double ts_re_search(TsString *s, void *fn) {
+double ts_re_search(TsString *s, void *fn, TsRegExp *rx) {
   if (!s) return -1;
   int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
   const char *d = ts_str_flatten(s);
-  int64_t at = ((TsReFn)fn)(d, s->len, 0, caps);
+  int64_t at = re_run(fn, rx, s, d, 0, caps);
   if (at < 0) return -1;
   return (double)tsi_str_u16_at(s, at);
 }
 
 // The bytes of a match, for a caller stepping them itself. `caps` is the
 // caller's, so the group offsets are readable after this returns.
-int64_t ts_re_find(TsString *s, void *fn, int64_t from, int64_t *caps) {
+int64_t ts_re_find(TsString *s, void *fn, TsRegExp *rx, int64_t from, int64_t *caps) {
   if (!s) return -1;
   const char *d = ts_str_flatten(s);
   if (from > s->len) return -1;
-  return ((TsReFn)fn)(d, s->len, from, caps);
+  return re_run(fn, rx, s, d, from, caps);
 }
 
 // Where the next attempt starts after a match, which is one character on when
@@ -184,17 +204,18 @@ static void expand(ReBuf *out, const char *d, TsString *rep, const int64_t *caps
   }
 }
 
-TsString *ts_re_replace(TsString *s, void *fn, int32_t ngroups, TsString *rep,
+TsString *ts_re_replace(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups, TsString *rep,
                         int32_t global) {
   if (!s) return NULL;
   const char *d = ts_str_flatten(s);
   int64_t len = s->len;
+  ngroups = re_groups(rx, ngroups);
   int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
   ReBuf out = {0};
   int64_t at = 0;
   int any = 0;
   while (at <= len) {
-    int64_t start = ((TsReFn)fn)(d, len, at, caps);
+    int64_t start = re_run(fn, rx, s, d, at, caps);
     if (start < 0) break;
     any = 1;
     re_put(&out, d + at, (size_t)(start - at));
@@ -215,7 +236,7 @@ TsString *ts_re_replace(TsString *s, void *fn, int32_t ngroups, TsString *rep,
   return re_take(&out);
 }
 
-TsArray *ts_re_split(TsString *s, void *fn) {
+TsArray *ts_re_split(TsString *s, void *fn, TsRegExp *rx) {
   TsArray *parts = ts_array_new(8, 0, &ts_elem_str);
   if (!s) return parts;
   const char *d = ts_str_flatten(s);
@@ -224,7 +245,7 @@ TsArray *ts_re_split(TsString *s, void *fn) {
   // Splitting the empty string on a pattern that matches it answers nothing,
   // which is the one case the loop below would get wrong.
   if (len == 0) {
-    if (((TsReFn)fn)(d, len, 0, caps) < 0) {
+    if (re_run(fn, rx, s, d, 0, caps) < 0) {
       TsString **slot = ts_array_push_slot(parts);
       *slot = tsi_str_sub(s, 0, 0);
     }
@@ -232,7 +253,7 @@ TsArray *ts_re_split(TsString *s, void *fn) {
   }
   int64_t at = 0, from = 0;
   while (at <= len) {
-    int64_t start = ((TsReFn)fn)(d, len, at, caps);
+    int64_t start = re_run(fn, rx, s, d, at, caps);
     if (start < 0 || start >= len) break;
     if (caps[1] == start) {
       // An empty match splits between characters rather than at one.
@@ -255,14 +276,15 @@ TsArray *ts_re_split(TsString *s, void *fn) {
 
 // What `String.prototype.match` answers without `g`: the whole match and each
 // group, or nothing.
-TsArray *ts_re_match(TsString *s, void *fn, int32_t ngroups) {
+TsArray *ts_re_match(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups) {
   // A match that is not there is the program's `null`, which is a singleton
   // the emitted module owns rather than the null pointer: that one is
   // `undefined`, and a program can tell the two apart.
   if (!s) return tsi_null;
   const char *d = ts_str_flatten(s);
+  ngroups = re_groups(rx, ngroups);
   int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
-  if (((TsReFn)fn)(d, s->len, 0, caps) < 0) return tsi_null;
+  if (re_run(fn, rx, s, d, 0, caps) < 0) return tsi_null;
   TsArray *out = ts_array_new(8, 0, &ts_elem_str);
   for (int g = 0; g <= ngroups; g++) {
     TsString **slot = ts_array_push_slot(out);
@@ -274,7 +296,7 @@ TsArray *ts_re_match(TsString *s, void *fn, int32_t ngroups) {
 
 // Every match, which is what `match` with `g` answers: the matched text alone,
 // with no groups.
-TsArray *ts_re_match_all(TsString *s, void *fn) {
+TsArray *ts_re_match_all(TsString *s, void *fn, TsRegExp *rx) {
   if (!s) return tsi_null;
   const char *d = ts_str_flatten(s);
   int64_t len = s->len;
@@ -283,7 +305,7 @@ TsArray *ts_re_match_all(TsString *s, void *fn) {
   int64_t at = 0;
   int any = 0;
   while (at <= len) {
-    int64_t start = ((TsReFn)fn)(d, len, at, caps);
+    int64_t start = re_run(fn, rx, s, d, at, caps);
     if (start < 0) break;
     any = 1;
     TsString **slot = ts_array_push_slot(out);
@@ -334,18 +356,19 @@ static TsString *call_replacer(TsClosureRef c, int32_t n, TsString **g, double a
   }
 }
 
-TsString *ts_re_replace_fn(TsString *s, void *fn, int32_t ngroups, void *closure,
+TsString *ts_re_replace_fn(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups, void *closure,
                            int32_t global) {
   if (!s || !closure) return s;
   TsClosureRef c = *(TsClosureRef *)closure;
   const char *d = ts_str_flatten(s);
   int64_t len = s->len;
+  ngroups = re_groups(rx, ngroups);
   int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
   ReBuf out = {0};
   int64_t at = 0;
   int any = 0;
   while (at <= len) {
-    int64_t start = ((TsReFn)fn)(d, len, at, caps);
+    int64_t start = re_run(fn, rx, s, d, at, caps);
     if (start < 0) break;
     any = 1;
     re_put(&out, d + at, (size_t)(start - at));

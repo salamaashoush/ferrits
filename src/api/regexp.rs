@@ -49,7 +49,7 @@ use super::*;
 
 members! {
     "RegExp" {
-        fn escape(Str) -> Str = Lower::Todo;
+        fn escape(Str) -> Str = Lower::Rt("ts_regexp_escape", &[Arg::At(0)]);
     }
 
     // The surface of a pattern built at run time. A pattern written down where
@@ -68,6 +68,14 @@ members! {
         prop source() -> Str = Lower::Rt("ts_regexp_source", &[Arg::Recv]);
         prop flags() -> Str = Lower::Rt("ts_regexp_flags", &[Arg::Recv]);
         prop global() -> Bool = Lower::Rt("ts_regexp_global", &[Arg::Recv]);
+        prop ignoreCase() -> Bool = Lower::Rt("ts_regexp_ignore_case", &[Arg::Recv]);
+        prop multiline() -> Bool = Lower::Rt("ts_regexp_multiline", &[Arg::Recv]);
+        prop dotAll() -> Bool = Lower::Rt("ts_regexp_dot_all", &[Arg::Recv]);
+        // Always false, because `y`, `u` and `d` are refused at construction: a
+        // pattern carrying one never becomes an object to ask.
+        prop sticky() -> Bool = Lower::Rt("ts_regexp_sticky", &[Arg::Recv]);
+        prop unicode() -> Bool = Lower::Rt("ts_regexp_unicode", &[Arg::Recv]);
+        prop hasIndices() -> Bool = Lower::Rt("ts_regexp_has_indices", &[Arg::Recv]);
         // Where a `g` pattern carries on from. `test` moves it, which is what
         // lets a program walk every match in one pass over the subject instead
         // of cutting the subject up first.

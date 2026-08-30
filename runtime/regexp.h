@@ -35,6 +35,12 @@ typedef struct TsRegExp TsRegExp;
 // The caller turns that into the thrown `SyntaxError`.
 TsRegExp *ts_regexp_new(TsString *source, TsString *flags);
 
+// What `runtime/regex.c` runs a dynamic pattern through. `caps` takes the whole
+// match and every group as byte offsets, exactly as an emitted matcher fills it.
+int64_t tsi_regexp_find(TsRegExp *r, const char *d, int64_t len, int64_t from, int ascii,
+                        int64_t *caps);
+int32_t tsi_regexp_groups(TsRegExp *r);
+
 void ts_regexp_dup(TsRegExp *r);
 void ts_regexp_drop(TsRegExp *r);
 
@@ -45,6 +51,13 @@ int64_t ts_regexp_search(TsRegExp *r, TsString *subject);
 TsString *ts_regexp_source(TsRegExp *r);
 TsString *ts_regexp_flags(TsRegExp *r);
 int32_t ts_regexp_global(TsRegExp *r);
+int32_t ts_regexp_ignore_case(TsRegExp *r);
+int32_t ts_regexp_multiline(TsRegExp *r);
+int32_t ts_regexp_dot_all(TsRegExp *r);
+int32_t ts_regexp_sticky(TsRegExp *r);
+int32_t ts_regexp_unicode(TsRegExp *r);
+int32_t ts_regexp_has_indices(TsRegExp *r);
+TsString *ts_regexp_escape(TsString *s);
 int64_t ts_regexp_last_index(TsRegExp *r);
 void ts_regexp_set_last_index(TsRegExp *r, double v);
 

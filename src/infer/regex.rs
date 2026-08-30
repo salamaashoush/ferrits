@@ -58,10 +58,48 @@ impl<'a> Infer<'a> {
             return None;
         }
         let at = self.tc_expr(first, None);
-        if at != Ty::Regex {
+        if at != Ty::Regex && *at.inner() != Ty::RegExp {
             // `split` and `match` over a string are the table's, and so is a
             // `replace` whose pattern is a plain string.
             return None;
+        }
+        // A pattern that arrived as a string has no group count and no flags
+        // until it is built, and two of these answer a different type depending
+        // on them. Those say so; the rest are the same either way.
+        if *at.inner() == Ty::RegExp {
+            return Some(match prop {
+                "search" => Ty::Num,
+                "split" => Ty::Array(Box::new(Ty::Str)),
+                "replace" | "replaceAll" => {
+                    let Some(rep) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
+                        self.err(span, format!("`{prop}` needs a replacement"));
+                        return Some(Ty::Str);
+                    };
+                    let rt = self.tc_expr(rep, Some(&Ty::Str));
+                    if matches!(rt.inner(), Ty::Fn(_)) {
+                        self.err(
+                            span,
+                            "a replacement function is called with one argument per group, and \
+                             a pattern built at run time has no group count until it is; write \
+                             the pattern down, or replace with a string",
+                        );
+                    } else {
+                        self.check_assign(rep.span(), &rt, &Ty::Str);
+                    }
+                    Ty::Str
+                }
+                other => {
+                    self.err(
+                        span,
+                        format!(
+                            "`{other}` over a pattern built at run time answers a different \
+                             type depending on its `g` flag, which is not known here; write the \
+                             pattern down, or use `test`, `search`, `split` or `replace`"
+                        ),
+                    );
+                    Ty::Num
+                }
+            });
         }
         let global = self.regex_at(first).is_some_and(|i| self.a.regexes[i as usize].flags.global);
         Some(match prop {

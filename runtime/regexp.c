@@ -1156,6 +1156,76 @@ int64_t ts_regexp_search(TsRegExp *r, TsString *subject) {
   return tsi_utf8_measure(d, (size_t)at);
 }
 
+// The shape `runtime/regex.c` drives a matcher through, so a pattern that
+// arrived as a string and one the compiler emitted are the same thing to every
+// operation over a whole subject.
+int64_t tsi_regexp_find(TsRegExp *r, const char *d, int64_t len, int64_t from, int ascii,
+                        int64_t *caps) {
+  if (from > len) return -1;
+  for (uint32_t k = 0; k <= r->groups; k++) {
+    caps[2 * k] = -1;
+    caps[2 * k + 1] = -1;
+  }
+  int64_t end = 0;
+  int64_t at = search_from(r, (const unsigned char *)d, len, from, ascii, caps, &end);
+  if (at < 0) return -1;
+  caps[0] = at;
+  caps[1] = end;
+  return at;
+}
+
+int32_t tsi_regexp_groups(TsRegExp *r) { return (int32_t)r->groups; }
+
 TsString *ts_regexp_source(TsRegExp *r) { return r->source; }
 TsString *ts_regexp_flags(TsRegExp *r) { return r->flags_text; }
 int32_t ts_regexp_global(TsRegExp *r) { return r->global; }
+int32_t ts_regexp_ignore_case(TsRegExp *r) { return r->ignore_case; }
+int32_t ts_regexp_multiline(TsRegExp *r) { return r->multiline; }
+int32_t ts_regexp_dot_all(TsRegExp *r) { return r->dot_all; }
+// Declared and always false: `y` and `u` are flags this engine refuses at
+// construction, so a pattern that has one never gets this far.
+int32_t ts_regexp_sticky(TsRegExp *r) { (void)r; return 0; }
+int32_t ts_regexp_unicode(TsRegExp *r) { (void)r; return 0; }
+int32_t ts_regexp_has_indices(TsRegExp *r) { (void)r; return 0; }
+
+// `RegExp.escape`, which answers a pattern matching the argument literally.
+//
+// The specification escapes the first character by code point when it could
+// start an identifier, and every syntax character wherever it appears, which is
+// what node prints as `\x61` for a leading `a`.
+TsString *ts_regexp_escape(TsString *s) {
+  const char *d = ts_str_flatten(s);
+  int64_t n = ts_str_bytes(s);
+  // Four bytes is the most any one input byte becomes (`\xNN`).
+  char *out = tsi_bump_k((size_t)n * 4 + 1, TS_K_STR_DATA);
+  int64_t m = 0;
+  static const char *hex = "0123456789abcdef";
+  for (int64_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)d[i];
+    int lead = (i == 0)
+               && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                   || (c >= '0' && c <= '9') || c == '_' || c == '$');
+    if (lead || c == '-' ) {
+      out[m++] = '\\';
+      out[m++] = 'x';
+      out[m++] = hex[c >> 4];
+      out[m++] = hex[c & 15];
+      continue;
+    }
+    if (strchr("^$\\.*+?()[]{}|/", (char)c) && c != 0) {
+      out[m++] = '\\';
+      out[m++] = (char)c;
+      continue;
+    }
+    switch (c) {
+      case '\t': out[m++] = '\\'; out[m++] = 't'; break;
+      case '\n': out[m++] = '\\'; out[m++] = 'n'; break;
+      case '\v': out[m++] = '\\'; out[m++] = 'v'; break;
+      case '\f': out[m++] = '\\'; out[m++] = 'f'; break;
+      case '\r': out[m++] = '\\'; out[m++] = 'r'; break;
+      default: out[m++] = (char)c; break;
+    }
+  }
+  out[m] = 0;
+  return tsi_str_known(out, m, m);
+}

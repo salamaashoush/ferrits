@@ -7,7 +7,97 @@
 
 use super::super::*;
 
+/// The matcher argument a pattern written down does not use.
+fn null_rx() -> Operand {
+    Operand::Const(Const::Undef)
+}
+
 impl<'a> Builder<'a> {
+    /// A string member given a pattern that arrived as a string.
+    ///
+    /// The same helpers the compiled path uses, driven through the object
+    /// instead of an emitted function. What is not here is what cannot be
+    /// typed without knowing the pattern: `match` answers an array or an exec
+    /// result depending on the `g` flag, and a replacement function takes one
+    /// argument per group, neither of which is known until the pattern is
+    /// built. Those say so rather than guessing.
+    fn dynamic_regex_method(
+        &mut self,
+        recv: &Operand,
+        prop: &str,
+        c: &'a CallExpression<'a>,
+        first: &'a Expression<'a>,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<Option<(RValue, Ty, Repr)>> {
+        let (prv, pt, pr) = self.expr(first)?;
+        let rx = self.materialise(prv, pt, pr);
+        let fnref = Operand::Const(Const::Undef);
+        match prop {
+            "search" => {
+                let rv = self.rt_call(
+                    "ts_re_search",
+                    vec![recv.clone(), fnref, rx],
+                    ty.clone(),
+                    repr,
+                );
+                Ok(Some((rv, ty, repr)))
+            }
+            "split" => {
+                self.runtime_array(&Ty::Str, "split", span)?;
+                let rv =
+                    self.rt_call("ts_re_split", vec![recv.clone(), fnref, rx], ty.clone(), repr);
+                Ok(Some((rv, ty, repr)))
+            }
+            "replace" | "replaceAll" => {
+                let Some(rep) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
+                    return err(self.file, span, format!("`{prop}` needs a replacement"));
+                };
+                let rt = self.a.ty.get(&rep.node_id()).cloned().unwrap_or(Ty::Str);
+                if matches!(rt.inner(), Ty::Fn(_)) {
+                    return err(
+                        self.file,
+                        span,
+                        "a replacement function is called with one argument per group, and a \
+                         pattern built at run time has no group count until it is; write the \
+                         pattern down, or replace with a string",
+                    );
+                }
+                let (rv, t, r) = self.expr_as(rep, &Ty::Str, Repr::F64)?;
+                let with = self.materialise(rv, t, r);
+                // `replaceAll` is every match whatever the pattern says; for
+                // `replace` it is what the pattern's own `g` flag says, which
+                // only the object knows.
+                let global = if prop == "replaceAll" {
+                    Operand::Const(Const::Bool(true))
+                } else {
+                    self.into_temp(
+                        self.rt_call_args("ts_regexp_global", vec![rx.clone()]),
+                        Ty::Bool,
+                        Repr::Int,
+                    )
+                };
+                let rv = self.rt_call(
+                    "ts_re_replace",
+                    vec![recv.clone(), fnref, rx, Operand::Const(Const::Int(0)), with, global],
+                    Ty::Str,
+                    Repr::F64,
+                );
+                Ok(Some((rv, Ty::Str, Repr::F64)))
+            }
+            _ => err(
+                self.file,
+                span,
+                format!(
+                    "`{prop}` over a pattern built at run time answers a different type \
+                     depending on the pattern's `g` flag, which is not known here; write the \
+                     pattern down, or use `test`, `search`, `split` or `replace`"
+                ),
+            ),
+        }
+    }
+
     /// A pattern's own member, or a string member given one.
     pub(in crate::build) fn regex_method(
         &mut self,
@@ -46,7 +136,7 @@ impl<'a> Builder<'a> {
                     self.runtime_array(&Ty::Str.opt(), "exec", span)?;
                     let rv = self.rt_call(
                         "ts_re_match",
-                        vec![subject, fnref, Operand::Const(Const::Int(i64::from(n)))],
+                        vec![subject, fnref, null_rx(), Operand::Const(Const::Int(i64::from(n)))],
                         ty.clone(),
                         repr,
                     );
@@ -64,30 +154,43 @@ impl<'a> Builder<'a> {
         if !matches!(prop, "replace" | "replaceAll" | "split" | "match" | "search") {
             return Ok(None);
         }
+        // The matcher, as the pair every helper takes: a pattern written down is
+        // the function the emitter wrote for it, and one that arrived as a
+        // string is the object the runtime parsed. Exactly one is set.
+        let dynamic = self
+            .a
+            .ty
+            .get(&first.node_id())
+            .is_some_and(|t| *t.inner() == Ty::RegExp);
+        if dynamic {
+            return self.dynamic_regex_method(recv, prop, c, first, ty, repr, span);
+        }
         let Some(i) = self.regex_at(first) else { return Ok(None) };
         let re = self.a.regexes[i as usize].clone();
         let fnref = self.matcher(i);
+        let rx = null_rx();
         let global = re.flags.global || prop == "replaceAll";
         Ok(Some(match prop {
             "search" => {
-                let rv = self.rt_call("ts_re_search", vec![recv.clone(), fnref], ty.clone(), repr);
+                let rv = self.rt_call("ts_re_search", vec![recv.clone(), fnref, rx], ty.clone(), repr);
                 (rv, ty, repr)
             }
             "split" => {
                 self.runtime_array(&Ty::Str, "split", span)?;
-                let rv = self.rt_call("ts_re_split", vec![recv.clone(), fnref], ty.clone(), repr);
+                let rv = self.rt_call("ts_re_split", vec![recv.clone(), fnref, rx], ty.clone(), repr);
                 (rv, ty, repr)
             }
             "match" => {
                 self.runtime_array(&Ty::Str, "match", span)?;
                 let rv = if re.flags.global {
-                    self.rt_call("ts_re_match_all", vec![recv.clone(), fnref], ty.clone(), repr)
+                    self.rt_call("ts_re_match_all", vec![recv.clone(), fnref, rx], ty.clone(), repr)
                 } else {
                     self.rt_call(
                         "ts_re_match",
                         vec![
                             recv.clone(),
                             fnref,
+                            rx,
                             Operand::Const(Const::Int(i64::from(re.groups))),
                         ],
                         ty.clone(),
@@ -117,6 +220,7 @@ impl<'a> Builder<'a> {
                         vec![
                             recv.clone(),
                             fnref,
+                            rx,
                             Operand::Const(Const::Int(i64::from(re.groups))),
                             f,
                             Operand::Const(Const::Bool(global)),
@@ -133,6 +237,7 @@ impl<'a> Builder<'a> {
                         vec![
                             recv.clone(),
                             fnref,
+                            rx,
                             Operand::Const(Const::Int(i64::from(re.groups))),
                             with,
                             Operand::Const(Const::Bool(global)),
