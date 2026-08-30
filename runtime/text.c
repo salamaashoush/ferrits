@@ -26,6 +26,7 @@ TsString *tsi_str_alloc(char *data, int64_t len) {
   s->left = NULL;
   s->right = NULL;
   s->u16len = u16_len_of(data, len);
+  s->hash = 0;
   return s;
 }
 
@@ -52,6 +53,7 @@ TsString *tsi_str_known(char *data, int64_t len, int64_t u16len) {
   s->left = NULL;
   s->right = NULL;
   s->u16len = u16len;
+  s->hash = 0;
   return s;
 }
 
@@ -83,6 +85,7 @@ TsString *tsi_str_own(char *data, int64_t len, int64_t u16len) {
   s->left = NULL;
   s->right = NULL;
   s->u16len = u16len;
+  s->hash = 0;
   tsi_stat_req_k((size_t)len + 1, TS_K_STR_DATA);
   tsi_stat_reserve((size_t)len + 1);
   return s;
@@ -438,6 +441,7 @@ static TsString *tsi_rope(TsString *a, TsString *b) {
   s->left = a;
   s->right = b;
   s->u16len = a->u16len + b->u16len;
+  s->hash = 0;
   return s;
 }
 
@@ -466,6 +470,7 @@ static TsString *tsi_str_flat_of(TsString **parts, int64_t n, int64_t total) {
   *o = 0;
   s->len = total;
   s->u16len = u16;
+  s->hash = 0;
   return s;
 }
 
@@ -491,6 +496,7 @@ TsString *ts_str_concat(TsString *a, TsString *b) {
     buf[n] = 0;
     s->len = n;
     s->u16len = a->u16len + b->u16len;
+    s->hash = 0;
     return s;
   }
   ts_str_dup(a);
@@ -533,6 +539,7 @@ TsString *tsi_str_grow(int64_t cap, char **bytes) {
   s->left = NULL;
   s->right = NULL;
   s->u16len = 0;
+  s->hash = 0;
   return s;
 }
 
@@ -561,6 +568,10 @@ TsString *ts_str_append_n(TsString **parts, int64_t n) {
     *o = 0;
     acc->len += add;
     acc->u16len += add_u16;
+    // The bytes changed, so what was hashed is not what is here. A builder
+    // that had been used as a key and then appended to would otherwise be
+    // looked up by the hash of what it used to be.
+    acc->hash = 0;
     ts_str_dup(acc);
     return acc;
   }
@@ -580,6 +591,7 @@ TsString *ts_str_append_n(TsString **parts, int64_t n) {
   *o = 0;
   s->len = acc->len + add;
   s->u16len = acc->u16len + add_u16;
+  s->hash = 0;
   return s;
 }
 
@@ -640,6 +652,7 @@ TsString *ts_str_concat_n(TsString **parts, int64_t n) {
   *buf = 0;
   s->len = 0;
   s->u16len = 0;
+  s->hash = 0;
   return s;
 }
 
@@ -909,6 +922,7 @@ TsString *ts_num_to_str(double x) {
   TsString *s = tsi_str_inline(&b);
   s->len = tsi_num_to_buf(x, b);
   s->u16len = s->len;
+  s->hash = 0;
   return s;
 }
 
@@ -936,6 +950,7 @@ TsString *ts_int_to_str(int64_t v) {
   TsString *s = tsi_str_inline(&b);
   s->len = tsi_int_to_buf(v, b);
   s->u16len = s->len;
+  s->hash = 0;
   return s;
 }
 
@@ -945,6 +960,7 @@ TsString *ts_bool_to_str(int32_t b) {
   memcpy(out, b ? "true" : "false", b ? 5u : 6u);
   s->len = b ? 4 : 5;
   s->u16len = s->len;
+  s->hash = 0;
   return s;
 }
 
@@ -995,6 +1011,7 @@ TsString *tsi_str_sub(TsString *s, int64_t from, int64_t to) {
   v->right = NULL;
   // An all-ASCII parent has all-ASCII slices, so the scan is skipped.
   v->u16len = (s->u16len == s->len) ? n : u16_len_of(base + from, n);
+  v->hash = 0;
   return v;
 }
 

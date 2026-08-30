@@ -183,7 +183,38 @@ typedef struct TsString {
   // the two coincide and `u16len == len`, which is the fast path every
   // indexing operation checks first.
   int64_t u16len;
+  // The hash of the bytes, or zero for one that has not been asked for.
+  //
+  // A key looked up in a table is hashed every time it is looked up, and the
+  // same six keys in a loop were hashed six times a turn: the cost of a record
+  // lookup grew with the length of its keys, where an engine that interns its
+  // strings pays it once. A literal carries the answer from the compiler and
+  // never computes one; anything built at run time fills it the first time it
+  // is asked, which is why a literal may be read-only and this still works.
+  //
+  // Zero means "not known": `hash_bytes` never answers zero.
+  int32_t hash;
+  int32_t pad_;
 } TsString;
+
+// Little-endian reads, so a hash computed here and one the compiler computed
+// for the same bytes are the same number on any host. On a little-endian
+// machine both fold to nothing.
+static inline uint64_t tsi_le64(uint64_t v) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  return __builtin_bswap64(v);
+#else
+  return v;
+#endif
+}
+
+static inline uint32_t tsi_le32(uint32_t v) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  return __builtin_bswap32(v);
+#else
+  return v;
+#endif
+}
 
 // A short copy, without a call.
 //

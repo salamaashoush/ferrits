@@ -203,9 +203,10 @@ impl<'a> Emitter<'a> {
             );
             let _ = writeln!(
                 m,
-                "@.str.{i} = private unnamed_addr constant %TsString {{ i32 0, i32 0, i64 {}, ptr @.sdata.{i}, ptr null, ptr null, i64 {} }}",
+                "@.str.{i} = private unnamed_addr constant %TsString {{ i32 0, i32 0, i64 {}, ptr @.sdata.{i}, ptr null, ptr null, i64 {}, i32 {}, i32 0 }}, align 16",
                 bytes.len(),
-                s.encode_utf16().count()
+                s.encode_utf16().count(),
+                str_hash(bytes) as i32
             );
         }
 
@@ -2653,6 +2654,64 @@ fn is_pure_helper(name: &str) -> bool {
     crate::rt::find(name).is_some_and(|r| !r.flags.has(crate::rt::Flag::LOOP))
 }
 
+/// The hash a table looks a string up by, computed where the bytes are known.
+///
+/// It has to be the number `hash_bytes` in `runtime/collections.c` answers for
+/// the same bytes, because a literal carries this one and everything else
+/// computes that one, and a table cannot have two opinions about where a key
+/// lives. `runtime/tests/hash.c` and `hash_agrees_with_the_runtime` below hold
+/// the two against the same vectors.
+///
+/// Zero is what "not known" means in a string's cached hash, so it is never
+/// answered.
+pub fn str_hash(bytes: &[u8]) -> u32 {
+    const S0: u64 = 0xa076_1d64_78bd_642f;
+    const S1: u64 = 0xe703_7ed1_a0b4_28db;
+    const S2: u64 = 0x8ebc_6af0_9c88_c6e3;
+    fn rd8(p: &[u8]) -> u64 {
+        u64::from_le_bytes(p[..8].try_into().expect("eight bytes"))
+    }
+    fn rd4(p: &[u8]) -> u64 {
+        u64::from(u32::from_le_bytes(p[..4].try_into().expect("four bytes")))
+    }
+    fn mumfold(a: u64, b: u64) -> u64 {
+        let r = u128::from(a).wrapping_mul(u128::from(b));
+        (r as u64) ^ ((r >> 64) as u64)
+    }
+    let n = bytes.len();
+    let (mut a, b);
+    if n >= 8 {
+        a = rd8(bytes);
+        b = rd8(&bytes[n - 8..]);
+        if n > 16 {
+            let mut seed = S0;
+            let mut q = 0usize;
+            let mut left = n;
+            while left > 16 {
+                seed = mumfold(rd8(&bytes[q..]) ^ S1, rd8(&bytes[q + 8..]) ^ seed);
+                q += 16;
+                left -= 16;
+            }
+            a ^= seed;
+        }
+    } else if n >= 4 {
+        a = rd4(bytes);
+        b = rd4(&bytes[n - 4..]);
+    } else if n > 0 {
+        a = (u64::from(bytes[0]) << 16)
+            | (u64::from(bytes[n >> 1]) << 8)
+            | u64::from(bytes[n - 1]);
+        b = 0;
+    } else {
+        a = 0;
+        b = 0;
+    }
+    let h = mumfold(a ^ S1, b ^ (S2.wrapping_add(n as u64)));
+    let h = mumfold(h ^ S0, n as u64);
+    let out = (h ^ (h >> 32)) as u32;
+    if out == 0 { 1 } else { out }
+}
+
 fn escape(bytes: &[u8]) -> String {
     let mut s = String::new();
     for &b in bytes {
@@ -2668,7 +2727,7 @@ fn escape(bytes: &[u8]) -> String {
 /// The layouts every module carries. `rt::check_layouts` compares these
 /// against the C the runtime compiles to, because both describe the same bytes.
 pub const PRELUDE: &str = r#"
-%TsString = type { i32, i32, i64, ptr, ptr, ptr, i64 }
+%TsString = type { i32, i32, i64, ptr, ptr, ptr, i64, i32, i32 }
 %TsClosure = type { ptr, ptr, ptr }
 %TsArray = type { i32, i32, i64, i64, i64, ptr, ptr }
 
@@ -2688,5 +2747,33 @@ pub const PRELUDE: &str = r#"
 ; A counted `T | null` can hold this, and a compiler-laid-out value keeps its
 ; count in the eight bytes before the pointer, so those eight bytes have to
 ; exist and read as zero. Zero is persistent, so releasing null does nothing.
-@ts.null.blk = internal unnamed_addr global { [8 x i8], %TsString } { [8 x i8] zeroinitializer, %TsString { i32 0, i32 0, i64 0, ptr null, ptr null, ptr null, i64 0 } }
+@ts.null.blk = internal unnamed_addr global { [8 x i8], %TsString } { [8 x i8] zeroinitializer, %TsString { i32 0, i32 0, i64 0, ptr null, ptr null, ptr null, i64 0, i32 0, i32 0 } }
 "#;
+
+#[cfg(test)]
+mod hash_tests {
+    /// The vectors `runtime/tests/hash_test.c` asserts.
+    ///
+    /// Two implementations of one algorithm drift, and a table that hashes a
+    /// literal one way and everything else the other loses keys silently. So
+    /// both sides assert the same list and a change to either fails here or
+    /// there.
+    #[test]
+    fn str_hash_agrees_with_the_runtime() {
+        let cases: [(&str, u32); 10] = [
+            ("", 0x00000001),
+            ("a", 0xea58017d),
+            ("ab", 0xdd66dd7d),
+            ("abc", 0xba9dcc58),
+            ("abcd", 0x0d7c4838),
+            ("abcdefg", 0xc4cd3c5e),
+            ("abcdefgh", 0xf1650c3a),
+            ("alpha", 0xeb53db05),
+            ("configPath", 0x5ea64429),
+            ("the quick brown fox jumps over the lazy dog", 0x71faf079),
+        ];
+        for (s, want) in cases {
+            assert_eq!(super::str_hash(s.as_bytes()), want, "hash of {s:?}");
+        }
+    }
+}

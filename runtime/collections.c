@@ -398,17 +398,105 @@ static void map_release_entry(TsMap *m, MapEntry *e) {
   }
 }
 
+// The hash a table looks a string up by.
+//
+// Multiply-fold over eight bytes at a time, which is what wyhash and the
+// family after it do, rather than one byte at a time. A property name is four
+// to eight bytes and the whole of its hash is two loads and two multiplies; the
+// byte loop it replaced was five instructions per byte, and a record's lookup
+// cost grew with the length of its keys where an engine's does not.
+//
+// `src/emit.rs::fnv1a` computes the same answer for a literal at compile time,
+// so a change here is a change there, and `runtime/tests/hash.c` holds the two
+// against the same vectors.
+//
+// Zero is what "not known" means in a string's cached hash, so it is never
+// answered.
+static inline uint64_t rd8(const char *p) {
+  uint64_t v;
+  memcpy(&v, p, 8);
+  return tsi_le64(v);
+}
+
+static inline uint64_t rd4(const char *p) {
+  uint32_t v;
+  memcpy(&v, p, 4);
+  return tsi_le32(v);
+}
+
+// One 64x64 multiply folded to 64 bits, which is the whole of the mixing.
+static inline uint64_t mumfold(uint64_t a, uint64_t b) {
+  unsigned __int128 r = (unsigned __int128)a * b;
+  return (uint64_t)r ^ (uint64_t)(r >> 64);
+}
+
+// What `runtime/tests/hash_test.c` calls, because the hash itself is static.
+uint32_t tsi_hash_bytes_for_test(const char *p, int64_t n);
+
+static uint32_t hash_bytes(const char *p, int64_t n);
+
+uint32_t tsi_hash_bytes_for_test(const char *p, int64_t n) { return hash_bytes(p, n); }
+
 static uint32_t hash_bytes(const char *p, int64_t n) {
-  uint32_t h = 2166136261u;
-  for (int64_t i = 0; i < n; i++) {
-    h ^= (unsigned char)p[i];
-    h *= 16777619u;
+  const uint64_t s0 = 0xa0761d6478bd642full, s1 = 0xe7037ed1a0b428dbull,
+                 s2 = 0x8ebc6af09c88c6e3ull;
+  uint64_t len = (uint64_t)n;
+  uint64_t a, b;
+  if (n >= 8) {
+    // The first eight bytes and the last eight, which overlap for anything
+    // under sixteen and cover it all with two loads.
+    a = rd8(p);
+    b = rd8(p + n - 8);
+    if (n > 16) {
+      uint64_t seed = s0;
+      const char *q = p;
+      int64_t left = n;
+      while (left > 16) {
+        seed = mumfold(rd8(q) ^ s1, rd8(q + 8) ^ seed);
+        q += 16;
+        left -= 16;
+      }
+      a ^= seed;
+    }
+  } else if (n >= 4) {
+    a = rd4(p);
+    b = rd4(p + n - 4);
+  } else if (n > 0) {
+    a = ((uint64_t)(unsigned char)p[0] << 16) | ((uint64_t)(unsigned char)p[n >> 1] << 8)
+        | (uint64_t)(unsigned char)p[n - 1];
+    b = 0;
+  } else {
+    a = 0;
+    b = 0;
   }
-  return h ? h : 1;
+  uint64_t h = mumfold(a ^ s1, b ^ (s2 + len));
+  h = mumfold(h ^ s0, len);
+  uint32_t out = (uint32_t)(h ^ (h >> 32));
+  return out ? out : 1;
 }
 
 static uint32_t map_hash(TsMap *m, double kn, TsString *ks) {
-  if (m->key_kind == TS_MAP_KEY_STR) return hash_bytes(ts_str_flatten(ks), ks->len);
+  if (m->key_kind == TS_MAP_KEY_STR) {
+    // Once per string rather than once per lookup. A literal arrives with the
+    // answer already in it and is never written to, which matters: it is in
+    // read-only memory.
+    if (ks->hash) {
+#ifdef TS_RC_CHECK
+      // A cached hash that is not the hash of these bytes puts the key in the
+      // wrong bucket and the table simply loses it: a wrong answer, not a
+      // crash. Every way a string is built has to clear this field, and the
+      // one that appends in place has to clear it again; this is what says so
+      // rather than leaving it to be discovered.
+      if ((uint32_t)ks->hash != hash_bytes(ts_str_flatten(ks), ks->len)) {
+        rc_fail("a string's cached hash is not the hash of its bytes", ks);
+      }
+#endif
+      return (uint32_t)ks->hash;
+    }
+    uint32_t h = hash_bytes(ts_str_flatten(ks), ks->len);
+    ks->hash = (int32_t)h;
+    return h;
+  }
   // An object is its address: two of them are the same key when they are the
   // same object, which is what the specification says and what makes a
   // memoisation table keyed by one work at all.
