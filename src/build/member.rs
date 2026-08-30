@@ -457,6 +457,12 @@ impl<'a> Builder<'a> {
             let key = self.materialise(krv, kt, kr);
             return Ok((self.dict_get(o, key, &v, ty.clone(), repr), ty, repr));
         }
+        if matches!(ot.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+            let (irv, it, ir) = self.expr_as(index, &Ty::Num, Repr::F64)?;
+            let i = self.materialise(irv, it, ir);
+            let rv = self.rt_call("ts_str_index", vec![o, i], ty.clone(), repr);
+            return Ok((rv, ty, repr));
+        }
         let (irv, it, ir) = self.expr(index)?;
         let idx = self.materialise(irv, it, ir);
         let Some(l) = o.local() else {

@@ -1488,6 +1488,15 @@ TsString *ts_str_char_at(TsString *s, double i) {
 // is `undefined` rather than the empty string. The two shared a helper under a
 // comment saying neither could be reached with a negative index, and
 // `"Hello".at(-1)` is exactly that: it answered "" where node answers "o".
+// `s[i]`, which is `at` without the wrap: a negative index is not the end of
+// the string, it is nothing, and that is the whole difference between the two.
+TsString *ts_str_index(TsString *s, double i) {
+  ts_str_flatten(s);
+  int64_t k = to_integer(i);
+  if (k < 0 || k >= s->u16len) return NULL;
+  return tsi_str_sub(s, byte_at(s, k), byte_at(s, k + 1));
+}
+
 TsString *ts_str_at(TsString *s, double i) {
   ts_str_flatten(s);
   int64_t k = to_integer(i);

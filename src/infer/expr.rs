@@ -1274,6 +1274,18 @@ impl<'a> Infer<'a> {
             }
             return v.opt();
         }
+        // `s[i]` is the character there, or nothing. Not `at`, which counts a
+        // negative index from the end; `s[-1]` is `undefined`.
+        if matches!(obj.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+            let i = self.tc_expr(&m.expression, Some(&Ty::Num));
+            if !i.is_num() {
+                self.err(
+                    m.expression.span(),
+                    format!("a string index is a number, found `{i}`"),
+                );
+            }
+            return if self.unchecked_index { Ty::Str } else { Ty::Str.opt() };
+        }
         let idx = self.tc_expr(&m.expression, Some(&Ty::Num));
         if !idx.is_num() {
             self.err(

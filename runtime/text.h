@@ -18,6 +18,7 @@ int64_t tsi_str_u16_at(TsString *s, int64_t byte);
 int64_t ts_str_bytes(TsString *s);
 TsString *ts_str_substr(TsString *s, double from, double count, int32_t has_count);
 TsString *ts_str_at(TsString *s, double i);
+TsString *ts_str_index(TsString *s, double i);
 TsString *ts_str_new_lit(const char *lit);
 TsString *ts_str_concat(TsString *a, TsString *b);
 // The same, for the k pieces of a template literal or an `a + b + c` chain,

@@ -36,6 +36,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_str_substring", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
     rt("ts_str_substr", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
     rt("ts_str_at", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_str_index", "ptr", &["ptr", "double"], Flag::NOUNWIND),
     rt("ts_str_index_of", "double", &["ptr", "ptr", "double"], Flag::NOUNWIND),
     rt("ts_str_last_index_of", "double", &["ptr", "ptr", "double"], Flag::NOUNWIND),
     rt("ts_str_starts_with", "i32", &["ptr", "ptr", "double"], Flag::NOUNWIND),
