@@ -341,9 +341,9 @@ impl<'a> Builder<'a> {
                                 &sig.params,
                                 &vec![Repr::F64; sig.params.len()],
                             )?;
-                            let what = format!("Date.{prop}");
+                            let what = ("Date", prop.as_str());
                             let args = self.table_args(
-                                spec, &supplied, given, None, None, c.span, &what,
+                                spec, &supplied, given, None, None, c.span, what,
                             )?;
                             let ret = sig.ret.clone();
                             let rv = self.rt_call(rt.name, args, ret.clone(), Repr::F64);
@@ -536,7 +536,7 @@ impl<'a> Builder<'a> {
             let supplied =
                 self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
             let args =
-                self.table_args(spec, &supplied, given, None, None, c.span, name)?;
+                self.table_args(spec, &supplied, given, None, None, c.span, ("", name))?;
             let ret = sig.ret.clone();
             let rv = self.rt_call(rt.name, args, ret.clone(), Repr::F64);
             return Ok(Some((rv, ret, Repr::F64)));
@@ -795,9 +795,9 @@ impl<'a> Builder<'a> {
                 let Some(rt) = crate::rt::find(name) else {
                     return err(self.file, c.span, format!("the runtime has no `{name}`"));
                 };
-                let what = format!("{module}.{member}");
+                let what = (module, member);
                 let args =
-                    self.table_args(spec, &supplied, given, None, None, c.span, &what)?;
+                    self.table_args(spec, &supplied, given, None, None, c.span, what)?;
                 let rv = self.rt_call(rt.name, args, ret.clone(), ret_repr);
                 Ok((rv, ret, ret_repr))
             }
@@ -849,7 +849,10 @@ impl<'a> Builder<'a> {
         recv: Option<&Operand>,
         recv_ty: Option<&Ty>,
         span: Span,
-        what: &str,
+        // The surface and the member, kept apart rather than joined: joining
+        // them allocated a string at every table-lowered call to name a member
+        // in a message that is almost never printed.
+        what: (&str, &str),
     ) -> R<Vec<Operand>> {
         let mut out = Vec::new();
         for a in spec {
@@ -857,7 +860,7 @@ impl<'a> Builder<'a> {
                 crate::api::Arg::At(i) => match supplied.get(*i) {
                     Some(o) => o.clone(),
                     None => {
-                        return err(self.file, span, format!("`{what}` needs {} arguments", i + 1))
+                        return err(self.file, span, format!("`{}.{}` needs {} arguments", what.0, what.1, i + 1))
                     }
                 },
                 crate::api::Arg::AtOr(i, lit) => match supplied.get(*i) {
@@ -880,7 +883,7 @@ impl<'a> Builder<'a> {
                 crate::api::Arg::Have(i) => Operand::Const(Const::Bool(*i < given)),
                 crate::api::Arg::Recv => {
                     let Some(o) = recv else {
-                        return err(self.file, span, format!("`{what}` has no receiver"));
+                        return err(self.file, span, format!("`{}.{}` has no receiver", what.0, what.1));
                     };
                     // A pointer receiver arrives as one. A `number` may be held
                     // as an integer, and every helper takes it as a double, so
@@ -901,7 +904,7 @@ impl<'a> Builder<'a> {
                         }
                     }
                     let Some(o) = recv else {
-                        return err(self.file, span, format!("`{what}` has no receiver"));
+                        return err(self.file, span, format!("`{}.{}` has no receiver", what.0, what.1));
                     };
                     self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int)
                 }
@@ -924,7 +927,7 @@ impl<'a> Builder<'a> {
         let sig = m.sig(recv_ty);
         let given = c.arguments.len();
         let supplied = self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
-        let what = format!("{}.{}", m.surface, m.name);
+        let what = (m.surface, m.name);
         match m.lower {
             crate::api::Lower::Rt(name, spec) => {
                 let Some(rt) = crate::rt::find(name) else {
@@ -937,7 +940,7 @@ impl<'a> Builder<'a> {
                     Some(&recv),
                     Some(recv_ty),
                     span,
-                    &what,
+                    what,
                 )?;
                 // The declared return type in `rt.rs` is the one source for how
                 // the answer is held, so a helper answering an integer is not
@@ -959,9 +962,13 @@ impl<'a> Builder<'a> {
             crate::api::Lower::Todo => err(
                 self.file,
                 span,
-                format!("`{what}` is declared but not implemented yet"),
+                format!("`{}.{}` is declared but not implemented yet", what.0, what.1),
             ),
-            _ => err(self.file, span, format!("`{what}` needs a lowering the table cannot spell")),
+            _ => err(
+                self.file,
+                span,
+                format!("`{}.{}` needs a lowering the table cannot spell", what.0, what.1),
+            ),
         }
     }
 
@@ -1143,8 +1150,7 @@ impl<'a> Builder<'a> {
             // alongside `Value` and then thrown away, so the helper was called
             // with nothing and answered whatever was in the register.
             crate::api::Lower::Rt(helper, spec) => {
-                let what = format!("{module}.{name}");
-                let args = self.table_args(spec, &[], 0, None, None, span, &what)?;
+                let args = self.table_args(spec, &[], 0, None, None, span, (module, name))?;
                 let rv = self.rt_call(helper, args, ret.clone(), Repr::F64);
                 Ok((rv, ret, Repr::F64))
             }
@@ -1235,9 +1241,9 @@ impl<'a> Builder<'a> {
                 let Some(rt) = crate::rt::find(name) else {
                     return err(self.file, c.span, format!("the runtime has no `{name}`"));
                 };
-                let what = format!("{surface}.{prop}");
+                let what = (surface, prop);
                 let args =
-                    self.table_args(spec, &args, given, None, None, c.span, &what)?;
+                    self.table_args(spec, &args, given, None, None, c.span, what)?;
                 let ret = sig.ret;
                 let rv = self.rt_call(rt.name, args, ret.clone(), Repr::F64);
                 Ok(self.convert(rv, ret, Repr::F64, &ty, repr))

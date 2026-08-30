@@ -243,14 +243,14 @@ impl<'a> Builder<'a> {
         // the methods come from, so the two halves of a type cannot disagree
         // about which surface they belong to.
         if let Some(m) = crate::api::property_on(&base, prop) {
-            let what = format!("{}.{}", m.surface, m.name);
+            let what = (m.surface, m.name);
             match m.lower {
                 crate::api::Lower::Rt(name, spec) => {
                     let Some(rt) = crate::rt::find(name) else {
                         return err(self.file, span, format!("the runtime has no `{name}`"));
                     };
                     let args =
-                        self.table_args(spec, &[], 0, Some(&o), Some(&base), span, &what)?;
+                        self.table_args(spec, &[], 0, Some(&o), Some(&base), span, what)?;
                     let out_repr = if rt.ret == "i64" { Repr::Int } else { Repr::F64 };
                     let out = (m.ret)(&base);
                     let rv = self.rt_call(rt.name, args, out.clone(), out_repr);
@@ -260,14 +260,14 @@ impl<'a> Builder<'a> {
                     return err(
                         self.file,
                         span,
-                        format!("`{what}` is declared but not implemented yet"),
+                        format!("`{}.{}` is declared but not implemented yet", what.0, what.1),
                     )
                 }
                 _ => {
                     return err(
                         self.file,
                         span,
-                        format!("`{what}` needs a lowering the table cannot spell"),
+                        format!("`{}.{}` needs a lowering the table cannot spell", what.0, what.1),
                     )
                 }
             }

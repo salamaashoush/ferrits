@@ -331,7 +331,9 @@ fn matching_paren(s: &str, open: usize) -> Option<usize> {
 }
 
 pub fn find(name: &str) -> Option<&'static Rt> {
-    all().find(|r| r.name == name)
+    static IDX: std::sync::OnceLock<rustc_hash::FxHashMap<&'static str, &'static Rt>> =
+        std::sync::OnceLock::new();
+    IDX.get_or_init(|| all().map(|r| (r.name, r)).collect()).get(name).copied()
 }
 
 /// The `declare` lines for the helpers a module actually calls. Emitting all

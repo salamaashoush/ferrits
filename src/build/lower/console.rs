@@ -610,8 +610,8 @@ impl<'a> Builder<'a> {
         let sig = entry.sig(&Ty::Void);
         let given = c.arguments.len();
         let supplied = self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
-        let what = format!("console.{prop}");
-        let args = self.table_args(spec, &supplied, given, None, None, c.span, &what)?;
+        let what = ("console", prop);
+        let args = self.table_args(spec, &supplied, given, None, None, c.span, what)?;
         let rv = self.rt_call(rt.name, args, Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
         Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))

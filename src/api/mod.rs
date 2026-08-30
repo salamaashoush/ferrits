@@ -484,6 +484,72 @@ fn all() -> impl Iterator<Item = &'static Member> {
     TABLES.iter().flat_map(|t| t.iter())
 }
 
+/// Which half of a surface a name is being asked about.
+///
+/// A getter and a setter share a name, so this cannot be left out: an index
+/// keyed on the pair alone answers whichever the table happens to list first,
+/// which is the bug `setter_on` exists to avoid.
+#[derive(PartialEq, Eq, Hash, Clone, Copy)]
+enum Half {
+    Callable,
+    Property,
+    Setter,
+}
+
+fn half_of(m: &Member) -> Half {
+    if m.is_setter {
+        Half::Setter
+    } else if m.is_property {
+        Half::Property
+    } else {
+        Half::Callable
+    }
+}
+
+/// The table by name, built once.
+///
+/// Six hundred members and a linear scan per lookup, with two string compares
+/// each. Every method call in the program does one in the checker, one in the
+/// representation pass and one in the builder, so this was the front end's
+/// largest single cost that was not parsing.
+fn index() -> &'static rustc_hash::FxHashMap<(&'static str, &'static str, Half), &'static Member> {
+    static IDX: std::sync::OnceLock<
+        rustc_hash::FxHashMap<(&'static str, &'static str, Half), &'static Member>,
+    > = std::sync::OnceLock::new();
+    IDX.get_or_init(|| {
+        let mut m = rustc_hash::FxHashMap::default();
+        for x in all() {
+            // First wins, which is what `find` did.
+            m.entry((x.surface, x.name, half_of(x))).or_insert(x);
+        }
+        m
+    })
+}
+
+/// The table by name alone, in table order.
+///
+/// `find` answers whichever half the table lists first, which is not the same
+/// question `method` and `setter_on` ask: a getter and its setter share a name
+/// and a surface may list them either way round.
+fn first_index() -> &'static rustc_hash::FxHashMap<(&'static str, &'static str), &'static Member> {
+    static IDX: std::sync::OnceLock<
+        rustc_hash::FxHashMap<(&'static str, &'static str), &'static Member>,
+    > = std::sync::OnceLock::new();
+    IDX.get_or_init(|| {
+        let mut m = rustc_hash::FxHashMap::default();
+        for x in all() {
+            m.entry((x.surface, x.name)).or_insert(x);
+        }
+        m
+    })
+}
+
+fn surfaces() -> &'static rustc_hash::FxHashSet<&'static str> {
+    static S: std::sync::OnceLock<rustc_hash::FxHashSet<&'static str>> =
+        std::sync::OnceLock::new();
+    S.get_or_init(|| all().map(|m| m.surface).collect())
+}
+
 /// The table's name for a receiver's surface, where it has one.
 ///
 /// A type absent here has no methods the table names, and its call falls
@@ -543,7 +609,7 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
 /// hand-written arms in two files.
 pub fn property_on(recv: &Ty, name: &str) -> Option<&'static Member> {
     let s = surface_of(recv)?;
-    all().find(|m| m.surface == s && m.name == name && m.is_property)
+    index().get(&(s, name, Half::Property)).copied()
 }
 
 /// The write half of a property, where the surface has one.
@@ -552,7 +618,7 @@ pub fn property_on(recv: &Ty, name: &str) -> Option<&'static Member> {
 /// answers whichever of the two the table happens to list first.
 pub fn setter_on(recv: &Ty, name: &str) -> Option<&'static Member> {
     let s = surface_of(recv)?;
-    all().find(|m| m.surface == s && m.name == name && m.is_setter)
+    index().get(&(s, name, Half::Setter)).copied()
 }
 
 /// Whether the table names this surface at all.
@@ -561,7 +627,12 @@ pub fn setter_on(recv: &Ty, name: &str) -> Option<&'static Member> {
 /// name. What the table can still say is that the type is one it knows about
 /// and has not built, which is a better answer than not knowing the name.
 pub fn has_surface(name: &str) -> bool {
-    all().any(|m| m.surface == name || m.surface.starts_with(&format!("{name}.")))
+    // The nested half is `util.types` under `util`, tested without building
+    // the `"util."` this used to allocate on every call.
+    surfaces().contains(name)
+        || surfaces().iter().any(|s| {
+            s.len() > name.len() && s.as_bytes()[name.len()] == b'.' && s.starts_with(name)
+        })
 }
 
 /// A module member that is called rather than read.
@@ -585,11 +656,11 @@ pub fn property(module: &str, name: &str) -> Option<Ty> {
 /// The member a method call names, where the table has it.
 pub fn method(recv: &Ty, name: &str) -> Option<&'static Member> {
     let s = surface_of(recv)?;
-    all().find(|m| m.surface == s && m.name == name && !m.is_property && !m.is_setter)
+    index().get(&(s, name, Half::Callable)).copied()
 }
 
 pub fn find(module: &str, name: &str) -> Option<&'static Member> {
-    all().find(|m| m.surface == module && m.name == name)
+    first_index().get(&(module, name)).copied()
 }
 
 /// `node:fs` and `fs` name the same module; anything else is not one we have.
