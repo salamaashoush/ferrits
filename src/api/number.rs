@@ -7,6 +7,22 @@
 use super::*;
 
 members! {
+    // The statics. Each takes a number here rather than the string the
+    // standard says `parseInt` and `parseFloat` take, which is what this
+    // compiler has always done and what `lower::number::statik` reads.
+    "Number" {
+        fn isInteger(Num) -> Bool = Lower::Custom(crate::build::lower::number::statik);
+        fn isFinite(Num) -> Bool = Lower::Custom(crate::build::lower::number::statik);
+        fn isNaN(Num) -> Bool = Lower::Custom(crate::build::lower::number::statik);
+        fn isSafeInteger(Num) -> Bool = Lower::Custom(crate::build::lower::number::statik);
+        // Both take a string, which the arm this replaced typed as a number
+        // and then never checked, and both are a plain call: the radix
+        // `parseInt` takes was being dropped because the lowering asked the
+        // table for one argument and then read a second that was never there.
+        fn parseFloat(Str) -> Num = Lower::Rt("ts_parse_float", &[At(0)]);
+        opt1 parseInt(Str, Num) -> Num = Lower::Rt("ts_parse_int", &[At(0), AtOr(1, F(0.0))]);
+    }
+
     "Number.prototype" {
         opt0 toFixed(Num) -> Str =
             Lower::Rt("ts_num_to_fixed", &[Recv, AtOr(0, F(0.0))]);

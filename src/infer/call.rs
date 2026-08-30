@@ -2,6 +2,39 @@
 //! and the shape an options argument has to have.
 
 use super::*;
+
+/// What `api::Ret` is given: the call's argument types, whatever was written
+/// in angle brackets, and the checker itself for the two rules that intern.
+///
+/// The borrow is why this exists rather than the rules taking `&mut Infer`
+/// directly: the trait is the whole of what a type rule may reach for, and it
+/// is a shorter list than the checker.
+struct RetCtx<'x, 'a> {
+    inf: &'x mut Infer<'a>,
+    args: Vec<Ty>,
+    type_args: Vec<Ty>,
+}
+
+impl crate::api::Ret for RetCtx<'_, '_> {
+    fn args(&self) -> &[Ty] {
+        &self.args
+    }
+    fn type_args(&self) -> &[Ty] {
+        &self.type_args
+    }
+    fn fields_of(&self, shape: u32) -> Vec<Field> {
+        self.inf.a.shapes[shape as usize].fields.clone()
+    }
+    fn has_class(&self, name: &str) -> bool {
+        self.inf.a.classes.contains_key(name)
+    }
+    fn intern_shape(&mut self, fields: Vec<Field>) -> u32 {
+        self.inf.intern_shape(fields)
+    }
+    fn settled_union(&mut self, value: Ty) -> Ty {
+        self.inf.settled_union(value)
+    }
+}
 use super::decl::{CONFLICTING_JSON, Flat, RECURSIVE_JSON, UNDEFINED_JSON};
 
 impl<'a> Infer<'a> {
@@ -1025,70 +1058,6 @@ impl<'a> Infer<'a> {
                             }
                         };
                     }
-                    "Number" => {
-                        for arg in &c.arguments {
-                            if let Some(e) = arg.as_expression() {
-                                self.tc_expr(e, Some(&Ty::Num));
-                            }
-                        }
-                        return match prop.as_str() {
-                            "isInteger" | "isFinite" | "isNaN" | "isSafeInteger" => Ty::Bool,
-                            "parseFloat" | "parseInt" => Ty::Num,
-                            _ => {
-                                self.err(m.span, format!("`Number.{prop}` is not supported"));
-                                Ty::Num
-                            }
-                        };
-                    }
-                    "Object" => {
-                        let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
-                            self.err(c.span, format!("`Object.{prop}` needs an argument"));
-                            return Ty::Num;
-                        };
-                        let t = self.tc_expr(e, None);
-                        let Ty::Shape(i) = t.inner() else {
-                            self.err(e.span(), format!("`Object.{prop}` needs an object, got `{t}`"));
-                            return Ty::Num;
-                        };
-                        let sh = self.a.shapes[*i as usize].clone();
-                        return match prop.as_str() {
-                            "keys" => Ty::Array(Box::new(Ty::Str)),
-                            "values" => {
-                                let first = sh.fields.first().map(|f| f.ty.clone());
-                                match first {
-                                    Some(ft) if sh.fields.iter().all(|f| f.ty == ft) => {
-                                        Ty::Array(Box::new(ft))
-                                    }
-                                    _ => {
-                                        self.err(
-                                            c.span,
-                                            "`Object.values` needs every property to have the same type",
-                                        );
-                                        Ty::Num
-                                    }
-                                }
-                            }
-                            "entries" => {
-                                let first = sh.fields.first().map(|f| f.ty.clone());
-                                match first {
-                                    Some(ft) if sh.fields.iter().all(|f| f.ty == ft) => {
-                                        Ty::Array(Box::new(Ty::Tuple(vec![Ty::Str, ft])))
-                                    }
-                                    _ => {
-                                        self.err(
-                                            c.span,
-                                            "`Object.entries` needs every property to have the same type",
-                                        );
-                                        Ty::Num
-                                    }
-                                }
-                            }
-                            _ => {
-                                self.err(m.span, format!("`Object.{prop}` is not supported"));
-                                Ty::Num
-                            }
-                        };
-                    }
                     // `ReadableStream.from(iterable)` takes an iterable of
                     // anything and answers a stream of it, which is a chunk
                     // type this compiler would have to be given rather than
@@ -1155,137 +1124,14 @@ impl<'a> Infer<'a> {
                         }
                         return sg.ret;
                     }
-                    "Promise" => {
-                        let arg = c.arguments.first().and_then(|a| a.as_expression());
-                        return match prop.as_str() {
-                            "all" => {
-                                let t = arg.map(|e| self.tc_expr(e, None)).unwrap_or(Ty::Num);
-                                match t {
-                                    Ty::Array(inner) => match *inner {
-                                        Ty::Promise(v) => Ty::Promise(Box::new(Ty::Array(v))),
-                                        other => Ty::Promise(Box::new(Ty::Array(Box::new(other)))),
-                                    },
-                                    _ => {
-                                        self.err(c.span, "`Promise.all` needs an array of promises");
-                                        Ty::Num
-                                    }
-                                }
-                            }
-                            "resolve" => {
-                                let t = arg.map(|e| self.tc_expr(e, None)).unwrap_or(Ty::Void);
-                                Ty::Promise(Box::new(t))
-                            }
-                            // Nothing ever comes back out of a rejection, so
-                            // there is no value type to name. `never` is
-                            // assignable to whatever the context wanted.
-                            "reject" => {
-                                if let Some(e) = arg {
-                                    self.tc_expr(e, None);
-                                }
-                                Ty::Promise(Box::new(Ty::Never))
-                            }
-                            "race" => {
-                                let t = arg.map(|e| self.tc_expr(e, None)).unwrap_or(Ty::Num);
-                                match t.inner() {
-                                    Ty::Array(inner) => match inner.inner() {
-                                        Ty::Promise(v) => Ty::Promise(v.clone()),
-                                        other => Ty::Promise(Box::new(other.clone())),
-                                    },
-                                    _ => {
-                                        self.err(c.span, "`Promise.race` needs an array of promises");
-                                        Ty::Num
-                                    }
-                                }
-                            }
-                            "allSettled" => {
-                                let t = arg.map(|e| self.tc_expr(e, None)).unwrap_or(Ty::Num);
-                                match t.inner() {
-                                    Ty::Array(inner) => {
-                                        let v = match inner.inner() {
-                                            Ty::Promise(v) => (**v).clone(),
-                                            other => other.clone(),
-                                        };
-                                        let u = self.settled_union(v);
-                                        Ty::Promise(Box::new(Ty::Array(Box::new(u))))
-                                    }
-                                    _ => {
-                                        self.err(
-                                            c.span,
-                                            "`Promise.allSettled` needs an array of promises",
-                                        );
-                                        Ty::Num
-                                    }
-                                }
-                            }
-                            "withResolvers" => {
-                                let t = match &c.type_arguments {
-                                    Some(a) if !a.params.is_empty() => self.resolve(&a.params[0]),
-                                    _ => {
-                                        self.err(
-                                            m.span,
-                                            "`Promise.withResolvers` needs its value type \
-                                             written out, as in \
-                                             `Promise.withResolvers<number>()`: there is no \
-                                             argument to infer it from",
-                                        );
-                                        Ty::Num
-                                    }
-                                };
-                                let resolve = Ty::Fn(Box::new(crate::ty::FnTy {
-                                    params: vec![t.clone()],
-                                    ret: Ty::Void,
-                                }));
-                                let reject = Ty::Fn(Box::new(crate::ty::FnTy {
-                                    params: vec![Ty::Class("Error".into())],
-                                    ret: Ty::Void,
-                                }));
-                                let fields = vec![
-                                    Field {
-                                        name: "promise".into(),
-                                        ty: Ty::Promise(Box::new(t)),
-                                        repr: Repr::F64,
-                                    },
-                                    Field { name: "reject".into(), ty: reject, repr: Repr::F64 },
-                                    Field { name: "resolve".into(), ty: resolve, repr: Repr::F64 },
-                                ];
-                                Ty::Shape(self.intern_shape(fields))
-                            }
-                            "any" => {
-                                let t = arg.map(|e| self.tc_expr(e, None)).unwrap_or(Ty::Num);
-                                if !self.a.classes.contains_key("AggregateError") {
-                                    self.err(
-                                        m.span,
-                                        "`Promise.any` rejects with an `AggregateError`, and \
-                                         this program declares an `Error` of its own, so there \
-                                         is no `Error` to extend",
-                                    );
-                                    return Ty::Num;
-                                }
-                                match t.inner() {
-                                    Ty::Array(inner) => match inner.inner() {
-                                        Ty::Promise(v) => Ty::Promise(v.clone()),
-                                        other => Ty::Promise(Box::new(other.clone())),
-                                    },
-                                    _ => {
-                                        self.err(c.span, "`Promise.any` needs an array of promises");
-                                        Ty::Num
-                                    }
-                                }
-                            }
-                            _ => {
-                                self.err(m.span, format!("`Promise.{prop}` is not supported"));
-                                Ty::Num
-                            }
-                        };
-                    }
                     // The table is the whole of what these are, arity and
                     // lowering together. `Math` used to be two lists that did
                     // not agree: `log10` was declared as an intrinsic and
                     // refused here, because this one had never heard of it.
                     // Anything else with a static half joins by being declared,
                     // rather than by growing an arm of its own here.
-                    "Math" | "String" => {
-                        let surface = g.as_str();
+                    other if crate::api::has_surface(other) => {
+                        let surface = other;
                         let Some(member) = crate::api::find(surface, &prop) else {
                             self.err(m.span, format!("`{surface}.{prop}` is not supported"));
                             return Ty::Num;
@@ -1316,6 +1162,31 @@ impl<'a> Infer<'a> {
                                 format!("`{surface}.{prop}` takes {want} argument(s)"),
                             );
                         }
+                        // A member whose result is a function of its
+                        // arguments says so, and is the thing that knows what
+                        // it accepts: the rule validates them, because the
+                        // declared parameters cannot say "an array of promises
+                        // of anything".
+                        if let Some(rule) = member.ret_from {
+                            let args: Vec<Ty> = c
+                                .arguments
+                                .iter()
+                                .filter_map(|a| a.as_expression())
+                                .map(|e| self.tc_expr(e, None))
+                                .collect();
+                            let type_args = match &c.type_arguments {
+                                Some(a) => a.params.iter().map(|t| self.resolve(t)).collect(),
+                                None => Vec::new(),
+                            };
+                            let mut cx = RetCtx { inf: self, args, type_args };
+                            return match rule(&mut cx) {
+                                Ok(t) => t,
+                                Err(msg) => {
+                                    self.err(c.span, msg);
+                                    Ty::Num
+                                }
+                            };
+                        }
                         // A variadic member repeats its last parameter, which
                         // is what lets one line describe any number of them.
                         for (i, arg) in c.arguments.iter().enumerate() {
@@ -1327,13 +1198,13 @@ impl<'a> Infer<'a> {
                                     .cloned()
                                     .unwrap_or(Ty::Num);
                                 let t = self.tc_expr(e, Some(&want));
-                                let fits = match &want {
-                                    Ty::Array(_) => matches!(t.inner(), Ty::Array(_)),
-                                    _ => t.is_num(),
-                                };
-                                if !fits {
-                                    self.err(e.span(), format!("expected `{want}`, found `{t}`"));
-                                }
+                                // The same assignability the rest of the
+                                // checker uses. This was `is_num()` when only
+                                // `Math` and `String` reached here, which read
+                                // "expected `string`, found `string`" the
+                                // first time a surface with a string parameter
+                                // did.
+                                self.check_assign(e.span(), &t, &want);
                             }
                         }
                         return sig.ret;

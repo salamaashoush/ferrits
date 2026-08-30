@@ -380,7 +380,6 @@ impl<'a> Builder<'a> {
                         // Both read the table for arity and lowering, so a
                         // member joins by being declared rather than by
                         // growing a case here.
-                        "Number" => return self.number_static(c, &prop, ty, repr),
                         "Array" if prop == "from" => {
                             let Some(e) = c.arguments.first().and_then(|a| a.as_expression())
                             else {

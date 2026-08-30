@@ -103,6 +103,35 @@ pub struct Sig {
     pub variadic: bool,
 }
 
+/// What a member's result is allowed to depend on when the receiver cannot
+/// say what it is.
+///
+/// Deliberately this narrow. A rule below is a type-level function of what was
+/// written at the call, and naming what it may reach for is what stops it
+/// growing into a second type checker beside the real one. `Infer` implements
+/// it; nothing else does.
+pub trait Ret {
+    /// The arguments actually written, typed, in order.
+    fn args(&self) -> &[Ty];
+    /// The types written at the call, as in `withResolvers<number>()`, for a
+    /// member with no argument to infer from.
+    fn type_args(&self) -> &[Ty];
+    /// The fields of a structural layout. `Object.entries` is why this exists.
+    fn fields_of(&self, shape: u32) -> Vec<crate::infer::Field>;
+    /// Whether the program declares a class, for a member that rejects with
+    /// one: `Promise.any` needs an `AggregateError` to exist.
+    fn has_class(&self, name: &str) -> bool;
+    fn intern_shape(&mut self, fields: Vec<crate::infer::Field>) -> u32;
+    /// The union `allSettled` answers an array of.
+    fn settled_union(&mut self, value: Ty) -> Ty;
+}
+
+/// The result as a function of what was written at the call.
+///
+/// `Err` carries the message, so a refusal still names the member and says
+/// what it wanted, which is the contract everywhere else here.
+pub type RetFrom = fn(&mut dyn Ret) -> Result<Ty, String>;
+
 pub struct Member {
     /// What this member hangs off: a node module such as `fs`, or a type such
     /// as `Uint8Array`. The two are looked up the same way; only the first
@@ -131,6 +160,13 @@ pub struct Member {
     /// into, and a component the standard says cannot hold that value is left
     /// as it was.
     pub is_setter: bool,
+    /// The result as a function of the arguments, where `ret` cannot say.
+    ///
+    /// `ret` reads the receiver, and a static has none, so `Object.entries`
+    /// and `Promise.all` could not be described at all: each was an arm in
+    /// `tc_call` computing a type the table then had to be trusted not to
+    /// contradict. Most members have nothing here.
+    pub ret_from: Option<RetFrom>,
     pub lower: Lower,
 }
 
@@ -214,6 +250,10 @@ pub fn val_of(t: &Ty) -> Ty {
 /// are projections out of it and macro hygiene will not let one be picked up
 /// from the surrounding closure.
 macro_rules! t {
+    // What a `from` rule computes. Written out so a reader sees at the
+    // declaration that this position is not what the line says it is; every
+    // one of these used to be `Str`, which was simply untrue.
+    ($r:expr, _) => { Ty::Void };
     ($r:expr, Str) => { Ty::Str };
     // The encodings this runtime decodes, as the literal union node's own
     // types give the parameter. Anything else was being accepted and then
@@ -299,11 +339,15 @@ macro_rules! t {
 }
 
 macro_rules! members {
+    // The optional `from` clause, which most members do not have.
+    (@from) => { None };
+    (@from $p:path) => { Some($p) };
     ($(
         $module:literal {
             $(
                 $(#[$meta:meta])*
-                $kind:ident $name:ident ( $($ptype:tt),* ) -> $ret:tt = $lower:expr ;
+                $kind:ident $name:ident ( $($ptype:tt),* ) -> $ret:tt
+                    $(from $from:path)? = $lower:expr ;
             )*
         }
     )*) => {
@@ -318,6 +362,7 @@ macro_rules! members {
                     is_variadic: is_variadic(stringify!($kind)),
                     is_property: is_property(stringify!($kind)),
                     is_setter: is_setter(stringify!($kind)),
+                    ret_from: members!(@from $($from)?),
                     lower: $lower,
                 },
             )*)*

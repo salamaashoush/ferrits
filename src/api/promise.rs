@@ -1,20 +1,21 @@
 //! `Promise`, both halves.
 //!
 //! The statics answer a promise whose type comes from what they were handed,
-//! which is why every one of them is `Custom`: the table cannot say "a promise
-//! of the element type of the array in argument zero".
+//! which no signature here can spell: "a promise of the element type of the
+//! array in argument zero" is not a type, it is a function of one. Each names
+//! that function with `from`, and the arity is still the table's.
 
 use super::*;
 
 members! {
     "Promise" {
-        fn all(Str) -> Str = Lower::Custom(crate::build::lower::promise::statik);
-        fn race(Str) -> Str = Lower::Custom(crate::build::lower::promise::statik);
-        fn any(Str) -> Str = Lower::Custom(crate::build::lower::promise::statik);
-        fn allSettled(Str) -> Str = Lower::Custom(crate::build::lower::promise::statik);
-        fn resolve(Str) -> Str = Lower::Custom(crate::build::lower::promise::statik);
-        fn reject(Str) -> Str = Lower::Custom(crate::build::lower::promise::statik);
-        fn withResolvers() -> Str = Lower::Custom(crate::build::lower::promise::statik);
+        fn all(_) -> _ from all_ty = Lower::Custom(crate::build::lower::promise::statik);
+        fn race(_) -> _ from race_ty = Lower::Custom(crate::build::lower::promise::statik);
+        fn any(_) -> _ from any_ty = Lower::Custom(crate::build::lower::promise::statik);
+        fn allSettled(_) -> _ from all_settled_ty = Lower::Custom(crate::build::lower::promise::statik);
+        fn resolve(_) -> _ from resolve_ty = Lower::Custom(crate::build::lower::promise::statik);
+        fn reject(_) -> _ from reject_ty = Lower::Custom(crate::build::lower::promise::statik);
+        fn withResolvers() -> _ from with_resolvers_ty = Lower::Custom(crate::build::lower::promise::statik);
         // ES2025, and the one addition that is a wrapper rather than a new
         // shape: it runs its callback now and catches a synchronous throw.
         fn try(Str) -> Str = Lower::Todo;
@@ -25,4 +26,76 @@ members! {
         fn catch(Str) -> Str = Lower::Custom(crate::build::lower::promise::reaction);
         fn finally(Str) -> Str = Lower::Custom(crate::build::lower::promise::reaction);
     }
+}
+
+/// The value an array of promises holds, or the message saying the argument
+/// was not one. `Promise.all([p, q])` and `Promise.all([1, 2])` are both
+/// legal, the second being an array of values already settled.
+fn element(r: &dyn Ret, what: &str) -> Result<Ty, String> {
+    let Some(t) = r.args().first() else {
+        return Err(format!("`Promise.{what}` needs an array of promises"));
+    };
+    let Ty::Array(inner) = t.inner() else {
+        return Err(format!("`Promise.{what}` needs an array of promises"));
+    };
+    Ok(match inner.inner() {
+        Ty::Promise(v) => (**v).clone(),
+        other => other.clone(),
+    })
+}
+
+fn all_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let e = element(r, "all")?;
+    Ok(Ty::Promise(Box::new(Ty::Array(Box::new(e)))))
+}
+
+fn race_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Promise(Box::new(element(r, "race")?)))
+}
+
+fn any_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    // It rejects with an `AggregateError`, so a program that declares an
+    // `Error` of its own has nothing for one to extend.
+    if !r.has_class("AggregateError") {
+        return Err("`Promise.any` rejects with an `AggregateError`, and this program declares \
+                    an `Error` of its own, so there is no `Error` to extend"
+            .into());
+    }
+    Ok(Ty::Promise(Box::new(element(r, "any")?)))
+}
+
+fn all_settled_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let e = element(r, "allSettled")?;
+    let u = r.settled_union(e);
+    Ok(Ty::Promise(Box::new(Ty::Array(Box::new(u)))))
+}
+
+fn resolve_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Promise(Box::new(r.args().first().cloned().unwrap_or(Ty::Void))))
+}
+
+/// Nothing ever comes back out of a rejection, so there is no value type to
+/// name. `never` is assignable to whatever the context wanted.
+fn reject_ty(_: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Promise(Box::new(Ty::Never)))
+}
+
+fn with_resolvers_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Some(t) = r.type_args().first().cloned() else {
+        return Err("`Promise.withResolvers` needs its value type written out, as in \
+                    `Promise.withResolvers<number>()`: there is no argument to infer it from"
+            .into());
+    };
+    use crate::infer::Field;
+    use crate::ty::{FnTy, Repr};
+    let resolve =
+        Ty::Fn(Box::new(FnTy { params: vec![t.clone()], ret: Ty::Void }));
+    let reject =
+        Ty::Fn(Box::new(FnTy { params: vec![Ty::Class("Error".into())], ret: Ty::Void }));
+    let fields = vec![
+        Field { name: "promise".into(), ty: Ty::Promise(Box::new(t)), repr: Repr::F64 },
+        Field { name: "reject".into(), ty: reject, repr: Repr::F64 },
+        Field { name: "resolve".into(), ty: resolve, repr: Repr::F64 },
+    ];
+    Ok(Ty::Shape(r.intern_shape(fields)))
 }
