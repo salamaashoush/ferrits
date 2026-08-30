@@ -224,6 +224,27 @@ void ts_ins_str(TsString *s) {
 
 // A property name, which is bare when it is an identifier and quoted when it
 // is anything else, including a number.
+// Text that belongs to the entry that follows rather than being one of its
+// own. `[Object: null prototype]` sits in front of the object it describes and
+// has to be measured and joined with it, exactly as a key is with its value.
+void ts_ins_pre(TsString *s) {
+  const char *d = ts_str_flatten(s);
+  size_t n = (size_t)s->len;
+  if (!has_pending) {
+    pending_off = arena_put(d, n);
+    pending_len = n;
+    has_pending = 1;
+    return;
+  }
+  arena_reserve(pending_len + n);
+  size_t off = arena.len;
+  memcpy(arena.data + off, arena.data + pending_off, pending_len);
+  memcpy(arena.data + off + pending_len, d, n);
+  arena.len += pending_len + n;
+  pending_off = off;
+  pending_len += n;
+}
+
 void ts_ins_key(TsString *s) {
   const char *d = ts_str_flatten(s);
   size_t n = (size_t)s->len;

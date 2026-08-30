@@ -118,6 +118,10 @@ pub enum Node {
 pub struct Regex {
     pub source: String,
     pub flags: Flags,
+    /// Each named group, with the number it captures under. What `.groups`
+    /// answers is built from this, so a name a pattern never declared is not a
+    /// key rather than an empty one.
+    pub names: Vec<(String, u32)>,
     /// The top level, which is an alternation like any group.
     pub alts: Vec<Vec<Node>>,
     /// How many capture groups, so the emitted matcher knows how many pairs of
@@ -139,18 +143,19 @@ pub fn parse(source: &str, flags: &str) -> Result<Regex, String> {
             other => return Err(format!("`{other}` is not a regular expression flag")),
         }
     }
-    let mut p = Parser { s: source.chars().collect(), i: 0, groups: 0, flags: f };
+    let mut p = Parser { s: source.chars().collect(), i: 0, groups: 0, names: Vec::new(), flags: f };
     let alts = p.alternation()?;
     if p.i < p.s.len() {
         return Err(format!("unbalanced `{}` in this pattern", p.s[p.i]));
     }
-    Ok(Regex { source: source.to_string(), flags: f, alts, groups: p.groups })
+    Ok(Regex { source: source.to_string(), flags: f, names: p.names, alts, groups: p.groups })
 }
 
 struct Parser {
     s: Vec<char>,
     i: usize,
     groups: u32,
+    names: Vec<(String, u32)>,
     flags: Flags,
 }
 
@@ -313,9 +318,34 @@ impl Parser {
                          compiler does not have yet"
                     ));
                 }
+                // `(?<name>` captures under a name; `(?<=` and `(?<!` are the
+                // lookbehinds, which need the stack.
+                Some('<') if !matches!(self.peek(), Some('=') | Some('!')) => {
+                    let mut name = String::new();
+                    while let Some(c) = self.peek() {
+                        if c == '>' {
+                            break;
+                        }
+                        name.push(c);
+                        self.i += 1;
+                    }
+                    if !self.eat('>') {
+                        return Err("a named group needs a closing `>`".into());
+                    }
+                    if name.is_empty() {
+                        return Err("a named group needs a name".into());
+                    }
+                    if self.names.iter().any(|(n, _)| *n == name) {
+                        return Err(format!("two groups are both named `{name}`"));
+                    }
+                    self.groups += 1;
+                    self.names.push((name, self.groups));
+                    Some(self.groups)
+                }
                 Some('<') => {
                     return Err(
-                        "a named group or a lookbehind is not supported yet".to_string()
+                        "a lookbehind `(?<` needs a backtracking stack, which this \
+                         compiler does not have yet".to_string()
                     );
                 }
                 _ => return Err("this group form is not supported".into()),

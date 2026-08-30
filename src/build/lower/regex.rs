@@ -12,6 +12,22 @@ fn null_rx() -> Operand {
     Operand::Const(Const::Undef)
 }
 
+/// Each group's name in group order, NUL-separated, with an empty name for a
+/// group that has none. `undefined` where the pattern declared no names at all,
+/// which is what makes `.groups` `undefined` rather than an empty record.
+fn names_blob(re: &crate::regex::Regex) -> Option<String> {
+    if re.names.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for g in 0..=re.groups {
+        let name = re.names.iter().find(|(_, i)| *i == g).map(|(n, _)| n.as_str()).unwrap_or("");
+        out.push_str(name);
+        out.push('\0');
+    }
+    Some(out)
+}
+
 impl<'a> Builder<'a> {
     /// A string member given a pattern that arrived as a string.
     ///
@@ -48,6 +64,22 @@ impl<'a> Builder<'a> {
                 self.runtime_array(&Ty::Str, "split", span)?;
                 let rv =
                     self.rt_call("ts_re_split", vec![recv.clone(), fnref, rx], ty.clone(), repr);
+                Ok(Some((rv, ty, repr)))
+            }
+            "matchAll" => {
+                self.runtime_array(&Ty::MatchResult, "matchAll", span)?;
+                let rv = self.rt_call(
+                    "ts_re_match_iter",
+                    vec![
+                        recv.clone(),
+                        fnref,
+                        rx,
+                        Operand::Const(Const::Int(0)),
+                        Operand::Const(Const::Undef),
+                    ],
+                    ty.clone(),
+                    repr,
+                );
                 Ok(Some((rv, ty, repr)))
             }
             "replace" | "replaceAll" => {
@@ -134,9 +166,16 @@ impl<'a> Builder<'a> {
                 "exec" => {
                     let n = self.a.regexes[i as usize].groups;
                     self.runtime_array(&Ty::Str.opt(), "exec", span)?;
+                    let names = self.names_operand(i);
                     let rv = self.rt_call(
                         "ts_re_exec",
-                        vec![subject, fnref, null_rx(), Operand::Const(Const::Int(i64::from(n)))],
+                        vec![
+                            subject,
+                            fnref,
+                            null_rx(),
+                            Operand::Const(Const::Int(i64::from(n))),
+                            names,
+                        ],
                         ty.clone(),
                         repr,
                     );
@@ -151,7 +190,7 @@ impl<'a> Builder<'a> {
         let Some(first) = c.arguments.first().and_then(|a| a.as_expression()) else {
             return Ok(None);
         };
-        if !matches!(prop, "replace" | "replaceAll" | "split" | "match" | "search") {
+        if !matches!(prop, "replace" | "replaceAll" | "split" | "match" | "matchAll" | "search") {
             return Ok(None);
         }
         // The matcher, as the pair every helper takes: a pattern written down is
@@ -180,22 +219,43 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call("ts_re_split", vec![recv.clone(), fnref, rx], ty.clone(), repr);
                 (rv, ty, repr)
             }
+            "matchAll" => {
+                self.runtime_array(&Ty::MatchResult, "matchAll", span)?;
+                let names = self.names_operand(i);
+                let rv = self.rt_call(
+                    "ts_re_match_iter",
+                    vec![
+                        recv.clone(),
+                        fnref,
+                        rx,
+                        Operand::Const(Const::Int(i64::from(re.groups))),
+                        names,
+                    ],
+                    ty.clone(),
+                    repr,
+                );
+                (rv, ty, repr)
+            }
             "match" => {
                 self.runtime_array(&Ty::Str, "match", span)?;
                 let rv = if re.flags.global {
                     self.rt_call("ts_re_match_all", vec![recv.clone(), fnref, rx], ty.clone(), repr)
                 } else {
-                    self.rt_call(
-                        "ts_re_exec",
-                        vec![
-                            recv.clone(),
-                            fnref,
-                            rx,
-                            Operand::Const(Const::Int(i64::from(re.groups))),
-                        ],
-                        ty.clone(),
-                        repr,
-                    )
+                    {
+                        let names = self.names_operand(i);
+                        self.rt_call(
+                            "ts_re_exec",
+                            vec![
+                                recv.clone(),
+                                fnref,
+                                rx,
+                                Operand::Const(Const::Int(i64::from(re.groups))),
+                                names,
+                            ],
+                            ty.clone(),
+                            repr,
+                        )
+                    }
                 };
                 (rv, ty, repr)
             }
@@ -252,6 +312,18 @@ impl<'a> Builder<'a> {
     }
 
     /// The matcher for a pattern, as the function pointer a helper is handed.
+    /// The names constant for a pattern, or `undefined` where it declared none.
+    pub(in crate::build) fn names_operand(&mut self, i: u32) -> Operand {
+        let re = self.a.regexes[i as usize].clone();
+        match names_blob(&re) {
+            None => Operand::Const(Const::Undef),
+            Some(b) => {
+                let s = self.intern(&b);
+                Operand::Const(Const::Str(s))
+            }
+        }
+    }
+
     pub(in crate::build) fn matcher(&mut self, i: u32) -> Operand {
         Operand::Const(Const::FnRef(format!("ts.re.{i}")))
     }

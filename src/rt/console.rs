@@ -10,6 +10,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_ins_base", "void", &["ptr", "double"], Flag::NOUNWIND),
     rt("ts_ins_more", "void", &["i64"], Flag::NOUNWIND),
     rt("ts_ins_key", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_ins_pre", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_ins_arrow", "void", &[], Flag::NOUNWIND),
     rt("ts_ins_str", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_ins_word", "void", &["ptr"], Flag::NOUNWIND),

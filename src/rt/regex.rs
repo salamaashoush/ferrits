@@ -31,9 +31,11 @@ pub static MEMBERS: &[Rt] = &[
     rt("ts_re_match", "ptr", &["ptr", "ptr", "ptr", "i32"], Flag::NOUNWIND),
     // `exec`, and a `match` without `g`, which answer an array carrying where
     // it matched and what it matched against.
-    rt("ts_re_exec", "ptr", &["ptr", "ptr", "ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_re_exec", "ptr", &["ptr", "ptr", "ptr", "i32", "ptr"], Flag::NOUNWIND),
+    rt("ts_re_match_iter", "ptr", &["ptr", "ptr", "ptr", "i32", "ptr"], Flag::NOUNWIND),
     rt("ts_match_index", "double", &["ptr"], Flag::NOUNWIND),
     rt("ts_match_input", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_match_groups", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_match_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_re_match_all", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
     // The replacer is called through this, so it can unwind: a `throw` inside
@@ -47,7 +49,7 @@ pub static MEMBERS: &[Rt] = &[
     // construct that was.
     rt("ts_regexp_new", "ptr", &["ptr", "ptr"], Flag::NONE),
     // The pattern was parsed where it was written, so this one cannot throw.
-    rt("ts_regexp_new_compiled", "ptr", &["ptr", "ptr", "ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_regexp_new_compiled", "ptr", &["ptr", "ptr", "ptr", "i32", "ptr"], Flag::NOUNWIND),
     rt("ts_regexp_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_regexp_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_regexp_test", "i32", &["ptr", "ptr"], Flag::NOUNWIND),

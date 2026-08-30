@@ -75,22 +75,26 @@ impl<'a> Infer<'a> {
                     if matches!(rt.inner(), Ty::Fn(_)) {
                         self.err(
                             span,
-                            "a replacement function is called with one argument per group, and \
-                             a pattern built at run time has no group count until it is; write \
-                             the pattern down, or replace with a string",
+                            "a replacement function is handed the match, then one argument per \
+                             group, then the offset and the subject, so where its parameters \
+                             stop being groups is the pattern's group count; a pattern built at \
+                             run time has none until it is built. Write the pattern down, or \
+                             replace with a string",
                         );
                     } else {
                         self.check_assign(rep.span(), &rt, &Ty::Str);
                     }
                     Ty::Str
                 }
+                "matchAll" => Ty::Iter(Box::new(Ty::MatchResult)),
                 other => {
                     self.err(
                         span,
                         format!(
-                            "`{other}` over a pattern built at run time answers a different \
-                             type depending on its `g` flag, which is not known here; write the \
-                             pattern down, or use `test`, `search`, `split` or `replace`"
+                            "`{other}` answers an array of the matches when the pattern has \
+                             `g` and one match with its groups when it does not, and which \
+                             cannot be known before a pattern built at run time is built; \
+                             `exec` and `matchAll` answer the same thing either way"
                         ),
                     );
                     Ty::Num
@@ -140,10 +144,9 @@ impl<'a> Infer<'a> {
             "match" if global => Ty::Array(Box::new(Ty::Str)).opt_with(Nullish::NULL),
             // Without `g` it is what `exec` answers.
             "match" => Ty::MatchResult.opt_with(Nullish::NULL),
-            "matchAll" => {
-                self.err(span, "`matchAll` is not built yet; `match` with `g` answers every match");
-                Ty::Num
-            }
+            // Every match, as the results rather than the strings, which is
+            // what makes a group readable per match.
+            "matchAll" => Ty::Iter(Box::new(Ty::MatchResult)),
             "search" => Ty::Num,
             _ => unreachable!("the list above"),
         })

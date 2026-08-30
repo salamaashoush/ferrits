@@ -2071,7 +2071,6 @@ impl<'a> Emitter<'a> {
                     crate::ty::SumSlot::Bool => {
                         let z = self.t();
                         self.line(format!("{z} = ptrtoint ptr {v} to i64"));
-                        let sh = self.t();
                         let m = self.t();
                         self.line(format!("{m} = and i64 {z}, -8"));
                         let t = self.t();

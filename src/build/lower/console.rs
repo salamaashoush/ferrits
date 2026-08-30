@@ -397,9 +397,6 @@ impl<'a> Builder<'a> {
                         let v = self.into_temp(v, vt.clone(), vr);
                         self.ins_one(v, &vt, vr, depth + 1)?;
                     }
-                    // Named groups are refused where a pattern is written, so
-                    // this is always the `undefined` node prints for a pattern
-                    // that has none.
                     let k = self.intern("groups");
                     let rv = self.rt_call(
                         "ts_ins_key",
@@ -408,7 +405,41 @@ impl<'a> Builder<'a> {
                         Repr::Int,
                     );
                     self.emit(StmtKind::Eval(rv));
+                    // The named groups, which node writes with the prototype it
+                    // made the object without, or `undefined` where the pattern
+                    // declared none.
+                    let dict = Ty::Dict(Box::new(Ty::Str.opt()));
+                    let g = self.rt_call(
+                        "ts_match_groups",
+                        vec![o],
+                        dict.clone().opt(),
+                        Repr::F64,
+                    );
+                    let g = self.into_temp(g, dict.clone().opt(), Repr::F64);
+                    let none = self.into_temp(
+                        RValue::Binary(BinOp::Eq, g.clone(), Operand::Const(Const::Undef)),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let miss = self.fresh();
+                    let have = self.fresh();
+                    let join = self.fresh();
+                    self.terminate(Term::If { cond: none, then: miss, else_: have });
+                    self.start(miss);
                     word(self, "undefined");
+                    self.terminate(Term::Goto(join));
+                    self.start(have);
+                    let pre = self.intern("[Object: null prototype] ");
+                    let rv = self.rt_call(
+                        "ts_ins_pre",
+                        vec![Operand::Const(Const::Str(pre))],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Eval(rv));
+                    self.ins_one(g, &dict, Repr::F64, depth + 1)?;
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
                 }
                 call0(self, "ts_ins_end");
             }

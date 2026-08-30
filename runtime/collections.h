@@ -16,6 +16,7 @@ TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops
 void tsi_map_persist(TsMap *m);
 uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks);
 
+TsIter *ts_iter_new(TsArray *a);
 void ts_iter_dup(TsIter *it);
 void ts_iter_drop(TsIter *it);
 

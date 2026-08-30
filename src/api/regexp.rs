@@ -62,19 +62,20 @@ members! {
     "RegExpMatchArray.prototype" {
         prop index() -> Num = Lower::Rt("ts_match_index", &[Arg::Recv]);
         prop input() -> Str = Lower::Rt("ts_match_input", &[Arg::Recv]);
+        // The named groups, or `undefined` where the pattern declared none,
+        // which is what node answers rather than an empty object.
+        prop groups() -> Groups = Lower::Rt("ts_match_groups", &[Arg::Recv]);
     }
 
     "RegExp.prototype" {
         fn test(Str) -> Bool = Lower::Rt("ts_regexp_test", &[Arg::Recv, Arg::At(0)]);
         // The receiver is the object; a pattern written down never reaches
         // here, being answered against its own matcher instead.
-        fn exec(Str) -> MatchResult
-            = Lower::Rt("ts_re_exec", &[Arg::At(0), Arg::Const(Lit::Undef), Arg::Recv, Arg::Const(Lit::Int(0))]);
-        // node spells this `s.search(re)`, over on the string. That half needs
-        // the whole-subject helpers to carry which pattern they are running,
-        // and today they carry a matcher the emitter wrote and nothing else, so
-        // it is declared and not built rather than spelled backwards here.
-        fn matchAll(Str) -> [Str] = Lower::Todo;
+        fn exec(Str) -> MatchResult = Lower::Rt(
+            "ts_re_exec",
+            &[Arg::At(0), Arg::Const(Lit::Undef), Arg::Recv, Arg::Const(Lit::Int(0)),
+              Arg::Const(Lit::Undef)],
+        );
         prop source() -> Str = Lower::Rt("ts_regexp_source", &[Arg::Recv]);
         prop flags() -> Str = Lower::Rt("ts_regexp_flags", &[Arg::Recv]);
         prop global() -> Bool = Lower::Rt("ts_regexp_global", &[Arg::Recv]);

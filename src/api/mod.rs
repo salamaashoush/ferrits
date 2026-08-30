@@ -339,6 +339,10 @@ macro_rules! t {
     ($r:expr, Tuple<$a:tt, $b:tt>) => { Ty::Tuple(vec![t!($r, $a), t!($r, $b)]) };
     ($r:expr, Promise<$inner:tt>) => { Ty::Promise(Box::new(t!($r, $inner))) };
     ($r:expr, Opt<$inner:tt>) => { t!($r, $inner).opt() };
+    // What `.groups` answers: the named groups, or `undefined` where the
+    // pattern declared none. Named here because `Opt<Record<Opt<Str>>>` is
+    // three nested arguments and this takes one token tree.
+    ($r:expr, Groups) => { Ty::Dict(Box::new(Ty::Str.opt())).opt() };
     // A type spelled with angle brackets is more than one token, so the table
     // writes it parenthesised to keep it a single tree.
     ($r:expr, ($($inner:tt)+)) => { t!($r, $($inner)+) };

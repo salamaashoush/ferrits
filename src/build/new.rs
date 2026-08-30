@@ -226,6 +226,7 @@ impl<'a> Builder<'a> {
                 let src = self.intern(&re.source);
                 let flags = self.intern(&re.flags.text());
                 let fnref = self.matcher(i);
+                let names = self.names_operand(i);
                 let rv = self.rt_call(
                     "ts_regexp_new_compiled",
                     vec![
@@ -233,6 +234,7 @@ impl<'a> Builder<'a> {
                         Operand::Const(Const::Str(flags)),
                         fnref,
                         Operand::Const(Const::Int(i64::from(re.groups))),
+                        names,
                     ],
                     Ty::RegExp,
                     Repr::F64,

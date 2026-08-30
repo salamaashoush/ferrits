@@ -130,6 +130,11 @@ struct TsRegExp {
   // pattern really did arrive as a string and had to be parsed.
   void *fn;
   int32_t fn_groups;
+  // Each group's name in group order, NUL-separated, or null where the pattern
+  // declared none. A compiled pattern is handed the emitter's copy; a parsed
+  // one builds its own here.
+  char *names;
+  size_t names_len;
 };
 
 typedef int64_t (*TsReFn)(const char *d, int64_t len, int64_t from, int64_t *caps);
@@ -144,6 +149,11 @@ typedef struct {
   uint8_t ignore_case, dot_all;
   TsRegExp *re;
   const char *err;
+  // A name per capture group, indexed by group number, or null for a group
+  // that has none. Sized by the pattern, which bounds how many groups it can
+  // declare, so it never grows.
+  char **names;
+  uint32_t nnames;
 } P;
 
 static void *arena(P *p, size_t bytes) {
@@ -472,6 +482,24 @@ static int parse_atom(P *p, Node *out) {
         } else if (peek(p) == '=' || peek(p) == '!') {
           p->err = "a lookahead needs a backtracking stack, which this engine does not have";
           return 0;
+        } else if (peek(p) == '<' && p->s[p->i + 1] != '=' && p->s[p->i + 1] != '!') {
+          // `(?<name>` captures under a name.
+          p->i++;
+          uint32_t from = p->i;
+          while (p->i < p->n && peek(p) != '>') p->i++;
+          if (!eat(p, '>') || p->i - 1 == from) {
+            p->err = "a named group needs a name and a closing `>`";
+            return 0;
+          }
+          uint32_t len = p->i - 1 - from;
+          char *nm = arena(p, (size_t)len + 1);
+          for (uint32_t k = 0; k < len; k++) nm[k] = (char)p->s[from + k];
+          nm[len] = 0;
+          out->index = ++p->groups;
+          if (out->index < p->nnames) p->names[out->index] = nm;
+          return parse_alts(p, &out->group) && eat(p, ')')
+                     ? 1
+                     : (p->err = p->err ? p->err : "a group needs a closing parenthesis", 0);
         } else if (peek(p) == '<') {
           p->err = "a lookbehind needs a backtracking stack, which this engine does not have";
           return 0;
@@ -1010,7 +1038,8 @@ static TsString *canon_flags(TsRegExp *r) {
 // Only the flags are read here: the pattern was parsed where it was written,
 // and refused there if it could not be, so there is nothing left to reject and
 // nothing to allocate for a tree.
-TsRegExp *ts_regexp_new_compiled(TsString *source, TsString *flags, void *fn, int32_t groups) {
+TsRegExp *ts_regexp_new_compiled(TsString *source, TsString *flags, void *fn, int32_t groups,
+                                 TsString *names) {
   g_regexp_err = NULL;
   TsRegExp *r = tsi_bump_k(sizeof(TsRegExp), TS_K_OBJECT);
   memset(r, 0, sizeof(TsRegExp));
@@ -1018,6 +1047,10 @@ TsRegExp *ts_regexp_new_compiled(TsString *source, TsString *flags, void *fn, in
   r->kind = TS_OBJ_REGEXP;
   r->fn = fn;
   r->fn_groups = groups;
+  // The emitter's copy, which outlives every object built over it, so it is
+  // pointed at rather than copied and is not freed with the object.
+  r->names = names ? (char *)(uintptr_t)(const void *)ts_str_flatten(names) : NULL;
+  r->names_len = 0;
   const char *fd = ts_str_flatten(flags);
   int64_t fn_len = ts_str_bytes(flags);
   for (int64_t k = 0; k < fn_len; k++) {
@@ -1075,7 +1108,9 @@ TsRegExp *ts_regexp_new(TsString *source, TsString *flags) {
     k += w;
   }
 
-  P p = {cps, cn, 0, 0, r->ignore_case, r->dot_all, r, NULL};
+  P p = {cps, cn, 0, 0, r->ignore_case, r->dot_all, r, NULL, NULL, cn + 2};
+  p.names = tsi_bump_k((size_t)p.nnames * sizeof(char *), TS_K_MISC);
+  memset(p.names, 0, (size_t)p.nnames * sizeof(char *));
   int ok = parse_alts(&p, &r->alts);
   if (ok && p.i < p.n) {
     p.err = "unbalanced `)` in this pattern";
@@ -1088,6 +1123,25 @@ TsRegExp *ts_regexp_new(TsString *source, TsString *flags) {
     return NULL;
   }
   r->groups = p.groups;
+  int any_name = 0;
+  for (uint32_t k = 0; k <= p.groups && k < p.nnames; k++) {
+    if (p.names[k]) any_name = 1;
+  }
+  if (any_name) {
+    size_t want = 0;
+    for (uint32_t k = 0; k <= p.groups; k++) want += strlen(p.names[k] ? p.names[k] : "") + 1;
+    r->names = tsi_bump_k(want, TS_K_MISC);
+    r->names_len = want;
+    size_t at = 0;
+    for (uint32_t k = 0; k <= p.groups; k++) {
+      const char *n = p.names[k] ? p.names[k] : "";
+      size_t l = strlen(n);
+      memcpy(r->names + at, n, l + 1);
+      at += l + 1;
+    }
+  }
+  // Read out above, so it goes back only now.
+  tsi_bump_free(p.names, (size_t)p.nnames * sizeof(char *));
   find_prefix(r);
   find_line_start(r);
   find_anchored(r);
@@ -1118,6 +1172,8 @@ void ts_regexp_drop(TsRegExp *r) {
   if (r->source) ts_str_drop(r->source);
   if (r->flags_text) ts_str_drop(r->flags_text);
   for (uint32_t k = 0; k < r->nblocks; k++) tsi_bump_free(r->blocks[k].p, r->blocks[k].n);
+  // Zero length means the emitter owns them.
+  if (r->names && r->names_len) tsi_bump_free(r->names, r->names_len);
   if (r->blocks) tsi_bump_free(r->blocks, r->capblocks * sizeof(Block));
   tsi_bump_free(r, sizeof(TsRegExp));
 }
@@ -1273,6 +1329,8 @@ void tsi_regexp_advance(TsRegExp *r, TsString *subject, int64_t start, int64_t e
   }
   r->last_byte = next;
 }
+
+const char *tsi_regexp_names(TsRegExp *r) { return r->names; }
 
 int32_t tsi_regexp_groups(TsRegExp *r) {
   return r->fn ? r->fn_groups : (int32_t)r->groups;

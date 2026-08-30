@@ -308,22 +308,22 @@ typedef struct {
   TsArray a;
   int64_t index;
   TsString *input;
+  // Each group's name in group order, as NUL-separated text with an empty name
+  // for a group that has none, so `.groups` can be built without the pattern.
+  // Null when the pattern declared none, which is what makes `.groups`
+  // `undefined` rather than an empty object, as node has it.
+  //
+  // A copy, because the result outlives the pattern: a program that calls
+  // `exec` and never names the pattern again has released it by the time
+  // `.groups` is read, and the names it parsed went with it.
+  char *names;
+  size_t names_len;
 } TsMatch;
 
-TsArray *ts_re_exec(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups) {
-  if (!s) return (TsArray *)(void *)tsi_null;
-  const char *d = ts_str_flatten(s);
-  ngroups = re_groups(rx, ngroups);
-  int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
-  // A global pattern carries on from where it left off and moves the cursor,
-  // which is what makes `while ((m = re.exec(s)))` walk every match.
-  int64_t from = rx ? tsi_regexp_cursor(rx, s) : 0;
-  if (from > s->len || re_run(fn, rx, s, d, from, caps) < 0) {
-    if (rx) tsi_regexp_reset(rx);
-    return (TsArray *)(void *)tsi_null;
-  }
-  if (rx) tsi_regexp_advance(rx, s, caps[0], caps[1]);
+extern const TsElemOps ts_elem_match;
 
+static TsArray *build_match(TsString *s, const int64_t *caps, int32_t ngroups,
+                            const char *names) {
   TsMatch *m = tsi_xalloc_k(sizeof(TsMatch), TS_K_ARRAY_HDR);
   m->a.rc = 1;
   m->a.kind = TS_OBJ_ARRAY;
@@ -340,7 +340,90 @@ TsArray *ts_re_exec(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups) {
   m->index = tsi_str_u16_at(s, caps[0]);
   ts_str_dup(s);
   m->input = s;
+  if (names) {
+    size_t want = 0;
+    const char *q = names;
+    for (int32_t g = 0; g <= ngroups; g++) {
+      size_t l = strlen(q);
+      want += l + 1;
+      q += l + 1;
+    }
+    m->names = tsi_xalloc_k(want, TS_K_MISC);
+    memcpy(m->names, names, want);
+    m->names_len = want;
+  }
   return &m->a;
+}
+
+// `.groups`: the named groups as a record, or `undefined` where the pattern
+// declared none.
+void *ts_match_groups(TsArray *a) {
+  TsMatch *m = (TsMatch *)(void *)a;
+  if (!m->names) return NULL;
+  TsMap *g = ts_map_new(1, &ts_elem_str, &ts_elem_str);
+  const char *p = m->names;
+  for (int64_t i = 0; i < a->len; i++) {
+    size_t n = strlen(p);
+    if (n) {
+      char *kb = tsi_bump_k(n + 1, TS_K_STR_DATA);
+      memcpy(kb, p, n + 1);
+      TsString *key = tsi_str_known(kb, (int64_t)n, (int64_t)n);
+      TsString *val = ts_load_ptr(a->data + i * 8);
+      if (val) ts_str_dup(val);
+      uint64_t *slot = ts_map_insert(g, 0, key);
+      memcpy(slot, &val, 8);
+      ts_str_drop(key);
+    }
+    p += n + 1;
+  }
+  return g;
+}
+
+TsArray *ts_re_exec(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups,
+                    TsString *namestr) {
+  const char *names = namestr ? ts_str_flatten(namestr) : NULL;
+  if (!s) return (TsArray *)(void *)tsi_null;
+  const char *d = ts_str_flatten(s);
+  ngroups = re_groups(rx, ngroups);
+  if (rx) names = tsi_regexp_names(rx);
+  int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
+  // A global pattern carries on from where it left off and moves the cursor,
+  // which is what makes `while ((m = re.exec(s)))` walk every match.
+  int64_t from = rx ? tsi_regexp_cursor(rx, s) : 0;
+  if (from > s->len || re_run(fn, rx, s, d, from, caps) < 0) {
+    if (rx) tsi_regexp_reset(rx);
+    return (TsArray *)(void *)tsi_null;
+  }
+  if (rx) tsi_regexp_advance(rx, s, caps[0], caps[1]);
+
+  return build_match(s, caps, ngroups, names);
+}
+
+// Every match, as an iterator over the results. `matchAll` is the one operation
+// that hands back the results rather than the strings, which is what makes a
+// group readable per match.
+TsIter *ts_re_match_iter(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups,
+                         TsString *namestr) {
+  const char *names = namestr ? ts_str_flatten(namestr) : NULL;
+  TsArray *out = ts_array_new(8, 0, &ts_elem_match);
+  if (s) {
+    const char *d = ts_str_flatten(s);
+    int64_t len = s->len;
+    ngroups = re_groups(rx, ngroups);
+    if (rx) names = tsi_regexp_names(rx);
+    int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
+    int64_t at = 0;
+    while (at <= len) {
+      int64_t start = re_run(fn, rx, s, d, at, caps);
+      if (start < 0) break;
+      TsArray *one = build_match(s, caps, ngroups, names);
+      memcpy(ts_array_push_slot(out), &one, 8);
+      at = after(d, len, start, caps[1]);
+    }
+  }
+  TsIter *it = ts_iter_new(out);
+  ts_array_drop(out);
+  return it;
 }
 
 // The index is where the match began, in the units a program counts in.
@@ -377,6 +460,10 @@ void ts_match_drop(TsArray *a) {
   free(a->data);
   a->data = NULL;
   ts_str_drop(m->input);
+  if (m->names) {
+    tsi_stat_release(m->names_len);
+    free(m->names);
+  }
   tsi_stat_release(sizeof(TsMatch));
 #ifdef TS_RC_CHECK
   memset(m, TS_POISON, sizeof(TsMatch));
