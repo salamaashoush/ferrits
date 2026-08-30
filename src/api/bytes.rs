@@ -21,6 +21,20 @@ members! {
         opt1 includes(Num, Num) -> Bool =
             Lower::Rt("ts_bytes_includes", &[Recv, At(0), AtOr(1, I(0)), RecvWidth]);
 
+        // What the view is a view of, and where in it. A typed array that was
+        // never asked owns its payload outright, so reading `.buffer` is what
+        // makes the buffer rather than every array carrying one.
+        prop buffer() -> ArrayBuffer = Lower::Rt("ts_bytes_buffer", &[Recv]);
+        prop byteOffset() -> Num = Lower::Rt("ts_bytes_byte_offset", &[Recv]);
+        prop byteLength() -> Num = Lower::Rt("ts_bytes_byte_length", &[Recv]);
+        prop BYTES_PER_ELEMENT() -> Num = Lower::Rt("ts_bytes_per_element", &[Recv]);
+
+        // The other half of `slice`, and the whole reason the alias sets had to
+        // change: this answers a second view over the same bytes where `slice`
+        // answers a copy.
+        opt0 subarray(Num, Num) -> Self =
+            Lower::Rt("ts_bytes_subarray", &[Recv, AtOr(0, I(0)), AtOrLen(1)]);
+
         // The one that is not a call. `at` answers `number | undefined`, which
         // is a pointer to a boxed double rather than a register, so the range
         // test is a branch and only the branch that has an element allocates.

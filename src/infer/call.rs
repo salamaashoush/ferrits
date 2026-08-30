@@ -507,6 +507,41 @@ impl<'a> Infer<'a> {
     /// with `true` or `false` against a name the standard has. A misspelled
     /// option that was quietly ignored is how a `fatal` decoder stops being
     /// fatal without anything saying so.
+    /// The same as `check_flag_options` for options whose value is a number.
+    ///
+    /// The value is an ordinary expression rather than a literal: a maximum
+    /// length computed from something is as ordinary as one written down, and
+    /// what has to be at the call site is the object, so that the set of
+    /// fields is known.
+    fn check_num_options(&mut self, e: &'a Expression<'a>, allowed: &[&str], what: &str) {
+        let Expression::ObjectExpression(o) = e else {
+            self.err(
+                e.span(),
+                format!("`{what}` options have to be written out here, as `{{ {}: 16 }}`", allowed[0]),
+            );
+            return;
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                self.err(e.span(), format!("`{what}` options take no spread"));
+                continue;
+            };
+            let Some(name) = p.key.static_name() else {
+                self.err(e.span(), format!("`{what}` options take a plain name"));
+                continue;
+            };
+            if !allowed.contains(&name.as_ref()) {
+                self.err(
+                    e.span(),
+                    format!("`{what}` has no `{name}` option; it takes {}", allowed.join(" and ")),
+                );
+                continue;
+            }
+            let got = self.tc_expr(&p.value, Some(&Ty::Num));
+            self.check_assign(p.value.span(), &got, &Ty::Num);
+        }
+    }
+
     fn check_flag_options(&mut self, e: &'a Expression<'a>, allowed: &[&str], what: &str) {
         let Expression::ObjectExpression(o) = e else {
             self.err(
@@ -676,7 +711,24 @@ impl<'a> Infer<'a> {
         // writes `new DataView(b).getInt32(0)` is told `getInt32` is not built
         // rather than that a `number` has no such member.
         if cname == "ArrayBuffer" {
-            self.err(n.span, "`new ArrayBuffer` is not built yet");
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, Some(&Ty::Num));
+                    if got.inner() != &Ty::Num {
+                        self.err(e.span(), format!("`new ArrayBuffer` takes a length; this is a {got}"));
+                    }
+                }
+                None => self.err(n.span, "`new ArrayBuffer` needs a length"),
+            }
+            // `maxByteLength` is what makes a buffer resizable, and there is
+            // no other spelling of it: a buffer without one is fixed and
+            // `resize` on it is a `TypeError`.
+            if let Some(opts) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                self.check_num_options(opts, &["maxByteLength"], "new ArrayBuffer");
+            }
+            if n.arguments.len() > 2 {
+                self.err(n.span, "`new ArrayBuffer` takes a length and its options, and nothing after them");
+            }
             return Ty::ArrayBuffer;
         }
         if cname == "DataView" {
@@ -1061,24 +1113,55 @@ impl<'a> Infer<'a> {
                     ),
                 );
             }
-            // A length, and only a length. The other constructors JavaScript
-            // has take a buffer or an array to copy, and neither exists here
-            // yet; naming that is better than accepting one and quietly
-            // producing an empty array of the wrong size.
+            // A length, which allocates a payload of its own, or a buffer,
+            // which is a view over somebody else's. The form that copies
+            // another array is the one left, and it is refused by name rather
+            // than accepted as one of these two.
             match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
-                    let got = self.tc_expr(e, Some(&Ty::Num));
-                    if got.inner() != &Ty::Num {
-                        self.err(
+                    let got = self.tc_expr(e, None);
+                    match got.inner() {
+                        Ty::ArrayBuffer => {
+                            // The offset and the length, each optional and
+                            // each meaning something different when left off:
+                            // no offset is zero and no length is a view that
+                            // follows the buffer as it resizes.
+                            for i in 1..3 {
+                                let Some(a) = n.arguments.get(i).and_then(|a| a.as_expression())
+                                else {
+                                    continue;
+                                };
+                                let t = self.tc_expr(a, Some(&Ty::Num));
+                                self.check_assign(a.span(), &t, &Ty::Num);
+                            }
+                            if n.arguments.len() > 3 {
+                                self.err(
+                                    n.span,
+                                    format!(
+                                        "`new {}` over a buffer takes an offset and a length, and nothing after them",
+                                        p.name()
+                                    ),
+                                );
+                            }
+                        }
+                        Ty::Num => {
+                            if n.arguments.len() > 1 {
+                                self.err(
+                                    n.span,
+                                    format!("`new {}` takes one argument with a length", p.name()),
+                                );
+                            }
+                        }
+                        _ => self.err(
                             e.span(),
-                            format!("`new {}` takes a length; this is a {got}", p.name()),
-                        );
+                            format!(
+                                "`new {}` takes a length or an `ArrayBuffer`; this is a {got}",
+                                p.name()
+                            ),
+                        ),
                     }
                 }
-                None => self.err(n.span, format!("`new {}` needs a length", p.name())),
-            }
-            if n.arguments.len() > 1 {
-                self.err(n.span, format!("`new {}` takes one argument here", p.name()));
+                None => self.err(n.span, format!("`new {}` needs a length or a buffer", p.name())),
             }
             return Ty::TypedArray(p);
         }

@@ -105,6 +105,7 @@ impl Rt {
 }
 
 mod array;
+mod arraybuffer;
 mod bytes;
 mod collection;
 mod console;
@@ -131,6 +132,7 @@ mod url;
 /// that call it rather than in a list of four hundred.
 static TABLES: &[&[Rt]] = &[
     array::MEMBERS,
+    arraybuffer::MEMBERS,
     bytes::MEMBERS,
     collection::MEMBERS,
     console::MEMBERS,

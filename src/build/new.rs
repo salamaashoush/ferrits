@@ -313,14 +313,71 @@ impl<'a> Builder<'a> {
             self.response_init(&res, init)?;
             return Ok((RValue::Use(res), Ty::Response, Repr::F64));
         }
-        // A typed array is an ordinary `TsArray` with a one-byte element and
+        if cname == "ArrayBuffer" {
+            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(self.file, n.span, "`new ArrayBuffer` needs a length");
+            };
+            let (rv, t, r) = self.expr_as(e, &Ty::Num, Repr::F64)?;
+            let len = self.materialise(rv, t, r);
+            // A `maxByteLength` is the whole of what makes a buffer resizable,
+            // so its presence is the flag and there is nothing else to read.
+            let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+            let max = self.option_num(opts, "maxByteLength", n.span)?;
+            let resizable = i64::from(max.is_some());
+            let max = max.unwrap_or(Operand::Const(Const::F64(0f64.to_bits())));
+            let rv = self.rt_call(
+                "ts_buffer_new",
+                vec![len, max, Operand::Const(Const::Int(resizable))],
+                Ty::ArrayBuffer,
+                Repr::F64,
+            );
+            return Ok((rv, Ty::ArrayBuffer, Repr::F64));
+        }
+        // A typed array is an ordinary `TsArray` with the width's element and
         // no element operations, so it allocates through the same helper. The
         // payload arrives zeroed, which is what `new Uint8Array(n)` promises.
         if let Some(p) = crate::ty::Prim::from_name(&cname) {
             let ty = Ty::TypedArray(p);
             let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
-                return err(self.file, n.span, "a typed array needs a length");
+                return err(self.file, n.span, "a typed array needs a length or a buffer");
             };
+            // Over a buffer it owns nothing and reads somebody else's bytes,
+            // which is the other constructor entirely rather than a variation
+            // on this one.
+            if self.a.ty.get(&e.node_id()).map(Ty::inner) == Some(&Ty::ArrayBuffer) {
+                let (brv, bt, br) = self.expr(e)?;
+                let buf = self.materialise(brv, bt, br);
+                let zero = Operand::Const(Const::F64(0f64.to_bits()));
+                let off = match n.arguments.get(1).and_then(|a| a.as_expression()) {
+                    Some(x) => {
+                        let (rv, t, r) = self.expr_as(x, &Ty::Num, Repr::F64)?;
+                        self.materialise(rv, t, r)
+                    }
+                    None => zero.clone(),
+                };
+                // A length left off is not a length of zero: the view tracks
+                // the buffer instead, and grows and shrinks with it.
+                let (len, given) = match n.arguments.get(2).and_then(|a| a.as_expression()) {
+                    Some(x) => {
+                        let (rv, t, r) = self.expr_as(x, &Ty::Num, Repr::F64)?;
+                        (self.materialise(rv, t, r), 1)
+                    }
+                    None => (zero, 0),
+                };
+                let rv = self.rt_call(
+                    "ts_buffer_view",
+                    vec![
+                        buf,
+                        Operand::Const(Const::Int(p.size())),
+                        off,
+                        len,
+                        Operand::Const(Const::Int(given)),
+                    ],
+                    ty.clone(),
+                    Repr::F64,
+                );
+                return Ok((rv, ty, Repr::F64));
+            }
             let (lrv, lty, lrepr) = self.expr(e)?;
             let len = self.materialise(lrv, lty, lrepr);
             let len = self.to_int(len);

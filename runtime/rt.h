@@ -68,6 +68,7 @@ enum {
   TS_OBJ_REGEXP = 0x5B,
   TS_OBJ_UDP = 0x5C,
   TS_OBJ_DNSQ = 0x5D,
+  TS_OBJ_BUFFER = 0x5E,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*
@@ -372,6 +373,14 @@ typedef enum TsPrim {
   TS_P_U64 = 10,
 } TsPrim;
 
+// A view's record of what it is a view of, which only a view allocates.
+//
+// It is not three fields on `TsArray` because most arrays are not views and
+// the header is malloc'd per array: one pointer keeps it at 56 bytes, which is
+// the same allocator bin the 48 it used to be lands in, and three fields would
+// push it into the next one.
+typedef struct TsView TsView;
+
 typedef struct TsArray {
   int32_t rc;
   int32_t kind;
@@ -380,6 +389,11 @@ typedef struct TsArray {
   int64_t elem_size;
   char *data;
   const TsElemOps *eops;
+  // NULL for every array that owns `data`, which is every array that is not a
+  // view over an `ArrayBuffer`. What it decides is the release: a view gives
+  // its owner back and frees nothing, because the bytes belong to the buffer
+  // and to every other view of it.
+  TsView *owner;
 } TsArray;
 
 // A closure carries the release for the environment it captured, because the

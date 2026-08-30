@@ -1,0 +1,89 @@
+// `ArrayBuffer`, and the views that read it.
+//
+// The buffer owns the bytes and every view of it holds a counted reference,
+// which is the string half of this runtime's design read across: a slice of a
+// string keeps the string alive and reads into it rather than copying, and
+// `runtime/tests/rc_test.c` has held that pair since before typed arrays did.
+//
+// What is different here is that the bytes move. `resize` reallocates and
+// `transfer` takes them away, and a view has already cached where they were,
+// because caching is what keeps `a[i]` one load and a GEP rather than a chase
+// through the buffer on every element.
+//
+// So the buffer patches the views rather than the views polling the buffer. It
+// keeps a list of the live ones and rewrites their `data` and `len` itself,
+// which puts the whole cost on `resize`, and `resize` is rare where element
+// access is not. The list holds raw pointers: a view holds a counted reference
+// to the buffer and the buffer holds none back, so there is no cycle and a
+// view unregisters as it dies.
+#ifndef TS_ARRAYBUFFER_H
+#define TS_ARRAYBUFFER_H
+
+#include "rt.h"
+
+typedef struct TsBuffer {
+  int32_t rc;
+  int32_t kind;
+  // What `byteLength` answers, which is zero once detached.
+  int64_t len;
+  // `maxByteLength`, and the size `data` was allocated at. A fixed-length
+  // buffer has this equal to `len` and answers 0 for the property, which is
+  // what node answers rather than `undefined`.
+  int64_t max_len;
+  char *data;
+  // The live views, raw and uncounted. A view registers when it is made and
+  // removes itself when it is released.
+  struct TsArray **views;
+  int64_t nviews;
+  int64_t vcap;
+  int32_t detached;
+  int32_t resizable;
+} TsBuffer;
+
+struct TsView {
+  // Counted: a view keeps its buffer alive, which is what lets
+  // `new Uint8Array(new ArrayBuffer(8))` outlive the expression that made it.
+  TsBuffer *buf;
+  int64_t byte_offset;
+  // Whether the length follows the buffer. `new Uint8Array(b)` tracks and
+  // `new Uint8Array(b, 0, 4)` does not, and on a resize the two answer
+  // differently: the first grows and the second goes out of bounds.
+  int32_t tracking;
+};
+
+TsBuffer *ts_buffer_new(double len, double max_len, int32_t resizable);
+void ts_buffer_dup(TsBuffer *b);
+void ts_buffer_drop(TsBuffer *b);
+
+int64_t ts_buffer_byte_length(TsBuffer *b);
+int64_t ts_buffer_max_byte_length(TsBuffer *b);
+int32_t ts_buffer_resizable(TsBuffer *b);
+int32_t ts_buffer_detached(TsBuffer *b);
+TsBuffer *ts_buffer_slice(TsBuffer *b, double from, double to);
+void ts_buffer_resize(TsBuffer *b, double len);
+TsBuffer *ts_buffer_transfer(TsBuffer *b, double len, int32_t fixed, int32_t given);
+
+// The array a view is, made over `buf`. `len` below zero means the view tracks
+// the buffer's length rather than fixing its own.
+TsArray *ts_buffer_view(TsBuffer *b, int64_t elem_size, double offset, double len,
+                        int32_t given);
+
+// The buffer behind an array, made on demand.
+//
+// A typed array that was never given one owns its payload outright, and most
+// never are asked. Building the buffer only when `.buffer` is read is what
+// keeps every `Uint8Array` on the socket and stream paths a single allocation.
+TsBuffer *ts_bytes_buffer(TsArray *a);
+int64_t ts_bytes_byte_offset(TsArray *a);
+int64_t ts_bytes_byte_length(TsArray *a);
+int64_t ts_bytes_per_element(TsArray *a);
+TsArray *ts_bytes_subarray(TsArray *a, double from, double to);
+
+// Whether a value is a view over a buffer, which every typed array is.
+int32_t ts_buffer_is_view(TsArray *a);
+
+// What `ts_array_drop` calls when the array it is releasing is a view. Frees
+// nothing of the payload: the bytes belong to the buffer.
+void tsi_view_release(TsView *v, TsArray *a);
+
+#endif

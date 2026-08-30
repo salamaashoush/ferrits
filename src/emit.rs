@@ -910,6 +910,21 @@ impl<'a> Emitter<'a> {
     /// a byte array and an `i64` one are different sets and LLVM may reorder
     /// across them.
     fn elem_tbaa(&mut self, b: &Body, base: LocalId) -> String {
+        // Every access through a view shares one set, because two views over
+        // one buffer are the same bytes read at two widths and this metadata
+        // is a tree in which siblings are NoAlias rather than MayAlias. A
+        // common parent does not help: only one node does.
+        //
+        // It costs reordering between two typed arrays of different widths in
+        // one loop, and nothing in the ordinary case, two accesses to one
+        // typed array having shared a set already. It is also more precise
+        // than what it replaces: `number[]` at `Repr::F64` and `Float64Array`
+        // both answered `ts.elem.double` and now do not, an `ArrayBuffer`
+        // being constructible from a length or another buffer and never over
+        // an ordinary array's payload.
+        if matches!(b.locals[base as usize].ty.inner(), Ty::TypedArray(_)) {
+            return self.tbaa("ts.elem.view");
+        }
         let ll = self.elem_store_ll(b, base);
         self.tbaa(&format!("ts.elem.{ll}"))
     }
@@ -3219,7 +3234,7 @@ fn escape(bytes: &[u8]) -> String {
 pub const PRELUDE: &str = r#"
 %TsString = type { i32, i32, i64, ptr, ptr, ptr, i64, i32, i32 }
 %TsClosure = type { ptr, ptr, ptr }
-%TsArray = type { i32, i32, i64, i64, i64, ptr, ptr }
+%TsArray = type { i32, i32, i64, i64, i64, ptr, ptr, ptr }
 
 ; An array's payload is uniform and not laid out here, so releasing one walks
 ; the elements through the pair of counting operations its element type has.

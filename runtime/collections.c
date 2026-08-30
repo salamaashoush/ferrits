@@ -2,6 +2,7 @@
 #include "rt.h"
 
 #include <unistd.h>
+#include "arraybuffer.h"
 #include "collections.h"
 #include "text.h"
 
@@ -30,6 +31,9 @@ TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops) {
   // one goes back to the OS instead of pinning a chunk.
   a->data = tsi_xalloc_k((size_t)(a->cap * elem_size), TS_K_ARRAY_DATA);
   a->eops = eops;
+  // Owns its payload, which every array made here does. A view is made by
+  // `ts_buffer_view` instead and is the only thing that sets this.
+  a->owner = NULL;
   return a;
 }
 
@@ -54,6 +58,19 @@ void ts_array_drop(TsArray *a) {
   if (a->eops) {
     for (int64_t i = 0; i < a->len; i++)
       a->eops->drop(ts_load_ptr(a->data + i * a->elem_size));
+  }
+  // A view frees nothing of the payload: the bytes belong to the buffer and to
+  // every other view of it, and what it gives back is the reference it holds.
+  if (a->owner) {
+    tsi_view_release(a->owner, a);
+    a->owner = NULL;
+    a->data = NULL;
+    tsi_stat_release(sizeof(TsArray));
+#ifdef TS_RC_CHECK
+    memset(a, TS_POISON, sizeof(TsArray));
+#endif
+    free(a);
+    return;
   }
   tsi_stat_release((size_t)(a->cap * a->elem_size));
 #ifdef TS_RC_CHECK

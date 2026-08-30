@@ -1,0 +1,30 @@
+//! `ArrayBuffer`, and the views over it.
+
+use super::{Flag, Rt, rt};
+
+pub(super) static MEMBERS: &[Rt] = &[
+    // A length that is not an integer, is negative, or is past what node's own
+    // `kMaxLength` allows is a `RangeError` rather than an allocation that
+    // fails further in, so the constructor throws.
+    rt("ts_buffer_new", "ptr", &["double", "double", "i32"], Flag::NONE),
+    rt("ts_buffer_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_buffer_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_buffer_byte_length", "i64", &["ptr"], Flag::NOUNWIND),
+    rt("ts_buffer_max_byte_length", "i64", &["ptr"], Flag::NOUNWIND),
+    rt("ts_buffer_resizable", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_buffer_detached", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_buffer_slice", "ptr", &["ptr", "double", "double"], Flag::NONE),
+    // Both refuse a detached buffer and `resize` refuses a fixed-length one,
+    // which is a `TypeError` in node rather than a no-op.
+    rt("ts_buffer_resize", "void", &["ptr", "double"], Flag::NONE),
+    rt("ts_buffer_transfer", "ptr", &["ptr", "double", "i32", "i32"], Flag::NONE),
+    // An offset that does not divide the width, or a length past the end, is a
+    // `RangeError`.
+    rt("ts_buffer_view", "ptr", &["ptr", "i64", "double", "double", "i32"], Flag::NONE),
+    rt("ts_bytes_buffer", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_bytes_byte_offset", "i64", &["ptr"], Flag::NOUNWIND),
+    rt("ts_bytes_byte_length", "i64", &["ptr"], Flag::NOUNWIND),
+    rt("ts_bytes_per_element", "i64", &["ptr"], Flag::NOUNWIND),
+    rt("ts_bytes_subarray", "ptr", &["ptr", "double", "double"], Flag::NOUNWIND),
+    rt("ts_buffer_is_view", "i32", &["ptr"], Flag::NOUNWIND),
+];

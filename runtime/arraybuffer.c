@@ -1,0 +1,323 @@
+// `ArrayBuffer`, and the views that read it. `arraybuffer.h` has the design.
+#include "arraybuffer.h"
+
+#include "collections.h"
+#include "except.h"
+#include "rt.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+// Where a detached view's `data` points.
+//
+// Not NULL, because `emit.rs` loads the payload pointer with `!nonnull`: a
+// null there is undefined behaviour rather than a bounds failure. Nothing
+// reads it, the length being zero, so one byte is enough and one is shared.
+static char detached_at[1];
+
+// The length node refuses past, which is what its own `kMaxLength` is on a
+// 64-bit build. A larger one is a `RangeError` rather than an allocation that
+// fails somewhere further in.
+#define TS_BUF_MAX 9007199254740991.0
+
+static int64_t buffer_length_arg(double v, const char *what) {
+  if (!(v >= 0) || v > TS_BUF_MAX || v != (double)(int64_t)v) {
+    tsi_throw_named("RangeError", what);
+  }
+  return (int64_t)v;
+}
+
+TsBuffer *ts_buffer_new(double len, double max_len, int32_t resizable) {
+  int64_t n = buffer_length_arg(len, "Invalid array buffer length");
+  int64_t cap = n;
+  if (resizable) {
+    cap = buffer_length_arg(max_len, "Invalid array buffer max length");
+    if (cap < n) tsi_throw_named("RangeError", "Invalid array buffer max length");
+  }
+  TsBuffer *b = tsi_xalloc_uninit_k(sizeof(TsBuffer), TS_K_OBJECT);
+  b->rc = 1;
+  b->kind = TS_OBJ_BUFFER;
+  b->len = n;
+  b->max_len = cap;
+  // A resizable buffer is allocated at its maximum once, so `resize` never
+  // moves the bytes and the views it patches keep the pointers they had. The
+  // patching still happens, because a view's *length* changes either way, and
+  // because a `transfer` does move them.
+  b->data = tsi_xalloc_k((size_t)(cap > 0 ? cap : 1), TS_K_ARRAY_DATA);
+  b->views = NULL;
+  b->nviews = 0;
+  b->vcap = 0;
+  b->detached = 0;
+  b->resizable = resizable != 0;
+  return b;
+}
+
+void ts_buffer_dup(TsBuffer *b) {
+  if (!b || b->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (b->rc < 0) rc_fail("dup of a buffer whose count is already negative", b);
+  if (b->kind != TS_OBJ_BUFFER)
+    rc_fail("dup of a buffer with a corrupt kind, probably already freed", b);
+#endif
+  b->rc++;
+}
+
+void ts_buffer_drop(TsBuffer *b) {
+  if (!b || b->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (b->rc < 0) rc_fail("drop of a buffer whose count is already negative", b);
+  if (b->kind != TS_OBJ_BUFFER)
+    rc_fail("drop of a buffer with a corrupt kind, probably already freed", b);
+#endif
+  if (--b->rc > 0) return;
+  // Every view held a reference, so reaching zero means the list is empty.
+#ifdef TS_RC_CHECK
+  if (b->nviews != 0) rc_fail("a buffer was freed with views still on it", b);
+#endif
+  if (!b->detached) {
+    tsi_stat_release((size_t)(b->max_len > 0 ? b->max_len : 1));
+#ifdef TS_RC_CHECK
+    memset(b->data, TS_POISON, (size_t)(b->max_len > 0 ? b->max_len : 1));
+#endif
+    free(b->data);
+  }
+  free(b->views);
+  tsi_stat_release(sizeof(TsBuffer));
+#ifdef TS_RC_CHECK
+  memset(b, TS_POISON, sizeof(TsBuffer));
+#endif
+  free(b);
+}
+
+static void views_add(TsBuffer *b, TsArray *a) {
+  if (b->nviews == b->vcap) {
+    int64_t cap = b->vcap ? b->vcap * 2 : 4;
+    struct TsArray **next = realloc(b->views, (size_t)cap * sizeof(TsArray *));
+    if (!next) trap("out of memory registering a view");
+    b->views = next;
+    b->vcap = cap;
+  }
+  b->views[b->nviews++] = a;
+}
+
+static void views_remove(TsBuffer *b, TsArray *a) {
+  for (int64_t i = 0; i < b->nviews; i++) {
+    if (b->views[i] == a) {
+      // Order does not matter, so the last one fills the hole and the removal
+      // is constant time rather than a shift.
+      b->views[i] = b->views[--b->nviews];
+      return;
+    }
+  }
+}
+
+// What one view answers now that the buffer's bytes or length have changed.
+//
+// A tracking view follows the buffer down to its offset and no further; a
+// fixed-length one keeps its length while it still fits and goes to zero when
+// it does not, which is the specification's "out of bounds" and reads exactly
+// as a detached view does.
+static void view_refresh(TsArray *a) {
+  TsView *v = a->owner;
+  TsBuffer *b = v->buf;
+  if (b->detached || v->byte_offset > b->len) {
+    a->data = detached_at;
+    a->len = 0;
+    a->cap = 0;
+    return;
+  }
+  int64_t room = (b->len - v->byte_offset) / a->elem_size;
+  if (v->tracking) {
+    a->len = room;
+  } else if (a->cap > room) {
+    a->len = 0;
+  } else {
+    a->len = a->cap;
+  }
+  a->data = b->data + v->byte_offset;
+}
+
+static void views_refresh(TsBuffer *b) {
+  for (int64_t i = 0; i < b->nviews; i++) view_refresh(b->views[i]);
+}
+
+int64_t ts_buffer_byte_length(TsBuffer *b) { return b->detached ? 0 : b->len; }
+
+// Zero rather than `undefined` for a fixed-length buffer, which is what node
+// answers: the property is a number in both cases and `resizable` is what
+// tells them apart.
+int64_t ts_buffer_max_byte_length(TsBuffer *b) {
+  if (b->detached) return 0;
+  return b->resizable ? b->max_len : b->len;
+}
+
+int32_t ts_buffer_resizable(TsBuffer *b) { return b->resizable; }
+int32_t ts_buffer_detached(TsBuffer *b) { return b->detached; }
+
+static int64_t byte_bound(double v, int64_t len) {
+  if (!(v == v)) return 0;
+  double at = v < 0 ? (double)len + v : v;
+  if (at < 0) return 0;
+  if (at > (double)len) return len;
+  return (int64_t)at;
+}
+
+TsBuffer *ts_buffer_slice(TsBuffer *b, double from, double to) {
+  int64_t len = ts_buffer_byte_length(b);
+  int64_t s = byte_bound(from, len);
+  int64_t e = byte_bound(to, len);
+  int64_t n = e > s ? e - s : 0;
+  TsBuffer *out = ts_buffer_new((double)n, 0, 0);
+  if (n > 0) memcpy(out->data, b->data + s, (size_t)n);
+  return out;
+}
+
+void ts_buffer_resize(TsBuffer *b, double len) {
+  if (b->detached) tsi_throw_named("TypeError", "ArrayBuffer is detached");
+  if (!b->resizable) tsi_throw_named("TypeError", "ArrayBuffer is not resizable");
+  int64_t n = buffer_length_arg(len, "Invalid array buffer length");
+  if (n > b->max_len) tsi_throw_named("RangeError", "Invalid array buffer length");
+  // Growing has to hand back zeroes, and the bytes past `len` are whatever the
+  // last shrink left there.
+  if (n > b->len) memset(b->data + b->len, 0, (size_t)(n - b->len));
+  b->len = n;
+  views_refresh(b);
+}
+
+TsBuffer *ts_buffer_transfer(TsBuffer *b, double len, int32_t fixed, int32_t given) {
+  if (b->detached) tsi_throw_named("TypeError", "ArrayBuffer is detached");
+  int64_t n = given ? buffer_length_arg(len, "Invalid array buffer length") : b->len;
+  // The bytes move to a buffer of their own rather than being handed over,
+  // because the old one may have been allocated at a larger maximum and the
+  // new one takes its resizability from `fixed` rather than from the old.
+  int32_t resizable = fixed ? 0 : b->resizable;
+  TsBuffer *out = ts_buffer_new((double)n, (double)(resizable ? b->max_len : n), resizable);
+  int64_t copy = n < b->len ? n : b->len;
+  if (copy > 0) memcpy(out->data, b->data, (size_t)copy);
+  // Detaching frees the bytes and points every view at somewhere it will never
+  // read: the length is zero, so the subscript answers `undefined` and the
+  // store is dropped, which is what a detached view does in node without a
+  // test of its own anywhere on the element path.
+  tsi_stat_release((size_t)(b->max_len > 0 ? b->max_len : 1));
+  free(b->data);
+  b->data = detached_at;
+  b->len = 0;
+  b->detached = 1;
+  views_refresh(b);
+  return out;
+}
+
+TsArray *ts_buffer_view(TsBuffer *b, int64_t elem_size, double offset, double len,
+                        int32_t given) {
+  if (b->detached) tsi_throw_named("TypeError", "ArrayBuffer is detached");
+  if (!(offset >= 0) || offset != (double)(int64_t)offset) {
+    tsi_throw_named("RangeError", "Invalid typed array offset");
+  }
+  int64_t off = (int64_t)offset;
+  if (off % elem_size != 0 || off > b->len) {
+    tsi_throw_named("RangeError", "Invalid typed array offset");
+  }
+  int64_t room = (b->len - off) / elem_size;
+  int64_t n = room;
+  if (given) {
+    if (!(len >= 0) || len != (double)(int64_t)len || (int64_t)len > room) {
+      tsi_throw_named("RangeError", "Invalid typed array length");
+    }
+    n = (int64_t)len;
+  }
+
+  TsArray *a = tsi_xalloc_uninit_k(sizeof(TsArray), TS_K_ARRAY_HDR);
+  a->rc = 1;
+  a->kind = TS_OBJ_ARRAY;
+  a->len = n;
+  // `cap` is what a fixed-length view goes back to when the buffer grows past
+  // it again, which is the one thing a view needs remembering that its current
+  // length cannot say.
+  a->cap = n;
+  a->elem_size = elem_size;
+  a->data = b->data + off;
+  a->eops = NULL;
+
+  TsView *v = tsi_xalloc_uninit_k(sizeof(TsView), TS_K_MISC);
+  v->buf = b;
+  v->byte_offset = off;
+  v->tracking = !given;
+  a->owner = v;
+  ts_buffer_dup(b);
+  views_add(b, a);
+  return a;
+}
+
+void tsi_view_release(TsView *v, TsArray *a) {
+  views_remove(v->buf, a);
+  ts_buffer_drop(v->buf);
+  tsi_stat_release(sizeof(TsView));
+  free(v);
+}
+
+TsBuffer *ts_bytes_buffer(TsArray *a) {
+  if (a->owner) {
+    ts_buffer_dup(a->owner->buf);
+    return a->owner->buf;
+  }
+  // The array owned its payload and now the buffer does. Adopting rather than
+  // copying is what makes `b.buffer` the same bytes `b` reads, which is the
+  // whole of what a program asking for it wants.
+  TsBuffer *b = tsi_xalloc_uninit_k(sizeof(TsBuffer), TS_K_OBJECT);
+  b->rc = 1;
+  b->kind = TS_OBJ_BUFFER;
+  b->len = a->len * a->elem_size;
+  b->max_len = a->cap * a->elem_size;
+  b->data = a->data;
+  b->views = NULL;
+  b->nviews = 0;
+  b->vcap = 0;
+  b->detached = 0;
+  b->resizable = 0;
+
+  TsView *v = tsi_xalloc_uninit_k(sizeof(TsView), TS_K_MISC);
+  v->buf = b;
+  v->byte_offset = 0;
+  v->tracking = 0;
+  a->owner = v;
+  // Two references: the one this answers with, and the one the array now
+  // holds as a view of what it used to own.
+  ts_buffer_dup(b);
+  views_add(b, a);
+  return b;
+}
+
+int64_t ts_bytes_byte_offset(TsArray *a) { return a->owner ? a->owner->byte_offset : 0; }
+
+int64_t ts_bytes_byte_length(TsArray *a) { return a->len * a->elem_size; }
+
+// A constant per width, and a call because a property has to be one: the
+// table's `Rt` lowering is the only shape a read can take. Under `-flto` it
+// folds to the constant it always was.
+int64_t ts_bytes_per_element(TsArray *a) { return a->elem_size; }
+
+TsArray *ts_bytes_subarray(TsArray *a, double from, double to) {
+  int64_t s = byte_bound(from, a->len);
+  int64_t e = byte_bound(to, a->len);
+  int64_t n = e > s ? e - s : 0;
+  // A view over the same bytes, which is the whole difference from `slice`.
+  // The receiver may not have a buffer yet, so asking for one is what makes
+  // the two share rather than copy.
+  TsBuffer *b = ts_bytes_buffer(a);
+  int64_t off = ts_bytes_byte_offset(a) + s * a->elem_size;
+  TsArray *out = ts_buffer_view(b, a->elem_size, (double)off, (double)n, 1);
+  ts_buffer_drop(b);
+  return out;
+}
+
+int32_t ts_buffer_is_view(TsArray *a) {
+  (void)a;
+  // Every value that reaches here is a typed array, the type checker having
+  // refused anything else. A `DataView` will answer here too once there is
+  // one.
+  return 1;
+}
+
+// What an array of buffers needs, which is the same pair under the shape a
+// container holds.
+TS_ELEM_OPS(ts_elem_buffer, TsBuffer, ts_buffer_dup, ts_buffer_drop);

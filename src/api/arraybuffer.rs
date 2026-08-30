@@ -21,27 +21,37 @@ use super::*;
 members! {
     "ArrayBuffer" {
         // Whether the value is a view over a buffer, which is every typed
-        // array and every `DataView` and nothing else.
-        fn isView(Bytes) -> Bool = Lower::Todo;
+        // array and every `DataView` and nothing else. The type checker has
+        // already refused anything that is not one, so this is the answer the
+        // parameter's type gives.
+        fn isView(Bytes) -> Bool = Lower::Rt("ts_buffer_is_view", &[At(0)]);
     }
 
     "ArrayBuffer.prototype" {
-        prop byteLength() -> Num = Lower::Todo;
-        // Zero unless the buffer was made resizable, which is what tells the
-        // two apart: `resizable` is `maxByteLength !== undefined` and node
-        // answers 0 rather than `undefined` for a fixed-length buffer.
-        prop maxByteLength() -> Num = Lower::Todo;
-        prop resizable() -> Bool = Lower::Todo;
-        prop detached() -> Bool = Lower::Todo;
+        prop byteLength() -> Num = Lower::Rt("ts_buffer_byte_length", &[Recv]);
+        // Its own length unless the buffer was made resizable, which is what
+        // tells the two apart: node answers a number for both and `resizable`
+        // is the question that separates them.
+        prop maxByteLength() -> Num = Lower::Rt("ts_buffer_max_byte_length", &[Recv]);
+        prop resizable() -> Bool = Lower::Rt("ts_buffer_resizable", &[Recv]);
+        prop detached() -> Bool = Lower::Rt("ts_buffer_detached", &[Recv]);
 
         // A copy, so it has no aliasing question of its own and is the cheap
-        // half of the pair `subarray` is the other end of.
-        opt0 slice(Num, Num) -> Self = Lower::Todo;
+        // half of the pair `subarray` is the other end of. The default end is
+        // an infinity rather than the length, which the runtime clamps: a
+        // buffer is not an array and reading its length through `RValue::Len`
+        // would be a pun on two layouts that happen to agree.
+        opt0 slice(Num, Num) -> Self =
+            Lower::Rt("ts_buffer_slice", &[Recv, AtOr(0, I(0)), AtOr(1, F(f64::INFINITY))]);
 
-        // The two that move bytes under a live view. Each has to walk the
-        // buffer's view list and rewrite what every one of them cached.
-        fn resize(Num) -> Void = Lower::Todo;
-        opt0 transfer(Num) -> Self = Lower::Todo;
-        opt0 transferToFixedLength(Num) -> Self = Lower::Todo;
+        // The two that move bytes under a live view. Each walks the buffer's
+        // view list and rewrites what every one of them cached, which is what
+        // keeps an element read one load and a GEP rather than a chase through
+        // the buffer on every access.
+        fn resize(Num) -> Void = Lower::Rt("ts_buffer_resize", &[Recv, At(0)]);
+        opt0 transfer(Num) -> Self =
+            Lower::Rt("ts_buffer_transfer", &[Recv, AtOr(0, I(0)), Const(I(0)), Have(0)]);
+        opt0 transferToFixedLength(Num) -> Self =
+            Lower::Rt("ts_buffer_transfer", &[Recv, AtOr(0, I(0)), Const(I(1)), Have(0)]);
     }
 }

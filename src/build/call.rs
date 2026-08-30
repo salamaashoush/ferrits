@@ -1160,6 +1160,39 @@ impl<'a> Builder<'a> {
     }
 
 
+    /// A numeric option, out of an object written out at the call.
+    ///
+    /// The value is an ordinary expression rather than a literal, which is
+    /// where this differs from `literal_flag`: a boolean there decides which
+    /// helper is called and so has to be known, and a length here is only an
+    /// argument. What still has to be at the call site is the object, so that
+    /// the set of fields is known without a shape to read at run time.
+    pub(in crate::build) fn option_num(
+        &mut self,
+        arg: Option<&'a Expression<'a>>,
+        key: &str,
+        span: Span,
+    ) -> R<Option<Operand>> {
+        let Some(e) = arg else { return Ok(None) };
+        let Expression::ObjectExpression(o) = e else {
+            return err(
+                self.file,
+                span,
+                format!("the options have to be written out at the call here, as `{{ {key}: 16 }}`"),
+            );
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+            let Some(name) = p.key.static_name() else { continue };
+            if name != key {
+                continue;
+            }
+            let (rv, t, r) = self.expr_as(&p.value, &Ty::Num, Repr::F64)?;
+            return Ok(Some(self.materialise(rv, t, r)));
+        }
+        Ok(None)
+    }
+
     pub(in crate::build) fn literal_flag(
         &mut self,
         arg: Option<&'a Expression<'a>>,
