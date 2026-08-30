@@ -261,7 +261,25 @@ impl<'a> Builder<'a> {
             // Two tagged types whose members agree are the same value: the tag
             // in the cell is the member's own, so it reads the same in both.
             if tagged(&w) && tagged(&g) {
-                return (rv, want.clone(), wr);
+                // The member is the same and only the number naming it differs,
+                // so this is a re-tag rather than a move. Where the two agree,
+                // which is the same type twice, it is nothing.
+                let (from, to) = (self.a.tagged_slots(&g), self.a.tagged_slots(&w));
+                let arms: Vec<(u8, u8)> = match (from, to) {
+                    (Some(f), Some(t)) => f
+                        .iter()
+                        .filter_map(|(m, _, tag)| {
+                            t.iter().find(|(n, _, _)| n == m).map(|(_, _, g2)| (*tag, *g2))
+                        })
+                        .filter(|(a, b)| a != b)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if arms.is_empty() {
+                    return (rv, want.clone(), wr);
+                }
+                let o = self.materialise(rv, ty, repr);
+                return (RValue::SumRetag { value: o, arms }, want.clone(), wr);
             }
             if tagged(&w) {
                 // A value that may be absent stays absent: `undefined` is the
@@ -275,11 +293,13 @@ impl<'a> Builder<'a> {
                 // held as an `i64` becomes the `double` every cell agrees on
                 // and a `"--help"` becomes the `string` the type declares.
                 if let Some(m) = self.tagged_member_for(&w, &g) {
+                    let Some((slot, tag)) = self.a.slot_of(&w, &m) else {
+                        return (rv, ty, repr);
+                    };
                     let mr = if m.is_num() { Repr::F64 } else { repr };
                     let (rv, ty, repr) = self.convert(rv, ty, repr, &m, mr);
                     let o = self.materialise(rv, ty, repr);
-                    let tag = self.a.sum_tag(&m).expect("a member of a sum is interned");
-                    return (RValue::SumNew { tag, value: o }, want.clone(), wr);
+                    return (RValue::SumNew { tag, slot, value: o }, want.clone(), wr);
                 }
                 return (rv, ty, repr);
             }
@@ -288,8 +308,8 @@ impl<'a> Builder<'a> {
             if let Some(m) = self.tagged_member_for(&g, want.inner()) {
                 let mr = if m.is_num() { Repr::F64 } else { wr };
                 let o = self.materialise(rv, ty, repr);
-                let got =
-                    self.into_temp(RValue::SumGet { value: o, ty: m.clone() }, m.clone(), mr);
+                let rv = self.sum_get(&g, &m, o);
+                let got = self.into_temp(rv, m.clone(), mr);
                 return self.convert(RValue::Use(got), m, mr, want, wr);
             }
             return (rv, ty, repr);
@@ -617,7 +637,7 @@ impl<'a> Builder<'a> {
         // is what the read produces.
         let node = id.node_id();
         match self.a.ty.get(&node).cloned() {
-            Some(narrowed) if narrowed != ty => {
+            Some(narrowed) if narrowed != ty && !self.no_narrow => {
                 let wr = self.a.repr.get(&node).copied().unwrap_or(repr);
                 Ok(self.convert(rv, ty, repr, &narrowed, wr))
             }
@@ -1197,15 +1217,40 @@ impl<'a> Builder<'a> {
         word: &str,
         eq: bool,
     ) -> R<(RValue, Ty, Repr)> {
+        // Tags belong to a sum rather than to the program, so reading `x` at the
+        // type flow analysis narrowed it to re-tags it into that sum's
+        // numbering. The only thing done with the value here is to read its tag
+        // straight back, and a re-tag is a bijection on the members, so the
+        // same question asked of what the variable holds is the same answer
+        // against a different constant. Asking it there costs neither the
+        // re-tag nor the reference the narrowed name would have taken.
+        //
+        // Only a bare variable, because that is the only read `no_narrow`
+        // describes; anything else is lowered exactly as before.
+        let raw = matches!(arg, Expression::Identifier(_));
+        let (rv, t, r) = if raw {
+            let prev = std::mem::replace(&mut self.no_narrow, true);
+            let read = self.expr(arg);
+            self.no_narrow = prev;
+            read?
+        } else {
+            self.expr(arg)?
+        };
+
+        // Whatever the read produced is what carries the tags, which is the
+        // declared type when the narrowing was skipped and the narrowed one
+        // otherwise. A read that is not tagged at all cannot answer by tag.
+        let at =
+            if matches!(t.inner(), Ty::Sum(_) | Ty::Unknown) { t.clone() } else { at.clone() };
         let of = at.inner().clone();
         let members = self.a.tagged_members(&of).unwrap_or_default();
         let tags: Vec<i64> = members
             .iter()
             .filter(|m| crate::ty::type_of_name(m) == word)
-            .filter_map(|m| self.a.sum_tag(m).map(i64::from))
+            .filter_map(|m| self.a.slot_of(&of, m).map(|(_, t)| i64::from(t)))
             .collect();
 
-        let (rv, t, r) = self.expr(arg)?;
+        let (rv, t, r) = self.convert(rv, t, r, &at, r);
         let v = self.materialise(rv, t, r);
 
         let out = self.temp(Ty::Bool, Repr::Int);
@@ -1304,7 +1349,7 @@ impl<'a> Builder<'a> {
         let mut arms: Vec<(Const, BlockId)> = Vec::new();
         let mut blocks: Vec<(BlockId, &'static str)> = Vec::new();
         for m in &members {
-            let Some(t) = self.a.sum_tag(m) else { continue };
+            let Some((_, t)) = self.a.slot_of(of, m) else { continue };
             let b = self.fresh();
             arms.push((Const::Int(i64::from(t)), b));
             blocks.push((b, type_of_name(m)));

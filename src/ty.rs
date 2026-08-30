@@ -109,6 +109,9 @@ pub enum Ty {
     /// expression whose pattern is not known is a compile error naming it,
     /// because there is nothing to compile.
     Regex,
+    /// A pattern built at run time, which is an object the runtime holds
+    /// rather than a matcher the compiler emitted. See `runtime/regexp.c`.
+    RegExp,
     /// What a `function*` returns: a suspended state machine that hands back
     /// one value per `next()`. Unlike `Iter`, which is a snapshot the runtime
     /// already built, this is lazy and may never end.
@@ -597,7 +600,7 @@ impl std::fmt::Display for Ty {
             Ty::Union(i) => write!(f, "union#{i}"),
             Ty::Sum(i) => write!(f, "sum#{i}"),
             Ty::Unknown => f.write_str("unknown"),
-            Ty::Regex => f.write_str("RegExp"),
+            Ty::Regex | Ty::RegExp => f.write_str("RegExp"),
             Ty::StrLit(v) => write!(f, "\"{v}\""),
             Ty::StrSet(vs) => {
                 for (i, v) in vs.iter().enumerate() {
@@ -687,6 +690,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::SearchParams, Some("URLSearchParams.prototype"), ("ts_params_dup", "ts_params_drop"), "@ts_elem_params"),
     b(Ty::Controller, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
     b(Ty::Signal, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
+    b(Ty::RegExp, Some("RegExp.prototype"), ("ts_regexp_dup", "ts_regexp_drop"), "@ts_elem_regexp"),
 ];
 
 /// The row for a type, where it is one of these.
@@ -763,4 +767,108 @@ pub fn opt_boxed(inner: &Ty) -> bool {
 /// The bits that stand for an absent optional number.
 pub fn opt_num_absent(n: Nullish) -> u64 {
     if n.undef { OPT_NUM_UNDEF } else { OPT_NUM_NULL }
+}
+
+/// How one member of a sum is held in the single word a value of it is.
+///
+/// A sum is a pointer whose low three bits say which member it holds. Every
+/// block the allocator hands out is sixteen-byte aligned and every payload
+/// eight past one, so those bits are always zero and taking them costs nothing.
+/// The whole word being zero is `undefined`, which is why no member takes tag
+/// zero.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SumSlot {
+    /// The member is a pointer, and the value is that pointer with the tag in
+    /// it. Nothing is allocated: this is the case that used to cost a cell.
+    Ptr,
+    /// One bit, in bit three.
+    Bool,
+    /// Nothing at all: the tag is the whole of it.
+    Null,
+    /// A `number`, which needs all sixty-four bits and so keeps its cell.
+    Box,
+}
+
+/// Each member's slot and tag.
+///
+/// `None` when the members will not fit: seven tags, because zero is the
+/// absence of a value, and a member this cannot hold in a word at all. A sum
+/// that does not fit is a compile error naming it rather than a second
+/// representation nobody can predict.
+pub fn sum_slots(members: &[Ty]) -> Option<Vec<(Ty, SumSlot, u8)>> {
+    // Seven tags, because zero belongs to the values that are not there.
+    if members.iter().filter(|m| **m != Ty::Null).count() > 7 {
+        return None;
+    }
+    let slot_of = |m: &Ty| match m {
+        Ty::Null => Some(SumSlot::Null),
+        Ty::Bool => Some(SumSlot::Bool),
+        Ty::Num => Some(SumSlot::Box),
+        other if other.is_ptr() => Some(SumSlot::Ptr),
+        _ => None,
+    };
+
+    // Tags are handed out by what taking a reference to the member costs, in
+    // that order, so that both questions a retain asks are a comparison rather
+    // than a table. A member whose class is empty costs nothing at all: the
+    // comparison folds and the retain is left with the one increment every
+    // other value in the compiler pays.
+    //
+    // Tag zero is the two values that are not there: the null pointer, which is
+    // `undefined`, and the singleton the program calls `null`. Both have their
+    // low three bits clear already, so `null` needs no encoding at all and a
+    // test against it is the same comparison it has always been.
+    let class = |m: &Ty, slot: SumSlot| match slot {
+        SumSlot::Null | SumSlot::Bool => 0,
+        // The cell a `number` keeps is one of the allocator's, so its count
+        // sits behind the pointer as every compiler-laid-out value's does.
+        SumSlot::Box => 2,
+        SumSlot::Ptr if !crate::mir::rc_managed(m) => 0,
+        SumSlot::Ptr => u8::from(crate::rc::rc_before_pointer(m)) + 1,
+    };
+
+    let mut next: u8 = 1;
+    let mut tags: Vec<Option<u8>> = vec![None; members.len()];
+    for want in 0..=2 {
+        for (i, m) in members.iter().enumerate() {
+            let slot = slot_of(m)?;
+            if slot == SumSlot::Null {
+                tags[i] = Some(0);
+                continue;
+            }
+            if class(m, slot) != want || tags[i].is_some() {
+                continue;
+            }
+            tags[i] = Some(next);
+            next += 1;
+        }
+    }
+
+    let mut out = Vec::with_capacity(members.len());
+    for (i, m) in members.iter().enumerate() {
+        out.push((m.clone(), slot_of(m)?, tags[i]?));
+    }
+    Some(out)
+}
+
+/// The lowest tag whose member has to be counted, and the lowest whose count
+/// sits behind the pointer rather than at its first field.
+///
+/// Eight when the class is empty, which is what makes the comparison against it
+/// fold away. `sum_slots` hands tags out in this order so that both are one
+/// comparison; nothing else may reorder them.
+pub fn sum_thresholds(slots: &[(Ty, SumSlot, u8)]) -> (u8, u8) {
+    let mut counted = 8;
+    let mut before = 8;
+    for (m, slot, tag) in slots {
+        let cnt = *slot == SumSlot::Box || crate::mir::rc_managed(m);
+        if !cnt {
+            continue;
+        }
+        counted = counted.min(*tag);
+        if *slot == SumSlot::Box || crate::rc::rc_before_pointer(m) {
+            before = before.min(*tag);
+        }
+    }
+    (counted, before)
 }

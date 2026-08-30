@@ -139,6 +139,20 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// Whether a value of this type keeps its count in the eight bytes before its
+/// pointer rather than as its first field.
+///
+/// Which helper a retain would have called is what decides, so an increment
+/// written inline and the call it replaces cannot disagree about where to look:
+/// every `dup` in the runtime increments field zero and only `ts_obj_dup`
+/// reaches back past the pointer.
+pub fn rc_before_pointer(ty: &Ty) -> bool {
+    match counting_ops(ty) {
+        Some((dup, _)) => dup == "ts_obj_dup",
+        None => true,
+    }
+}
+
 /// Locals whose values this pass is responsible for.
 fn counted(body: &Body, l: LocalId) -> bool {
     let d = &body.locals[l as usize];
@@ -195,9 +209,10 @@ fn produces_owned(rv: &RValue) -> bool {
         RValue::UnionTag { .. }
         | RValue::Load(_) | RValue::Len(_) | RValue::Unary(..) | RValue::Cast { .. }
         | RValue::IsInstance { .. }
-        // The member is still the cell's; reading it takes nothing, exactly as
-        // reading a field does.
-        | RValue::SumTag(_) | RValue::SumGet { .. }
+        // The member is still the sum's; reading it takes nothing, exactly as
+        // reading a field does, and a re-tag hands back the same object under
+        // another number.
+        | RValue::SumTag(_) | RValue::SumGet { .. } | RValue::SumRetag { .. }
         | RValue::Unbox(..) | RValue::ToBits(_) => false,
     }
 }
@@ -321,6 +336,7 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::IsInstance { value: o, .. }
         | RValue::UnionTag { value: o, .. }
         | RValue::SumTag(o)
+        | RValue::SumRetag { value: o, .. }
         | RValue::SumGet { value: o, .. }
         | RValue::SumNew { value: o, .. }
         | RValue::NewCell(o)
@@ -621,6 +637,7 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     mark_frame_locals(body);
     mark_borrowed_params(body);
     mark_element_borrows(body);
+    mark_retag_borrows(body);
     let mut report = Report { dups: 0, drops: 0, cancelled: 0 };
     if !(0..body.locals.len() as LocalId).any(|l| counted(body, l)) {
         return report;
@@ -787,6 +804,137 @@ fn split_shared_pads(body: &mut Body) {
             }
         }
     }
+}
+
+/// A local that names a value under another sum's numbering without keeping it
+/// alive.
+///
+/// Tags belong to a sum rather than to the program, so narrowing a union
+/// renumbers its members and a `typeof` test after an earlier one reads a
+/// *re-tagged* value rather than the one the parameter holds. That re-tag is
+/// the same object: it moves nothing and allocates nothing, it only spells the
+/// member differently. Counting it puts an increment and a release around every
+/// narrowing, and a chain of `typeof` tests is nothing but narrowings, so
+/// `shape(u)` over an `unknown` paid three of each to ask three questions.
+///
+/// What would make the borrow false is the value going away while the re-tag is
+/// live. So the source has to be a parameter that the body never assigns: one
+/// arrives held by the caller for the whole call, and an assignment is what
+/// would end that. `borrows` then keeps it alive across every read of the
+/// re-tag, exactly as it does for a pointer into a container.
+fn mark_retag_borrows(body: &mut Body) {
+    if body.params.is_empty() {
+        return;
+    }
+    // A parameter the body assigns is no longer what the caller handed over.
+    let mut written: HashSet<LocalId> = HashSet::default();
+    for b in &body.blocks {
+        for st in &b.stmts {
+            // A captured parameter is assigned through the cell that holds it,
+            // which changes the value just as plainly as naming the local does.
+            if let StmtKind::Assign(Place::Local(w) | Place::Cell(w), _) = &st.kind {
+                written.insert(*w);
+            }
+        }
+    }
+    let root_ok =
+        |l: LocalId| body.params.contains(&l) && !written.contains(&l);
+
+    // What each local is assigned, over the whole body rather than one block: a
+    // local that is a re-tag on one path and something else on another is not a
+    // borrow on either.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Src {
+        /// Only the `undefined` every counted local starts as.
+        Empty,
+        /// The same object as this local, under another name.
+        Same(LocalId),
+        Bad,
+    }
+    let mut src: Vec<Src> = vec![Src::Empty; body.locals.len()];
+    for b in &body.blocks {
+        for st in &b.stmts {
+            let StmtKind::Assign(Place::Local(t), rv) = &st.kind else { continue };
+            let from = match rv {
+                // The initialiser, which holds nothing and so ends no borrow.
+                RValue::Use(Operand::Const(Const::Undef)) => continue,
+                RValue::SumRetag { value: o, .. } | RValue::Use(o) => o.local(),
+                _ => None,
+            };
+            let next = match from {
+                Some(l) => Src::Same(l),
+                None => Src::Bad,
+            };
+            let slot = &mut src[*t as usize];
+            *slot = match *slot {
+                Src::Empty => next,
+                cur if cur == next => cur,
+                _ => Src::Bad,
+            };
+        }
+    }
+
+    // A chain of them is one borrow of the root: the builder puts the re-tag in
+    // a temporary and the narrowed name reads that.
+    for l in 0..body.locals.len() as LocalId {
+        if !counted(body, l) || body.locals[l as usize].boxed {
+            continue;
+        }
+        let mut cur = l;
+        let mut root = None;
+        // Bounded by the chain it walks, and a cycle cannot be a borrow.
+        for _ in 0..body.locals.len() {
+            match src[cur as usize] {
+                Src::Same(next) if root_ok(next) => {
+                    root = Some(next);
+                    break;
+                }
+                Src::Same(next) if next != cur => cur = next,
+                _ => break,
+            }
+        }
+        // Only a chain that began at a re-tag is one: a plain copy of a
+        // parameter is what `mark_borrowed_params` already answers, and taking
+        // it here would borrow a value the body means to keep.
+        if !matches!(src[l as usize], Src::Same(_)) {
+            continue;
+        }
+        let Some(root) = root else { continue };
+        if !retags_somewhere(body, l, root) {
+            continue;
+        }
+        body.locals[l as usize].borrowed = true;
+        body.locals[l as usize].borrows = Some(root);
+    }
+}
+
+/// Whether the chain from this local to that root passes through a re-tag.
+fn retags_somewhere(body: &Body, from: LocalId, root: LocalId) -> bool {
+    for b in &body.blocks {
+        for st in &b.stmts {
+            let StmtKind::Assign(Place::Local(t), RValue::SumRetag { value: o, .. }) = &st.kind
+            else {
+                continue;
+            };
+            if o.local() == Some(root) && (*t == from || reaches(body, from, *t)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `from` is assigned, directly or through copies, out of `of`.
+fn reaches(body: &Body, from: LocalId, of: LocalId) -> bool {
+    for b in &body.blocks {
+        for st in &b.stmts {
+            let StmtKind::Assign(Place::Local(t), RValue::Use(o)) = &st.kind else { continue };
+            if *t == from && o.local() == Some(of) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// A local that names an element of a container without keeping it alive.

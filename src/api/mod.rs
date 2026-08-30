@@ -280,6 +280,7 @@ macro_rules! t {
     ($r:expr, TextEncoder) => { Ty::TextEncoder };
     ($r:expr, Url) => { Ty::Url };
     ($r:expr, SearchParams) => { Ty::SearchParams };
+    ($r:expr, RegExp) => { Ty::RegExp };
     ($r:expr, Stream<$inner:tt>) => { Ty::ReadableStream(Box::new(t!($r, $inner))) };
     ($r:expr, Reader<$inner:tt>) => { Ty::StreamReader(Box::new(t!($r, $inner))) };
     ($r:expr, Controller<$inner:tt>) => {
@@ -604,6 +605,62 @@ fn surfaces() -> &'static rustc_hash::FxHashSet<&'static str> {
 /// A type absent here has no methods the table names, and its call falls
 /// through to whatever `method_on` does with it: the iterator, generator,
 /// promise, group and signal surfaces are still arms there.
+/// The representation a member's helper actually takes and answers, by call
+/// argument position, from the one table that declares it.
+///
+/// The reprs used to be assumed: every argument was widened to a double and
+/// every result read back as one, whatever the helper's own signature said.
+/// Where the helper took an `i64` that is a conversion each way around a value
+/// that was already an integer, and the pair does not fold because
+/// `i64 -> double -> i64` is lossy above 2^53 and the optimiser has to assume
+/// it might be. On a walk of four hundred thousand lines that was two
+/// milliseconds of arithmetic wrapped around three of searching.
+///
+/// Reading it from `src/rt` rather than listing members here is what keeps the
+/// two from disagreeing, which is the same reason the arity comes from there.
+pub fn rt_arg_reprs(
+    spec: &'static [Arg],
+    sig: &'static crate::rt::Rt,
+    n: usize,
+) -> Vec<crate::ty::Repr> {
+    let mut out = vec![crate::ty::Repr::F64; n];
+    for (k, a) in spec.iter().enumerate() {
+        let (Arg::At(i) | Arg::AtOr(i, _)) = a else { continue };
+        if *i >= n {
+            continue;
+        }
+        if let Some(r) = sig.params.get(k).and_then(|t| repr_of_c(t)) {
+            out[*i] = r;
+        }
+    }
+    out
+}
+
+/// The same for the result.
+pub fn rt_ret_repr(sig: &'static crate::rt::Rt) -> crate::ty::Repr {
+    repr_of_c(sig.ret).unwrap_or(crate::ty::Repr::F64)
+}
+
+fn repr_of_c(t: &str) -> Option<crate::ty::Repr> {
+    match t {
+        // Only `i64`. An `i32` or an `i1` is a flag or a boolean, which is not
+        // how a `number` is held, and `table_args` already converts those.
+        "i64" => Some(crate::ty::Repr::Int),
+        "double" => Some(crate::ty::Repr::F64),
+        _ => None,
+    }
+}
+
+/// The reprs a member's helper takes and answers, where it has one.
+pub fn member_reprs(
+    m: &Member,
+    n: usize,
+) -> Option<(Vec<crate::ty::Repr>, crate::ty::Repr)> {
+    let Lower::Rt(name, spec) = m.lower else { return None };
+    let sig = crate::rt::find(name)?;
+    Some((rt_arg_reprs(spec, sig, n), rt_ret_repr(sig)))
+}
+
 pub fn surface_of(t: &Ty) -> Option<&'static str> {
     // A builtin object's surface comes from the one row that also holds
     // its counting pair, so the two cannot name different types.

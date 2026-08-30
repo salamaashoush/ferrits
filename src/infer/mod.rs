@@ -157,9 +157,14 @@ impl Analysis {
         None
     }
 
-    /// The tag a sum's cell carries when it holds this member.
-    pub fn sum_tag(&self, ty: &Ty) -> Option<u32> {
-        self.sum_types.get(ty).copied()
+    /// Each member of a tagged type with the slot and tag it is held under.
+    pub fn tagged_slots(&self, ty: &Ty) -> Option<Vec<(Ty, crate::ty::SumSlot, u8)>> {
+        crate::ty::sum_slots(&self.tagged_members(ty)?)
+    }
+
+    /// The slot and tag one member of a tagged type is held under.
+    pub fn slot_of(&self, of: &Ty, member: &Ty) -> Option<(crate::ty::SumSlot, u8)> {
+        self.tagged_slots(of)?.into_iter().find(|(t, _, _)| t == member).map(|(_, s, g)| (s, g))
     }
 
     /// The members of anything held as a tagged cell.
@@ -222,14 +227,6 @@ pub struct Analysis {
     pub unions: Vec<UnionInfo>,
     /// Unions with no layout in common, indexed by `Ty::Sum`.
     pub sums: Vec<SumInfo>,
-    /// Every type that is a member of some sum, and the tag a cell holding it
-    /// carries in its `kind` word.
-    ///
-    /// It is one table for the whole program rather than one per sum, so a
-    /// `string` has the same tag wherever it appears. That is what makes
-    /// assigning a `string | number` to a `string | number | boolean` move
-    /// nothing: the cell already carries the tag the wider type reads.
-    pub sum_types: HashMap<Ty, u32>,
     /// One entry per arrow function or function expression.
     pub lambdas: HashMap<NodeId, Lambda>,
     /// Captured variables that are also assigned, so they live in a heap cell

@@ -1130,6 +1130,23 @@ impl<'a> Infer<'a> {
                     self.demote_for_snapshot(&t);
                 }
             }
+            // What the helper behind this member actually answers, from the one
+            // table that declares it. A member answering an `i64` keeps its
+            // value an integer instead of going through a double and back, and
+            // what that is worth is the loop around it: the line walk in
+            // `s.indexOf("\n", p)` was doing its compare, its increment and a
+            // conversion each way in floating point, which over four hundred
+            // thousand lines cost as much as the searching did.
+            if let Some(t) = obj_ty.as_ref() {
+                if let Some(m) = crate::api::method(t, prop.as_str()) {
+                    if let Some((_, r)) = crate::api::member_reprs(m, 0) {
+                        if r == Repr::Int {
+                            self.rp_args(c);
+                            return Repr::Int;
+                        }
+                    }
+                }
+            }
             let Some(Ty::Class(cname)) = obj_ty else { return self.rp_args(c) };
             let sig = self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned();
             let Some(sig) = sig else { return self.rp_args(c) };

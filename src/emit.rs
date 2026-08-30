@@ -23,12 +23,30 @@ use crate::ty::{Repr, Ty};
 const NULL_VALUE: &str =
     "getelementptr inbounds ({ [8 x i8], %TsString }, ptr @ts.null.blk, i32 0, i32 1)";
 
+/// What `false` and `true` are inside a sum.
+///
+/// A singleton each rather than a bit in the pointer, so that every value a sum
+/// can hold which is *not* counted reads a zero count: `undefined` is the null
+/// pointer, and `null`, `false` and `true` all point at eight zero bytes with
+/// eight more in front. That is what lets a retain be the one null test and the
+/// one persistent test every other value in the compiler pays, instead of first
+/// asking which member is inside. The blocks are sixteen-byte aligned and the
+/// payload eight past one, so the tag bits are free exactly as they are for
+/// anything the allocator hands out.
+const FALSE_VALUE: &str =
+    "getelementptr inbounds ({ [8 x i8], [16 x i8] }, ptr @ts.false.blk, i32 0, i32 1)";
+const TRUE_VALUE: &str =
+    "getelementptr inbounds ({ [8 x i8], [16 x i8] }, ptr @ts.true.blk, i32 0, i32 1)";
+
 
 /// The `kind` word every compiler-laid-out object carries, mirroring
 /// `TS_OBJ_PLAIN` in `runtime/rt.h`. A layout that is a member of a discriminated
 /// union puts its layout index in the high bits, which is why the runtime
 /// masks before comparing.
 const TS_OBJ_PLAIN: u32 = 0x4F;
+/// The bytes a compiler-laid-out value's count sits behind its pointer, which
+/// is the runtime's `TS_HDR`.
+const TS_HDR: i64 = 8;
 
 pub struct Emitter<'a> {
     a: &'a Analysis,
@@ -59,6 +77,14 @@ pub struct Emitter<'a> {
     drops: std::collections::BTreeMap<String, FieldOwner>,
     /// Cell releases asked for, by the type each cell holds.
     cells: std::collections::BTreeMap<String, Ty>,
+    /// The retains a tagged type needs written, by symbol.
+    retains: std::collections::BTreeMap<String, Ty>,
+    /// Whether the runtime this links against validates every count.
+    ///
+    /// A tagged retain is written inline when it does not, and as calls to the
+    /// runtime's own `dup` helpers when it does, because those are what carry
+    /// the kind check `--rc-check` exists for.
+    pub rc_check: bool,
     /// Whether anything indexed a string, so the inline form is written.
     pub used_str_index: bool,
     /// Unions whose discriminant table has been emitted.
@@ -131,6 +157,8 @@ impl<'a> Emitter<'a> {
             frames: Vec::new(),
             fn_thunks: BTreeSet::new(),
             used_str_index: false,
+            rc_check: false,
+            retains: std::collections::BTreeMap::new(),
             fast_math: false,
             drops: std::collections::BTreeMap::new(),
             cells: std::collections::BTreeMap::new(),
@@ -281,6 +309,9 @@ impl<'a> Emitter<'a> {
             if crate::regex::emit::needs_decoder(re) {
                 self.rt_used("ts_re_cp");
             }
+            if crate::regex::emit::first_byte(re).is_some() {
+                self.rt_used("ts_re_skip");
+            }
             self.rt_used("ts_str_flatten");
             self.rt_used("ts_str_bytes");
             m.push_str(&crate::regex::emit::matcher(re, &format!("ts.re.{i}")));
@@ -369,11 +400,41 @@ impl<'a> Emitter<'a> {
                     self.layout_drop(&owner)
                 }
             };
-            self.rt_used("ts_obj_dup");
+            // A tagged value's retain is whichever member it holds, so an
+            // array of them cannot share the one increment everything else
+            // the compiler lays out uses.
+            let dup = match self.tagged_retain(&ty) {
+                Some(sym) => sym,
+                None => {
+                    self.rt_used("ts_obj_dup");
+                    "ts_obj_dup".to_string()
+                }
+            };
             let _ = writeln!(
                 m,
-                "@{sym} = internal unnamed_addr constant %TsElemOps {{ ptr @ts_obj_dup, ptr @{drop} }}"
+                "@{sym} = internal unnamed_addr constant %TsElemOps {{ ptr @{dup}, ptr @{drop} }}"
             );
+        }
+
+        // The retains a tagged type needs, which is a switch on the tag: a
+        // sum is whichever member it holds, and taking a reference to it is
+        // taking one to that.
+        let mut written: BTreeSet<String> = BTreeSet::new();
+        loop {
+            let pending: Vec<(String, Ty)> = self
+                .retains
+                .iter()
+                .filter(|(sym, _)| !written.contains(*sym))
+                .map(|(s, t)| (s.clone(), t.clone()))
+                .collect();
+            if pending.is_empty() {
+                break;
+            }
+            for (sym, of) in pending {
+                written.insert(sym.clone());
+                let text = self.tagged_counting_body(&sym, &of, true);
+                m.push_str(&text);
+            }
         }
 
         // Writing one release can ask for another, so this runs to a fixed
@@ -695,18 +756,10 @@ impl<'a> Emitter<'a> {
                     self.line(format!("call void @ts_obj_dup(ptr {v})"));
                     return;
                 }
-                match crate::rc::counting_ops(&ty) {
-                    Some((dup, _)) => {
-                        self.rt_used(dup);
-                        self.line(format!("call void @{dup}(ptr {v})"));
-                    }
-                    // Everything the compiler lays out shares one increment:
-                    // the count is at the same place whatever the layout.
-                    None => {
-                        self.rt_used("ts_obj_dup");
-                        self.line(format!("call void @ts_obj_dup(ptr {v})"));
-                    }
-                }
+                // Everything the compiler lays out shares one increment: the
+                // count is at the same place whatever the layout. A tagged sum
+                // is the exception, being whichever member it holds.
+                self.emit_retain(&v, &ty);
             }
             StmtKind::Drop(o) => {
                 let ty = counted_ty(b, o);
@@ -1118,50 +1171,187 @@ impl<'a> Emitter<'a> {
             FieldOwner::Sum(u) => Ty::Sum(*u),
             _ => Ty::Unknown,
         };
-        let members: Vec<Ty> = self.a.tagged_members(&of).unwrap_or_default();
-        let counted: Vec<(u32, Ty)> = members
-            .iter()
-            .filter(|m| crate::mir::rc_managed(m))
-            .filter_map(|m| self.a.sum_tag(m).map(|t| (t, m.clone())))
+        self.tagged_counting_body(&sym, &of, false)
+    }
+
+    /// The retain for a tagged value, as one increment rather than a switch.
+    ///
+    /// Every `dup` the runtime has is the same three lines: skip a null, skip a
+    /// count that says persistent, increment. What separates them is only where
+    /// the count sits, and there are two answers, field zero for a value the
+    /// runtime lays out and the eight bytes before the pointer for one the
+    /// compiler does. So the tag selects an offset and the arms collapse into a
+    /// single load and store with no call in them.
+    ///
+    /// Tags are handed out counted-last, so which members need an increment and
+    /// which keep their count behind the pointer are each one comparison rather
+    /// than a lookup, and both fold away where the class is empty.
+    ///
+    /// Usually the first of those is not emitted at all. Every value a sum can
+    /// hold that is not counted is either the null pointer or a singleton whose
+    /// count reads zero, so the null test and the persistent test already
+    /// answer for them, and what is left is the same load, compare and store
+    /// every other value in the compiler pays. Only a member that is a pointer
+    /// to something uncounted needs the class asked about.
+    ///
+    /// This is the shape `--rc-check` cannot use: the validation it exists for
+    /// lives inside those helpers, so a checked build keeps calling them.
+    fn tagged_retain_body(&mut self, sym: &str, all: &[(Ty, crate::ty::SumSlot, u8)]) -> String {
+        let (counted, before) = crate::ty::sum_thresholds(all);
+        if counted == 8 {
+            return format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n  ret void\n}}\n");
+        }
+        // A member below the threshold that is neither a singleton nor the
+        // absent pointer holds an address whose first word is not a count, so
+        // that one has to be asked about rather than read.
+        let ask =
+            all.iter().any(|(_, slot, tag)| {
+                *tag < counted
+                    && !matches!(slot, crate::ty::SumSlot::Null | crate::ty::SumSlot::Bool)
+            });
+
+        let z = self.t();
+        self.line(format!("{z} = ptrtoint ptr %p to i64"));
+        let tag = self.t();
+        self.line(format!("{tag} = and i64 {z}, 7"));
+        let bare = self.t();
+        self.line(format!("{bare} = and i64 {z}, -8"));
+        // `undefined` is the null pointer, and a member that is a pointer is
+        // allowed to be one, so this is the test every `dup` in the runtime
+        // begins with.
+        let nn = self.t();
+        self.line(format!("{nn} = icmp ne i64 {bare}, 0"));
+        let ok = if ask {
+            let isc = self.t();
+            self.line(format!("{isc} = icmp uge i64 {tag}, {counted}"));
+            let both = self.t();
+            self.line(format!("{both} = and i1 {isc}, {nn}"));
+            both
+        } else {
+            nn
+        };
+        self.line(format!("br i1 {ok}, label %live, label %done"));
+
+        self.body.push_str("live:\n");
+        // And the same for where the count sits. Where every counted member
+        // agrees, which is most sums, this is a constant and folds away.
+        let at = if before == 8 {
+            bare
+        } else if before == counted {
+            let at = self.t();
+            self.line(format!("{at} = add i64 {bare}, -{TS_HDR}"));
+            at
+        } else {
+            let ish = self.t();
+            self.line(format!("{ish} = icmp uge i64 {tag}, {before}"));
+            let off = self.t();
+            self.line(format!("{off} = select i1 {ish}, i64 -{TS_HDR}, i64 0"));
+            let at = self.t();
+            self.line(format!("{at} = add i64 {bare}, {off}"));
+            at
+        };
+        let rcp = self.t();
+        self.line(format!("{rcp} = inttoptr i64 {at} to ptr"));
+        let rc = self.t();
+        self.line(format!("{rc} = load i32, ptr {rcp}"));
+        // Zero is `TS_RC_PERSISTENT`, which is what a static and a value the
+        // escape analysis left on the frame both carry, and neither is counted.
+        let pers = self.t();
+        self.line(format!("{pers} = icmp eq i32 {rc}, 0"));
+        self.line(format!("br i1 {pers}, label %done, label %bump"));
+
+        self.body.push_str("bump:\n");
+        let next = self.t();
+        self.line(format!("{next} = add i32 {rc}, 1"));
+        self.line(format!("store i32 {next}, ptr {rcp}"));
+        self.line("br label %done");
+
+        self.body.push_str("done:\n");
+        self.line("ret void");
+
+        format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{}}}\n", self.body)
+    }
+
+    /// The release or the retain for a tagged value, as a switch on its tag.
+    ///
+    /// A sum is a pointer whose low three bits say which member it holds, so
+    /// what has to happen is the member's own: a `string` member is a string
+    /// and is released as one, and there is no cell of its own to give back.
+    /// Only a `number` has one, because it needed all sixty-four bits.
+    ///
+    /// A member that is not counted has no arm at all, so a
+    /// `boolean | undefined` is one test and nothing else.
+    fn tagged_counting_body(&mut self, sym: &str, of: &Ty, retain: bool) -> String {
+        let slots = self.a.tagged_slots(of).unwrap_or_default();
+        let live: Vec<(u8, crate::ty::SumSlot, Ty)> = slots
+            .into_iter()
+            .filter(|(m, slot, _)| {
+                *slot == crate::ty::SumSlot::Box || crate::mir::rc_managed(m)
+            })
+            .map(|(m, slot, tag)| (tag, slot, m))
             .collect();
 
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
 
-        self.rt_used("ts_obj_release");
-        self.rt_used("ts_free");
-        let dead = self.t();
-        self.line(format!("{dead} = call i32 @ts_obj_release(ptr %p)"));
-        let last = self.t();
-        self.line(format!("{last} = icmp ne i32 {dead}, 0"));
-        self.line(format!("br i1 {last}, label %free, label %done"));
-        self.body.push_str("free:\n");
-        if counted.is_empty() {
-            self.line("br label %give");
+        // A retain is one increment whatever member is inside, so it does not
+        // need the switch a release does. Every `dup` in the runtime is the
+        // same three lines and differs only in where the count sits, so the
+        // tag picks an offset rather than a call and the arms collapse.
+        if retain && !self.rc_check {
+            let all: Vec<(Ty, crate::ty::SumSlot, u8)> =
+                self.a.tagged_slots(of).unwrap_or_default();
+            let text = self.tagged_retain_body(sym, &all);
+            self.body = saved;
+            self.tmp = saved_tmp;
+            return text;
+        }
+
+        let null = self.t();
+        self.line(format!("{null} = icmp eq ptr %p, null"));
+        self.line(format!("br i1 {null}, label %done, label %live"));
+        self.body.push_str("live:\n");
+        if live.is_empty() {
+            self.line("br label %done");
         } else {
-            let kp = self.t();
-            self.line(format!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
-            let kind = self.t();
-            self.line(format!("{kind} = load i32, ptr {kp}"));
+            let z = self.t();
+            self.line(format!("{z} = ptrtoint ptr %p to i64"));
             let tag = self.t();
-            self.line(format!("{tag} = lshr i32 {kind}, 8"));
-            // The label carries the tag and a prefix that no temporary can
-            // have: temporaries are `%tN`, so `%t4` was both a value and a
-            // block and the module did not verify.
+            self.line(format!("{tag} = and i64 {z}, 7"));
             let arms: Vec<String> =
-                counted.iter().map(|(t, _)| format!("i32 {t}, label %held{t}")).collect();
-            self.line(format!("switch i32 {tag}, label %give [ {} ]", arms.join(" ")));
-            for (t, ty) in &counted {
+                live.iter().map(|(t, _, _)| format!("i64 {t}, label %held{t}")).collect();
+            self.line(format!("switch i64 {tag}, label %done [ {} ]", arms.join(" ")));
+            for (t, slot, m) in &live {
                 let _ = writeln!(self.body, "held{t}:");
-                let v = self.t();
-                self.line(format!("{v} = load ptr, ptr %p"));
-                self.emit_release(&v, ty);
-                self.line("br label %give");
+                let bare = self.untag("%p");
+                if *slot == crate::ty::SumSlot::Box {
+                    // The cell holds a `number`, which is not counted; what has
+                    // to go back is the eight bytes.
+                    if retain {
+                        self.rt_used("ts_obj_dup");
+                        self.line(format!("call void @ts_obj_dup(ptr {bare})"));
+                    } else {
+                        self.rt_used("ts_obj_release");
+                        self.rt_used("ts_free");
+                        let dead = self.t();
+                        self.line(format!("{dead} = call i32 @ts_obj_release(ptr {bare})"));
+                        let last = self.t();
+                        self.line(format!("{last} = icmp ne i32 {dead}, 0"));
+                        let keep = format!("keep{t}");
+                        self.line(format!("br i1 {last}, label %free{t}, label %{keep}"));
+                        let _ = writeln!(self.body, "free{t}:");
+                        self.line(format!("call void @ts_free(ptr {bare}, i64 8)"));
+                        self.line("br label %done");
+                        let _ = writeln!(self.body, "{keep}:");
+                    }
+                } else if retain {
+                    self.emit_retain(&bare, m);
+                } else {
+                    self.emit_release(&bare, m);
+                }
+                self.line("br label %done");
             }
         }
-        self.body.push_str("give:\n");
-        self.line("call void @ts_free(ptr %p, i64 8)");
-        self.line("br label %done");
         self.body.push_str("done:\n");
         self.line("ret void");
 
@@ -1281,6 +1471,43 @@ impl<'a> Emitter<'a> {
     }
 
     /// One release of a value already loaded into `v`.
+    /// One reference taken, by whatever this type counts with.
+    ///
+    /// The mirror of `emit_release`, and the reason it exists is the tagged
+    /// sum: a retain used to be one increment for everything the compiler laid
+    /// out, and a sum is now whichever member it holds.
+    fn emit_retain(&mut self, v: &str, ty: &Ty) {
+        if let Some(sym) = self.tagged_retain(ty) {
+            self.line(format!("call void @{sym}(ptr {v})"));
+            return;
+        }
+        match crate::rc::counting_ops(ty) {
+            Some((dup, _)) => {
+                self.rt_used(dup);
+                self.line(format!("call void @{dup}(ptr {v})"));
+            }
+            None => {
+                self.rt_used("ts_obj_dup");
+                self.line(format!("call void @ts_obj_dup(ptr {v})"));
+            }
+        }
+    }
+
+    /// The retain for a tagged type, recorded so its body is written.
+    fn tagged_retain(&mut self, ty: &Ty) -> Option<String> {
+        let of = match ty.inner() {
+            Ty::Sum(i) => Ty::Sum(*i),
+            Ty::Unknown => Ty::Unknown,
+            _ => return None,
+        };
+        let sym = match &of {
+            Ty::Sum(i) => format!("ts.dup.Sum.{i}"),
+            _ => "ts.dup.Unknown".to_string(),
+        };
+        self.retains.insert(sym.clone(), of);
+        Some(sym)
+    }
+
     fn emit_release(&mut self, v: &str, ty: &Ty) {
         if let Some((_, drop)) = crate::rc::counting_ops(ty) {
             self.rt_used(drop);
@@ -1782,64 +2009,125 @@ impl<'a> Emitter<'a> {
             // Eight bytes and a tag. `ts_alloc` writes the header, so the
             // only thing left is to say which member is inside, in the same
             // high bits of `kind` a discriminated union's member carries.
-            RValue::SumNew { tag, value } => {
+            // A sum is a pointer whose low three bits say which member it
+            // holds. A member that is a pointer needs nothing allocated: the
+            // value is that pointer with the tag in it, which is free because
+            // every block the allocator hands out is sixteen-byte aligned and
+            // every payload eight past one. Only a `number` keeps a cell,
+            // needing all sixty-four bits.
+            RValue::SumNew { tag, slot, value } => {
                 let (v, ll) = self.operand(b, value);
-                // The tag goes in with the header and the payload is written
-                // straight after, so nothing reads the eight bytes before they
-                // are set and zeroing them first is a write for nobody.
-                self.rt_used("ts_alloc_raw");
-                let p = self.t();
-                self.line(format!(
-                    "{p} = call ptr @ts_alloc_raw(i64 8, i32 {})",
-                    TS_OBJ_PLAIN | (*tag << 8)
-                ));
-                // A `boolean` is one bit in a register and eight bytes in the
-                // cell, so it widens on the way in and truncates on the way
-                // out. Storing the `i1` would leave seven bytes of whatever
-                // the allocator had, which two cells holding `true` would then
-                // disagree about.
-                let (v, ll) = if ll == "i1" {
-                    let w = self.t();
-                    self.line(format!("{w} = zext i1 {v} to i64"));
-                    (w, "i64".to_string())
-                } else {
-                    (v, ll)
+                let t = i64::from(*tag);
+                let word = match slot {
+                    // The singleton, unchanged: it is what `null` already is
+                    // and its low bits are the tag zero says it has.
+                    crate::ty::SumSlot::Null => return (NULL_VALUE.to_string(), "ptr".into()),
+                    crate::ty::SumSlot::Bool => {
+                        let p = self.t();
+                        self.line(format!(
+                            "{p} = select i1 {v}, ptr {TRUE_VALUE}, ptr {FALSE_VALUE}"
+                        ));
+                        let z = self.t();
+                        self.line(format!("{z} = ptrtoint ptr {p} to i64"));
+                        z
+                    }
+                    crate::ty::SumSlot::Ptr => {
+                        let z = self.t();
+                        self.line(format!("{z} = ptrtoint ptr {v} to i64"));
+                        z
+                    }
+                    crate::ty::SumSlot::Box => {
+                        let v = self.coerce(&v, &ll, "double");
+                        self.rt_used("ts_alloc_raw");
+                        let p = self.t();
+                        self.line(format!(
+                            "{p} = call ptr @ts_alloc_raw(i64 8, i32 {TS_OBJ_PLAIN})"
+                        ));
+                        self.line(format!("store double {v}, ptr {p}"));
+                        let z = self.t();
+                        self.line(format!("{z} = ptrtoint ptr {p} to i64"));
+                        z
+                    }
                 };
-                self.line(format!("store {ll} {v}, ptr {p}"));
-                (p, "ptr".into())
+                let tagged = self.t();
+                self.line(format!("{tagged} = or i64 {word}, {t}"));
+                let out = self.t();
+                self.line(format!("{out} = inttoptr i64 {tagged} to ptr"));
+                (out, "ptr".into())
             }
             RValue::SumTag(o) => {
                 let (v, _) = self.operand(b, o);
-                let kp = self.t();
-                self.line(format!("{kp} = getelementptr inbounds i8, ptr {v}, i64 -4"));
-                let kind = self.t();
-                self.line(format!("{kind} = load i32, ptr {kp}"));
-                let sh = self.t();
-                self.line(format!("{sh} = lshr i32 {kind}, 8"));
+                let z = self.t();
+                self.line(format!("{z} = ptrtoint ptr {v} to i64"));
                 let t = self.t();
-                self.line(format!("{t} = zext i32 {sh} to i64"));
+                self.line(format!("{t} = and i64 {z}, 7"));
                 (t, "i64".into())
             }
-            RValue::SumGet { value, ty } => {
+            RValue::SumGet { value, ty, slot } => {
                 let (v, _) = self.operand(b, value);
-                // A `number` is a `double` in a cell whatever representation
-                // it had in a register. Two sites storing one into the same
-                // sum have to agree about the eight bytes, and a whole-program
-                // rule is the only way to agree without a fixpoint; this is
-                // the same rule a boxed `number | undefined` already follows.
-                let want = ty.ll_repr(Repr::F64);
-                if want == "i1" {
-                    let w = self.t();
-                    self.line(format!("{w} = load i64, ptr {v}"));
-                    let t = self.t();
-                    self.line(format!("{t} = trunc i64 {w} to i1"));
-                    return (t, "i1".into());
+                let _ = ty;
+                match slot {
+                    crate::ty::SumSlot::Null => (NULL_VALUE.to_string(), "ptr".into()),
+                    crate::ty::SumSlot::Bool => {
+                        let z = self.t();
+                        self.line(format!("{z} = ptrtoint ptr {v} to i64"));
+                        let sh = self.t();
+                        let m = self.t();
+                        self.line(format!("{m} = and i64 {z}, -8"));
+                        let t = self.t();
+                        self.line(format!(
+                            "{t} = icmp eq i64 {m}, ptrtoint (ptr {TRUE_VALUE} to i64)"
+                        ));
+                        (t, "i1".into())
+                    }
+                    crate::ty::SumSlot::Ptr => {
+                        let bare = self.untag(&v);
+                        (bare, "ptr".into())
+                    }
+                    crate::ty::SumSlot::Box => {
+                        let bare = self.untag(&v);
+                        let t = self.t();
+                        self.line(format!("{t} = load double, ptr {bare}"));
+                        (t, "double".into())
+                    }
                 }
-                let t = self.t();
-                self.line(format!("{t} = load {want}, ptr {v}"));
-                (t, want.into())
+            }
+            // The same value under another sum's tags. Only the number naming
+            // the member changes; what it points at is the same object.
+            RValue::SumRetag { value, arms } => {
+                let (v, _) = self.operand(b, value);
+                let z = self.t();
+                self.line(format!("{z} = ptrtoint ptr {v} to i64"));
+                let bare = self.t();
+                self.line(format!("{bare} = and i64 {z}, -8"));
+                let cur = self.t();
+                self.line(format!("{cur} = and i64 {z}, 7"));
+                let mut acc = cur.clone();
+                for (from, to) in arms {
+                    let is = self.t();
+                    self.line(format!("{is} = icmp eq i64 {cur}, {from}"));
+                    let next = self.t();
+                    self.line(format!("{next} = select i1 {is}, i64 {to}, i64 {acc}"));
+                    acc = next;
+                }
+                let joined = self.t();
+                self.line(format!("{joined} = or i64 {bare}, {acc}"));
+                let out = self.t();
+                self.line(format!("{out} = inttoptr i64 {joined} to ptr"));
+                (out, "ptr".into())
             }
         }
+    }
+
+    /// A tagged sum with its tag taken off, as the pointer it holds.
+    fn untag(&mut self, v: &str) -> String {
+        let z = self.t();
+        self.line(format!("{z} = ptrtoint ptr {v} to i64"));
+        let m = self.t();
+        self.line(format!("{m} = and i64 {z}, -8"));
+        let p = self.t();
+        self.line(format!("{p} = inttoptr i64 {m} to ptr"));
+        p
     }
 
     fn load_place(&mut self, b: &Body, p: &Place) -> (String, String) {
@@ -2797,7 +3085,11 @@ pub const PRELUDE: &str = r#"
 ; A counted `T | null` can hold this, and a compiler-laid-out value keeps its
 ; count in the eight bytes before the pointer, so those eight bytes have to
 ; exist and read as zero. Zero is persistent, so releasing null does nothing.
-@ts.null.blk = internal unnamed_addr global { [8 x i8], %TsString } { [8 x i8] zeroinitializer, %TsString { i32 0, i32 0, i64 0, ptr null, ptr null, ptr null, i64 0, i32 0, i32 0 } }
+@ts.null.blk = internal unnamed_addr global { [8 x i8], %TsString } { [8 x i8] zeroinitializer, %TsString { i32 0, i32 0, i64 0, ptr null, ptr null, ptr null, i64 0, i32 0, i32 0 } }, align 16
+; `false` and `true` inside a sum. Zero throughout, so a count read at either
+; offset says persistent and neither is ever freed or counted.
+@ts.false.blk = internal unnamed_addr global { [8 x i8], [16 x i8] } zeroinitializer, align 16
+@ts.true.blk = internal unnamed_addr global { [8 x i8], [16 x i8] } zeroinitializer, align 16
 "#;
 
 /// `s[i]` as one function in the module, so it inlines into the caller.

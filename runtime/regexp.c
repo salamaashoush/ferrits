@@ -1,0 +1,1062 @@
+// The matcher for a pattern that was not known where it was written.
+//
+// `runtime/regexp.h` carries why this exists and why it mirrors
+// `src/regex/mod.rs` rather than being an engine of its own choosing.
+//
+// The shape is the compiled path's. A pattern is a tree, matched by walking it:
+// a class is one character's test, an alternation tries its branches in order,
+// and a quantifier over a single character is a count and a walk back. None of
+// those needs a backtracking stack that grows with the subject, so the
+// recursion here is bounded by how deeply the *pattern* nests and never by how
+// long the subject is. That is the same property that lets the compiled path
+// emit straight-line code, and it is why neither supports a backreference.
+//
+// What makes it fast is not the walk. It is that a pattern whose alternatives
+// all begin on one literal byte skips to the next one with `memchr` instead of
+// attempting every position, which is what grep and ripgrep both spend their
+// speed on and what a long subject makes the whole cost.
+
+#include "rt.h"
+#include "text.h"
+#include "regexp.h"
+
+#include <stdint.h>
+#include <string.h>
+
+// ------------------------------------------------------------------ the tree
+
+enum { RE_CLASS, RE_START, RE_END, RE_BOUND, RE_REPEAT, RE_GROUP };
+
+// How much of a leading literal is worth carrying. Past this the search is
+// already selective enough that the rest buys nothing.
+#define TS_RE_PREFIX_MAX 16
+
+typedef struct {
+  uint32_t lo, hi;
+} Range;
+
+typedef struct {
+  Range *ranges;
+  uint32_t n;
+  uint8_t negated;
+  // Whether every code point this admits is below 128, which is what lets a
+  // count over it walk back by arithmetic instead of remembering where each
+  // repetition ended.
+  uint8_t ascii;
+  // Membership for the ASCII range with negation already applied, so a test is
+  // a shift and a mask rather than a walk of the ranges. `\w` and
+  // `[^a-zA-Z0-9_]` are four ranges each and are tested once per character of
+  // every attempt, which is the interpreter's innermost loop.
+  uint64_t map[2];
+} Set;
+
+typedef struct Node Node;
+
+typedef struct {
+  Node **seq;
+  uint32_t *len;
+  uint32_t n;
+} Alts;
+
+struct Node {
+  uint8_t kind;
+  // RE_BOUND: whether it is `\B` rather than `\b`.
+  uint8_t negate;
+  // RE_REPEAT: whether the count starts long and walks back.
+  uint8_t greedy;
+  Set set;
+  // RE_REPEAT. `max` is UINT32_MAX for an unbounded count.
+  uint32_t min, max;
+  // RE_GROUP. Zero for a group that does not capture.
+  uint32_t index;
+  Alts group;
+};
+
+// Every allocation the tree is made of, with its size, so releasing it is one
+// walk of a list rather than a walk of the tree. A tree freed by walking itself
+// is a second traversal that has to agree with the first about what owns what,
+// and this one cannot disagree.
+typedef struct {
+  void *p;
+  size_t n;
+} Block;
+
+struct TsRegExp {
+  int32_t rc;
+  int32_t kind;
+  TsString *source;
+  TsString *flags_text;
+  Alts alts;
+  uint32_t groups;
+  uint8_t global, ignore_case, multiline, dot_all;
+  // The literal every match has to begin with, when there is one. One byte was
+  // enough while the byte was rare; where it is not, the pattern's whole
+  // leading literal is what separates a candidate from a match. `/zeta$/` over
+  // a 26 MB corpus has 686,130 positions holding `z` and 28,943 holding `zeta`,
+  // and the difference is an attempt at each of them.
+  char prefix[TS_RE_PREFIX_MAX];
+  uint8_t prefix_len;
+  // Whether a match can only begin where a line does. See `find_line_start`.
+  uint8_t line_start;
+  // Whether it can only begin where the subject does, so there is one position
+  // to try. Decided once rather than per search: it is a walk of the pattern,
+  // and a global search asks it once per match.
+  uint8_t anchored;
+  // Where a global pattern carries on from, in the UTF-16 units node counts.
+  // The byte offset beside it is what the matcher actually resumes at: the two
+  // are advanced together so neither has to be recomputed from the other, which
+  // over a loop of matches would be a scan of the subject per match and turn a
+  // walk of the text into a walk of it squared. A program that assigns
+  // `lastIndex` itself is the one case that has to convert, and it does.
+  int64_t last_index, last_byte;
+  Block *blocks;
+  uint32_t nblocks, capblocks;
+};
+
+// ----------------------------------------------------------------- the parser
+
+typedef struct {
+  // The pattern as code points, because a class range is over characters.
+  const uint32_t *s;
+  uint32_t n, i;
+  uint32_t groups;
+  uint8_t ignore_case, dot_all;
+  TsRegExp *re;
+  const char *err;
+} P;
+
+static void *arena(P *p, size_t bytes) {
+  TsRegExp *r = p->re;
+  if (r->nblocks == r->capblocks) {
+    uint32_t cap = r->capblocks ? r->capblocks * 2 : 16;
+    Block *next = tsi_bump_k(cap * sizeof(Block), TS_K_ARRAY_DATA);
+    if (r->blocks) {
+      memcpy(next, r->blocks, r->nblocks * sizeof(Block));
+      tsi_bump_free(r->blocks, r->capblocks * sizeof(Block));
+    }
+    r->blocks = next;
+    r->capblocks = cap;
+  }
+  void *b = tsi_bump_k(bytes, TS_K_ARRAY_DATA);
+  memset(b, 0, bytes);
+  r->blocks[r->nblocks].p = b;
+  r->blocks[r->nblocks].n = bytes;
+  r->nblocks++;
+  return b;
+}
+
+static void set_done(Set *s) {
+  s->map[0] = 0;
+  s->map[1] = 0;
+  for (uint32_t c = 0; c < 128; c++) {
+    int hit = 0;
+    for (uint32_t k = 0; k < s->n; k++) {
+      if (c >= s->ranges[k].lo && c <= s->ranges[k].hi) {
+        hit = 1;
+        break;
+      }
+    }
+    if (s->negated ? !hit : hit) s->map[c >> 6] |= (uint64_t)1 << (c & 63);
+  }
+  s->ascii = 1;
+  if (s->negated) {
+    s->ascii = 0;
+    return;
+  }
+  for (uint32_t k = 0; k < s->n; k++) {
+    if (s->ranges[k].hi >= 128) {
+      s->ascii = 0;
+      return;
+    }
+  }
+}
+
+static uint32_t peek(P *p) { return p->i < p->n ? p->s[p->i] : 0xFFFFFFFFu; }
+
+static int eat(P *p, uint32_t c) {
+  if (peek(p) == c) {
+    p->i++;
+    return 1;
+  }
+  return 0;
+}
+
+static int parse_alts(P *p, Alts *out);
+
+// Both cases of every letter the set admits, which is what `i` means for a
+// class. Mirrors `Set::fold_case`.
+static void fold_case(P *p, Set *s) {
+  uint32_t extra = 0;
+  for (uint32_t k = 0; k < s->n; k++) {
+    if (s->ranges[k].hi - s->ranges[k].lo > 128) continue;
+    extra += s->ranges[k].hi - s->ranges[k].lo + 1;
+  }
+  if (!extra) return;
+  Range *out = arena(p, (s->n + extra) * sizeof(Range));
+  uint32_t m = 0;
+  for (uint32_t k = 0; k < s->n; k++) out[m++] = s->ranges[k];
+  for (uint32_t k = 0; k < s->n; k++) {
+    if (s->ranges[k].hi - s->ranges[k].lo > 128) continue;
+    for (uint32_t c = s->ranges[k].lo; c <= s->ranges[k].hi; c++) {
+      uint32_t f = c;
+      if (c >= 'a' && c <= 'z') f = c - 'a' + 'A';
+      else if (c >= 'A' && c <= 'Z') f = c - 'A' + 'a';
+      if (f != c) {
+        out[m].lo = f;
+        out[m].hi = f;
+        m++;
+      }
+    }
+  }
+  s->ranges = out;
+  s->n = m;
+}
+
+static Set set_one(P *p, uint32_t c) {
+  Set s;
+  s.ranges = arena(p, sizeof(Range));
+  s.ranges[0].lo = c;
+  s.ranges[0].hi = c;
+  s.n = 1;
+  s.negated = 0;
+  if (p->ignore_case) fold_case(p, &s);
+  set_done(&s);
+  return s;
+}
+
+// The sets `\d`, `\w`, `\s` and their negations stand for.
+static int class_escape(P *p, uint32_t e, Set *out) {
+  static const Range digit[] = {{'0', '9'}};
+  static const Range word[] = {{'0', '9'}, {'A', 'Z'}, {'_', '_'}, {'a', 'z'}};
+  static const Range space[] = {{'\t', '\r'},     {' ', ' '},       {0x00A0, 0x00A0},
+                                {0x1680, 0x1680}, {0x2000, 0x200A}, {0x2028, 0x2029},
+                                {0x202F, 0x202F}, {0x205F, 0x205F}, {0x3000, 0x3000},
+                                {0xFEFF, 0xFEFF}};
+  const Range *src;
+  uint32_t n;
+  uint8_t neg = 0;
+  switch (e) {
+    case 'D': neg = 1; /* fallthrough */
+    case 'd': src = digit; n = 1; break;
+    case 'W': neg = 1; /* fallthrough */
+    case 'w': src = word; n = 4; break;
+    case 'S': neg = 1; /* fallthrough */
+    case 's': src = space; n = 10; break;
+    default: return 0;
+  }
+  Range *r = arena(p, n * sizeof(Range));
+  memcpy(r, src, n * sizeof(Range));
+  out->ranges = r;
+  out->n = n;
+  out->negated = neg;
+  set_done(out);
+  return 1;
+}
+
+static uint32_t hex(P *p, uint32_t count) {
+  uint32_t v = 0;
+  for (uint32_t k = 0; k < count; k++) {
+    uint32_t c = peek(p);
+    uint32_t d;
+    if (c >= '0' && c <= '9') d = c - '0';
+    else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+    else {
+      p->err = "this pattern has a bad escape";
+      return 0;
+    }
+    v = v * 16 + d;
+    p->i++;
+  }
+  return v;
+}
+
+// One character an escape stands for, where it stands for a character rather
+// than a set.
+static uint32_t escape_char(P *p, uint32_t e) {
+  switch (e) {
+    case 'n': return '\n';
+    case 'r': return '\r';
+    case 't': return '\t';
+    case 'f': return '\f';
+    case 'v': return '\v';
+    case '0': return 0;
+    case 'x': return hex(p, 2);
+    case 'u':
+      if (eat(p, '{')) {
+        uint32_t v = 0;
+        while (p->i < p->n && peek(p) != '}') {
+          uint32_t c = p->s[p->i];
+          uint32_t d;
+          if (c >= '0' && c <= '9') d = c - '0';
+          else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+          else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+          else {
+            p->err = "this pattern has a bad escape";
+            return 0;
+          }
+          v = v * 16 + d;
+          p->i++;
+        }
+        if (!eat(p, '}')) p->err = "this pattern has a bad escape";
+        return v;
+      }
+      return hex(p, 4);
+    default: return e;
+  }
+}
+
+static int parse_class(P *p, Set *out) {
+  uint8_t neg = eat(p, '^') ? 1 : 0;
+  // The pattern bounds how many ranges a class can hold, so one block of that
+  // size is enough and never grows. A class escape contributes several, which
+  // is what the extra room is for.
+  Range *r = arena(p, ((size_t)p->n * 10 + 2) * sizeof(Range));
+  uint32_t m = 0;
+  while (p->i < p->n && peek(p) != ']') {
+    uint32_t c = p->s[p->i++];
+    if (c == '\\') {
+      if (p->i >= p->n) {
+        p->err = "this pattern ends in a backslash";
+        return 0;
+      }
+      uint32_t e = p->s[p->i++];
+      Set sub;
+      if (class_escape(p, e, &sub)) {
+        if (sub.negated) {
+          p->err = "a negated class escape inside a class is not supported yet";
+          return 0;
+        }
+        for (uint32_t k = 0; k < sub.n; k++) r[m++] = sub.ranges[k];
+        continue;
+      }
+      c = (e == 'b') ? '\b' : escape_char(p, e);
+      if (p->err) return 0;
+    }
+    // `a-z`, but a trailing `-` before `]` is a literal one.
+    if (peek(p) == '-' && p->i + 1 < p->n && p->s[p->i + 1] != ']') {
+      p->i++;
+      uint32_t hi = p->s[p->i++];
+      if (hi == '\\') {
+        if (p->i >= p->n) {
+          p->err = "this pattern ends in a backslash";
+          return 0;
+        }
+        uint32_t e = p->s[p->i++];
+        Set sub;
+        if (class_escape(p, e, &sub)) {
+          p->err = "a range cannot end at a class escape";
+          return 0;
+        }
+        hi = escape_char(p, e);
+        if (p->err) return 0;
+      }
+      if (hi < c) {
+        p->err = "a character class range is out of order";
+        return 0;
+      }
+      r[m].lo = c;
+      r[m].hi = hi;
+      m++;
+      continue;
+    }
+    r[m].lo = c;
+    r[m].hi = c;
+    m++;
+  }
+  if (!eat(p, ']')) {
+    p->err = "a character class needs a closing bracket";
+    return 0;
+  }
+  out->ranges = r;
+  out->n = m;
+  out->negated = neg;
+  if (p->ignore_case) fold_case(p, out);
+  set_done(out);
+  return 1;
+}
+
+static int number(P *p, uint32_t *out) {
+  if (peek(p) < '0' || peek(p) > '9') {
+    p->err = "a count needs a number";
+    return 0;
+  }
+  uint32_t v = 0;
+  while (peek(p) >= '0' && peek(p) <= '9') {
+    v = v * 10 + (p->s[p->i] - '0');
+    p->i++;
+  }
+  *out = v;
+  return 1;
+}
+
+// Whether a `{` starts a count rather than being a literal brace.
+static int braces_ahead(P *p) {
+  uint32_t k = p->i + 1;
+  if (k >= p->n || p->s[k] < '0' || p->s[k] > '9') return 0;
+  while (k < p->n && p->s[k] >= '0' && p->s[k] <= '9') k++;
+  if (k < p->n && p->s[k] == ',') {
+    k++;
+    while (k < p->n && p->s[k] >= '0' && p->s[k] <= '9') k++;
+  }
+  return k < p->n && p->s[k] == '}';
+}
+
+static int parse_atom(P *p, Node *out) {
+  uint32_t c = p->s[p->i++];
+  switch (c) {
+    case '^': out->kind = RE_START; return 1;
+    case '$': out->kind = RE_END; return 1;
+    case '.': {
+      out->kind = RE_CLASS;
+      if (p->dot_all) {
+        // Everything, which is one range rather than a negated nothing.
+        Range *r = arena(p, sizeof(Range));
+        r[0].lo = 0;
+        r[0].hi = 0x10FFFF;
+        out->set.ranges = r;
+        out->set.n = 1;
+        out->set.negated = 0;
+      } else {
+        Range *r = arena(p, 3 * sizeof(Range));
+        r[0].lo = '\n';
+        r[0].hi = '\n';
+        r[1].lo = '\r';
+        r[1].hi = '\r';
+        r[2].lo = 0x2028;
+        r[2].hi = 0x2029;
+        out->set.ranges = r;
+        out->set.n = 3;
+        out->set.negated = 1;
+      }
+      set_done(&out->set);
+      return 1;
+    }
+    case '[': out->kind = RE_CLASS; return parse_class(p, &out->set);
+    case '(': {
+      out->kind = RE_GROUP;
+      if (eat(p, '?')) {
+        if (eat(p, ':')) {
+          out->index = 0;
+        } else if (peek(p) == '=' || peek(p) == '!') {
+          p->err = "a lookahead needs a backtracking stack, which this engine does not have";
+          return 0;
+        } else if (peek(p) == '<') {
+          p->err = "a lookbehind needs a backtracking stack, which this engine does not have";
+          return 0;
+        } else {
+          p->err = "this group form is not supported";
+          return 0;
+        }
+      } else {
+        out->index = ++p->groups;
+      }
+      if (!parse_alts(p, &out->group)) return 0;
+      if (!eat(p, ')')) {
+        p->err = "a group needs a closing parenthesis";
+        return 0;
+      }
+      return 1;
+    }
+    case ')': p->err = "unbalanced `)` in this pattern"; return 0;
+    case '*':
+    case '+':
+    case '?': p->err = "a quantifier has nothing before it to count"; return 0;
+    case '\\': {
+      if (p->i >= p->n) {
+        p->err = "this pattern ends in a backslash";
+        return 0;
+      }
+      uint32_t e = p->s[p->i++];
+      if (e >= '1' && e <= '9') {
+        p->err = "a backreference needs a backtracking stack, which this engine does not have";
+        return 0;
+      }
+      if (e == 'b' || e == 'B') {
+        out->kind = RE_BOUND;
+        out->negate = (e == 'B');
+        return 1;
+      }
+      out->kind = RE_CLASS;
+      if (class_escape(p, e, &out->set)) {
+        if (p->ignore_case && !out->set.negated) {
+          fold_case(p, &out->set);
+          set_done(&out->set);
+        }
+        return 1;
+      }
+      uint32_t ch = escape_char(p, e);
+      if (p->err) return 0;
+      out->set = set_one(p, ch);
+      return 1;
+    }
+    default: out->kind = RE_CLASS; out->set = set_one(p, c); return 1;
+  }
+}
+
+static int parse_seq(P *p, Node **out, uint32_t *outn) {
+  Node *nodes = arena(p, ((size_t)p->n + 1) * sizeof(Node));
+  uint32_t m = 0;
+  while (p->i < p->n && peek(p) != '|' && peek(p) != ')') {
+    Node *node = &nodes[m];
+    if (!parse_atom(p, node)) return 0;
+    // A quantifier applies to the atom before it. Over a single character it is
+    // a count; over anything else it would need the stack, so it is refused.
+    uint32_t min = 0, max = UINT32_MAX;
+    int has = 0;
+    if (peek(p) == '*') { p->i++; has = 1; }
+    else if (peek(p) == '+') { p->i++; min = 1; has = 1; }
+    else if (peek(p) == '?') { p->i++; max = 1; has = 1; }
+    else if (peek(p) == '{' && braces_ahead(p)) {
+      p->i++;
+      if (!number(p, &min)) return 0;
+      if (eat(p, ',')) {
+        if (peek(p) != '}' && !number(p, &max)) return 0;
+      } else {
+        max = min;
+      }
+      if (!eat(p, '}')) {
+        p->err = "a `{n,m}` count needs a closing brace";
+        return 0;
+      }
+      has = 1;
+    }
+    if (has) {
+      if (node->kind != RE_CLASS) {
+        p->err = "a count over a group needs a backtracking stack, which this engine "
+                 "does not have; only a single character may be repeated";
+        return 0;
+      }
+      if (max < min) {
+        p->err = "a count can never match";
+        return 0;
+      }
+      node->kind = RE_REPEAT;
+      node->min = min;
+      node->max = max;
+      node->greedy = eat(p, '?') ? 0 : 1;
+    }
+    m++;
+  }
+  *out = nodes;
+  *outn = m;
+  return 1;
+}
+
+static int parse_alts(P *p, Alts *out) {
+  // As with a sequence, the pattern bounds how many branches there can be.
+  Node **seq = arena(p, ((size_t)p->n + 1) * sizeof(Node *));
+  uint32_t *len = arena(p, ((size_t)p->n + 1) * sizeof(uint32_t));
+  uint32_t m = 0;
+  for (;;) {
+    if (!parse_seq(p, &seq[m], &len[m])) return 0;
+    m++;
+    if (!eat(p, '|')) break;
+  }
+  out->seq = seq;
+  out->len = len;
+  out->n = m;
+  return 1;
+}
+
+// ---------------------------------------------------------------- the matcher
+
+typedef struct {
+  const unsigned char *d;
+  int64_t len;
+  const TsRegExp *re;
+} M;
+
+// One code point at a byte offset and how many bytes it took, from the decoder
+// the compiled path uses: the point in the high bits and the width in the low
+// three. ASCII is the common case and never reaches it.
+static uint32_t cp_at(const M *m, int64_t at, int64_t *width) {
+  unsigned char b = m->d[at];
+  if (b < 0x80) {
+    *width = 1;
+    return b;
+  }
+  int64_t packed = ts_re_cp((const char *)m->d + at, m->len, at);
+  *width = packed & 7;
+  return (uint32_t)(packed >> 3);
+}
+
+// The character ending at `at`, for a word boundary.
+static uint32_t cp_before(const M *m, int64_t at) {
+  int64_t k = at - 1;
+  while (k > 0 && (m->d[k] & 0xC0) == 0x80) k--;
+  int64_t w;
+  return cp_at(m, k, &w);
+}
+
+static int in_set(const Set *s, uint32_t c) {
+  if (c < 128) return (int)((s->map[c >> 6] >> (c & 63)) & 1);
+  int hit = 0;
+  for (uint32_t k = 0; k < s->n; k++) {
+    if (c >= s->ranges[k].lo && c <= s->ranges[k].hi) {
+      hit = 1;
+      break;
+    }
+  }
+  return s->negated ? !hit : hit;
+}
+
+static int is_word(uint32_t c) {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+// Whatever follows the node being matched: the rest of this sequence, and then
+// whatever the caller had left. Carrying it explicitly is what lets a group and
+// a count hand control on without a stack of their own, and it is what makes
+// the recursion here bounded by the pattern rather than by the subject.
+typedef struct Cont {
+  const Node *nodes;
+  uint32_t n, k;
+  const struct Cont *up;
+} Cont;
+
+static int run(const M *m, const Cont *c, int64_t at, int64_t *caps, int64_t *end);
+
+static int run_rest(const M *m, const Cont *c, int64_t at, int64_t *caps, int64_t *end) {
+  while (c && c->k >= c->n) c = c->up;
+  if (!c) {
+    *end = at;
+    return 1;
+  }
+  return run(m, c, at, caps, end);
+}
+
+// The positions a count could give back to, walked without remembering them
+// where every character it took was one byte.
+static int repeat_walk(const M *m, const Node *node, const Cont *next, int64_t at, uint32_t took,
+                       const int64_t *ends, int64_t *caps, int64_t *end) {
+  int64_t lo = node->min, hi = took;
+  if (node->greedy) {
+    for (int64_t t = hi; t >= lo; t--) {
+      int64_t p = ends ? ends[t] : at + t;
+      if (run_rest(m, next, p, caps, end)) return 1;
+    }
+  } else {
+    for (int64_t t = lo; t <= hi; t++) {
+      int64_t p = ends ? ends[t] : at + t;
+      if (run_rest(m, next, p, caps, end)) return 1;
+    }
+  }
+  return 0;
+}
+
+static int run(const M *m, const Cont *c, int64_t at, int64_t *caps, int64_t *end) {
+  const Node *node = &c->nodes[c->k];
+  Cont next = {c->nodes, c->n, c->k + 1, c->up};
+  switch (node->kind) {
+    case RE_START:
+      if (at == 0 || (m->re->multiline && m->d[at - 1] == '\n')) {
+        return run_rest(m, &next, at, caps, end);
+      }
+      return 0;
+    case RE_END:
+      if (at == m->len || (m->re->multiline && m->d[at] == '\n')) {
+        return run_rest(m, &next, at, caps, end);
+      }
+      return 0;
+    case RE_BOUND: {
+      int before = at > 0 && is_word(cp_before(m, at));
+      int64_t w;
+      int after = at < m->len && is_word(cp_at(m, at, &w));
+      if ((before != after) == !node->negate) return run_rest(m, &next, at, caps, end);
+      return 0;
+    }
+    case RE_CLASS: {
+      if (at >= m->len) return 0;
+      int64_t w;
+      uint32_t ch = cp_at(m, at, &w);
+      if (!in_set(&node->set, ch)) return 0;
+      return run_rest(m, &next, at + w, caps, end);
+    }
+    case RE_REPEAT: {
+      // Count how many the class takes from here, up to the ceiling, then walk
+      // back. Greedy starts from the longest run and gives back; lazy starts
+      // from the shortest and takes more. Neither needs a stack: the count is a
+      // number and the walk is a loop.
+      //
+      // Where the class is all ASCII every repetition was one byte, so the walk
+      // back is arithmetic and nothing is remembered. That is the case a hot
+      // loop is in, and the one that must not allocate.
+      if (node->set.ascii) {
+        int64_t p = at;
+        uint32_t took = 0;
+        while (took < node->max && p < m->len && m->d[p] < 0x80
+               && ((node->set.map[m->d[p] >> 6] >> (m->d[p] & 63)) & 1)) {
+          p++;
+          took++;
+        }
+        if (took < node->min) return 0;
+        return repeat_walk(m, node, &next, at, took, NULL, caps, end);
+      }
+      int64_t small[128];
+      int64_t *ends = small;
+      int64_t cap = 128;
+      int64_t *heap = NULL;
+      int64_t p = at;
+      uint32_t took = 0;
+      ends[0] = p;
+      while (took < node->max && p < m->len) {
+        int64_t w;
+        uint32_t ch = cp_at(m, p, &w);
+        if (!in_set(&node->set, ch)) break;
+        p += w;
+        took++;
+        if ((int64_t)took + 1 > cap) {
+          int64_t ncap = cap * 2;
+          int64_t *grown = tsi_bump_k((size_t)ncap * sizeof(int64_t), TS_K_ARRAY_DATA);
+          memcpy(grown, ends, (size_t)cap * sizeof(int64_t));
+          if (heap) tsi_bump_free(heap, (size_t)cap * sizeof(int64_t));
+          heap = grown;
+          ends = grown;
+          cap = ncap;
+        }
+        ends[took] = p;
+      }
+      int ok = 0;
+      if (took >= node->min) ok = repeat_walk(m, node, &next, at, took, ends, caps, end);
+      if (heap) tsi_bump_free(heap, (size_t)cap * sizeof(int64_t));
+      return ok;
+    }
+    case RE_GROUP: {
+      const Alts *a = &node->group;
+      for (uint32_t b = 0; b < a->n; b++) {
+        int64_t saved_s = 0, saved_e = 0;
+        if (node->index && caps) {
+          saved_s = caps[2 * node->index];
+          saved_e = caps[2 * node->index + 1];
+          caps[2 * node->index] = at;
+        }
+        Cont inner = {a->seq[b], a->len[b], 0, &next};
+        if (run_rest(m, &inner, at, caps, end)) {
+          // The group ends where what followed it began, which is the position
+          // the branch handed on rather than where the whole match ended.
+          if (node->index && caps) caps[2 * node->index + 1] = *end;
+          return 1;
+        }
+        if (node->index && caps) {
+          caps[2 * node->index] = saved_s;
+          caps[2 * node->index + 1] = saved_e;
+        }
+      }
+      return 0;
+    }
+    default: return 0;
+  }
+}
+
+static int match_at(const M *m, int64_t at, int64_t *caps, int64_t *end) {
+  const Alts *a = &m->re->alts;
+  for (uint32_t b = 0; b < a->n; b++) {
+    Cont c = {a->seq[b], a->len[b], 0, NULL};
+    if (run_rest(m, &c, at, caps, end)) return 1;
+  }
+  return 0;
+}
+
+// One attempt per starting position, with the prefilter deciding which
+// positions are worth attempting at all.
+static int64_t search_from(const TsRegExp *r, const unsigned char *d, int64_t len, int64_t from,
+                           int64_t *caps, int64_t *end) {
+  M m = {d, len, r};
+  int anchored = r->anchored;
+  int64_t at = from;
+  while (at <= len) {
+    if (r->prefix_len && !r->line_start) {
+      // Nothing can begin a match with less than the literal left.
+      if (at + r->prefix_len > len) return -1;
+      if (memcmp(d + at, r->prefix, r->prefix_len) != 0) {
+        // The same two ways the compiled path uses, and for the same reason:
+        // the search is worth a call over a long subject and is not over a
+        // short one.
+        if (len - at > 32) {
+          int64_t hit = tsi_find_sub((const char *)d, len, r->prefix, r->prefix_len, at);
+          if (hit < 0) return -1;
+          at = hit;
+        } else {
+          at++;
+          continue;
+        }
+      }
+    }
+    if (match_at(&m, at, caps, end)) return at;
+    if (anchored || at >= len) return -1;
+    if (r->line_start) {
+      // The next position a line begins at, found rather than walked to.
+      const void *nl = memchr(d + at, '\n', (size_t)(len - at));
+      if (!nl) return -1;
+      at = (const unsigned char *)nl - d + 1;
+      continue;
+    }
+    int64_t w;
+    (void)cp_at(&m, at, &w);
+    at += w;
+  }
+  return -1;
+}
+
+// The literal every match has to begin with, as far as it goes.
+//
+// Mirrors `first_byte` in `src/regex/emit.rs` and extends it: `^`, `$` and `\b`
+// take no characters, so the literal is behind them, and a run of
+// single-character classes is a literal of that length rather than of one.
+// Alternatives have to agree, and only on what they share.
+//
+// Conservative on purpose: a negated class, a class of more than one character,
+// anything above ASCII and anything quantified all end the run, and a pattern
+// with no leading literal at all is searched exactly as it was.
+static void find_prefix(TsRegExp *r) {
+    r->prefix_len = 0;
+    for (uint32_t b = 0; b < r->alts.n; b++) {
+        char buf[TS_RE_PREFIX_MAX];
+        uint32_t m = 0;
+        uint32_t k = 0;
+        while (k < r->alts.len[b]) {
+            uint8_t kind = r->alts.seq[b][k].kind;
+            if (kind != RE_START && kind != RE_END && kind != RE_BOUND) break;
+            k++;
+        }
+        for (; k < r->alts.len[b] && m < TS_RE_PREFIX_MAX; k++) {
+            const Node *n = &r->alts.seq[b][k];
+            if (n->kind != RE_CLASS || n->set.negated || n->set.n != 1) break;
+            if (n->set.ranges[0].lo != n->set.ranges[0].hi || n->set.ranges[0].lo >= 128) break;
+            buf[m++] = (char)n->set.ranges[0].lo;
+        }
+        if (m == 0) {
+            r->prefix_len = 0;
+            return;
+        }
+        if (b == 0) {
+            memcpy(r->prefix, buf, m);
+            r->prefix_len = (uint8_t)m;
+            continue;
+        }
+        uint32_t common = 0;
+        while (common < r->prefix_len && common < m && r->prefix[common] == buf[common]) common++;
+        if (common == 0) {
+            r->prefix_len = 0;
+            return;
+        }
+        r->prefix_len = (uint8_t)common;
+    }
+}
+
+// Whether every alternative begins at the start of a line, which under `m` is
+// the position after a newline. Those are the only positions worth attempting,
+// and there is one per line rather than one per character: `/^the/` over a
+// twenty-six megabyte corpus is four hundred thousand of them against
+// twenty-six million.
+static void find_anchored(TsRegExp *r) {
+  r->anchored = 0;
+  if (r->multiline) return;
+  for (uint32_t b = 0; b < r->alts.n; b++) {
+    if (r->alts.len[b] == 0 || r->alts.seq[b][0].kind != RE_START) return;
+  }
+  r->anchored = 1;
+}
+
+static void find_line_start(TsRegExp *r) {
+  r->line_start = 0;
+  if (!r->multiline) return;
+  for (uint32_t b = 0; b < r->alts.n; b++) {
+    if (r->alts.len[b] == 0 || r->alts.seq[b][0].kind != RE_START) return;
+  }
+  r->line_start = 1;
+}
+
+// ----------------------------------------------------------------- the object
+
+// Why the last `ts_regexp_new` answered NULL. Read once, immediately, by the
+// thunk that turns it into the thrown `SyntaxError`.
+static const char *g_regexp_err;
+
+const char *tsi_regexp_error(void) {
+  return g_regexp_err ? g_regexp_err : "this pattern is not supported";
+}
+
+TsRegExp *ts_regexp_new(TsString *source, TsString *flags) {
+  g_regexp_err = NULL;
+  TsRegExp *r = tsi_bump_k(sizeof(TsRegExp), TS_K_OBJECT);
+  memset(r, 0, sizeof(TsRegExp));
+  r->rc = 1;
+  r->kind = TS_OBJ_REGEXP;
+
+  const char *fd = ts_str_flatten(flags);
+  int64_t fn = ts_str_bytes(flags);
+  for (int64_t k = 0; k < fn && !g_regexp_err; k++) {
+    switch (fd[k]) {
+      case 'g': r->global = 1; break;
+      case 'i': r->ignore_case = 1; break;
+      case 'm': r->multiline = 1; break;
+      case 's': r->dot_all = 1; break;
+      case 'd':
+      case 'u':
+      case 'v':
+      case 'y': g_regexp_err = "that regular expression flag is not supported yet"; break;
+      default: g_regexp_err = "that is not a regular expression flag"; break;
+    }
+  }
+  if (g_regexp_err) {
+    tsi_bump_free(r, sizeof(TsRegExp));
+    return NULL;
+  }
+
+  // The pattern as code points, so a class range is over characters.
+  const char *sd = ts_str_flatten(source);
+  int64_t sn = ts_str_bytes(source);
+  size_t cps_bytes = (size_t)(sn + 1) * sizeof(uint32_t);
+  uint32_t *cps = tsi_bump_k(cps_bytes, TS_K_ARRAY_DATA);
+  uint32_t cn = 0;
+  M dec = {(const unsigned char *)sd, sn, r};
+  for (int64_t k = 0; k < sn;) {
+    int64_t w;
+    cps[cn++] = cp_at(&dec, k, &w);
+    k += w;
+  }
+
+  P p = {cps, cn, 0, 0, r->ignore_case, r->dot_all, r, NULL};
+  int ok = parse_alts(&p, &r->alts);
+  if (ok && p.i < p.n) {
+    p.err = "unbalanced `)` in this pattern";
+    ok = 0;
+  }
+  tsi_bump_free(cps, cps_bytes);
+  if (!ok) {
+    g_regexp_err = p.err;
+    ts_regexp_drop(r);
+    return NULL;
+  }
+  r->groups = p.groups;
+  find_prefix(r);
+  find_line_start(r);
+  find_anchored(r);
+  ts_str_dup(source);
+  ts_str_dup(flags);
+  r->source = source;
+  r->flags_text = flags;
+  return r;
+}
+
+void ts_regexp_dup(TsRegExp *r) {
+  if (!r || r->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (r->rc < 0) rc_fail("dup of a RegExp whose count is already negative", r);
+  if (r->kind != TS_OBJ_REGEXP)
+    rc_fail("dup of a RegExp with a corrupt kind, probably already freed", r);
+#endif
+  r->rc++;
+}
+
+void ts_regexp_drop(TsRegExp *r) {
+  if (!r || r->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (r->rc < 0) rc_fail("drop of a RegExp whose count is already negative", r);
+  if (r->kind != TS_OBJ_REGEXP)
+    rc_fail("drop of a RegExp with a corrupt kind, probably already freed", r);
+#endif
+  if (--r->rc != 0) return;
+  if (r->source) ts_str_drop(r->source);
+  if (r->flags_text) ts_str_drop(r->flags_text);
+  for (uint32_t k = 0; k < r->nblocks; k++) tsi_bump_free(r->blocks[k].p, r->blocks[k].n);
+  if (r->blocks) tsi_bump_free(r->blocks, r->capblocks * sizeof(Block));
+  tsi_bump_free(r, sizeof(TsRegExp));
+}
+
+static void tsi_regexp_seek(TsRegExp *r, const char *d, int64_t n);
+
+// `test`, which for a global pattern is where it left off and moves the cursor.
+//
+// That is node's behaviour and it is what lets a program find every match in
+// one pass over the subject rather than cutting the subject into pieces first.
+// A failed match resets the cursor, exactly as the specification says.
+int32_t ts_regexp_test(TsRegExp *r, TsString *subject) {
+  const char *d = ts_str_flatten(subject);
+  int64_t n = ts_str_bytes(subject);
+  if (!r->global) {
+    int64_t end;
+    return search_from(r, (const unsigned char *)d, n, 0, NULL, &end) >= 0;
+  }
+  if (r->last_byte < 0) tsi_regexp_seek(r, d, n);
+  if (r->last_byte > n) {
+    r->last_index = 0;
+    r->last_byte = 0;
+    return 0;
+  }
+  int64_t end;
+  int64_t at = search_from(r, (const unsigned char *)d, n, r->last_byte, NULL, &end);
+  if (at < 0) {
+    r->last_index = 0;
+    r->last_byte = 0;
+    return 0;
+  }
+  // An empty match would leave the cursor where it was and the loop around this
+  // would never end, so it moves on by one character.
+  int64_t next = end > at ? end : at + 1;
+  // An all-ASCII subject counts one UTF-16 unit per byte, so the cursor is the
+  // byte offset and there is nothing to measure. Measuring anyway walked the
+  // span between one match and the next, which over a subject with many matches
+  // is the whole text again in small pieces: `/z/` over a 26 MB corpus with
+  // 686,130 matches spent 15 of its 16 ms there, and the same scan for a
+  // pattern with 804 matches spent one.
+  if (subject->u16len == subject->len) {
+    r->last_index = next;
+  } else {
+    r->last_index += tsi_utf8_measure(d + r->last_byte, (size_t)(next - r->last_byte));
+  }
+  r->last_byte = next;
+  return 1;
+}
+
+int64_t ts_regexp_last_index(TsRegExp *r) { return r->last_index; }
+
+// Assigning it is the one case that cannot be incremental, because the program
+// may have jumped anywhere. Only a global pattern keeps a cursor at all.
+void ts_regexp_set_last_index(TsRegExp *r, double v) {
+  int64_t want = (int64_t)v;
+  if (want < 0) want = 0;
+  r->last_index = want;
+  // Which byte that is depends on the subject, which is not known here, so it
+  // is resolved on the next use against the text it is used with.
+  r->last_byte = -1;
+}
+
+// The byte the cursor sits on, resolved against this subject. Only needed when
+// the program moved the cursor itself and the text is not all ASCII.
+static void tsi_regexp_seek(TsRegExp *r, const char *d, int64_t n) {
+  if (r->last_index == 0) {
+    r->last_byte = 0;
+    return;
+  }
+  if (tsi_utf8_measure(d, (size_t)n) == n) {
+    r->last_byte = r->last_index < n ? r->last_index : n;
+    return;
+  }
+  int64_t units = 0, at = 0;
+  while (at < n && units < r->last_index) {
+    int64_t w;
+    M m = {(const unsigned char *)d, n, r};
+    uint32_t c = cp_at(&m, at, &w);
+    units += c >= 0x10000 ? 2 : 1;
+    at += w;
+  }
+  r->last_byte = at;
+}
+
+int64_t ts_regexp_search(TsRegExp *r, TsString *subject) {
+  const char *d = ts_str_flatten(subject);
+  int64_t n = ts_str_bytes(subject);
+  int64_t end;
+  int64_t at = search_from(r, (const unsigned char *)d, n, 0, NULL, &end);
+  if (at < 0) return -1;
+  // node answers an index in UTF-16 code units, which is the byte offset only
+  // while the text before the match is ASCII.
+  return tsi_utf8_measure(d, (size_t)at);
+}
+
+TsString *ts_regexp_source(TsRegExp *r) { return r->source; }
+TsString *ts_regexp_flags(TsRegExp *r) { return r->flags_text; }
+int32_t ts_regexp_global(TsRegExp *r) { return r->global; }

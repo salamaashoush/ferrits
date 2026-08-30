@@ -38,6 +38,49 @@ pub struct Gen<'a> {
     groups: Vec<(String, String)>,
 }
 
+/// How much subject has to be left before finding the next candidate is worth
+/// a call rather than a few ordinary attempts.
+const SKIP_MIN: i64 = 32;
+
+/// The single literal ASCII byte every match has to begin with, when there is
+/// one.
+///
+/// A position not holding that byte cannot start a match, and a long subject is
+/// almost entirely such positions. Finding the next one with `memchr` instead of
+/// attempting each is what every fast engine does, and it is the difference
+/// between walking the subject once with a vector instruction and walking it
+/// once per character.
+///
+/// Conservative on purpose: alternatives that do not agree, a class holding
+/// more than the one character, a negated class, anything above ASCII and any
+/// pattern whose first node is not a class at all all answer `None`, and the
+/// matcher is emitted exactly as it was.
+pub fn first_byte(re: &Regex) -> Option<u8> {
+    let mut found: Option<u8> = None;
+    for alt in &re.alts {
+        // `^`, `$` and `\b` take no characters, so the first byte a match
+        // consumes is behind them and the prefilter still applies. Stopping at
+        // one of these left `/\bword/` attempting every position.
+        let first = alt
+            .iter()
+            .find(|n| !matches!(n, Node::Start | Node::End | Node::Boundary(_)));
+        let Some(Node::Class(set)) = first else { return None };
+        if set.negated || set.ranges.len() != 1 {
+            return None;
+        }
+        let (a, b) = set.ranges[0];
+        if a != b || a >= 128 {
+            return None;
+        }
+        match found {
+            None => found = Some(a as u8),
+            Some(c) if c == a as u8 => {}
+            _ => return None,
+        }
+    }
+    found
+}
+
 /// Whether a pattern's matcher reaches for the decoder, which is the one
 /// runtime function it can call.
 pub fn needs_decoder(re: &Regex) -> bool {
@@ -101,6 +144,73 @@ impl Gen<'_> {
             && self.re.alts.iter().all(|a| matches!(a.first(), Some(Node::Start)));
 
         self.at("attempt");
+        // Skip to the next position that could begin a match. Only when every
+        // alternative starts on the same literal byte, and never for an
+        // anchored pattern, which has one position to try and so nothing to
+        // skip to.
+        //
+        // Two ways to find it, because one does not cover both sizes. Over a
+        // long subject the helper is `memchr`, vectorised, and it is the whole
+        // difference: attempting every position was thirty times node on a nine
+        // kilobyte subject and is now ahead of it. Over a short one the call
+        // costs more than the positions it would skip, so those are walked
+        // here, one load and one compare each, which is less than the attempt
+        // it replaces rather than more.
+        if let (false, Some(c)) = (anchored, first_byte(self.re)) {
+            let s0 = self.t();
+            self.line(format!("{s0} = load i64, ptr %start"));
+            let rem = self.t();
+            self.line(format!("{rem} = sub i64 %len, {s0}"));
+            // A match needs a character, so the end of the subject is not one.
+            let empty = self.t();
+            self.line(format!("{empty} = icmp sle i64 {rem}, 0"));
+            let pick = self.l("pick");
+            self.line(format!("br i1 {empty}, label %nomatch, label %{pick}"));
+
+            let walk = self.l("walk");
+            let call = self.l("scan");
+            let go = self.l("seek");
+            self.at(&pick);
+            let far = self.t();
+            self.line(format!("{far} = icmp sgt i64 {rem}, {SKIP_MIN}"));
+            self.line(format!("br i1 {far}, label %{call}, label %{walk}"));
+
+            self.at(&walk);
+            let w = self.t();
+            self.line(format!("{w} = load i64, ptr %start"));
+            let pp = self.t();
+            self.line(format!("{pp} = getelementptr inbounds i8, ptr %d, i64 {w}"));
+            let b = self.t();
+            self.line(format!("{b} = load i8, ptr {pp}"));
+            let here = self.t();
+            self.line(format!("{here} = icmp eq i8 {b}, {c}"));
+            let bump = self.l("bump");
+            self.line(format!("br i1 {here}, label %{go}, label %{bump}"));
+            self.at(&bump);
+            // One byte, not one character: the byte looked for is ASCII, so no
+            // continuation byte can equal it and landing inside a character
+            // only costs the compare that rejects it.
+            let n = self.t();
+            self.line(format!("{n} = add i64 {w}, 1"));
+            self.line(format!("store i64 {n}, ptr %start"));
+            let done = self.t();
+            self.line(format!("{done} = icmp sge i64 {n}, %len"));
+            self.line(format!("br i1 {done}, label %nomatch, label %{walk}"));
+
+            self.at(&call);
+            let hit = self.t();
+            self.line(format!(
+                "{hit} = call i64 @ts_re_skip(ptr %d, i64 %len, i64 {s0}, i32 {c})"
+            ));
+            let miss = self.t();
+            self.line(format!("{miss} = icmp slt i64 {hit}, 0"));
+            let place = self.l("place");
+            self.line(format!("br i1 {miss}, label %nomatch, label %{place}"));
+            self.at(&place);
+            self.line(format!("store i64 {hit}, ptr %start"));
+            self.line(format!("br label %{go}"));
+            self.at(&go);
+        }
         let s = self.t();
         self.line(format!("{s} = load i64, ptr %start"));
         self.line(format!("store i64 {s}, ptr %p"));

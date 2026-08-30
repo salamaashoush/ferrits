@@ -18,6 +18,7 @@ impl<'a> Builder<'a> {
             labels: HashMap::default(),
             pending_label: None,
             span: Span::default(),
+            no_narrow: false,
             dead: false,
             reachable: HashSet::default(),
             this_local: None,
@@ -269,6 +270,18 @@ impl<'a> Builder<'a> {
     }
 
     /// Assign an rvalue into a fresh temporary and return it as an operand.
+    /// Reading one member out of a tagged value.
+    ///
+    /// The slot says how it is held: a pointer member is the word with its tag
+    /// masked off, and only a `number` is behind one.
+    pub(in crate::build) fn sum_get(&self, of: &Ty, member: &Ty, value: Operand) -> RValue {
+        let slot = self
+            .a
+            .slot_of(of, member)
+            .map_or(crate::ty::SumSlot::Ptr, |(s, _)| s);
+        RValue::SumGet { value, ty: member.clone(), slot }
+    }
+
     pub(in crate::build) fn into_temp(&mut self, rv: RValue, ty: Ty, repr: Repr) -> Operand {
         let t = self.temp(ty, repr);
         self.emit(StmtKind::Assign(Place::Local(t), rv));

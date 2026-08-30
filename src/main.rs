@@ -246,7 +246,7 @@ fn main() {
 
     let module_name = input.file_name().unwrap().to_string_lossy().to_string();
     let t1 = std::time::Instant::now();
-    let ir = match build_via_mir(&graph, &analysis, &module_name, fast_math) {
+    let ir = match build_via_mir(&graph, &analysis, &module_name, fast_math, rc_check) {
         Ok(ir) => ir,
         Err(e) => {
             report(&e);
@@ -754,11 +754,11 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 23] = [
+const RUNTIME_UNITS: [&str; 24] = [
     "core.c", "text.c", "encoding.c", "collections.c", "bytes.c", "except.c",
     "poll.c", "pool.c", "sys.c", "fs.c", "net.c", "stream.c", "http.c",
     "url.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
-    "regex.c",
+    "regex.c", "regexp.c",
 ];
 
 /// The vendored ones, which are somebody else's code and are compiled without
@@ -882,6 +882,7 @@ fn build_via_mir(
     analysis: &infer::Analysis,
     module_name: &str,
     fast_math: bool,
+    rc_check: bool,
 ) -> Result<String, infer::Error> {
     let tp = std::time::Instant::now();
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
@@ -956,6 +957,7 @@ fn build_via_mir(
     e.fn_thunks = std::mem::take(&mut b.fn_thunks);
     e.used_str_index = b.str_index_used;
     e.fast_math = fast_math;
+    e.rc_check = rc_check;
     e.globals_of(&b.global_defs());
     let ir = e.module(&bodies, module_name);
     if phase {

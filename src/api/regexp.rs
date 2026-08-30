@@ -27,6 +27,16 @@
 //! was matching anything. And the last column is where a compiled pattern
 //! wins, because a longer pattern is more of the work and less of the call.
 //!
+//! That table is short subjects, which is what a command line is made of. A
+//! long one was the case it did not cover and the case this was losing: every
+//! position was attempted, so a nine-kilobyte subject matched at its end cost
+//! 290 ms against node's 6. A pattern whose alternatives all begin on the same
+//! literal byte now finds the next candidate instead of testing for it, by
+//! `memchr` where there is enough subject left to pay for the call and by an
+//! inline walk where there is not. The same search is 1 ms, and the short
+//! subjects above did not pay for it: the walk is one load and one compare per
+//! position, which is less than the attempt it replaces.
+//!
 //! It also settles the semantics. No C engine implements ECMAScript's, so
 //! vendoring one is a divergence the conformance suite would find; a pattern
 //! compiled here is written against the specification because there is nothing
@@ -42,8 +52,27 @@ members! {
         fn escape(Str) -> Str = Lower::Todo;
     }
 
+    // The surface of a pattern built at run time. A pattern written down where
+    // it is used never reaches here: `src/infer/regex.rs` answers those against
+    // the matcher the emitter wrote for it, which is the whole point of writing
+    // one. What is left is the object, and it borrows its subject like any
+    // other receiver.
     "RegExp.prototype" {
-        fn test(Str) -> Bool = Lower::Todo;
+        fn test(Str) -> Bool = Lower::Rt("ts_regexp_test", &[Arg::Recv, Arg::At(0)]);
         fn exec(Str) -> [Str] = Lower::Todo;
+        // node spells this `s.search(re)`, over on the string. That half needs
+        // the whole-subject helpers to carry which pattern they are running,
+        // and today they carry a matcher the emitter wrote and nothing else, so
+        // it is declared and not built rather than spelled backwards here.
+        fn matchAll(Str) -> [Str] = Lower::Todo;
+        prop source() -> Str = Lower::Rt("ts_regexp_source", &[Arg::Recv]);
+        prop flags() -> Str = Lower::Rt("ts_regexp_flags", &[Arg::Recv]);
+        prop global() -> Bool = Lower::Rt("ts_regexp_global", &[Arg::Recv]);
+        // Where a `g` pattern carries on from. `test` moves it, which is what
+        // lets a program walk every match in one pass over the subject instead
+        // of cutting the subject up first.
+        prop lastIndex() -> Num = Lower::Rt("ts_regexp_last_index", &[Arg::Recv]);
+        set lastIndex(Num) -> Void =
+            Lower::Rt("ts_regexp_set_last_index", &[Arg::Recv, Arg::At(0)]);
     }
 }

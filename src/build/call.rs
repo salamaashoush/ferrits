@@ -399,10 +399,12 @@ impl<'a> Builder<'a> {
                                 // narrowing could not tell apart.
                                 let members =
                                     self.a.tagged_members(at.inner()).unwrap_or_default();
+                                let of = at.inner().clone();
                                 let want = members
                                     .iter()
                                     .find(|t| matches!(t, Ty::Array(_)))
-                                    .and_then(|t| self.a.sum_tag(t));
+                                    .and_then(|t| self.a.slot_of(&of, t))
+                                    .map(|(_, t)| t);
                                 let rv = match want {
                                     Some(w) => RValue::Binary(
                                         BinOp::Eq,
@@ -583,8 +585,8 @@ impl<'a> Builder<'a> {
                 return err(self.file, c.span, format!("the runtime has no `{helper}`"));
             };
             let given = c.arguments.len();
-            let supplied =
-                self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
+            let argr = crate::api::rt_arg_reprs(spec, rt, sig.params.len());
+            let supplied = self.args_as(c, &sig.params, &argr)?;
             let args =
                 self.table_args(spec, &supplied, given, None, None, c.span, ("", name))?;
             let ret = sig.ret.clone();
@@ -835,10 +837,17 @@ impl<'a> Builder<'a> {
         }
         let sig = m.sig(&Ty::Void);
         let ret = sig.ret.clone();
-        // A runtime helper hands every number back as a double.
-        let ret_repr = Repr::F64;
+        // What the helper takes and answers, from the table that declares it,
+        // rather than a double either way. Where it is already an integer that
+        // saves a conversion each way around a value that never needed one, and
+        // the pair does not fold: `i64 -> double -> i64` is lossy above 2^53, so
+        // the optimiser has to keep both.
+        let reprs = crate::api::member_reprs(m, sig.params.len());
+        let ret_repr = reprs.as_ref().map_or(Repr::F64, |(_, r)| *r);
         let given = c.arguments.len();
-        let supplied = self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
+        let argr = reprs
+            .map_or_else(|| vec![Repr::F64; sig.params.len()], |(a, _)| a);
+        let supplied = self.args_as(c, &sig.params, &argr)?;
 
         match m.lower {
             crate::api::Lower::Rt(name, spec) => {
@@ -976,7 +985,9 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         let sig = m.sig(recv_ty);
         let given = c.arguments.len();
-        let supplied = self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
+        let argr = crate::api::member_reprs(m, sig.params.len())
+            .map_or_else(|| vec![Repr::F64; sig.params.len()], |(a, _)| a);
+        let supplied = self.args_as(c, &sig.params, &argr)?;
         let what = (m.surface, m.name);
         match m.lower {
             crate::api::Lower::Rt(name, spec) => {

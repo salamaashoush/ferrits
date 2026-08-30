@@ -12,6 +12,20 @@
 #include <stdint.h>
 #include <string.h>
 
+// The next position a match could begin at, or -1.
+//
+// A pattern whose alternatives all start on the same literal byte has nothing
+// to try at a position not holding it, and a long subject is mostly such
+// positions: the emitted matcher was attempting every one of them, which on a
+// nine-kilobyte subject was thirty times node rather than ahead of it. `memchr`
+// is the libc routine every fast engine leans on for exactly this and is
+// vectorised on every target this builds for.
+int64_t ts_re_skip(const char *at, int64_t len, int64_t pos, int32_t byte) {
+  if (pos >= len) return -1;
+  const char *hit = memchr(at + pos, byte, (size_t)(len - pos));
+  return hit ? (int64_t)(hit - at) : -1;
+}
+
 // One code point and its width, packed so a matcher gets both from one call:
 // the point in the high bits and the width in the low three.
 //

@@ -413,7 +413,7 @@ impl<'a> Builder<'a> {
         let mut arms: Vec<(Const, BlockId)> = Vec::new();
         let mut plan: Vec<(BlockId, Ty)> = Vec::new();
         for m in &members {
-            let Some(t) = self.a.sum_tag(m) else { continue };
+            let Some((_, t)) = self.a.slot_of(&of, m) else { continue };
             let b = self.fresh();
             arms.push((Const::Int(i64::from(t)), b));
             plan.push((b, m.clone()));
@@ -437,7 +437,7 @@ impl<'a> Builder<'a> {
                     // stored in, and a `number` goes in as a double.
                     let mr = Repr::F64;
                     let inner = self.into_temp(
-                        RValue::SumGet { value: o.clone(), ty: m.clone() },
+                        self.sum_get(&of, &m, o.clone()),
                         m.clone(),
                         mr,
                     );

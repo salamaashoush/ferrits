@@ -211,6 +211,27 @@ impl<'a> Builder<'a> {
             );
             return Ok((rv, Ty::TextDecoderStream, Repr::F64));
         }
+        // A pattern that arrives as a string. The flags are a string too, and
+        // an absent one is the empty string rather than nothing: the helper
+        // reads both, and handing it a null pointer for the second would be a
+        // read through nothing on the first flag it looked at.
+        if cname == "RegExp" {
+            let mut args = Vec::new();
+            for i in 0..2 {
+                args.push(match n.arguments.get(i).and_then(|a| a.as_expression()) {
+                    Some(e) => {
+                        let (rv, aty, arepr) = self.expr(e)?;
+                        self.materialise(rv, aty, arepr)
+                    }
+                    None => {
+                        let empty = self.intern("");
+                        Operand::Const(Const::Str(empty))
+                    }
+                });
+            }
+            let rv = self.rt_call("ts_regexp_new", args, Ty::RegExp, Repr::F64);
+            return Ok((rv, Ty::RegExp, Repr::F64));
+        }
         if cname == "URL" || cname == "URLSearchParams" {
             let ty = if cname == "URL" { Ty::Url } else { Ty::SearchParams };
             let most = if cname == "URL" { 2 } else { 1 };

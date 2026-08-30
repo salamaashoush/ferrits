@@ -65,6 +65,7 @@ enum {
   TS_OBJ_DATE = 0x4A,
   TS_OBJ_STDIO = 0x4C,
   TS_OBJ_CONSOLE = 0x51,
+  TS_OBJ_REGEXP = 0x5B,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

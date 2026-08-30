@@ -110,12 +110,28 @@ impl<'a> Builder<'a> {
         if matches!(ty, Ty::Sum(_) | Ty::Unknown) {
             let of = ty.clone();
             let members = self.a.tagged_members(&of).unwrap_or_default();
+            // Nothing at all is the null pointer, and `null` is the singleton
+            // whose low bits are the same tag zero. The two have to be told
+            // apart before the switch, which cannot.
+            let done = self.fresh();
+            let absent = self.into_temp(
+                RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let gone = self.fresh();
+            let here = self.fresh();
+            self.terminate(Term::If { cond: absent, then: gone, else_: here });
+            self.start(gone);
+            self.log_word("undefined")?;
+            self.terminate(Term::Goto(done));
+            self.start(here);
             let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
             let join = self.fresh();
             let mut arms: Vec<(Const, BlockId)> = Vec::new();
             let mut plan: Vec<(BlockId, Ty)> = Vec::new();
             for m in &members {
-                let Some(t) = self.a.sum_tag(m) else { continue };
+                let Some((_, t)) = self.a.slot_of(&of, m) else { continue };
                 let b = self.fresh();
                 arms.push((Const::Int(i64::from(t)), b));
                 plan.push((b, m.clone()));
@@ -126,7 +142,7 @@ impl<'a> Builder<'a> {
                 self.start(b);
                 let mr = self.a.elem_repr(&m);
                 let inner = self.into_temp(
-                    RValue::SumGet { value: o.clone(), ty: m.clone() },
+                    self.sum_get(&of, &m, o.clone()),
                     m.clone(),
                     mr,
                 );
@@ -137,6 +153,8 @@ impl<'a> Builder<'a> {
             self.log_word("undefined")?;
             self.terminate(Term::Goto(join));
             self.start(join);
+            self.terminate(Term::Goto(done));
+            self.start(done);
             return Ok(());
         }
         // A composite goes through the formatter, which measures the widths
@@ -444,12 +462,25 @@ impl<'a> Builder<'a> {
             Ty::Sum(_) | Ty::Unknown => {
                 let of = ty.clone();
                 let members = self.a.tagged_members(&of).unwrap_or_default();
+                let done = self.fresh();
+                let absent = self.into_temp(
+                    RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Undef)),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let gone = self.fresh();
+                let here = self.fresh();
+                self.terminate(Term::If { cond: absent, then: gone, else_: here });
+                self.start(gone);
+                word(self, "undefined");
+                self.terminate(Term::Goto(done));
+                self.start(here);
                 let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
                 let join = self.fresh();
                 let mut arms: Vec<(Const, BlockId)> = Vec::new();
                 let mut plan: Vec<(BlockId, Ty)> = Vec::new();
                 for m in &members {
-                    let Some(t) = self.a.sum_tag(m) else { continue };
+                    let Some((_, t)) = self.a.slot_of(&of, m) else { continue };
                     let b = self.fresh();
                     arms.push((Const::Int(i64::from(t)), b));
                     plan.push((b, m.clone()));
@@ -460,7 +491,7 @@ impl<'a> Builder<'a> {
                     self.start(b);
                     let mr = self.a.elem_repr(&m);
                     let inner = self.into_temp(
-                        RValue::SumGet { value: o.clone(), ty: m.clone() },
+                        self.sum_get(&of, &m, o.clone()),
                         m.clone(),
                         mr,
                     );
@@ -471,6 +502,8 @@ impl<'a> Builder<'a> {
                 word(self, "undefined");
                 self.terminate(Term::Goto(join));
                 self.start(join);
+                self.terminate(Term::Goto(done));
+                self.start(done);
             }
             // A record prints as the object it is: no `Record(n)` prefix and
             // no arrows, because in JavaScript it *is* an object and node has

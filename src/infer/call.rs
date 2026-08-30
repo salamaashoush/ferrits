@@ -752,6 +752,36 @@ impl<'a> Infer<'a> {
         // Both take strings and nothing else: the record and array-of-pairs
         // forms of a `URLSearchParams` init are arguments the table cannot
         // spell, and each says so by name.
+        // A pattern built at run time, which is the one `new` that answers a
+        // type the compiler otherwise only makes from a literal. A pattern
+        // written down is still compiled where it is written; this is the case
+        // that could not be, and the reason `grep` can be written here at all.
+        if cname == "RegExp" {
+            for i in 0..2 {
+                if let Some(e) = n.arguments.get(i).and_then(|a| a.as_expression()) {
+                    let got = self.tc_expr(e, Some(&Ty::Str));
+                    if got.inner() != &Ty::Str {
+                        self.err(
+                            e.span(),
+                            format!("`new RegExp` takes strings here; this is a {got}"),
+                        );
+                    }
+                }
+            }
+            if n.arguments.is_empty() {
+                self.err(n.span, "`new RegExp` needs a pattern");
+            }
+            if n.arguments.len() > 2 {
+                self.err(
+                    n.span,
+                    format!(
+                        "`new RegExp` takes a pattern and its flags, and was given {}",
+                        n.arguments.len()
+                    ),
+                );
+            }
+            return Ty::RegExp;
+        }
         if cname == "URL" || cname == "URLSearchParams" {
             let most = if cname == "URL" { 2 } else { 1 };
             for i in 0..most {

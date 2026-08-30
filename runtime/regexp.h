@@ -1,0 +1,51 @@
+// A pattern that was not known where it was written.
+//
+// `src/regex/` compiles a literal pattern to its own function, which is what
+// every pattern in a program that spells them out gets. A pattern built at run
+// time cannot have one, so it is parsed and matched here instead.
+//
+// The subset and the semantics are the compiled path's, deliberately and
+// exactly: `new RegExp("a+")` and `/a+/` are the same question and have to give
+// the same answer, and two engines under one program is a divergence waiting to
+// be found. What that costs is this file mirroring `src/regex/mod.rs`, which
+// `runtime/tests/regexp_test.c` is what holds together.
+//
+// What it does not do is what the compiled path also refuses: a backreference
+// and a lookaround need a backtracking stack. There the refusal is a compile
+// error naming it; here the pattern is not known until it arrives, so it is a
+// `SyntaxError` naming the same thing.
+
+#ifndef TS_REGEXP_H
+#define TS_REGEXP_H
+
+#include <stdint.h>
+
+#include "text.h"
+
+// The decoder the compiled matcher uses, shared so both paths read a character
+// the same way: the code point in the high bits and its width in the low three.
+int64_t ts_re_cp(const char *at, int64_t len, int64_t pos);
+
+// Why the last `ts_regexp_new` answered NULL.
+const char *tsi_regexp_error(void);
+
+typedef struct TsRegExp TsRegExp;
+
+// NULL and a message left in `err` when the pattern is not one this can match.
+// The caller turns that into the thrown `SyntaxError`.
+TsRegExp *ts_regexp_new(TsString *source, TsString *flags);
+
+void ts_regexp_dup(TsRegExp *r);
+void ts_regexp_drop(TsRegExp *r);
+
+int32_t ts_regexp_test(TsRegExp *r, TsString *subject);
+// The byte offset of the first match at or after `from`, or -1.
+int64_t ts_regexp_search(TsRegExp *r, TsString *subject);
+
+TsString *ts_regexp_source(TsRegExp *r);
+TsString *ts_regexp_flags(TsRegExp *r);
+int32_t ts_regexp_global(TsRegExp *r);
+int64_t ts_regexp_last_index(TsRegExp *r);
+void ts_regexp_set_last_index(TsRegExp *r, double v);
+
+#endif

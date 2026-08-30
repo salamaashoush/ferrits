@@ -168,6 +168,13 @@ pub struct Builder<'a> {
     pending_label: Option<String>,
     /// Source position for statements emitted right now.
     span: Span,
+    /// Read a variable at the type it was declared with rather than the one
+    /// flow analysis narrowed it to.
+    ///
+    /// Set only around a tag test, where the narrowing would re-tag the value
+    /// into another sum's numbering and the tag would then be read straight
+    /// back out of it. See `typeof_tag_test`.
+    no_narrow: bool,
     /// No edge reaches the current point, so nothing more is written down.
     dead: bool,
     /// Blocks some terminator names. Anything else is unreachable, and a join

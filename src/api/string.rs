@@ -34,7 +34,7 @@ members! {
         // the last two: `endsWith(p)` asks about the end of the string and
         // `endsWith(p, 0)` about the empty prefix, so `Have` carries which.
         opt1 indexOf(Str, Num) -> Num =
-            Lower::Rt("ts_str_index_of", &[Recv, At(0), AtOr(1, F(0.0))]);
+            Lower::Rt("ts_str_index_of", &[Recv, At(0), AtOr(1, I(0))]);
         // The default is the end, and `NaN` is how the helper is told so: zero
         // would mean "no match may start past the first character".
         opt1 lastIndexOf(Str, Num) -> Num =
