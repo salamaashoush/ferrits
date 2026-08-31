@@ -413,10 +413,17 @@ impl<'a> Infer<'a> {
                 self.unnarrow(saved);
                 match l.operator {
                     LogicalOperator::And => {
-                        // `a && b` is `b` when `a` is truthy, else `a`.
+                        // `a && b` is `b` when `a` is truthy, else `a`, so
+                        // what `a` contributes is only the half of it that is
+                        // falsy. For a `boolean` that half is `false` and
+                        // nothing else, which is why there is a type for it:
+                        // the whole of `boolean` coming along is what made
+                        // `(!short && long) || plain` read
+                        // `boolean | string | undefined`.
+                        let lt = self.falsy_part(&lt).unwrap_or(Ty::Never);
                         if matches!(lt, Ty::Null | Ty::Undef) {
                             lt
-                        } else if self.compatible(&lt, &rt) {
+                        } else if lt == Ty::Never || self.compatible(&lt, &rt) {
                             rt
                         } else if self.compatible(&rt, &lt) {
                             lt
@@ -425,8 +432,16 @@ impl<'a> Infer<'a> {
                         }
                     }
                     _ => {
+                        // The mirror of the above: `a || b` is `a` only where
+                        // `a` was truthy. `??` is not the same question, and
+                        // keeps the nullish removal it already had.
+                        let narrowed = if l.operator == LogicalOperator::Or {
+                            self.truthy_part(&narrowed).unwrap_or(Ty::Never)
+                        } else {
+                            narrowed
+                        };
                         // `null || x` and `undefined ?? x` are always `x`.
-                        if matches!(narrowed, Ty::Null | Ty::Undef) {
+                        if matches!(narrowed, Ty::Null | Ty::Undef | Ty::Never) {
                             rt
                         } else if l.operator == LogicalOperator::Coalesce && !lt.is_opt() {
                             // A left that cannot be nullish is the answer, and
@@ -1621,6 +1636,69 @@ impl<'a> Infer<'a> {
 
     /// The type a path was declared with, before any test or store narrowed
     /// it. `None` where the expression is not a path.
+    /// The half of a type a value has when it decided a `&&`, and the half it
+    /// has when it decided a `||`.
+    ///
+    /// `a && b` answers `a` only where `a` was falsy, and `a || b` only where
+    /// it was truthy, so that is all each contributes to the result. `None`
+    /// means the half is empty: a `boolean` is `false` on one side and `true`
+    /// on the other, an object is truthy and has no falsy half at all, and
+    /// `undefined` is the reverse.
+    ///
+    /// A `string` and a `number` keep the whole of themselves either way,
+    /// there being no type here for `""` or for `0`. That is narrower than
+    /// TypeScript, which has both, and it costs nothing that shows: what the
+    /// result is used for is the value, and the value is the same one.
+    fn falsy_part(&mut self, t: &Ty) -> Option<Ty> {
+        match t {
+            Ty::Bool => Some(Ty::BoolLit(false)),
+            Ty::BoolLit(false) => Some(t.clone()),
+            Ty::BoolLit(true) => None,
+            Ty::Null | Ty::Undef | Ty::Never => Some(t.clone()),
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num => Some(t.clone()),
+            // What may be absent is falsy exactly where it is, plus whatever
+            // the payload's own falsy half is.
+            Ty::Opt(inner, n) => Some(match self.falsy_part(inner) {
+                Some(i) => i.opt_with(*n),
+                None if n.null && !n.undef => Ty::Null,
+                None if n.undef && !n.null => Ty::Undef,
+                None => Ty::Undef.opt_with(*n),
+            }),
+            Ty::Sum(_) => self.tagged_half(t, false),
+            _ => None,
+        }
+    }
+
+    fn truthy_part(&mut self, t: &Ty) -> Option<Ty> {
+        match t {
+            Ty::Bool => Some(Ty::BoolLit(true)),
+            Ty::BoolLit(true) => Some(t.clone()),
+            Ty::BoolLit(false) => None,
+            Ty::Null | Ty::Undef | Ty::Never | Ty::Void => None,
+            Ty::Opt(inner, _) => self.truthy_part(inner),
+            Ty::Sum(_) => self.tagged_half(t, true),
+            _ => Some(t.clone()),
+        }
+    }
+
+    /// The same halves of a union, member by member. An `unknown` keeps the
+    /// whole of itself: its members are a closed list the program did not
+    /// write, and narrowing one by a truth test would answer a type no
+    /// annotation could name.
+    fn tagged_half(&mut self, t: &Ty, truthy: bool) -> Option<Ty> {
+        let members = self.a.tagged_members(t)?;
+        let kept: Vec<Ty> = members
+            .iter()
+            .filter_map(|m| if truthy { self.truthy_part(m) } else { self.falsy_part(m) })
+            .collect();
+        match kept.len() {
+            0 => None,
+            1 => kept.into_iter().next(),
+            _ if kept == members => Some(t.clone()),
+            _ => Some(Ty::Sum(self.intern_sum(kept))),
+        }
+    }
+
     /// What a path holds where the test is written, which is what the checker
     /// worked out for that very expression.
     ///

@@ -565,7 +565,7 @@ impl<'a> Builder<'a> {
             };
             let kind: i64 = match &kty {
                 Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => 1,
-                Ty::Num | Ty::Bool => 0,
+                Ty::Num | Ty::Bool | Ty::BoolLit(_) => 0,
                 _ => 2,
             };
             // An object key is counted like any other thing the map holds, so

@@ -77,6 +77,16 @@ pub enum Ty {
     /// it costs nothing at run time; what it buys is that the set of values is
     /// known, which is what makes a discriminated union decidable.
     StrLit(String),
+    /// `true` or `false` as a type of its own.
+    ///
+    /// Held exactly as a `boolean` is, so it costs nothing at run time; what
+    /// it buys is the half of a `boolean` that `&&` and `||` contribute.
+    /// `a && b` answers `a` only where `a` was falsy, which for a `boolean` is
+    /// `false` and nothing else, and without a type for that the whole of
+    /// `boolean` came along: `(!short && long) || plain` read
+    /// `boolean | string | undefined` where TypeScript reads
+    /// `string | undefined`.
+    BoolLit(bool),
     /// A union of string literal types: `"fulfilled" | "rejected"`. Also just a
     /// string at run time. Kept as its own type rather than widened to `string`
     /// because widening would accept `"anything"`, which `tsc` rejects, and a
@@ -639,7 +649,7 @@ impl Ty {
     pub fn ll(&self) -> &'static str {
         match self {
             Ty::Num => "double",
-            Ty::Bool => "i1",
+            Ty::Bool | Ty::BoolLit(_) => "i1",
             Ty::Void => "void",
             Ty::Never => "void",
             // An optional number is a double with two of its NaNs spoken for,
@@ -661,7 +671,7 @@ impl Ty {
 
     pub fn layout(&self, r: Repr) -> (u64, u64) {
         match self {
-            Ty::Bool => (1, 1),
+            Ty::Bool | Ty::BoolLit(_) => (1, 1),
             Ty::Void | Ty::Never => (0, 1),
             Ty::Num => match r {
                 Repr::Int | Repr::F64 => (8, 8),
@@ -682,6 +692,12 @@ impl Ty {
         matches!(self, Ty::Num)
     }
 
+    /// A `boolean` or one of the two values of one, which are held the same
+    /// way and differ only in what the checker knows about them.
+    pub fn is_bool(&self) -> bool {
+        matches!(self, Ty::Bool | Ty::BoolLit(_))
+    }
+
     /// The type with any string literal type widened to `string`.
     ///
     /// A literal type has every member `string` has, so looking one up goes
@@ -689,6 +705,7 @@ impl Ty {
     pub fn widen_lits(&self) -> Ty {
         match self {
             Ty::StrLit(_) | Ty::StrSet(_) => Ty::Str,
+            Ty::BoolLit(_) => Ty::Bool,
             Ty::Opt(t, n) => Ty::Opt(Box::new(t.widen_lits()), *n),
             other => other.clone(),
         }
@@ -745,6 +762,10 @@ impl Ty {
             // Nothing goes the other way: widening `string` back to a literal
             // would accept every string where one value was meant.
             (Ty::StrLit(_) | Ty::StrSet(_), Ty::Str) => true,
+            // A literal boolean is a `boolean`. Nothing goes the other way:
+            // widening `boolean` back would accept `true` where `false` was
+            // meant.
+            (Ty::BoolLit(_), Ty::Bool) => true,
             (Ty::StrLit(a), Ty::StrSet(w)) => w.contains(a),
             (Ty::StrSet(a), Ty::StrSet(w)) => a.iter().all(|m| w.contains(m)),
             (Ty::Opt(s, sn), Ty::Opt(w, wn)) => wn.covers(*sn) && s.assignable_to(w),
@@ -845,6 +866,7 @@ impl std::fmt::Display for Ty {
             Ty::Readline => f.write_str("Interface"),
             Ty::MatchResult => f.write_str("RegExpMatchArray"),
             Ty::StrLit(v) => write!(f, "\"{v}\""),
+            Ty::BoolLit(v) => write!(f, "{v}"),
             Ty::StrSet(vs) => {
                 for (i, v) in vs.iter().enumerate() {
                     if i > 0 {
@@ -975,6 +997,7 @@ pub fn type_of_name(t: &Ty) -> &'static str {
         Ty::Num => "number",
         Ty::BigInt => "bigint",
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => "string",
+        Ty::BoolLit(_) => "boolean",
         Ty::Bool => "boolean",
         Ty::Undef | Ty::Void | Ty::Never => "undefined",
         Ty::Fn(_) => "function",
@@ -1012,6 +1035,7 @@ pub fn unknown_members() -> Vec<Ty> {
 pub fn unknown_member_for(t: &Ty) -> Option<Ty> {
     match t {
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Some(Ty::Str),
+        Ty::BoolLit(_) => Some(Ty::Bool),
         Ty::Num => Some(Ty::Num),
         Ty::Bool => Some(Ty::Bool),
         Ty::Null => Some(Ty::Null),
@@ -1100,7 +1124,10 @@ pub fn sum_slots(members: &[Ty]) -> Option<Vec<(Ty, SumSlot, u8)>> {
     }
     let slot_of = |m: &Ty| match m {
         Ty::Null => Some(SumSlot::Null),
-        Ty::Bool => Some(SumSlot::Bool),
+        // A literal boolean is one of the two singletons a `boolean` is, so it
+        // shares the slot. A sum naming both of them would want two tags for
+        // one; `intern_sum` collapses that pair into `boolean` first.
+        Ty::Bool | Ty::BoolLit(_) => Some(SumSlot::Bool),
         Ty::Num => Some(SumSlot::Box),
         other if other.is_ptr() => Some(SumSlot::Ptr),
         _ => None,

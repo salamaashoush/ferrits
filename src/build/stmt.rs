@@ -390,9 +390,17 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Every loop and branch tests its condition for truth rather than
+    /// branching on the word.
+    ///
+    /// A condition is any value JavaScript can ask about, so `if (s)` on a
+    /// `string | undefined` reaches here with a pointer. Handing that to the
+    /// terminator emitted `br i1` on a pointer, which the module refused to
+    /// assemble; `truthy` is the same test the ternary and `&&` already used.
     fn if_stmt(&mut self, s: &'a IfStatement<'a>) -> R<()> {
         let (rv, ty, repr) = self.expr(&s.test)?;
-        let cond = self.materialise(rv, ty, repr);
+        let v = self.materialise(rv, ty.clone(), repr);
+        let cond = self.truthy(v, &ty);
         let then_b = self.fresh();
         let else_b = self.fresh();
         let join = self.fresh();
@@ -420,7 +428,8 @@ impl<'a> Builder<'a> {
 
         self.start(head);
         let (rv, ty, repr) = self.expr(&s.test)?;
-        let cond = self.materialise(rv, ty, repr);
+        let v = self.materialise(rv, ty.clone(), repr);
+        let cond = self.truthy(v, &ty);
         self.terminate(Term::If { cond, then: body_b, else_: exit });
 
         self.push_loop(head, exit);
@@ -447,7 +456,8 @@ impl<'a> Builder<'a> {
 
         self.start(test_b);
         let (rv, ty, repr) = self.expr(&s.test)?;
-        let cond = self.materialise(rv, ty, repr);
+        let v = self.materialise(rv, ty.clone(), repr);
+        let cond = self.truthy(v, &ty);
         self.terminate(Term::If { cond, then: body_b, else_: exit });
 
         self.start(exit);
@@ -564,7 +574,8 @@ impl<'a> Builder<'a> {
         match &s.test {
             Some(t) => {
                 let (rv, ty, repr) = self.expr(t)?;
-                let cond = self.materialise(rv, ty, repr);
+                let v = self.materialise(rv, ty.clone(), repr);
+                let cond = self.truthy(v, &ty);
                 self.terminate(Term::If { cond, then: body_b, else_: exit });
             }
             None => self.terminate(Term::Goto(body_b)),

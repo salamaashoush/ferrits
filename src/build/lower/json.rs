@@ -104,7 +104,9 @@ impl<'a> Builder<'a> {
                 let d = self.coerce(v, Ty::Num, repr, Repr::F64);
                 self.rt_call("ts_json_num", vec![w.clone(), d], Ty::Void, Repr::Int)
             }
-            Ty::Bool => self.rt_call("ts_json_bool", vec![w.clone(), v], Ty::Void, Repr::Int),
+            Ty::Bool | Ty::BoolLit(_) => {
+                self.rt_call("ts_json_bool", vec![w.clone(), v], Ty::Void, Repr::Int)
+            }
             Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
                 self.rt_call("ts_json_str", vec![w.clone(), v], Ty::Void, Repr::Int)
             }
@@ -442,7 +444,9 @@ impl<'a> Builder<'a> {
         let flat = lead.is_some();
         let together = match &f.ty {
             Ty::Num => Some(if flat { "ts_json_lit_num" } else { "ts_json_field_num" }),
-            Ty::Bool => Some(if flat { "ts_json_lit_bool" } else { "ts_json_field_bool" }),
+            Ty::Bool | Ty::BoolLit(_) => {
+                Some(if flat { "ts_json_lit_bool" } else { "ts_json_field_bool" })
+            }
             Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
                 Some(if flat { "ts_json_lit_str" } else { "ts_json_field_str" })
             }

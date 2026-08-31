@@ -357,7 +357,7 @@ impl<'a> Builder<'a> {
             // A literal string type and a union of them are held exactly as a
             // `string` is, so they are already in string form.
             (Ty::Str | Ty::StrLit(_) | Ty::StrSet(_), _) => return Ok(o),
-            (Ty::Bool, _) => "ts_bool_to_str",
+            (Ty::Bool | Ty::BoolLit(_), _) => "ts_bool_to_str",
             (Ty::Num, Repr::Int) => "ts_int_to_str",
             (Ty::Num, Repr::F64) => "ts_num_to_str",
             // The digits and no `n`, which is where a string conversion and

@@ -1194,6 +1194,18 @@ impl<'a> Infer<'a> {
     /// is built with, the arm a narrowing selects and the switch the drop
     /// emits all index this list.
     pub(super) fn intern_sum(&mut self, mut members: Vec<Ty>) -> u32 {
+        // `true | false` is `boolean`, and so is `boolean | true`. Both
+        // spellings would otherwise want two tags for one slot: a literal
+        // boolean is held as the singleton a `boolean` is, and the encoding
+        // tells the two apart by which singleton rather than by the tag.
+        let has_bool = members.contains(&Ty::Bool)
+            || (members.contains(&Ty::BoolLit(true)) && members.contains(&Ty::BoolLit(false)));
+        if has_bool {
+            members.retain(|m| !matches!(m, Ty::BoolLit(_)));
+            if !members.contains(&Ty::Bool) {
+                members.push(Ty::Bool);
+            }
+        }
         // The order is the type's own rather than a string built out of it:
         // this runs once per union the program spells, and formatting every
         // member to compare them was an allocation per member per union.

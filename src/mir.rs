@@ -894,7 +894,13 @@ pub fn rc_managed(ty: &Ty) -> bool {
         // A pattern has no runtime object: it is the matcher emitted for it,
         // and a matcher is code rather than a value.
         Ty::Regex
-        | Ty::Num | Ty::Bool | Ty::Void | Ty::Never | Ty::Null | Ty::Undef => false,
+        | Ty::Num
+        | Ty::Bool
+        | Ty::BoolLit(_)
+        | Ty::Void
+        | Ty::Never
+        | Ty::Null
+        | Ty::Undef => false,
     }
 }
 

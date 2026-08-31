@@ -2163,7 +2163,7 @@ impl<'a> Emitter<'a> {
                 // box, so it widens on the way in and truncates on the way
                 // out. Storing the `i1` would leave seven bytes of whatever
                 // the allocator had.
-                let (v, ll) = if *ty == Ty::Bool {
+                let (v, ll) = if ty.is_bool() {
                     let w = self.t();
                     self.line(format!("{w} = zext i1 {v} to i64"));
                     (w, "i64".to_string())
@@ -2201,7 +2201,7 @@ impl<'a> Emitter<'a> {
             }
             RValue::Unbox(o, ty) => {
                 let (v, _) = self.operand(b, o);
-                if *ty == Ty::Bool {
+                if ty.is_bool() {
                     let w = self.t();
                     self.line(format!("{w} = load i64, ptr {v}"));
                     let t = self.t();

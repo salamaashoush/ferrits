@@ -259,7 +259,7 @@ impl<'a> Builder<'a> {
         // a callback whose declared return is `boolean` reaches here with a
         // type that is not one, the checker refusing the rest, and there it is
         // what JavaScript does at the branch the caller writes.
-        if *want == Ty::Bool && ty != Ty::Bool && !ty.is_num() {
+        if want.is_bool() && !ty.is_bool() && !ty.is_num() {
             let o = self.materialise(rv, ty.clone(), repr);
             let b = self.truthy(o, &ty);
             return (RValue::Use(b), Ty::Bool, Repr::Int);
@@ -398,7 +398,7 @@ impl<'a> Builder<'a> {
                 } else {
                     let held = (**inner).clone();
                     let o = self.materialise(rv, ty.clone(), repr);
-                    let hr = if held == Ty::Bool { Repr::Int } else { Repr::F64 };
+                    let hr = if held.is_bool() { Repr::Int } else { Repr::F64 };
                     let unboxed = self.into_temp(
                         RValue::Unbox(o, held.clone()),
                         held.clone(),
@@ -467,6 +467,11 @@ impl<'a> Builder<'a> {
             .iter()
             .find(|m| *m == ty)
             .or_else(|| members.iter().find(|m| ty.assignable_to(m)))
+            // A `boolean` goes into whichever literal member the sum names.
+            // The two share one slot and the value picks the singleton, so
+            // this is exact rather than a widening: `b && "s"` keeps `b` on
+            // the branch where it was false, and the member there is `false`.
+            .or_else(|| members.iter().find(|m| ty.is_bool() && m.is_bool()))
             .cloned()
             // An `unknown`'s array member stands for any array and its record
             // member for any record, so a `string[]` goes in under the tag its
@@ -1779,7 +1784,7 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn truthy(&mut self, o: Operand, ty: &Ty) -> Operand {
-        if *ty == Ty::Bool {
+        if ty.is_bool() {
             return o;
         }
         // Neither is ever truthy, and neither can be tested for it: `null` is
@@ -1873,7 +1878,7 @@ impl<'a> Builder<'a> {
             self.start(b);
             let v = if matches!(
                 m,
-                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::Bool
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::Bool | Ty::BoolLit(_)
             ) {
                 // The cell holds all sixty-four bits whatever representation a
                 // `number` has elsewhere in the program.

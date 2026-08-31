@@ -321,7 +321,7 @@ fn zero_of(t: &Ty, r: Repr) -> Operand {
     Operand::Const(match t {
         Ty::Num if r == Repr::Int => Const::Int(0),
         Ty::Num => Const::F64(0),
-        Ty::Bool => Const::Bool(false),
+        Ty::Bool | Ty::BoolLit(_) => Const::Bool(false),
         // An optional number's absence is one of its spare NaNs rather than a
         // null pointer, because the value is a double and not a reference.
         Ty::Opt(inner, n) if **inner == Ty::Num => {

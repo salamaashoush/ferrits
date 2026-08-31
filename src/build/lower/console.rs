@@ -170,7 +170,7 @@ impl<'a> Builder<'a> {
         }
         let helper: &'static str = match (ty, repr) {
             (Ty::Str, _) => "ts_log_str",
-            (Ty::Bool, _) => "ts_log_bool",
+            (Ty::Bool | Ty::BoolLit(_), _) => "ts_log_bool",
             (Ty::Num, Repr::Int) => "ts_log_int",
             (Ty::Num, Repr::F64) => "ts_log_num",
             _ => "ts_log_str",
@@ -182,7 +182,7 @@ impl<'a> Builder<'a> {
 
     /// Whether `console.log` can print this without a formatter frame.
     fn is_scalar_log(ty: &Ty) -> bool {
-        matches!(ty.inner(), Ty::Str | Ty::Bool | Ty::Num | Ty::Undef | Ty::Null)
+        matches!(ty.inner(), Ty::Str | Ty::Bool | Ty::BoolLit(_) | Ty::Num | Ty::Undef | Ty::Null)
     }
 
     /// The `util.inspect` walk, emitted from the static type.
@@ -265,7 +265,7 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call("ts_ins_str", vec![o], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(rv));
             }
-            Ty::Bool => {
+            Ty::Bool | Ty::BoolLit(_) => {
                 let rv = self.rt_call("ts_ins_bool", vec![o], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(rv));
             }
