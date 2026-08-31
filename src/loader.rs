@@ -649,14 +649,23 @@ fn as_file(p: &Path, probes: &mut usize) -> Option<PathBuf> {
             cands.push(PathBuf::from(format!("{stem}{to}")));
         }
     }
-    for ext in SOURCE_EXTS {
-        cands.push(PathBuf::from(format!("{s}.{ext}")));
-    }
     // The literal path counts only when it is something we can read as source;
     // otherwise `./data.json` would be parsed as TypeScript.
+    //
+    // It goes before the extensions are appended and after the rewrites above,
+    // which is the whole of what `./m.ts` costs to resolve. Appending first
+    // asks for `./m.ts.ts` and the seven after it before asking for the file
+    // the specifier actually named, so a specifier carrying its own extension
+    // cost nine `stat` calls where it now costs one. The rewrites stay ahead
+    // of it because `./m.js` means the `./m.ts` it was compiled from, which is
+    // what `moduleResolution: nodenext` does and what a published package is
+    // written against.
     let ext = p.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
     if SOURCE_EXTS.contains(&ext.as_str()) || s.ends_with(".d.ts") {
         cands.push(p.to_path_buf());
+    }
+    for ext in SOURCE_EXTS {
+        cands.push(PathBuf::from(format!("{s}.{ext}")));
     }
     for ext in ["d.ts", "d.mts", "d.cts"] {
         cands.push(PathBuf::from(format!("{s}.{ext}")));
