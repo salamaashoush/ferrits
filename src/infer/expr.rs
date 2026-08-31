@@ -441,15 +441,22 @@ impl<'a> Infer<'a> {
                         // the whole of `boolean` coming along is what made
                         // `(!short && long) || plain` read
                         // `boolean | string | undefined`.
-                        let lt = self.falsy_part(&lt).unwrap_or(Ty::Never);
+                        let falsy = self.falsy_part(&lt).unwrap_or(Ty::Never);
+                        // A left that is only ever falsy is the whole answer,
+                        // the right never being evaluated. One that is only
+                        // sometimes falsy contributes that half beside what
+                        // the right answers: `xs && xs.length > 0` over a
+                        // `string[] | undefined` is `boolean | undefined`, and
+                        // reading it as `undefined` alone stored the bare
+                        // comparison into a slot shaped like an absence.
                         if matches!(lt, Ty::Null | Ty::Undef) {
-                            lt
-                        } else if lt == Ty::Never || self.compatible(&lt, &rt) {
+                            falsy
+                        } else if falsy == Ty::Never || self.compatible(&falsy, &rt) {
                             rt
-                        } else if self.compatible(&rt, &lt) {
-                            lt
+                        } else if self.compatible(&rt, &falsy) {
+                            falsy
                         } else {
-                            self.either(l.span, &lt, &rt)
+                            self.either(l.span, &falsy, &rt)
                         }
                     }
                     _ => {

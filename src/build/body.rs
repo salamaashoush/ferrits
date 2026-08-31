@@ -189,6 +189,22 @@ impl<'a> Builder<'a> {
             if let Some(r) = built {
                 out.push(r?);
             }
+            // An `async` or generator instance needs its spawner too, which
+            // `spawners_of` cannot write: it walks the declarations by the
+            // name they were written under, and an instance's name is the
+            // mangled one this pass handed out.
+            if sig.is_async || sig.is_generator {
+                let save_file = self.file;
+                let save_scope = self.scope;
+                self.file = inst.file;
+                self.scope = inst.scope;
+                let spawner = self.spawner_for(&sig, None);
+                self.file = save_file;
+                self.scope = save_scope;
+                if let Some(b) = spawner? {
+                    out.push(b);
+                }
+            }
         }
         Ok(out)
     }

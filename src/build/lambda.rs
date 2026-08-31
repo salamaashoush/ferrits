@@ -541,7 +541,11 @@ impl<'a> Builder<'a> {
     ///
     /// A method's receiver is an argument like any other and takes slot zero,
     /// which is what lets `build_coroutine` read `this` back out of the frame.
-    fn spawner_for(&mut self, sig: &FnSig, self_class: Option<&str>) -> R<Option<Body>> {
+    pub(in crate::build) fn spawner_for(
+        &mut self,
+        sig: &FnSig,
+        self_class: Option<&str>,
+    ) -> R<Option<Body>> {
         {
             if !sig.is_async && !sig.is_generator {
                 return Ok(None);
