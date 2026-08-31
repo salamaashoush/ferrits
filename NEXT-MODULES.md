@@ -546,10 +546,35 @@ that because it ships JavaScriptCore and can evaluate a module it did not plan
 for. There is no engine here. Worse, "every reachable module" is unbounded: the
 root is a directory, not a graph, and the binary grows to whatever is under it.
 
-**Write or vendor an interpreter for the miss case.** **Rejected**, on the
-same ground `NEXT-WASM.md` section 7 rejects it for a wasm module whose bytes
-arrive at run time: it is a positioning decision, the README's first paragraph
-says this compiler has no JIT, and nothing has asked.
+**Vendor an interpreter for the miss case, as an opt-in island.** This was
+rejected here on `NEXT-WASM.md` section 7's ground, that it is a positioning
+decision and nothing has asked. **Half of that is no longer true and the
+section is corrected rather than left standing.**
+
+scriptc has shipped it. `--dynamic` embeds quickjs-ng, which its own
+documentation puts at about 620 KB, as a second world with its own heap and
+microtask queue; every value crossing back into static code is validated, so a
+lying type is a catchable `TypeError` rather than corruption, and the default
+stays static so that "a binary never silently grows an engine". It runs npm
+dependencies' shipped JavaScript and `any`-typed code.
+
+That is a real answer to a real shape, and it is the only answer to one case:
+**a program that must run code its author never saw.** A CLI reading
+`app.config.js` written by its user is the example, and no amount of folding
+reaches it, because the file does not exist when the compiler runs.
+
+It stays out of scope *here* because it is not a module-graph change: it is a
+second execution tier, with a boundary, a value representation and an ordering
+story of its own, and section 6's folding is what makes it needed rarely rather
+than always. But it should stop being described as a thing nobody wants.
+`NEXT-WASM.md` section 7 makes the same argument about a wasm module whose
+bytes arrive at run time, and the two would share the answer.
+
+**A `.ts` config is strictly harder than a `.js` one**, and the difference is
+worth stating before anyone scopes it. An engine runs JavaScript. Stripping
+types from a `.ts` file at run time needs a parser in the shipped binary, and
+this compiler's own parser is Rust while its runtime is C, so the parser is not
+already there the way the wasm decoder is.
 
 **Refuse everything non-literal, with a diagnostic.** What happens today. It is
 honest and it blocks a shape real programs use: a plugin picked by name, a
@@ -714,6 +739,39 @@ Two more that node has no opinion about, both `tsc`'s: a `tsconfig.json`
 `paths` alias does not resolve, and a `.d.ts` reached through
 `/// <reference path>` is not followed.
 
+### A program that reads its user's config
+
+Worth its own answer, because it is the shape most command-line programs have
+and the three questions in it have three different answers.
+
+**A JSON config at a path known only at run time already works**, and it is not
+a module-graph question at all. `JSON.parse(readFileSync(p, "utf8"))` answers
+an `unknown`, `typeof`, `Array.isArray` and a `null` comparison narrow it, and
+what comes out is a checked record. Built and run against node on a config the
+compiler never saw, both print `acme 8080 true`, and a config with the wrong
+type in it throws where the check is rather than corrupting a field. An `as`
+across that boundary stays refused, which is the same rule the rest of the
+compiler holds: an assertion is not a proof.
+
+**A JSON config named by a literal should become a constant**, which is section
+4, and is a different feature wearing a similar name. `import conf from
+"./defaults.json"` is the program's own data and is known when it is compiled;
+the user's file is not.
+
+**A `.js` or `.ts` config written by the user cannot work, and no folding
+reaches it.** The file does not exist when the compiler runs, so there is
+nothing to compile and no type to fold. This is the one case that needs an
+engine in the binary, and section 6 says what that would cost. Neither perry
+nor porffor can do it either: perry's runtime fallback resolves node builtins
+by string and rejects anything else with `ERR_MODULE_NOT_FOUND`, and porffor
+has no module system at all. scriptc can, behind `--dynamic`. bun can, because
+`bun --compile` ships JavaScriptCore.
+
+The honest advice for a program being written against this compiler today:
+**make the config data rather than code.** JSON, and a schema checked at the
+boundary. That is a better design than an executable config for reasons that
+have nothing to do with this compiler, and it is the only one that works here.
+
 **What stays refused after all of it.** A specifier computed from something
 the compiler cannot see, a module whose bytes arrive at run time, and an import
 cycle with a top-level read across it. The first two are the standing trade
@@ -785,7 +843,7 @@ Nothing was recorded in this area before, so this is the start of the record.
 | `oxc_resolver` for speed | 0.5 ms on a 257-file graph against 33 new crates. Resolution is under 5 percent of a compile after section 2. |
 | Hand-writing the `.d.ts` pairing and keeping our resolver | The three measured cases are cheap; the long tail behind them is not, and 193 lines of resolution already gets all three wrong. |
 | A run-time module registry over everything reachable (bun's model) | Needs an engine to evaluate a module the compiler did not plan for. There is none, and the set is unbounded. |
-| An interpreter for the dynamic case | Same ground `NEXT-WASM.md` rejects it on. Positioning, and nothing has asked. |
+| An interpreter for the dynamic case, *as part of this work* | Not a module-graph change: a second execution tier with its own boundary, values and ordering. Out of scope here, not out of scope for the project. scriptc ships one at about 620 KB, opt-in, so the old "nothing has asked" is retired. |
 | A registry keyed on every literal specifier in the program | Folding without the type. Larger binary, later error, cannot name the site at fault. |
 | Caching resolution across builds, mmap, parallel reads | Loading is 12.5 percent of a compile and reading is 7 percent of loading. There is no number here to chase. |
 | Incrementality now | The analyses are whole-program by construction. See section 3. |
