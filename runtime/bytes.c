@@ -68,7 +68,8 @@ static uint8_t clamp_byte(double v) {
 void tsi_prim_store(char *at, TsPrim p, double v) {
   switch (p) {
     case TS_P_I8:
-    case TS_P_U8: {
+    case TS_P_U8:
+    case TS_P_U8B: {
       uint8_t x = (uint8_t)ts_f64_wrap_i64(v);
       memcpy(at, &x, sizeof x);
       return;
@@ -121,7 +122,8 @@ double tsi_prim_load(const char *at, TsPrim p) {
       return x;
     }
     case TS_P_U8:
-    case TS_P_U8C: {
+    case TS_P_U8C:
+    case TS_P_U8B: {
       uint8_t x;
       memcpy(&x, at, sizeof x);
       return x;

@@ -38,14 +38,6 @@ pub enum Ty {
     /// iterable. `dv[0]` is `undefined` in JavaScript rather than the first
     /// byte, and a type that admitted the subscript would have to answer it.
     DataView,
-    /// Node's `Buffer`. A `Uint8Array` in every runtime sense, under a surface
-    /// of its own that predates the standard one.
-    ///
-    /// Its own variant rather than `TypedArray(Prim::U8)` because the surfaces
-    /// differ in both directions: `readUInt32BE` is a `Buffer`'s and not a
-    /// `Uint8Array`'s, and answering one where node answers the other changes
-    /// what `console.log` prints.
-    Buffer,
     Class(String),
     /// A structural object type: an `interface`, a type alias for an object
     /// type, or the type of an object literal. The index is into
@@ -352,6 +344,16 @@ pub enum Prim {
     /// `ll` and `size` cannot tell them apart, which is why neither is what
     /// the store asks.
     U8C,
+    /// Node's `Buffer`, which is a `Uint8Array` by every runtime measure and a
+    /// surface of its own to the type checker.
+    ///
+    /// A width rather than a type of its own, because that is what it is: the
+    /// payload, the counting, the element operations and every member that
+    /// moves bytes are a byte array's, and what differs is which prototypes
+    /// the lookup walks and what `console.log` writes. Making it a `Ty` meant
+    /// every `TypedArray(_)` arm in the compiler missed it, which is thirty
+    /// arms answering the wrong thing rather than one row saying so.
+    U8B,
     I16,
     U16,
     I32,
@@ -369,10 +371,11 @@ impl Prim {
     /// Every width, so nothing that has to cover all of them keeps a second
     /// list that can fall behind this one. `DataView` and the surface table
     /// both walk it.
-    pub const ALL: [Prim; 11] = [
+    pub const ALL: [Prim; 12] = [
         Prim::I8,
         Prim::U8,
         Prim::U8C,
+        Prim::U8B,
         Prim::I16,
         Prim::U16,
         Prim::I32,
@@ -387,7 +390,7 @@ impl Prim {
     /// value has once loaded.
     pub fn ll(self) -> &'static str {
         match self {
-            Prim::I8 | Prim::U8 | Prim::U8C => "i8",
+            Prim::I8 | Prim::U8 | Prim::U8C | Prim::U8B => "i8",
             Prim::I16 | Prim::U16 => "i16",
             Prim::I32 | Prim::U32 => "i32",
             Prim::F32 => "float",
@@ -398,7 +401,7 @@ impl Prim {
 
     pub fn size(self) -> i64 {
         match self {
-            Prim::I8 | Prim::U8 | Prim::U8C => 1,
+            Prim::I8 | Prim::U8 | Prim::U8C | Prim::U8B => 1,
             Prim::I16 | Prim::U16 => 2,
             Prim::I32 | Prim::U32 | Prim::F32 => 4,
             Prim::F64 | Prim::I64 | Prim::U64 => 8,
@@ -410,6 +413,7 @@ impl Prim {
             Prim::I8 => "Int8Array",
             Prim::U8 => "Uint8Array",
             Prim::U8C => "Uint8ClampedArray",
+            Prim::U8B => "Buffer",
             Prim::I16 => "Int16Array",
             Prim::U16 => "Uint16Array",
             Prim::I32 => "Int32Array",
@@ -449,6 +453,7 @@ impl Prim {
             Prim::I8 => 0,
             Prim::U8 => 1,
             Prim::U8C => 2,
+            Prim::U8B => 11,
             Prim::I16 => 3,
             Prim::U16 => 4,
             Prim::I32 => 5,
@@ -816,7 +821,6 @@ impl std::fmt::Display for Ty {
             Ty::BigInt => f.write_str("bigint"),
             Ty::ArrayBuffer => f.write_str("ArrayBuffer"),
             Ty::DataView => f.write_str("DataView"),
-            Ty::Buffer => f.write_str("Buffer"),
             Ty::Regex | Ty::RegExp => f.write_str("RegExp"),
             Ty::MatchResult => f.write_str("RegExpMatchArray"),
             Ty::StrLit(v) => write!(f, "\"{v}\""),

@@ -1183,8 +1183,13 @@ impl<'a> Infer<'a> {
 
     pub(super) fn global_name(&self, e: &'a Expression<'a>) -> Option<String> {
         let Expression::Identifier(id) = e else { return None };
-        if self.sym_of(id).is_some() {
-            return None;
+        if let Some(s) = self.sym_of(id) {
+            // A name imported from a builtin module that the table knows as a
+            // surface rather than as a member reaches the same place the bare
+            // global does, which is what makes
+            // `import { Buffer } from "node:buffer"` the same as not writing
+            // it. Every other symbol shadows the global and stops here.
+            return self.a.ns_imports.get(&s).cloned();
         }
         Some(id.name.as_str().to_string())
     }

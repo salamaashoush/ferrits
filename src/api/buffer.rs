@@ -1,27 +1,28 @@
 //! `node:buffer`. A `Buffer` is a `Uint8Array` at run time and a surface of
 //! its own to the type checker.
 //!
-//! Nothing here is built yet.
-//!
 //! It is a variant rather than `TypedArray(Prim::U8)` because the two surfaces
 //! differ in both directions. `readUInt32BE` is a `Buffer`'s and not a typed
-//! array's, `toString()` answers the decoded text here and `"[object
-//! Uint8Array]"` there, and `console.log` prints `<Buffer 01 02>` for one and
-//! `Uint8Array(2) [ 1, 2 ]` for the other. Answering either where node answers
-//! the other is a divergence, so the distinction has to survive to run time
-//! and the `kind` word is what carries it.
+//! array's, `toBase64` is the other way round, `toString()` answers the
+//! decoded text here and `"[object Uint8Array]"` there, and `console.log`
+//! writes `<Buffer 01 02>` for one and `Uint8Array(2) [ 1, 2 ]` for the other.
+//! Answering either where node answers the other is a divergence.
+//!
+//! The chain is `Buffer.prototype`, then `Uint8Array.prototype`, then the
+//! shared `%TypedArray%.prototype`, which is the one the specification has and
+//! is what `api::own_surfaces_of` spells out. Everything not named here comes
+//! from one of the other two: `subarray`, `slice`, `fill`, `indexOf` and the
+//! callback methods are all a typed array's and need nothing of their own.
 //!
 //! The `read`/`write` pairs are a `DataView`'s accessors under node's older
-//! names, so they lower to the same helpers rather than a second set: the
-//! offset is unaligned either way and the byte order is in the name here
-//! instead of in a flag.
+//! names, so they lower to the same helpers: the offset is unaligned either
+//! way and the byte order is in the name here instead of in a flag. The width
+//! is the `TsPrim` tag `runtime/rt.h` numbers.
 
 use super::*;
 
 members! {
     "buffer" {
-        // `node:buffer` exports the constructor and the two limits, which is
-        // the whole of the module beyond `Blob` and `atob`.
         prop kMaxLength() -> Num = Lower::Todo;
         prop kStringMaxLength() -> Num = Lower::Todo;
         fn isUtf8(Bytes) -> Bool = Lower::Todo;
@@ -29,77 +30,127 @@ members! {
     }
 
     "Buffer" {
-        // Zeroed, which is what separates it from `allocUnsafe` and is why
-        // node has both.
-        opt1 alloc(Num, Num) -> Buffer = Lower::Todo;
-        fn allocUnsafe(Num) -> Buffer = Lower::Todo;
-        // `from` is four overloads in node: a string with an encoding, an
-        // array of octets, another buffer, and an `ArrayBuffer` with an
-        // offset. Only the string form is spelled here; the rest are their own
-        // lines when they are built, because a signature that admitted all
-        // four would say nothing true about any of them.
-        opt1 from(Str, BufEnc) -> Buffer = Lower::Todo;
-        opt1 concat([Buffer], Num) -> Buffer = Lower::Todo;
-        fn isBuffer(Bytes) -> Bool = Lower::Todo;
-        fn isEncoding(Str) -> Bool = Lower::Todo;
+        // Zeroed, and `allocUnsafe` is the same allocation under the other
+        // name: node's is uninitialised because it comes off a pool, and every
+        // payload here arrives zeroed from the allocator, so the two answer
+        // the same bytes.
+        opt1 alloc(Num, Num) -> Buffer = Lower::Rt("ts_buf_alloc", &[At(0), AtOr(1, I(0))]);
+        fn allocUnsafe(Num) -> Buffer = Lower::Rt("ts_buf_alloc_unsafe", &[At(0)]);
+        opt1 from(Str, BufEnc) -> Buffer =
+            Lower::Rt("ts_buf_from_str", &[At(0), AtOr(1, S("utf8"))]);
+        opt1 concat([Buffer], Num) -> Buffer =
+            Lower::Rt("ts_buf_concat", &[At(0), AtOr(1, I(0)), Have(1)]);
+        // Answered from the argument's type rather than from the value: a
+        // `Buffer` and a `Uint8Array` are one object at run time and nothing
+        // there could tell them apart.
+        fn isBuffer(Bytes) -> Bool = Lower::Custom(crate::build::lower::buffer::is_buffer);
+        fn isEncoding(Str) -> Bool = Lower::Rt("ts_buf_is_encoding", &[At(0)]);
         // The encoded length of a string, which is not its `length` for
         // anything outside ASCII and is what a caller sizes a buffer with.
-        opt1 byteLength(Str, BufEnc) -> Num = Lower::Todo;
-        fn compare(Buffer, Buffer) -> Num = Lower::Todo;
+        opt1 byteLength(Str, BufEnc) -> Num =
+            Lower::Rt("ts_buf_byte_length", &[At(0), AtOr(1, S("utf8"))]);
+        fn compare(Buffer, Buffer) -> Num = Lower::Rt("ts_buf_compare", &[At(0), At(1)]);
     }
 
     "Buffer.prototype" {
-        opt0 toString(BufEnc, Num, Num) -> Str = Lower::Todo;
-        opt1 write(Str, Num, Num, BufEnc) -> Num = Lower::Todo;
-        fn equals(Buffer) -> Bool = Lower::Todo;
-        fn compare(Buffer) -> Num = Lower::Todo;
-        opt1 copy(Buffer, Num, Num, Num) -> Num = Lower::Todo;
-        opt0 subarray(Num, Num) -> Self = Lower::Todo;
+        opt0 toString(BufEnc, Num, Num) -> Str =
+            Lower::Rt("ts_buf_to_str", &[Recv, AtOr(0, S("utf8")), AtOr(1, I(0)), AtOrLen(2)]);
+        opt1 write(Str, Num, Num, BufEnc) -> Num = Lower::Rt(
+            "ts_buf_write",
+            &[Recv, At(0), AtOr(1, I(0)), AtOr(2, F(f64::INFINITY)), AtOr(3, S("utf8"))],
+        );
+        fn equals(Buffer) -> Bool = Lower::Rt("ts_buf_equals", &[Recv, At(0)]);
+        fn compare(Buffer) -> Num = Lower::Rt("ts_buf_compare", &[Recv, At(0)]);
+        opt1 copy(Buffer, Num, Num, Num) -> Num =
+            Lower::Rt("ts_buf_copy", &[Recv, At(0), AtOr(1, I(0)), AtOr(2, I(0)), AtOrLen(3)]);
         opt0 toJSON() -> Str = Lower::Todo;
 
-        // The accessors. Unaligned and with the byte order in the name, which
-        // is the whole difference from a `DataView`'s.
-        opt1 readUInt8(Num) -> Num = Lower::Todo;
-        opt1 readInt8(Num) -> Num = Lower::Todo;
-        opt1 readUInt16BE(Num) -> Num = Lower::Todo;
-        opt1 readUInt16LE(Num) -> Num = Lower::Todo;
-        opt1 readInt16BE(Num) -> Num = Lower::Todo;
-        opt1 readInt16LE(Num) -> Num = Lower::Todo;
-        opt1 readUInt32BE(Num) -> Num = Lower::Todo;
-        opt1 readUInt32LE(Num) -> Num = Lower::Todo;
-        opt1 readInt32BE(Num) -> Num = Lower::Todo;
-        opt1 readInt32LE(Num) -> Num = Lower::Todo;
-        opt1 readFloatBE(Num) -> Num = Lower::Todo;
-        opt1 readFloatLE(Num) -> Num = Lower::Todo;
-        opt1 readDoubleBE(Num) -> Num = Lower::Todo;
-        opt1 readDoubleLE(Num) -> Num = Lower::Todo;
-        opt1 readBigInt64BE(Num) -> BigInt = Lower::Todo;
-        opt1 readBigInt64LE(Num) -> BigInt = Lower::Todo;
-        opt1 readBigUInt64BE(Num) -> BigInt = Lower::Todo;
-        opt1 readBigUInt64LE(Num) -> BigInt = Lower::Todo;
+        // One byte has no byte order, which is why these four take no suffix.
+        opt1 readUInt8(Num) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(1)), Const(I(1))]);
+        opt1 readInt8(Num) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(0)), Const(I(1))]);
+        opt1 writeUInt8(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num",
+            &[Recv, AtOr(1, I(0)), At(0), Const(I(1)), Const(I(1))],
+        );
+        opt1 writeInt8(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num",
+            &[Recv, AtOr(1, I(0)), At(0), Const(I(0)), Const(I(1))],
+        );
 
-        opt1 writeUInt8(Num, Num) -> Num = Lower::Todo;
-        opt1 writeInt8(Num, Num) -> Num = Lower::Todo;
-        opt1 writeUInt16BE(Num, Num) -> Num = Lower::Todo;
-        opt1 writeUInt16LE(Num, Num) -> Num = Lower::Todo;
-        opt1 writeInt16BE(Num, Num) -> Num = Lower::Todo;
-        opt1 writeInt16LE(Num, Num) -> Num = Lower::Todo;
-        opt1 writeUInt32BE(Num, Num) -> Num = Lower::Todo;
-        opt1 writeUInt32LE(Num, Num) -> Num = Lower::Todo;
-        opt1 writeInt32BE(Num, Num) -> Num = Lower::Todo;
-        opt1 writeInt32LE(Num, Num) -> Num = Lower::Todo;
-        opt1 writeFloatBE(Num, Num) -> Num = Lower::Todo;
-        opt1 writeFloatLE(Num, Num) -> Num = Lower::Todo;
-        opt1 writeDoubleBE(Num, Num) -> Num = Lower::Todo;
-        opt1 writeDoubleLE(Num, Num) -> Num = Lower::Todo;
-        opt1 writeBigInt64BE(BigInt, Num) -> Num = Lower::Todo;
-        opt1 writeBigInt64LE(BigInt, Num) -> Num = Lower::Todo;
-        opt1 writeBigUInt64BE(BigInt, Num) -> Num = Lower::Todo;
-        opt1 writeBigUInt64LE(BigInt, Num) -> Num = Lower::Todo;
+        opt1 readUInt16BE(Num) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(4)), Const(I(0))]);
+        opt1 readUInt16LE(Num) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(4)), Const(I(1))]);
+        opt1 readInt16BE(Num) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(3)), Const(I(0))]);
+        opt1 readInt16LE(Num) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(3)), Const(I(1))]);
+        opt1 readUInt32BE(Num) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(6)), Const(I(0))]);
+        opt1 readUInt32LE(Num) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(6)), Const(I(1))]);
+        opt1 readInt32BE(Num) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(5)), Const(I(0))]);
+        opt1 readInt32LE(Num) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(5)), Const(I(1))]);
+        opt1 readFloatBE(Num) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(7)), Const(I(0))]);
+        opt1 readFloatLE(Num) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(7)), Const(I(1))]);
+        opt1 readDoubleBE(Num) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(8)), Const(I(0))]);
+        opt1 readDoubleLE(Num) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(8)), Const(I(1))]);
+
+        opt1 writeUInt16BE(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num", &[Recv, AtOr(1, I(0)), At(0), Const(I(4)), Const(I(0))]);
+        opt1 writeUInt16LE(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num", &[Recv, AtOr(1, I(0)), At(0), Const(I(4)), Const(I(1))]);
+        opt1 writeInt16BE(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num", &[Recv, AtOr(1, I(0)), At(0), Const(I(3)), Const(I(0))]);
+        opt1 writeInt16LE(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num", &[Recv, AtOr(1, I(0)), At(0), Const(I(3)), Const(I(1))]);
+        opt1 writeUInt32BE(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num", &[Recv, AtOr(1, I(0)), At(0), Const(I(6)), Const(I(0))]);
+        opt1 writeUInt32LE(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num", &[Recv, AtOr(1, I(0)), At(0), Const(I(6)), Const(I(1))]);
+        opt1 writeInt32BE(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num", &[Recv, AtOr(1, I(0)), At(0), Const(I(5)), Const(I(0))]);
+        opt1 writeInt32LE(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num", &[Recv, AtOr(1, I(0)), At(0), Const(I(5)), Const(I(1))]);
+        opt1 writeFloatBE(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num", &[Recv, AtOr(1, I(0)), At(0), Const(I(7)), Const(I(0))]);
+        opt1 writeFloatLE(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num", &[Recv, AtOr(1, I(0)), At(0), Const(I(7)), Const(I(1))]);
+        opt1 writeDoubleBE(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num", &[Recv, AtOr(1, I(0)), At(0), Const(I(8)), Const(I(0))]);
+        opt1 writeDoubleLE(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num", &[Recv, AtOr(1, I(0)), At(0), Const(I(8)), Const(I(1))]);
+
+        // The four whose value is a `bigint`, which are the same accessors at
+        // a width a double cannot hold exactly.
+        opt1 readBigInt64BE(Num) -> BigInt =
+            Lower::Rt("ts_view_get_big", &[Recv, AtOr(0, I(0)), Const(I(9)), Const(I(0))]);
+        opt1 readBigInt64LE(Num) -> BigInt =
+            Lower::Rt("ts_view_get_big", &[Recv, AtOr(0, I(0)), Const(I(9)), Const(I(1))]);
+        opt1 readBigUInt64BE(Num) -> BigInt =
+            Lower::Rt("ts_view_get_big", &[Recv, AtOr(0, I(0)), Const(I(10)), Const(I(0))]);
+        opt1 readBigUInt64LE(Num) -> BigInt =
+            Lower::Rt("ts_view_get_big", &[Recv, AtOr(0, I(0)), Const(I(10)), Const(I(1))]);
+        opt1 writeBigInt64BE(BigInt, Num) -> Num = Lower::Rt(
+            "ts_buf_write_big", &[Recv, AtOr(1, I(0)), At(0), Const(I(9)), Const(I(0))]);
+        opt1 writeBigInt64LE(BigInt, Num) -> Num = Lower::Rt(
+            "ts_buf_write_big", &[Recv, AtOr(1, I(0)), At(0), Const(I(9)), Const(I(1))]);
+        opt1 writeBigUInt64BE(BigInt, Num) -> Num = Lower::Rt(
+            "ts_buf_write_big", &[Recv, AtOr(1, I(0)), At(0), Const(I(10)), Const(I(0))]);
+        opt1 writeBigUInt64LE(BigInt, Num) -> Num = Lower::Rt(
+            "ts_buf_write_big", &[Recv, AtOr(1, I(0)), At(0), Const(I(10)), Const(I(1))]);
 
         // In place, and the length has to divide the width or node throws.
-        fn swap16() -> Self = Lower::Todo;
-        fn swap32() -> Self = Lower::Todo;
-        fn swap64() -> Self = Lower::Todo;
+        fn swap16() -> Self = Lower::Rt("ts_buf_swap", &[Recv, Const(I(2))]);
+        fn swap32() -> Self = Lower::Rt("ts_buf_swap", &[Recv, Const(I(4))]);
+        fn swap64() -> Self = Lower::Rt("ts_buf_swap", &[Recv, Const(I(8))]);
     }
 }

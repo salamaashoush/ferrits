@@ -312,8 +312,16 @@ impl<'a> Builder<'a> {
                 return self.call_free(&sig, c, ty, repr);
             }
             if let Expression::Identifier(obj) = &m.object {
-                if self.sym_of_ref(obj).is_none() {
-                    match obj.name.as_str() {
+                // A name the table knows as a surface reaches it whether it
+                // came from the global or from `import { Buffer } from
+                // "node:buffer"`, which binds no value and so would otherwise
+                // shadow the global with a symbol holding nothing.
+                let as_ns = match self.sym_of_ref(obj) {
+                    Some(s) => self.a.ns_imports.get(&s).cloned(),
+                    None => Some(obj.name.as_str().to_string()),
+                };
+                if let Some(as_ns) = as_ns {
+                    match as_ns.as_str() {
                         // Every `console` member, reached the same way whether
                         // it came from the global or from `node:console`.
                         "console" if crate::api::find("console", &prop).is_some() => {

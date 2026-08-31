@@ -368,7 +368,7 @@ macro_rules! t {
     ($r:expr, DataView) => { Ty::DataView };
     // Node's `Buffer`, which is a `Uint8Array` at run time and a surface of
     // its own to the type checker.
-    ($r:expr, Buffer) => { Ty::Buffer };
+    ($r:expr, Buffer) => { Ty::TypedArray(crate::ty::Prim::U8B) };
     ($r:expr, BigInt) => { Ty::BigInt };
     // What a value that came from outside the program is: the six shapes
     // `ty::unknown_members` names, narrowed by `typeof`, `Array.isArray` or a
@@ -776,7 +776,6 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         // one line serve all of them, so `slice` on a `Float64Array` answers a
         // `Float64Array` from the line that also serves `Uint8Array`.
         Ty::TypedArray(_) => Some("TypedArray.prototype"),
-        Ty::Buffer => Some("Buffer.prototype"),
         // A literal type is a string in every machine sense and the receiver
         // has been through `widen_lits` before it arrives here, so this covers
         // those too.
@@ -859,22 +858,27 @@ pub fn property(module: &str, name: &str) -> Option<Ty> {
 /// declaring them on the shared surface would accept
 /// `new Float64Array(2).toHex()`, which `tsc` rejects. A program this compiler
 /// accepts that `tsc` rejects is a bug in the same way the reverse is.
-fn own_surface_of(t: &Ty) -> Option<&'static str> {
+fn own_surfaces_of(t: &Ty) -> &'static [&'static str] {
     match t.inner() {
-        Ty::TypedArray(crate::ty::Prim::U8) => Some("Uint8Array.prototype"),
+        Ty::TypedArray(crate::ty::Prim::U8) => &["Uint8Array.prototype"],
+        // Node's `Buffer` inherits from `Uint8Array`, which inherits from
+        // `%TypedArray%`, and the chain is spelled out because each level has
+        // members the one below does not: `readUInt32BE` is a `Buffer`'s,
+        // `toBase64` is a `Uint8Array`'s, and `subarray` is shared.
+        Ty::TypedArray(crate::ty::Prim::U8B) => &["Buffer.prototype", "Uint8Array.prototype"],
         // The `BigInt64Array` pair shadows every shared member that takes or
         // answers an element. Those are shaped for a `number` and would hand
         // the runtime a double where the value is a counted pointer, which is
         // IR that verifies and then reads the wrong eight bytes.
-        Ty::TypedArray(p) if p.is_big() => Some("BigIntArray.prototype"),
-        _ => None,
+        Ty::TypedArray(p) if p.is_big() => &["BigIntArray.prototype"],
+        _ => &[],
     }
 }
 
 /// The member a lookup finds, its own surface before the one it inherits.
 fn on_surface(recv: &Ty, name: &str, half: Half) -> Option<&'static Member> {
-    if let Some(s) = own_surface_of(recv) {
-        if let Some(m) = index().get(&(s, name, half)) {
+    for s in own_surfaces_of(recv) {
+        if let Some(m) = index().get(&(*s, name, half)) {
             return Some(m);
         }
     }

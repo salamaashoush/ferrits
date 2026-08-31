@@ -1,0 +1,499 @@
+// Node's `Buffer`. `buffer.h` has why it is a type of its own.
+#include "buffer.h"
+
+#include "collections.h"
+#include "except.h"
+#include "rt.h"
+#include "text.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+TsString *ts_bytes_to_base64(TsArray *a, int32_t url, int32_t omit_padding);
+void ts_bytes_truncate(TsArray *a, int64_t len);
+TsString *ts_bytes_to_hex(TsArray *a);
+TsArray *ts_bytes_slice(TsArray *a, double from, double to);
+TsArray *ts_encode_utf8(TsString *s);
+void *ts_decoder_new(TsString *label, int32_t fatal, int32_t ignore_bom);
+TsString *ts_decoder_decode(void *c, TsArray *bytes, int32_t stream);
+void ts_coder_drop(void *p);
+
+enum { ENC_UTF8, ENC_UTF16LE, ENC_LATIN1, ENC_ASCII, ENC_BASE64, ENC_BASE64URL, ENC_HEX };
+
+// Node's seven, with every spelling it accepts. The comparison is
+// case-insensitive there, which is why this is a loop rather than a table
+// lookup.
+static int enc_id(const char *d, int64_t n) {
+  static const struct {
+    const char *name;
+    int id;
+  } names[] = {
+      {"utf8", ENC_UTF8},           {"utf-8", ENC_UTF8},
+      {"utf16le", ENC_UTF16LE},     {"utf-16le", ENC_UTF16LE},
+      {"ucs2", ENC_UTF16LE},        {"ucs-2", ENC_UTF16LE},
+      {"latin1", ENC_LATIN1},       {"binary", ENC_LATIN1},
+      {"ascii", ENC_ASCII},         {"base64", ENC_BASE64},
+      {"base64url", ENC_BASE64URL}, {"hex", ENC_HEX},
+  };
+  for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+    const char *p = names[i].name;
+    if ((int64_t)strlen(p) != n) continue;
+    int64_t k = 0;
+    for (; k < n; k++) {
+      char c = d[k];
+      if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+      if (c != p[k]) break;
+    }
+    if (k == n) return names[i].id;
+  }
+  return -1;
+}
+
+static int enc_of(TsString *name) {
+  int id = enc_id(ts_str_flatten(name), name->len);
+  if (id < 0) tsi_throw_named("TypeError", "Unknown encoding");
+  return id;
+}
+
+int32_t ts_buf_is_encoding(TsString *name) {
+  return enc_id(ts_str_flatten(name), name->len) >= 0;
+}
+
+// ------------------------------------------------------------ from a string
+
+// The code units a string holds, which is what every encoding but UTF-8 counts
+// in. A string here is UTF-8 bytes, so this walks it once.
+static int64_t units_of(const char *d, int64_t n, uint16_t *out) {
+  int64_t u = 0;
+  for (int64_t i = 0; i < n;) {
+    unsigned char c = (unsigned char)d[i];
+    uint32_t cp;
+    int adv;
+    if (c < 0x80) {
+      cp = c;
+      adv = 1;
+    } else if ((c & 0xE0) == 0xC0 && i + 1 < n) {
+      cp = (uint32_t)(c & 0x1F) << 6 | ((unsigned char)d[i + 1] & 0x3F);
+      adv = 2;
+    } else if ((c & 0xF0) == 0xE0 && i + 2 < n) {
+      cp = (uint32_t)(c & 0x0F) << 12 | (uint32_t)((unsigned char)d[i + 1] & 0x3F) << 6
+           | ((unsigned char)d[i + 2] & 0x3F);
+      adv = 3;
+    } else if ((c & 0xF8) == 0xF0 && i + 3 < n) {
+      cp = (uint32_t)(c & 0x07) << 18 | (uint32_t)((unsigned char)d[i + 1] & 0x3F) << 12
+           | (uint32_t)((unsigned char)d[i + 2] & 0x3F) << 6 | ((unsigned char)d[i + 3] & 0x3F);
+      adv = 4;
+    } else {
+      cp = 0xFFFD;
+      adv = 1;
+    }
+    i += adv;
+    // Past the basic plane is a surrogate pair, which is two code units and is
+    // what `latin1` takes the low byte of twice.
+    if (cp > 0xFFFF) {
+      if (out) {
+        out[u] = (uint16_t)(0xD800 + ((cp - 0x10000) >> 10));
+        out[u + 1] = (uint16_t)(0xDC00 + ((cp - 0x10000) & 0x3FF));
+      }
+      u += 2;
+    } else {
+      if (out) out[u] = (uint16_t)cp;
+      u++;
+    }
+  }
+  return u;
+}
+
+static uint16_t *units_alloc(TsString *s, int64_t *count) {
+  const char *d = ts_str_flatten(s);
+  int64_t u = units_of(d, s->len, NULL);
+  *count = u;
+  uint16_t *out = tsi_xalloc_k((size_t)(u > 0 ? u : 1) * sizeof(uint16_t), TS_K_MISC);
+  units_of(d, s->len, out);
+  return out;
+}
+
+static int b64_ord(unsigned char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+' || c == '-') return 62;
+  if (c == '/' || c == '_') return 63;
+  return -1;
+}
+
+static int hex_ord(unsigned char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+// Node's decode, which is not the Infra standard's and not ES2026's: anything
+// outside the alphabet is skipped rather than refused, and both alphabets are
+// read at once.
+static TsArray *from_base64(TsString *s) {
+  const char *d = ts_str_flatten(s);
+  int64_t n = s->len;
+  TsArray *out = ts_array_new(1, n / 4 * 3 + 3, NULL);
+  int64_t written = 0;
+  uint32_t acc = 0;
+  int have = 0;
+  for (int64_t i = 0; i < n; i++) {
+    int v = b64_ord((unsigned char)d[i]);
+    if (v < 0) continue;
+    acc = acc << 6 | (uint32_t)v;
+    if (++have == 4) {
+      out->data[written++] = (char)(acc >> 16 & 0xFF);
+      out->data[written++] = (char)(acc >> 8 & 0xFF);
+      out->data[written++] = (char)(acc & 0xFF);
+      acc = 0;
+      have = 0;
+    }
+  }
+  if (have == 2) {
+    out->data[written++] = (char)(acc >> 4 & 0xFF);
+  } else if (have == 3) {
+    out->data[written++] = (char)(acc >> 10 & 0xFF);
+    out->data[written++] = (char)(acc >> 2 & 0xFF);
+  }
+  ts_bytes_truncate(out, written);
+  return out;
+}
+
+// Node stops at the first pair that is not hex and keeps what it had, where
+// `Uint8Array.fromHex` throws. Both are the specification each follows.
+static TsArray *from_hex(TsString *s) {
+  const char *d = ts_str_flatten(s);
+  int64_t n = s->len / 2;
+  TsArray *out = ts_array_new(1, n, NULL);
+  int64_t written = 0;
+  for (int64_t i = 0; i + 1 < s->len; i += 2) {
+    int hi = hex_ord((unsigned char)d[i]);
+    int lo = hex_ord((unsigned char)d[i + 1]);
+    if (hi < 0 || lo < 0) break;
+    out->data[written++] = (char)(hi << 4 | lo);
+  }
+  ts_bytes_truncate(out, written);
+  return out;
+}
+
+TsArray *ts_buf_from_str(TsString *s, TsString *enc) {
+  int id = enc_of(enc);
+  if (id == ENC_UTF8) return ts_encode_utf8(s);
+  if (id == ENC_BASE64 || id == ENC_BASE64URL) return from_base64(s);
+  if (id == ENC_HEX) return from_hex(s);
+
+  int64_t count;
+  uint16_t *u = units_alloc(s, &count);
+  // `latin1` and `ascii` both take the low byte of each code unit on the way
+  // in; only the way out differs. `utf16le` takes both bytes.
+  int64_t width = id == ENC_UTF16LE ? 2 : 1;
+  TsArray *out = ts_array_new(1, count * width, NULL);
+  for (int64_t i = 0; i < count; i++) {
+    if (width == 2) {
+      out->data[i * 2] = (char)(u[i] & 0xFF);
+      out->data[i * 2 + 1] = (char)(u[i] >> 8);
+    } else {
+      out->data[i] = (char)(u[i] & 0xFF);
+    }
+  }
+  tsi_stat_release((size_t)(count > 0 ? count : 1) * sizeof(uint16_t));
+  free(u);
+  return out;
+}
+
+int64_t ts_buf_byte_length(TsString *s, TsString *enc) {
+  int id = enc_of(enc);
+  if (id == ENC_UTF8) return s->len;
+  if (id == ENC_HEX) return s->u16len / 2;
+  // Node counts what a decode would produce, which for base64 is three bytes
+  // per four characters less whatever the padding stands for.
+  if (id == ENC_BASE64 || id == ENC_BASE64URL) {
+    TsArray *b = from_base64(s);
+    int64_t n = b->len;
+    ts_array_drop(b);
+    return n;
+  }
+  return id == ENC_UTF16LE ? s->u16len * 2 : s->u16len;
+}
+
+// -------------------------------------------------------------- to a string
+
+// A code point into UTF-8, which is what every decode here builds.
+static char *put_utf8(char *o, uint32_t cp) {
+  if (cp < 0x80) {
+    *o++ = (char)cp;
+  } else if (cp < 0x800) {
+    *o++ = (char)(0xC0 | cp >> 6);
+    *o++ = (char)(0x80 | (cp & 0x3F));
+  } else if (cp < 0x10000) {
+    *o++ = (char)(0xE0 | cp >> 12);
+    *o++ = (char)(0x80 | (cp >> 6 & 0x3F));
+    *o++ = (char)(0x80 | (cp & 0x3F));
+  } else {
+    *o++ = (char)(0xF0 | cp >> 18);
+    *o++ = (char)(0x80 | (cp >> 12 & 0x3F));
+    *o++ = (char)(0x80 | (cp >> 6 & 0x3F));
+    *o++ = (char)(0x80 | (cp & 0x3F));
+  }
+  return o;
+}
+
+// One byte a code point, which is the whole of `latin1`. `ascii` is the same
+// with the high bit taken off first, and node takes it off on the way out and
+// not on the way in.
+static TsString *byte_decode(const char *d, int64_t n, int mask) {
+  char *buf = tsi_bump_k((size_t)n * 2 + 1, TS_K_STR_DATA);
+  char *o = buf;
+  int64_t u16 = 0;
+  for (int64_t i = 0; i < n; i++) {
+    uint32_t c = (unsigned char)d[i];
+    if (mask) c &= 0x7F;
+    o = put_utf8(o, c);
+    u16++;
+  }
+  *o = 0;
+  return tsi_str_known(buf, (int64_t)(o - buf), u16);
+}
+
+// UTF-16 little-endian, with a surrogate pair joined into one code point and a
+// lone surrogate left as itself, which is what node writes.
+static TsString *utf16_decode(const char *d, int64_t n) {
+  int64_t units = n / 2;
+  char *buf = tsi_bump_k((size_t)units * 4 + 1, TS_K_STR_DATA);
+  char *o = buf;
+  int64_t u16 = 0;
+  for (int64_t i = 0; i < units; i++) {
+    uint32_t c = (uint32_t)(unsigned char)d[i * 2] | (uint32_t)(unsigned char)d[i * 2 + 1] << 8;
+    if (c >= 0xD800 && c < 0xDC00 && i + 1 < units) {
+      uint32_t lo =
+          (uint32_t)(unsigned char)d[i * 2 + 2] | (uint32_t)(unsigned char)d[i * 2 + 3] << 8;
+      if (lo >= 0xDC00 && lo < 0xE000) {
+        o = put_utf8(o, 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00));
+        u16 += 2;
+        i++;
+        continue;
+      }
+    }
+    o = put_utf8(o, c);
+    u16++;
+  }
+  *o = 0;
+  return tsi_str_known(buf, (int64_t)(o - buf), u16);
+}
+
+static TsString *utf8_decode(TsArray *a) {
+  // The Encoding Standard's forgiving decode, which replaces an invalid
+  // sequence rather than refusing it. `ignoreBOM` is set because node keeps a
+  // byte order mark where `TextDecoder` strips one.
+  TsString *label = ts_str_new_lit("utf-8");
+  void *c = ts_decoder_new(label, 0, 1);
+  TsString *out = ts_decoder_decode(c, a, 0);
+  ts_coder_drop(c);
+  ts_str_drop(label);
+  return out;
+}
+
+TsString *ts_buf_to_str(TsArray *a, TsString *enc, double start, double end) {
+  int id = enc_of(enc);
+  TsArray *part = ts_bytes_slice(a, start, end);
+  const char *d = part->data;
+  int64_t n = part->len;
+  TsString *out;
+  switch (id) {
+    case ENC_LATIN1:
+      out = byte_decode(d, n, 0);
+      break;
+    case ENC_ASCII:
+      out = byte_decode(d, n, 1);
+      break;
+    case ENC_UTF16LE:
+      out = utf16_decode(d, n);
+      break;
+    case ENC_HEX:
+      out = ts_bytes_to_hex(part);
+      break;
+    case ENC_BASE64:
+      out = ts_bytes_to_base64(part, 0, 0);
+      break;
+    case ENC_BASE64URL:
+      // Node writes `base64url` without padding, where the ES2026 method pads
+      // unless it is asked not to.
+      out = ts_bytes_to_base64(part, 1, 1);
+      break;
+    default:
+      out = utf8_decode(part);
+      break;
+  }
+  ts_array_drop(part);
+  return out;
+}
+
+// ------------------------------------------------------------------- making
+
+static int64_t length_arg(double v) {
+  if (!(v >= 0) || v > 9007199254740991.0 || v != (double)(int64_t)v) {
+    tsi_throw_named("RangeError", "Invalid buffer length");
+  }
+  return (int64_t)v;
+}
+
+TsArray *ts_buf_alloc(double len, double fill) {
+  TsArray *a = ts_array_new(1, length_arg(len), NULL);
+  int b = (int)((int64_t)fill & 0xFF);
+  if (b && a->len > 0) memset(a->data, b, (size_t)a->len);
+  return a;
+}
+
+// The same allocation. Node's is uninitialised because it comes off a pool;
+// here every payload arrives zeroed from the allocator, so the two answer the
+// same bytes and the name is the only difference.
+TsArray *ts_buf_alloc_unsafe(double len) { return ts_buf_alloc(len, 0); }
+
+TsArray *ts_buf_concat(TsArray *list, double total, int32_t given) {
+  int64_t sum = 0;
+  for (int64_t i = 0; i < list->len; i++) {
+    TsArray *p = ts_load_ptr(list->data + i * list->elem_size);
+    sum += p->len;
+  }
+  int64_t n = given ? length_arg(total) : sum;
+  TsArray *out = ts_array_new(1, n, NULL);
+  int64_t at = 0;
+  for (int64_t i = 0; i < list->len && at < n; i++) {
+    TsArray *p = ts_load_ptr(list->data + i * list->elem_size);
+    int64_t take = p->len;
+    if (at + take > n) take = n - at;
+    if (take > 0) memcpy(out->data + at, p->data, (size_t)take);
+    at += take;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- comparing
+
+int64_t ts_buf_compare(TsArray *a, TsArray *b) {
+  int64_t n = a->len < b->len ? a->len : b->len;
+  int c = n > 0 ? memcmp(a->data, b->data, (size_t)n) : 0;
+  if (c != 0) return c < 0 ? -1 : 1;
+  if (a->len == b->len) return 0;
+  return a->len < b->len ? -1 : 1;
+}
+
+int32_t ts_buf_equals(TsArray *a, TsArray *b) {
+  return a->len == b->len && (a->len == 0 || memcmp(a->data, b->data, (size_t)a->len) == 0);
+}
+
+static int64_t bound(double v, int64_t len) {
+  if (!(v == v)) return 0;
+  double at = v < 0 ? 0 : v;
+  if (at > (double)len) return len;
+  return (int64_t)at;
+}
+
+int64_t ts_buf_copy(TsArray *a, TsArray *target, double tstart, double sstart, double send) {
+  int64_t t = bound(tstart, target->len);
+  int64_t s = bound(sstart, a->len);
+  int64_t e = bound(send, a->len);
+  int64_t n = e > s ? e - s : 0;
+  if (n > target->len - t) n = target->len - t;
+  if (n > 0) memmove(target->data + t, a->data + s, (size_t)n);
+  return n > 0 ? n : 0;
+}
+
+int64_t ts_buf_write(TsArray *a, TsString *s, double offset, double len, TsString *enc) {
+  int64_t off = bound(offset, a->len);
+  TsArray *bytes = ts_buf_from_str(s, enc);
+  int64_t room = a->len - off;
+  int64_t n = bytes->len;
+  // Compared as a double, because the default is an infinity standing for "as
+  // much as fits" and casting one to an integer is undefined.
+  if (len >= 0 && len < (double)n) n = (int64_t)len;
+  if (n > room) n = room;
+  if (n > 0) memcpy(a->data + off, bytes->data, (size_t)n);
+  ts_array_drop(bytes);
+  return n > 0 ? n : 0;
+}
+
+TsArray *ts_buf_swap(TsArray *a, int64_t width) {
+  if (a->len % width != 0) {
+    tsi_throw_named("RangeError", "Buffer size must be a multiple of the element size");
+  }
+  for (int64_t i = 0; i < a->len; i += width) {
+    for (int64_t j = 0; j < width / 2; j++) {
+      char t = a->data[i + j];
+      a->data[i + j] = a->data[i + width - 1 - j];
+      a->data[i + width - 1 - j] = t;
+    }
+  }
+  ts_array_dup(a);
+  return a;
+}
+
+// `<Buffer 01 02>`, and `... 42 more bytes` past the fifty node writes.
+TsString *ts_buf_inspect(TsArray *a) {
+  const int64_t cap = 50;
+  int64_t shown = a->len > cap ? cap : a->len;
+  int64_t extra = a->len - shown;
+  char tail[40];
+  int tail_len = 0;
+  if (extra > 0) {
+    tail_len = snprintf(tail, sizeof tail, " ... %lld more byte%s", (long long)extra,
+                        extra == 1 ? "" : "s");
+  }
+  int64_t n = 8 + shown * 3 + tail_len + 1;
+  char *buf = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
+  char *o = buf;
+  o = tsi_copy_small(o, "<Buffer", 7);
+  static const char hex[] = "0123456789abcdef";
+  for (int64_t i = 0; i < shown; i++) {
+    unsigned char c = (unsigned char)a->data[i];
+    *o++ = ' ';
+    *o++ = hex[c >> 4];
+    *o++ = hex[c & 15];
+  }
+  if (tail_len) o = tsi_copy_small(o, tail, (size_t)tail_len);
+  *o++ = '>';
+  *o = 0;
+  int64_t len = (int64_t)(o - buf);
+  return tsi_str_known(buf, len, len);
+}
+
+// The accessors, which are a `DataView`'s with the byte order in the name
+// rather than in a flag, and which answer where the next one would start
+// rather than nothing.
+double ts_view_get(TsArray *a, double offset, int64_t width, int32_t little);
+void ts_view_set(TsArray *a, double offset, double value, int64_t width, int32_t little);
+void ts_view_set_big(TsArray *a, double offset, struct TsBigInt *v, int64_t width,
+                     int32_t little);
+
+static int64_t prim_bytes(int64_t width) {
+  switch (width) {
+    case 0:
+    case 1:
+    case 2:
+      return 1;
+    case 3:
+    case 4:
+      return 2;
+    case 5:
+    case 6:
+    case 7:
+      return 4;
+    default:
+      return 8;
+  }
+}
+
+int64_t ts_buf_write_num(TsArray *a, double offset, double value, int64_t width,
+                         int32_t little) {
+  ts_view_set(a, offset, value, width, little);
+  return (int64_t)offset + prim_bytes(width);
+}
+
+int64_t ts_buf_write_big(TsArray *a, double offset, struct TsBigInt *v, int64_t width,
+                         int32_t little) {
+  ts_view_set_big(a, offset, v, width, little);
+  return (int64_t)offset + 8;
+}

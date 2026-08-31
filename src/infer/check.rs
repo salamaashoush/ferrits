@@ -253,6 +253,11 @@ impl<'a> Infer<'a> {
             return true;
         }
         match (got, want) {
+            // A `Buffer` is a `Uint8Array`, which is what node's own
+            // declaration says and what makes `writeFile(p, buf)` compile.
+            // Nothing goes the other way: a `Uint8Array` has no `readUInt32BE`
+            // and answering one would be a member that is not there.
+            (Ty::TypedArray(crate::ty::Prim::U8B), Ty::TypedArray(crate::ty::Prim::U8)) => true,
             (Ty::Class(a), Ty::Class(b)) => Self::derives_from(&self.a, a, b),
             // A member of a union is a value of it. Nothing goes the other
             // way: which member a union holds is not known until it narrows.

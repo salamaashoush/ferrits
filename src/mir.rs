@@ -809,7 +809,6 @@ pub fn rc_managed(ty: &Ty) -> bool {
         // building one of these later costs. None can be constructed yet.
         | Ty::ArrayBuffer
         | Ty::DataView
-        | Ty::Buffer
         | Ty::BigInt
         | Ty::Class(_)
         | Ty::Shape(_)

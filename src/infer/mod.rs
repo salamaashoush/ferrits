@@ -236,6 +236,11 @@ pub struct Analysis {
     pub builtin_error: bool,
     /// `import { readFileSync } from "node:fs"` binds a symbol to a builtin.
     pub imports: HashMap<SymbolId, (String, String)>,
+    /// `import { Buffer } from "node:buffer"` binds a name the table knows as
+    /// a surface rather than as a member: a constructor or a namespace of
+    /// statics. Nothing is bound to the symbol, so a lookup through it has to
+    /// find the same thing the bare global would, which is what this says.
+    pub ns_imports: HashMap<SymbolId, String>,
     /// `import * as fs from "node:fs"` and `import * as m from "./m"` bind a
     /// symbol to a whole module.
     pub namespaces: HashMap<SymbolId, Dep>,

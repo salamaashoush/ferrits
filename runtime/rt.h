@@ -372,6 +372,9 @@ typedef enum TsPrim {
   TS_P_F64 = 8,
   TS_P_I64 = 9,
   TS_P_U64 = 10,
+  // Node's `Buffer`, which is a byte in every way a payload cares about and a
+  // surface of its own to the type checker.
+  TS_P_U8B = 11,
 } TsPrim;
 
 // A view's record of what it is a view of, which only a view allocates.

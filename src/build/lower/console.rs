@@ -295,6 +295,16 @@ impl<'a> Builder<'a> {
                     Ty::TypedArray(p) => Some(*p),
                     _ => None,
                 };
+                // A `Buffer` writes `<Buffer 01 02>`, which is not a list in
+                // brackets at all and so is not this walk: it is one string
+                // the runtime builds, and it does not change with depth.
+                if prim == Some(crate::ty::Prim::U8B) {
+                    let s = self.rt_call("ts_buf_inspect", vec![o], Ty::Str, Repr::F64);
+                    let sv = self.materialise(s, Ty::Str, Repr::F64);
+                    let rv = self.rt_call("ts_ins_word", vec![sv], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(rv));
+                    return Ok(());
+                }
                 // node stops at `depth: 2` and writes the kind in brackets.
                 if depth > 2 {
                     match prim {

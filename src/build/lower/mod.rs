@@ -49,6 +49,7 @@ impl<'a> Cx<'a> {
 pub type Lowering = for<'a> fn(&mut Builder<'a>, Cx<'a>) -> R<(RValue, Ty, Repr)>;
 
 pub mod array;
+pub mod buffer;
 pub mod bytes;
 pub mod collection;
 pub mod dict;

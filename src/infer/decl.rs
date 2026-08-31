@@ -118,6 +118,13 @@ impl<'a> Infer<'a> {
                     self.err(span, format!("`{module}.{name}` is not supported"));
                 }
                 if is_class {
+                    // The binding shadows the global of the same name, and
+                    // nothing is bound to it, so a member read through it
+                    // would find a symbol with no type. Naming it here is what
+                    // sends the lookup to the surface the bare global reaches.
+                    if let Some(sym) = self.binding_sym(binding) {
+                        self.a.ns_imports.insert(sym, name.to_string());
+                    }
                     return;
                 }
                 if let Some(sym) = self.binding_sym(binding) {

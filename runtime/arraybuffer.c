@@ -343,6 +343,7 @@ static int64_t prim_size(TsPrim p) {
     case TS_P_I8:
     case TS_P_U8:
     case TS_P_U8C:
+    case TS_P_U8B:
       return 1;
     case TS_P_I16:
     case TS_P_U16:
