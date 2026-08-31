@@ -344,7 +344,17 @@ These are compile errors with a specific message, never silent divergence:
 - spreading an array into a call, whose length is not known ahead of time
 - `new.target`, which is the class as a value, and a class is not a value here
 - decorators, `abstract`
-- builtins as first-class values (`arr.map(String)`)
+- builtins as first-class values (`arr.map(String)`). `filter(Boolean)` is
+  built, as the truth of the element rather than as a closure
+- a structural type with a data member in it, satisfied by a value of another
+  layout. A type whose members are all methods is built, as a witness; one with
+  a field cannot be, a witness carrying a value being a copy of it. Two layouts
+  where one begins with the other are related, which is what a subclass and its
+  base already are, and layout order is alphabetical so
+  `{ finish, stderr, stdout, styles }` does not begin with `{ stderr, stdout }`
+- a method reached through a witness whose lowering is not a runtime call
+  taking the receiver and the arguments as written. `api::thunkable` is the
+  test and the refusal names the type
 - cycle detection, which will be a compile error rather than a collector
 - `Array.prototype.sort` is `qsort`, which no libc guarantees is stable where
   the language requires it to be. glibc's is, at every size measured, and
@@ -475,6 +485,14 @@ things it is waiting on. What is left before Express is `Buffer`, a general
 `EventEmitter` over a declared event list, and node's own stream classes, in
 that order; `NEXT-HTTP.md` carries why each is where it is.
 
+**1b. A witness that keeps the value's identity.** The design is the one this
+avoided: two words on the value rather than an object beside it, so that
+`sink === process.stdout` is the pointer comparison it looks like. What it
+costs is that every value of a type an interface names carries a table pointer,
+which is why it was not the first answer; whether it can be paid only by the
+types a program actually coerces is a whole-program question and this compiler
+is in a position to ask it.
+
 **1a. Reading an array out of an `unknown` without asking it first.** The one
 divergence the top type left, and the design is written rather than open. A
 container already carries the word that says what its slots hold, which is what
@@ -520,6 +538,16 @@ Every one of these is a place where the observable result is not node's. They
 are here rather than in a comment because the contract says an approximation
 that nobody wrote down is the failure mode, not the approximation.
 
+- **A value that satisfies a structural type by having its methods is not that
+  witness.** The layout is not the value's, so what crosses is an object of the
+  wanted layout holding those methods bound to the value; calling through it
+  reaches the value, which is what `examples/conformance/structural.ts` pins,
+  and `sink === process.stdout` is false where node says true. Two coercions of
+  one value are two witnesses and compare unequal to each other as well. An
+  object literal keeps its identity, having a layout already.
+  `examples/divergent/structural_identity.ts` is the case. Keeping identity
+  would mean every value of a type any interface names carrying its own method
+  table, paid whether or not the program writes one.
 - **The slots of an array or a record inside an `unknown` are read only if it
   went in as one of `unknown`s.** The tag says which of the two shapes it is
   and nothing about what the slots hold, which is what lets a `string[]` cross

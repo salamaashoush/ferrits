@@ -180,6 +180,18 @@ impl Analysis {
         }
     }
 
+    /// Whether this layout is a set of methods and nothing else, which is
+    /// what a type a value satisfies by having them looks like.
+    ///
+    /// A method signature already becomes a field of function type, so this is
+    /// a question about the fields rather than about the syntax. A layout with
+    /// one data member in it is not one: a witness would have to carry that
+    /// value as well, and what it carries is code.
+    pub fn is_method_shape(&self, i: u32) -> bool {
+        let Some(sh) = self.shapes.get(i as usize) else { return false };
+        !sh.fields.is_empty() && sh.fields.iter().all(|f| matches!(f.ty, Ty::Fn(_)))
+    }
+
     /// A type as a reader would write it, which is what an error has to say.
     ///
     /// `Display for Ty` cannot: a sum, a discriminated union and a layout are

@@ -308,6 +308,22 @@ impl<'a> Infer<'a> {
                 Some(ms) => ms.iter().any(|m| self.compatible(g, m)),
                 None => false,
             },
+            // A value with the methods a structural type names is one of it.
+            // The layout is not the value's, so what crosses is a witness: an
+            // object of the wanted layout whose fields are those methods bound
+            // to the value. `process.stdout` reaching an
+            // `interface OutputSink { write(chunk: string): void }` is the
+            // shape of it, and the cost is one object and one closure per
+            // method at the coercion rather than two words on every value.
+            //
+            // A layout of data members is not this: it stays what it is, and
+            // an options bag pays nothing.
+            (g, Ty::Shape(i))
+                if !matches!(g, Ty::Shape(_) | Ty::Undef | Ty::Null | Ty::Never)
+                    && self.a.is_method_shape(*i) =>
+            {
+                self.satisfies(g, *i)
+            }
             // A layout that begins with another layout is one of them, the
             // way a subclass is its base: the fields it shares are at the
             // offsets the narrower type reads, so the pointer needs no work
@@ -349,6 +365,34 @@ impl<'a> Infer<'a> {
             }
             _ => false,
         }
+    }
+
+    /// Whether a value of this type has every method the layout names, in a
+    /// form the position can call, and whether each is one a witness can be
+    /// built for.
+    ///
+    /// The second question is the table's: a member the compiler lowers to a
+    /// runtime call has a thunk, and one whose lowering is control flow does
+    /// not. Asking it here is what makes the refusal one error at the
+    /// assignment rather than a later one naming a symbol.
+    fn satisfies(&self, got: &Ty, i: u32) -> bool {
+        let Some(sh) = self.a.shapes.get(i as usize) else { return false };
+        sh.fields.clone().iter().all(|f| {
+            let Ty::Fn(_) = &f.ty else { return false };
+            match self.bound_method(got, &f.name) {
+                Some(sig) => self.compatible(&Ty::Fn(Box::new(sig)), &f.ty),
+                None => false,
+            }
+        })
+    }
+
+    /// The signature of a method on a value, where a witness can call it.
+    pub(super) fn bound_method(&self, got: &Ty, name: &str) -> Option<crate::ty::FnTy> {
+        let m = crate::api::method(got.inner(), name)?;
+        if !crate::api::thunkable(m) {
+            return None;
+        }
+        Some(crate::ty::FnTy { params: (m.params)(got.inner()), ret: (m.ret)(got.inner()) })
     }
 
     pub(super) fn check_assign(&mut self, span: Span, got: &Ty, want: &Ty) {

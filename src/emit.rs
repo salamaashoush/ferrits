@@ -76,6 +76,9 @@ pub struct Emitter<'a> {
     /// Top-level functions used as values. Each gets a thunk with the closure
     /// ABI that forwards to the real one.
     pub fn_thunks: BTreeSet<String>,
+    /// The bound methods a witness carries, by the symbol its closure names.
+    /// See `Builder::witness`.
+    pub method_thunks: std::collections::BTreeMap<String, (Ty, String, u32)>,
     /// Whether floating point arithmetic may be reassociated. Off by default,
     /// because `(a + b) + c` and `a + (b + c)` are different doubles.
     pub fast_math: bool,
@@ -176,6 +179,7 @@ impl<'a> Emitter<'a> {
             envs: Vec::new(),
             frames: Vec::new(),
             fn_thunks: BTreeSet::new(),
+            method_thunks: std::collections::BTreeMap::new(),
             used_str_index: false,
             rc_check: false,
             retains: std::collections::BTreeMap::new(),
@@ -393,6 +397,10 @@ impl<'a> Emitter<'a> {
 
         for name in self.fn_thunks.clone() {
             m.push_str(&self.fn_thunk(&name));
+        }
+
+        for (sym, (recv, method, env)) in self.method_thunks.clone() {
+            m.push_str(&self.method_thunk(&sym, &recv, &method, env));
         }
 
         // `Error` is synthesised when the program uses it without declaring
@@ -920,6 +928,69 @@ impl<'a> Emitter<'a> {
     /// A closure is called through an environment pointer and passes every
     /// `number` as a `double`, while a named function may hold its parameters
     /// as integers. The thunk is where the two conventions meet.
+    /// The code a witness's slot calls: a method bound to the value the
+    /// witness carries.
+    ///
+    /// A value satisfies a structural type by having its methods, and the
+    /// layout is not the value's, so what crosses is an object of the wanted
+    /// layout holding one closure per method. The environment is the value and
+    /// this is the code: it reads the receiver back out and calls what the
+    /// member lowers to.
+    ///
+    /// `api::thunkable` is what says a member has one, and the checker asks it
+    /// where the value is assigned, so a member whose lowering is control flow
+    /// is an error naming the type rather than a symbol missing at the link.
+    fn method_thunk(&mut self, sym: &str, recv: &Ty, method: &str, env: u32) -> String {
+        let Some(m) = crate::api::method(recv, method) else { return String::new() };
+        let crate::api::Lower::Rt(helper, _) = m.lower else { return String::new() };
+        let Some(rt) = crate::rt::find(helper) else { return String::new() };
+        let params = (m.params)(recv);
+        let ret = (m.ret)(recv);
+        self.rt_used(helper);
+
+        let saved = std::mem::take(&mut self.body);
+        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+
+        // The closure's environment is one slot holding the receiver, laid out
+        // the way a lambda's capture is.
+        let p = self.t();
+        self.line(format!("{p} = getelementptr inbounds %Env.{env}, ptr %env, i32 0, i32 0"));
+        let this = self.t();
+        self.line(format!("{this} = load ptr, ptr {p}"));
+
+        // A closure's ABI passes every number as a double, so a helper that
+        // wants an integer converts here rather than at every call.
+        let mut args = vec![format!("ptr {this}")];
+        for (i, (pt, want)) in params.iter().zip(rt.params.iter().skip(1)).enumerate() {
+            let outer = if pt.is_num() { "double" } else { pt.ll() };
+            let v = self.coerce(&format!("%p{i}"), outer, want);
+            args.push(format!("{want} {v}"));
+        }
+
+        let ret_outer = if ret.is_num() { "double" } else { ret.ll() };
+        if rt.ret == "void" {
+            self.line(format!("call void @{helper}({})", args.join(", ")));
+        } else {
+            let r = self.t();
+            self.line(format!("{r} = call {} @{helper}({})", rt.ret, args.join(", ")));
+            if ret != Ty::Void {
+                let v = self.coerce(&r, rt.ret, ret_outer);
+                self.line(format!("ret {ret_outer} {v}"));
+                let body = std::mem::replace(&mut self.body, saved);
+                self.tmp = saved_tmp;
+                let decls = thunk_params(&params);
+                return format!(
+                    "\ndefine internal {ret_outer} @{sym}({decls}) #0 {{\nentry:\n{body}}}\n"
+                );
+            }
+        }
+        self.line("ret void");
+        let body = std::mem::replace(&mut self.body, saved);
+        self.tmp = saved_tmp;
+        let decls = thunk_params(&params);
+        format!("\ndefine internal void @{sym}({decls}) #0 {{\nentry:\n{body}}}\n")
+    }
+
     fn fn_thunk(&mut self, name: &str) -> String {
         let Some(sig) = self.a.fns.get(name).cloned() else { return String::new() };
         let mut decls = vec!["ptr %env".to_string()];
@@ -3208,7 +3279,17 @@ fn eops_symbol(ty: &Ty) -> String {
     }
 }
 
-fn sanitise_ty(s: &str) -> String {
+/// A bound method's parameter list, in the form a closure is called with.
+fn thunk_params(params: &[Ty]) -> String {
+    let mut decls = vec!["ptr %env".to_string()];
+    for (i, p) in params.iter().enumerate() {
+        let outer = if p.is_num() { "double" } else { p.ll() };
+        decls.push(format!("{outer} %p{i}"));
+    }
+    decls.join(", ")
+}
+
+pub fn sanitise_ty(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect()

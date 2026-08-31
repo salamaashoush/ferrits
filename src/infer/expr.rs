@@ -155,7 +155,18 @@ impl<'a> Infer<'a> {
                     return self.tc_expr(&a.expression, hint);
                 }
                 let got = self.tc_expr(&a.expression, Some(&want));
-                if got != want && !(got.is_num() && want.is_num()) {
+                // A widening is an assignment written the other way round: a
+                // member as its sum, a subclass as its base, anything as an
+                // `unknown`. The conversion is the one an assignment would
+                // make, so there is no reinterpretation in it either.
+                //
+                // Narrowing is not here. `unknown as T` wants a tag test and a
+                // throw, and `Record<string, A> as Record<string, B>` is a
+                // wrong load rather than a missing feature.
+                if got != want
+                    && !(got.is_num() && want.is_num())
+                    && !self.compatible(&got, &want)
+                {
                     let (g, w) = (self.a.show(&got), self.a.show(&want));
                     self.err(a.span, format!("cannot reinterpret `{g}` as `{w}`"));
                 }

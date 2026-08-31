@@ -1025,6 +1025,7 @@ fn build_via_mir(
     e.envs = std::mem::take(&mut b.envs);
     e.frames = frames;
     e.fn_thunks = std::mem::take(&mut b.fn_thunks);
+    e.method_thunks = std::mem::take(&mut b.method_thunks);
     e.used_str_index = b.str_index_used;
     e.fast_math = fast_math;
     e.rc_check = rc_check;

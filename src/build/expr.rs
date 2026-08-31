@@ -358,6 +358,18 @@ impl<'a> Builder<'a> {
             }
             return (rv, ty, repr);
         }
+        // A value with the methods a structural type names becomes a witness:
+        // an object of that layout whose fields are those methods bound to the
+        // value. The layout is not the value's, so nothing here can be a
+        // retyping; what crosses is one object and one closure per method,
+        // built where the concrete type is still in hand.
+        if let Ty::Shape(i) = want.inner() {
+            if !matches!(ty.inner(), Ty::Shape(_) | Ty::Undef | Ty::Null | Ty::Never)
+                && self.a.is_method_shape(*i)
+            {
+                return self.witness(rv, ty, repr, *i, want, wr);
+            }
+        }
         match (want, &ty) {
             // Fields are laid out base first, so a `Derived*` is a valid
             // `Base*` and, once a test has proved which it is, back again.
@@ -482,6 +494,51 @@ impl<'a> Builder<'a> {
                     .flatten()
                     .filter(|m| members.contains(m))
             })
+    }
+
+    /// The object a value crosses into a structural type as.
+    ///
+    /// One closure per method, each over the value itself, and the code is a
+    /// thunk the emitter writes from the member's own lowering. The value is
+    /// captured the way a lambda captures, so the closure's release is the
+    /// environment's and the receiver is let go with the witness.
+    fn witness(
+        &mut self,
+        rv: RValue,
+        ty: Ty,
+        repr: Repr,
+        shape: u32,
+        want: &Ty,
+        wr: Repr,
+    ) -> (RValue, Ty, Repr) {
+        let recv = self.materialise(rv, ty.clone(), repr);
+        let Some(sh) = self.a.shapes.get(shape as usize).cloned() else {
+            return (RValue::Use(recv), want.clone(), wr);
+        };
+        let mut fields = Vec::new();
+        for f in &sh.fields {
+            let env_shape = self.envs.len() as u32;
+            self.envs.push(vec![crate::mir::EnvSlot {
+                ll: ty.inner().ll_repr(Repr::F64),
+                ty: ty.inner().clone(),
+                cell: false,
+            }]);
+            let func = format!(
+                "ts.bound.{}.{}",
+                crate::emit::sanitise_ty(&format!("{}", ty.inner())),
+                crate::infer::sanitise_name(&f.name)
+            );
+            self.method_thunks.insert(
+                func.clone(),
+                (ty.inner().clone(), f.name.clone(), env_shape),
+            );
+            fields.push(self.into_temp(
+                RValue::Closure { func, env: vec![recv.clone()], env_shape },
+                f.ty.clone(),
+                Repr::F64,
+            ));
+        }
+        (RValue::Object { shape, fields }, want.clone(), wr)
     }
 
     /// `x === y` where one side is a tagged cell and the other is a value of

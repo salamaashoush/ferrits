@@ -25,6 +25,7 @@ impl<'a> Builder<'a> {
             unwind: Vec::new(),
             unwind_entry: Vec::new(),
             fn_thunks: std::collections::BTreeSet::new(),
+            method_thunks: std::collections::BTreeMap::new(),
             str_index_used: false,
             cleanups: Vec::new(),
             strings: Vec::new(),
