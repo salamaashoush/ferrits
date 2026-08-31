@@ -295,8 +295,19 @@ impl<'a> Infer<'a> {
             // Every property of the literal has to be a value the record
             // holds. The layout is thrown away by the conversion, so what is
             // checked here is the field types and nothing about offsets.
+            // Every property has to be a value the record holds. A read of a
+            // record answers `V | undefined` here, `noUncheckedIndexedAccess`
+            // being the default, so a property that may be absent is one it
+            // holds too: `{ all: boolean | undefined }` is a
+            // `Record<string, boolean>` read the way this compiler reads one.
             (Ty::Shape(i), Ty::Dict(v)) => {
-                self.a.shapes[*i as usize].fields.clone().iter().all(|f| self.compatible(&f.ty, v))
+                let want = (**v).clone().opt();
+                self.a
+                    .shapes[*i as usize]
+                    .fields
+                    .clone()
+                    .iter()
+                    .all(|f| self.compatible(&f.ty, &want))
             }
             (Ty::Shape(i), Ty::Union(u)) => {
                 self.a.unions[*u as usize].members.iter().any(|(_, s)| s == i)
@@ -572,6 +583,11 @@ impl<'a> Infer<'a> {
                 let want = self.cur_ret();
                 match (&r.argument, want) {
                     (None, Ty::Void) => {}
+                    // A declared return that admits the absence is one a bare
+                    // `return` answers: `void | Promise<void>` is what a
+                    // handler is declared with and returning nothing is how
+                    // it leaves early.
+                    (None, ref t) if voidable_ret(t) => {}
                     (None, t) => self.err(r.span, format!("expected a `{}` return value", self.a.show(&t))),
                     (Some(e), Ty::Void) => {
                         self.tc_expr(e, None);

@@ -51,6 +51,13 @@ impl<'a> Infer<'a> {
         let mut out = Vec::new();
         for (i, want) in declared.iter().enumerate() {
             let Some(e) = c.arguments.get(i).and_then(|a| a.as_expression()) else { continue };
+            // An object literal has no layout until its position gives it
+            // one, so the hint builds it at the parameter's and there is
+            // nothing to specialise against. Only a value that already has a
+            // layout of its own can hand the callee a different one.
+            if matches!(e, Expression::ObjectExpression(_)) {
+                continue;
+            }
             if !matches!(want.inner(), Ty::Shape(_)) {
                 continue;
             }
@@ -100,6 +107,13 @@ impl<'a> Infer<'a> {
             let Some(e) = c.arguments.get(i).and_then(|a| a.as_expression()) else {
                 continue;
             };
+            // An object literal has no layout until its position gives it
+            // one, so the hint builds it at the parameter's and there is
+            // nothing to specialise against. Only a value that already has a
+            // layout of its own can hand the callee a different one.
+            if matches!(e, Expression::ObjectExpression(_)) {
+                continue;
+            }
             if !matches!(want.inner(), Ty::Shape(_)) {
                 continue;
             }

@@ -2361,7 +2361,16 @@ static int tsi_style_hex(TsString *name, char *out, size_t cap) {
 }
 
 TsString *ts_style_text(void *fmt, TsString *text, int32_t validate) {
-  if (validate && !isatty(1)) return text;
+  // The convention is that a helper borrows its arguments and the value it
+  // hands back belongs to the caller, so the paths that answer with the text
+  // unchanged take a reference to it. Without that the caller released a
+  // string it had never been given, and the block went back to the allocator
+  // while the array that held it still pointed at it: a help heading came out
+  // as whatever was written there next.
+  if (validate && !isatty(1)) {
+    ts_str_dup(text);
+    return text;
+  }
 
   // At most one style per name, and the names are read out of whichever shape
   // the tag says the format is. A hex colour has no entry in the table, so its
@@ -2400,7 +2409,10 @@ TsString *ts_style_text(void *fmt, TsString *text, int32_t validate) {
   } else {
     tsi_style_invalid();
   }
-  if (n == 0) return text;
+  if (n == 0) {
+    ts_str_dup(text);
+    return text;
+  }
 
   // A hex colour turns off with the same code a named foreground does.
   static const char *HEX_OFF = "\x1b[39m";
