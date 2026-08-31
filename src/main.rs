@@ -82,7 +82,6 @@ fn version_define() -> String {
 }
 
 fn main() {
-    let t0 = std::time::Instant::now();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
 
     // `tsllvm build|run|check|emit <file>`; a bare file argument still builds.
@@ -192,6 +191,30 @@ fn main() {
 
     let allocator = Allocator::default();
     let (graph, load_errors) = loader::load(&input, &allocator);
+    let t_load = std::time::Instant::now();
+    if std::env::var_os("TSLLVM_PHASES").is_some() {
+        let t = &graph.timing;
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        eprintln!(
+            "load: {:.1} ms (read {:.1}, parse {:.1}, semantic {:.1}, renumber {:.1}, \
+             scan {:.1}, resolve {:.1}, order {:.1})",
+            ms(t.total()),
+            ms(t.read),
+            ms(t.parse),
+            ms(t.semantic),
+            ms(t.renumber),
+            ms(t.scan),
+            ms(t.resolve),
+            ms(t.order),
+        );
+        eprintln!(
+            "  {} files, {} KB, {} specifiers, {} probes",
+            graph.units.len(),
+            t.bytes / 1024,
+            t.specifiers,
+            t.probes,
+        );
+    }
 
     let report = |e: &infer::Error| {
         let Some(u) = graph.units.get(e.file as usize) else {
@@ -225,7 +248,7 @@ fn main() {
     // for how long each half took, and it is what settled that the type
     // checker was not the cost.
     if std::env::var_os("TSLLVM_PHASES").is_some() {
-        eprintln!("infer: {} ms", t0.elapsed().as_millis());
+        eprintln!("infer: {} ms", t_load.elapsed().as_millis());
     }
 
     if show_repr {

@@ -16,6 +16,7 @@
 
 use rustc_hash::FxHashMap as HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
@@ -42,6 +43,35 @@ pub enum Dep {
     /// section says what every export is and the functions become code rather
     /// than something an engine reads later. See `src/wasm/`.
     Wasm(u32),
+}
+
+/// Where a load spent its time, and on how much.
+///
+/// Four costs live under one word here and the wrong one gets blamed:
+/// reading is syscalls against the page cache, parsing is the file's own
+/// bytes, resolving is a `stat` for every candidate path a specifier could
+/// have named, and the order is the graph rather than any file in it.
+/// `TSLLVM_PHASES` prints the split, and `probes` is the count that says
+/// whether a resolver cache would buy anything.
+#[derive(Default)]
+pub struct Timing {
+    pub read: Duration,
+    pub parse: Duration,
+    pub semantic: Duration,
+    pub renumber: Duration,
+    pub scan: Duration,
+    pub resolve: Duration,
+    pub order: Duration,
+    pub bytes: usize,
+    pub specifiers: usize,
+    pub probes: usize,
+}
+
+impl Timing {
+    pub fn total(&self) -> Duration {
+        self.read + self.parse + self.semantic + self.renumber + self.scan + self.resolve
+            + self.order
+    }
 }
 
 pub struct Unit<'a> {
@@ -83,6 +113,7 @@ pub struct Graph<'a> {
     /// Every `.wasm` file the program names, in the order they were reached,
     /// which is the order their instantiation runs in.
     pub wasm: Vec<crate::wasm::Instance>,
+    pub timing: Timing,
 }
 
 impl<'a> Graph<'a> {
@@ -136,21 +167,28 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         // an unvisited node did before there was more than one file.
         node_base: 1,
         sym_base: 0,
+        timing: Timing::default(),
     };
 
     let entry = absolute(entry);
     if l.add(&entry, None).is_none() {
-        return (Graph { units: l.units, order: Vec::new(), wasm: l.wasm }, l.errors);
+        return (
+            Graph { units: l.units, order: Vec::new(), wasm: l.wasm, timing: l.timing },
+            l.errors,
+        );
     }
 
     let mut next = 0;
     while next < l.units.len() {
         let id = next as FileId;
         next += 1;
+        let t = Instant::now();
         let specs = {
             let u = &l.units[id as usize];
             specifiers(u.program, &u.semantic, id, &mut l.errors)
         };
+        l.timing.scan += t.elapsed();
+        l.timing.specifiers += specs.len();
         let dir = l.units[id as usize].path.parent().unwrap_or(Path::new(".")).to_path_buf();
         for (spec, span) in specs {
             if l.units[id as usize].dep(&spec).is_some() {
@@ -164,11 +202,22 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
     }
 
     if !l.errors.is_empty() {
-        return (Graph { units: l.units, order: Vec::new(), wasm: l.wasm }, l.errors);
+        return (
+            Graph { units: l.units, order: Vec::new(), wasm: l.wasm, timing: l.timing },
+            l.errors,
+        );
     }
-    match order(&l.units) {
-        Ok(order) => (Graph { units: l.units, order, wasm: l.wasm }, Vec::new()),
-        Err(e) => (Graph { units: l.units, order: Vec::new(), wasm: l.wasm }, vec![e]),
+    let t = Instant::now();
+    let sorted = order(&l.units);
+    l.timing.order = t.elapsed();
+    match sorted {
+        Ok(order) => {
+            (Graph { units: l.units, order, wasm: l.wasm, timing: l.timing }, Vec::new())
+        }
+        Err(e) => (
+            Graph { units: l.units, order: Vec::new(), wasm: l.wasm, timing: l.timing },
+            vec![e],
+        ),
     }
 }
 
@@ -181,6 +230,7 @@ struct Loader<'a> {
     errors: Vec<Error>,
     node_base: usize,
     sym_base: usize,
+    timing: Timing,
 }
 
 impl<'a> Loader<'a> {
@@ -193,7 +243,10 @@ impl<'a> Loader<'a> {
             self.err(from, span, format!("`{spec}` is not one of the node modules this compiler implements"));
             return None;
         }
-        let path = match resolve(dir, spec) {
+        let t = Instant::now();
+        let resolved = resolve(dir, spec, &mut self.timing.probes);
+        self.timing.resolve += t.elapsed();
+        let path = match resolved {
             Some(p) => p,
             None => {
                 self.err(from, span, format!("cannot resolve `{spec}` from {}", dir.display()));
@@ -248,7 +301,10 @@ impl<'a> Loader<'a> {
         if let Some(id) = self.by_path.get(&path) {
             return Some(*id);
         }
-        let text = match std::fs::read_to_string(&path) {
+        let t = Instant::now();
+        let read = std::fs::read_to_string(&path);
+        self.timing.read += t.elapsed();
+        let text = match read {
             Ok(s) => s,
             Err(e) => {
                 match from {
@@ -262,6 +318,7 @@ impl<'a> Loader<'a> {
                 return None;
             }
         };
+        self.timing.bytes += text.len();
         let source: &'a str = self.alloc.alloc_str(&text);
 
         let mut source_type = SourceType::from_path(&path).unwrap_or_else(|_| SourceType::ts());
@@ -271,7 +328,9 @@ impl<'a> Loader<'a> {
         if !source_type.is_commonjs() {
             source_type = source_type.with_module(true);
         }
+        let t = Instant::now();
         let parsed = Parser::new(self.alloc, source, source_type).parse();
+        self.timing.parse += t.elapsed();
         let id = self.units.len() as FileId;
         if !parsed.diagnostics.is_empty() {
             for d in &parsed.diagnostics {
@@ -285,16 +344,20 @@ impl<'a> Loader<'a> {
         // The node table is what makes the renumbering below possible: without
         // it the builder still hands every node an id but keeps no way to
         // reach them all afterwards.
+        let t = Instant::now();
         let semantic = SemanticBuilder::new().with_build_nodes(true).build(program).semantic;
+        self.timing.semantic += t.elapsed();
 
         // One node id space for the whole program. `AstNode::id` is the number
         // the builder recorded, which our writes do not disturb, so this is a
         // straight relabelling.
+        let t = Instant::now();
         let base = self.node_base;
         for (nid, node) in semantic.nodes().iter_enumerated() {
             node.kind().set_node_id(NodeId::from_usize(base + nid.index()));
         }
         self.node_base += semantic.nodes().len();
+        self.timing.renumber += t.elapsed();
 
         let sym_base = self.sym_base;
         self.sym_base += semantic.scoping().symbols_len();
@@ -544,23 +607,31 @@ fn shortest(p: &Path) -> String {
 
 // --------------------------------------------------------------- resolution
 
-fn resolve(dir: &Path, spec: &str) -> Option<PathBuf> {
+/// `probes` counts every candidate path this asks the filesystem about, which
+/// is the cost of resolution rather than the specifier count: a bare specifier
+/// walks a `node_modules` chain and each rung is a directory test.
+fn resolve(dir: &Path, spec: &str, probes: &mut usize) -> Option<PathBuf> {
     if spec.starts_with('.') || spec.starts_with('/') {
         let p = if spec.starts_with('/') { PathBuf::from(spec) } else { dir.join(spec) };
-        return as_file(&p).or_else(|| as_dir(&p));
+        return as_file(&p, probes).or_else(|| as_dir(&p, probes));
     }
-    from_node_modules(dir, spec)
+    from_node_modules(dir, spec, probes)
+}
+
+fn is_file(p: &Path, probes: &mut usize) -> bool {
+    *probes += 1;
+    p.is_file()
 }
 
 /// A specifier that names a file, including the TypeScript rule that `./m.js`
 /// means the `./m.ts` it was compiled from.
-fn as_file(p: &Path) -> Option<PathBuf> {
+fn as_file(p: &Path, probes: &mut usize) -> Option<PathBuf> {
     let s = p.to_string_lossy().to_string();
     // A `.wasm` file wins over anything spelled from it. The sidecar
     // `add.wasm.d.ts` that lets `tsc` type the import is a candidate for
     // `./add.wasm` under the same rule that finds `./m.d.ts` for `./m`, and
     // taking it would compile the declarations and none of the module.
-    if p.extension().is_some_and(|e| e == WASM_EXT) && p.is_file() {
+    if p.extension().is_some_and(|e| e == WASM_EXT) && is_file(p, probes) {
         return Some(p.to_path_buf());
     }
     let mut cands: Vec<PathBuf> = Vec::new();
@@ -590,16 +661,16 @@ fn as_file(p: &Path) -> Option<PathBuf> {
     for ext in ["d.ts", "d.mts", "d.cts"] {
         cands.push(PathBuf::from(format!("{s}.{ext}")));
     }
-    cands.into_iter().find(|c| c.is_file())
+    cands.into_iter().find(|c| is_file(c, probes))
 }
 
-fn as_dir(p: &Path) -> Option<PathBuf> {
-    if p.join("package.json").is_file() {
-        if let Some(m) = pkg_entry(p, None) {
+fn as_dir(p: &Path, probes: &mut usize) -> Option<PathBuf> {
+    if is_file(&p.join("package.json"), probes) {
+        if let Some(m) = pkg_entry(p, None, probes) {
             return Some(m);
         }
     }
-    as_file(&p.join("index"))
+    as_file(&p.join("index"), probes)
 }
 
 /// Splits `@scope/pkg/sub/path` into the package and the subpath.
@@ -614,23 +685,26 @@ fn split_pkg(spec: &str) -> (String, Option<String>) {
     }
 }
 
-fn from_node_modules(dir: &Path, spec: &str) -> Option<PathBuf> {
+fn from_node_modules(dir: &Path, spec: &str, probes: &mut usize) -> Option<PathBuf> {
     let (pkg, sub) = split_pkg(spec);
     let mut here = Some(dir);
     while let Some(d) = here {
         for prefix in [pkg.clone(), format!("@types/{}", pkg.replace('/', "__"))] {
             let root = d.join("node_modules").join(&prefix);
+            *probes += 1;
             if !root.is_dir() {
                 continue;
             }
-            if let Some(p) = pkg_entry(&root, sub.as_deref()) {
+            if let Some(p) = pkg_entry(&root, sub.as_deref(), probes) {
                 return Some(p);
             }
             if let Some(s) = &sub {
-                if let Some(p) = as_file(&root.join(s)).or_else(|| as_dir(&root.join(s))) {
+                if let Some(p) =
+                    as_file(&root.join(s), probes).or_else(|| as_dir(&root.join(s), probes))
+                {
                     return Some(p);
                 }
-            } else if let Some(p) = as_file(&root.join("index")) {
+            } else if let Some(p) = as_file(&root.join("index"), probes) {
                 return Some(p);
             }
         }
@@ -642,7 +716,8 @@ fn from_node_modules(dir: &Path, spec: &str) -> Option<PathBuf> {
 /// What a package's own manifest says its entry point is. `exports` wins where
 /// it exists, because a package that publishes one has opted out of having its
 /// internals reached any other way.
-fn pkg_entry(root: &Path, sub: Option<&str>) -> Option<PathBuf> {
+fn pkg_entry(root: &Path, sub: Option<&str>, probes: &mut usize) -> Option<PathBuf> {
+    *probes += 1;
     let text = std::fs::read_to_string(root.join("package.json")).ok()?;
     let json = Json::parse(&text)?;
     let key = match sub {
@@ -651,7 +726,7 @@ fn pkg_entry(root: &Path, sub: Option<&str>) -> Option<PathBuf> {
     };
     if let Some(exports) = json.get("exports") {
         if let Some(target) = export_target(exports, &key) {
-            if let Some(p) = as_file(&root.join(target.trim_start_matches("./"))) {
+            if let Some(p) = as_file(&root.join(target.trim_start_matches("./")), probes) {
                 return Some(p);
             }
         }
@@ -663,8 +738,8 @@ fn pkg_entry(root: &Path, sub: Option<&str>) -> Option<PathBuf> {
     // run, and `main` is where the code is.
     for field in ["module", "main", "types", "typings"] {
         if let Some(Json::Str(v)) = json.get(field) {
-            if let Some(p) =
-                as_file(&root.join(v.trim_start_matches("./"))).or_else(|| as_dir(&root.join(v)))
+            if let Some(p) = as_file(&root.join(v.trim_start_matches("./")), probes)
+                .or_else(|| as_dir(&root.join(v), probes))
             {
                 return Some(p);
             }
