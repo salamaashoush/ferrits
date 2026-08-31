@@ -7,7 +7,7 @@ asked to do is as close as two languages allow.
 """
 import os, sys, shutil, random
 
-def gen(root, n, fanout=3, seed=7):
+def gen(root, n, fanout=3, seed=7, style="ts"):
     rng = random.Random(seed)
     ts = os.path.join(root, "ts")
     mj = os.path.join(root, "mjs")
@@ -33,12 +33,27 @@ def gen(root, n, fanout=3, seed=7):
             deps = sorted(set(deps))
         def rel(j):
             return os.path.relpath(os.path.join(where(j), "m%04d" % j), sub)
-        imp_ts, imp_mjs, use = [], [], []
+        # How the specifier spells the file it names. All three are written by
+        # real programs and they do not cost the same to resolve: `.js` is what
+        # `tsc` under nodenext requires, `.ts` is what deno, bun and node's own
+        # type stripping take, and bare is what CommonJS and every bundler
+        # before them accepted.
+        suffix = {"ts": ".ts", "js": ".js", "bare": ""}[style]
+        imp_ts, imp_mjs, use, call = [], [], [], []
         for j in deps:
-            imp_ts.append('import { f%04d, K%04d } from "./%s.ts";' % (j, j, rel(j)))
+            imp_ts.append('import { f%04d, K%04d } from "./%s%s";' % (j, j, rel(j), suffix))
             imp_mjs.append('import { f%04d, K%04d } from "./%s.mjs";' % (j, j, rel(j)))
-            use.append("f%04d(x) + K%04d" % (j, j))
+            use.append("K%04d" % j)
+            call.append("f%04d(1)" % j)
+        # Only the dependencies' constants, never their functions: a chain of
+        # calls one module deep per edge is exponential in the graph's depth,
+        # and what that measures is arithmetic rather than loading. The engines
+        # spent seven minutes on one 257-module run before this line said
+        # `use` instead of `call`.
         body = " + ".join(use) if use else "x * 2"
+        # One call per edge, and the callee calls nothing, so the whole program
+        # is linear in the edge count however deep the graph is.
+        reach = " + ".join(call) if call else "0"
         common = [
             "",
             "export const K%04d = %d;" % (i, i % 97),
@@ -65,7 +80,7 @@ def gen(root, n, fanout=3, seed=7):
             "  for (let k = 0; k < 4; k++) {",
             "    t = t + a * k - b;",
             "  }",
-            "  return t + f%04d(a);" % i,
+            "  return t + f%04d(a) + (%s);" % (i, reach),
             "}",
         ]
         mjs_body = common + [
@@ -87,7 +102,7 @@ def gen(root, n, fanout=3, seed=7):
             "  for (let k = 0; k < 4; k++) {",
             "    t = t + a * k - b;",
             "  }",
-            "  return t + f%04d(a);" % i,
+            "  return t + f%04d(a) + (%s);" % (i, reach),
             "}",
         ]
         open(os.path.join(ts, sub, "m%04d.ts" % i), "w").write("\n".join(imp_ts + ts_body) + "\n")
@@ -95,7 +110,7 @@ def gen(root, n, fanout=3, seed=7):
     # The entry imports the last module of each directory, so every module is
     # reachable and the graph has a wide root rather than one chain.
     tops = [n - 1]
-    ent_ts = ['import { g%04d } from "./%s/m%04d.ts";' % (i, where(i), i) for i in tops]
+    ent_ts = ['import { g%04d } from "./%s/m%04d%s";' % (i, where(i), i, suffix) for i in tops]
     ent_mjs = ['import { g%04d } from "./%s/m%04d.mjs";' % (i, where(i), i) for i in tops]
     tail = ["", "let s = 0;"] + ["s = s + g%04d(%d, %d);" % (i, i % 7, i % 5) for i in tops] + [
         "console.log(s);"]
@@ -103,4 +118,4 @@ def gen(root, n, fanout=3, seed=7):
     open(os.path.join(mj, "main.mjs"), "w").write("\n".join(ent_mjs + tail) + "\n")
 
 if __name__ == "__main__":
-    gen(sys.argv[1], int(sys.argv[2]))
+    gen(sys.argv[1], int(sys.argv[2]), style=sys.argv[3] if len(sys.argv) > 3 else "ts")

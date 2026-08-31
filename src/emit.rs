@@ -17,6 +17,25 @@ use crate::infer::Analysis;
 use crate::mir::*;
 use crate::rt;
 use crate::ty::{Repr, Ty};
+
+/// The metadata nodes that are the same in every module, and the numbering the
+/// alias sets take around them.
+///
+/// These used to be `!900`, `!901` and `!902`, written as literals, while an
+/// alias set took `n * 2 + 1` and `n * 2 + 2` counting from zero. The two
+/// numberings are independent, so a program with 450 distinct field sets wrote
+/// `!900` twice and LLVM refused the module with `Metadata id is already
+/// used`. A 513-file generated graph was the first thing here big enough to do
+/// it. Fixed nodes are low and alias sets start above them, so the two cannot
+/// meet however many sets a program has.
+pub const MD_RANGE: u32 = 1;
+pub const MD_EMPTY: u32 = 2;
+pub const MD_COLD: u32 = 3;
+
+/// The access tag of alias set `n`. Its type node is the one below it.
+fn tbaa_tag(n: u32) -> u32 {
+    n * 2 + MD_COLD + 2
+}
 /// What the `null` literal is: the singleton's `TsString` part, eight bytes in,
 /// so that the count a compiler-laid-out value keeps before its pointer exists
 /// and reads as zero.
@@ -631,19 +650,19 @@ impl<'a> Emitter<'a> {
         m.push_str("\n!0 = !{!\"tsllvm\"}\n");
         // A length is never negative and never absurd, which is what the loop
         // machinery needs to compute a trip count.
-        m.push_str("!900 = !{i64 0, i64 4611686018427387904}\n");
-        m.push_str("!901 = !{}\n");
+        let _ = writeln!(m, "!{MD_RANGE} = !{{i64 0, i64 4611686018427387904}}");
+        let _ = writeln!(m, "!{MD_EMPTY} = !{{}}");
         // A bounds check that fails ends the program, so the taken edge is the
         // cold one and the fall-through is what the layout should favour.
         if !self.wasm_ir.is_empty() {
-            m.push_str("!902 = !{!\"branch_weights\", i32 1, i32 2000}\n");
+            let _ = writeln!(m, "!{MD_COLD} = !{{!\"branch_weights\", i32 1, i32 2000}}");
         }
         let mut sets: Vec<(&String, &u32)> = self.tbaa.iter().collect();
         sets.sort_by_key(|(_, n)| **n);
         for (name, n) in sets {
-            let ty = n * 2 + 1;
+            let ty = tbaa_tag(*n) - 1;
             let _ = writeln!(m, "!{ty} = !{{!\"{name}\", !0}}");
-            let _ = writeln!(m, "!{} = !{{!{ty}, !{ty}, i64 0}}", n * 2 + 2);
+            let _ = writeln!(m, "!{} = !{{!{ty}, !{ty}, i64 0}}", tbaa_tag(*n));
         }
         m
     }
@@ -1175,7 +1194,7 @@ impl<'a> Emitter<'a> {
     fn tbaa(&mut self, name: &str) -> String {
         let next = self.tbaa.len() as u32;
         let n = *self.tbaa.entry(name.to_string()).or_insert(next);
-        format!(", !tbaa !{}", n * 2 + 2)
+        format!(", !tbaa !{}", tbaa_tag(n))
     }
 
     /// Keyed on what the payload holds rather than on what a read produces, so
@@ -2227,7 +2246,7 @@ impl<'a> Emitter<'a> {
         let data = self.t();
         // The payload is never null: an empty array still has a buffer, which
         // is what lets the bounds check fold rather than testing the pointer.
-        self.line(format!("{data} = load ptr, ptr {dp}{tag}, !nonnull !901"));
+        self.line(format!("{data} = load ptr, ptr {dp}{tag}, !nonnull !{MD_EMPTY}"));
         let p = self.t();
         self.line(format!("{p} = getelementptr inbounds {ll}, ptr {data}, i64 {idx}"));
         p
@@ -2368,7 +2387,7 @@ impl<'a> Emitter<'a> {
                 ));
                 let tag = self.tbaa("ts.array.header");
                 let t = self.t();
-                self.line(format!("{t} = load i64, ptr {p}{tag}, !range !900"));
+                self.line(format!("{t} = load i64, ptr {p}{tag}, !range !{MD_RANGE}"));
                 (t, "i64".into())
             }
             RValue::Cast { op, val } => {

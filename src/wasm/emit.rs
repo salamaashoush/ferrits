@@ -713,7 +713,8 @@ impl<'a> Gen<'a> {
     pub(super) fn guard(&mut self, cond: &str, slug: &'static str) {
         let t = self.trap_to(slug);
         let ok = self.label("ok");
-        self.line(format!("br i1 {cond}, label %{t}, label %{ok}, !prof !902"));
+        let md_cold = crate::emit::MD_COLD;
+        self.line(format!("br i1 {cond}, label %{t}, label %{ok}, !prof !{md_cold}"));
         self.open(&ok);
     }
 
