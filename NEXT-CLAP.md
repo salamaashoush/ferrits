@@ -25,7 +25,25 @@ It also finishes: nine test files and a `mitata` benchmark already exist, so
 
 ## Where this stands, measured rather than guessed
 
-**Fifteen errors left**, from 68. What is above this line was written when the
+**The four `as` errors are gone, and they were the library's.**
+`parseResult.args as ParsedArgs<ArgsDef>` asserted something false rather than
+unproven: `InferArgValue` tested `A['action']` and `A['type']`, which are
+indexed accesses rather than naked type parameters, so the conditional never
+distributed and `ParsedArgs<ArgsDef>` came out `Record<string, string>` for a
+value that is a `string | number | boolean | string[]`. tsc agrees, which is
+what makes it clap-ts's bug and not this compiler's reading of it.
+
+Splitting it into `ArgValueOf<Act, Ty>` puts each union behind a naked
+parameter and both assertions delete. That is committed in clap-ts on the
+branch `distributive-arg-inference`, with every literal's answer checked both
+directions and its 612 tests passing; `main` there does not have it. This
+compiler grew distribution in the same commit, because without it the base case
+still answered `string` and the cast error only became an assignment error.
+
+So the premise held after all: the library chose the work, and what it asked
+for was a bug fix rather than a change to suit the compiler.
+
+**Eleven errors left**, from 68. What is above this line was written when the
 node surface was the thing in the way and the type system was next; the type
 system is most of the way through now, and what is left is a short list rather
 than a shape. In order of what each costs:
@@ -36,13 +54,7 @@ than a shape. In order of what each costs:
   `{ type id, payload }`, and a table from the id to that type's counting pair,
   the word `typeof` answers and the class `instanceof` compares against.
   `instanceof` on an `unknown` is the same three lines.
-- **`Record<string, A> as Record<string, B>`** (4, at two sites). Refused on
-  purpose: the values are tagged cells one side and `TsString *` the other, so
-  it is a wrong load rather than a missing feature. What would make
-  `runner.ts` compile is either a checked conversion, which builds a second
-  record and loses the identity, or `runCommand` taking the wider type. The
-  second is a change to clap-ts and this file's premise says the library
-  chooses; the decision is open and belongs in "Divergences, named" either way.
+  This is the only one of the four that is a feature rather than a line.
 - **A layout narrowed to a subset of its fields** (2). `RunIO` into
   `{ stdout, stderr }`. Layout order is alphabetical, so the shared fields are
   not at the shared offsets and the prefix rule cannot fire. Monomorphising the
