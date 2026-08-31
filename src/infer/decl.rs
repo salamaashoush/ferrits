@@ -150,6 +150,27 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// What a file exports under one name, read across the pair.
+    ///
+    /// A `.js` and the `.d.ts` beside it are one module in two halves: the
+    /// code half exports the functions and the classes, and the declaration
+    /// half is the only place the types are. An import naming either has to
+    /// find it, so the value halves come from the file the specifier resolved
+    /// to and the type halves fall back to `Unit::types`. A `.ts` types itself
+    /// and has no other half, which is nearly every import in every program
+    /// here.
+    fn export_of(&self, from: FileId, name: &str) -> Export<'a> {
+        let mut e = self.exports[from as usize].get(name).cloned().unwrap_or_default();
+        let Some(d) = self.graph.unit(from).types else { return e };
+        let Some(t) = self.exports[d as usize].get(name) else { return e };
+        e.shape = e.shape.or(t.shape);
+        e.alias = e.alias.or(t.alias);
+        e.generic_alias = e.generic_alias.or_else(|| t.generic_alias.clone());
+        e.generic_shape = e.generic_shape.or(t.generic_shape);
+        e.enumeration = e.enumeration.or_else(|| t.enumeration.clone());
+        e
+    }
+
     /// Binds one imported name into the importing file's scopes.
     fn bind_import(
         &mut self,
@@ -193,7 +214,8 @@ impl<'a> Infer<'a> {
             }
             Dep::File(f) => f,
         };
-        let Some(e) = self.exports[from as usize].get(name).cloned() else {
+        let e = self.export_of(from, name);
+        if e.is_empty() {
             let what = self.graph.unit(from).display();
             // A JSON module's whole surface is its default export, which is
             // what node gives it; a named import of one is a syntax error
@@ -207,7 +229,7 @@ impl<'a> Infer<'a> {
             }
             self.err(span, format!("`{name}` is not exported by {what}"));
             return;
-        };
+        }
         // A declaration file asserts that something exists; it does not carry
         // the code. Trusting it for layout is how this segfaults on someone
         // else's package, so a value that crosses that boundary is an error
@@ -295,8 +317,7 @@ impl<'a> Infer<'a> {
                     for sp in &d.specifiers {
                         let local = export_name(&sp.local);
                         let exported = export_name(&sp.exported);
-                        let e =
-                            self.exports[from as usize].get(&local).cloned().unwrap_or_default();
+                        let e = self.export_of(from, &local);
                         self.record_export(&exported, e, sp.span, Some(from));
                     }
                 }
@@ -2206,18 +2227,43 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn param_types(&mut self, params: &'a FormalParameters<'a>) -> Vec<Ty> {
+        let mut missing = Vec::new();
+        let mut out = self.param_types_where(params, &mut missing);
+        for (i, span) in missing {
+            self.err(span, "parameter needs a type annotation");
+            // What the parameter was before there was anywhere else to look.
+            out[i] = match out[i].nullish() {
+                Some(n) => Ty::Opt(Box::new(Ty::Num), n),
+                None => Ty::Num,
+            };
+        }
+        out
+    }
+
+    /// The same, leaving the parameters that said nothing for the caller to
+    /// answer, with [`PENDING`] standing in each one's place.
+    ///
+    /// Split out because a JavaScript file carries no annotations at all: what
+    /// is missing there is not an authoring mistake to report but a question
+    /// the call sites answer, and `infer_params` is what asks them.
+    fn param_types_where(
+        &mut self,
+        params: &'a FormalParameters<'a>,
+        missing: &mut Vec<(usize, Span)>,
+    ) -> Vec<Ty> {
         let mut out: Vec<Ty> = params
             .items
             .iter()
-            .map(|p| {
+            .enumerate()
+            .map(|(i, p)| {
                 let t = match &p.type_annotation {
                     Some(a) => self.resolve(&a.type_annotation),
                     None => match &p.initializer {
                         // `function f(n = 1)` gives `n` the initialiser's type.
                         Some(e) => self.tc_expr(e, None),
                         None => {
-                            self.err(p.span, "parameter needs a type annotation");
-                            Ty::Num
+                            missing.push((i, p.span));
+                            PENDING
                         }
                     },
                 };
@@ -2904,8 +2950,16 @@ impl<'a> Infer<'a> {
                     self.file = save;
                     (p, r)
                 }
+                // Nothing describes this one but the calls that reach it,
+                // which in a whole-program compiler are all in hand.
+                // `infer_params` reads them; what it cannot settle keeps the
+                // diagnostic the parameter has today.
                 None => {
-                    let p = self.param_types(&f.params);
+                    let mut missing = Vec::new();
+                    let p = self.param_types_where(&f.params, &mut missing);
+                    if !missing.is_empty() {
+                        self.defer_params(name.clone(), missing);
+                    }
                     let r = match &f.return_type {
                         Some(a) => self.resolve(&a.type_annotation),
                         None => Ty::Void,

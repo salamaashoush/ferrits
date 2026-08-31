@@ -2460,6 +2460,23 @@ impl<'a> Infer<'a> {
                 }
             }
             if let Some(sig) = self.fn_sig(&name).cloned().filter(|_| !shadowed) {
+                // While `infer_params` is running, a call to a function whose
+                // parameters have no types is the evidence rather than
+                // something to check: the arguments are typed for what they
+                // say, and nothing is checked or specialised against a
+                // parameter that is not decided yet.
+                if self.probing {
+                    if let Some(key) = self.fn_key(&name).cloned() {
+                        if self.unsettled.contains(&key) {
+                            self.observe_args(&key, c);
+                            // Its return is not decided either: a body typed
+                            // against a parameter that is still a placeholder
+                            // answers nothing worth believing, and `PENDING`
+                            // is what the caller reads as "not yet".
+                            return PENDING;
+                        }
+                    }
+                }
                 // A structural parameter handed a layout that merely contains
                 // it compiles the callee again against that layout, the same
                 // way a type argument picks a body. `runMain` is not generic
@@ -2557,20 +2574,7 @@ impl<'a> Infer<'a> {
                 }
             }
         }
-        // The body returns `T` and the caller gets `Promise<T>`. Doing it here
-        // rather than at each kind of call site is what makes an `async`
-        // method behave like an `async` function, which it did not.
-        if sig.is_generator {
-            return if sig.is_async {
-                Ty::AsyncGen(Box::new(sig.yields.clone()))
-            } else {
-                Ty::Gen(Box::new(sig.yields.clone()))
-            };
-        }
-        if sig.is_async {
-            return Ty::Promise(Box::new(sig.ret.clone()));
-        }
-        sig.ret.clone()
+        sig_result(sig)
     }
 
     /// `taskGroup<T>(async (group) => { ... })`.
@@ -2729,6 +2733,25 @@ impl<'a> Infer<'a> {
         }
         ret
     }
+}
+
+/// What a caller of this signature gets back.
+///
+/// The body returns `T` and the caller gets `Promise<T>`. Doing it here rather
+/// than at each kind of call site is what makes an `async` method behave like
+/// an `async` function, which it did not.
+fn sig_result(sig: &FnSig) -> Ty {
+    if sig.is_generator {
+        return if sig.is_async {
+            Ty::AsyncGen(Box::new(sig.yields.clone()))
+        } else {
+            Ty::Gen(Box::new(sig.yields.clone()))
+        };
+    }
+    if sig.is_async {
+        return Ty::Promise(Box::new(sig.ret.clone()));
+    }
+    sig.ret.clone()
 }
 
 /// The string a literal writes for a given property, when it writes one

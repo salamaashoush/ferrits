@@ -1113,7 +1113,7 @@ fn order(units: &[Unit<'_>]) -> Result<Vec<FileId>, Error> {
         if mark[root as usize] != Mark::None {
             continue;
         }
-        stack.push((root, deps_of(&units[root as usize]), 0));
+        stack.push((root, deps_of(units, root), 0));
         mark[root as usize] = Mark::Open;
         path.push(root);
         while let Some((id, kids, i)) = stack.last_mut() {
@@ -1139,7 +1139,7 @@ fn order(units: &[Unit<'_>]) -> Result<Vec<FileId>, Error> {
                     Mark::None => {
                         mark[k as usize] = Mark::Open;
                         path.push(k);
-                        stack.push((k, deps_of(&units[k as usize]), 0));
+                        stack.push((k, deps_of(units, k), 0));
                     }
                 }
             } else {
@@ -1154,10 +1154,34 @@ fn order(units: &[Unit<'_>]) -> Result<Vec<FileId>, Error> {
     Ok(out)
 }
 
-fn deps_of(u: &Unit<'_>) -> Vec<FileId> {
+/// What one file needs collected before it, which is its dependencies and the
+/// declaration standing beside each of them.
+///
+/// A `.js` and its `.d.ts` are one module read in two halves, and the type
+/// half is what a name in a signature is resolved against: `parser.d.ts` says
+/// `CommandDef` and means the interface `types.d.ts` exports, reached through
+/// a specifier naming `./types.js`. Without these edges the declaration is
+/// ordered by its code dependencies alone and lands before the declarations it
+/// names, which reads as `unknown type` on a package that is perfectly well
+/// typed.
+fn deps_of(units: &[Unit<'_>], id: FileId) -> Vec<FileId> {
+    let u = &units[id as usize];
     let mut v: Vec<FileId> = Vec::new();
+    let push = |v: &mut Vec<FileId>, f: FileId| {
+        if f != id && !v.contains(&f) {
+            v.push(f);
+        }
+    };
+    // The file's own declaration, because `collect_fns` resolves a signature
+    // in the declaration's scope rather than in this file's.
+    if let Some(d) = u.types {
+        push(&mut v, d);
+    }
     for (_, d) in &u.deps {
         if let Dep::File(f) = d {
+            if let Some(t) = units[*f as usize].types {
+                push(&mut v, t);
+            }
             if !v.contains(f) {
                 v.push(*f);
             }

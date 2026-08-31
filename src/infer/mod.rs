@@ -813,6 +813,51 @@ impl Export<'_> {
     }
 }
 
+/// What a parameter is while nothing has said yet.
+///
+/// The bottom type stands in because it is the one that says nothing: a slot
+/// holding it has no call site behind it, so joining it with what a call site
+/// did pass is that. Nothing reaches type checking still holding one, because
+/// a parameter that never settles is the error it is today.
+pub(super) const PENDING: Ty = Ty::Never;
+
+/// How far a parameter type is carried inward from the declared boundary.
+///
+/// One round settles the helpers called from what settled last, so this is the
+/// depth of the helper chain a package may have and still compile: the four
+/// levels between `clap-ts`'s exported surface and its `readEnv` sit well
+/// inside it. Bounded rather than run to exhaustion because a bounded answer
+/// beats an unbounded search and the refusal over the cap is free, being the
+/// diagnostic the parameter had anyway.
+const PARAM_DEPTH: usize = 16;
+
+/// A function whose parameters were written without types, and what the calls
+/// that reach it have said about them so far.
+///
+/// A published `dist/` is made of these: `tsc` erases the annotations into the
+/// `.js` and re-declares only the exports into the `.d.ts`, so about a quarter
+/// of a package's functions have a description anywhere and the rest are
+/// described only by the arguments they are handed.
+struct Pending {
+    /// The key the signature is filed under in `Analysis::fns`.
+    key: String,
+    /// The file the function was written in, which is where its diagnostic
+    /// points.
+    file: FileId,
+    slots: Vec<Slot>,
+}
+
+/// One parameter that said nothing, and what the call sites made of it.
+struct Slot {
+    at: usize,
+    span: Span,
+    /// What every call site so far agreed the argument was.
+    seen: Option<Ty>,
+    /// The first two that did not agree, which is a refusal rather than a
+    /// union: a union here would be a guess about a type nobody wrote down.
+    clash: Option<(Ty, Ty)>,
+}
+
 pub struct Infer<'a> {
     graph: &'a Graph<'a>,
     /// Switches that name every value their discriminant can take, by file
@@ -929,6 +974,21 @@ pub struct Infer<'a> {
     scope: u32,
     this_sym: Vec<Ty>,
     loop_facts: Vec<LoopFact>,
+    /// Functions still waiting on their call sites, in the order they were
+    /// declared.
+    ///
+    /// A `Vec` rather than a map because `infer_params` walks it to a
+    /// fixpoint and `reproducible.sh` holds this compiler to emitting the same
+    /// module for the same source: a fixpoint whose result depends on hash
+    /// iteration order would break that gate intermittently, which is the
+    /// worst way to break it.
+    pending: Vec<Pending>,
+    /// The keys in `pending` that have not settled, for the lookup the walk
+    /// does at every call. Read, never iterated.
+    unsettled: HashSet<String>,
+    /// Whether the walk is collecting what call sites pass rather than
+    /// checking a program.
+    probing: bool,
     /// Lambdas written inline as an array method's callback.
     ///
     /// Every closure takes and returns a `number` as a double, because a
@@ -1068,6 +1128,9 @@ fn analyze_once<'a>(
         this_sym: Vec::new(),
         loop_facts: Vec::new(),
         elem_cb: HashSet::default(),
+        pending: Vec::new(),
+        unsettled: HashSet::default(),
+        probing: false,
         plain_fns: HashMap::default(),
         assuming: std::cell::RefCell::new(HashSet::default()),
         const_ctx: false,
@@ -1107,6 +1170,13 @@ fn analyze_once<'a>(
     // here, where there is nothing to point at.
     inf.code = graph.order.iter().copied().filter(|f| !graph.unit(*f).declaration).collect();
     inf.resolve_hierarchy();
+    // A parameter with no annotation is settled from the calls that reach it,
+    // before anything reads a parameter type: the layouts, the representation
+    // fixpoint and the escape analysis all consume these, and a type arriving
+    // after a layout is computed would be a wrong answer rather than a coarse
+    // one. Returns settle inside the same walk, the two being mutually
+    // recursive.
+    inf.infer_params();
     // Twice, because one unannotated function may call another: the first
     // round leaves a caller reading the callee's `void` and the second sees
     // what the callee settled on. Two is not a fixpoint and it is not meant to

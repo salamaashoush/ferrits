@@ -51,6 +51,12 @@ impl<'a> Infer<'a> {
             }
             let Some(id) = &f.id else { continue };
             let Some(name) = self.fn_key(id.name.as_str()).cloned() else { continue };
+            // A body cannot say what it answers until its own parameters have
+            // types. The round of `infer_params` that settles them is the one
+            // that comes back here.
+            if self.unsettled.contains(&name) {
+                continue;
+            }
             let Some(sig) = self.a.fns.get(&name).cloned() else { continue };
             if sig.ret != Ty::Void {
                 continue;
@@ -75,6 +81,178 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// What a parameter is, where it did not say, from the calls that reach it.
+    ///
+    /// The dual of `infer_returns` above, and it exists for somebody else's
+    /// package rather than for anything written here. `tsc` erases every
+    /// annotation into the `.js` and re-declares only the exports into the
+    /// `.d.ts`, so a published `dist` describes about a quarter of its
+    /// functions and the rest are described nowhere but at the calls that hand
+    /// them arguments. This being a whole-program compiler, every one of those
+    /// is in hand by construction, which is the assumption an ordinary
+    /// TypeScript checker cannot make.
+    ///
+    /// Types travel forward from a boundary that is already known rather than
+    /// out of a constraint system: the declaration pins the exported
+    /// signatures, and each round settles the helpers reached from whatever
+    /// settled last. A call written inside a function whose own parameters are
+    /// still unknown says nothing yet, so the round that settles that function
+    /// is the round that hears it. That is also why this terminates: a round
+    /// either settles a function or the walk stops, and the set of unsettled
+    /// functions only ever shrinks.
+    ///
+    /// Where it cannot settle, for any reason at all, the parameter keeps the
+    /// diagnostic it has today. That is what makes the whole thing additive:
+    /// nothing here can touch a type that was written down, and a parameter
+    /// with no annotation is an error before this runs, so no program that
+    /// compiles today reaches any of it.
+    pub(super) fn infer_params(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let file = self.file;
+        self.probing = true;
+        // Bounded rather than run out, which is what `perry` does to a
+        // dynamic-import fold: a chain of helpers deeper than this is refused
+        // by name instead of searched for, and the refusal costs nothing
+        // because it is the diagnostic that was going to be printed anyway.
+        for _ in 0..PARAM_DEPTH {
+            // What settled last round can now say what it returns, and that is
+            // the type of an argument at this round's call sites. Parameters
+            // and returns are mutually recursive, so they settle in one walk
+            // rather than in two loops.
+            for f in self.code.clone() {
+                self.file = f;
+                let body = &self.graph.unit(f).program.body;
+                self.infer_returns(body);
+            }
+            // Each round starts from nothing rather than adding to the last,
+            // because the last was made with less: a call site read before the
+            // function it calls had a return type answers `never`, and keeping
+            // that beside a later round's real answer would read as two call
+            // sites disagreeing. Every settled body is walked every round, so
+            // nothing is lost by forgetting.
+            for p in &mut self.pending {
+                for s in &mut p.slots {
+                    s.seen = None;
+                    s.clash = None;
+                }
+            }
+            for f in self.code.clone() {
+                self.file = f;
+                let p = self.graph.unit(f).program;
+                self.typecheck(p);
+            }
+            if !self.settle() {
+                break;
+            }
+        }
+        self.probing = false;
+        self.quiet = quiet;
+        for p in std::mem::take(&mut self.pending) {
+            self.file = p.file;
+            for s in &p.slots {
+                match (&s.clash, &s.seen) {
+                    (Some((a, b)), _) => {
+                        let (a, b) = (self.a.show(a).to_string(), self.a.show(b).to_string());
+                        self.err(
+                            s.span,
+                            format!(
+                                "parameter needs a type annotation: its call sites pass `{a}` and `{b}`"
+                            ),
+                        );
+                    }
+                    (None, None) => self.err(s.span, "parameter needs a type annotation"),
+                    (None, Some(_)) => {}
+                }
+            }
+        }
+        self.file = file;
+    }
+
+    /// Writes back every function whose parameters now all have one answer,
+    /// and says whether any did. Walks `pending` in declaration order, so what
+    /// it settles does not depend on how a hash map happens to iterate.
+    fn settle(&mut self) -> bool {
+        let mut moved = false;
+        let mut waiting = Vec::new();
+        for p in std::mem::take(&mut self.pending) {
+            let done = p.slots.iter().all(|s| s.seen.is_some() && s.clash.is_none());
+            if !done {
+                waiting.push(p);
+                continue;
+            }
+            if let Some(sig) = self.a.fns.get_mut(&p.key) {
+                for s in &p.slots {
+                    let Some(t) = s.seen.clone() else { continue };
+                    // `x?` was `T | undefined` before anything said what `T`
+                    // was, and it still is.
+                    sig.params[s.at] = match sig.params[s.at].nullish() {
+                        Some(n) => Ty::Opt(Box::new(t), n),
+                        None => t,
+                    };
+                }
+            }
+            self.unsettled.remove(&p.key);
+            moved = true;
+        }
+        self.pending = waiting;
+        moved
+    }
+
+    /// Files a function's parameters as waiting on their call sites.
+    pub(super) fn defer_params(&mut self, key: String, missing: Vec<(usize, Span)>) {
+        let slots =
+            missing.into_iter().map(|(at, span)| Slot { at, span, seen: None, clash: None }).collect();
+        self.unsettled.insert(key.clone());
+        self.pending.push(Pending { key, file: self.file, slots });
+    }
+
+    /// What one call site says the parameters of a function with none are.
+    ///
+    /// Every site has to agree. A second site passing something else is a
+    /// refusal rather than a union: a union nobody wrote down is a guess, and
+    /// the alternative to a divergence here is stopping.
+    ///
+    /// A wrong answer here cannot get further than a refusal either. Every
+    /// type this can be given that the author did not mean comes from a
+    /// fallback the checker left behind after a diagnostic, and the pass that
+    /// reports diagnostics runs over the same bodies afterwards with nothing
+    /// suppressed. So the program stops; it stops saying the wrong thing.
+    pub(super) fn observe_args(&mut self, key: &str, c: &'a CallExpression<'a>) {
+        let seen: Vec<Option<Ty>> = c
+            .arguments
+            .iter()
+            .map(|a| a.as_expression().map(|e| self.tc_expr(e, None)))
+            .collect();
+        let Some(p) = self.pending.iter_mut().find(|p| p.key == key) else { return };
+        for slot in &mut p.slots {
+            let Some(Some(got)) = seen.get(slot.at) else { continue };
+            // `never` is a `throw`, and it is also what a call to a function
+            // that has not settled answers. `void` is a function that answers
+            // nothing. Neither describes a value, so neither is evidence, and
+            // a parameter left without any is refused.
+            if matches!(got, Ty::Never | Ty::Void) {
+                continue;
+            }
+            // `f("count")` says the parameter is a `string`. Keeping the
+            // literal would break at the second call site and buys nothing:
+            // what a literal type decides is a union, and a union is refused
+            // here anyway.
+            let got = got.widen_lits();
+            match &slot.seen {
+                None => slot.seen = Some(got),
+                Some(prev) if *prev == got => {}
+                Some(prev) => {
+                    if slot.clash.is_none() {
+                        slot.clash = Some((prev.clone(), got));
+                    }
+                }
+            }
+        }
+    }
+
     fn tc_function(&mut self, f: &'a Function<'a>) {
         let Some(id) = &f.id else { return };
         // A generic one has no signature and no body of its own: each set of
@@ -84,6 +262,12 @@ impl<'a> Infer<'a> {
             return;
         }
         let Some(name) = self.fn_key(id.name.as_str()).cloned() else { return };
+        // Same rule while parameters are being settled: what this body's calls
+        // pass on is only worth hearing once the body's own parameters are
+        // decided. It is walked on the round after that.
+        if self.probing && self.unsettled.contains(&name) {
+            return;
+        }
         let sig = self.a.fns[&name].clone();
         self.tc_body_of(f, &name, &sig);
     }
