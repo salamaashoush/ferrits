@@ -14,6 +14,9 @@ members! {
         fn isFinite(Num) -> Bool = Lower::Custom(crate::build::lower::globals::call);
         fn String(Num) -> Str = Lower::Custom(crate::build::lower::globals::call);
         fn Number(Str) -> Num = Lower::Custom(crate::build::lower::globals::call);
+        // The conversion, which refuses a number that is not an integer: there
+        // is no rounding here and `BigInt(1.5)` is a `RangeError` in node.
+        fn BigInt(Num) -> BigInt = Lower::Rt("ts_bigint_from_f64", &[At(0)]);
         fn setTimeout((Fn() -> Void), Num) -> Void = Lower::Custom(crate::build::lower::globals::call);
         fn queueMicrotask((Fn() -> Void)) -> Void = Lower::Custom(crate::build::lower::globals::call);
 

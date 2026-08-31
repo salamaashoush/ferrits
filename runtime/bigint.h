@@ -1,0 +1,88 @@
+// `bigint`: an integer of no fixed width.
+//
+// Sign and magnitude, with the magnitude a little-endian array of 32-bit
+// limbs and no leading zero limb, so a value has exactly one representation
+// and a comparison can stop at the lengths. Products of two limbs fit a
+// `uint64_t`, which is what makes 32 the limb width rather than 64: a 64-bit
+// limb would need a 128-bit product and that is not standard C.
+//
+// Every value is on the heap and counted. `NEXT-ES2026.md` wants a machine
+// word with an overflow check for the small case, and that is a later change
+// with its own gate: it needs the low bits of a pointer as a tag, which is the
+// same trick `SumSlot` already plays, and every operation here would grow a
+// fast path before it. Correct first.
+//
+// A `bigint` is not a `number` at any size and JavaScript refuses to mix them:
+// `1n + 1` is a `TypeError` rather than 2. Here it is a compile error naming
+// the two types, which is the same refusal one stage earlier.
+#ifndef TS_BIGINT_H
+#define TS_BIGINT_H
+
+#include "rt.h"
+
+typedef struct TsBigInt {
+  int32_t rc;
+  int32_t kind;
+  // -1, 0 or 1. Zero has no limbs, so the sign is the only thing that says it
+  // is zero and `-0n` is `0n`.
+  int32_t sign;
+  int32_t nlimbs;
+  // What `limbs` was allocated at, which is not `nlimbs`: a computed magnitude
+  // is allocated for its worst case and then trimmed of its leading zeros, and
+  // the release has to give back what was taken rather than what is left.
+  // `--stats` is the gate that reads this, and a value trimmed by one limb
+  // leaked four bytes a turn there without it.
+  int32_t alloc;
+  uint32_t *limbs;
+} TsBigInt;
+
+void ts_bigint_dup(TsBigInt *b);
+void ts_bigint_drop(TsBigInt *b);
+
+// A literal, as the digits the source wrote. The parse happens once per
+// literal at run time rather than being folded into limbs by the emitter,
+// because the emitter has no arbitrary-precision arithmetic of its own and a
+// second implementation of one is what that would be.
+TsBigInt *ts_bigint_parse(TsString *s);
+TsBigInt *ts_bigint_from_i64(int64_t v);
+// `BigInt(x)`, which refuses a number that is not an integer.
+TsBigInt *ts_bigint_from_f64(double v);
+TsString *ts_bigint_to_str(TsBigInt *b);
+TsString *ts_bigint_inspect(TsBigInt *b);
+double ts_bigint_to_f64(TsBigInt *b);
+// The low 64 bits, two's complement, which is what a `BigInt64Array` stores
+// and what `DataView.setBigInt64` writes.
+int64_t ts_bigint_to_i64_wrap(TsBigInt *b);
+
+TsBigInt *ts_bigint_add(TsBigInt *a, TsBigInt *b);
+TsBigInt *ts_bigint_sub(TsBigInt *a, TsBigInt *b);
+TsBigInt *ts_bigint_mul(TsBigInt *a, TsBigInt *b);
+// Truncating toward zero, and the remainder takes the sign of the dividend,
+// which is what `%` does for numbers here too. Dividing by zero is a
+// `RangeError`.
+TsBigInt *ts_bigint_div(TsBigInt *a, TsBigInt *b);
+TsBigInt *ts_bigint_rem(TsBigInt *a, TsBigInt *b);
+// A negative exponent is a `RangeError`, there being no fractions. The
+// message is node's, which calls it "Exponent must be positive".
+TsBigInt *ts_bigint_pow(TsBigInt *a, TsBigInt *b);
+TsBigInt *ts_bigint_neg(TsBigInt *a);
+
+// -1, 0 or 1, which every comparison operator is a test of.
+int32_t ts_bigint_cmp(TsBigInt *a, TsBigInt *b);
+
+// The bitwise operations, which read both sides as two's complement of
+// unbounded width: `-1n` is all ones, so `-1n & 5n` is `5n`.
+TsBigInt *ts_bigint_and(TsBigInt *a, TsBigInt *b);
+TsBigInt *ts_bigint_or(TsBigInt *a, TsBigInt *b);
+TsBigInt *ts_bigint_xor(TsBigInt *a, TsBigInt *b);
+TsBigInt *ts_bigint_not(TsBigInt *a);
+TsBigInt *ts_bigint_shl(TsBigInt *a, TsBigInt *b);
+// Arithmetic, so a negative value shifts toward -1 rather than toward zero.
+TsBigInt *ts_bigint_shr(TsBigInt *a, TsBigInt *b);
+
+// `BigInt.asIntN` and `BigInt.asUintN`, which are what a fixed-width store
+// needs and the only place a `bigint` has a width at all.
+TsBigInt *ts_bigint_as_int_n(double bits, TsBigInt *a);
+TsBigInt *ts_bigint_as_uint_n(double bits, TsBigInt *a);
+
+#endif

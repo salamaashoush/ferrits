@@ -1375,6 +1375,7 @@ impl<'a> Infer<'a> {
     pub(super) fn resolve(&mut self, t: &'a TSType<'a>) -> Ty {
         match t {
             TSType::TSNumberKeyword(_) => Ty::Num,
+            TSType::TSBigIntKeyword(_) => Ty::BigInt,
             TSType::TSBooleanKeyword(_) => Ty::Bool,
             TSType::TSStringKeyword(_) => Ty::Str,
             TSType::TSVoidKeyword(_) => Ty::Void,

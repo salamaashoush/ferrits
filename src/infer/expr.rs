@@ -71,6 +71,7 @@ impl<'a> Infer<'a> {
         match e {
             Expression::NullLiteral(_) => Ty::Null,
             Expression::NumericLiteral(_) => Ty::Num,
+            Expression::BigIntLiteral(_) => Ty::BigInt,
             Expression::BooleanLiteral(_) => Ty::Bool,
             // A string literal takes a literal type only where one is wanted.
             // Everywhere else it is a `string`, so `let s = "a"` stays widened
@@ -309,12 +310,21 @@ impl<'a> Infer<'a> {
                 let a = self.tc_expr(&u.argument, None);
                 match u.operator {
                     UnaryOperator::LogicalNot => Ty::Bool,
+                    // Unary `+` is the one operator a `bigint` does not have.
+                    // Node throws a `TypeError` for it, the conversion it asks
+                    // for being the number one that `bigint` refuses.
+                    UnaryOperator::UnaryPlus if a.inner() == &Ty::BigInt => {
+                        self.err(u.span, "unary `+` is not defined for a `bigint`");
+                        Ty::BigInt
+                    }
+                    UnaryOperator::UnaryNegation if a.inner() == &Ty::BigInt => Ty::BigInt,
                     UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus => {
                         if !a.is_num() {
                             self.err(u.span, format!("expected `number`, found `{a}`"));
                         }
                         Ty::Num
                     }
+                    UnaryOperator::BitwiseNot if a.inner() == &Ty::BigInt => Ty::BigInt,
                     UnaryOperator::BitwiseNot => Ty::Num,
                     // `typeof` reads a tag no value here carries, so it is the
                     // static type spelled out. That is strictly better than an
@@ -794,7 +804,6 @@ impl<'a> Infer<'a> {
                         Some("`new.target` is the class as a value, and a class is not a value here")
                     }
                     Expression::RegExpLiteral(_) => None,
-                    Expression::BigIntLiteral(_) => Some("`bigint` is not supported"),
                     Expression::YieldExpression(_) => None,
                     _ => None,
                 };
@@ -842,6 +851,26 @@ impl<'a> Infer<'a> {
                 }
                 Ty::Str
             }
+            // A `bigint` is arithmetic with a `bigint` and with nothing else.
+            // JavaScript refuses the mixture at run time, so `1n + 1` is a
+            // `TypeError` there and a compile error naming both types here,
+            // which is the same refusal one stage earlier.
+            B::Addition
+            | B::Subtraction
+            | B::Multiplication
+            | B::Division
+            | B::Remainder
+            | B::Exponential
+                if l.inner() == &Ty::BigInt || r.inner() == &Ty::BigInt =>
+            {
+                if l.inner() != &Ty::BigInt || r.inner() != &Ty::BigInt {
+                    self.err(
+                        b.span,
+                        format!("`{l}` and `{r}` cannot be mixed; a `bigint` operates on a `bigint`"),
+                    );
+                }
+                Ty::BigInt
+            }
             B::Addition | B::Subtraction | B::Multiplication | B::Division | B::Remainder
             | B::Exponential => {
                 if !l.is_num() || !r.is_num() {
@@ -852,6 +881,24 @@ impl<'a> Infer<'a> {
                 }
                 Ty::Num
             }
+            // `>>>` is the one bitwise operator a `bigint` does not have: it
+            // is defined on a thirty-two bit window and a `bigint` has no
+            // width, so node throws a `TypeError` for it.
+            B::ShiftRightZeroFill if l.inner() == &Ty::BigInt || r.inner() == &Ty::BigInt => {
+                self.err(b.span, "`>>>` is not defined for a `bigint`, which has no width");
+                Ty::BigInt
+            }
+            B::BitwiseAnd | B::BitwiseOR | B::BitwiseXOR | B::ShiftLeft | B::ShiftRight
+                if l.inner() == &Ty::BigInt || r.inner() == &Ty::BigInt =>
+            {
+                if l.inner() != &Ty::BigInt || r.inner() != &Ty::BigInt {
+                    self.err(
+                        b.span,
+                        format!("`{l}` and `{r}` cannot be mixed; a `bigint` operates on a `bigint`"),
+                    );
+                }
+                Ty::BigInt
+            }
             B::BitwiseAnd | B::BitwiseOR | B::BitwiseXOR | B::ShiftLeft | B::ShiftRight
             | B::ShiftRightZeroFill => {
                 if !l.is_num() || !r.is_num() {
@@ -860,7 +907,7 @@ impl<'a> Infer<'a> {
                 Ty::Num
             }
             B::LessThan | B::LessEqualThan | B::GreaterThan | B::GreaterEqualThan => {
-                if l != r || !(l.is_num() || l == Ty::Str) {
+                if l != r || !(l.is_num() || l == Ty::Str || l == Ty::BigInt) {
                     self.err(b.span, format!("cannot compare `{l}` with `{r}`"));
                 }
                 Ty::Bool

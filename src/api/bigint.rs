@@ -1,14 +1,18 @@
-//! `BigInt`, none of which exists.
+//! `BigInt`: the two statics, which are the only place a `bigint` has a width.
 //!
-//! A bigint is a second numeric type with its own literals, its own operators
-//! and no implicit conversion to `number`. That is a representation decision
-//! before it is a surface, so nothing here is a small addition.
+//! Everything else about the type is operators and literals rather than a
+//! surface, which is why this file is two lines: `runtime/bigint.c` is where
+//! the type actually is.
 
 use super::*;
 
 members! {
     "BigInt" {
-        fn asIntN(Num, Num) -> Num = Lower::Todo;
-        fn asUintN(Num, Num) -> Num = Lower::Todo;
+        // The bits argument comes first, which is node's order and not the
+        // one a reader guesses: `BigInt.asIntN(8, 255n)` is `-1n`.
+        fn asIntN(Num, BigInt) -> BigInt =
+            Lower::Rt("ts_bigint_as_int_n", &[At(0), At(1)]);
+        fn asUintN(Num, BigInt) -> BigInt =
+            Lower::Rt("ts_bigint_as_uint_n", &[At(0), At(1)]);
     }
 }

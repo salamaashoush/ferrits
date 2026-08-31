@@ -910,6 +910,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Controller, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
     b(Ty::Signal, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
     b(Ty::RegExp, Some("RegExp.prototype"), ("ts_regexp_dup", "ts_regexp_drop"), "@ts_elem_regexp"),
+    b(Ty::BigInt, Some("BigInt.prototype"), ("ts_bigint_dup", "ts_bigint_drop"), "@ts_elem_bigint"),
     b(Ty::ArrayBuffer, Some("ArrayBuffer.prototype"), ("ts_buffer_dup", "ts_buffer_drop"), "@ts_elem_buffer"),
     // The same `TsArray` a typed array is, under a surface that has no width
     // of its own, so the counting pair is an array's.
@@ -938,6 +939,7 @@ pub fn builtin(t: &Ty) -> Option<&'static Builtin> {
 pub fn type_of_name(t: &Ty) -> &'static str {
     match t {
         Ty::Num => "number",
+        Ty::BigInt => "bigint",
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => "string",
         Ty::Bool => "boolean",
         Ty::Undef | Ty::Void | Ty::Never => "undefined",

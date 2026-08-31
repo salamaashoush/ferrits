@@ -69,6 +69,7 @@ enum {
   TS_OBJ_UDP = 0x5C,
   TS_OBJ_DNSQ = 0x5D,
   TS_OBJ_BUFFER = 0x5E,
+  TS_OBJ_BIGINT = 0x5F,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

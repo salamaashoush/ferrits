@@ -360,6 +360,10 @@ impl<'a> Builder<'a> {
             (Ty::Bool, _) => "ts_bool_to_str",
             (Ty::Num, Repr::Int) => "ts_int_to_str",
             (Ty::Num, Repr::F64) => "ts_num_to_str",
+            // The digits and no `n`, which is where a string conversion and
+            // the inspector part company: `String(10n)` is `"10"` and
+            // `console.log(10n)` is `10n`.
+            (Ty::BigInt, _) => "ts_bigint_to_str",
             // An error's string form is its name and its message, the way
             // `Error.prototype.toString` builds it. Nothing else has a
             // `toString` here, so nothing else converts.

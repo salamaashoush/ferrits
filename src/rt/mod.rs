@@ -106,6 +106,7 @@ impl Rt {
 
 mod array;
 mod arraybuffer;
+mod bigint;
 mod bytes;
 mod collection;
 mod console;
@@ -133,6 +134,7 @@ mod url;
 static TABLES: &[&[Rt]] = &[
     array::MEMBERS,
     arraybuffer::MEMBERS,
+    bigint::MEMBERS,
     bytes::MEMBERS,
     collection::MEMBERS,
     console::MEMBERS,

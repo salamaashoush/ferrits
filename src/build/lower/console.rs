@@ -278,6 +278,14 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call(helper, vec![o], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(rv));
             }
+            // The digits and an `n`, which is what the inspector writes and
+            // not what a string conversion answers: `String(10n)` is `"10"`.
+            Ty::BigInt => {
+                let s = self.rt_call("ts_bigint_inspect", vec![o], Ty::Str, Repr::F64);
+                let sv = self.materialise(s, Ty::Str, Repr::F64);
+                let rv = self.rt_call("ts_ins_word", vec![sv], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+            }
             Ty::Array(_) | Ty::MatchResult | Ty::TypedArray(_) => {
                 // A typed array walks as an array does, its payload being one
                 // and its elements a `number`. What it adds is the name and

@@ -8,6 +8,24 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn expr(&mut self, e: &'a Expression<'a>) -> R<(RValue, Ty, Repr)> {
         self.span = e.span();
         match e {
+            // The digits as the source wrote them, parsed once at run time.
+            //
+            // The emitter has no arbitrary-precision arithmetic of its own, so
+            // folding a literal into limbs here would be a second
+            // implementation of the one in `runtime/bigint.c`, and the two
+            // would be free to disagree about a value nothing else checks.
+            Expression::BigIntLiteral(n) => {
+                let text = n.raw.as_ref().map_or("0", |r| r.as_str());
+                let digits = text.strip_suffix('n').unwrap_or(text);
+                let i = self.intern(digits);
+                let rv = self.rt_call(
+                    "ts_bigint_parse",
+                    vec![Operand::Const(Const::Str(i))],
+                    Ty::BigInt,
+                    Repr::F64,
+                );
+                Ok((rv, Ty::BigInt, Repr::F64))
+            }
             Expression::NumericLiteral(n) => {
                 let ty = Ty::Num;
                 let repr = self.node_repr(node_id_of(e));
@@ -645,10 +663,73 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Every operator a `bigint` has, which is a call rather than an
+    /// instruction: the value is a heap object of no fixed width, so there is
+    /// nothing for an `add` to add.
+    ///
+    /// The comparisons are one call and a test of its answer, `ts_bigint_cmp`
+    /// giving the three-way result every one of them is a question about.
+    fn bigint_binary(&mut self, b: &'a BinaryExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        use BinaryOperator as B;
+        let (lrv, lt, lr) = self.expr(&b.left)?;
+        let l = self.materialise(lrv, lt, lr);
+        let (rrv, rt, rr) = self.expr(&b.right)?;
+        let r = self.materialise(rrv, rt, rr);
+        let helper = match b.operator {
+            B::Addition => "ts_bigint_add",
+            B::Subtraction => "ts_bigint_sub",
+            B::Multiplication => "ts_bigint_mul",
+            B::Division => "ts_bigint_div",
+            B::Remainder => "ts_bigint_rem",
+            B::Exponential => "ts_bigint_pow",
+            B::BitwiseAnd => "ts_bigint_and",
+            B::BitwiseOR => "ts_bigint_or",
+            B::BitwiseXOR => "ts_bigint_xor",
+            B::ShiftLeft => "ts_bigint_shl",
+            B::ShiftRight => "ts_bigint_shr",
+            B::LessThan
+            | B::LessEqualThan
+            | B::GreaterThan
+            | B::GreaterEqualThan
+            | B::Equality
+            | B::StrictEquality
+            | B::Inequality
+            | B::StrictInequality => {
+                let c = self.rt_call("ts_bigint_cmp", vec![l, r], Ty::Num, Repr::Int);
+                let c = self.into_temp(c, Ty::Num, Repr::Int);
+                let op = match b.operator {
+                    B::LessThan => BinOp::Lt,
+                    B::LessEqualThan => BinOp::Le,
+                    B::GreaterThan => BinOp::Gt,
+                    B::GreaterEqualThan => BinOp::Ge,
+                    B::Equality | B::StrictEquality => BinOp::Eq,
+                    _ => BinOp::Ne,
+                };
+                let zero = Operand::Const(Const::Int(0));
+                return Ok((RValue::Binary(op, c, zero), Ty::Bool, Repr::Int));
+            }
+            other => {
+                return err(
+                    self.file,
+                    b.span,
+                    format!("`{}` is not defined for a `bigint`", other.as_str()),
+                )
+            }
+        };
+        let rv = self.rt_call(helper, vec![l, r], Ty::BigInt, Repr::F64);
+        Ok((rv, Ty::BigInt, Repr::F64))
+    }
+
     fn binary(&mut self, b: &'a BinaryExpression<'a>) -> R<(RValue, Ty, Repr)> {
         let node = node_id_of_binary(b);
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
+
+        // Decided by the operands rather than by the result, a comparison of
+        // two `bigint`s answering a `boolean`.
+        if self.a.ty.get(&b.left.node_id()).map(Ty::inner) == Some(&Ty::BigInt) {
+            return self.bigint_binary(b);
+        }
 
         // `+` on strings concatenates and allocates; it is not the same
         // operation as numeric addition and the release pass has to see that.
@@ -1088,6 +1169,21 @@ impl<'a> Builder<'a> {
         let node = node_id_of_unary(u);
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
+        // Negating and complementing a `bigint` are calls, the value being a
+        // heap object with no register to negate.
+        if matches!(u.operator, UnaryOperator::UnaryNegation | UnaryOperator::BitwiseNot)
+            && self.a.ty.get(&u.argument.node_id()).map(Ty::inner) == Some(&Ty::BigInt)
+        {
+            let (rv, t, r) = self.expr(&u.argument)?;
+            let v = self.materialise(rv, t, r);
+            let helper = if u.operator == UnaryOperator::UnaryNegation {
+                "ts_bigint_neg"
+            } else {
+                "ts_bigint_not"
+            };
+            let rv = self.rt_call(helper, vec![v], Ty::BigInt, Repr::F64);
+            return Ok((rv, Ty::BigInt, Repr::F64));
+        }
         let op = match u.operator {
             UnaryOperator::UnaryNegation => UnOp::Neg,
             UnaryOperator::LogicalNot => UnOp::Not,
