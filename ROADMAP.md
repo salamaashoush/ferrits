@@ -609,6 +609,14 @@ that nobody wrote down is the failure mode, not the approximation.
   whether it is running under node deserves the answer it would get anywhere
   else that is not node, and a number that is not true would send feature
   detection the wrong way.
+- **A `WeakMap` and a `WeakSet` retain their keys**, where node's collect them.
+  Nothing a program can *ask* differs: a weak table has no `size`, is not
+  iterable, and answers `has` only for a key the caller is already holding, so
+  a strong table gives the same answer to every question. What differs is what
+  is kept: a program keyed by objects it goes on creating keeps them all.
+  `src/api/weak.rs` carries the reasoning. `WeakRef` and
+  `FinalizationRegistry` are the two that ask about collection itself, and
+  both are refused by name rather than approximated.
 - **A wasm arithmetic operation that synthesises a NaN may answer one whose
   sign differs from node's.** The specification leaves the payload and the
   sign of such a NaN unspecified, and node's is whatever the host processor

@@ -25,4 +25,13 @@ members! {
     "WeakRef.prototype" {
         fn deref() -> Str = Lower::Todo;
     }
+
+    // The same question `WeakRef` asks, from the other side: a callback that
+    // runs when an object is collected observes collection, which nothing
+    // here can answer while every reference is strong. Declared so the name
+    // refuses itself rather than reading as a class nobody wrote.
+    "FinalizationRegistry.prototype" {
+        fn register(Str, Str) -> Void = Lower::Todo;
+        fn unregister(Str) -> Bool = Lower::Todo;
+    }
 }
