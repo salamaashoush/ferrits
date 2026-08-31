@@ -110,7 +110,11 @@ impl<'a> Infer<'a> {
         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
         if let Some(body) = &f.body {
             self.tc_seq(&body.statements);
-            if sig.ret != Ty::Void && !always_returns(&body.statements) {
+            let answered = {
+                let ex = self.exhaustive_in(self.file);
+                always_returns(&body.statements, &ex)
+            };
+            if sig.ret != Ty::Void && !answered {
                 self.err(f.span, "not all code paths return a value");
             }
         } else {
@@ -162,7 +166,11 @@ impl<'a> Infer<'a> {
                 let prev = self.cur_fn.replace(FnKey::Free(key));
                 if let Some(b) = &f.body {
                     self.tc_seq(&b.statements);
-                    if sig.ret != Ty::Void && !always_returns(&b.statements) {
+                    let answered = {
+                        let ex = self.exhaustive_in(self.file);
+                        always_returns(&b.statements, &ex)
+                    };
+                    if sig.ret != Ty::Void && !answered {
                         self.err(m.span, "not all code paths return a value");
                     }
                 }
@@ -188,7 +196,11 @@ impl<'a> Infer<'a> {
                     let prev = self.cur_fn.replace(FnKey::Method(cname.clone(), mname.clone()));
                     if let Some(b) = &f.body {
                         self.tc_seq(&b.statements);
-                        if sig.ret != Ty::Void && !always_returns(&b.statements) {
+                        let answered = {
+                            let ex = self.exhaustive_in(self.file);
+                            always_returns(&b.statements, &ex)
+                        };
+                        if sig.ret != Ty::Void && !answered {
                             self.err(m.span, "not all code paths return a value");
                         }
                     }
@@ -658,6 +670,28 @@ impl<'a> Infer<'a> {
             }
             Statement::SwitchStatement(s) => {
                 let d = self.tc_expr(&s.discriminant, None);
+                // A switch over a set of string literals that names every one
+                // of them needs no `default`: there is no value left for one
+                // to catch. TypeScript reads it the same way, which is what
+                // lets a function whose every arm returns end at the switch.
+                if !d.is_opt() {
+                    let members: Vec<String> = match d.inner() {
+                        Ty::StrSet(ms) => ms.clone(),
+                        Ty::StrLit(l) => vec![l.clone()],
+                        _ => Vec::new(),
+                    };
+                    let covered: Vec<String> = s
+                        .cases
+                        .iter()
+                        .filter_map(|c| match c.test.as_ref() {
+                            Some(Expression::StringLiteral(l)) => Some(l.value.to_string()),
+                            _ => None,
+                        })
+                        .collect();
+                    if !members.is_empty() && members.iter().all(|m| covered.contains(m)) {
+                        self.exhaustive.insert((self.file, s.span.start));
+                    }
+                }
                 for case in &s.cases {
                     if let Some(t) = &case.test {
                         let got = self.tc_expr(t, Some(&d));
@@ -1009,8 +1043,21 @@ fn join_branches(
 
 /// Conservative "every path returns" check: enough to catch the common shapes
 /// without building a CFG.
-pub(super) fn always_returns(stmts: &[Statement<'_>]) -> bool {
-    stmts.iter().any(stmt_returns)
+impl Infer<'_> {
+    /// The switches in this file that name every value their discriminant can
+    /// take, as the predicate the returns analysis asks.
+    pub(super) fn exhaustive_in(&self, file: u32) -> impl Fn(u32) -> bool + '_ {
+        let set = &self.exhaustive;
+        move |start| set.contains(&(file, start))
+    }
+}
+
+/// Whether a switch at this offset was proved to name every value its
+/// discriminant can take. See the `SwitchStatement` arm of `tc_stmt`.
+pub(super) type Exhaustive<'x> = &'x dyn Fn(u32) -> bool;
+
+pub(super) fn always_returns(stmts: &[Statement<'_>], ex: Exhaustive<'_>) -> bool {
+    stmts.iter().any(|s| stmt_returns(s, ex))
 }
 
 /// Whether nothing after this statement in its block can be reached.
@@ -1028,30 +1075,38 @@ pub(super) fn stmt_exits(s: &Statement<'_>) -> bool {
             i.alternate.as_ref().is_some_and(|a| stmt_exits(&i.consequent) && stmt_exits(a))
         }
         Statement::LabeledStatement(l) => stmt_exits(&l.body),
-        other => stmt_returns(other),
+        // Whether the rest of a block runs is not a question about types, so
+        // a switch here is read by its `default` alone.
+        other => stmt_returns(other, &|_| false),
     }
 }
 
-pub(super) fn stmt_returns(s: &Statement<'_>) -> bool {
+pub(super) fn stmt_returns(s: &Statement<'_>, ex: Exhaustive<'_>) -> bool {
     match s {
         Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => true,
-        Statement::BlockStatement(b) => always_returns(&b.body),
+        Statement::BlockStatement(b) => always_returns(&b.body, ex),
         Statement::IfStatement(i) => {
-            i.alternate.as_ref().is_some_and(|a| stmt_returns(&i.consequent) && stmt_returns(a))
+            i.alternate
+                .as_ref()
+                .is_some_and(|a| stmt_returns(&i.consequent, ex) && stmt_returns(a, ex))
         }
         Statement::WhileStatement(w) => {
             matches!(&w.test, Expression::BooleanLiteral(b) if b.value) && !has_break(&w.body)
         }
         Statement::ForStatement(f) => f.test.is_none() && !has_break(&f.body),
-        Statement::LabeledStatement(l) => stmt_returns(&l.body),
-        // Exhaustive only when a `default` exists and no arm falls out.
+        Statement::LabeledStatement(l) => stmt_returns(&l.body, ex),
+        // A `default` catches whatever the arms did not name, and a switch
+        // that names every value its discriminant can take leaves nothing for
+        // one to catch. Either way no arm may fall out.
         Statement::SwitchStatement(s) => {
-            s.cases.iter().any(|c| c.test.is_none())
-                && s.cases.iter().all(|c| c.consequent.is_empty() || always_returns(&c.consequent))
+            (s.cases.iter().any(|c| c.test.is_none()) || ex(s.span.start))
+                && s.cases
+                    .iter()
+                    .all(|c| c.consequent.is_empty() || always_returns(&c.consequent, ex))
         }
         Statement::TryStatement(t) => {
-            always_returns(&t.block.body)
-                && t.handler.as_ref().is_none_or(|h| always_returns(&h.body.body))
+            always_returns(&t.block.body, ex)
+                && t.handler.as_ref().is_none_or(|h| always_returns(&h.body.body, ex))
         }
         _ => false,
     }

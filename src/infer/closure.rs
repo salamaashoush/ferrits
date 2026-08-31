@@ -198,7 +198,11 @@ impl<'a> Infer<'a> {
         // double that was never written.
         if inner_ret != Ty::Void && inner_ret != Ty::Never {
             if let LamBody::Block(b) = &body {
-                if !always_returns(&b.statements) {
+                let answered = {
+                    let ex = self.exhaustive_in(self.file);
+                    always_returns(&b.statements, &ex)
+                };
+                if !answered {
                     self.err(
                         b.span,
                         format!("not all code paths return a value; this function has to answer with a `{inner_ret}`"),

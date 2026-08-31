@@ -792,6 +792,11 @@ impl Export<'_> {
 
 pub struct Infer<'a> {
     graph: &'a Graph<'a>,
+    /// Switches that name every value their discriminant can take, by file
+    /// and by the offset the statement starts at. A switch over a set of
+    /// string literals needs no `default`, so a function whose every arm
+    /// returns has answered on every path.
+    exhaustive: HashSet<(u32, u32)>,
     /// The types this pass saw cross into an `unknown` as a described box.
     ///
     /// Behind a cell because the assignability rule that decides it answers
@@ -1023,6 +1028,7 @@ fn analyze_once<'a>(
         this_sym: Vec::new(),
         loop_facts: Vec::new(),
         elem_cb: HashSet::default(),
+        exhaustive: HashSet::default(),
         boxed: std::cell::RefCell::new(std::collections::BTreeSet::new()),
     };
     inf.a.described = described.to_vec();
