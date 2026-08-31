@@ -138,16 +138,28 @@ impl<'a> Builder<'a> {
         };
         let elem = (*elem).clone();
         let elem_repr = self.elem_r(&elem);
+        // The written-out arguments make the array and each spread appends
+        // what it holds, in the order they appear. A rest parameter's array is
+        // the callee's own, so the elements are copied rather than the
+        // caller's array handed over: `function f(...xs) { xs.push(1) }` must
+        // not grow what the caller spread.
         let mut items = Vec::new();
+        let mut rests = Vec::new();
         for (i, src) in flat.iter().enumerate().skip(fixed) {
-            items.push(self.arg_value(src, &elem, elem_repr, i + 1 < impure_from)?);
+            match src {
+                ArgSrc::Rest(e) => rests.push((items.len(), *e)),
+                _ => items.push(self.arg_value(src, &elem, elem_repr, i + 1 < impure_from)?),
+            }
         }
         let arr_ty = Ty::Array(Box::new(elem.clone()));
         let arr = self.into_temp(
-            RValue::Array { elem, elem_repr, items },
+            RValue::Array { elem: elem.clone(), elem_repr, items },
             arr_ty,
             Repr::F64,
         );
+        for (_, e) in rests {
+            self.append_spread(e, &arr, &elem, elem_repr, c.span)?;
+        }
         out.push(arr);
         Ok(out)
     }
@@ -156,10 +168,28 @@ impl<'a> Builder<'a> {
     /// is evaluated once and each element read from it, which is what keeps a
     /// spread the same fixed-arity call as writing the arguments out.
     fn flat_args(&mut self, c: &'a CallExpression<'a>) -> R<Vec<ArgSrc<'a>>> {
+        self.flat_arguments(&c.arguments, c.span)
+    }
+
+    /// The same flattening for a `new`, whose arguments are the same list.
+    pub(in crate::build) fn flat_arguments(
+        &mut self,
+        arguments: &'a oxc_allocator::Vec<'a, Argument<'a>>,
+        c_span: Span,
+    ) -> R<Vec<ArgSrc<'a>>> {
         let mut out = Vec::new();
-        for arg in &c.arguments {
+        for arg in arguments {
             match arg {
                 Argument::SpreadElement(sp) => {
+                    // An array's length is not known here, so it is not
+                    // written out: the rest array collects it with a loop.
+                    // The checker has already refused one that lands anywhere
+                    // else.
+                    let at = self.a.ty.get(&sp.argument.node_id()).cloned();
+                    if at.as_ref().is_some_and(|t| matches!(t.inner(), Ty::Array(_))) {
+                        out.push(ArgSrc::Rest(&sp.argument));
+                        continue;
+                    }
                     let (rv, t, r) = self.expr(&sp.argument)?;
                     let o = self.materialise(rv, t.clone(), r);
                     let Ty::Tuple(parts) = t.inner().clone() else {
@@ -178,7 +208,7 @@ impl<'a> Builder<'a> {
                 other => match other.as_expression() {
                     Some(e) => out.push(ArgSrc::Expr(e)),
                     None => {
-                        return err(self.file, c.span, "this argument form is not supported yet in the MIR builder")
+                        return err(self.file, c_span, "this argument form is not supported yet in the MIR builder")
                     }
                 },
             }
@@ -186,7 +216,20 @@ impl<'a> Builder<'a> {
         Ok(out)
     }
 
-    fn arg_value(&mut self, src: &ArgSrc<'a>, want: &Ty, wr: Repr, later: bool) -> R<Operand> {
+    pub(in crate::build) fn arg_value(
+        &mut self,
+        src: &ArgSrc<'a>,
+        want: &Ty,
+        wr: Repr,
+        later: bool,
+    ) -> R<Operand> {
+        if let ArgSrc::Rest(e) = src {
+            return err(
+                self.file,
+                e.span(),
+                "a spread argument must either have a tuple type or be passed to a rest parameter",
+            );
+        }
         match src {
             ArgSrc::Expr(e) => {
                 let (rv, t, r) = self.expr_as(e, want, wr)?;
@@ -204,6 +247,8 @@ impl<'a> Builder<'a> {
                 let (rv, t, r) = self.convert(load, ty.clone(), Repr::F64, want, wr);
                 Ok(self.materialise(rv, t, r))
             }
+            // Refused above, before the match, because it has no single value.
+            ArgSrc::Rest(e) => err(self.file, e.span(), "this spread has no single value"),
         }
     }
 

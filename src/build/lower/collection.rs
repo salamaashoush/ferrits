@@ -122,7 +122,19 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<()> {
         let is_set = matches!(ty.inner(), Ty::Set(_));
-        if let Expression::ArrayExpression(a) = init.without_parentheses() {
+        // A literal whose entries are written out is read where they are
+        // written, so neither the array nor its pairs is ever built. One
+        // carrying a spread has a length that is not known here, so it takes
+        // the loop below over the array it does build.
+        let written_out = match init.without_parentheses() {
+            Expression::ArrayExpression(a) => {
+                !a.elements.iter().any(|e| matches!(e, ArrayExpressionElement::SpreadElement(_)))
+            }
+            _ => false,
+        };
+        if let (true, Expression::ArrayExpression(a)) =
+            (written_out, init.without_parentheses())
+        {
             for el in &a.elements {
                 let Some(e) = el.as_expression() else {
                     return err(self.file, span, "a hole in a collection's entries has no value");
@@ -174,7 +186,13 @@ impl<'a> Builder<'a> {
                 format!("a `{ty}` is built from an array or another collection, not from a `{got}`"),
             );
         };
-        self.runtime_array(&elem, "a collection's entries", span)?;
+        // A payload the runtime produced is doubles whatever the program
+        // decided, so reading it at the program's element representation would
+        // be a wrong load. An array literal is the program's own and is
+        // already at that representation, spread or not.
+        if !matches!(init.without_parentheses(), Expression::ArrayExpression(_)) {
+            self.runtime_array(&elem, "a collection's entries", span)?;
+        }
         let Some(base) = src.local() else {
             return err(self.file, span, "these entries are not supported yet in the MIR builder");
         };

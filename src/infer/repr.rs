@@ -1090,8 +1090,12 @@ impl<'a> Infer<'a> {
                         // answer an i64 cannot hold.
                         let mut all_int = !c.arguments.is_empty();
                         for arg in &c.arguments {
-                            if let Some(e) = arg.as_expression() {
-                                all_int &= self.rp_expr(e) == Repr::Int;
+                            match arg.as_expression() {
+                                Some(e) => all_int &= self.rp_expr(e) == Repr::Int,
+                                // A spread of an array that turns out to be
+                                // empty is the same case as no arguments at
+                                // all, and its length is not known here.
+                                None => all_int = false,
                             }
                         }
                         // A 32-bit multiply is an integer whatever it was

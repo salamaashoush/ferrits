@@ -2943,6 +2943,10 @@ pub(super) enum Flat<'a> {
     Expr(&'a Expression<'a>),
     /// An element of a spread tuple, which has no expression of its own.
     Spread(Span, Ty),
+    /// A spread of an array, whose length is not known where the call is
+    /// compiled. It stands for however many arguments there turn out to be, so
+    /// it is only a call at all where a rest parameter is what receives them.
+    Rest(Span, Ty),
 }
 
 fn export_name(n: &ModuleExportName<'_>) -> String {

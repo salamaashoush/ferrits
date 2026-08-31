@@ -172,6 +172,15 @@ impl<'a> Builder<'a> {
 /// Every argument is a number, so they are evaluated here rather than in each
 /// arm below.
 pub fn custom<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    // `Math.max(...xs)` is the fold it means. The length is not known when the
+    // call is compiled, which is why a spread into an arbitrary call is still
+    // refused; these two reduce, so there is somewhere to put the elements one
+    // at a time.
+    if let [Argument::SpreadElement(sp)] = cx.call.arguments.as_slice() {
+        if matches!(cx.name(), "min" | "max") {
+            return spread_fold(b, cx.name(), &sp.argument, &cx.ty, cx.repr, cx.span);
+        }
+    }
     let sig = cx.member.sig(&Ty::Void);
     let last = sig.params.last().cloned().unwrap_or(Ty::Num);
     let params: Vec<Ty> = if cx.member.is_variadic {
@@ -182,4 +191,116 @@ pub fn custom<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let reprs = vec![Repr::F64; params.len()];
     let args = b.args_as(cx.call, &params, &reprs)?;
     b.math_custom(cx.call, cx.name(), args, cx.ty, cx.repr)
+}
+
+/// `Math.min` or `Math.max` over an array whose length is not known here.
+///
+/// The seed is the identity the specification gives for no arguments at all,
+/// and a `NaN` anywhere answers `NaN`, which is what makes this a fold written
+/// out rather than a chain of `llvm.maxnum`: that intrinsic returns the other
+/// operand for a `NaN` and JavaScript does not.
+fn spread_fold<'a>(
+    b: &mut Builder<'a>,
+    name: &str,
+    src: &'a Expression<'a>,
+    want: &Ty,
+    want_repr: Repr,
+    span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    let is_max = name == "max";
+    let (rv, sty, sr) = b.expr(src)?;
+    let Some(elem) = sty.inner().clone().into_elem() else {
+        return err(b.file, span, format!("`Math.{name}` can spread an array, and this is not one"));
+    };
+    if !elem.is_num() {
+        return err(b.file, span, format!("`Math.{name}` spreads an array of numbers, found `{elem}`"));
+    }
+    let from = b.materialise(rv, sty, sr);
+    let Some(base) = from.local() else {
+        return err(b.file, span, "this spread needs its array in a local");
+    };
+    let elem_repr = b.elem_r(&elem);
+
+    let acc = b.body.new_temp(Ty::Num, Repr::F64);
+    let seed = if is_max { f64::NEG_INFINITY } else { f64::INFINITY };
+    b.emit(StmtKind::Assign(
+        Place::Local(acc),
+        RValue::Use(Operand::Const(Const::F64(seed.to_bits()))),
+    ));
+    let idx = b.body.new_temp(Ty::Num, Repr::Int);
+    b.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(Operand::Const(Const::Int(0)))));
+
+    let head = b.fresh();
+    let body_b = b.fresh();
+    let exit = b.fresh();
+    b.terminate(Term::Goto(head));
+
+    b.start(head);
+    let len = b.into_temp(RValue::Len(from.clone()), Ty::Num, Repr::Int);
+    let more = b.into_temp(
+        RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+        Ty::Bool,
+        Repr::Int,
+    );
+    b.terminate(Term::If { cond: more, then: body_b, else_: exit });
+
+    b.start(body_b);
+    let item = b.into_temp(
+        RValue::Load(Place::Index {
+            base,
+            index: Box::new(Operand::Copy(Place::Local(idx))),
+        }),
+        elem.clone(),
+        elem_repr,
+    );
+    let v = b.coerce(item, Ty::Num, elem_repr, Repr::F64);
+    // A `NaN` is not greater or less than anything, so it would be skipped by
+    // the comparison alone; the specification says it wins.
+    let nan = b.into_temp(RValue::Binary(BinOp::Ne, v.clone(), v.clone()), Ty::Bool, Repr::Int);
+    let is_nan = b.fresh();
+    let cmp = b.fresh();
+    b.terminate(Term::If { cond: nan, then: is_nan, else_: cmp });
+
+    b.start(is_nan);
+    let nan_v = f64::NAN.to_bits();
+    b.emit(StmtKind::Assign(
+        Place::Local(acc),
+        RValue::Use(Operand::Const(Const::F64(nan_v))),
+    ));
+    b.terminate(Term::Goto(exit));
+
+    b.start(cmp);
+    let op = if is_max { BinOp::Gt } else { BinOp::Lt };
+    let better = b.into_temp(
+        RValue::Binary(op, v.clone(), Operand::Copy(Place::Local(acc))),
+        Ty::Bool,
+        Repr::Int,
+    );
+    let take = b.fresh();
+    let step = b.fresh();
+    b.terminate(Term::If { cond: better, then: take, else_: step });
+
+    b.start(take);
+    b.emit(StmtKind::Assign(Place::Local(acc), RValue::Use(v)));
+    b.terminate(Term::Goto(step));
+
+    b.start(step);
+    b.emit(StmtKind::Assign(
+        Place::Local(idx),
+        RValue::Binary(
+            BinOp::Add,
+            Operand::Copy(Place::Local(idx)),
+            Operand::Const(Const::Int(1)),
+        ),
+    ));
+    b.terminate(Term::Goto(head));
+
+    b.start(exit);
+    Ok(b.convert(
+        RValue::Use(Operand::Copy(Place::Local(acc))),
+        Ty::Num,
+        Repr::F64,
+        want,
+        want_repr,
+    ))
 }

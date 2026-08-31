@@ -1400,21 +1400,35 @@ impl<'a> Infer<'a> {
         };
         let params = info.ctor.clone().unwrap_or_default();
         let min = info.ctor_min;
-        if n.arguments.len() < min || n.arguments.len() > params.len() {
+        // A tuple spread is however many elements it has, so the arity is
+        // counted after flattening rather than over the written arguments.
+        let Some(flat) = self.flat_arguments(&n.arguments, n.span) else {
+            return Ty::Class(cname);
+        };
+        if flat.len() < min || flat.len() > params.len() {
             self.err(
                 n.span,
                 format!(
                     "`new {cname}` expects {}..{} argument(s), got {}",
                     min,
                     params.len(),
-                    n.arguments.len()
+                    flat.len()
                 ),
             );
         }
-        for (arg, want) in n.arguments.iter().zip(&params) {
-            if let Some(e) = arg.as_expression() {
-                let got = self.tc_expr(e, Some(want));
-                self.check(e.span(), &got, want);
+        for (arg, want) in flat.iter().zip(&params) {
+            match arg {
+                Flat::Expr(e) => {
+                    let got = self.tc_expr(e, Some(want));
+                    self.check(e.span(), &got, want);
+                }
+                Flat::Spread(span, t) => self.check(*span, t, want),
+                // A constructor has no rest parameter here, so there is
+                // nothing that could take one.
+                Flat::Rest(span, _) => self.err(
+                    *span,
+                    "a spread argument must either have a tuple type or be passed to a rest parameter",
+                ),
             }
         }
         Ty::Class(cname)
@@ -2456,7 +2470,13 @@ impl<'a> Infer<'a> {
         let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
         let Some(flat) = self.flat_args(c) else { return sig.ret.clone() };
         let n = flat.len();
-        if n < sig.min_args {
+        // A spread of an array stands for however many arguments it holds, so
+        // the count is not known and only the rule about where it may land is
+        // worth reporting.
+        let unknown_len = flat.iter().any(|f| matches!(f, Flat::Rest(..)));
+        if unknown_len {
+            // fall through to the per-argument checks below
+        } else if n < sig.min_args {
             self.err(
                 c.span,
                 format!("{what} expects at least {} argument(s), got {n}", sig.min_args),
@@ -2489,6 +2509,20 @@ impl<'a> Infer<'a> {
                 },
                 Flat::Spread(span, t) => {
                     if let Some(w) = want {
+                        self.check_assign(*span, t, &w);
+                    }
+                }
+                // tsc's own rule, and the reason for it is the same here: a
+                // call passes a fixed number of arguments, so a spread whose
+                // length is not known can only be the one a rest parameter
+                // collects.
+                Flat::Rest(span, t) => {
+                    if !sig.rest || i < fixed {
+                        self.err(
+                            *span,
+                            "a spread argument must either have a tuple type or be passed to a rest parameter",
+                        );
+                    } else if let Some(w) = want {
                         self.check_assign(*span, t, &w);
                     }
                 }
@@ -2593,8 +2627,18 @@ impl<'a> Infer<'a> {
     /// fixed-arity call it was; an array does not, and names itself instead of
     /// becoming a variadic ABI.
     fn flat_args(&mut self, c: &'a CallExpression<'a>) -> Option<Vec<Flat<'a>>> {
+        self.flat_arguments(&c.arguments, c.span)
+    }
+
+    /// The same flattening for a `new`, whose arguments are the same list.
+    pub(super) fn flat_arguments(
+        &mut self,
+        arguments: &'a oxc_allocator::Vec<'a, Argument<'a>>,
+        span: Span,
+    ) -> Option<Vec<Flat<'a>>> {
+        let c_span = span;
         let mut out = Vec::new();
-        for arg in &c.arguments {
+        for arg in arguments {
             match arg {
                 Argument::SpreadElement(sp) => {
                     let t = self.tc_expr(&sp.argument, None);
@@ -2604,19 +2648,27 @@ impl<'a> Infer<'a> {
                                 out.push(Flat::Spread(sp.span, e.clone()));
                             }
                         }
-                        other => {
-                            self.err(
-                                sp.span,
-                                format!("a spread of `{other}` has no length this compiler knows; spread a tuple or pass the arguments"),
-                            );
-                            return None;
-                        }
+                        // An array has no length here, so it can only be a
+                        // call where a rest parameter takes however many
+                        // there turn out to be. `tc_sig_call` is what knows
+                        // whether this landed in one.
+                        other => match other.clone().into_elem() {
+                            Some(e) => out.push(Flat::Rest(sp.span, e)),
+                            None => {
+                                let shown = self.a.show(other);
+                                self.err(
+                                    sp.span,
+                                    format!("a spread of `{shown}` is not an array or a tuple"),
+                                );
+                                return None;
+                            }
+                        },
                     }
                 }
                 other => match other.as_expression() {
                     Some(e) => out.push(Flat::Expr(e)),
                     None => {
-                        self.err(c.span, "this argument form is outside the supported subset");
+                        self.err(c_span, "this argument form is outside the supported subset");
                         return None;
                     }
                 },

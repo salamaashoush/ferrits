@@ -353,6 +353,22 @@ impl<'a> Builder<'a> {
         if matches!(ty.inner(), Ty::Sum(_) | Ty::Unknown) {
             return self.tagged_to_string(o, ty, span);
         }
+        // A value that may be absent converts to the word for the absence,
+        // which is what `${x}` writes for one: `String(undefined)` is
+        // `"undefined"` and `String(null)` is `"null"`.
+        if ty.nullish().is_some() && *ty != Ty::Null && *ty != Ty::Undef {
+            return self.optional_to_string(o, ty, repr, span);
+        }
+        // The two absences are constants: there is no value to convert, so
+        // the word is the answer.
+        if let Some(w) = match ty {
+            Ty::Undef | Ty::Void => Some("undefined"),
+            Ty::Null => Some("null"),
+            _ => None,
+        } {
+            let i = self.intern(w);
+            return Ok(Operand::Const(Const::Str(i)));
+        }
         let helper: &'static str = match (ty, repr) {
             // A literal string type and a union of them are held exactly as a
             // `string` is, so they are already in string form.
@@ -387,6 +403,68 @@ impl<'a> Builder<'a> {
     /// An array's is its elements joined by commas, which is what
     /// `Array.prototype.toString` does and what a template literal writes; a
     /// record's is `[object Object]`, which is what a plain object's is.
+    /// The string form of a value that may not be there.
+    ///
+    /// The absence is tested first, because converting it would read a null
+    /// pointer as whatever the inner type is. A type that admits both `null`
+    /// and `undefined` asks which one it has; one that admits a single
+    /// absence knows the word already.
+    fn optional_to_string(
+        &mut self,
+        o: Operand,
+        ty: &Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<Operand> {
+        let n = ty.nullish().expect("an optional type");
+        let inner = ty.inner().clone();
+        let out = self.temp(Ty::Str, Repr::F64);
+        let join = self.fresh();
+        let absent = self.is_nullish(o.clone(), ty);
+        let gone = self.fresh();
+        let here = self.fresh();
+        self.terminate(Term::If { cond: absent, then: gone, else_: here });
+
+        self.start(gone);
+        if n.null && n.undef {
+            let is_null = self.into_temp(
+                RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Null)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let a = self.fresh();
+            let b = self.fresh();
+            self.terminate(Term::If { cond: is_null, then: a, else_: b });
+            for (blk, word) in [(a, "null"), (b, "undefined")] {
+                self.start(blk);
+                let i = self.intern(word);
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(Operand::Const(Const::Str(i))),
+                ));
+                self.terminate(Term::Goto(join));
+            }
+        } else {
+            let i = self.intern(if n.null { "null" } else { "undefined" });
+            self.emit(StmtKind::Assign(
+                Place::Local(out),
+                RValue::Use(Operand::Const(Const::Str(i))),
+            ));
+            self.terminate(Term::Goto(join));
+        }
+
+        self.start(here);
+        let ir = if inner.is_num() { Repr::F64 } else { repr };
+        let (rv, t, r) = self.convert(RValue::Use(o), ty.clone(), repr, &inner, ir);
+        let v = self.materialise(rv, t, r);
+        let s = self.to_string_op(v, &inner, ir, span)?;
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(s)));
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+
     /// The string form of what a described box holds, as a switch on the id.
     ///
     /// The program's set of boxed types is a compile-time fact, so each arm is

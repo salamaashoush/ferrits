@@ -344,10 +344,14 @@ fn is_opt_num(t: &Ty) -> bool {
 // oxc exposes node ids through the AST nodes rather than the enum, so these
 // pull the id out of whichever variant is in hand.
 /// One argument of a call after a tuple spread has been written out.
-enum ArgSrc<'a> {
+pub(in crate::build) enum ArgSrc<'a> {
     Expr(&'a Expression<'a>),
     /// An element of a tuple that was evaluated into `base`.
     Field(LocalId, u32, u32, Ty),
+    /// A spread of an array, standing for however many arguments it turns out
+    /// to hold. Only a rest parameter can receive one, which is the rule tsc
+    /// states and the checker enforces.
+    Rest(&'a Expression<'a>),
 }
 
 fn node_id_of(e: &Expression<'_>) -> NodeId {
@@ -459,6 +463,9 @@ fn arg_impure_from<'x>(
             ArgSrc::Expr(e) => pure(e),
             // Already read out of a tuple the spread built.
             ArgSrc::Field(..) => true,
+            // The array is evaluated where the rest array is filled, which is
+            // after every written-out argument has been taken.
+            ArgSrc::Rest(e) => pure(e),
         };
         if !clean {
             last = i + 1;

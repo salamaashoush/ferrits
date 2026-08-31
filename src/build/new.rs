@@ -597,21 +597,19 @@ impl<'a> Builder<'a> {
             return err(self.file, n.span, format!("`new {cname}` is not supported yet in the MIR builder"));
         };
         let params = info.ctor.clone().unwrap_or_default();
+        // A tuple spread is written out as its elements, the same way a call's
+        // is: the tuple is evaluated once and each field read from it.
+        let flat = self.flat_arguments(&n.arguments, n.span)?;
         let mut args = Vec::new();
-        for (i, arg) in n.arguments.iter().enumerate() {
-            let Some(e) = arg.as_expression() else {
-                return err(self.file, n.span, "spread arguments are not supported yet in the MIR builder");
-            };
+        for (i, src) in flat.iter().enumerate() {
             let want = params.get(i).cloned().unwrap_or(Ty::Void);
             let wr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
-            let (rv, t, r) = self.expr_as(e, &want, wr)?;
-            let o = self.materialise(rv, t, r);
-            args.push(o);
+            args.push(self.arg_value(src, &want, wr, false)?);
         }
         // A caller that left optional arguments off still has to pass slots for
         // them, plus the count, so the constructor can apply its defaults.
         if params.len() > info.ctor_min {
-            let given = n.arguments.len();
+            let given = flat.len();
             for (t, r) in params.iter().zip(&info.ctor_repr).skip(given) {
                 args.push(zero_of(t, *r));
             }

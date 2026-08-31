@@ -37,6 +37,15 @@ impl<'a> Builder<'a> {
                 // the value is written through that pointer.
                 let mut last = None;
                 for arg in &c.arguments {
+                    // `out.push(...xs)` is the loop it means. The length is
+                    // not known when the call is compiled, which is why a
+                    // spread into an arbitrary call is still refused; `push`
+                    // is the one that has somewhere to put them one at a time.
+                    if let Argument::SpreadElement(sp) = arg {
+                        self.append_spread(&sp.argument, &recv, elem, elem_repr, span)?;
+                        last = Some(());
+                        continue;
+                    }
                     let Some(e) = arg.as_expression() else {
                         return err(self.file, span, "spread arguments are not supported yet in the MIR builder");
                     };
@@ -749,6 +758,84 @@ impl<'a> Builder<'a> {
             return Ok((read, ty, repr));
         }
         Ok(self.convert(read, acc_ty, acc_repr, &ty, repr))
+    }
+}
+
+impl<'a> Builder<'a> {
+    /// Every element of an array appended to another, as the loop it means.
+    ///
+    /// This is what a spread whose length is not known here comes to, both in
+    /// `out.push(...xs)` and in the array a rest parameter collects. The
+    /// source is walked by index rather than concatenated, because the
+    /// receiver grows in place and a fresh array would be a different object.
+    ///
+    /// Each element is read and stored the way one written out by hand is, so
+    /// the counting is the one `rc.rs` already inserts for a store.
+    pub(in crate::build) fn append_spread(
+        &mut self,
+        src: &'a Expression<'a>,
+        recv: &Operand,
+        elem: &Ty,
+        elem_repr: Repr,
+        span: Span,
+    ) -> R<()> {
+        let (rv, sty, sr) = self.expr(src)?;
+        let Some(selem) = sty.inner().clone().into_elem() else {
+            return err(self.file, span, "a spread of this is not an array");
+        };
+        let from = self.materialise(rv, sty, sr);
+        let Some(base) = from.local() else {
+            return err(self.file, span, "this spread needs its array in a local");
+        };
+        let selem_repr = self.elem_r(&selem);
+        let idx = self.body.new_temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Use(Operand::Const(Const::Int(0))),
+        ));
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let len = self.into_temp(RValue::Len(from.clone()), Ty::Num, Repr::Int);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+
+        self.start(body_b);
+        let item = self.into_temp(
+            RValue::Load(Place::Index {
+                base,
+                index: Box::new(Operand::Copy(Place::Local(idx))),
+            }),
+            selem.clone(),
+            selem_repr,
+        );
+        let (rv, t, r) =
+            self.convert(RValue::Use(item), selem, selem_repr, elem, elem_repr);
+        let v = self.materialise(rv, t, r);
+        let slot = self.slot_temp(elem.clone(), elem_repr, recv);
+        let call =
+            self.rt_call("ts_array_push_slot", vec![recv.clone()], elem.clone(), elem_repr);
+        self.emit(StmtKind::Assign(Place::Local(slot), call));
+        self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(idx)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+
+        self.start(exit);
+        Ok(())
     }
 }
 

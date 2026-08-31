@@ -158,6 +158,16 @@ impl<'a> Builder<'a> {
             // own `?.`, and lowering one through `expr` read it without
             // testing what it was read from: `a?.b?.c` with `a` absent walked
             // a null pointer.
+            // A member of a module namespace is not a link: `process` is a
+            // surface rather than a value, so there is nothing in front of
+            // `process.stdout` to test. Reading it through `chain_base` asked
+            // for `process` itself and was told there is no such value.
+            Expression::StaticMemberExpression(m)
+                if self.module_of(&m.object).is_some()
+                    || self.namespace_of(&m.object).is_some() =>
+            {
+                self.expr(object)?
+            }
             Expression::StaticMemberExpression(m) => {
                 let base = self.chain_base(&m.object, m.optional, bail)?;
                 self.member_on(base, m.property.name.as_str(), m.node_id(), m.span)?
