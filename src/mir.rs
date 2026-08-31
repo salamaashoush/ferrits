@@ -676,6 +676,9 @@ pub enum RValue {
     DescIs { value: Operand, ask: DescAsk },
     /// The word `typeof` answers for what a described box holds.
     DescWord(Operand),
+    /// Which type a described box records, as the `i64` the emitter handed
+    /// out. Only valid where the tag has already said it is one.
+    DescId(Operand),
     /// A witness over a value, as the pair `{ value, table }` behind a
     /// pointer. The table is a module constant naming that value's type's
     /// methods bound to it, and the release for what it carries.
@@ -1061,6 +1064,7 @@ impl std::fmt::Display for RValue {
                 DescAsk::Word(w) => write!(f, "{value} describes a {w}"),
             },
             RValue::DescWord(value) => write!(f, "typeof {value}"),
+            RValue::DescId(value) => write!(f, "descid {value}"),
             RValue::SumTag(o) => write!(f, "sumtag {o}"),
             RValue::IfaceNew { value, vtable } => write!(f, "witness {value} : {vtable}"),
             RValue::IfaceData(o) => write!(f, "witnessed {o}"),

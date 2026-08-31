@@ -1868,7 +1868,12 @@ impl<'a> Builder<'a> {
         // A field the checker has established holds a function. It may be
         // optional, in which case the call arrived as `o.m?.()` and the chain
         // above has already tested it; what is left here is the call.
-        let callable = |t: &Ty| matches!(t.inner(), Ty::Fn(_));
+        // A field declared as a union that a `typeof` test has settled on the
+        // function half is callable too, and what the slot holds then is the
+        // tagged word rather than the closure.
+        let callable = |t: &Ty| {
+            matches!(t.inner(), Ty::Fn(_) | Ty::Sum(_))
+        };
         let (index, owner, fty) = match &base {
             Ty::Shape(i) => {
                 let sh = &self.a.shapes[*i as usize];
@@ -1898,6 +1903,40 @@ impl<'a> Builder<'a> {
             fty.clone(),
             Repr::F64,
         );
+        // A union in the slot: the member that is a function is read out of
+        // it, after the tag says it is the one in there. The checker only
+        // allows the call where a test proved it, and the test is kept anyway
+        // because nothing in this half can see that proof.
+        let (held, fty) = match &fty {
+            Ty::Sum(_) => {
+                let members = self.a.tagged_members(&fty).unwrap_or_default();
+                let fns: Vec<Ty> =
+                    members.iter().filter(|m| matches!(m, Ty::Fn(_))).cloned().collect();
+                let [member] = fns.as_slice() else { return Ok(None) };
+                let Some((_, tag)) = self.a.slot_of(&fty, member) else { return Ok(None) };
+                let seen = self.into_temp(RValue::SumTag(held.clone()), Ty::Num, Repr::Int);
+                let ok = self.into_temp(
+                    RValue::Binary(
+                        BinOp::Eq,
+                        seen,
+                        Operand::Const(Const::Int(i64::from(tag))),
+                    ),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let good = self.fresh();
+                let bad = self.fresh();
+                self.terminate(Term::If { cond: ok, then: good, else_: bad });
+                self.start(bad);
+                let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(refuse));
+                self.terminate(Term::Goto(good));
+                self.start(good);
+                let read = self.tagged_member_read(&fty, member, held, Repr::F64);
+                (read, member.clone())
+            }
+            _ => (held, fty),
+        };
         let Ty::Fn(sig) = fty else { return Ok(None) };
         let mut args = Vec::new();
         for (arg, want) in c.arguments.iter().zip(&sig.params) {

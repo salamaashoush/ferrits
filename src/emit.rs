@@ -2708,6 +2708,13 @@ impl<'a> Emitter<'a> {
                 self.line(format!("{t} = call i1 @{sym}(ptr {v})"));
                 (t, "i1".into())
             }
+            RValue::DescId(value) => {
+                let (v, _) = self.operand(b, value);
+                let bare = self.untag(&v);
+                let t = self.t();
+                self.line(format!("{t} = load i64, ptr {bare}"));
+                (t, "i64".into())
+            }
             RValue::DescWord(value) => {
                 let (v, _) = self.operand(b, value);
                 let t = self.t();

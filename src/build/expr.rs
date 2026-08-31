@@ -2149,10 +2149,19 @@ impl<'a> Builder<'a> {
     /// `x++` and `--x`. The prefix form yields the new value and the postfix
     /// form the old, so the old one is kept in a temporary when it is wanted.
     fn update(&mut self, u: &'a UpdateExpression<'a>) -> R<(RValue, Ty, Repr)> {
-        let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument else {
-            return err(self.file, u.span, "this update target is not supported yet in the MIR builder");
+        // A field is a place the same way a name is, so `o.n++` is the same
+        // three statements with the field's slot in front of them.
+        let (place, ty, repr) = match &u.argument {
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => self.ident_place(id)?,
+            SimpleAssignmentTarget::StaticMemberExpression(m) => self.member_place(m)?,
+            _ => {
+                return err(
+                    self.file,
+                    u.span,
+                    "this update target is not supported yet in the MIR builder",
+                )
+            }
         };
-        let (place, ty, repr) = self.ident_place(id)?;
 
         let old = if u.prefix {
             None

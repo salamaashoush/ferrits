@@ -387,6 +387,55 @@ impl<'a> Builder<'a> {
     /// An array's is its elements joined by commas, which is what
     /// `Array.prototype.toString` does and what a template literal writes; a
     /// record's is `[object Object]`, which is what a plain object's is.
+    /// The string form of what a described box holds, as a switch on the id.
+    ///
+    /// The program's set of boxed types is a compile-time fact, so each arm is
+    /// that type's own conversion. A type with no string form is named here
+    /// rather than answered with something that is not what node says.
+    fn described_to_string(&mut self, o: Operand, of: &Ty, span: Span) -> R<Operand> {
+        let out = self.temp(Ty::Str, Repr::F64);
+        let join = self.fresh();
+        let types = self.a.described.clone();
+        let id = self.into_temp(RValue::DescId(o.clone()), Ty::Num, Repr::Int);
+        let mut arms: Vec<(Const, BlockId)> = Vec::new();
+        let mut plan: Vec<(BlockId, Ty)> = Vec::new();
+        for (i, t) in types.iter().enumerate() {
+            let b = self.fresh();
+            arms.push((Const::Int(i as i64), b));
+            plan.push((b, t.clone()));
+        }
+        let default = self.fresh();
+        self.terminate(Term::Switch { scrutinee: id, arms, default });
+        for (b, t) in plan {
+            self.start(b);
+            let inner = self.tagged_member_read(of, &t, o.clone(), Repr::F64);
+            // A type this cannot convert stops the program by name rather
+            // than the build, the box being one arm of a switch the rest of
+            // which is fine.
+            let v = match self.to_string_op(inner, &t, Repr::F64, span) {
+                Ok(v) => v,
+                Err(_) => {
+                    let refuse =
+                        self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(refuse));
+                    let i = self.intern("[object Object]");
+                    Operand::Const(Const::Str(i))
+                }
+            };
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
+            self.terminate(Term::Goto(join));
+        }
+        self.start(default);
+        let i = self.intern("[object Object]");
+        self.emit(StmtKind::Assign(
+            Place::Local(out),
+            RValue::Use(Operand::Const(Const::Str(i))),
+        ));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+
     fn tagged_to_string(&mut self, o: Operand, ty: &Ty, span: Span) -> R<Operand> {
         let of = ty.inner().clone();
         let members = self.a.tagged_members(&of).unwrap_or_default();
@@ -426,6 +475,15 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Switch { scrutinee: tag, arms, default });
         for (b, m) in plan {
             self.start(b);
+            // One tag stands for every type outside the other six, so its
+            // string form is the box's own question: the id says which type
+            // is in there and each answers the way it would on its own.
+            if m == Ty::Described {
+                let v = self.described_to_string(o.clone(), &of, span)?;
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
+                self.terminate(Term::Goto(join));
+                continue;
+            }
             let word = match &m {
                 Ty::Null => Some("null"),
                 Ty::Dict(_) | Ty::Shape(_) => Some("[object Object]"),
