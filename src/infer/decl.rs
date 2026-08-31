@@ -435,6 +435,19 @@ impl<'a> Infer<'a> {
                 return Ty::NetSocket;
             }
         }
+        // A member whose result the receiver cannot describe answers through a
+        // rule, and a module function has no receiver at all. This path read
+        // the declared result alone, which is the `_` such a line writes, so
+        // `os.cpus()` and `dns.lookup()` through a namespace import each
+        // answered `void` where the same member called through a named import
+        // answered the record.
+        if let Dep::Builtin(m) = dep {
+            if let Some(entry) = crate::api::find(m, prop) {
+                if let Some(t) = self.ret_rule(entry, c) {
+                    return t;
+                }
+            }
+        }
         let (params, ret, min, variadic) = match dep {
             Dep::Builtin(m) => match crate::api::callable(m, prop) {
                 Some(sg) => (sg.params, sg.ret, sg.min, sg.variadic),
@@ -512,6 +525,32 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// The surface a chain of names reaches, where the table has one.
+    ///
+    /// `util.types` and `os.constants.signals` are the same shape of thing:
+    /// a namespace inside a module, named for the whole path so that nothing
+    /// downstream has to know it is nested. This walks the chain rather than
+    /// matching one level, because `os.constants.signals.SIGINT` is three and
+    /// the two-level version answered nothing for it.
+    /// The surface an expression names, whether it is a module or a namespace
+    /// inside one. What a member is looked up on when there is no receiver.
+    pub fn surface_target(&self, e: &Expression<'_>) -> Option<&'static str> {
+        match self.module_of(e) {
+            Some(Dep::Builtin(m)) => Some(m),
+            Some(_) => None,
+            None => self.namespace_of(e),
+        }
+    }
+
+    pub fn namespace_of(&self, e: &Expression<'_>) -> Option<&'static str> {
+        if let Some(Dep::Builtin(m)) = self.module_of(e) {
+            return Some(m);
+        }
+        let Expression::StaticMemberExpression(m) = e else { return None };
+        let base = self.namespace_of(&m.object)?;
+        crate::api::surface_name(&format!("{base}.{}", m.property.name))
+    }
+
     /// Registers every `interface` and `type` name before any body is
     /// resolved, so a type may refer to itself or to one declared later.
     pub(super) fn declare_types(&mut self, body: &'a [Statement<'a>]) {
@@ -555,15 +594,16 @@ impl<'a> Infer<'a> {
 
     pub(super) fn define_types(&mut self, body: &'a [Statement<'a>]) {
         let file = self.file as usize;
+        // Which interface extends which, collected while the bodies are read
+        // and resolved afterwards: a base may be declared below the interface
+        // that extends it, so nothing here can assume an order.
+        let mut bases: Vec<(u32, Vec<String>, Span)> = Vec::new();
         for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
             let Statement::TSInterfaceDeclaration(d) = stmt else { continue };
             // A generic one has no layout until something asks for it with
             // arguments, and `instantiate` builds it then.
             if d.type_parameters.is_some() {
                 continue;
-            }
-            if !d.extends.is_empty() {
-                self.err(d.span, "interface `extends` is not supported");
             }
             let idx = self.shape_by_name[file][d.id.name.as_str()];
             let mut fields = self.signature_fields(&d.body.body);
@@ -572,7 +612,103 @@ impl<'a> Infer<'a> {
             let sh = &mut self.a.shapes[idx as usize];
             sh.fields = fields;
             sh.keys = keys;
+            if d.extends.is_empty() {
+                continue;
+            }
+            let mut names = Vec::new();
+            for h in &d.extends {
+                match (&h.type_name, &h.type_arguments) {
+                    (TSTypeName::IdentifierReference(id), None) => {
+                        names.push(id.name.as_str().to_string());
+                    }
+                    // A generic base needs the arguments bound before its
+                    // fields exist at all, which is `instantiate`'s job and
+                    // takes a type reference this clause is not one of.
+                    _ => self.err(
+                        h.span,
+                        "a base with type arguments is not supported here; \
+                         `interface B extends A` is",
+                    ),
+                }
+            }
+            bases.push((idx, names, d.span));
         }
+        for (idx, names, span) in &bases {
+            let mut seen = vec![*idx];
+            self.inherit(*idx, names, *span, file, &bases, &mut seen);
+        }
+    }
+
+    /// The fields the bases contribute, merged in front of the ones the
+    /// interface declared itself.
+    ///
+    /// In front, because that is the order the declaration reads in and the
+    /// order `{ ...a, ...b, ...own }` enumerates in. A name the derived
+    /// interface declares again is the derived one's: TypeScript requires the
+    /// two to be compatible and this requires them to be the same type,
+    /// because one layout has one slot for a name.
+    ///
+    /// Writing a literal of the result in a different order is the refusal a
+    /// layout with two orders already gets, `extends` or no `extends`.
+    fn inherit(
+        &mut self,
+        idx: u32,
+        names: &[String],
+        span: Span,
+        file: usize,
+        bases: &[(u32, Vec<String>, Span)],
+        seen: &mut Vec<u32>,
+    ) {
+        let mut fields = self.a.shapes[idx as usize].fields.clone();
+        let own_keys = self.a.shapes[idx as usize].keys.clone();
+        let mut keys: Vec<String> = Vec::new();
+        for name in names {
+            let Some(&base) = self.shape_by_name[file].get(name.as_str()) else {
+                self.err(span, format!("`{name}` is not an interface in this file"));
+                continue;
+            };
+            if seen.contains(&base) {
+                self.err(span, format!("`{name}` extends itself, directly or through another"));
+                continue;
+            }
+            // The base first, so that a chain three deep contributes the whole
+            // of itself rather than the half it had reached.
+            if let Some((_, base_names, base_span)) = bases.iter().find(|(i, ..)| *i == base) {
+                seen.push(base);
+                let base_names = base_names.clone();
+                self.inherit(base, &base_names, *base_span, file, bases, seen);
+                seen.pop();
+            }
+            let inherited = self.a.shapes[base as usize].clone();
+            for f in &inherited.fields {
+                match fields.iter().find(|own| own.name == f.name) {
+                    Some(own) if own.ty != f.ty => self.err(
+                        span,
+                        format!(
+                            "`{}` is `{}` here and `{}` in `{name}`, and one layout has one \
+                             slot for a name",
+                            f.name, own.ty, f.ty
+                        ),
+                    ),
+                    Some(_) => {}
+                    None => fields.push(f.clone()),
+                }
+            }
+            for k in &inherited.keys {
+                if !keys.contains(k) {
+                    keys.push(k.clone());
+                }
+            }
+        }
+        for k in own_keys {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        fields.sort_by(layout_cmp);
+        let sh = &mut self.a.shapes[idx as usize];
+        sh.fields = fields;
+        sh.keys = keys;
     }
 
     fn signature_fields(&mut self, members: &'a [TSSignature<'a>]) -> Vec<Field> {
@@ -1606,6 +1742,21 @@ impl<'a> Infer<'a> {
                         let k = arg(self, 1);
                         return self.pick_fields(r.span, &n, t, k);
                     }
+                    // What a function takes and what it answers, which a
+                    // program writes as `Parameters<typeof f>[0]` when it
+                    // wants the type of an argument without naming it twice.
+                    "Parameters" | "ReturnType" => {
+                        let t = arg(self, 0);
+                        let Ty::Fn(f) = t.inner() else {
+                            self.err(r.span, format!("`{n}` needs a function, got `{t}`"));
+                            return Ty::Num;
+                        };
+                        return if n == "Parameters" {
+                            Ty::Tuple(f.params.clone())
+                        } else {
+                            f.ret.clone()
+                        };
+                    }
                     _ => {}
                 }
                 // A parameter in scope stands for whatever the instantiation
@@ -1639,6 +1790,41 @@ impl<'a> Infer<'a> {
                     return t;
                 }
                 self.err(r.span, format!("unknown type `{n}`"));
+                Ty::Num
+            }
+            // `typeof f` in a type position: the type of the value that name
+            // holds. A function, whether it was declared here, bound to a
+            // `const`, or imported from a node module, which is what
+            // `Parameters<typeof styleText>` asks about.
+            TSType::TSTypeQuery(q) => {
+                let TSTypeQueryExprName::IdentifierReference(id) = &q.expr_name else {
+                    self.err(q.span, "`typeof` here takes a plain name");
+                    return Ty::Num;
+                };
+                let name = id.name.as_str().to_string();
+                if let Some(sym) = self.sym_of(id) {
+                    if let Some((module, member)) = self.a.imports.get(&sym).cloned() {
+                        if let Some(sg) = crate::api::callable(&module, &member) {
+                            return Ty::Fn(Box::new(crate::ty::FnTy {
+                                params: sg.params,
+                                ret: sg.ret,
+                            }));
+                        }
+                        if let Some(t) = crate::api::property(&module, &member) {
+                            return t;
+                        }
+                    }
+                    if let Some(t) = self.a.var_ty.get(&sym) {
+                        return t.clone();
+                    }
+                }
+                if let Some(sig) = self.fn_sig(&name) {
+                    return Ty::Fn(Box::new(crate::ty::FnTy {
+                        params: sig.params.clone(),
+                        ret: sig.ret.clone(),
+                    }));
+                }
+                self.err(q.span, format!("`typeof {name}` names nothing this file declares"));
                 Ty::Num
             }
             // `readonly` says who may write, not how it is laid out.
@@ -1681,6 +1867,29 @@ impl<'a> Infer<'a> {
             // type over `keyof T` reads.
             TSType::TSIndexedAccessType(ix) => {
                 let obj = self.resolve(&ix.object_type);
+                // A tuple indexed by a number, which is the shape
+                // `Parameters<typeof f>[0]` has. The index is read off the
+                // syntax rather than resolved to a type: a numeric literal
+                // type has no representation distinct from `number` here, so
+                // there is nothing for `resolve` to answer with.
+                if let Ty::Tuple(items) = obj.inner() {
+                    if let TSType::TSLiteralType(l) = &ix.index_type {
+                        if let TSLiteral::NumericLiteral(nl) = &l.literal {
+                            let i = nl.value as usize;
+                            return match items.get(i) {
+                                Some(t) => t.clone(),
+                                None => {
+                                    self.err(
+                                        ix.span,
+                                        format!("this tuple has {} members, so there is no {i}",
+                                                items.len()),
+                                    );
+                                    Ty::Num
+                                }
+                            };
+                        }
+                    }
+                }
                 let key = self.resolve(&ix.index_type);
                 self.indexed_access(ix.span, &obj, &key)
             }
@@ -1738,6 +1947,49 @@ impl<'a> Infer<'a> {
                      and says what a program has to test before using one",
                 );
                 Ty::Unknown
+            }
+            // `A & B`, which is one layout holding both sets of fields: the
+            // same merge `interface B extends A` does, and the same rule about
+            // a name in both. What it is not is a value that is two types at
+            // once, which is what `&` over anything but object types would
+            // ask for.
+            TSType::TSIntersectionType(i) => {
+                let parts: Vec<Ty> = i.types.iter().map(|t| self.resolve(t)).collect();
+                let mut fields: Vec<Field> = Vec::new();
+                for (p, t) in parts.iter().zip(&i.types) {
+                    let Ty::Shape(idx) = p.inner() else {
+                        self.err(
+                            t.span(),
+                            format!("`&` joins object types, and `{p}` is not one"),
+                        );
+                        return Ty::Num;
+                    };
+                    let from = self.a.shapes[*idx as usize].clone();
+                    // In the order the shape enumerates rather than the order
+                    // it lays out, because that is what the result enumerates
+                    // in and `intern_shape` reads the order it is given.
+                    for name in &from.keys {
+                        let Some((_, f)) = from.field(name) else { continue };
+                        let f = f.clone();
+                        match fields.iter().find(|own| own.name == f.name) {
+                            Some(own) if own.ty != f.ty => self.err(
+                                t.span(),
+                                format!(
+                                    "`{}` is `{}` on one side of the `&` and `{}` on the \
+                                     other, and one layout has one slot for a name",
+                                    f.name, own.ty, f.ty
+                                ),
+                            ),
+                            Some(_) => {}
+                            None => fields.push(f),
+                        }
+                    }
+                }
+                if fields.is_empty() {
+                    self.err(i.span, "`&` with nothing on either side has no layout");
+                    return Ty::Num;
+                }
+                Ty::Shape(self.intern_shape(fields))
             }
             other => {
                 self.err(other.span(), "this type is outside the supported subset");

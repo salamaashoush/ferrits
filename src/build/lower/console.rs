@@ -1149,16 +1149,38 @@ impl<'a> Builder<'a> {
             "isMap" => matches!(ty.inner(), T::Map(..)),
             "isSet" => matches!(ty.inner(), T::Set(_)),
             "isPromise" => matches!(ty.inner(), T::Promise(_)),
-            // The only typed array here is `Uint8Array`, so the three
-            // questions about one have the same answer.
-            "isTypedArray" | "isUint8Array" | "isArrayBufferView" => {
-                matches!(ty.inner(), T::TypedArray(_))
-            }
+            // `isTypedArray` and `isArrayBufferView` are true of every width;
+            // `isUint8Array` is true of `Uint8Array` and of node's `Buffer`,
+            // which is one at run time.
+            "isTypedArray" => matches!(ty.inner(), T::TypedArray(_)),
+            "isArrayBufferView" => matches!(ty.inner(), T::TypedArray(_) | T::DataView),
+            "isUint8Array" => matches!(
+                ty.inner(),
+                T::TypedArray(crate::ty::Prim::U8) | T::TypedArray(crate::ty::Prim::U8B)
+            ),
             // `Map.keys()` and `Set.values()` both answer this snapshot, and
             // neither of the two questions can tell them apart.
             "isMapIterator" | "isSetIterator" => matches!(ty.inner(), T::Iter(_)),
             "isGeneratorObject" => matches!(ty.inner(), T::Gen(_) | T::AsyncGen(_)),
-            "isRegExp" | "isProxy" | "isWeakMap" | "isWeakSet" => false,
+            // `Ty::Regex` is a pattern written where it is used, which the
+            // builder compiles rather than making a value of; `Ty::RegExp` is
+            // one held in a variable. Both are a `RegExp` to a program.
+            "isRegExp" => matches!(ty.inner(), T::RegExp | T::Regex),
+            "isArrayBuffer" | "isAnyArrayBuffer" => matches!(ty.inner(), T::ArrayBuffer),
+            "isDataView" => matches!(ty.inner(), T::DataView),
+            "isBigInt64Array" => matches!(ty.inner(), T::TypedArray(crate::ty::Prim::I64)),
+            "isBigUint64Array" => matches!(ty.inner(), T::TypedArray(crate::ty::Prim::U64)),
+            "isInt8Array" => matches!(ty.inner(), T::TypedArray(crate::ty::Prim::I8)),
+            "isInt16Array" => matches!(ty.inner(), T::TypedArray(crate::ty::Prim::I16)),
+            "isInt32Array" => matches!(ty.inner(), T::TypedArray(crate::ty::Prim::I32)),
+            "isUint8ClampedArray" => matches!(ty.inner(), T::TypedArray(crate::ty::Prim::U8C)),
+            "isUint16Array" => matches!(ty.inner(), T::TypedArray(crate::ty::Prim::U16)),
+            "isUint32Array" => matches!(ty.inner(), T::TypedArray(crate::ty::Prim::U32)),
+            "isFloat32Array" => matches!(ty.inner(), T::TypedArray(crate::ty::Prim::F32)),
+            "isFloat64Array" => matches!(ty.inner(), T::TypedArray(crate::ty::Prim::F64)),
+            // No type here is one of these, so the answer is `false` rather
+            // than a question the checker cannot ask.
+            "isProxy" | "isWeakMap" | "isWeakSet" => false,
             _ => false,
         }
     }

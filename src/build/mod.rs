@@ -97,6 +97,16 @@ impl StepPair {
         unlock: Some("ts_stream_unlock"),
         cancel: Some("ts_stream_cancel"),
     };
+    /// A readline interface, which is the same pair again: a promise per line
+    /// and a question about whether the input ended. There is no lock, one
+    /// interface being the only consumer of its descriptor.
+    const READLINE: StepPair = StepPair {
+        next: "ts_readline_step",
+        done: "ts_readline_step_done",
+        lock: None,
+        unlock: None,
+        cancel: None,
+    };
     /// A reader steps its stream through its own lock, so it takes none of its
     /// own: `read()` is one step rather than a loop, and the lock it needs is
     /// the one `getReader` already took.

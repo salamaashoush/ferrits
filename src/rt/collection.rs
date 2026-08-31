@@ -22,4 +22,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_set_is_subset_of", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_set_is_superset_of", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_set_is_disjoint_from", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    // Whether a string array holds a string, which `module.isBuiltin` asks
+    // of a name that was not written out. An array `includes` is emitted as a
+    // loop, the comparison depending on the element type; this is the one
+    // element type C ever has to ask about.
+    rt("ts_str_array_has", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
 ];

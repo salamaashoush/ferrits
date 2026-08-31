@@ -203,7 +203,7 @@ impl<'a> Infer<'a> {
             // codegen looks the link up directly.
             Expression::ChainExpression(ch) => match &ch.expression {
                 ChainElement::CallExpression(c) => {
-                    let t = self.tc_call(c);
+                    let t = self.tc_call(c, None);
                     self.set_ty(c.node_id(), t)
                 }
                 ChainElement::TSNonNullExpression(t) => {
@@ -547,7 +547,7 @@ impl<'a> Infer<'a> {
                 }
                 Ty::Num
             }
-            Expression::CallExpression(c) => self.tc_call(c),
+            Expression::CallExpression(c) => self.tc_call(c, hint),
             Expression::NewExpression(n) => self.tc_new(n),
             Expression::StaticMemberExpression(m) => self.tc_static_member(m),
             Expression::ComputedMemberExpression(m) => {
@@ -1005,6 +1005,22 @@ impl<'a> Infer<'a> {
                     let prop = m.property.name.as_str();
                     return self.static_member_ty(&c, prop, m.span);
                 }
+                // A property of a module rather than of a value:
+                // `process.exitCode = 2` and `process.title = "x"` have no
+                // receiver at all, so the surface is named directly.
+                if let Some(ns) = self.surface_target(&m.object) {
+                    let prop = m.property.name.as_str();
+                    if let Some(st) = crate::api::setter(ns, prop) {
+                        return st.sig(&Ty::Void).params.first().cloned().unwrap_or(Ty::Str);
+                    }
+                    if crate::api::property(ns, prop).is_some() {
+                        self.err(
+                            m.span,
+                            format!("`{ns}.{prop}` is read-only: it has no setter"),
+                        );
+                        return Ty::Num;
+                    }
+                }
                 let obj = self.tc_expr(&m.object, None);
                 let prop = m.property.name.as_str();
                 if let Ty::Class(c) = obj.inner() {
@@ -1251,6 +1267,16 @@ impl<'a> Infer<'a> {
         if let Some(dep) = self.module_of(&m.object) {
             return self.module_member_ty(dep, &prop, m.span);
         }
+        // A namespace inside a module: `os.constants.signals.SIGINT` is a
+        // property of the surface the first three names reach, and the table
+        // is what says whether that surface exists.
+        if let Some(ns) = self.namespace_of(&m.object) {
+            if crate::api::surface_name(&format!("{ns}.{prop}")).is_some() {
+                self.err(m.span, format!("`{ns}.{prop}` is a namespace rather than a value"));
+                return Ty::Num;
+            }
+            return self.module_member_ty(Dep::Builtin(ns), &prop, m.span);
+        }
         if let Some(e) = self.enum_value(&m.object) {
             let info = self.a.enums[&e].clone();
             return match info.value(&prop) {
@@ -1286,6 +1312,15 @@ impl<'a> Infer<'a> {
                         Ty::Num
                     }
                 };
+            }
+            // A property on a surface the table names, which is what
+            // `Int32Array.BYTES_PER_ELEMENT` is. The call half of this has
+            // been here since `Math`; the read half had not, so a static that
+            // is a value rather than a function was "not defined".
+            if crate::api::has_surface(&g) {
+                if let Some(t) = crate::api::property(&g, &prop) {
+                    return t;
+                }
             }
         }
         let obj = self.tc_expr(&m.object, None);
@@ -1552,8 +1587,58 @@ impl<'a> Infer<'a> {
             Expression::ThisExpression(_) => Some("this".into()),
             Expression::StaticMemberExpression(m) => self.member_key(m),
             Expression::ParenthesizedExpression(p) => self.path_key(&p.expression),
+            // `a?.b` names the same path `a.b` does. The `?.` is about what
+            // happens when `a` is absent, not about which value is being
+            // talked about, so a test on one narrows the other.
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::StaticMemberExpression(m) => self.member_key(m),
+                _ => None,
+            },
             _ => None,
         }
+    }
+
+    /// Every base of an optional chain, narrowed to say it is there.
+    ///
+    /// `a?.b !== undefined` proves `a` is there as well: an absent base makes
+    /// the whole chain `undefined`, so a branch that ruled that out ruled out
+    /// both. Without this the false arm of
+    /// `opts?.key === undefined ? d : opts.key` read `opts` as still optional,
+    /// which is the one shape an options bag is written in.
+    fn narrow_chain_bases(
+        &mut self,
+        e: &'a Expression<'a>,
+        out: &mut Vec<(String, Option<Ty>)>,
+    ) {
+        let inner = match e {
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::StaticMemberExpression(m) => &m.object,
+                _ => return,
+            },
+            Expression::StaticMemberExpression(m) => &m.object,
+            Expression::ParenthesizedExpression(p) => {
+                return self.narrow_chain_bases(&p.expression, out)
+            }
+            _ => return,
+        };
+        let Some(key) = self.path_key(inner) else { return };
+        let cur = match self.narrowed.get(&key) {
+            Some(t) => t.clone(),
+            None => self.path_ty(inner),
+        };
+        if let Some(have) = cur.nullish() {
+            if have.undef {
+                let left = Nullish { null: have.null, undef: false };
+                let narrowed = if left.null {
+                    cur.inner().clone().opt_with(left)
+                } else {
+                    cur.inner().clone()
+                };
+                let prev = self.narrowed.insert(key.clone(), narrowed);
+                out.push((key, prev));
+            }
+        }
+        self.narrow_chain_bases(inner, out);
     }
 
     fn member_key(&self, m: &StaticMemberExpression<'_>) -> Option<String> {
@@ -1790,13 +1875,21 @@ impl<'a> Infer<'a> {
                 return r;
             }
         }
-        if !cur.is_opt() || matches!(cur, Ty::Null | Ty::Undef) {
-            return Vec::new();
-        }
         if want_nonnull != positive {
             return Vec::new();
         }
-        let Some(have) = cur.nullish() else { return Vec::new() };
+        // This is the branch on which the value is not absent, so every base
+        // of the chain that reached it is not absent either. Before the tests
+        // below, which are about the value itself: a required property is not
+        // optional and still says something about the object it is on.
+        let mut bases: Vec<(String, Option<Ty>)> = Vec::new();
+        if remove.undef {
+            self.narrow_chain_bases(target, &mut bases);
+        }
+        if !cur.is_opt() || matches!(cur, Ty::Null | Ty::Undef) {
+            return bases;
+        }
+        let Some(have) = cur.nullish() else { return bases };
         let left = Nullish {
             null: have.null && !remove.null,
             undef: have.undef && !remove.undef,
@@ -1807,10 +1900,11 @@ impl<'a> Infer<'a> {
             cur.inner().clone()
         };
         if narrowed == cur {
-            return Vec::new();
+            return bases;
         }
         let prev = self.narrowed.insert(key.clone(), narrowed);
-        vec![(key, prev)]
+        bases.push((key, prev));
+        bases
     }
 
     /// Narrowing a sum by the word `typeof` answered.
@@ -1881,7 +1975,20 @@ impl<'a> Infer<'a> {
             None => self.path_ty(target),
         };
         let of = cur.inner().clone();
-        let members = self.a.tagged_members(&of)?;
+        let members = match self.a.tagged_members(&of) {
+            Some(m) => m,
+            // A plain option is one member and its absence. `number |
+            // undefined` is not a sum, so nothing here narrowed it at all and
+            // `typeof x === "number"` left it optional; a `string | undefined`
+            // survived only because a pointer read tolerates the null.
+            //
+            // Only where there is an option to remove: a type with no nullish
+            // part has nothing this can say that the declaration did not, and
+            // narrowing one to `never` on the branch a redundant test proves
+            // impossible would refuse programs that are fine today.
+            None if cur.nullish().is_some() => vec![of.clone()],
+            None => return None,
+        };
         let nullish = cur.nullish().unwrap_or(Nullish { null: false, undef: false });
         // An `unknown` is `undefined` when its pointer is null, so the option
         // it carries is not in the annotation the way a sum's is.
@@ -1979,6 +2086,35 @@ impl<'a> Infer<'a> {
                 }
             }
             Expression::ParenthesizedExpression(p) => self.path_ty(&p.expression),
+            // `a?.b` is the same path `a.b` is: `path_key` answers the same
+            // key for both, so this has to answer the same type or a test on
+            // the optional form narrows nothing. What differs is only that an
+            // absent base makes the whole thing absent, which is the option
+            // the property already carries or one this adds.
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::StaticMemberExpression(m) => {
+                    let base = self.path_ty(&m.object);
+                    let prop = m.property.name.as_str();
+                    let field = match base.inner() {
+                        Ty::Shape(i) => self.a.shapes[*i as usize]
+                            .field(prop)
+                            .map(|(_, f)| f.ty.clone()),
+                        Ty::Class(cn) => self
+                            .a
+                            .classes
+                            .get(cn)
+                            .and_then(|ci| ci.field(prop))
+                            .map(|(_, f)| f.ty.clone()),
+                        _ => None,
+                    };
+                    match field {
+                        Some(t) if base.is_opt() => t.opt_with(crate::ty::Nullish::UNDEF),
+                        Some(t) => t,
+                        None => Ty::Num,
+                    }
+                }
+                _ => Ty::Num,
+            },
             _ => Ty::Num,
         }
     }

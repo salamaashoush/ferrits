@@ -47,4 +47,13 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `i64`'s range is poison under `fptosi` and defined in JavaScript, so
     // every store of one that is not already an integer comes through here.
     rt("ts_f64_wrap_i64", "i64", &["double"], Flag::NOUNWIND),
+    // A typed array holding what a `number[]` holds. The width comes as both
+    // the element size, which is what the allocation needs, and the `TsPrim`
+    // tag, which is what the store needs: `Int8Array` and `Uint8Array` are one
+    // byte each and do not convert alike.
+    rt("ts_bytes_from_array", "ptr", &["ptr", "i64", "i32"], Flag::NOUNWIND),
+    // `set` across widths, and from a `number[]`, which is eight-byte doubles
+    // and so the `F64` width by another name. The same-width case is a
+    // `memmove` and does not come here.
+    rt("ts_bytes_set_wide", "void", &["ptr", "ptr", "double", "i32", "i32"], Flag::NOUNWIND),
 ];

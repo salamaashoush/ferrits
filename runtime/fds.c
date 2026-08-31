@@ -107,6 +107,8 @@ int32_t ts_stdio_write_bytes(TsStdio *s, TsArray *chunk) {
 
 double ts_stdio_fd(TsStdio *s) { return (double)s->fd; }
 
+int tsi_stdio_fd_of(TsStdio *s) { return s->fd; }
+
 static int is_tty(TsStdio *s) {
   if (s->tty < 0) s->tty = isatty(s->fd) ? 1 : 0;
   return s->tty;
@@ -116,6 +118,8 @@ static int is_tty(TsStdio *s) {
 // answers a pointer: node puts the property on `tty.WriteStream` and not on
 // the `Socket` or `SyncWriteStream` a redirected descriptor gets, so reading
 // it through a pipe is `undefined` rather than `false`.
+int tsi_stdio_is_tty_of(TsStdio *s) { return is_tty(s); }
+
 void *ts_stdio_is_tty(TsStdio *s) {
   if (!is_tty(s)) return NULL;
   int32_t *box = ts_alloc(4);

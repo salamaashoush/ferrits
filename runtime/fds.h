@@ -42,6 +42,11 @@ void tsi_stdio_flush(TsStdio *s);
 void tsi_log_flush(void);
 // A write too large to be worth buffering goes straight to the descriptor.
 void tsi_stdio_big(TsStdio *s, const char *p, size_t n);
+// The two questions another unit asks of a stream it was handed. `readline`
+// needs the descriptor to watch and whether the destination takes escape
+// sequences, and neither is worth reaching into the struct for.
+int tsi_stdio_fd_of(TsStdio *s);
+int tsi_stdio_is_tty_of(TsStdio *s);
 
 static inline void tsi_stdio_put(TsStdio *s, const char *p, size_t n) {
   if (n >= TS_FDS_HIGH) {

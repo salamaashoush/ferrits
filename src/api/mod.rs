@@ -58,6 +58,14 @@ pub enum Arg {
     /// pair the emitter wrote for that shape, which is a pointer like any
     /// other argument. `src/api/record.rs` is the other half.
     Ops,
+    /// The counting operations for a record named here rather than read off
+    /// the result.
+    ///
+    /// `os.cpus()` answers an array of `CpuInfo`, and each of those holds a
+    /// `CpuTimes` the same helper builds. `Ops` can only speak for the outer
+    /// one, so the inner shape's pair travels beside it; the runtime is handed
+    /// two tables and writes two objects, and still never names a shape.
+    OpsOf(&'static str),
     /// The receiver's element width, as the tag `runtime/rt.h` spells
     /// `TsPrim`. A constant at every call site, because the width is the
     /// receiver's type rather than anything it holds.
@@ -97,6 +105,21 @@ pub enum Lower {
     /// These fold at compile time for a constant argument and become one
     /// instruction otherwise, which is why they are not runtime calls.
     Intrinsic(&'static str),
+    /// A property whose value the compiler builds rather than reads.
+    ///
+    /// `Custom` cannot serve here: a property has no call expression, and
+    /// every `Custom` lowering is written against one. `module.builtinModules`
+    /// is the array of names `import` is resolved against, which is a list the
+    /// compiler holds and the runtime has never seen.
+    CustomProp(crate::build::lower::PropLowering),
+    /// A value the compiler already knows: `path.sep`, `os.EOL`, the numbers
+    /// under `os.constants`.
+    ///
+    /// A helper answering one would be a call and a relocation per read for a
+    /// value that is settled by the platform being compiled for. Every one of
+    /// these is a property rather than a call, so there is nothing else the
+    /// lowering could be reading.
+    Const(Lit),
     /// Declared here so the surface is one list, and not implemented.
     ///
     /// A program reaching one gets an error naming it, which is the contract:
@@ -327,6 +350,7 @@ macro_rules! t {
     ($r:expr, Url) => { Ty::Url };
     ($r:expr, SearchParams) => { Ty::SearchParams };
     ($r:expr, RegExp) => { Ty::RegExp };
+    ($r:expr, Readline) => { Ty::Readline };
     ($r:expr, MatchResult) => { Ty::MatchResult };
     // What a listener taking a failure is handed. The program's own `Error`,
     // which is the one the runtime lays out from `ts_set_error_layout`.
@@ -359,6 +383,10 @@ macro_rules! t {
     ($r:expr, Null<$inner:tt>) => {
         t!($r, $inner).opt_with(crate::ty::Nullish::NULL)
     };
+    // A typed array at a named width, for the statics: `Int32Array.from`
+    // answers an `Int32Array` and a static has no receiver to read the width
+    // off, so the line spells it.
+    ($r:expr, Prim<$p:ident>) => { Ty::TypedArray(crate::ty::Prim::$p) };
     // The bytes a socket reads into and writes from. A width is storage, so
     // there is one spelling here and `Prim` is what would grow.
     ($r:expr, Bytes) => { Ty::TypedArray(crate::ty::Prim::U8) };
@@ -382,6 +410,14 @@ macro_rules! t {
     // which has the literal in front of it and refuses a name it does not
     // know; what this arm buys is that the declaration says so.
     ($r:expr, Opts) => { Ty::Unknown };
+    // A field holding another record, named rather than spelled: a shape's id
+    // is interning order, so there is no type to write until a program is
+    // being checked. `record::ty` is what turns this into one, and it is only
+    // meaningful inside `records!`; a member line that wrote it would answer
+    // an unknown class.
+    ($r:expr, Rec<$n:ident>) => {
+        Ty::Class(concat!("@rec ", stringify!($n)).into())
+    };
     // The receiver itself, for a method that answers the thing it was called
     // on: `fill`, `set`, `sort`, `reverse`.
     ($r:expr, Self) => { $r.clone() };
@@ -432,6 +468,7 @@ macro_rules! members {
     )*) => {
         pub static MEMBERS: &[Member] = &[
             $($(
+                $(#[$meta])*
                 Member {
                     surface: $module,
                     name: stringify!($name),
@@ -453,6 +490,12 @@ macro_rules! members {
 
 /// `fn` takes every parameter, `opt1`/`opt2` make that many required, and
 /// `prop` is read rather than called.
+///
+/// The attributes a line carries reach the entry, so `#[cfg]` decides whether
+/// a member is in the table at all. `os.constants.signals.SIGSTKFLT` is why:
+/// it exists on Linux and not on Darwin, and a table that named it everywhere
+/// would answer a number on a platform where node has no such property. They
+/// used to be captured and dropped, which made writing one a silent no-op.
 const fn is_property(kind: &str) -> bool {
     matches!(kind.as_bytes(), b"prop")
 }
@@ -477,7 +520,7 @@ const fn min_of(kind: &str, params: &[&str]) -> usize {
     }
 }
 
-use Arg::{At, AtOr, AtOrLen, Const, Given, Have, Ops, Recv, RecvWidth, RestFrom};
+use Arg::{At, AtOr, AtOrLen, Const, Given, Have, Ops, OpsOf, Recv, RecvWidth, RestFrom};
 use Lit::Bool as B;
 use Lit::F64 as F;
 use Lit::Int as I;
@@ -512,6 +555,7 @@ mod iterator;
 mod json;
 mod map;
 mod math;
+mod module;
 mod net;
 mod number;
 mod object;
@@ -519,6 +563,7 @@ mod os;
 mod path;
 mod process;
 mod promise;
+mod readline;
 pub mod record;
 mod proxy;
 mod reflect;
@@ -567,6 +612,7 @@ static TABLES: &[&[Member]] = &[
     json::MEMBERS,
     map::MEMBERS,
     math::MEMBERS,
+    module::MEMBERS,
     net::MEMBERS,
     number::MEMBERS,
     object::MEMBERS,
@@ -574,6 +620,7 @@ static TABLES: &[&[Member]] = &[
     path::MEMBERS,
     process::MEMBERS,
     promise::MEMBERS,
+    readline::MEMBERS,
     proxy::MEMBERS,
     reflect::MEMBERS,
     regexp::MEMBERS,
@@ -613,11 +660,14 @@ pub static MODULES: &[&str] = &[
     "fs",
     "fs/promises",
     "http",
+    "module",
     "net",
     "net/promises",
     "os",
     "path",
     "process",
+    "readline",
+    "readline/promises",
     "stream",
     "url",
     "util",
@@ -825,6 +875,16 @@ pub fn setter_on(recv: &Ty, name: &str) -> Option<&'static Member> {
     on_surface(recv, name, Half::Setter)
 }
 
+/// The table's own `'static` spelling of a surface, where it has one.
+///
+/// A nested namespace is reached by joining names the source wrote, which is
+/// an owned `String`, and `Dep::Builtin` carries a `&'static str`. The table
+/// already holds every surface name for the life of the program, so this hands
+/// one back rather than leaking a second copy.
+pub fn surface_name(name: &str) -> Option<&'static str> {
+    surfaces().get(name).copied()
+}
+
 /// Whether the table names this surface at all.
 ///
 /// A constructor is not a member, so `new WeakMap()` cannot be looked up by
@@ -900,6 +960,14 @@ pub fn method(recv: &Ty, name: &str) -> Option<&'static Member> {
 
 pub fn find(module: &str, name: &str) -> Option<&'static Member> {
     first_index().get(&(module, name)).copied()
+}
+
+/// The write half of a property on a named surface.
+///
+/// `setter_on` asks the same question of a receiver's type, and a module has
+/// no value to have a type: `process.exitCode = 2` names a surface directly.
+pub fn setter(surface: &str, name: &str) -> Option<&'static Member> {
+    index().get(&(surface, name, Half::Setter)).copied()
 }
 
 /// `node:fs` and `fs` name the same module; anything else is not one we have.

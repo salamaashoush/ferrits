@@ -110,6 +110,18 @@ static void array_retain_all(TsArray *r) {
   const TsElemOps table = { table##_dup, table##_drop }
 
 TS_ELEM_OPS(ts_elem_str, TsString, ts_str_dup, ts_str_drop);
+
+// Whether a string array holds this string. `includes` on an array is emitted
+// as a loop, because the comparison depends on the element type; this is the
+// one element type a caller in C has, and `module.isBuiltin` is what asks.
+int32_t ts_str_array_has(TsArray *a, TsString *s) {
+  if (!a || !s) return 0;
+  for (int64_t i = 0; i < a->len; i++) {
+    TsString *e = ts_load_ptr(a->data + i * 8);
+    if (e && ts_str_eq(e, s)) return 1;
+  }
+  return 0;
+}
 TS_ELEM_OPS(ts_elem_array, TsArray, ts_array_dup, ts_array_drop);
 void ts_iter_dup(TsIter *it);
 void ts_iter_drop(TsIter *it);

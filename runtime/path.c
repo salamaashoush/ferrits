@@ -1,0 +1,589 @@
+// `node:path`, the POSIX half.
+//
+// Every function here is node's own algorithm from `lib/path.js`, transcribed
+// rather than reimplemented. That is deliberate: the answers are full of edge
+// cases nobody would arrive at twice the same way, and the ones that bit the
+// previous implementation were `join("/a", "b", "../c")` (concatenated rather
+// than normalised), `resolve("a", "b")` (never reached the working directory)
+// and `basename(p, ".txt")` (the suffix was declared and dropped).
+//
+// A path is bytes here and code units in node, which changes nothing: the
+// only characters any of this compares against are `/` and `.`, and a
+// multi-byte UTF-8 sequence contains no ASCII byte. Slicing at an index found
+// by scanning for one of the two therefore lands on a character boundary.
+#include "collections.h"
+#include "rt.h"
+#include "text.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+// A path is built in a buffer on the stack and allocated once, at the end.
+//
+// This used to build every intermediate through the bump allocator: `join`
+// alone was an array for its segments, a string for the concatenation, and a
+// string for the normalised answer, which is three allocations and two UTF-16
+// scans for a result that is at most a few hundred bytes. Measured on
+// `benchmarks/micro/nodepath.ts` that was 264 ms against node's 150 and bun's
+// 74, and three quarters of it was system time: the allocator was asking the
+// kernel for memory in the middle of a loop that never keeps anything.
+//
+// So everything below works on `(bytes, length)` pairs in a fixed buffer and
+// the only allocation is the answer. A path longer than this is a path no
+// filesystem here will take.
+#define TS_PATH_MAX 4096
+
+typedef struct {
+  char *p;
+  size_t n;
+  size_t cap;
+} Out;
+
+static void out_start(Out *o, char *storage, size_t cap) {
+  o->p = storage;
+  o->n = 0;
+  o->cap = cap;
+  o->p[0] = 0;
+}
+
+static void out_add(Out *o, const char *s, size_t n) {
+  if (o->n + n >= o->cap) trap("path too long");
+  memcpy(o->p + o->n, s, n);
+  o->n += n;
+  o->p[o->n] = 0;
+}
+
+static void out_ch(Out *o, char c) { out_add(o, &c, 1); }
+
+// The last `/` in the first `n` bytes, or NULL. `memrchr` is glibc's and this
+// runs on Darwin too.
+static const char *last_sep(const char *p, size_t n) {
+  while (n--) {
+    if (p[n] == '/') return p + n;
+  }
+  return NULL;
+}
+
+// The answer, allocated once. A path is bytes and almost always ASCII, so the
+// UTF-16 length is the byte length unless something outside it says otherwise;
+// `tsi_str_alloc` is what answers that, and it is one pass over a short string.
+static TsString *out_str(const Out *o) {
+  char *b = bump(o->n + 1);
+  memcpy(b, o->p, o->n + 1);
+  return tsi_str_alloc(b, (int64_t)o->n);
+}
+
+// The short answers, made once. `dirname` of a bare name is `.` on every call,
+// and allocating two bytes for it each time is two bytes and a scan that the
+// benchmark spends more on than on the scan that found the answer.
+static TsString *fixed(TsString **slot, const char *text) {
+  if (!*slot) {
+    *slot = ts_str_new_lit(text);
+    (*slot)->rc = TS_RC_PERSISTENT;
+  }
+  return *slot;
+}
+
+#define FIXED(name, text)                     \
+  static TsString *name(void) {               \
+    static TsString *slot = NULL;             \
+    return fixed(&slot, (text));              \
+  }
+
+FIXED(str_empty, "")
+FIXED(str_dot, ".")
+FIXED(str_dotslash, "./")
+FIXED(str_slash, "/")
+FIXED(str_slash2, "//")
+
+// node's `normalizeString`: the whole of what `.` and `..` mean in a path.
+//
+// `allow_above_root` is what separates `normalize("../a")`, which keeps the
+// `..` because there is no root to rise above, from `resolve("/", "../a")`,
+// which drops it.
+static void normalize_into(Out *o, const char *path, size_t len, int allow_above_root) {
+  int64_t last_slash = -1;
+  int dots = 0;
+  int64_t last_segment_len = 0;
+  char prev = 0;
+  for (int64_t i = 0; i <= (int64_t)len; i++) {
+    char code;
+    if (i < (int64_t)len) {
+      code = path[i];
+    } else if (prev == '/') {
+      break;
+    } else {
+      code = '/';
+    }
+    prev = code;
+
+    if (code != '/') {
+      // The common byte, first: a path is mostly names, and `dots` only moves
+      // while a segment is nothing but dots.
+      if (code == '.' && dots != -1) dots++;
+      else dots = -1;
+      continue;
+    }
+    if (last_slash == i - 1 || dots == 1) {
+      // An empty segment or a `.`, both of which mean nothing.
+    } else if (dots == 2) {
+      int trailing_dotdot = o->n >= 2 && last_segment_len == 2 &&
+                            o->p[o->n - 1] == '.' && o->p[o->n - 2] == '.';
+      if (!trailing_dotdot) {
+        if (o->n > 2) {
+          const char *slash = last_sep(o->p, o->n);
+          if (!slash) {
+            o->n = 0;
+            last_segment_len = 0;
+          } else {
+            o->n = (size_t)(slash - o->p);
+            const char *before = last_sep(o->p, o->n);
+            last_segment_len =
+                before ? (int64_t)(o->n - 1 - (size_t)(before - o->p)) : (int64_t)o->n;
+          }
+          o->p[o->n] = 0;
+          last_slash = i;
+          dots = 0;
+          continue;
+        }
+        if (o->n != 0) {
+          o->n = 0;
+          o->p[0] = 0;
+          last_segment_len = 0;
+          last_slash = i;
+          dots = 0;
+          continue;
+        }
+      }
+      if (allow_above_root) {
+        if (o->n > 0) out_ch(o, '/');
+        out_add(o, "..", 2);
+        last_segment_len = 2;
+      }
+    } else {
+      if (o->n > 0) out_ch(o, '/');
+      out_add(o, path + last_slash + 1, (size_t)(i - last_slash - 1));
+      last_segment_len = i - last_slash - 1;
+    }
+    last_slash = i;
+    dots = 0;
+  }
+}
+
+// `normalize` over bytes, which is what every caller here actually wants:
+// `join` normalises what it concatenated and `resolve` normalises what it
+// walked, and neither needs a string in between.
+static TsString *normalize_bytes(const char *s, size_t len) {
+  if (len == 0) return str_dot();
+  int absolute = s[0] == '/';
+  int trailing = s[len - 1] == '/';
+  char storage[TS_PATH_MAX];
+  Out o;
+  // One byte kept back for the leading `/` written below, so the answer is
+  // built in place rather than copied into a second buffer.
+  out_start(&o, storage + 1, sizeof storage - 1);
+  normalize_into(&o, s, len, !absolute);
+  if (o.n == 0) {
+    if (absolute) return str_slash();
+    return trailing ? str_dotslash() : str_dot();
+  }
+  if (trailing) out_ch(&o, '/');
+  if (!absolute) return out_str(&o);
+  storage[0] = '/';
+  Out full = { storage, o.n + 1, sizeof storage };
+  return out_str(&full);
+}
+
+TsString *ts_path_normalize(TsString *p) {
+  return normalize_bytes(ts_str_flatten(p), (size_t)p->len);
+}
+
+// The segments of a `join` or a `resolve`, as bytes. Two shapes reach here: a
+// call whose arity the compiler knew, which passes its arguments directly, and
+// one that did not, which passes an array.
+typedef struct {
+  const char *at[8];
+  size_t len[8];
+  int n;
+} Segs;
+
+static void segs_add(Segs *g, TsString *s) {
+  if (!s || s->len == 0 || g->n == 8) return;
+  g->at[g->n] = ts_str_flatten(s);
+  g->len[g->n] = (size_t)s->len;
+  g->n++;
+}
+
+static Segs segs_of(TsString *a, TsString *b, TsString *c) {
+  Segs g = {{0}, {0}, 0};
+  segs_add(&g, a);
+  segs_add(&g, b);
+  segs_add(&g, c);
+  return g;
+}
+
+static Segs segs_of_array(TsArray *parts) {
+  Segs g = {{0}, {0}, 0};
+  int64_t n = parts ? parts->len : 0;
+  for (int64_t i = 0; i < n; i++) segs_add(&g, ts_load_ptr(parts->data + i * 8));
+  return g;
+}
+
+// `join(...)`: the segments with one separator between them, normalised.
+// Empty segments are skipped, and a call with nothing left answers `.`.
+static TsString *join_segs(const Segs *g) {
+  if (g->n == 0) return str_dot();
+  char storage[TS_PATH_MAX];
+  Out o;
+  out_start(&o, storage, sizeof storage);
+  for (int i = 0; i < g->n; i++) {
+    if (o.n) out_ch(&o, '/');
+    out_add(&o, g->at[i], g->len[i]);
+  }
+  return normalize_bytes(o.p, o.n);
+}
+
+// `resolve(...)`: right to left until something absolute is reached, and the
+// working directory behind the last of them. What makes this not `join` is
+// that a later absolute segment discards everything before it.
+static TsString *resolve_segs(const Segs *g) {
+  char storage[TS_PATH_MAX];
+  Out o;
+  out_start(&o, storage, sizeof storage);
+  int absolute = 0;
+  char cwd[TS_PATH_MAX];
+  for (int i = g->n - 1; i >= -1 && !absolute; i--) {
+    const char *seg;
+    size_t len;
+    if (i >= 0) {
+      seg = g->at[i];
+      len = g->len[i];
+    } else {
+      // Only reached when nothing written was absolute, which is what makes
+      // the working directory a cost a rooted call never pays.
+      if (!getcwd(cwd, sizeof cwd)) continue;
+      seg = cwd;
+      len = strlen(cwd);
+      if (len == 0) continue;
+    }
+    // Prepending, which is what walking right to left means.
+    if (o.n + len + 1 >= o.cap) trap("path too long");
+    memmove(o.p + len + 1, o.p, o.n + 1);
+    memcpy(o.p, seg, len);
+    o.p[len] = '/';
+    o.n += len + 1;
+    o.p[o.n] = 0;
+    absolute = seg[0] == '/';
+  }
+  char norm[TS_PATH_MAX];
+  Out out;
+  out_start(&out, norm + 1, sizeof norm - 1);
+  normalize_into(&out, o.p, o.n, !absolute);
+  if (!absolute) return out.n > 0 ? out_str(&out) : str_dot();
+  norm[0] = '/';
+  Out full = { norm, out.n + 1, sizeof norm };
+  return out_str(&full);
+}
+
+// The four entry points the compiler picks between. A call whose arity it knew
+// passes its segments directly; anything else packs them into an array, which
+// is an allocation the first three do not make.
+TsString *ts_path_join1(TsString *a) {
+  Segs g = segs_of(a, NULL, NULL);
+  return join_segs(&g);
+}
+
+TsString *ts_path_join2(TsString *a, TsString *b) {
+  Segs g = segs_of(a, b, NULL);
+  return join_segs(&g);
+}
+
+TsString *ts_path_join3(TsString *a, TsString *b, TsString *c) {
+  Segs g = segs_of(a, b, c);
+  return join_segs(&g);
+}
+
+TsString *ts_path_join(TsArray *parts) {
+  Segs g = segs_of_array(parts);
+  return join_segs(&g);
+}
+
+TsString *ts_path_resolve1(TsString *a) {
+  Segs g = segs_of(a, NULL, NULL);
+  return resolve_segs(&g);
+}
+
+TsString *ts_path_resolve2(TsString *a, TsString *b) {
+  Segs g = segs_of(a, b, NULL);
+  return resolve_segs(&g);
+}
+
+TsString *ts_path_resolve3(TsString *a, TsString *b, TsString *c) {
+  Segs g = segs_of(a, b, c);
+  return resolve_segs(&g);
+}
+
+TsString *ts_path_resolve(TsArray *parts) {
+  Segs g = segs_of_array(parts);
+  return resolve_segs(&g);
+}
+
+TsString *ts_path_basename(TsString *p, TsString *suffix) {
+  const char *s = ts_str_flatten(p);
+  int64_t len = p->len;
+  int64_t start = 0, end = -1;
+  int matched_slash = 1;
+
+  if (suffix && suffix->len > 0 && suffix->len <= len) {
+    const char *sfx = ts_str_flatten(suffix);
+    if (suffix->len == len && !memcmp(s, sfx, (size_t)len)) return str_empty();
+    int64_t ext = suffix->len - 1;
+    int64_t first_non_slash_end = -1;
+    for (int64_t i = len - 1; i >= 0; i--) {
+      char code = s[i];
+      if (code == '/') {
+        if (!matched_slash) {
+          start = i + 1;
+          break;
+        }
+      } else {
+        if (first_non_slash_end == -1) {
+          matched_slash = 0;
+          first_non_slash_end = i + 1;
+        }
+        if (ext >= 0) {
+          if (code == sfx[ext]) {
+            if (--ext == -1) end = i;
+          } else {
+            ext = -1;
+            end = first_non_slash_end;
+          }
+        }
+      }
+    }
+    if (start == end) end = first_non_slash_end;
+    else if (end == -1) end = len;
+    return tsi_str_sub(p, start, end);
+  }
+
+  for (int64_t i = len - 1; i >= 0; i--) {
+    if (s[i] == '/') {
+      if (!matched_slash) {
+        start = i + 1;
+        break;
+      }
+    } else if (end == -1) {
+      matched_slash = 0;
+      end = i + 1;
+    }
+  }
+  if (end == -1) return str_empty();
+  return tsi_str_sub(p, start, end);
+}
+
+TsString *ts_path_dirname(TsString *p) {
+  const char *s = ts_str_flatten(p);
+  int64_t len = p->len;
+  if (len == 0) return str_dot();
+  int has_root = s[0] == '/';
+  int64_t end = -1;
+  int matched_slash = 1;
+  for (int64_t i = len - 1; i >= 1; i--) {
+    if (s[i] == '/') {
+      if (!matched_slash) {
+        end = i;
+        break;
+      }
+    } else {
+      matched_slash = 0;
+    }
+  }
+  if (end == -1) return has_root ? str_slash() : str_dot();
+  if (has_root && end == 1) return str_slash2();
+  return tsi_str_sub(p, 0, end);
+}
+
+// Where the extension starts and where the name ends, which `extname` and
+// `parse` both need and which is the fiddly half of each: a leading dot is not
+// an extension, and a component that is exactly `..` has none.
+typedef struct {
+  int64_t start_dot;
+  int64_t start_part;
+  int64_t end;
+} ExtScan;
+
+// `from` is where the scan stops, not where `start_part` begins: node's own
+// version initialises `startPart` to zero whether the path is absolute or not,
+// and `parse("/..")` depends on it. Starting it at `from` made `parse("/")`
+// answer an empty `dir` where node answers `/`.
+static ExtScan ext_scan(const char *s, int64_t len, int64_t from) {
+  ExtScan r = {-1, 0, -1};
+  int matched_slash = 1;
+  int pre_dot = 0;
+  for (int64_t i = len - 1; i >= from; i--) {
+    char code = s[i];
+    if (code == '/') {
+      if (!matched_slash) {
+        r.start_part = i + 1;
+        break;
+      }
+      continue;
+    }
+    if (r.end == -1) {
+      matched_slash = 0;
+      r.end = i + 1;
+    }
+    if (code == '.') {
+      if (r.start_dot == -1) r.start_dot = i;
+      else if (pre_dot != 1) pre_dot = 1;
+    } else if (r.start_dot != -1) {
+      pre_dot = -1;
+    }
+  }
+  int no_ext = r.start_dot == -1 || r.end == -1 || pre_dot == 0 ||
+               (pre_dot == 1 && r.start_dot == r.end - 1 &&
+                r.start_dot == r.start_part + 1);
+  if (no_ext) r.start_dot = -1;
+  return r;
+}
+
+TsString *ts_path_extname(TsString *p) {
+  const char *s = ts_str_flatten(p);
+  ExtScan e = ext_scan(s, p->len, 0);
+  if (e.start_dot == -1) return str_empty();
+  return tsi_str_sub(p, e.start_dot, e.end);
+}
+
+int32_t ts_path_is_absolute(TsString *p) {
+  return p->len > 0 && ts_str_flatten(p)[0] == '/';
+}
+
+// `relative(from, to)`: how many levels to rise and what to descend into.
+//
+// Both sides are resolved first, which used to mean building a one-element
+// array twice per call; the segment form takes the bytes straight.
+TsString *ts_path_relative(TsString *from_s, TsString *to_s) {
+  if (from_s->len == to_s->len &&
+      !memcmp(ts_str_flatten(from_s), ts_str_flatten(to_s), (size_t)from_s->len))
+    return str_empty();
+  Segs one = segs_of(from_s, NULL, NULL);
+  TsString *from = resolve_segs(&one);
+  Segs two = segs_of(to_s, NULL, NULL);
+  TsString *to = resolve_segs(&two);
+  const char *f = ts_str_flatten(from);
+  const char *t = ts_str_flatten(to);
+  if (from->len == to->len && !memcmp(f, t, (size_t)from->len)) return str_empty();
+
+  int64_t from_end = from->len;
+  int64_t from_len = from_end - 1;
+  int64_t to_len = to->len - 1;
+  int64_t length = from_len < to_len ? from_len : to_len;
+  int64_t last_common = -1;
+  int64_t i = 0;
+  for (; i < length; i++) {
+    char c = f[1 + i];
+    if (c != t[1 + i]) break;
+    if (c == '/') last_common = i;
+  }
+  if (i == length) {
+    if (to_len > length) {
+      if (t[1 + i] == '/') return tsi_str_sub(to, 1 + i + 1, to->len);
+      if (i == 0) return tsi_str_sub(to, 1 + i, to->len);
+    } else if (from_len > length) {
+      if (f[1 + i] == '/') last_common = i;
+      else if (i == 0) last_common = 0;
+    }
+  }
+
+  char storage[TS_PATH_MAX];
+  Out o;
+  out_start(&o, storage, sizeof storage);
+  for (i = 1 + last_common + 1; i <= from_end; i++) {
+    if (i == from_end || f[i] == '/') {
+      if (o.n == 0) out_add(&o, "..", 2);
+      else out_add(&o, "/..", 3);
+    }
+  }
+  out_add(&o, t + 1 + last_common, (size_t)(to->len - (1 + last_common)));
+  return out_str(&o);
+}
+
+// ------------------------------------------------------------------- records
+
+// Alphabetical, which is the layout order and not node's enumeration order.
+// `src/api/record.rs` carries the other one.
+typedef struct {
+  TsString *base;
+  TsString *dir;
+  TsString *ext;
+  TsString *name;
+  TsString *root;
+} TsRecParsedPath;
+
+TsRecParsedPath *ts_path_parse(TsString *p, const TsElemOps *ops) {
+  (void)ops;
+  TsRecParsedPath *r = ts_alloc((int64_t)sizeof *r);
+  r->root = NULL;
+  r->dir = NULL;
+  r->base = NULL;
+  r->ext = NULL;
+  r->name = NULL;
+  int64_t len = p->len;
+  const char *s = ts_str_flatten(p);
+  if (len > 0) {
+    int absolute = s[0] == '/';
+    int64_t from = absolute ? 1 : 0;
+    if (absolute) r->root = str_slash();
+    ExtScan e = ext_scan(s, len, from);
+    if (e.end != -1) {
+      int64_t start = (e.start_part == 0 && absolute) ? 1 : e.start_part;
+      if (e.start_dot == -1) {
+        r->base = tsi_str_sub(p, start, e.end);
+        r->name = tsi_str_sub(p, start, e.end);
+      } else {
+        r->name = tsi_str_sub(p, start, e.start_dot);
+        r->base = tsi_str_sub(p, start, e.end);
+        r->ext = tsi_str_sub(p, e.start_dot, e.end);
+      }
+    }
+    if (e.start_part > 0) r->dir = tsi_str_sub(p, 0, e.start_part - 1);
+    else if (absolute) r->dir = str_slash();
+  }
+  // Each absent member is the shared empty string, which is persistent: the
+  // shape's release gives every field back and a persistent one ignores it,
+  // so five references to one cost nothing and allocate nothing.
+  TsString **fields[5] = {&r->root, &r->dir, &r->base, &r->ext, &r->name};
+  for (int i = 0; i < 5; i++)
+    if (!*fields[i]) *fields[i] = str_empty();
+  return r;
+}
+
+// `format({ dir, root, base, name, ext })`. A missing member is the null
+// pointer, which is what an absent optional property is here.
+TsString *ts_path_format(TsString *dir, TsString *root, TsString *base,
+                         TsString *name, TsString *ext) {
+  TsString *d = (dir && dir->len) ? dir : root;
+  char storage[TS_PATH_MAX];
+  Out o;
+  out_start(&o, storage, sizeof storage);
+  if (d && d->len) {
+    out_add(&o, ts_str_flatten(d), (size_t)d->len);
+    // `dir === root` writes no separator, which is what keeps `/` + `a` from
+    // being `//a`.
+    int is_root = root && root->len == d->len &&
+                  !memcmp(ts_str_flatten(root), ts_str_flatten(d), (size_t)d->len);
+    if (!is_root) out_ch(&o, '/');
+  }
+  if (base && base->len) {
+    out_add(&o, ts_str_flatten(base), (size_t)base->len);
+    return out_str(&o);
+  }
+  if (name && name->len) out_add(&o, ts_str_flatten(name), (size_t)name->len);
+  if (ext && ext->len) {
+    const char *x = ts_str_flatten(ext);
+    if (x[0] != '.') out_ch(&o, '.');
+    out_add(&o, x, (size_t)ext->len);
+  }
+  return out_str(&o);
+}

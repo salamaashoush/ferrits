@@ -13,12 +13,16 @@
 // Nothing below `*_run` touches a counted value.
 #include "async.h"
 #include "collections.h"
+#include "except.h"
 #include "fs.h"
 #include "pool.h"
 #include "rt.h"
 #include "text.h"
 
 #include <dirent.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -1375,4 +1379,509 @@ TsPromise *ts_fh_sync(TsFileHandle *h, int32_t data_only) {
   FsWork *f = fh_work(h, tsi_promise_for_void());
   f->append = data_only;
   return fs_start(f, fh_sync_run, void_done);
+}
+
+// ------------------------------------------------------------- the sync half
+//
+// The same syscalls the promise half runs on a pool thread, run here on the
+// one that asked, and the same messages: a failure is a thrown `Error` whose
+// text is `code: words, syscall 'path'`, which is node's. The sync surface
+// used to be four functions in `sys.c` with messages of their own
+// ("ENOENT: cannot open '/x': No such file or directory"), so the same missing
+// file read differently depending on which half of `fs` a program used.
+
+// The failure, as node words it. `dest` is for the two-path calls and NULL
+// otherwise; `form` picks between the shapes `fs_rejected` builds.
+[[noreturn]] static void fs_throw(int err, const char *call, enum FsForm form,
+                                  const char *path, const char *dest) {
+  const char *code;
+  const char *text;
+  tsi_uv_error(err ? err : EIO, &code, &text);
+  char msg[4096];
+  switch (form) {
+    case FS_TWO_PATHS:
+      snprintf(msg, sizeof msg, "%s: %s, %s '%s' -> '%s'", code, text, call,
+               path, dest ? dest : "");
+      break;
+    case FS_BARE:
+      snprintf(msg, sizeof msg, "%s: %s, %s", code, text, call);
+      break;
+    case FS_RM_DIR:
+      snprintf(msg, sizeof msg,
+               "Path is a directory: rm returned EISDIR (is a directory) %s",
+               path);
+      break;
+    case FS_CP_DIR:
+      snprintf(msg, sizeof msg,
+               "Path is a directory: cp returned EISDIR (%s is a directory "
+               "(not copied)) %s",
+               path, path);
+      break;
+    default:
+      snprintf(msg, sizeof msg, "%s: %s, %s '%s'", code, text, call, path);
+      break;
+  }
+  tsi_throw_named("Error", msg);
+}
+
+#define FS_FAIL(call, path) fs_throw(errno, (call), FS_ONE_PATH, (path), NULL)
+
+TsString *ts_read_file(TsString *path) {
+  const char *p = tsi_cstr(path);
+  int fd = open(p, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) FS_FAIL("open", p);
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    int e = errno;
+    close(fd);
+    fs_throw(e, "fstat", FS_ONE_PATH, p, NULL);
+  }
+  // A directory opens and then reads EISDIR, which is what node reports
+  // against `read`; asking here rather than finding out at the read is what
+  // makes the message name the same call node's does.
+  if (S_ISDIR(st.st_mode)) {
+    close(fd);
+    fs_throw(EISDIR, "read", FS_ONE_PATH, p, NULL);
+  }
+  // `st_size` is a hint rather than an answer: a file under `/proc` reports
+  // zero and still reads, and one being written to grows. The buffer doubles
+  // from whichever of the two is larger.
+  size_t cap = st.st_size > 0 ? (size_t)st.st_size + 1 : 8192;
+  char *buf = tsi_big_alloc(cap);
+  if (!buf) {
+    close(fd);
+    fs_throw(ENOMEM, "read", FS_ONE_PATH, p, NULL);
+  }
+  size_t len = 0;
+  for (;;) {
+    if (len + 1 >= cap) {
+      size_t next = cap * 2;
+      char *bigger = tsi_big_alloc(next);
+      if (!bigger) {
+        tsi_big_free(buf, cap);
+        close(fd);
+        fs_throw(ENOMEM, "read", FS_ONE_PATH, p, NULL);
+      }
+      memcpy(bigger, buf, len);
+      tsi_big_free(buf, cap);
+      buf = bigger;
+      cap = next;
+    }
+    ssize_t n = read(fd, buf + len, cap - len - 1);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      int e = errno;
+      tsi_big_free(buf, cap);
+      close(fd);
+      fs_throw(e, "read", FS_ONE_PATH, p, NULL);
+    }
+    if (n == 0) break;
+    len += (size_t)n;
+  }
+  close(fd);
+  buf[len] = 0;
+  return tsi_str_own(buf, (int64_t)len, u16_len_of(buf, (int64_t)len));
+}
+
+void ts_write_file(TsString *path, TsString *data, int32_t append) {
+  const char *p = tsi_cstr(path);
+  int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC);
+  int fd = open(p, flags, 0666);
+  if (fd < 0) FS_FAIL("open", p);
+  const char *bytes = ts_str_flatten(data);
+  size_t n = (size_t)data->len, off = 0;
+  while (off < n) {
+    ssize_t k = write(fd, bytes + off, n - off);
+    if (k < 0) {
+      if (errno == EINTR) continue;
+      int e = errno;
+      close(fd);
+      fs_throw(e, "write", FS_ONE_PATH, p, NULL);
+    }
+    off += (size_t)k;
+  }
+  close(fd);
+}
+
+int32_t ts_exists(TsString *path) { return access(tsi_cstr(path), F_OK) == 0; }
+
+TsArray *ts_readdir(TsString *path) {
+  const char *p = tsi_cstr(path);
+  DIR *d = opendir(p);
+  // Node's `readdirSync` reports against `scandir`, which is what libuv calls.
+  if (!d) FS_FAIL("scandir", p);
+  size_t cap = 16, n = 0;
+  char **names = malloc(cap * sizeof *names);
+  if (!names) {
+    closedir(d);
+    fs_throw(ENOMEM, "scandir", FS_ONE_PATH, p, NULL);
+  }
+  struct dirent *e;
+  errno = 0;
+  while ((e = readdir(d))) {
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    if (n == cap) {
+      char **bigger = realloc(names, cap * 2 * sizeof *names);
+      if (!bigger) break;
+      names = bigger;
+      cap *= 2;
+    }
+    names[n] = strdup(e->d_name);
+    if (!names[n]) break;
+    n++;
+    errno = 0;
+  }
+  int err = errno;
+  closedir(d);
+  if (err) {
+    for (size_t i = 0; i < n; i++) free(names[i]);
+    free(names);
+    fs_throw(err, "scandir", FS_ONE_PATH, p, NULL);
+  }
+  // Node's order, which is not the directory's: libuv sorts the names with
+  // `strcmp`, so handing back the order the filesystem stored them in is a
+  // different line on another machine.
+  qsort(names, n, sizeof *names, name_cmp);
+  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  for (size_t i = 0; i < n; i++) {
+    TsString *s = ts_str_new_lit(names[i]);
+    memcpy(ts_array_push_slot(out), &s, 8);
+    free(names[i]);
+  }
+  free(names);
+  return out;
+}
+
+// `mkdirSync(path, { recursive })`. Without the flag node reports EEXIST
+// rather than swallowing it, which is what this used to do unconditionally.
+void ts_mkdir(TsString *path, int32_t recursive) {
+  const char *p = tsi_cstr(path);
+  if (!recursive) {
+    if (mkdir(p, 0777) != 0) FS_FAIL("mkdir", p);
+    return;
+  }
+  char buf[4096];
+  if (snprintf(buf, sizeof buf, "%s", p) >= (int)sizeof buf)
+    fs_throw(ENAMETOOLONG, "mkdir", FS_ONE_PATH, p, NULL);
+  for (char *c = buf + 1; *c; c++) {
+    if (*c != '/') continue;
+    *c = 0;
+    if (mkdir(buf, 0777) != 0 && errno != EEXIST) FS_FAIL("mkdir", p);
+    *c = '/';
+  }
+  if (mkdir(buf, 0777) != 0 && errno != EEXIST) FS_FAIL("mkdir", p);
+}
+
+void ts_unlink(TsString *path) {
+  const char *p = tsi_cstr(path);
+  if (unlink(p) != 0) FS_FAIL("unlink", p);
+}
+
+void ts_rmdir(TsString *path) {
+  const char *p = tsi_cstr(path);
+  if (rmdir(p) != 0) FS_FAIL("rmdir", p);
+}
+
+// Everything under a directory, depth first. Node's `rmSync` with `recursive`
+// does this and reports the path it stopped on.
+static void rm_tree(const char *path) {
+  struct stat st;
+  if (lstat(path, &st) != 0) {
+    if (errno == ENOENT) return;
+    FS_FAIL("lstat", path);
+  }
+  if (!S_ISDIR(st.st_mode)) {
+    if (unlink(path) != 0) FS_FAIL("unlink", path);
+    return;
+  }
+  DIR *d = opendir(path);
+  if (!d) FS_FAIL("scandir", path);
+  struct dirent *e;
+  while ((e = readdir(d))) {
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    char child[4096];
+    if (snprintf(child, sizeof child, "%s/%s", path, e->d_name) >= (int)sizeof child) {
+      closedir(d);
+      fs_throw(ENAMETOOLONG, "unlink", FS_ONE_PATH, path, NULL);
+    }
+    // The directory handle is given up before recursing: a deep tree would
+    // otherwise hold one descriptor per level open at once.
+    long pos = telldir(d);
+    closedir(d);
+    rm_tree(child);
+    d = opendir(path);
+    if (!d) FS_FAIL("scandir", path);
+    seekdir(d, pos);
+  }
+  closedir(d);
+  if (rmdir(path) != 0) FS_FAIL("rmdir", path);
+}
+
+void ts_rm(TsString *path, int32_t recursive, int32_t force) {
+  const char *p = tsi_cstr(path);
+  struct stat st;
+  if (lstat(p, &st) != 0) {
+    if (force && errno == ENOENT) return;
+    FS_FAIL("lstat", p);
+  }
+  if (S_ISDIR(st.st_mode)) {
+    // Node's own error rather than the syscall's, worded as `rm` words it.
+    if (!recursive) fs_throw(EISDIR, "rm", FS_RM_DIR, p, NULL);
+    rm_tree(p);
+    return;
+  }
+  if (unlink(p) != 0 && !(force && errno == ENOENT)) FS_FAIL("unlink", p);
+}
+
+void ts_access(TsString *path, double mode) {
+  const char *p = tsi_cstr(path);
+  if (access(p, (int)mode) != 0) FS_FAIL("access", p);
+}
+
+void ts_rename(TsString *from, TsString *to) {
+  const char *a = tsi_cstr(from);
+  char b[4096];
+  snprintf(b, sizeof b, "%s", tsi_cstr(to));
+  if (rename(a, b) != 0) fs_throw(errno, "rename", FS_TWO_PATHS, a, b);
+}
+
+// The bytes, through whichever of the three fast paths the platform has.
+// Node's `copyFileSync` is `uv_fs_copyfile`, which tries the same ones.
+static int copy_bytes(int in, int out, off_t size) {
+#if defined(__linux__) && defined(SYS_copy_file_range)
+  // The in-kernel copy, through the raw syscall: the wrapper is behind
+  // `_GNU_SOURCE` and the runtime is compiled without it. A filesystem that
+  // does not support it answers ENOSYS or EXDEV, which is what the read and
+  // write loop below is still here for.
+  off_t done = 0;
+  while (done < size) {
+    long k = syscall(SYS_copy_file_range, in, NULL, out, NULL,
+                     (size_t)(size - done), 0u);
+    if (k > 0) {
+      done += k;
+      continue;
+    }
+    if (k < 0 && errno == EINTR) continue;
+    break;
+  }
+  if (done >= size) return 0;
+  if (lseek(in, done, SEEK_SET) < 0 || lseek(out, done, SEEK_SET) < 0) return -1;
+#else
+  (void)size;
+#endif
+  char buf[65536];
+  for (;;) {
+    ssize_t n = read(in, buf, sizeof buf);
+    if (n == 0) return 0;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    ssize_t off = 0;
+    while (off < n) {
+      ssize_t k = write(out, buf + off, (size_t)(n - off));
+      if (k < 0) {
+        if (errno == EINTR) continue;
+        return -1;
+      }
+      off += k;
+    }
+  }
+}
+
+void ts_copy_file(TsString *from, TsString *to) {
+  const char *a = tsi_cstr(from);
+  char b[4096];
+  snprintf(b, sizeof b, "%s", tsi_cstr(to));
+  int in = open(a, O_RDONLY | O_CLOEXEC);
+  if (in < 0) fs_throw(errno, "open", FS_TWO_PATHS, a, b);
+  struct stat st;
+  if (fstat(in, &st) != 0) {
+    int e = errno;
+    close(in);
+    fs_throw(e, "fstat", FS_TWO_PATHS, a, b);
+  }
+  int out = open(b, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, st.st_mode & 0777);
+  if (out < 0) {
+    int e = errno;
+    close(in);
+    fs_throw(e, "open", FS_TWO_PATHS, a, b);
+  }
+  if (copy_bytes(in, out, st.st_size) != 0) {
+    int e = errno;
+    close(in);
+    close(out);
+    fs_throw(e, "copyfile", FS_TWO_PATHS, a, b);
+  }
+  close(in);
+  close(out);
+}
+
+// `cpSync` stats first, so a directory is refused the way node refuses it
+// rather than however `open` happens to fail.
+void ts_cp(TsString *from, TsString *to) {
+  const char *a = tsi_cstr(from);
+  struct stat st;
+  if (lstat(a, &st) != 0) FS_FAIL("lstat", a);
+  if (S_ISDIR(st.st_mode)) fs_throw(EISDIR, "cp", FS_CP_DIR, a, NULL);
+  ts_copy_file(from, to);
+}
+
+TsStats *ts_stat(TsString *path, int32_t nofollow) {
+  const char *p = tsi_cstr(path);
+  struct stat st;
+  int ok = nofollow ? lstat(p, &st) : stat(p, &st);
+  if (ok != 0) FS_FAIL(nofollow ? "lstat" : "stat", p);
+  return stats_new(&st);
+}
+
+void ts_chmod(TsString *path, double mode) {
+  const char *p = tsi_cstr(path);
+  if (chmod(p, (mode_t)mode) != 0) FS_FAIL("chmod", p);
+}
+
+void ts_chown(TsString *path, double uid, double gid, int32_t nofollow) {
+  const char *p = tsi_cstr(path);
+  int ok = nofollow ? lchown(p, (uid_t)uid, (gid_t)gid)
+                    : chown(p, (uid_t)uid, (gid_t)gid);
+  if (ok != 0) FS_FAIL(nofollow ? "lchown" : "chown", p);
+}
+
+void ts_link(TsString *from, TsString *to, int32_t symbolic) {
+  const char *a = tsi_cstr(from);
+  char b[4096];
+  snprintf(b, sizeof b, "%s", tsi_cstr(to));
+  int ok = symbolic ? symlink(a, b) : link(a, b);
+  if (ok != 0) fs_throw(errno, symbolic ? "symlink" : "link", FS_TWO_PATHS, a, b);
+}
+
+TsString *ts_readlink(TsString *path) {
+  const char *p = tsi_cstr(path);
+  char buf[4096];
+  ssize_t n = readlink(p, buf, sizeof buf - 1);
+  if (n < 0) FS_FAIL("readlink", p);
+  buf[n] = 0;
+  return ts_str_new_lit(buf);
+}
+
+TsString *ts_realpath(TsString *path) {
+  const char *p = tsi_cstr(path);
+  char buf[4096];
+  if (!realpath(p, buf)) FS_FAIL("lstat", p);
+  return ts_str_new_lit(buf);
+}
+
+// Node opens the path and truncates the descriptor, so a failure is reported
+// against `open` rather than against `truncate`.
+void ts_truncate(TsString *path, double len) {
+  const char *p = tsi_cstr(path);
+  int fd = open(p, O_WRONLY | O_CLOEXEC);
+  if (fd < 0) FS_FAIL("open", p);
+  int ok = ftruncate(fd, (off_t)len);
+  int e = errno;
+  close(fd);
+  if (ok != 0) fs_throw(e, "ftruncate", FS_ONE_PATH, p, NULL);
+}
+
+void ts_utimes(TsString *path, double atime, double mtime, int32_t nofollow) {
+  const char *p = tsi_cstr(path);
+  struct timespec times[2];
+  times[0].tv_sec = (time_t)atime;
+  times[0].tv_nsec = (long)((atime - (double)(time_t)atime) * 1e9);
+  times[1].tv_sec = (time_t)mtime;
+  times[1].tv_nsec = (long)((mtime - (double)(time_t)mtime) * 1e9);
+  if (utimensat(AT_FDCWD, p, times, nofollow ? AT_SYMLINK_NOFOLLOW : 0) != 0)
+    FS_FAIL(nofollow ? "lutime" : "utime", p);
+}
+
+TsString *ts_mkdtemp(TsString *prefix) {
+  char buf[4096];
+  const char *p = tsi_cstr(prefix);
+  if (snprintf(buf, sizeof buf, "%sXXXXXX", p) >= (int)sizeof buf)
+    fs_throw(ENAMETOOLONG, "mkdtemp", FS_ONE_PATH, p, NULL);
+  if (!mkdtemp(buf)) FS_FAIL("mkdtemp", p);
+  return ts_str_new_lit(buf);
+}
+
+// ------------------------------------------------------ the descriptor half
+//
+// `openSync` answers a number rather than a `FileHandle`: node's sync surface
+// is written against raw descriptors and its promise surface against handles,
+// and a program that mixes them is using two different APIs.
+
+double ts_open_sync(TsString *path, TsString *flag) {
+  const char *p = tsi_cstr(path);
+  const char *spelling = flag ? tsi_cstr(flag) : "r";
+  int flags = 0;
+  if (!open_flags(spelling ? spelling : "r", &flags)) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "Unknown file open flag: %s", spelling ? spelling : "");
+    tsi_throw_named("TypeError", msg);
+  }
+  int fd = open(p, flags | O_CLOEXEC, 0666);
+  if (fd < 0) FS_FAIL("open", p);
+  return (double)fd;
+}
+
+void ts_close_sync(double fd) {
+  if (close((int)fd) != 0) fs_throw(errno, "close", FS_BARE, "", NULL);
+}
+
+TsStats *ts_fstat_sync(double fd) {
+  struct stat st;
+  if (fstat((int)fd, &st) != 0) fs_throw(errno, "fstat", FS_BARE, "", NULL);
+  return stats_new(&st);
+}
+
+void ts_ftruncate_sync(double fd, double len) {
+  if (ftruncate((int)fd, (off_t)len) != 0)
+    fs_throw(errno, "ftruncate", FS_BARE, "", NULL);
+}
+
+void ts_fsync_sync(double fd, int32_t data_only) {
+#if defined(__APPLE__)
+  (void)data_only;
+  int ok = fsync((int)fd);
+#else
+  int ok = data_only ? fdatasync((int)fd) : fsync((int)fd);
+#endif
+  if (ok != 0) fs_throw(errno, data_only ? "fdatasync" : "fsync", FS_BARE, "", NULL);
+}
+
+// `readSync(fd, buffer, offset, length, position)`. A position below zero is
+// node's `null`: read from wherever the descriptor is.
+double ts_read_sync(double fd, TsArray *into, double offset, double length,
+                    double position) {
+  int64_t off = (int64_t)offset;
+  int64_t want = (int64_t)length;
+  if (!into || off < 0 || want < 0 || off + want > into->len)
+    tsi_throw_named("RangeError", "the range is outside the buffer");
+  ssize_t n;
+  for (;;) {
+    n = position < 0 ? read((int)fd, into->data + off, (size_t)want)
+                     : pread((int)fd, into->data + off, (size_t)want,
+                             (off_t)position);
+    if (n >= 0) break;
+    if (errno == EINTR) continue;
+    fs_throw(errno, "read", FS_BARE, "", NULL);
+  }
+  return (double)n;
+}
+
+double ts_write_sync(double fd, TsArray *from, double offset, double length,
+                     double position) {
+  int64_t off = (int64_t)offset;
+  int64_t want = (int64_t)length;
+  if (!from || off < 0 || want < 0 || off + want > from->len)
+    tsi_throw_named("RangeError", "the range is outside the buffer");
+  ssize_t n;
+  for (;;) {
+    n = position < 0 ? write((int)fd, from->data + off, (size_t)want)
+                     : pwrite((int)fd, from->data + off, (size_t)want,
+                              (off_t)position);
+    if (n >= 0) break;
+    if (errno == EINTR) continue;
+    fs_throw(errno, "write", FS_BARE, "", NULL);
+  }
+  return (double)n;
 }

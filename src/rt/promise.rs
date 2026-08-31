@@ -66,6 +66,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_run_loop", "void", &[], Flag::LOOP),
     rt("ts_timer", "ptr", &["double"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_set_timeout", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The two callback queues, which are one queue each side of the promise
+    // reactions: `queueMicrotask` joins them and `process.nextTick` runs ahead
+    // of them.
+    rt("ts_queue_microtask", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_next_tick", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_resolve_f64", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_resolve_ptr", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_reject_error", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

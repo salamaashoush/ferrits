@@ -4,6 +4,7 @@
 #include "async.h"
 #include "poll.h"
 #include "pool.h"
+#include "readline.h"
 #include "rt.h"
 #include "collections.h"
 #include "except.h"
@@ -213,6 +214,12 @@ typedef struct TsLoop {
   TsSignal *all_signals;
   TsTask *cur_task;
   TsTask *ready_head, *ready_tail;
+  // `process.nextTick`, which is not the microtask queue and runs ahead of it:
+  // node drains this one to exhaustion before a promise reaction, a timer or a
+  // completion callback, and a tick queued from a tick joins the same drain.
+  // `ready_head` is the microtask queue, so `queueMicrotask` goes there
+  // instead and keeps its place in line among the promise reactions.
+  TsTask *tick_head, *tick_tail;
   int64_t live_tasks;
   // The pending timers, as a four-ary min-heap on (due_ms, seq).
   //
@@ -412,6 +419,14 @@ static void ready_push(TsTask *t) {
   if (lp->ready_tail) lp->ready_tail->next = t;
   else lp->ready_head = t;
   lp->ready_tail = t;
+}
+
+static void tick_push(TsTask *t) {
+  TsLoop *lp = cur_loop();
+  t->next = NULL;
+  if (lp->tick_tail) lp->tick_tail->next = t;
+  else lp->tick_head = t;
+  lp->tick_tail = t;
 }
 
 static void settle(TsPromise *p, int32_t state, uint64_t v, void *err,
@@ -780,7 +795,7 @@ int32_t ts_await_ready(TsPromise *p) {
   // loop is the same program as carrying on, and carrying on is a third
   // faster. `examples/conformance/await_ordering.ts` holds every line of this
   // paragraph, one section each.
-  return lp->from_scheduler && !lp->ready_head;
+  return lp->from_scheduler && !lp->ready_head && !lp->tick_head;
 }
 
 // The fast half, and the only half a settled promise ever reaches.
@@ -1053,6 +1068,7 @@ static void tag_dup(void *t) {
     case TS_OBJ_HTTP: ts_http_dup(t); break;
     case TS_OBJ_UDP: ts_udp_dup(t); break;
     case TS_OBJ_DNSQ: tsi_dnsq_dup(t); break;
+    case TS_OBJ_READLINE: ts_readline_dup(t); break;
     default: ts_watch_dup(t); break;
   }
 }
@@ -1062,6 +1078,7 @@ static void tag_drop(void *t) {
     case TS_OBJ_HTTP: ts_http_drop(t); break;
     case TS_OBJ_UDP: ts_udp_drop(t); break;
     case TS_OBJ_DNSQ: tsi_dnsq_drop(t); break;
+    case TS_OBJ_READLINE: ts_readline_drop(t); break;
     default: ts_watch_drop(t); break;
   }
 }
@@ -1076,6 +1093,7 @@ static void deliver(TsPollEvent *evs, int n) {
       case TS_OBJ_HTTP: tsi_http_event(evs[i].tag, evs[i].what, evs[i].err); break;
       case TS_OBJ_UDP: tsi_udp_event(evs[i].tag, evs[i].what, evs[i].err); break;
       case TS_OBJ_DNSQ: tsi_dns_event(evs[i].tag, evs[i].what, evs[i].err); break;
+      case TS_OBJ_READLINE: tsi_readline_ready(evs[i].tag, evs[i].what); break;
       default: tsi_watch_event(evs[i].tag, evs[i].what, evs[i].err); break;
     }
   }
@@ -1086,7 +1104,16 @@ static void deliver(TsPollEvent *evs, int n) {
 
 static void pump_once(int block) {
   TsLoop *lp = cur_loop();
-  // Completions first, on this thread. A `done` settles a promise, which puts
+  // The tick queue first, and the whole of it: node drains `process.nextTick`
+  // to exhaustion before anything else runs, and a tick queued from inside a
+  // tick joins the same drain rather than waiting for the next turn.
+  while (lp->tick_head) {
+    TsTask *t = lp->tick_head;
+    lp->tick_head = t->next;
+    if (!lp->tick_head) lp->tick_tail = NULL;
+    enter_as(t, 1);
+  }
+  // Completions next, on this thread. A `done` settles a promise, which puts
   // its waiters on the ready queue; like an event, it never resumes a task
   // from here, which is what keeps one task per pump.
   int ran = 0;
@@ -1113,7 +1140,9 @@ static void pump_once(int block) {
     enter_as(t, 1);
     return;
   }
-  if (!timers_live(lp) && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool)) return;
+  if (!lp->tick_head && !timers_live(lp) && !lp->poll.watched
+      && !tsi_pool_outstanding(&lp->pool))
+    return;
   // The root of the heap is the earliest. With no timer at all the wait is
   // open-ended, which only happens once something is registered.
   //
@@ -1170,7 +1199,7 @@ void ts_run_loop(void) {
   TsLoop *lp = cur_loop();
   // The top-level body has just finished, which ends the first turn.
   check_unhandled();
-  while (lp->ready_head || timers_live(lp) || lp->poll.watched
+  while (lp->tick_head || lp->ready_head || timers_live(lp) || lp->poll.watched
          || tsi_pool_outstanding(&lp->pool)) {
     pump_once(1);
     check_unhandled();
@@ -1372,6 +1401,61 @@ void ts_set_timeout(void *closure, double ms) {
   ts_obj_dup(closure);
   t->cb = closure;
 }
+
+// A callback the scheduler runs rather than a body the compiler split, which
+// is what `tsi_promise_continue` already is: a task whose `resume` is C and
+// whose frame is what it needs. Here the frame is the closure itself, so
+// `finish_task` releasing the frame is what releases the captures.
+static void closure_task(void *frame) {
+  TsClosureRef *c = frame;
+  ((void (*)(void *))c->code)(c->env);
+}
+
+static TsTask *callback_task(void *closure) {
+  ts_obj_dup(closure);
+  TsTask *t = tsi_bump_k(sizeof(TsTask), TS_K_TASK);
+  memset(t, 0, sizeof(TsTask));
+  t->resume = closure_task;
+  t->frame = closure;
+  t->drop_frame = ts_closure_drop;
+  // No promise: nothing awaits one of these, and `finish_task` leaves a null
+  // one alone. `tsi_promise_continue` builds the same shape.
+  task_register(t);
+  cur_loop()->live_tasks++;
+  return t;
+}
+
+// Carrying on next turn, in C, with no promise to wait on.
+//
+// `tsi_promise_continue` is the same shape and needs a promise; this is for a
+// caller that only wants the turn. `readline` over a regular file is what asks:
+// a file cannot be registered with a poller at all, so the read is done on the
+// loop rather than woken by one, and doing it inline would deliver a line
+// inside the call that asked for it.
+void tsi_defer(void (*run)(void *), void *ctx, void (*drop)(void *)) {
+  TsTask *t = tsi_bump_k(sizeof(TsTask), TS_K_TASK);
+  memset(t, 0, sizeof(TsTask));
+  t->resume = run;
+  t->frame = ctx;
+  t->drop_frame = drop;
+  task_register(t);
+  cur_loop()->live_tasks++;
+  ready_push(t);
+}
+
+// `queueMicrotask(cb)`.
+//
+// The ready queue, because that is this loop's microtask queue: a promise
+// reaction lands there too, and node runs the two in the order they were
+// queued. This used to be a zero-millisecond timer, which put it after every
+// promise reaction and after every timer already armed:
+// `queueMicrotask(a); Promise.resolve().then(b)` printed `b` then `a` where
+// node prints `a` then `b`.
+void ts_queue_microtask(void *closure) { ready_push(callback_task(closure)); }
+
+// `process.nextTick(cb)`, which is ahead of the microtask queue rather than
+// part of it.
+void ts_next_tick(void *closure) { tick_push(callback_task(closure)); }
 
 // --------------------------------------------------------------- generators
 //

@@ -152,6 +152,20 @@ impl<'a> Builder<'a> {
     ) -> R<(Operand, Ty, Repr)> {
         let (rv, ty, repr) = match object {
             Expression::ChainExpression(c) => self.chain_element(&c.expression, bail)?,
+            // A link in the middle of the same chain. There is one
+            // `ChainExpression` around the whole of `a?.b?.c`, so every link
+            // but the outermost is an ordinary member expression carrying its
+            // own `?.`, and lowering one through `expr` read it without
+            // testing what it was read from: `a?.b?.c` with `a` absent walked
+            // a null pointer.
+            Expression::StaticMemberExpression(m) => {
+                let base = self.chain_base(&m.object, m.optional, bail)?;
+                self.member_on(base, m.property.name.as_str(), m.node_id(), m.span)?
+            }
+            Expression::ComputedMemberExpression(m) => {
+                let base = self.chain_base(&m.object, m.optional, bail)?;
+                self.index_on(base, &m.expression, m.node_id(), m.span)?
+            }
             other => self.expr(other)?,
         };
         let o = self.materialise(rv, ty.clone(), repr);
@@ -203,6 +217,9 @@ impl<'a> Builder<'a> {
         if let Some(module) = self.module_of(&m.object) {
             return self.module_property(module, prop, m.span);
         }
+        if let Some(ns) = self.namespace_of(&m.object) {
+            return self.module_property(Dep::Builtin(ns), prop, m.span);
+        }
         // `d.name` on a record is `d["name"]`: the key is written rather than
         // computed, and nothing else about the lookup differs.
         {
@@ -216,6 +233,23 @@ impl<'a> Builder<'a> {
                 let rv =
                     self.dict_get(d, Operand::Const(Const::Str(i)), &v, ty.clone(), repr);
                 return Ok((rv, ty, repr));
+            }
+        }
+        // A property on a surface the table names, which is what
+        // `Int32Array.BYTES_PER_ELEMENT` is. Reached through the same path a
+        // module's property is, because a static surface and a module differ
+        // only in whether a program may import one.
+        if let Expression::Identifier(obj) = &m.object {
+            let global = match self.sym_of_ref(obj) {
+                Some(s) => self.a.ns_imports.get(&s).cloned(),
+                None => Some(obj.name.as_str().to_string()),
+            };
+            if let Some(g) = global {
+                if crate::api::property(&g, prop).is_some() {
+                    if let Some(surface) = crate::api::surface_name(&g) {
+                        return self.module_property(Dep::Builtin(surface), prop, m.span);
+                    }
+                }
             }
         }
         // Math.PI and friends are constants read as properties, not calls.

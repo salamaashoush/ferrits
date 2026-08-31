@@ -99,6 +99,43 @@ records! {
     // `abi-check` exists to catch.
     Srv { name: Str, port: Num, priority: Num, weight: Num, type: Str }
 
+    // What `path.parse` answers. Every member is a string and an absent one
+    // is empty rather than missing, which is node's own shape: `parse("x")`
+    // answers `{ root: '', dir: '', base: 'x', ext: '', name: 'x' }` and
+    // `console.log` prints all five.
+    ParsedPath { root: Str, dir: Str, base: Str, ext: Str, name: Str }
+
+    // What `os.cpus()` answers one of per core, and the times it holds. Two
+    // records rather than one because node's shape is nested, and the printing
+    // is what settles that: `console.log` writes `times: { user: ... }` and a
+    // flattened version would write five more fields at the top level.
+    CpuTimes { user: Num, nice: Num, sys: Num, idle: Num, irq: Num }
+    CpuInfo { model: Str, speed: Num, times: (Rec<CpuTimes>) }
+
+    // `process.memoryUsage()`. `heapTotal` and `heapUsed` are the allocator's
+    // rather than an engine's, and `external` and `arrayBuffers` are zero
+    // because there is nothing outside that heap to count: node reports what
+    // V8 holds beside its own, and every byte here is in the one number.
+    MemoryUsage { rss: Num, heapTotal: Num, heapUsed: Num, external: Num, arrayBuffers: Num }
+
+    // `process.cpuUsage()`, in microseconds, which is node's unit and not the
+    // seconds `getrusage` reports.
+    CpuUsage { user: Num, system: Num }
+
+    // `process.resourceUsage()`, which is `getrusage` under node's names.
+    ResourceUsage {
+        userCPUTime: Num, systemCPUTime: Num, maxRSS: Num, sharedMemorySize: Num,
+        unsharedDataSize: Num, unsharedStackSize: Num, minorPageFault: Num,
+        majorPageFault: Num, swappedOut: Num, fsRead: Num, fsWrite: Num,
+        ipcSent: Num, ipcReceived: Num, signalsCount: Num,
+        voluntaryContextSwitches: Num, involuntaryContextSwitches: Num,
+    }
+
+    // `os.userInfo()`. `shell` is `string | null` because that is what node
+    // answers on a platform without one, and `@types/node` says so; on the
+    // platforms this compiles for it is always a string.
+    UserInfo { uid: Num, gid: Num, username: Str, homedir: Str, shell: (Null<Str>) }
+
     // `resolveSoa`, which answers one record rather than an array of them.
     //
     // `type` is here and is always `undefined`, which is not a guess: node's
@@ -153,14 +190,34 @@ pub fn count() -> usize {
     RECORDS.len()
 }
 
+/// The record a field's type names, where it names one.
+///
+/// `Rec<CpuTimes>` in the table is `Ty::Class("@rec CpuTimes")` until a
+/// program is being checked: a shape's id is interning order, so the type
+/// cannot be written in a `'static` table at all. The marker carries a space,
+/// which no class name can, so nothing a program declares collides with one.
+pub fn nested(t: &Ty) -> Option<&str> {
+    let Ty::Class(n) = t else { return None };
+    n.strip_prefix("@rec ")
+}
+
 /// The record as a type, interned into whatever shape table the program is
 /// building. Every `ret_from` rule answering a record goes through this, so
 /// there is one place the field list is read from.
+///
+/// A field naming another record is interned first, innermost outwards, so
+/// `os.cpus()` answers `{ model, speed, times: { user, ... } }` with both
+/// halves in the program's own shape table.
 pub fn ty(r: &mut dyn Ret, name: &str) -> Result<Ty, String> {
     let Some(rec) = find(name) else {
         return Err(format!("there is no record named `{name}`"));
     };
-    Ok(Ty::Shape(r.intern_shape((rec.fields)())))
+    let mut fields = (rec.fields)();
+    for f in &mut fields {
+        let Some(inner) = nested(&f.ty).map(str::to_string) else { continue };
+        f.ty = ty(r, &inner)?;
+    }
+    Ok(Ty::Shape(r.intern_shape(fields)))
 }
 
 /// The record's type in a program that has already been checked.
@@ -171,7 +228,14 @@ pub fn ty(r: &mut dyn Ret, name: &str) -> Result<Ty, String> {
 /// type. Matched on the field list, which is what interning keys on.
 pub fn interned(shapes: &[crate::infer::Shape], name: &str) -> Option<Ty> {
     let rec = find(name)?;
-    let want = layout_fields(rec);
+    let mut want = layout_fields(rec);
+    // Innermost first, for the same reason `ty` interns that way: a nested
+    // field's type is the shape the checker made for it, so the outer one
+    // cannot be matched until the inner one has been found.
+    for f in &mut want {
+        let Some(inner) = nested(&f.ty).map(str::to_string) else { continue };
+        f.ty = interned(shapes, &inner)?;
+    }
     shapes.iter().position(|sh| {
         sh.fields.len() == want.len()
             && sh.fields.iter().zip(&want).all(|(a, b)| a.name == b.name && a.ty == b.ty)
@@ -210,6 +274,10 @@ pub fn layout(r: &Record) -> Result<String, String> {
             // optional number is not this, being a double with a reserved NaN,
             // and is left out until something needs one.
             Ty::Opt(inner, _) if **inner == Ty::Str => "ptr",
+            // Another record, which is a pointer to its own layout. The name
+            // has to be one the table holds, or the C struct this is checked
+            // against describes something nothing can build.
+            t if nested(t).is_some_and(|n| find(n).is_some()) => "ptr",
             other => {
                 return Err(format!(
                     "`{}.{}` is a {other}, which a record may not hold: only \

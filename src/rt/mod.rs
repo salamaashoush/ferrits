@@ -122,9 +122,11 @@ mod json;
 mod regex;
 mod math;
 mod net;
+mod os;
 mod path;
 mod process;
 mod promise;
+mod readline;
 mod stream;
 mod string;
 mod text;
@@ -152,9 +154,11 @@ static TABLES: &[&[Rt]] = &[
     regex::MEMBERS,
     math::MEMBERS,
     net::MEMBERS,
+    os::MEMBERS,
     path::MEMBERS,
     process::MEMBERS,
     promise::MEMBERS,
+    readline::MEMBERS,
     stream::MEMBERS,
     string::MEMBERS,
     text::MEMBERS,

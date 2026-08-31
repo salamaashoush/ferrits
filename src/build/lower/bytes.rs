@@ -237,3 +237,109 @@ pub fn method<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;
     b.bytes_method(cx.name(), recv, cx.call, cx.ty, cx.repr, cx.span)
 }
+
+/// `Int32Array.from(xs)` and `Int32Array.of(a, b, c)`.
+///
+/// Both build the same thing: an array of numbers, converted at the receiving
+/// width by the store that width uses. `of` has its values written out, so the
+/// array is the argument list; `from` has one already and it is packed the
+/// same way, which is what makes a `Set`, an iterator and a string all reach
+/// this as an array of numbers.
+///
+/// node's second argument to `from` is a mapping function. It is refused by
+/// name rather than ignored: mapping and not mapping answer different arrays.
+pub fn static_from<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Ty::TypedArray(p) = cx.ty.inner().clone() else {
+        return err(b.file, cx.span, format!("`{}` does not answer a typed array", cx.name()));
+    };
+    let src = if cx.name() == "of" {
+        let n = cx.call.arguments.len();
+        let items = b.args_as(cx.call, &vec![Ty::Num; n], &vec![Repr::F64; n])?;
+        b.into_temp(
+            RValue::Array { elem: Ty::Num, elem_repr: Repr::F64, items },
+            Ty::Array(Box::new(Ty::Num)),
+            Repr::F64,
+        )
+    } else {
+        if cx.call.arguments.len() > 1 {
+            return err(
+                b.file,
+                cx.span,
+                "`from` here takes the values alone; a mapping function is not built yet, \
+                 and applying one is not the same array as not applying one",
+            );
+        }
+        let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+            return err(b.file, cx.span, "`from` needs something to read the values from");
+        };
+        let want = Ty::Array(Box::new(Ty::Num));
+        let (rv, t, r) = b.expr_as(e, &want, Repr::F64)?;
+        b.materialise(rv, t, r)
+    };
+    let ty = Ty::TypedArray(p);
+    let rv = b.rt_call(
+        "ts_bytes_from_array",
+        vec![
+            src,
+            Operand::Const(Const::Int(p.size())),
+            Operand::Const(Const::Int(p.tag())),
+        ],
+        ty.clone(),
+        Repr::F64,
+    );
+    Ok((rv, ty, Repr::F64))
+}
+
+/// `set(source[, offset])`.
+///
+/// Two shapes underneath: the same width on both sides is a `memmove`, and
+/// anything else is an element-at-a-time conversion at the receiving width.
+/// A `number[]` is the second, its elements being eight-byte doubles, which is
+/// the `F64` width under another name.
+pub fn set<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Ty::TypedArray(dst) = cx.recv_ty.inner().clone() else {
+        return err(b.file, cx.span, format!("`set` needs a typed array, not a `{}`", cx.recv_ty));
+    };
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`set` needs something to read from");
+    };
+    let (rv, src_ty, r) = b.expr(e)?;
+    let src = b.materialise(rv, src_ty.clone(), r);
+    let at = match cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
+        Some(x) => {
+            let (rv, t, r) = b.expr_as(x, &Ty::Num, Repr::F64)?;
+            b.materialise(rv, t, r)
+        }
+        None => Operand::Const(Const::F64(0f64.to_bits())),
+    };
+    let from = match src_ty.inner() {
+        Ty::TypedArray(p) if *p == dst => {
+            let rv = b.rt_call("ts_bytes_set", vec![recv, src, at], Ty::Void, Repr::Int);
+            return Ok((rv, Ty::Void, Repr::Int));
+        }
+        Ty::TypedArray(p) => p.tag(),
+        // A `number[]` is doubles, which is what the `F64` width reads.
+        Ty::Array(elem) if elem.is_num() => crate::ty::Prim::F64.tag(),
+        other => {
+            return err(
+                b.file,
+                cx.span,
+                format!("`set` reads from a typed array or a `number[]`, and this is a `{other}`"),
+            )
+        }
+    };
+    let rv = b.rt_call(
+        "ts_bytes_set_wide",
+        vec![
+            recv,
+            src,
+            at,
+            Operand::Const(Const::Int(dst.tag())),
+            Operand::Const(Const::Int(from)),
+        ],
+        Ty::Void,
+        Repr::Int,
+    );
+    Ok((rv, Ty::Void, Repr::Int))
+}

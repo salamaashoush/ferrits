@@ -73,6 +73,14 @@ const C_FEATURE_MACROS: &[&str] = &[
     "-D_DEFAULT_SOURCE",
 ];
 
+/// What `process.version` and `process.versions` answer, from the one place
+/// this project's version is written. A literal in `rt.h` would be a second
+/// copy of it, and `object_cache` hashes the flags, so changing the version
+/// rebuilds the unit that reads it.
+fn version_define() -> String {
+    format!("-DTSLLVM_VERSION=\"{}\"", env!("CARGO_PKG_VERSION"))
+}
+
 fn main() {
     let t0 = std::time::Instant::now();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -315,6 +323,7 @@ fn main() {
         "-std=c23".into(),
     ];
     cflags.extend(C_FEATURE_MACROS.iter().map(|s| (*s).to_string()));
+    cflags.push(version_define());
     cflags.extend(C_WARNINGS.iter().map(|s| (*s).to_string()));
     // C has no exceptions, so clang marks every function in the runtime
     // `nounwind`. Under LTO that is fatal rather than untidy: `ts_throw`
@@ -469,9 +478,11 @@ fn abi_check() {
         // `clock_gettime` and this cannot compile `poll.c` at all, so the
         // check that holds the ABI together never ran on Linux.
         let mut flags: Vec<&str> = vec!["-S", "-emit-llvm", "-O0", "-o", "-"];
+        let define = version_define();
         if i < c_end {
             flags.push("-std=c23");
             flags.extend(C_FEATURE_MACROS);
+            flags.push(&define);
         } else {
             flags.push("-std=c++20");
         }
@@ -782,12 +793,12 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 33] = [
+const RUNTIME_UNITS: [&str; 36] = [
     "core.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "except.c",
-    "poll.c", "pool.c", "sys.c", "fs.c", "addr.c", "emitter.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c",
+    "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c",
     "url.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
-    "regex.c", "regexp.c", "wasm.c", "wasi.c",
+    "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c",
 ];
 
 /// The vendored ones, which are somebody else's code and are compiled without

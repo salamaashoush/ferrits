@@ -3,6 +3,11 @@
 //! Every method here is a `memset`, a `memcpy` or a `memchr` with its range
 //! clamped the way `Array.prototype.slice` clamps, so the table can spell all
 //! of them and none needs a lowering of its own.
+//!
+//! The statics are per width and cannot be shared, because `from` and `of`
+//! answer the type they were called on and a static has no receiver to read
+//! that off. `BYTES_PER_ELEMENT` is a number the compiler knows, so it is a
+//! constant rather than a call.
 
 use super::*;
 
@@ -15,6 +20,67 @@ members! {
         fn fromHex(Str) -> Bytes = Lower::Rt("ts_bytes_from_hex", &[At(0)]);
         opt1 fromBase64(Str, Opts) -> Bytes =
             Lower::Custom(crate::build::lower::bytes::from_base64);
+        opt1 from([Num], _) -> Bytes =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        rest of() -> Bytes = Lower::Custom(crate::build::lower::bytes::static_from);
+        prop BYTES_PER_ELEMENT() -> Num = Lower::Const(I(1));
+    }
+
+    "Int8Array" {
+        opt1 from([Num], _) -> (Prim<I8>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        rest of() -> (Prim<I8>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        prop BYTES_PER_ELEMENT() -> Num = Lower::Const(I(1));
+    }
+    "Uint8ClampedArray" {
+        opt1 from([Num], _) -> (Prim<U8C>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        rest of() -> (Prim<U8C>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        prop BYTES_PER_ELEMENT() -> Num = Lower::Const(I(1));
+    }
+    "Int16Array" {
+        opt1 from([Num], _) -> (Prim<I16>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        rest of() -> (Prim<I16>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        prop BYTES_PER_ELEMENT() -> Num = Lower::Const(I(2));
+    }
+    "Uint16Array" {
+        opt1 from([Num], _) -> (Prim<U16>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        rest of() -> (Prim<U16>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        prop BYTES_PER_ELEMENT() -> Num = Lower::Const(I(2));
+    }
+    "Int32Array" {
+        opt1 from([Num], _) -> (Prim<I32>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        rest of() -> (Prim<I32>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        prop BYTES_PER_ELEMENT() -> Num = Lower::Const(I(4));
+    }
+    "Uint32Array" {
+        opt1 from([Num], _) -> (Prim<U32>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        rest of() -> (Prim<U32>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        prop BYTES_PER_ELEMENT() -> Num = Lower::Const(I(4));
+    }
+    "Float32Array" {
+        opt1 from([Num], _) -> (Prim<F32>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        rest of() -> (Prim<F32>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        prop BYTES_PER_ELEMENT() -> Num = Lower::Const(I(4));
+    }
+    "Float64Array" {
+        opt1 from([Num], _) -> (Prim<F64>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        rest of() -> (Prim<F64>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        prop BYTES_PER_ELEMENT() -> Num = Lower::Const(I(8));
     }
 
     "Uint8Array.prototype" {
@@ -50,8 +116,12 @@ members! {
         // forms are for. The store truncates, so 300 fills with 44.
         opt1 fill(Num, Num, Num) -> Self =
             Lower::Rt("ts_bytes_fill", &[Recv, At(0), AtOr(1, I(0)), AtOrLen(2), RecvWidth]);
-        opt1 set(Self, Num) -> Void =
-            Lower::Rt("ts_bytes_set", &[Recv, At(0), AtOr(1, I(0))]);
+        // node takes any array-like here, not only a view of the same width,
+        // and converts each element the way a store at the receiver's width
+        // converts. `Self` alone accepted only the one case that is a
+        // `memmove`, so `new Int32Array(4).set([9, 8])` was a type error.
+        opt1 set(_, Num) -> _ from set_ty =
+            Lower::Custom(crate::build::lower::bytes::set);
         opt0 slice(Num, Num) -> Self =
             Lower::Rt("ts_bytes_slice", &[Recv, AtOr(0, I(0)), AtOrLen(1)]);
         opt1 indexOf(Num, Num) -> Num =
@@ -131,5 +201,19 @@ members! {
             Lower::Custom(crate::build::lower::bytes::method);
         fn findLastIndex((Fn(Elem, Num) -> Bool)) -> Num =
             Lower::Custom(crate::build::lower::bytes::method);
+    }
+}
+
+/// What `set` takes, which the declared parameter cannot say: a view of any
+/// width or a `number[]`, and one line of table cannot spell a union. The
+/// receiver's own width is checked by the lowering, which has it.
+fn set_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    match r.args().first().map(Ty::inner) {
+        Some(Ty::TypedArray(_)) => Ok(Ty::Void),
+        Some(Ty::Array(e)) if e.is_num() => Ok(Ty::Void),
+        Some(other) => Err(format!(
+            "`set` reads from a typed array or a `number[]`, and this is a `{other}`"
+        )),
+        None => Err("`set` needs something to read from".into()),
     }
 }

@@ -1007,6 +1007,12 @@ impl<'a> Builder<'a> {
         if let Ty::ReadableStream(e) = subject_ty.inner().clone() {
             return self.for_of_async_generator(s, d, subject, *e, StepPair::STREAM);
         }
+        // And a readline interface, which is a third surface answering the
+        // same pair: `for await (const line of rl)` is the loop node's own
+        // documentation opens with.
+        if subject_ty.inner() == &Ty::Readline {
+            return self.for_of_async_generator(s, d, subject, Ty::Str, StepPair::READLINE);
+        }
         let (subject, subject_ty) = match subject_ty.inner().clone() {
             Ty::Iter(e) => {
                 self.runtime_array(&e, "iterating", s.span)?;

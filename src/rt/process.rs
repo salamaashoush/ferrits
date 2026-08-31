@@ -4,8 +4,43 @@ use super::{Flag, Rt, f, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_argv", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_argv0", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_exec_argv", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_exec_path", "ptr", &[], Flag::NOUNWIND),
     rt("ts_env", "ptr", &[], Flag::NOUNWIND),
     rt("ts_exit", "void", &["double"], f(Flag::NORETURN, Flag::NOUNWIND)),
+    rt("ts_abort", "void", &[], f(Flag::NORETURN, Flag::NOUNWIND)),
     rt("ts_cwd", "ptr", &[], Flag::NOUNWIND),
+    // The one here that reports what the kernel refused, as a thrown `Error`.
+    rt("ts_chdir", "void", &["ptr"], Flag::NONE),
     rt("ts_platform", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_pid", "double", &[], Flag::NOUNWIND),
+    rt("ts_ppid", "double", &[], Flag::NOUNWIND),
+    rt("ts_title", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_set_title", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_version", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_versions", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_exit_code", "double", &[], Flag::NOUNWIND),
+    rt("ts_set_exit_code", "void", &["double"], Flag::NOUNWIND),
+    // What `main` returns in a program that set one. `emit.rs` calls it
+    // directly rather than through the table's lowering, which is why it is
+    // here without a member naming it.
+    rt("ts_exit_status", "i32", &[], Flag::NOUNWIND),
+    rt("ts_process_uptime", "double", &[], Flag::NOUNWIND),
+    rt("ts_hrtime_ns", "i64", &[], Flag::NOUNWIND),
+    rt("ts_hrtime_bigint", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_getuid", "double", &[], Flag::NOUNWIND),
+    rt("ts_geteuid", "double", &[], Flag::NOUNWIND),
+    rt("ts_getgid", "double", &[], Flag::NOUNWIND),
+    rt("ts_getegid", "double", &[], Flag::NOUNWIND),
+    rt("ts_getgroups", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_umask", "double", &["double", "i64"], Flag::NOUNWIND),
+    // A signal name this platform has not got is a `TypeError`, and a kernel
+    // refusal is an `Error`.
+    rt("ts_kill", "void", &["double", "ptr"], Flag::NONE),
+    rt("ts_emit_warning", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_rss", "double", &[], Flag::NOUNWIND),
+    rt("ts_memory_usage", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_cpu_usage", "ptr", &["double", "double", "ptr"], Flag::NOUNWIND),
+    rt("ts_resource_usage", "ptr", &["ptr"], Flag::NOUNWIND),
 ];

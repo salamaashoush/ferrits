@@ -453,6 +453,17 @@ impl<'a> Infer<'a> {
                         }
                         (**e).clone()
                     }
+                    // A readline interface, whose steps are lines and which
+                    // waits for each the same way.
+                    Ty::Readline => {
+                        if !s.r#await {
+                            self.err(
+                                s.right.span(),
+                                format!("`for await...of` is what walks an `{arr}`; a plain `for...of` cannot"),
+                            );
+                        }
+                        Ty::Str
+                    }
                     Ty::Str => Ty::Str,
                     Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
                     // The same pairs a `Map` walks, and for the same reason:
@@ -470,7 +481,11 @@ impl<'a> Infer<'a> {
                 // binding is what the element resolves to rather than the
                 // promise itself.
                 let elem = if s.r#await {
-                    if !self.in_async {
+                    // A module's top level suspends the same way an async
+                    // body does, which is what makes top-level `await` work;
+                    // this asked only about a function and so refused the loop
+                    // form of the same thing.
+                    if !self.in_async && self.cur_fn.is_some() {
                         self.err(s.span, "`for await` outside an async function");
                     }
                     match elem.inner() {

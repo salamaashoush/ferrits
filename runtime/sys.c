@@ -6,16 +6,30 @@
 #include "rt.h"
 #include "collections.h"
 #include "except.h"
+#include "fs.h"
+#include "bigint.h"
 #include "text.h"
 
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <locale.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
+#else
+#include <malloc.h>
+#include <sys/syscall.h>
+#endif
 
 // -------------------------------------------------------------------- time
 
@@ -644,154 +658,414 @@ TsString *ts_cwd(void) {
   return ts_str_new_lit(buf);
 }
 
-// Errors surface as a thrown `Error`, so `try`/`catch` works on IO.
+// Made once: the platform cannot change under a running process, and a server
+// that reads `process.platform` per request used to allocate five bytes for it
+// per request. Persistent, so handing it out costs nothing and releasing it
+// does nothing.
+TsString *ts_platform(void) {
+  static TsString *slot = NULL;
+  if (!slot) {
+#if defined(__APPLE__)
+    slot = ts_str_new_lit("darwin");
+#elif defined(_WIN32)
+    slot = ts_str_new_lit("win32");
+#else
+    slot = ts_str_new_lit("linux");
+#endif
+    slot->rc = TS_RC_PERSISTENT;
+  }
+  return slot;
+}
+
+
+
+// ------------------------------------------------------------------ process
 //
-// The object has to be the one the program would have built, or catching it
-// reads a field that is not there: extending `Error` puts a vtable pointer in
-// front of the message and makes every offset here wrong. The compiler says
-// what the layout is at startup, and this fills that in rather than inventing
-// its own.
-[[noreturn]] static void throw_errno(const char *what, TsString *path) {
-  char buf[1024];
-  snprintf(buf, sizeof buf, "%s '%.*s': %s", what, (int)path->len,
-           ts_str_flatten(path), strerror(errno));
-  TsString *msg = ts_str_new_lit(buf);
-  if (!tsi_error_size) {
-    // No `Error` of the shape this knows how to fill in, so there is nothing
-    // the program could usefully catch. Report it and stop.
-    fputs("Uncaught Error: ", stderr);
-    fwrite(ts_str_flatten(msg), 1, (size_t)msg->len, stderr);
-    fputc('\n', stderr);
-    exit(1);
+// What node exposes on the `process` object beyond the argument vector, the
+// environment and the standard descriptors, all of which are above.
+
+// The executable this program is, which node answers from `uv_exepath`.
+// `/proc/self/exe` on Linux and `_NSGetExecutablePath` on Darwin, with argv[0]
+// behind both: a program run through a path the kernel cannot answer for
+// still has the name it was invoked by.
+TsString *ts_exec_path(void) {
+  char buf[4096];
+#if defined(__APPLE__)
+  uint32_t n = sizeof buf;
+  if (_NSGetExecutablePath(buf, &n) == 0) {
+    char real[4096];
+    if (realpath(buf, real)) return ts_str_new_lit(real);
+    return ts_str_new_lit(buf);
   }
-  void *err = ts_alloc((int64_t)tsi_error_size);
-  if (tsi_error_vtable) memcpy(err, &tsi_error_vtable, sizeof tsi_error_vtable);
-  memcpy((char *)err + tsi_error_msg_off, &msg, sizeof msg);
-  ts_throw(err, tsi_error_ops);
-}
-
-TsString *ts_read_file(TsString *path) {
-  FILE *f = fopen(tsi_cstr(path), "rb");
-  if (!f) throw_errno("ENOENT: cannot open", path);
-  fseek(f, 0, SEEK_END);
-  long n = ftell(f);
-  fseek(f, 0, SEEK_SET);
-  char *buf = bump((size_t)n + 1);
-  size_t got = fread(buf, 1, (size_t)n, f);
-  fclose(f);
-  buf[got] = 0;
-  return tsi_str_alloc(buf, (int64_t)got);
-}
-
-void ts_write_file(TsString *path, TsString *data, int32_t append) {
-  FILE *f = fopen(tsi_cstr(path), append ? "ab" : "wb");
-  if (!f) throw_errno("EACCES: cannot write", path);
-  fwrite(ts_str_flatten(data), 1, (size_t)data->len, f);
-  fclose(f);
-}
-
-int32_t ts_exists(TsString *path) { return access(tsi_cstr(path), F_OK) == 0; }
-
-// Node's order, which is not the directory's: libuv reads a directory through
-// `scandir` and sorts the names with `strcmp`. Handing back the order the
-// filesystem happened to store them in is a divergence that shows up as a
-// different line on another machine.
-static int readdir_name_cmp(const void *a, const void *b) {
-  TsString *const *x = a;
-  TsString *const *y = b;
-  return strcmp(tsi_cstr(*x), tsi_cstr(*y));
-}
-
-TsArray *ts_readdir(TsString *path) {
-  DIR *d = opendir(tsi_cstr(path));
-  if (!d) throw_errno("ENOENT: cannot read directory", path);
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
-  struct dirent *e;
-  while ((e = readdir(d))) {
-    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-    TsString *s = ts_str_new_lit(e->d_name);
-    memcpy(ts_array_push_slot(out), &s, 8);
+#else
+  ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+  if (n > 0) {
+    buf[n] = 0;
+    return ts_str_new_lit(buf);
   }
-  closedir(d);
-  qsort(out->data, (size_t)out->len, 8, readdir_name_cmp);
+#endif
+  TsArray *av = ts_argv();
+  if (av->len > 0) {
+    TsString *s = ts_load_ptr(av->data);
+    ts_str_dup(s);
+    return s;
+  }
+  return ts_str_new_lit("");
+}
+
+// `process.argv0`, which is the name the program was invoked by rather than
+// the path it resolved to. `ts_init_argv` repeated argv[0] into slot 1, so
+// slot 0 is still the original.
+TsString *ts_argv0(void) {
+  TsArray *av = ts_argv();
+  if (av->len == 0) return ts_str_new_lit("");
+  TsString *s = ts_load_ptr(av->data);
+  ts_str_dup(s);
+  return s;
+}
+
+// node's own `execArgv` is the flags given to the node binary, and a compiled
+// program has none: everything on the command line is the program's own and is
+// already in `argv`.
+TsArray *ts_exec_argv(void) {
+  return ts_array_new(8, 0, &ts_elem_str);
+}
+
+// `process.title`, which node initialises to the executable's base name and
+// lets a program change. The stored one is what a later read answers; changing
+// what `ps` shows means rewriting argv in place, which is not something a
+// program can observe from inside itself.
+static TsString *title_cache = NULL;
+
+TsString *ts_title(void) {
+  if (!title_cache) {
+    TsString *p = ts_exec_path();
+    const char *d = tsi_cstr(p);
+    const char *slash = strrchr(d, '/');
+    title_cache = ts_str_new_lit(slash ? slash + 1 : d);
+    title_cache->rc = TS_RC_PERSISTENT;
+  }
+  ts_str_dup(title_cache);
+  return title_cache;
+}
+
+// The bytes are copied rather than the pointer kept: what the caller passed is
+// borrowed, and a substring view of a larger string would otherwise be held
+// alive for the life of the process by a title nobody reads.
+void ts_set_title(TsString *t) {
+  title_cache = ts_str_new_lit(tsi_cstr(t));
+  title_cache->rc = TS_RC_PERSISTENT;
+}
+
+// glibc stopped caching `getpid` in 2.25, so both of these are a syscall every
+// time they are read. Node's are plain number properties set once at start-up,
+// so reading one in a loop costs nothing there; caching here is what makes the
+// two the same read rather than the same answer at a different price.
+double ts_pid(void) {
+  static double cached = 0;
+  if (cached == 0) cached = (double)getpid();
+  return cached;
+}
+
+double ts_ppid(void) {
+  static double cached = 0;
+  if (cached == 0) cached = (double)getppid();
+  return cached;
+}
+double ts_getuid(void) { return (double)getuid(); }
+double ts_geteuid(void) { return (double)geteuid(); }
+double ts_getgid(void) { return (double)getgid(); }
+double ts_getegid(void) { return (double)getegid(); }
+
+TsArray *ts_getgroups(void) {
+  gid_t gids[NGROUPS_MAX];
+  int n = getgroups(NGROUPS_MAX, gids);
+  if (n < 0) n = 0;
+  TsArray *out = ts_array_new(8, n, NULL);
+  for (int i = 0; i < n; i++) {
+    double d = (double)gids[i];
+    memcpy(out->data + i * 8, &d, 8);
+  }
   return out;
 }
 
-void ts_mkdir(TsString *path, int32_t recursive) {
-  const char *p = tsi_cstr(path);
-  if (!recursive) {
-    if (mkdir(p, 0777) && errno != EEXIST) throw_errno("EACCES: cannot mkdir", path);
-    return;
+void ts_chdir(TsString *dir) {
+  const char *p = tsi_cstr(dir);
+  if (chdir(p) == 0) return;
+  // node's own wording, which is libuv's error table rather than
+  // `strerror`'s: `runtime/fs.c` is where the two are held together.
+  const char *code;
+  const char *text;
+  tsi_uv_error(errno, &code, &text);
+  char msg[4096];
+  snprintf(msg, sizeof msg, "%s: %s, uv_chdir", code, text);
+  tsi_throw_named("Error", msg);
+}
+
+// `umask()` reads and `umask(m)` sets, and reading is a set of what was already
+// there: there is no syscall that only reads.
+double ts_umask(double m, int64_t given) {
+  if (given > 0) return (double)umask((mode_t)m);
+  mode_t was = umask(0);
+  umask(was);
+  return (double)was;
+}
+
+// Seconds this process has been running, fractional, which is what node
+// answers. The monotonic clock rather than the wall one, so setting the system
+// time does not move it.
+static double start_mono_s(void) {
+  static double t0 = -1;
+  if (t0 < 0) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    t0 = (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
   }
-  char buf[4096];
-  snprintf(buf, sizeof buf, "%s", p);
-  for (char *c = buf + 1; *c; c++) {
-    if (*c != '/') continue;
-    *c = 0;
-    mkdir(buf, 0777);
-    *c = '/';
+  return t0;
+}
+
+void tsi_process_start(void) { (void)start_mono_s(); }
+
+double ts_process_uptime(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9 - start_mono_s();
+}
+
+// The monotonic clock in nanoseconds, which `process.hrtime` splits into
+// seconds and a remainder and `process.hrtime.bigint` answers whole. One read
+// either way: taking the two halves from two reads would let a second tick
+// between them.
+int64_t ts_hrtime_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+// `process.exitCode`, which is a number the program sets and the process exits
+// with. `emit.rs` returns this from `main` only in a program that sets it, so
+// nothing else pays for the read.
+static double exit_code_slot = -1;
+
+double ts_exit_code(void) {
+  if (exit_code_slot < 0) return tsi_opt_num_absent();
+  return exit_code_slot;
+}
+
+void ts_set_exit_code(double v) { exit_code_slot = v; }
+
+int32_t ts_exit_status(void) {
+  return exit_code_slot < 0 ? 0 : (int32_t)exit_code_slot;
+}
+
+// `process.abort()`: node raises `SIGABRT` so a core dump names the process
+// that failed, which `exit(134)` would not.
+[[noreturn]] void ts_abort(void) {
+  fflush(NULL);
+  abort();
+}
+
+// The signal names node accepts where a number is not written. Only the ones
+// this platform has: a name it does not is what the error names.
+static int signal_number(const char *name) {
+  static const struct { const char *n; int v; } table[] = {
+    {"SIGHUP", SIGHUP},   {"SIGINT", SIGINT},   {"SIGQUIT", SIGQUIT},
+    {"SIGILL", SIGILL},   {"SIGTRAP", SIGTRAP}, {"SIGABRT", SIGABRT},
+    {"SIGIOT", SIGABRT},  {"SIGBUS", SIGBUS},   {"SIGFPE", SIGFPE},
+    {"SIGKILL", SIGKILL}, {"SIGUSR1", SIGUSR1}, {"SIGSEGV", SIGSEGV},
+    {"SIGUSR2", SIGUSR2}, {"SIGPIPE", SIGPIPE}, {"SIGALRM", SIGALRM},
+    {"SIGTERM", SIGTERM}, {"SIGCHLD", SIGCHLD}, {"SIGCONT", SIGCONT},
+    {"SIGSTOP", SIGSTOP}, {"SIGTSTP", SIGTSTP}, {"SIGTTIN", SIGTTIN},
+    {"SIGTTOU", SIGTTOU}, {"SIGURG", SIGURG},   {"SIGXCPU", SIGXCPU},
+    {"SIGXFSZ", SIGXFSZ}, {"SIGVTALRM", SIGVTALRM}, {"SIGPROF", SIGPROF},
+    {"SIGWINCH", SIGWINCH}, {"SIGSYS", SIGSYS},
+#ifdef SIGPWR
+    {"SIGPWR", SIGPWR},
+#endif
+#ifdef SIGSTKFLT
+    {"SIGSTKFLT", SIGSTKFLT},
+#endif
+#ifdef SIGINFO
+    {"SIGINFO", SIGINFO},
+#endif
+#ifdef SIGEMT
+    {"SIGEMT", SIGEMT},
+#endif
+    {"SIGIO", SIGIO},
+  };
+  for (size_t i = 0; i < sizeof table / sizeof *table; i++)
+    if (!strcmp(table[i].n, name)) return table[i].v;
+  return -1;
+}
+
+void ts_kill(double pid, TsString *sig) {
+  const char *name = tsi_cstr(sig);
+  int n = signal_number(name);
+  if (n < 0) {
+    char buf[128];
+    snprintf(buf, sizeof buf, "Unknown signal: %s", name);
+    tsi_throw_named("TypeError", buf);
   }
-  if (mkdir(buf, 0777) && errno != EEXIST) throw_errno("EACCES: cannot mkdir", path);
+  if (kill((pid_t)pid, n)) tsi_throw_named("Error", strerror(errno));
 }
 
-void ts_unlink(TsString *path) {
-  if (remove(tsi_cstr(path))) throw_errno("ENOENT: cannot remove", path);
+// node's own warning line, which is `(name:pid) Warning: text` on stderr.
+// `process.title` stands in for `process.release.name`, which is `node` there
+// and is the name of the running program here.
+void ts_emit_warning(TsString *text, TsString *type) {
+  TsString *t = ts_title();
+  const char *kind = type && type->len ? tsi_cstr(type) : "Warning";
+  fprintf(stderr, "(%s:%d) %s: %.*s\n", tsi_cstr(t), (int)getpid(), kind,
+          (int)text->len, ts_str_flatten(text));
+  ts_str_drop(t);
 }
 
-TsString *ts_path_join(TsArray *parts) {
-  char buf[4096];
-  size_t n = 0;
-  for (int64_t i = 0; i < parts->len; i++) {
-    TsString *p = ts_load_ptr(parts->data + i * 8);
-    if (p->len == 0) continue;
-    const char *d = ts_str_flatten(p);
-    int64_t len = p->len;
-    if (n && d[0] == '/') { d++; len--; }
-    if (n && buf[n - 1] != '/') buf[n++] = '/';
-    while (len && d[len - 1] == '/') len--;
-    if (n + (size_t)len >= sizeof buf) trap("path too long");
-    memcpy(buf + n, d, (size_t)len);
-    n += (size_t)len;
-  }
-  buf[n] = 0;
-  char *out = bump(n + 1);
-  memcpy(out, buf, n + 1);
-  return tsi_str_alloc(out, (int64_t)n);
-}
+// ------------------------------------------------------------ process records
 
-TsString *ts_basename(TsString *p) {
-  const char *d = tsi_cstr(p);
-  const char *slash = strrchr(d, '/');
-  return ts_str_new_lit(slash ? slash + 1 : d);
-}
+// Alphabetical, which is the layout order. `src/api/record.rs` carries node's
+// enumeration order, which is not this.
+typedef struct {
+  double arrayBuffers;
+  double external;
+  double heapTotal;
+  double heapUsed;
+  double rss;
+} TsRecMemoryUsage;
 
-TsString *ts_dirname(TsString *p) {
-  const char *d = tsi_cstr(p);
-  const char *slash = strrchr(d, '/');
-  if (!slash) return ts_str_new_lit(".");
-  if (slash == d) return ts_str_new_lit("/");
-  char *b = bump((size_t)(slash - d) + 1);
-  memcpy(b, d, (size_t)(slash - d));
-  b[slash - d] = 0;
-  return tsi_str_alloc(b, slash - d);
-}
+typedef struct {
+  double system;
+  double user;
+} TsRecCpuUsage;
 
-TsString *ts_extname(TsString *p) {
-  TsString *base = ts_basename(p);
-  const char *d = tsi_cstr(base);
-  const char *dot = strrchr(d, '.');
-  if (!dot || dot == d) return ts_str_new_lit("");
-  return ts_str_new_lit(dot);
-}
+typedef struct {
+  double fsRead;
+  double fsWrite;
+  double involuntaryContextSwitches;
+  double ipcReceived;
+  double ipcSent;
+  double majorPageFault;
+  double maxRSS;
+  double minorPageFault;
+  double sharedMemorySize;
+  double signalsCount;
+  double swappedOut;
+  double systemCPUTime;
+  double unsharedDataSize;
+  double unsharedStackSize;
+  double userCPUTime;
+  double voluntaryContextSwitches;
+} TsRecResourceUsage;
 
-TsString *ts_platform(void) {
+// Resident bytes, which node reads from `/proc/self/statm` on Linux and from
+// the Mach task info on Darwin.
+double ts_rss(void) {
 #if defined(__APPLE__)
-  return ts_str_new_lit("darwin");
-#elif defined(_WIN32)
-  return ts_str_new_lit("win32");
+  struct mach_task_basic_info info;
+  mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+  if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) !=
+      KERN_SUCCESS)
+    return 0;
+  return (double)info.resident_size;
 #else
-  return ts_str_new_lit("linux");
+  FILE *f = fopen("/proc/self/statm", "r");
+  if (!f) return 0;
+  unsigned long total = 0, resident = 0;
+  int got = fscanf(f, "%lu %lu", &total, &resident);
+  fclose(f);
+  if (got != 2) return 0;
+  return (double)resident * (double)sysconf(_SC_PAGESIZE);
 #endif
 }
 
+// What the allocator here is holding, which is what `heapTotal` and `heapUsed`
+// mean for this runtime: node reports V8's heap and there is no V8. The two
+// answer the same number because nothing here reserves a heap it has not used.
+TsRecMemoryUsage *ts_memory_usage(const TsElemOps *ops) {
+  (void)ops;
+  TsRecMemoryUsage *r = ts_alloc((int64_t)sizeof *r);
+  r->rss = ts_rss();
+  r->heapTotal = 0;
+  r->heapUsed = 0;
+#if !defined(__APPLE__)
+  // What the allocator holds, which is what a heap is here: node reports
+  // V8's, and there is no V8. `arena` plus `hblkhd` is what has been asked of
+  // the kernel and `uordblks` is what is handed out of it, which is as close
+  // as the two names get.
+  struct mallinfo2 mi = mallinfo2();
+  r->heapTotal = (double)(mi.arena + mi.hblkhd);
+  r->heapUsed = (double)mi.uordblks;
+#endif
+  // Neither means anything without an engine holding buffers outside its heap,
+  // and every byte here is in the one above.
+  r->external = 0;
+  r->arrayBuffers = 0;
+  return r;
+}
 
+// Microseconds of processor time, which is node's unit here and not the
+// seconds `getrusage` reports.
+TsRecCpuUsage *ts_cpu_usage(double prev_user, double prev_system,
+                            const TsElemOps *ops) {
+  (void)ops;
+  struct rusage u;
+  getrusage(RUSAGE_SELF, &u);
+  TsRecCpuUsage *r = ts_alloc((int64_t)sizeof *r);
+  r->user = (double)u.ru_utime.tv_sec * 1e6 + (double)u.ru_utime.tv_usec - prev_user;
+  r->system = (double)u.ru_stime.tv_sec * 1e6 + (double)u.ru_stime.tv_usec - prev_system;
+  return r;
+}
+
+TsRecResourceUsage *ts_resource_usage(const TsElemOps *ops) {
+  (void)ops;
+  struct rusage u;
+  getrusage(RUSAGE_SELF, &u);
+  TsRecResourceUsage *r = ts_alloc((int64_t)sizeof *r);
+  r->userCPUTime = (double)u.ru_utime.tv_sec * 1e6 + (double)u.ru_utime.tv_usec;
+  r->systemCPUTime = (double)u.ru_stime.tv_sec * 1e6 + (double)u.ru_stime.tv_usec;
+  // node reports kilobytes here whatever the platform's own unit is: Linux's
+  // `ru_maxrss` is already kilobytes and Darwin's is bytes.
+#if defined(__APPLE__)
+  r->maxRSS = (double)u.ru_maxrss / 1024.0;
+#else
+  r->maxRSS = (double)u.ru_maxrss;
+#endif
+  r->sharedMemorySize = (double)u.ru_ixrss;
+  r->unsharedDataSize = (double)u.ru_idrss;
+  r->unsharedStackSize = (double)u.ru_isrss;
+  r->minorPageFault = (double)u.ru_minflt;
+  r->majorPageFault = (double)u.ru_majflt;
+  r->swappedOut = (double)u.ru_nswap;
+  r->fsRead = (double)u.ru_inblock;
+  r->fsWrite = (double)u.ru_oublock;
+  r->ipcSent = (double)u.ru_msgsnd;
+  r->ipcReceived = (double)u.ru_msgrcv;
+  r->signalsCount = (double)u.ru_nsignals;
+  r->voluntaryContextSwitches = (double)u.ru_nvcsw;
+  r->involuntaryContextSwitches = (double)u.ru_nivcsw;
+  return r;
+}
+
+// This runtime's own version, under its own name. `process.versions.node` is
+// absent rather than invented: a program that asks whether it is running under
+// node deserves the answer it would get anywhere else that is not node.
+TsMap *ts_versions(void) {
+  static TsMap *cache = NULL;
+  if (cache) {
+    ts_map_dup(cache);
+    return cache;
+  }
+  cache = ts_map_new(1, NULL, NULL);
+  tsi_map_persist(cache);
+  TsString *k = ts_str_new_lit("tsllvm");
+  TsString *v = ts_str_new_lit(TSLLVM_VERSION);
+  uint64_t *slot = ts_map_insert(cache, 0, k);
+  memcpy(slot, &v, 8);
+  return cache;
+}
+
+TsString *ts_version(void) { return ts_str_new_lit("v" TSLLVM_VERSION); }
+
+// The same clock read as `process.hrtime`, whole. A `bigint` because 64 bits
+// of nanoseconds is past what a double holds exactly after about a hundred
+// days of uptime, which is the reason node has this member at all.
+TsBigInt *ts_hrtime_bigint(void) { return ts_bigint_from_i64(ts_hrtime_ns()); }

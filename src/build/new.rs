@@ -456,6 +456,24 @@ impl<'a> Builder<'a> {
                 );
                 return Ok((rv, ty, Repr::F64));
             }
+            // The values, converted at this width, which is the same
+            // operation `Int32Array.from` is.
+            if matches!(self.a.ty.get(&e.node_id()).map(Ty::inner), Some(Ty::Array(el)) if el.is_num())
+            {
+                let (arv, at, ar) = self.expr(e)?;
+                let src = self.materialise(arv, at, ar);
+                let rv = self.rt_call(
+                    "ts_bytes_from_array",
+                    vec![
+                        src,
+                        Operand::Const(Const::Int(p.size())),
+                        Operand::Const(Const::Int(p.tag())),
+                    ],
+                    ty.clone(),
+                    Repr::F64,
+                );
+                return Ok((rv, ty, Repr::F64));
+            }
             let (lrv, lty, lrepr) = self.expr(e)?;
             let len = self.materialise(lrv, lty, lrepr);
             let len = self.to_int(len);

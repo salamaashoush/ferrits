@@ -48,6 +48,10 @@ impl<'a> Cx<'a> {
 /// one `'a` and cannot be named by a `'static` table.
 pub type Lowering = for<'a> fn(&mut Builder<'a>, Cx<'a>) -> R<(RValue, Ty, Repr)>;
 
+/// A property whose value the compiler builds. There is no call to read one
+/// from, so it takes the span and nothing else.
+pub type PropLowering = for<'a> fn(&mut Builder<'a>, Span) -> R<(RValue, Ty, Repr)>;
+
 pub mod array;
 pub mod buffer;
 pub mod bytes;
@@ -57,6 +61,7 @@ pub mod regex;
 pub mod console;
 pub mod date;
 pub mod event;
+pub mod fs;
 pub mod globals;
 pub mod group;
 pub mod http;
@@ -64,10 +69,13 @@ pub mod iter;
 pub mod json;
 pub mod math;
 pub mod net;
+pub mod module;
 pub mod number;
 pub mod object;
 pub mod path;
+pub mod process;
 pub mod promise;
+pub mod readline;
 pub mod stream;
 pub mod string;
 pub mod text;

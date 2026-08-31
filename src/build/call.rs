@@ -275,31 +275,15 @@ impl<'a> Builder<'a> {
                 let rv = self.user_call(sig.ll_name.clone(), args, ty.clone(), repr);
                 return Ok((rv, ty, repr));
             }
-            // `util.types.isDate(x)`. Every one of these is decided by the
-            // checker, so the call is a constant here and there is nothing left
-            // of it at run time.
-            if let Expression::StaticMemberExpression(outer) = &m.object {
-                if let Some(Dep::Builtin(base)) = self.module_of(&outer.object) {
-                    let nested = format!("{base}.{}", outer.property.name);
-                    if crate::api::has_surface(&nested) {
-                        if crate::api::find(&nested, &prop).is_none() {
-                            return err(self.file, m.span, format!("`{nested}.{prop}` is not supported"));
-                        }
-                        let at = match c.arguments.first().and_then(|a| a.as_expression()) {
-                            Some(e) => {
-                                let (rv, t, r) = self.expr(e)?;
-                                let _ = self.materialise(rv, t.clone(), r);
-                                t
-                            }
-                            None => Ty::Undef,
-                        };
-                        let answer = Self::util_type_is(&prop, &at);
-                        return Ok((
-                            RValue::Use(Operand::Const(Const::Bool(answer))),
-                            Ty::Bool,
-                            Repr::Int,
-                        ));
-                    }
+            // `util.types.isDate(x)` and `path.posix.join(a, b)`: a namespace
+            // inside a module, which the table names for the whole path. It
+            // goes through the same call as a module's own member rather than
+            // a branch of its own, so a nested member's lowering is whatever
+            // its line says. This used to answer `util_type_is` for every
+            // nested surface there was, so `path.posix.join` was `false`.
+            if matches!(&m.object, Expression::StaticMemberExpression(_)) {
+                if let Some(nested) = self.namespace_of(&m.object) {
+                    return self.module_call(Dep::Builtin(nested), &prop, c, ty, repr);
                 }
             }
             if let Some(module) = self.module_of(&m.object) {
@@ -437,6 +421,65 @@ impl<'a> Builder<'a> {
                             else {
                                 return err(self.file, m.span, "`Array.from` takes one argument");
                             };
+                            // `Array.from({ length: n })`, whose argument is a
+                            // length rather than something to read values out
+                            // of. The object never exists at run time: only
+                            // the field is read, so what is emitted is the
+                            // same allocation `new Array<T>(n)` is, and the
+                            // payload arrives zeroed. `examples/divergent/
+                            // array_holes.ts` records what that means for a
+                            // slot nothing wrote.
+                            if let Some(Ty::Shape(i)) = self.a.ty.get(&e.node_id()).map(Ty::inner) {
+                                let shape = self.a.shapes[*i as usize].clone();
+                                if shape.fields.len() == 1 && shape.fields[0].name == "length" {
+                                    let Ty::Array(elem) = ty.inner().clone() else {
+                                        return err(
+                                            self.file,
+                                            m.span,
+                                            "`Array.from` over a length answers an array",
+                                        );
+                                    };
+                                    let len = match e {
+                                        Expression::ObjectExpression(o) => {
+                                            let mut found = None;
+                                            for p in &o.properties {
+                                                let ObjectPropertyKind::ObjectProperty(p) = p
+                                                else {
+                                                    continue;
+                                                };
+                                                if p.key.static_name().as_deref() != Some("length")
+                                                {
+                                                    continue;
+                                                }
+                                                let (rv, t, r) =
+                                                    self.expr_as(&p.value, &Ty::Num, Repr::Int)?;
+                                                found = Some(self.materialise(rv, t, r));
+                                            }
+                                            found
+                                        }
+                                        _ => None,
+                                    };
+                                    let Some(len) = len else {
+                                        return err(
+                                            self.file,
+                                            m.span,
+                                            "`Array.from` needs its length written out at the call",
+                                        );
+                                    };
+                                    let len = self.to_int(len);
+                                    let rv = self.rt_call(
+                                        "ts_array_new",
+                                        vec![
+                                            Operand::Const(Const::Int(8)),
+                                            len,
+                                            Operand::Const(Const::ElemOps((*elem).clone())),
+                                        ],
+                                        ty.clone(),
+                                        repr,
+                                    );
+                                    return Ok((rv, ty, repr));
+                                }
+                            }
                             let (rv, at, ar) = self.expr(e)?;
                             let o = self.materialise(rv, at.clone(), ar);
                             let rv = match at.inner() {
@@ -445,6 +488,13 @@ impl<'a> Builder<'a> {
                                 Ty::Iter(el) => {
                                     self.runtime_array(el, "Array.from", m.span)?;
                                     self.rt_call("ts_iter_rest", vec![o], ty.clone(), repr)
+                                }
+                                // The same dense snapshot `for...of` over a
+                                // set walks and `values()` builds, which is
+                                // the whole of what a set has to hand over.
+                                Ty::Set(el) => {
+                                    self.runtime_array(el, "Array.from", m.span)?;
+                                    self.rt_call("ts_map_keys", vec![o], ty.clone(), repr)
                                 }
                                 other => {
                                     return err(self.file, 
@@ -646,6 +696,21 @@ impl<'a> Builder<'a> {
                 };
                 let (crv, ct, cr) = self.expr(e)?;
                 let cb = self.materialise(crv, ct, cr);
+                // A microtask is not a timer of zero milliseconds. It goes on
+                // the queue a promise reaction goes on, which node drains
+                // before it looks at a timer at all; as a timer it ran after
+                // every reaction already queued and after every timer already
+                // armed.
+                if name == "queueMicrotask" {
+                    let rv =
+                        self.rt_call("ts_queue_microtask", vec![cb], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(rv));
+                    return Ok(Some((
+                        RValue::Use(Operand::Const(Const::Undef)),
+                        Ty::Void,
+                        Repr::Int,
+                    )));
+                }
                 let ms = match c.arguments.get(1).and_then(|a| a.as_expression()) {
                     Some(e) => {
                         let (rv, t, r) = self.expr_as(e, &Ty::Num, Repr::F64)?;
@@ -922,6 +987,14 @@ impl<'a> Builder<'a> {
                 };
                 Ok(self.convert(call, Ty::Num, Repr::F64, &ret, ret_repr))
             }
+            // A constant is a property and never a call, so reaching here
+            // means the table declared one of the two and the source wrote
+            // the other.
+            crate::api::Lower::Const(_) | crate::api::Lower::CustomProp(_) => err(
+                self.file,
+                c.span,
+                format!("`{module}.{member}` is a value rather than a function"),
+            ),
             crate::api::Lower::Todo => err(
                 self.file,
                 c.span,
@@ -1000,6 +1073,25 @@ impl<'a> Builder<'a> {
                         t = inner.inner();
                     }
                     Operand::Const(Const::ElemOps(t.clone()))
+                }
+                // A record named in the table rather than read off the
+                // result, for a helper that builds a value holding another
+                // one. The shape is the checker's, so it is found rather than
+                // made: a second interning would be a different id and so a
+                // different type.
+                crate::api::Arg::OpsOf(name) => {
+                    let Some(t) = crate::api::record::interned(&self.a.shapes, name) else {
+                        return err(
+                            self.file,
+                            span,
+                            format!(
+                                "`{}.{}` asks for the counting pair of the record `{name}`, \
+                                 which this program has interned no shape for",
+                                what.0, what.1
+                            ),
+                        );
+                    };
+                    Operand::Const(Const::ElemOps(t))
                 }
                 crate::api::Arg::Recv => {
                     let Some(o) = recv else {
@@ -1372,6 +1464,17 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call(helper, args, ret.clone(), Repr::F64);
                 Ok((rv, ret, Repr::F64))
             }
+            crate::api::Lower::CustomProp(f) => f(self, span),
+            // Settled by the platform this is being compiled for, so the
+            // read is the value. An integer literal keeps the integer
+            // representation it was written with; everything else is what a
+            // property read of that type already is.
+            crate::api::Lower::Const(l) => {
+                let repr =
+                    if matches!(l, crate::api::Lit::Int(_)) { Repr::Int } else { Repr::F64 };
+                let c = self.lit(l);
+                Ok((RValue::Use(Operand::Const(c)), ret, repr))
+            }
             crate::api::Lower::Todo => err(
                 self.file,
                 span,
@@ -1391,6 +1494,29 @@ impl<'a> Builder<'a> {
             Some(sym) => self.a.namespaces.get(&sym).copied(),
             None => crate::api::normalise(id.name.as_str()).map(Dep::Builtin),
         }
+    }
+
+    /// The surface a chain of names reaches, as `infer` resolved the same
+    /// chain. `src/infer/decl.rs::namespace_of` is the other half; the two
+    /// walk the same table, so a nested namespace the checker accepted is one
+    /// this finds.
+    /// The surface an expression names, module or namespace inside one.
+    /// `src/infer/decl.rs::surface_target` is the half that decided this.
+    pub(in crate::build) fn surface_target(&self, e: &'a Expression<'a>) -> Option<&'static str> {
+        match self.module_of(e) {
+            Some(Dep::Builtin(m)) => Some(m),
+            Some(_) => None,
+            None => self.namespace_of(e),
+        }
+    }
+
+    pub(in crate::build) fn namespace_of(&self, e: &'a Expression<'a>) -> Option<&'static str> {
+        if let Some(Dep::Builtin(m)) = self.module_of(e) {
+            return Some(m);
+        }
+        let Expression::StaticMemberExpression(m) = e else { return None };
+        let base = self.namespace_of(&m.object)?;
+        crate::api::surface_name(&format!("{base}.{}", m.property.name))
     }
 
 
@@ -1466,7 +1592,11 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call(rt.name, args, ret.clone(), Repr::F64);
                 Ok(self.convert(rv, ret, Repr::F64, &ty, repr))
             }
-            crate::api::Lower::Custom(_) | crate::api::Lower::Value(_) | crate::api::Lower::Todo => err(
+            crate::api::Lower::Custom(_)
+            | crate::api::Lower::Value(_)
+            | crate::api::Lower::Const(_)
+            | crate::api::Lower::CustomProp(_)
+            | crate::api::Lower::Todo => err(
                 self.file,
                 c.span,
                 format!("`{surface}.{prop}` is declared and not built yet"),

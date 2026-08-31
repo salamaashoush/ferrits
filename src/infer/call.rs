@@ -1230,10 +1230,21 @@ impl<'a> Infer<'a> {
                                 );
                             }
                         }
+                        // The values, converted at this width. node's third
+                        // form, and the one a program writes when it has the
+                        // numbers in hand.
+                        Ty::Array(elem) if elem.is_num() => {
+                            if n.arguments.len() > 1 {
+                                self.err(
+                                    n.span,
+                                    format!("`new {}` over an array takes the array alone", p.name()),
+                                );
+                            }
+                        }
                         _ => self.err(
                             e.span(),
                             format!(
-                                "`new {}` takes a length or an `ArrayBuffer`; this is a {got}",
+                                "`new {}` takes a length, an `ArrayBuffer` or a `number[]`; this is a {got}",
                                 p.name()
                             ),
                         ),
@@ -1401,7 +1412,47 @@ impl<'a> Infer<'a> {
         Ty::Class(cname)
     }
 
-    pub(super) fn tc_call(&mut self, c: &'a CallExpression<'a>) -> Ty {
+    /// The result a member's rule computes, where it has one.
+    ///
+    /// Four call shapes reach the table -- a module function, a named import
+    /// of one, a static, and a method -- and each used to run this dance
+    /// itself. `dns.lookup` through `import * as dns` was the one that did
+    /// not: that path read the declared result alone, which is the `_` a
+    /// member with a rule writes, and `_` is `void`.
+    pub(super) fn ret_rule(
+        &mut self,
+        m: &'static crate::api::Member,
+        c: &'a CallExpression<'a>,
+    ) -> Option<Ty> {
+        let rule = m.ret_from?;
+        let args: Vec<Ty> = c
+            .arguments
+            .iter()
+            .filter_map(|a| a.as_expression())
+            .map(|e| self.tc_expr(e, None))
+            .collect();
+        let type_args = match &c.type_arguments {
+            Some(a) => a.params.iter().map(|t| self.resolve(t)).collect(),
+            None => Vec::new(),
+        };
+        let answer = {
+            let mut cx = RetCtx { inf: self, args, type_args };
+            rule(&mut cx)
+        };
+        Some(match answer {
+            Ok(t) => t,
+            Err(msg) => {
+                self.err(c.span, msg);
+                Ty::Num
+            }
+        })
+    }
+
+    /// `hint` is what the position the call sits in expects, where it says
+    /// anything. Only one member reads it: `Array.from({ length: n })` has
+    /// nothing in its argument to say what the array holds, and TypeScript
+    /// resolves the same call from the same place.
+    pub(super) fn tc_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
         if matches!(&c.callee, Expression::Super(_)) {
             // `super(...)` runs the base constructor on the same object.
             let Some(FnKey::Ctor(cls)) = self.cur_fn.clone() else {
@@ -1450,34 +1501,31 @@ impl<'a> Infer<'a> {
                 }
                 return sig.ret;
             }
-            // `util.types.isDate(x)`, whose object is itself a member
-            // expression rather than a namespace. The surface is named for the
-            // pair, so nothing else has to know it is nested.
-            if let Expression::StaticMemberExpression(outer) = &m.object {
-                if let Some(Dep::Builtin(base)) = self.module_of(&outer.object) {
-                    let nested = format!("{base}.{}", outer.property.name);
-                    // `SURFACES` is per-file, so the table itself is what says
-                    // whether this pair names one.
-                    if crate::api::has_surface(&nested) {
-                        let Some(entry) = crate::api::find(&nested, &prop) else {
-                            self.err(m.span, format!("`{nested}.{prop}` is not supported"));
-                            return Ty::Num;
-                        };
-                        if matches!(entry.lower, crate::api::Lower::Todo) {
-                            self.err(
-                                m.span,
-                                format!("`{nested}.{prop}` is declared but not implemented yet"),
-                            );
-                            return Ty::Num;
-                        }
-                        let sg = entry.sig(&Ty::Void);
-                        for arg in &c.arguments {
-                            if let Some(e) = arg.as_expression() {
-                                self.tc_expr(e, None);
-                            }
-                        }
-                        return sg.ret;
+            // `util.types.isDate(x)`, whose object is a namespace inside a
+            // module rather than a module. The surface is named for the whole
+            // path, so nothing else has to know it is nested, and the chain is
+            // walked rather than one level of it matched: `os.constants` holds
+            // namespaces of its own.
+            if matches!(&m.object, Expression::StaticMemberExpression(_)) {
+                if let Some(nested) = self.namespace_of(&m.object) {
+                    let Some(entry) = crate::api::find(nested, &prop) else {
+                        self.err(m.span, format!("`{nested}.{prop}` is not supported"));
+                        return Ty::Num;
+                    };
+                    if matches!(entry.lower, crate::api::Lower::Todo) {
+                        self.err(
+                            m.span,
+                            format!("`{nested}.{prop}` is declared but not implemented yet"),
+                        );
+                        return Ty::Num;
                     }
+                    let sg = entry.sig(&Ty::Void);
+                    for arg in &c.arguments {
+                        if let Some(e) = arg.as_expression() {
+                            self.tc_expr(e, None);
+                        }
+                    }
+                    return sg.ret;
                 }
             }
             if let Some(dep) = self.module_of(&m.object) {
@@ -1593,6 +1641,22 @@ impl<'a> Infer<'a> {
                         return match t.inner() {
                             Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => Ty::Array(x.clone()),
                             Ty::Str => Ty::Array(Box::new(Ty::Str)),
+                            // `Array.from({ length: n })`, which is node's
+                            // array-like form and the one a program writes to
+                            // make a row of a fixed size. What it holds is
+                            // whatever the element type turns out to be, which
+                            // the annotation on the left says; there is
+                            // nothing in the argument to read it from.
+                            Ty::Shape(i)
+                                if self.a.shapes[*i as usize].fields.len() == 1
+                                    && self.a.shapes[*i as usize].fields[0].name == "length" =>
+                            {
+                                let elem = match hint.map(Ty::inner) {
+                                    Some(Ty::Array(x)) => (**x).clone(),
+                                    _ => Ty::Num,
+                                };
+                                Ty::Array(Box::new(elem))
+                            }
                             other => {
                                 self.err(e.span(), format!("`Array.from` cannot take a `{other}`"));
                                 Ty::Num
@@ -1708,25 +1772,8 @@ impl<'a> Infer<'a> {
                         // it accepts: the rule validates them, because the
                         // declared parameters cannot say "an array of promises
                         // of anything".
-                        if let Some(rule) = member.ret_from {
-                            let args: Vec<Ty> = c
-                                .arguments
-                                .iter()
-                                .filter_map(|a| a.as_expression())
-                                .map(|e| self.tc_expr(e, None))
-                                .collect();
-                            let type_args = match &c.type_arguments {
-                                Some(a) => a.params.iter().map(|t| self.resolve(t)).collect(),
-                                None => Vec::new(),
-                            };
-                            let mut cx = RetCtx { inf: self, args, type_args };
-                            return match rule(&mut cx) {
-                                Ok(t) => t,
-                                Err(msg) => {
-                                    self.err(c.span, msg);
-                                    Ty::Num
-                                }
-                            };
+                        if let Some(t) = self.ret_rule(member, c) {
+                            return t;
                         }
                         // A variadic member repeats its last parameter, which
                         // is what lets one line describe any number of them.
@@ -2168,25 +2215,8 @@ impl<'a> Infer<'a> {
                 // what it answers is what the rule computes. The static half
                 // and the module half both consult this and the method half
                 // did not, so `socket.address()` typed as `void`.
-                if let Some(rule) = member.ret_from {
-                    let args: Vec<Ty> = c
-                        .arguments
-                        .iter()
-                        .filter_map(|a| a.as_expression())
-                        .map(|e| self.tc_expr(e, None))
-                        .collect();
-                    let type_args = match &c.type_arguments {
-                        Some(a) => a.params.iter().map(|t| self.resolve(t)).collect(),
-                        None => Vec::new(),
-                    };
-                    let mut cx = RetCtx { inf: self, args, type_args };
-                    return match rule(&mut cx) {
-                        Ok(t) => if make_opt { t.opt() } else { t },
-                        Err(msg) => {
-                            self.err(c.span, msg);
-                            Ty::Num
-                        }
-                    };
+                if let Some(t) = self.ret_rule(member, c) {
+                    return if make_opt { t.opt() } else { t };
                 }
                 let n = c.arguments.len();
                 if n < sg.min || (!sg.variadic && n > sg.params.len()) {
@@ -2295,30 +2325,28 @@ impl<'a> Infer<'a> {
                     // rule interns and the signature has no way to spell. This
                     // path used to read `sg.ret` alone, so every such member
                     // answered the `_` its line declares, which is `void`.
-                    if let Some(rule) = crate::api::find(&module, &member).and_then(|m| m.ret_from) {
-                        let args: Vec<Ty> = c
-                            .arguments
-                            .iter()
-                            .filter_map(|a| a.as_expression())
-                            .map(|e| self.tc_expr(e, None))
-                            .collect();
-                        let type_args = match &c.type_arguments {
-                            Some(a) => a.params.iter().map(|t| self.resolve(t)).collect(),
-                            None => Vec::new(),
-                        };
-                        let mut cx = RetCtx { inf: self, args, type_args };
-                        return match rule(&mut cx) {
-                            Ok(t) => t,
-                            Err(msg) => {
-                                self.err(c.span, msg);
-                                Ty::Num
-                            }
-                        };
+                    if let Some(entry) = crate::api::find(&module, &member) {
+                        if let Some(t) = self.ret_rule(entry, c) {
+                            return t;
+                        }
                     }
-                    for (arg, want) in c.arguments.iter().zip(&sg.params) {
-                        if let Some(e) = arg.as_expression() {
-                            let got = self.tc_expr(e, Some(want));
-                            self.check_assign(e.span(), &got, want);
+                    // Every argument, not the ones a `zip` with the declared
+                    // parameters happens to reach: a variadic member declares
+                    // none at all, so `import { join } from "node:path"` then
+                    // `join(a, b)` type-checked neither. What that costs is
+                    // not only the check -- an expression nobody typed has no
+                    // type on its node, so a module-level `const` it reads is
+                    // never marked as captured and the builder cannot find it.
+                    for (i, arg) in c.arguments.iter().enumerate() {
+                        let Some(e) = arg.as_expression() else { continue };
+                        match sg.params.get(i) {
+                            Some(want) => {
+                                let got = self.tc_expr(e, Some(want));
+                                self.check_assign(e.span(), &got, want);
+                            }
+                            None => {
+                                self.tc_expr(e, None);
+                            }
                         }
                     }
                     return sg.ret;

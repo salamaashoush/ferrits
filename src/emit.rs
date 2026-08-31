@@ -57,6 +57,9 @@ pub struct Emitter<'a> {
     used_rt: BTreeSet<&'static str>,
     /// Whether the entry point has to drain the event loop before it returns.
     drains_loop: bool,
+    /// Whether the program assigns `process.exitCode`, which decides whether
+    /// `main` returns a constant or reads the slot back.
+    sets_exit_code: bool,
     /// Whether the program reaches a helper that builds an `unknown`, and so
     /// has to hand the runtime that type's encoding before anything runs.
     builds_unknown: bool,
@@ -167,6 +170,7 @@ impl<'a> Emitter<'a> {
             wasm_unwinding: Vec::new(),
             used_rt: BTreeSet::new(),
             drains_loop: true,
+            sets_exit_code: false,
             globals: String::new(),
             intrinsics: BTreeSet::new(),
             envs: Vec::new(),
@@ -270,6 +274,7 @@ impl<'a> Emitter<'a> {
 
     pub fn module(&mut self, bodies: &[Body], module_name: &str) -> String {
         self.drains_loop = drains_loop(bodies);
+        self.sets_exit_code = reaches_helper(bodies, |n| n == "ts_set_exit_code");
         self.builds_unknown = builds_unknown(bodies);
         let mut m = String::new();
         let _ = writeln!(m, "; ModuleID = '{module_name}'");
@@ -2997,7 +3002,16 @@ impl<'a> Emitter<'a> {
                         self.rt_used("ts_run_loop");
                         self.line("call void @ts_run_loop()");
                     }
-                    self.line("ret i32 0");
+                    // `process.exitCode`, read back only where the program
+                    // set it. A hello world neither calls this nor links it.
+                    if self.sets_exit_code {
+                        self.rt_used("ts_exit_status");
+                        let s = self.t();
+                        self.line(format!("{s} = call i32 @ts_exit_status()"));
+                        self.line(format!("ret i32 {s}"));
+                    } else {
+                        self.line("ret i32 0");
+                    }
                 } else if b.ret.0 == Ty::Void {
                     self.line("ret void");
                 } else {
@@ -3238,6 +3252,17 @@ fn drains_loop(bodies: &[Body]) -> bool {
 /// wrong the other way is a null pointer where the tags should be, which is
 /// why the flag is checked by `abi-check` against the helpers that have one.
 fn builds_unknown(bodies: &[Body]) -> bool {
+    reaches_helper(bodies, |n| {
+        crate::rt::find(n).is_some_and(|r| r.flags.has(crate::rt::Flag::UNKNOWN))
+    })
+}
+
+/// Whether any body calls a runtime helper this says yes to.
+///
+/// Three questions have the same shape -- does the program build an
+/// `unknown`, does it set `process.exitCode`, does it leave work on the loop
+/// -- and each used to walk the blocks itself.
+fn reaches_helper(bodies: &[Body], want: impl Fn(&str) -> bool) -> bool {
     bodies.iter().any(|body| {
         body.blocks.iter().any(|blk| {
             blk.stmts
@@ -3251,9 +3276,7 @@ fn builds_unknown(bodies: &[Body]) -> bool {
                     Term::Call { func: Callee::Runtime(n), .. } => Some(*n),
                     _ => None,
                 })
-                .any(|n| {
-                    crate::rt::find(n).is_some_and(|r| r.flags.has(crate::rt::Flag::UNKNOWN))
-                })
+                .any(&want)
         })
     })
 }

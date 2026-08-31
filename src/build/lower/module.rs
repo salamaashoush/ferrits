@@ -1,0 +1,54 @@
+//! `node:module`, whose two built members are questions about the module
+//! graph rather than about anything at run time.
+
+use super::super::*;
+use super::Cx;
+
+/// `module.builtinModules` and `module.isBuiltin(name)`.
+///
+/// One lowering because both read the same list: the array is built from
+/// `api::MODULES`, which is what `import` is resolved against, so a module
+/// added there appears in both without anything else being told. `isBuiltin`
+/// of a literal folds to a constant and there is no array left at run time.
+pub fn is_builtin<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let names = crate::api::MODULES;
+    {
+        let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+            return err(b.file, cx.span, "`isBuiltin` needs a name");
+        };
+        // The name a program asks about is almost always written out, and node
+        // takes it with or without the `node:` prefix.
+        if let Expression::StringLiteral(s) = e {
+            let bare = s.value.as_str().trim_start_matches("node:");
+            let known = names.contains(&bare);
+            return Ok((
+                RValue::Use(Operand::Const(Const::Bool(known))),
+                Ty::Bool,
+                Repr::Int,
+            ));
+        }
+        let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
+        let needle = b.materialise(rv, t, r);
+        let list = list_of(b, names);
+        let rv = b.rt_call("ts_str_array_has", vec![list, needle], Ty::Bool, Repr::Int);
+        Ok((rv, Ty::Bool, Repr::Int))
+    }
+}
+
+/// `module.builtinModules`, which is a property and so has no call to read.
+pub fn builtin_modules<'a>(b: &mut Builder<'a>, _span: Span) -> R<(RValue, Ty, Repr)> {
+    let list = list_of(b, crate::api::MODULES);
+    Ok((RValue::Use(list), Ty::Array(Box::new(Ty::Str)), Repr::F64))
+}
+
+/// The module names as an array of interned literals, in the order node lists
+/// them: sorted, which is what `MODULES` already is.
+fn list_of<'a>(b: &mut Builder<'a>, names: &[&str]) -> Operand {
+    let items: Vec<Operand> =
+        names.iter().map(|n| Operand::Const(Const::Str(b.intern(n)))).collect();
+    b.into_temp(
+        RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
+        Ty::Array(Box::new(Ty::Str)),
+        Repr::F64,
+    )
+}

@@ -73,6 +73,7 @@ enum {
   TS_OBJ_WASM_MEMORY = 0x60,
   TS_OBJ_WASI = 0x61,
   TS_OBJ_WASM_EXN = 0x62,
+  TS_OBJ_READLINE = 0x63,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

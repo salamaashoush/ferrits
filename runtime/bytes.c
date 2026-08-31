@@ -206,6 +206,23 @@ void ts_bytes_set(TsArray *a, TsArray *src, double at) {
   if (n > 0) memmove(a->data + off * a->elem_size, src->data, (size_t)(n * a->elem_size));
 }
 
+// `set` where the two sides are not the same width, and where the source is a
+// `number[]`, which is eight-byte doubles and so `TS_P_F64` by another name.
+// The same-width case above is a `memmove`; this one converts each element the
+// way a store at the target's width converts, which is what node does.
+void ts_bytes_set_wide(TsArray *a, TsArray *src, double at, int32_t dst,
+                       int32_t from) {
+  int64_t off = elem_bound(at, a->len);
+  int64_t n = src ? src->len : 0;
+  if (off + n > a->len) n = a->len - off;
+  TsPrim d = (TsPrim)dst;
+  TsPrim f = (TsPrim)from;
+  for (int64_t i = 0; i < n; i++) {
+    double v = tsi_prim_load(src->data + i * src->elem_size, f);
+    tsi_prim_store(a->data + (off + i) * a->elem_size, d, v);
+  }
+}
+
 TsArray *ts_bytes_slice(TsArray *a, double from, double to) {
   int64_t s = elem_bound(from, a->len);
   int64_t e = elem_bound(to, a->len);
@@ -615,6 +632,23 @@ TsArray *ts_bytes_from_base64(TsString *s, int32_t url, int32_t chunk) {
 // same eight bytes are -1 through one and 18446744073709551615 through the
 // other, and that decides the order a sort puts them in and the digits a join
 // writes.
+
+// A typed array holding what a `number[]` holds, converted the way a store at
+// this width converts. `new Int32Array([1, 2, 3])` and `Int32Array.from(xs)`
+// are the same operation; `of` is the same again with the values written out
+// at the call, which the compiler has already packed into an array.
+TsArray *ts_bytes_from_array(TsArray *src, int64_t elem_size, int32_t width) {
+  TsPrim p = (TsPrim)width;
+  int64_t n = src ? src->len : 0;
+  TsArray *out = ts_array_new(elem_size, n, NULL);
+  const char *from = src ? src->data : NULL;
+  for (int64_t i = 0; i < n; i++) {
+    double v;
+    memcpy(&v, from + i * 8, sizeof v);
+    tsi_prim_store(out->data + i * out->elem_size, p, v);
+  }
+  return out;
+}
 
 static int big_signed(TsPrim p) { return p == TS_P_I64; }
 

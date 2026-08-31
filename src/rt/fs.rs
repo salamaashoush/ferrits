@@ -3,12 +3,38 @@
 use super::{Flag, Rt, f, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
+    // The sync half. Every one of these throws an `Error` whose message is
+    // node's, so none is `NOUNWIND` except the one that answers a question
+    // rather than doing anything: `existsSync` has no failure to report.
     rt("ts_read_file", "ptr", &["ptr"], Flag::NONE),
     rt("ts_write_file", "void", &["ptr", "ptr", "i32"], Flag::NONE),
     rt("ts_exists", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_readdir", "ptr", &["ptr"], Flag::NONE),
     rt("ts_mkdir", "void", &["ptr", "i32"], Flag::NONE),
     rt("ts_unlink", "void", &["ptr"], Flag::NONE),
+    rt("ts_rmdir", "void", &["ptr"], Flag::NONE),
+    rt("ts_rm", "void", &["ptr", "i32", "i32"], Flag::NONE),
+    rt("ts_access", "void", &["ptr", "double"], Flag::NONE),
+    rt("ts_rename", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_copy_file", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_cp", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_stat", "ptr", &["ptr", "i32"], Flag::NONE),
+    rt("ts_chmod", "void", &["ptr", "double"], Flag::NONE),
+    rt("ts_chown", "void", &["ptr", "double", "double", "i32"], Flag::NONE),
+    rt("ts_link", "void", &["ptr", "ptr", "i32"], Flag::NONE),
+    rt("ts_readlink", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_realpath", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_truncate", "void", &["ptr", "double"], Flag::NONE),
+    rt("ts_utimes", "void", &["ptr", "double", "double", "i32"], Flag::NONE),
+    rt("ts_mkdtemp", "ptr", &["ptr"], Flag::NONE),
+    // The descriptor half, which answers and takes a number.
+    rt("ts_open_sync", "double", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_close_sync", "void", &["double"], Flag::NONE),
+    rt("ts_fstat_sync", "ptr", &["double"], Flag::NONE),
+    rt("ts_ftruncate_sync", "void", &["double", "double"], Flag::NONE),
+    rt("ts_fsync_sync", "void", &["double", "i32"], Flag::NONE),
+    rt("ts_read_sync", "double", &["double", "ptr", "double", "double", "double"], Flag::NONE),
+    rt("ts_write_sync", "double", &["double", "ptr", "double", "double", "double"], Flag::NONE),
     // `node:fs/promises`. Each hands its syscall to the threadpool and answers
     // a pending promise, and each rejects rather than throwing, so nothing
     // unwinds out of one. The message a rejection carries is node's, which is

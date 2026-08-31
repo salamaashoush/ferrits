@@ -150,6 +150,9 @@ pub enum Ty {
     /// process's, and what `start` needs beyond that is which module to run,
     /// which is a compile-time question.
     Wasi,
+    /// A `node:readline` interface, which is a descriptor, the lines read off
+    /// it that nothing has taken yet, and whoever is waiting for one.
+    Readline,
     /// A wasm module's linear memory, as the object node hands out for one.
     ///
     /// Not an `ArrayBuffer`, though that is what the bytes are. `memory.grow`
@@ -839,6 +842,7 @@ impl std::fmt::Display for Ty {
             Ty::Regex | Ty::RegExp => f.write_str("RegExp"),
             Ty::WasmMemory => f.write_str("WebAssembly.Memory"),
             Ty::Wasi => f.write_str("WASI"),
+            Ty::Readline => f.write_str("Interface"),
             Ty::MatchResult => f.write_str("RegExpMatchArray"),
             Ty::StrLit(v) => write!(f, "\"{v}\""),
             Ty::StrSet(vs) => {
@@ -947,6 +951,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::MatchResult, Some("RegExpMatchArray.prototype"), ("ts_array_dup", "ts_match_drop"), "@ts_elem_match"),
     b(Ty::WasmMemory, Some("WebAssembly.Memory.prototype"), ("ts_wasm_mem_dup", "ts_wasm_mem_drop"), "@ts_elem_wasm_mem"),
     b(Ty::Wasi, Some("WASI.prototype"), ("ts_wasi_dup", "ts_wasi_drop"), "@ts_elem_wasi"),
+    b(Ty::Readline, Some("Interface.prototype"), ("ts_readline_dup", "ts_readline_drop"), "@ts_elem_readline"),
 ];
 
 /// The row for a type, where it is one of these.

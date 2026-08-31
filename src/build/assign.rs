@@ -180,6 +180,28 @@ impl<'a> Builder<'a> {
                     return Ok((RValue::Use(v), want, wr));
                 }
             }
+            // The module half of the same thing, which has no receiver to
+            // pass: `process.exitCode = 2` names the surface directly.
+            if let Some(ns) = self.surface_target(&m.object) {
+                let prop = m.property.name.as_str();
+                if let Some(st) = crate::api::setter(ns, prop) {
+                    if a.operator != AssignmentOperator::Assign {
+                        return err(self.file, a.span,
+                            "compound assignment through a setter is not supported yet in the MIR builder");
+                    }
+                    let sig = st.sig(&Ty::Void);
+                    let want = sig.params.first().cloned().unwrap_or(Ty::Str);
+                    let (vrv, vt, vr) = self.expr_as(&a.right, &want, Repr::F64)?;
+                    let v = self.materialise(vrv, vt, vr);
+                    let crate::api::Lower::Rt(name, _) = st.lower else {
+                        return err(self.file, a.span,
+                            format!("`{ns}.{prop}` is declared but not implemented yet"));
+                    };
+                    let rv = self.rt_call(name, vec![v.clone()], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(rv));
+                    return Ok((RValue::Use(v), want, Repr::F64));
+                }
+            }
             // The same shape for a property the table declares a write half
             // for, which is a call rather than a store for the same reason: a
             // `URL`'s components are held by the parser and not as fields.

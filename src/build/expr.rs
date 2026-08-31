@@ -642,6 +642,17 @@ impl<'a> Builder<'a> {
                 let name = self.fn_key(id.name.as_str()).cloned().unwrap_or_default();
                 return Ok(self.fn_as_value(&name, &sig));
             }
+            // A property imported by name: `import { builtinModules } from
+            // "node:module"` binds no value, so the read is the same one
+            // `module.builtinModules` would be. The checker already answers it
+            // this way, and this half did not, so such an import compiled only
+            // where it was called.
+            if let Some((module, member)) = self.a.imports.get(&sym).cloned() {
+                if crate::api::property(&module, &member).is_some() {
+                    let m = crate::api::normalise(&module).unwrap_or("");
+                    return self.module_property(Dep::Builtin(m), &member, id.span);
+                }
+            }
             return err(self.file, 
                 id.span,
                 format!("`{}` is not supported yet in the MIR builder", id.name),

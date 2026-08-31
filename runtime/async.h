@@ -65,6 +65,12 @@ void ts_promise_drop(TsPromise *p);
 void tsi_promise_end(TsPromise *p);
 int32_t tsi_promise_ended(TsPromise *p);
 
+// Carrying on next turn, with nothing to wait for. `tsi_promise_continue` is
+// the same shape for a caller that has a promise; this one only wants the
+// turn, which is what a descriptor no poller will take needs: the read has to
+// happen on the loop rather than inside the call that asked for a line.
+void tsi_defer(void (*run)(void *), void *ctx, void (*drop)(void *));
+
 // Carrying on in C when a promise settles.
 //
 // `resume(ctx)` is entered by the scheduler once `p` has an outcome, in a turn

@@ -67,6 +67,14 @@ macro_rules! events {
 }
 
 events! {
+    // A readline interface, which node makes an `EventEmitter`. `line` is the
+    // one that carries a value; `close` fires when the input ends or the
+    // program closes the interface, whichever comes first.
+    "Interface.prototype" {
+        line(Str) = "ts_readline_on_line";
+        close() = "ts_readline_on_close";
+    }
+
     // `net.Server`, which is the same `TsWatch` a `Listener` is under the
     // surface node gives it. They are separate types because what may be asked
     // of them does not overlap, which is the same split `Listener` and
