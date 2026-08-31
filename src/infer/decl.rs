@@ -2828,6 +2828,21 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// The declaration of `name` in the file this one is typed by, if there is
+    /// one.
+    ///
+    /// `Unit::types` is set only for a file that carries no annotations of its
+    /// own, so this asks nothing of the `.ts` that nearly every import names.
+    fn typed_by(&self, name: &str) -> Option<(FileId, &'a Function<'a>)> {
+        let d = self.graph.unit(self.file).types?;
+        let body = &self.graph.unit(d).program.body;
+        crate::loader::top_level(body).iter().find_map(|t| {
+            let f = t.as_fn()?;
+            let id = f.id.as_ref()?;
+            (id.name.as_str() == name).then_some((d, f))
+        })
+    }
+
     pub(super) fn collect_fns(&mut self, body: &'a [Statement<'a>]) {
         let file = self.file as usize;
         let fns: Vec<&'a Function<'a>> =
@@ -2855,11 +2870,41 @@ impl<'a> Infer<'a> {
             }
             let name = self.unique(&local);
             self.plain_fns.insert(name.clone(), (f, self.file));
-            self.a.fn_scope[file].insert(local, name.clone());
-            let params = self.param_types(&f.params);
-            let declared = match &f.return_type {
-                Some(a) => self.resolve(&a.type_annotation),
-                None => Ty::Void,
+            self.a.fn_scope[file].insert(local.clone(), name.clone());
+            // A JavaScript file has no annotations, so where one is typed by
+            // a declaration the signature comes from there. The types are
+            // resolved with `file` set to the declaration's, because a name it
+            // uses is in scope there and not here.
+            let (params, declared) = match self.typed_by(&local) {
+                Some((d, decl)) => {
+                    if decl.params.items.len() != f.params.items.len() {
+                        self.err(
+                            f.span,
+                            format!(
+                                "`{local}` takes {} parameters and its declaration declares {}",
+                                f.params.items.len(),
+                                decl.params.items.len()
+                            ),
+                        );
+                    }
+                    let save = self.file;
+                    self.file = d;
+                    let p = self.param_types(&decl.params);
+                    let r = match &decl.return_type {
+                        Some(a) => self.resolve(&a.type_annotation),
+                        None => Ty::Void,
+                    };
+                    self.file = save;
+                    (p, r)
+                }
+                None => {
+                    let p = self.param_types(&f.params);
+                    let r = match &f.return_type {
+                        Some(a) => self.resolve(&a.type_annotation),
+                        None => Ty::Void,
+                    };
+                    (p, r)
+                }
             };
             // The body returns `T`; callers see `Promise<T>`. A generator's
             // body returns nothing at all: what it hands over goes through

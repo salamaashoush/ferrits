@@ -89,6 +89,15 @@ pub struct Unit<'a> {
     /// is. Carried so an import of a name node does not export from one can
     /// say which rule refused it rather than that the name is missing.
     pub json: bool,
+    /// The declaration this file's types come from, where the file has none of
+    /// its own.
+    ///
+    /// A `.js` carries no annotations, so a package that ships one beside an
+    /// `index.d.ts` could be resolved and never called: the parameters had no
+    /// types and there was nowhere else to look. They are a pair rather than
+    /// alternatives, and this is the other half. `.ts` types itself and leaves
+    /// this `None`, which is nearly every file.
+    pub types: Option<FileId>,
     /// In the order the specifiers are written, because that is the order a
     /// module's dependencies are evaluated in and a side effect in one of them
     /// is observable.
@@ -179,14 +188,27 @@ const JSON_PREFIX: &str = "const json = ";
 /// here is what made a declaration arrive where the implementation belonged.
 fn resolver() -> oxc_resolver::Resolver {
     oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
-        extensions: SOURCE_EXTS.iter().map(|e| format!(".{e}")).collect(),
+        // The declaration spellings come last, so a file with code in it wins
+        // over one that only describes code. `import type { P } from "./p"`
+        // where only `p.d.ts` exists still resolves, which is the whole reason
+        // they are here; taking one ahead of a `.js` beside it is the bug that
+        // made a JavaScript package impossible to call into.
+        extensions: SOURCE_EXTS
+            .iter()
+            .map(|e| format!(".{e}"))
+            .chain([".d.ts".into(), ".d.mts".into(), ".d.cts".into()])
+            .collect(),
         // `./m.js` means the `./m.ts` it was compiled from, which is what
         // `moduleResolution: nodenext` does and what a published package is
-        // written against.
+        // written against. The `.js` before the `.d.ts` is the same ordering
+        // rule: the implementation, then the description of one.
         extension_alias: vec![
-            (".js".into(), vec![".ts".into(), ".tsx".into(), ".js".into()]),
-            (".mjs".into(), vec![".mts".into(), ".mjs".into()]),
-            (".cjs".into(), vec![".cts".into(), ".cjs".into()]),
+            (
+                ".js".into(),
+                vec![".ts".into(), ".tsx".into(), ".js".into(), ".d.ts".into()],
+            ),
+            (".mjs".into(), vec![".mts".into(), ".mjs".into(), ".d.mts".into()]),
+            (".cjs".into(), vec![".cts".into(), ".cjs".into(), ".d.cts".into()]),
         ],
         main_fields: vec!["module".into(), "main".into()],
         condition_names: vec!["import".into(), "node".into(), "default".into()],
@@ -336,7 +358,40 @@ impl<'a> Loader<'a> {
             );
             return None;
         }
-        self.add(&path, Some((from, span))).map(Dep::File)
+        let id = self.add(&path, Some((from, span)))?;
+        self.pair_types(id, file, spec, from, span);
+        Some(Dep::File(id))
+    }
+
+    /// Finds the declaration a JavaScript file is typed by, and loads it.
+    ///
+    /// `resolve_dts` is TypeScript's own algorithm rather than node's, which
+    /// is why it is a second call and not a second look at the first answer:
+    /// it walks `node_modules` for declarations and `@types` before it will
+    /// take a `.js`, reads `typesVersions`, and honours the `types` condition
+    /// of an `exports` map. The two answers together are the pair.
+    ///
+    /// Only for a file that carries no types of its own. A `.ts` is asked
+    /// nothing, which is nearly every import in every program here.
+    fn pair_types(&mut self, id: FileId, file: &Path, spec: &str, from: FileId, span: Span) {
+        if !untyped(&self.units[id as usize].path) {
+            return;
+        }
+        let t = Instant::now();
+        let found = self.resolver.resolve_dts(file, spec);
+        self.timing.resolve += t.elapsed();
+        let Ok(r) = found else { return };
+        let decl = absolute(r.path());
+        // The same file answering twice is a `.ts`, which types itself.
+        if decl == self.units[id as usize].path {
+            return;
+        }
+        if !decl.extension().is_some_and(|e| e == "ts" || e == "mts" || e == "cts") {
+            return;
+        }
+        if let Some(d) = self.add(&decl, Some((from, span))) {
+            self.units[id as usize].types = Some(d);
+        }
     }
 
     fn add_wasm(&mut self, path: &Path, from: FileId, span: Span) -> Option<u32> {
@@ -446,6 +501,7 @@ impl<'a> Loader<'a> {
         self.units.push(Unit {
             declaration: false,
             json: true,
+            types: None,
             path,
             source,
             program,
@@ -532,6 +588,7 @@ impl<'a> Loader<'a> {
         self.units.push(Unit {
             declaration: source_type.is_typescript_definition(),
             json: false,
+            types: None,
             path,
             source,
             program,
@@ -988,6 +1045,12 @@ fn global_name(e: &Expression<'_>) -> Option<String> {
 
 fn is_global_this(e: &Expression<'_>) -> bool {
     matches!(e, Expression::Identifier(id) if matches!(id.name.as_str(), "globalThis" | "global"))
+}
+
+/// A file with no type annotations in it, which is every JavaScript spelling.
+fn untyped(p: &Path) -> bool {
+    p.extension()
+        .is_some_and(|e| matches!(e.to_string_lossy().as_ref(), "js" | "jsx" | "mjs" | "cjs"))
 }
 
 /// A path as short as it can be said, which is relative to where the compiler
