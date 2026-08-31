@@ -18,9 +18,13 @@ impl<'a> Builder<'a> {
                 let text = n.raw.as_ref().map_or("0", |r| r.as_str());
                 let digits = text.strip_suffix('n').unwrap_or(text);
                 let i = self.intern(digits);
+                // Through a slot the emitter declares per literal, so the
+                // digits are parsed once for the program rather than once per
+                // evaluation. Two literals spelled the same share the slot,
+                // interning having already made them one string.
                 let rv = self.rt_call(
-                    "ts_bigint_parse",
-                    vec![Operand::Const(Const::Str(i))],
+                    "ts_bigint_literal",
+                    vec![Operand::Const(Const::BigIntSlot(i)), Operand::Const(Const::Str(i))],
                     Ty::BigInt,
                     Repr::F64,
                 );

@@ -20,6 +20,8 @@
 
 #include "rt.h"
 
+#define TS_BIG_INLINE 4
+
 typedef struct TsBigInt {
   int32_t rc;
   int32_t kind;
@@ -33,6 +35,16 @@ typedef struct TsBigInt {
   // `--stats` is the gate that reads this, and a value trimmed by one limb
   // leaked four bytes a turn there without it.
   int32_t alloc;
+  // The limbs of a small value, in the header rather than behind it.
+  //
+  // Four of them is a hundred and twenty-eight bits, which covers everything a
+  // program writes and every intermediate one produces: a product of two
+  // sixty-four bit values is four limbs before it is trimmed. It costs sixteen
+  // bytes on a header that was twenty-four and saves an allocation and a free
+  // on every value, which `benchmarks/micro/bigint64.ts` measured at
+  // eighty-three per cent of its time once the division stopped dominating.
+  uint32_t small[TS_BIG_INLINE];
+  // `small` where `alloc` fits it, and a block of its own where it does not.
   uint32_t *limbs;
 } TsBigInt;
 
@@ -44,6 +56,9 @@ void ts_bigint_drop(TsBigInt *b);
 // because the emitter has no arbitrary-precision arithmetic of its own and a
 // second implementation of one is what that would be.
 TsBigInt *ts_bigint_parse(TsString *s);
+// The same parse behind a slot the emitter declares per literal, so the answer
+// is built once however many times the literal is evaluated.
+TsBigInt *ts_bigint_literal(TsBigInt **slot, TsString *digits);
 TsBigInt *ts_bigint_from_i64(int64_t v);
 // The same bits unsigned, which is what a `BigUint64Array` reads.
 TsBigInt *ts_bigint_from_u64(int64_t v);

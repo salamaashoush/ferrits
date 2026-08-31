@@ -23,9 +23,11 @@ static TsBigInt *make(int32_t nlimbs) {
   b->sign = 0;
   b->nlimbs = nlimbs;
   b->alloc = nlimbs;
-  b->limbs = nlimbs > 0
-                 ? tsi_xalloc_k((size_t)nlimbs * sizeof(uint32_t), TS_K_MISC)
-                 : NULL;
+  // Every caller writes each limb it later reads, so the small case needs no
+  // zeroing and the header can come from the uninitialised allocator.
+  b->limbs = nlimbs <= TS_BIG_INLINE
+                 ? b->small
+                 : tsi_xalloc_k((size_t)nlimbs * sizeof(uint32_t), TS_K_MISC);
   return b;
 }
 
@@ -55,7 +57,7 @@ void ts_bigint_drop(TsBigInt *b) {
     rc_fail("drop of a bigint with a corrupt kind, probably already freed", b);
 #endif
   if (--b->rc > 0) return;
-  if (b->limbs) {
+  if (b->alloc > TS_BIG_INLINE) {
     tsi_stat_release((size_t)b->alloc * sizeof(uint32_t));
     free(b->limbs);
   }
@@ -136,22 +138,72 @@ static void mag_shl1(uint32_t *m, int32_t n) {
   }
 }
 
-// Shift and subtract, which is the whole of the division here.
+// The value where it fits a machine word, which is nearly every one a program
+// writes: two limbs is sixty-four bits.
+static int mag_u64(const uint32_t *m, int32_t n, uint64_t *out) {
+  if (n > 2) return 0;
+  uint64_t v = 0;
+  if (n > 0) v |= m[0];
+  if (n > 1) v |= (uint64_t)m[1] << 32;
+  *out = v;
+  return 1;
+}
+
+static TsBigInt *from_u64_mag(uint64_t v) {
+  TsBigInt *b = make(2);
+  b->limbs[0] = (uint32_t)v;
+  b->limbs[1] = (uint32_t)(v >> 32);
+  trim(b);
+  return b;
+}
+
+// Shift and subtract, which is the general case and is only reached by a
+// division neither of the two above answers.
 //
 // Knuth's algorithm D is the faster one and is also the one whose corrections
 // are easy to get subtly wrong. This is O(bits) passes of an O(limbs)
-// subtract, which for the sizes a program actually writes is a handful of
-// microseconds, and it is short enough to read. `NEXT-ES2026.md` wants a
-// machine-word fast path in front of all of this anyway.
+// subtract. What made that worth replacing for the common shapes is a
+// measurement: `benchmarks/micro/bigint64.ts` spent 118 of its 163
+// milliseconds inside this loop, dividing two-limb values by a one-limb one
+// three hundred times over per operation.
 static void mag_divmod(const uint32_t *a, int32_t an, const uint32_t *b, int32_t bn,
                        TsBigInt **quot, TsBigInt **rem) {
+  // Both in a machine word, which the hardware divides in one instruction.
+  // Either half may be left out, `/` wanting no remainder and `%` no
+  // quotient, and building one to drop it is an allocation and a free per
+  // operation.
+  uint64_t x, y;
+  if (mag_u64(a, an, &x) && mag_u64(b, bn, &y)) {
+    if (quot) *quot = from_u64_mag(x / y);
+    if (rem) *rem = from_u64_mag(x % y);
+    return;
+  }
+  // A divisor of one limb, whatever the dividend: the same digit-by-digit
+  // division `ts_bigint_to_str` does against a power of ten, and O(limbs)
+  // rather than O(bits times limbs).
+  if (bn == 1) {
+    TsBigInt *q = quot ? make(an) : NULL;
+    uint64_t r = 0;
+    for (int32_t i = an - 1; i >= 0; i--) {
+      uint64_t cur = r << 32 | a[i];
+      if (q) q->limbs[i] = (uint32_t)(cur / b[0]);
+      r = cur % b[0];
+    }
+    if (q) {
+      trim(q);
+      *quot = q;
+    }
+    if (rem) *rem = from_u64_mag(r);
+    return;
+  }
   if (mag_cmp(a, an, b, bn) < 0) {
-    TsBigInt *q = make(0);
-    TsBigInt *r = make(an);
-    memcpy(r->limbs, a, (size_t)an * sizeof(uint32_t));
-    trim(r);
-    *quot = q;
-    *rem = r;
+    if (quot) *quot = make(0);
+    if (rem) {
+      TsBigInt *r = make(an);
+      memcpy(r->limbs, a, (size_t)an * sizeof(uint32_t));
+      trim(r);
+      *rem = r;
+    }
     return;
   }
   TsBigInt *q = make(an);
@@ -186,8 +238,18 @@ static void mag_divmod(const uint32_t *a, int32_t an, const uint32_t *b, int32_t
   }
   trim(q);
   trim(r);
-  *quot = q;
-  *rem = r;
+  // The general path builds both because the algorithm needs both; only the
+  // handing over is optional.
+  if (quot) {
+    *quot = q;
+  } else {
+    ts_bigint_drop(q);
+  }
+  if (rem) {
+    *rem = r;
+  } else {
+    ts_bigint_drop(r);
+  }
 }
 
 // The shifts are down with the bitwise operations, and the conversions up here
@@ -255,7 +317,12 @@ TsBigInt *ts_bigint_parse(TsString *s) {
     else if (c == 'b' || c == 'B') { radix = 2; i += 2; }
   }
   if (i >= n) tsi_throw_named("SyntaxError", "Cannot convert to a BigInt");
-  TsBigInt *acc = make(0);
+  // Sized once from the digit count rather than grown a digit at a time. Four
+  // bits a digit bounds every radix here, so this is never short, and what it
+  // replaced allocated a whole value per digit: a ten-digit literal was ten
+  // allocations and ten frees every time it was evaluated.
+  TsBigInt *acc = make((int32_t)(n / 8 + 2));
+  acc->nlimbs = 0;
   for (; i < n; i++) {
     unsigned char c = (unsigned char)d[i];
     // The separator ECMAScript allows in a numeric literal, which reaches
@@ -270,19 +337,16 @@ TsBigInt *ts_bigint_parse(TsString *s) {
       ts_bigint_drop(acc);
       tsi_throw_named("SyntaxError", "Cannot convert to a BigInt");
     }
-    // acc = acc * radix + v, both as magnitudes.
-    TsBigInt *mul = make(acc->nlimbs + 1);
+    // acc = acc * radix + v, in place.
     uint64_t carry = (uint64_t)v;
     for (int32_t k = 0; k < acc->nlimbs; k++) {
       uint64_t x = (uint64_t)acc->limbs[k] * (uint64_t)radix + carry;
-      mul->limbs[k] = (uint32_t)x;
+      acc->limbs[k] = (uint32_t)x;
       carry = x >> 32;
     }
-    mul->limbs[acc->nlimbs] = (uint32_t)carry;
-    trim(mul);
-    ts_bigint_drop(acc);
-    acc = mul;
+    if (carry) acc->limbs[acc->nlimbs++] = (uint32_t)carry;
   }
+  trim(acc);
   return from_mag(acc, sign);
 }
 
@@ -357,18 +421,14 @@ TsBigInt *ts_bigint_neg(TsBigInt *a) { return from_mag(copy_of(a), -a->sign); }
 TsBigInt *ts_bigint_div(TsBigInt *a, TsBigInt *b) {
   if (b->sign == 0) tsi_throw_named("RangeError", "Division by zero");
   TsBigInt *q;
-  TsBigInt *r;
-  mag_divmod(a->limbs, a->nlimbs, b->limbs, b->nlimbs, &q, &r);
-  ts_bigint_drop(r);
+  mag_divmod(a->limbs, a->nlimbs, b->limbs, b->nlimbs, &q, NULL);
   return from_mag(q, a->sign * b->sign);
 }
 
 TsBigInt *ts_bigint_rem(TsBigInt *a, TsBigInt *b) {
   if (b->sign == 0) tsi_throw_named("RangeError", "Division by zero");
-  TsBigInt *q;
   TsBigInt *r;
-  mag_divmod(a->limbs, a->nlimbs, b->limbs, b->nlimbs, &q, &r);
-  ts_bigint_drop(q);
+  mag_divmod(a->limbs, a->nlimbs, b->limbs, b->nlimbs, NULL, &r);
   // The remainder takes the sign of the dividend, which is what `%` does for
   // numbers here too and is not what a modulus would do.
   return from_mag(r, a->sign);
@@ -681,4 +741,20 @@ TsString *ts_bigint_inspect(TsBigInt *b) {
   out[n + 1] = 0;
   ts_str_drop(digits);
   return tsi_str_known(out, n + 1, n + 1);
+}
+
+// A literal, parsed once and kept.
+//
+// The digits are a constant the emitter cannot fold, having no
+// arbitrary-precision arithmetic of its own, and the slot is what makes
+// "parsed once" true rather than "parsed once per evaluation": a literal in a
+// loop was a parse, an allocation and a free on every iteration. The value is
+// persistent, so the counting around it is a pair of no-ops as well.
+TsBigInt *ts_bigint_literal(TsBigInt **slot, TsString *digits) {
+  TsBigInt *v = *slot;
+  if (v) return v;
+  v = ts_bigint_parse(digits);
+  v->rc = TS_RC_PERSISTENT;
+  *slot = v;
+  return v;
 }

@@ -554,6 +554,15 @@ pub enum Const {
     /// walker. The emitter resolves it, because for a class or an object the
     /// release is a function it emits itself.
     ElemOps(Ty),
+    /// Where a `bigint` literal's value is kept, by the index of the string
+    /// its digits interned to.
+    ///
+    /// A literal is a constant the emitter cannot fold, having no
+    /// arbitrary-precision arithmetic of its own, so it is parsed once at run
+    /// time and kept. The slot is what makes "once" true: without it a literal
+    /// in a loop was parsed on every iteration, which is an allocation and a
+    /// free per digit.
+    BigIntSlot(u32),
     /// The size of a coroutine frame. Not a number when the spawner is built:
     /// the frame grows a slot per local that turns out to live across an
     /// `await`, and that is only known once `coro.rs` has split the body.
@@ -950,6 +959,7 @@ impl std::fmt::Display for Const {
             Const::FnRef(n) => write!(f, "fn {n}"),
             Const::Global(n) => write!(f, "@{n}"),
             Const::ElemOps(t) => write!(f, "@eops({t})"),
+            Const::BigIntSlot(i) => write!(f, "@bigint#{i}"),
             Const::FrameSize(i) => write!(f, "sizeof(frame {i})"),
         }
     }

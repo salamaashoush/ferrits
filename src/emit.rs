@@ -99,6 +99,9 @@ pub struct Emitter<'a> {
     pending_globals: Vec<String>,
     /// Alias sets, one per distinct kind of location.
     tbaa: HashMap<String, u32>,
+    /// Which `bigint` literals already have a slot, so one is declared once
+    /// however many times the literal is written.
+    bigint_slots: std::collections::BTreeSet<u32>,
     /// Which of the runtime's element-operation tables this module named.
     rt_eops_used: std::collections::BTreeSet<String>,
     /// Stack slots for objects the escape analysis kept out of the heap. They
@@ -172,6 +175,7 @@ impl<'a> Emitter<'a> {
             unknown_tags_written: false,
             pending_globals: Vec::new(),
             tbaa: HashMap::default(),
+            bigint_slots: std::collections::BTreeSet::new(),
             rt_eops_used: std::collections::BTreeSet::new(),
             frame_allocas: Vec::new(),
             eops: std::collections::BTreeMap::new(),
@@ -2362,6 +2366,13 @@ impl<'a> Emitter<'a> {
                 format!("@{n}")
             }
             Const::ElemOps(t) => self.elem_ops_symbol(t),
+            Const::BigIntSlot(i) => {
+                let sym = format!("@ts.bigint.{i}");
+                if self.bigint_slots.insert(*i) {
+                    self.pending_globals.push(format!("{sym} = internal global ptr null\n"));
+                }
+                sym
+            }
             Const::FrameSize(i) => {
                 (self.frames.get(*i as usize).map_or(1, |f| f.len().max(1)) * 8).to_string()
             }
@@ -3090,7 +3101,8 @@ fn const_ll(c: &Const) -> String {
         | Const::Undef
         | Const::FnRef(_)
         | Const::Global(_)
-        | Const::ElemOps(_) => "ptr".into(),
+        | Const::ElemOps(_)
+        | Const::BigIntSlot(_) => "ptr".into(),
     }
 }
 

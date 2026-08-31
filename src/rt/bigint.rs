@@ -8,6 +8,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The digits as the source wrote them, which is a `SyntaxError` when they
     // are not digits of the radix they claim.
     rt("ts_bigint_parse", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_bigint_literal", "ptr", &["ptr", "ptr"], Flag::NONE),
     rt("ts_bigint_from_i64", "ptr", &["i64"], Flag::NOUNWIND),
     rt("ts_bigint_from_u64", "ptr", &["i64"], Flag::NOUNWIND),
     // `BigInt(x)` refuses a number that is not an integer.
