@@ -177,11 +177,18 @@ own boundary; mapping an `i64` to a double would lose every value above 2^53
 without saying so. A memory export answers a `WebAssembly.Memory`, and a global
 export the value it held when the module finished instantiating.
 
-The whole of wasm 2.0 is built, and tail calls and extended constant
-expressions on top of it. The vector proposal is LLVM's own vectors: one
-bitcast and one instruction per opcode, so a target with the instruction gets
-the instruction. What is not built is refused by name and by byte offset, which
-is the same contract the TypeScript side holds to.
+The whole of wasm 2.0 is built, and tail calls, extended constant expressions,
+multiple memories, a 64-bit address space and exception handling on top of it.
+The vector proposal is LLVM's own vectors: one bitcast and one instruction per
+opcode, so a target with the instruction gets the instruction. A `try_table` is
+a landing pad and a switch on the tag, through the same unwinder a TypeScript
+`throw` uses, and what its clause list does not name is raised again rather
+than swallowed, which is what keeps a trap uncatchable.
+
+What is not built is refused by name and by byte offset, which is the same
+contract the TypeScript side holds to, and `tsllvm wasm <file>` prints a module
+so that the offset has an instruction next to it. `NEXT-WASM.md` is the list of
+what is refused and what was already decided about each.
 
 `node:wasi` is complete for `wasi_snapshot_preview1`. The preopens table is the
 sandbox: a module reaches nothing it cannot name from a descriptor it was

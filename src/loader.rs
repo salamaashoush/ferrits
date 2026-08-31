@@ -223,11 +223,16 @@ impl<'a> Loader<'a> {
         match crate::wasm::parse(&bytes) {
             Ok(module) => {
                 self.by_wasm.insert(path, id);
+                // Tags are numbered across the whole program: the unwinder
+                // carries one number and two modules may each declare a tag
+                // zero.
+                let tag_base = self.wasm.iter().map(|w| w.module.tags.len() as u32).sum();
                 self.wasm.push(crate::wasm::Instance {
                     id,
                     module,
                     path: display,
                     from: (from, span.start, span.end),
+                    tag_base,
                 });
                 Some(id)
             }

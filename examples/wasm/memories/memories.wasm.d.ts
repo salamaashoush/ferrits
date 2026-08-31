@@ -1,0 +1,14 @@
+export function read0(a: number): number;
+export function read1(a: bigint): number;
+export function write0(a: number, v: number): void;
+export function write1(a: bigint, v: number): void;
+export function peek0(a: number): number;
+export function peek1(a: bigint): number;
+export function pages0(): number;
+export function pages1(): bigint;
+export function grow0(n: number): number;
+export function grow1(n: bigint): bigint;
+export function copyInto(d: bigint, s: number, n: number): void;
+export function fillWide(d: bigint, v: number, n: bigint): void;
+export const small: { buffer: ArrayBuffer };
+export const wide: { buffer: ArrayBuffer };

@@ -96,6 +96,23 @@ fn main() {
             Cmd::Emit
         }
         Some("abi-check") => return abi_check(),
+        // Prints a `.wasm` module as text and stops. A fixture checked in as
+        // bytes is otherwise unreadable, and a refusal names a byte offset,
+        // which is only useful next to the instruction at it.
+        Some("wasm") => {
+            let Some(path) = args.get(1) else { fail("`tsllvm wasm` needs a file") };
+            let bytes = match std::fs::read(path) {
+                Ok(b) => b,
+                Err(e) => fail(&format!("{path}: {e}")),
+            };
+            match wasm::parse(&bytes) {
+                Ok(m) => {
+                    print!("{}", wasm::text(&m));
+                    return;
+                }
+                Err(r) => fail(&format!("{path}: {r}")),
+            }
+        }
         // Prints the matcher for one pattern and stops. The generator is below
         // the mid-level representation and answers in LLVM IR, so this is how
         // it is exercised without a program around it.
@@ -854,6 +871,7 @@ USAGE
     tsllvm build <file.ts> [-o <exe>]   compile to an executable
     tsllvm run   <file.ts> [args...]    compile and run, forwarding args
     tsllvm check <file.ts>              type check only, emit nothing
+    tsllvm wasm  <file.wasm>            print a module as text and stop
     tsllvm emit  <file.ts>              print LLVM IR to stdout
     tsllvm abi-check                    check the runtime's C surface against
                                         the table the emitter declares from

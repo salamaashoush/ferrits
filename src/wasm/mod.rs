@@ -25,9 +25,11 @@
 mod emit;
 mod parse;
 mod simd;
+mod text;
 mod wasi;
 
 pub use emit::{module_ir, preamble, Emitted, Instance, Surface};
+pub use text::text;
 pub use parse::parse;
 
 use std::fmt;
@@ -46,6 +48,9 @@ pub enum ValTy {
     /// whole proposal is one bitcast and one instruction per operation rather
     /// than a library.
     V128,
+    /// A live exception, as the value `catch_ref` binds and `throw_ref`
+    /// raises again. Held as a pointer to the object the throw allocated.
+    ExnRef,
     /// A function reference, which exists here only so a table can hold one
     /// and `call_indirect` can go through it. It is never a value a wasm
     /// function passes or returns in what this compiles, and it has no
@@ -70,6 +75,7 @@ impl ValTy {
             // stack has to track.
             ValTy::V128 => "<16 x i8>",
             ValTy::FuncRef | ValTy::ExternRef => "i32",
+            ValTy::ExnRef => "ptr",
         }
     }
 
@@ -83,6 +89,7 @@ impl ValTy {
             ValTy::V128 => "v128",
             ValTy::FuncRef => "funcref",
             ValTy::ExternRef => "externref",
+            ValTy::ExnRef => "exnref",
         }
     }
 
@@ -92,7 +99,7 @@ impl ValTy {
 
     /// Whether a value of this type can cross into TypeScript at all.
     pub fn crosses(self) -> bool {
-        !self.is_ref() && self != ValTy::V128
+        !self.is_ref() && self != ValTy::V128 && self != ValTy::ExnRef
     }
 }
 
@@ -103,10 +110,24 @@ pub struct FuncTy {
 }
 
 /// A memory's or a table's size, in pages or entries.
-#[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// `index64` is the memory64 proposal: the addresses into it are `i64` rather
+/// than `i32`, which changes the type of every operand a memory instruction
+/// takes and makes the bounds check able to wrap where the 32-bit one cannot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    pub min: u32,
-    pub max: Option<u32>,
+    pub min: u64,
+    pub max: Option<u64>,
+    pub index64: bool,
+    pub shared: bool,
+}
+
+impl Limits {
+    /// The type an index into this is, which every address operand a memory
+    /// instruction takes has to be.
+    pub fn index_ty(self) -> ValTy {
+        if self.index64 { ValTy::I64 } else { ValTy::I32 }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -210,10 +231,15 @@ pub enum BlockTy {
 }
 
 /// The static part of a load or a store.
+///
+/// `memory` is the multi-memory proposal, which the format hides in bit six of
+/// the alignment: set, and the memory index follows. A module with one memory
+/// writes zero there and this reads the same as it always did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemArg {
     pub align: u32,
     pub offset: u64,
+    pub memory: u32,
 }
 
 /// One instruction, decoded.
@@ -244,6 +270,11 @@ pub enum Instr {
     /// loop written as recursion runs in constant stack.
     ReturnCall(u32),
     ReturnCallIndirect { ty: u32, table: u32 },
+    /// The exception-handling proposal. `TryTable` names its catch clauses by
+    /// their index in `Module::catches`, so an `Instr` stays one small value.
+    Throw(u32),
+    ThrowRef,
+    TryTable(BlockTy, u32),
 
     Drop,
     Select,
@@ -259,11 +290,11 @@ pub enum Instr {
 
     Load(LoadKind, MemArg),
     Store(StoreKind, MemArg),
-    MemorySize,
-    MemoryGrow,
-    MemoryCopy,
-    MemoryFill,
-    MemoryInit(u32),
+    MemorySize(u32),
+    MemoryGrow(u32),
+    MemoryCopy { dst: u32, src: u32 },
+    MemoryFill(u32),
+    MemoryInit { seg: u32, memory: u32 },
     DataDrop(u32),
 
     I32Const(i32),
@@ -618,6 +649,28 @@ pub enum StoreKind {
 
 /// A `br_table`'s targets, kept out of the instruction stream so an `Instr`
 /// stays one word.
+/// One clause of a `try_table`: which exceptions it takes and where it sends
+/// them. `with_ref` is the `_ref` half of each pair, which hands the handler
+/// the exception itself as well as its payload so it can raise it again.
+#[derive(Clone, Copy, Debug)]
+pub enum Catch {
+    Tag { tag: u32, label: u32, with_ref: bool },
+    All { label: u32, with_ref: bool },
+}
+
+impl Catch {
+    pub fn label(self) -> u32 {
+        match self {
+            Catch::Tag { label, .. } | Catch::All { label, .. } => label,
+        }
+    }
+    pub fn with_ref(self) -> bool {
+        match self {
+            Catch::Tag { with_ref, .. } | Catch::All { with_ref, .. } => with_ref,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BrTable {
     pub targets: Vec<u32>,
@@ -650,6 +703,10 @@ pub struct Module {
     /// instruction stream so an `Instr` stays one small value.
     pub v128s: Vec<[u8; 16]>,
     pub shuffles: Vec<[u8; 16]>,
+    /// The exception tags, each a type index naming what one carries.
+    pub tags: Vec<u32>,
+    /// One entry per `try_table`, in the order they were decoded.
+    pub catches: Vec<Vec<Catch>>,
     /// How many functions, tables, memories and globals arrived by import.
     /// Every index space puts the imported ones first, so these are the biases
     /// between an index and this module's own list.
@@ -708,15 +765,28 @@ impl Module {
         self.tables.get((index - self.imported_tables) as usize).copied()
     }
 
-    /// The limits of the one memory a module may have.
+    /// The limits of a memory by its index in the whole space, imports first.
+    pub fn memory_at(&self, index: u32) -> Option<Limits> {
+        if index < self.imported_memories {
+            return self
+                .imports
+                .iter()
+                .filter_map(|i| match i.ty {
+                    ExternTy::Memory(l) => Some(l),
+                    _ => None,
+                })
+                .nth(index as usize);
+        }
+        self.memories.get((index - self.imported_memories) as usize).copied()
+    }
+
+    /// The first memory, which is the only one most modules have.
     pub fn memory(&self) -> Option<Limits> {
-        self.imports
-            .iter()
-            .find_map(|i| match i.ty {
-                ExternTy::Memory(l) => Some(l),
-                _ => None,
-            })
-            .or_else(|| self.memories.first().copied())
+        self.memory_at(0)
+    }
+
+    pub fn total_memories(&self) -> u32 {
+        self.imported_memories + self.memories.len() as u32
     }
 }
 
@@ -762,7 +832,7 @@ pub fn ts_ty(v: ValTy) -> Option<(Ty, Repr)> {
         // Neither has a JavaScript value: a `v128` is not a number and a
         // reference is an index into a table this program owns. Both are
         // refused by name where an export would have to answer one.
-        ValTy::V128 | ValTy::FuncRef | ValTy::ExternRef => None,
+        ValTy::V128 | ValTy::FuncRef | ValTy::ExternRef | ValTy::ExnRef => None,
     }
 }
 

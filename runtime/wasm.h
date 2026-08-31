@@ -32,4 +32,45 @@ int64_t ts_wasm_mem_grow(TsWasmMemory *m, int64_t delta);
 
 [[noreturn]] void ts_wasm_trap(const char *message);
 
+// A wasm exception: the tag it was thrown with and the values it carries.
+//
+// The tag is global across the program rather than a module's own index, so
+// two modules that each declare a tag zero are two tags. `emit.rs` hands them
+// out, which is the only place that sees every module at once.
+//
+// It travels through the unwinder a TypeScript `throw` uses, so a `try` around
+// a wasm call takes one and a wasm `try_table` can let a TypeScript exception
+// pass through. What tells them apart is the kind word, which is why the
+// handler asks rather than assumes.
+typedef struct TsWasmExn {
+  int32_t rc;
+  int32_t kind;
+  int32_t tag;
+  int32_t n;
+  int64_t *vals;
+} TsWasmExn;
+
+TsWasmExn *ts_wasm_exn_new(int32_t tag, int32_t n);
+void ts_wasm_exn_dup(TsWasmExn *e);
+void ts_wasm_exn_drop(TsWasmExn *e);
+// Where the payload lives, for the throw site to fill and a handler to read.
+int64_t *ts_wasm_exn_vals(TsWasmExn *e);
+// The tag of the value being handled, or -1 where it is not a wasm exception
+// at all: a trap, or something TypeScript threw. `catch_all` takes neither,
+// which is what the proposal says.
+int32_t ts_wasm_exn_tag(void *v);
+[[noreturn]] void ts_wasm_throw(TsWasmExn *e);
+TsWasmExn *ts_wasm_exn_take(void);
+[[noreturn]] void ts_wasm_resume(void);
+
+// A wasm exception nothing in the module caught, at the boundary where it
+// would otherwise cross into TypeScript as itself.
+//
+// Node hands out a `WebAssembly.Exception`, whose `name` and `message` are
+// both `undefined` and whose payload is read with `getArg`. There is one error
+// class here, so what crosses is an `Error` named for it. Letting the object
+// through as it is would be worse than either: a `catch (e)` reads `e.name`
+// at an `Error`'s offset, and a `TsWasmExn` has something else there.
+[[noreturn]] void ts_wasm_exn_escape(void);
+
 #endif

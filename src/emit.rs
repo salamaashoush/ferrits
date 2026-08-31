@@ -227,6 +227,12 @@ impl<'a> Emitter<'a> {
         if w.unwinds {
             self.unwind_attr_used = true;
         }
+        // A `try_table` is a landing pad, and a pad needs the routine that
+        // selects one. It is the same personality every TypeScript body uses,
+        // so a program with both declares it once.
+        if w.personality {
+            self.personality_used = true;
+        }
     }
 
     fn t(&mut self) -> String {

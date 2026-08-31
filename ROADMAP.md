@@ -264,6 +264,23 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       rather than followed. Against node the boundary is eleven times faster
       and a cold run twice, and a hot loop is a tie, which is the honest
       answer: an optimiser and a warm JIT reach the same code
+- [x] AS. The rest of the WebAssembly standard, and a decoder that says what it
+      read. Exception handling as `try_table`, `throw` and `throw_ref`: a wasm
+      exception goes through the unwinder a TypeScript `throw` already uses, so
+      a pad is a switch on the tag and what the clause list does not name is
+      raised again rather than swallowed, which is what keeps a trap
+      uncatchable. `resume` out of a `catch` clause was the trap: the
+      personality counts one as a handler in the search phase, and a
+      `catch_all` that had decided not to take a trap took it anyway. An
+      `exnref` has no destructor, so the frame that caught one owns it. Multiple
+      memories and a 64-bit address space, which are two shapes of the same
+      refactor: every memory instruction names its memory and every address is
+      the width that memory declared. Every instruction now checks the types it
+      pops, which turned a module an engine refuses from something this
+      miscompiled into an error naming the byte, and found a wrong row in this
+      compiler's own conversion table on the way. `tsllvm wasm <file>` prints a
+      module, because a fixture checked in as bytes is otherwise a wall of them
+      and a refusal names an offset
 
 ## Not implemented
 

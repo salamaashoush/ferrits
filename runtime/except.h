@@ -36,4 +36,11 @@ void tsi_print_error(const char *what, void *exc);
 // taking one either.
 void *tsi_error_new(const char *message);
 
+// The value being handled, and letting go of it. `wasm.c` uses both: a
+// `try_table` asks what it caught before deciding whether the clause list
+// takes it, and a handler that takes it without binding a reference gives it
+// back here.
+void *ts_current_exc(void);
+void ts_discard_exc(void);
+
 #endif

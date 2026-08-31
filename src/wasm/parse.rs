@@ -138,25 +138,28 @@ impl<'a> Reader<'a> {
             0x7c => Ok(ValTy::F64),
             0x70 => Ok(ValTy::FuncRef),
             0x6f => Ok(ValTy::ExternRef),
+            0x69 => Ok(ValTy::ExnRef),
             0x7b => Ok(ValTy::V128),
             other => Err(Refusal::at(at, format!("a value type this compiler does not know: 0x{other:02x}"))),
         }
     }
 
+    /// The three bits a size limit carries: whether a maximum follows, whether
+    /// the memory is shared, and whether its addresses are 64 bits.
     fn limits(&mut self) -> WResult<Limits> {
         let at = self.p;
         let flag = self.byte("a size limit")?;
-        match flag {
-            0x00 => Ok(Limits { min: self.u32("a minimum size")?, max: None }),
-            0x01 => {
-                let min = self.u32("a minimum size")?;
-                let max = self.u32("a maximum size")?;
-                Ok(Limits { min, max: Some(max) })
-            }
-            0x02 | 0x03 => Err(Refusal::at(at, "a shared memory: this compiler does not build threads")),
-            0x04 | 0x05 => Err(Refusal::at(at, "a 64-bit memory: this compiler builds the 32-bit address space only")),
-            other => Err(Refusal::at(at, format!("a size limit with an unknown flag: 0x{other:02x}"))),
+        if flag & !0x07 != 0 {
+            return Err(Refusal::at(at, format!("a size limit with an unknown flag: 0x{flag:02x}")));
         }
+        let shared = flag & 0x02 != 0;
+        let index64 = flag & 0x04 != 0;
+        if shared {
+            return Err(Refusal::at(at, "a shared memory: this compiler does not build the threads proposal"));
+        }
+        let min = self.u64_leb("a minimum size")?;
+        let max = if flag & 0x01 != 0 { Some(self.u64_leb("a maximum size")?) } else { None };
+        Ok(Limits { min, max, index64, shared })
     }
 }
 
@@ -181,13 +184,21 @@ pub fn parse(bytes: &[u8]) -> WResult<Module> {
         let body_at = r.p;
         let body = r.bytes(len, "a section body")?;
         // Order is fixed by the specification, and a decoder that accepts any
-        // order reads a module that no engine does. Custom sections are the
-        // exception: one may appear anywhere.
+        // order reads a module that no engine does. It is not the numeric
+        // order of the ids: the tag section is 13 and sits between the memory
+        // section and the global one, and the data count is 12 and comes
+        // before the code. Comparing the ids directly refused every module
+        // that had either.
+        //
+        // Custom sections are the exception; one may appear anywhere.
         if id != 0 {
-            if i32::from(id) <= last {
+            let Some(rank) = section_rank(id) else {
+                return Err(Refusal::at(at, format!("a section this compiler does not know: id {id}")));
+            };
+            if rank <= last {
                 return Err(Refusal::at(at, format!("section {id} is out of order")));
             }
-            last = i32::from(id);
+            last = rank;
         }
         let mut s = Reader::new(body);
         // Every offset a refusal inside a section reports has to be a file
@@ -213,6 +224,8 @@ pub fn parse(bytes: &[u8]) -> WResult<Module> {
             12 => {
                 s.u32("the data count").map_err(rebase)?;
             }
+            13 => tags(&mut s, &mut m).map_err(rebase)?,
+            // `section_rank` above has already refused anything else.
             other => {
                 return Err(Refusal::at(at, format!("a section this compiler does not know: id {other}")))
             }
@@ -228,6 +241,27 @@ pub fn parse(bytes: &[u8]) -> WResult<Module> {
         ));
     }
     Ok(m)
+}
+
+/// Where a section sits in the order the specification fixes, which is not the
+/// order of the ids: the two sections added after the first release were
+/// numbered next and slotted in where they belong.
+fn section_rank(id: u8) -> Option<i32> {
+    const ORDER: [u8; 13] = [1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 12, 10, 11];
+    ORDER.iter().position(|x| *x == id).map(|i| i as i32)
+}
+
+fn tags(r: &mut Reader<'_>, m: &mut Module) -> WResult<()> {
+    let n = r.u32("the tag count")?;
+    for _ in 0..n {
+        let at = r.p;
+        let attr = r.byte("a tag attribute")?;
+        if attr != 0x00 {
+            return Err(Refusal::at(at, format!("a tag attribute this compiler does not know: 0x{attr:02x}")));
+        }
+        m.tags.push(r.u32("a type index")?);
+    }
+    Ok(())
 }
 
 fn types(r: &mut Reader<'_>, m: &mut Module) -> WResult<()> {
@@ -514,7 +548,7 @@ fn body_instrs(r: &mut Reader<'_>, m: &mut Module) -> WResult<Vec<Instr>> {
         }
         let i = instr(r, m)?;
         match i {
-            Instr::Block(_) | Instr::Loop(_) | Instr::If(_) => depth += 1,
+            Instr::Block(_) | Instr::Loop(_) | Instr::If(_) | Instr::TryTable(..) => depth += 1,
             Instr::End => {
                 if depth == 0 {
                     out.push(i);
@@ -537,7 +571,7 @@ fn block_ty(r: &mut Reader<'_>) -> WResult<BlockTy> {
             r.p += 1;
             Ok(BlockTy::Empty)
         }
-        Some(0x7f | 0x7e | 0x7d | 0x7c | 0x70 | 0x6f | 0x7b) => {
+        Some(0x7f | 0x7e | 0x7d | 0x7c | 0x70 | 0x6f | 0x7b | 0x69) => {
             Ok(BlockTy::Value(r.val_ty()?))
         }
         _ => {
@@ -551,15 +585,13 @@ fn block_ty(r: &mut Reader<'_>) -> WResult<BlockTy> {
 }
 
 fn mem_arg(r: &mut Reader<'_>) -> WResult<MemArg> {
-    let at = r.p;
     let align = r.u32("an alignment")?;
-    // Bit 6 is the multi-memory proposal's "the memory index follows". Nothing
-    // here has a second memory, so it is refused by name rather than skipped.
-    if align & 0x40 != 0 {
-        return Err(Refusal::at(at, "a memory operand naming a second memory: this compiler builds one memory"));
-    }
+    // Bit six is the multi-memory proposal's "the memory index follows". A
+    // module with one memory writes zero there, so this reads the same as it
+    // always did.
+    let memory = if align & 0x40 != 0 { r.u32("a memory index")? } else { 0 };
     let offset = r.u64_leb("a static offset")?;
-    Ok(MemArg { align, offset })
+    Ok(MemArg { align: align & !0x40, offset, memory })
 }
 
 #[expect(clippy::too_many_lines, reason = "one arm per opcode is the table")]
@@ -636,20 +668,8 @@ fn instr(r: &mut Reader<'_>, m: &mut Module) -> WResult<Instr> {
         0x3c => Instr::Store(StoreKind::Narrow { bits: 8, from: W64 }, mem_arg(r)?),
         0x3d => Instr::Store(StoreKind::Narrow { bits: 16, from: W64 }, mem_arg(r)?),
         0x3e => Instr::Store(StoreKind::Narrow { bits: 32, from: W64 }, mem_arg(r)?),
-        0x3f => {
-            let x = r.byte("a memory index")?;
-            if x != 0 {
-                return Err(Refusal::at(at, "`memory.size` on a second memory"));
-            }
-            Instr::MemorySize
-        }
-        0x40 => {
-            let x = r.byte("a memory index")?;
-            if x != 0 {
-                return Err(Refusal::at(at, "`memory.grow` on a second memory"));
-            }
-            Instr::MemoryGrow
-        }
+        0x3f => Instr::MemorySize(r.u32("a memory index")?),
+        0x40 => Instr::MemoryGrow(r.u32("a memory index")?),
         0x41 => Instr::I32Const(r.i32_leb("an i32 literal")?),
         0x42 => Instr::I64Const(r.i64_leb(64, "an i64 literal")?),
         0x43 => Instr::F32Const(r.f32_bits()?),
@@ -805,28 +825,16 @@ fn instr(r: &mut Reader<'_>, m: &mut Module) -> WResult<Instr> {
                 7 => Instr::Cvt(TruncSatF { from: W64, to: W64, signed: false }),
                 8 => {
                     let seg = r.u32("a data segment index")?;
-                    let mem = r.byte("a memory index")?;
-                    if mem != 0 {
-                        return Err(Refusal::at(at, "`memory.init` on a second memory"));
-                    }
-                    Instr::MemoryInit(seg)
+                    let memory = r.u32("a memory index")?;
+                    Instr::MemoryInit { seg, memory }
                 }
                 9 => Instr::DataDrop(r.u32("a data segment index")?),
                 10 => {
-                    let dst = r.byte("a memory index")?;
-                    let src = r.byte("a memory index")?;
-                    if dst != 0 || src != 0 {
-                        return Err(Refusal::at(at, "`memory.copy` between two memories"));
-                    }
-                    Instr::MemoryCopy
+                    let dst = r.u32("a memory index")?;
+                    let src = r.u32("a memory index")?;
+                    Instr::MemoryCopy { dst, src }
                 }
-                11 => {
-                    let mem = r.byte("a memory index")?;
-                    if mem != 0 {
-                        return Err(Refusal::at(at, "`memory.fill` on a second memory"));
-                    }
-                    Instr::MemoryFill
-                }
+                11 => Instr::MemoryFill(r.u32("a memory index")?),
                 12 => {
                     let elem = r.u32("an element segment index")?;
                     let table = r.u32("a table index")?;
@@ -852,8 +860,34 @@ fn instr(r: &mut Reader<'_>, m: &mut Module) -> WResult<Instr> {
         }
         0xfe => return Err(Refusal::at(at, "an atomic instruction: this compiler does not build the threads proposal")),
         0xfb => return Err(Refusal::at(at, "a garbage-collection instruction: this compiler does not build the GC proposal")),
-        0x06..=0x0a | 0x18 | 0x19 => {
-            return Err(Refusal::at(at, format!("an exception-handling instruction: this compiler does not build that proposal (opcode 0x{op:02x})")))
+        0x08 => Instr::Throw(r.u32("a tag index")?),
+        0x0a => Instr::ThrowRef,
+        0x1f => {
+            let bt = block_ty(r)?;
+            let n = r.u32("a catch clause count")?;
+            let mut clauses = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                let k = r.p;
+                let kind = r.byte("a catch clause")?;
+                let clause = match kind {
+                    0x00 => Catch::Tag { tag: r.u32("a tag index")?, label: r.u32("a branch depth")?, with_ref: false },
+                    0x01 => Catch::Tag { tag: r.u32("a tag index")?, label: r.u32("a branch depth")?, with_ref: true },
+                    0x02 => Catch::All { label: r.u32("a branch depth")?, with_ref: false },
+                    0x03 => Catch::All { label: r.u32("a branch depth")?, with_ref: true },
+                    other => {
+                        return Err(Refusal::at(k, format!("a catch clause this compiler does not know: 0x{other:02x}")))
+                    }
+                };
+                clauses.push(clause);
+            }
+            m.catches.push(clauses);
+            Instr::TryTable(bt, m.catches.len() as u32 - 1)
+        }
+        // The shape the proposal shipped with and then replaced. `try_table`
+        // above is what a toolchain emits today; the older `try`/`catch` pair
+        // needs a second unwinder shape for nothing, so it is refused by name.
+        0x06 | 0x07 | 0x09 | 0x18 | 0x19 => {
+            return Err(Refusal::at(at, format!("the legacy exception-handling instructions, which `try_table` replaced (opcode 0x{op:02x}); build with the current proposal")))
         }
         0x12 => Instr::ReturnCall(r.u32("a function index")?),
         0x13 => {

@@ -23,6 +23,19 @@ pub(super) static MEMBERS: &[Rt] = &[
     // abort.
     rt("ts_wasm_trap", "void", &["ptr"], f(Flag::NORETURN, Flag::COLD)),
 
+    // A wasm exception, which travels through the unwinder a TypeScript
+    // `throw` uses. `ts_wasm_exn_tag` is what tells one from a trap, because
+    // `try_table` catches the first and not the second.
+    rt("ts_wasm_exn_new", "ptr", &["i32", "i32"], Flag::NOUNWIND),
+    rt("ts_wasm_exn_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_wasm_exn_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_wasm_exn_vals", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_wasm_exn_tag", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_wasm_throw", "void", &["ptr"], f(Flag::NORETURN, Flag::COLD)),
+    rt("ts_wasm_exn_take", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_wasm_resume", "void", &[], f(Flag::NORETURN, Flag::COLD)),
+    rt("ts_wasm_exn_escape", "void", &[], f(Flag::NORETURN, Flag::COLD)),
+
     // `new WASI({...})`, and the state it settles. The object carries nothing
     // at run time: what it decided is this process's, because the descriptors
     // it opened are.

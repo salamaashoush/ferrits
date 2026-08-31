@@ -2,7 +2,9 @@
 #include "wasm.h"
 
 #include "except.h"
+#include "collections.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #define TS_WASM_PAGE 65536
@@ -57,6 +59,91 @@ int64_t ts_wasm_mem_grow(TsWasmMemory *m, int64_t delta) {
   ts_buffer_drop(m->buf);
   m->buf = next;
   return have;
+}
+
+TsWasmExn *ts_wasm_exn_new(int32_t tag, int32_t n) {
+  TsWasmExn *e = tsi_xalloc_uninit_k(sizeof(TsWasmExn), TS_K_OBJECT);
+  e->rc = 1;
+  e->kind = TS_OBJ_WASM_EXN;
+  e->tag = tag;
+  e->n = n;
+  e->vals = n > 0 ? tsi_xalloc_k((size_t)n * sizeof(int64_t), TS_K_MISC) : NULL;
+  return e;
+}
+
+void ts_wasm_exn_dup(TsWasmExn *e) {
+  if (!e || e->rc == TS_RC_PERSISTENT) return;
+  e->rc++;
+}
+
+void ts_wasm_exn_drop(TsWasmExn *e) {
+  if (!e || e->rc == TS_RC_PERSISTENT) return;
+  if (--e->rc > 0) return;
+  if (e->vals) {
+    tsi_stat_release((size_t)e->n * sizeof(int64_t));
+    free(e->vals);
+  }
+  tsi_stat_release(sizeof(TsWasmExn));
+#ifdef TS_RC_CHECK
+  memset(e, TS_POISON, sizeof(TsWasmExn));
+#endif
+  free(e);
+}
+
+int64_t *ts_wasm_exn_vals(TsWasmExn *e) { return e->vals; }
+
+TS_ELEM_OPS(ts_elem_wasm_exn, TsWasmExn, ts_wasm_exn_dup, ts_wasm_exn_drop);
+
+// What the unwinder is carrying, as a tag, or -1 where it is not a wasm
+// exception. A trap is an `Error` and a TypeScript `throw` is whatever the
+// program threw; `try_table` catches neither, which is what the proposal says.
+//
+// The test is the counting pair the throw site handed over and not a field of
+// the object. A value the compiler laid out keeps its count in the eight bytes
+// *before* the pointer, so reading a kind word at offset four reads the
+// Error's own first field: that answered whatever happened to be there, and a
+// `catch_all` caught traps.
+int32_t ts_wasm_exn_tag(void *v) {
+  if (!v || tsi_exc_ops != &ts_elem_wasm_exn) return -1;
+  return ((const TsWasmExn *)v)->tag;
+}
+
+[[noreturn]] void ts_wasm_throw(TsWasmExn *e) { ts_throw(e, &ts_elem_wasm_exn); }
+
+// What `catch_ref` binds, with the runtime's own claim on it given up.
+//
+// This is what gives an `exnref` an owner. wasm has no way to release one, so
+// the frame that catches by reference holds it in a slot of its own and drops
+// it on the way out unless a `throw_ref` took it back. Leaving the runtime's
+// slot pointing at it instead would mean the next throw freeing a value the
+// handler is still reading.
+// What a `try_table` does with an exception its clause list does not name.
+//
+// `resume` would be the LLVM instruction for it, and the personality routine
+// this runtime uses treats a `catch` clause as a handler in the search phase,
+// so resuming out of one leaves the two phases disagreeing about where the
+// handler is. Raising it again is the shape the rest of this runtime already
+// has for `catch (e) { throw e }`, and it is one allocation on a path a
+// program takes when something has already gone wrong.
+[[noreturn]] void ts_wasm_resume(void) {
+  void *e = tsi_exc;
+  const TsElemOps *ops = tsi_exc_ops;
+  ts_throw(e, ops);
+}
+
+TsWasmExn *ts_wasm_exn_take(void) {
+  void *e = tsi_exc;
+  tsi_exc = NULL;
+  tsi_exc_ops = NULL;
+  return e;
+}
+
+[[noreturn]] void ts_wasm_exn_escape(void) {
+  int32_t tag = ts_wasm_exn_tag(tsi_exc);
+  ts_discard_exc();
+  char msg[64];
+  snprintf(msg, sizeof msg, "uncaught exception from a wasm module, tag %d", tag);
+  tsi_throw_named("WebAssembly.Exception", msg);
 }
 
 [[noreturn]] void ts_wasm_trap(const char *message) {

@@ -57,13 +57,13 @@ impl Gen<'_> {
 
     /// Pops a vector and reads it at `s`.
     fn pop_as(&mut self, s: Shape) -> WResult<String> {
-        let v = self.pop()?;
+        let v = self.pop_t(ValTy::V128)?;
         Ok(self.as_shape(&v.v, s))
     }
 
     fn pop_two_as(&mut self, s: Shape) -> WResult<(String, String)> {
-        let b = self.pop()?;
-        let a = self.pop()?;
+        let b = self.pop_t(ValTy::V128)?;
+        let a = self.pop_t(ValTy::V128)?;
         let av = self.as_shape(&a.v, s);
         let bv = self.as_shape(&b.v, s);
         Ok((av, bv))
@@ -98,8 +98,8 @@ impl Gen<'_> {
             }
             SimdOp::Shuffle(k) => {
                 let m = self.m.shuffles[k as usize];
-                let b = self.pop()?;
-                let a = self.pop()?;
+                let b = self.pop_t(ValTy::V128)?;
+                let a = self.pop_t(ValTy::V128)?;
                 let idx: Vec<u32> = m.iter().map(|&x| u32::from(x)).collect();
                 let t = self.t();
                 self.line(format!(
@@ -120,7 +120,7 @@ impl Gen<'_> {
             SimdOp::Shift { shape, op } => self.vshift(shape, op)?,
             SimdOp::Bit(b) => self.bitwise(b)?,
             SimdOp::AnyTrue => {
-                let v = self.pop()?;
+                let v = self.pop_t(ValTy::V128)?;
                 let w = self.t();
                 self.line(format!("{w} = bitcast {V} {} to i128", v.v));
                 let c = self.t();
@@ -174,8 +174,8 @@ impl Gen<'_> {
             SimdOp::Cvt(c) => self.vconvert(c)?,
             SimdOp::Load(kind, arg) => self.vload(kind, arg)?,
             SimdOp::Store(arg) => {
-                let val = self.pop()?;
-                let addr = self.pop()?;
+                let val = self.pop_t(ValTy::V128)?;
+                let addr = self.pop_t(self.index_ty(arg.memory))?;
                 let p = self.address(&addr, arg, 16)?;
                 self.line(format!("store {V} {}, ptr {p}, align 1{}", val.v, self.tbaa_mem));
             }
@@ -188,8 +188,8 @@ impl Gen<'_> {
     /// `i8x16.swizzle`: each lane of the result is the byte of the first
     /// operand the second names, or zero where it names one past the end.
     fn swizzle(&mut self) -> WResult<()> {
-        let s = self.pop()?;
-        let a = self.pop()?;
+        let s = self.pop_t(ValTy::V128)?;
+        let a = self.pop_t(ValTy::V128)?;
         let idx = self.t();
         self.line(format!("{idx} = and {V} {}, {}", s.v, splat_const(Shape::I8x16, "15")));
         let ok = self.t();
@@ -213,7 +213,13 @@ impl Gen<'_> {
     }
 
     fn splat(&mut self, s: Shape) -> WResult<()> {
-        let x = self.pop()?;
+        let want = match s {
+            Shape::I8x16 | Shape::I16x8 | Shape::I32x4 => ValTy::I32,
+            Shape::I64x2 => ValTy::I64,
+            Shape::F32x4 => ValTy::F32,
+            Shape::F64x2 => ValTy::F64,
+        };
+        let x = self.pop_t(want)?;
         let lane = s.lane();
         let v = match s {
             Shape::I8x16 | Shape::I16x8 => {
@@ -259,7 +265,13 @@ impl Gen<'_> {
     }
 
     fn replace(&mut self, s: Shape, lane: u8) -> WResult<()> {
-        let x = self.pop()?;
+        let want = match s {
+            Shape::I8x16 | Shape::I16x8 | Shape::I32x4 => ValTy::I32,
+            Shape::I64x2 => ValTy::I64,
+            Shape::F32x4 => ValTy::F32,
+            Shape::F64x2 => ValTy::F64,
+        };
+        let x = self.pop_t(want)?;
         let a = self.pop_as(s)?;
         let v = match s {
             Shape::I8x16 | Shape::I16x8 => {
@@ -466,7 +478,7 @@ impl Gen<'_> {
     }
 
     fn vshift(&mut self, s: Shape, op: VShift) -> WResult<()> {
-        let n = self.pop()?;
+        let n = self.pop_t(ValTy::I32)?;
         let a = self.pop_as(s)?;
         let ll = s.ll();
         // The count is taken modulo the lane width, exactly as a scalar shift
@@ -506,12 +518,12 @@ impl Gen<'_> {
         let ones = splat_const(Shape::I8x16, "-1");
         let r = match b {
             VBit::Not => {
-                let a = self.pop()?;
+                let a = self.pop_t(ValTy::V128)?;
                 self.bin("xor", V, &a.v, &ones)
             }
             VBit::And | VBit::Or | VBit::Xor => {
-                let y = self.pop()?;
-                let x = self.pop()?;
+                let y = self.pop_t(ValTy::V128)?;
+                let x = self.pop_t(ValTy::V128)?;
                 let o = match b {
                     VBit::And => "and",
                     VBit::Or => "or",
@@ -520,15 +532,15 @@ impl Gen<'_> {
                 self.bin(o, V, &x.v, &y.v)
             }
             VBit::AndNot => {
-                let y = self.pop()?;
-                let x = self.pop()?;
+                let y = self.pop_t(ValTy::V128)?;
+                let x = self.pop_t(ValTy::V128)?;
                 let n = self.bin("xor", V, &y.v, &ones);
                 self.bin("and", V, &x.v, &n)
             }
             VBit::Bitselect => {
-                let c = self.pop()?;
-                let f = self.pop()?;
-                let t = self.pop()?;
+                let c = self.pop_t(ValTy::V128)?;
+                let f = self.pop_t(ValTy::V128)?;
+                let t = self.pop_t(ValTy::V128)?;
                 let ta = self.bin("and", V, &t.v, &c.v);
                 let nc = self.bin("xor", V, &c.v, &ones);
                 let fa = self.bin("and", V, &f.v, &nc);
@@ -760,7 +772,7 @@ impl Gen<'_> {
     }
 
     fn vload(&mut self, kind: VLoad, arg: MemArg) -> WResult<()> {
-        let addr = self.pop()?;
+        let addr = self.pop_t(self.index_ty(arg.memory))?;
         let width = match kind {
             VLoad::Full => 16,
             VLoad::Extend { .. } => 8,
@@ -836,8 +848,8 @@ impl Gen<'_> {
     }
 
     fn load_lane(&mut self, bits: u32, lane: u8, arg: MemArg) -> WResult<()> {
-        let vec = self.pop()?;
-        let addr = self.pop()?;
+        let vec = self.pop_t(ValTy::V128)?;
+        let addr = self.pop_t(self.index_ty(arg.memory))?;
         let p = self.address(&addr, arg, u64::from(bits / 8))?;
         let s = Self::lane_shape(bits);
         let a = self.as_shape(&vec.v, s);
@@ -851,8 +863,8 @@ impl Gen<'_> {
     }
 
     fn store_lane(&mut self, bits: u32, lane: u8, arg: MemArg) -> WResult<()> {
-        let vec = self.pop()?;
-        let addr = self.pop()?;
+        let vec = self.pop_t(ValTy::V128)?;
+        let addr = self.pop_t(self.index_ty(arg.memory))?;
         let p = self.address(&addr, arg, u64::from(bits / 8))?;
         let s = Self::lane_shape(bits);
         let a = self.as_shape(&vec.v, s);

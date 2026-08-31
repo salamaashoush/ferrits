@@ -1,235 +1,271 @@
-# Prompt: WebAssembly, loaded and run
+# WebAssembly: what is built, and what is not
 
-Paste this as the next task. It is one piece of work whose interesting half is
-a decision rather than an implementation, and the decision is made below: read
-it before designing against it.
+This was a prompt. It is now the record: the decisions that were made, the
+traps that were paid for, and the gaps that are left with what is already
+decided about each. Read it before changing anything under `src/wasm/`.
+
+`src/wasm/mod.rs` is the shapes, `parse.rs` the binary format, `emit.rs` the
+translation, `simd.rs` the vector proposal, `wasi.rs` what preview 1 declares,
+and `text.rs` the disassembler `tsllvm wasm <file>` prints.
 
 ---
 
-Work in `/home/sashoush/Workspace/tsllvm`.
-
-## Non-negotiable, in priority order
-
-1. `just ready` stays green, and anything new gets an example under
-   `examples/conformance/` that is byte-identical under tsllvm, bun and node on
-   both streams and clean under the `tsc` flags `conformance.sh` uses.
-2. A construct that is not handled is a compile error naming it, never a silent
-   divergence. This applies to a wasm module the same way it applies to
-   TypeScript: a section, an opcode or a WASI call that is not built is refused
-   by name and by offset.
-3. Every stage that allocates adds a case under `examples/leaks/` whose `live=`
-   is identical at two sizes, and `just rc` passes both ways.
-4. `just sanitize`. A wasm module is somebody else's bytes deciding where this
-   program writes, so the address sanitiser is the gate that matters most here
-   and the bounds checks are what it is checking.
-5. Measure against bun and node. Both run wasm through a JIT, so the numbers
-   are the point of the design below rather than a footnote to it.
-
-## Where this stands
-
-Everything this needs from the byte layer is built and gated, and it was built
-knowing this was next. Do not write a second mechanism for any of it.
-
-- **`ArrayBuffer` is resizable and transferable**, and the buffer holds its
-  live views and rewrites their `data` and `len` itself rather than the views
-  polling it. A wasm memory is exactly that: `memory.grow` replaces the bytes
-  and every view has to follow. A memory is an `ArrayBuffer` with
-  `maxByteLength` set from the module's memory limits, and `grow` is `resize`.
-- **Detaching is already a length of zero** pointing at a shared one-byte
-  dummy, so a detached view reads `undefined` and drops a store with no test
-  anywhere on the element path. `memory.grow` detaching the old buffer in node
-  needs nothing new.
-- **Every access through a view shares one alias set.** Two views of different
-  widths over one memory cannot be reordered across each other, which is what
-  a program reaching into a wasm memory at two widths does constantly.
-- **`DataView` is the same view under a surface that carries no width**, which
-  is what an unaligned read at a computed offset wants, and its accessors are
-  already the fastest column on `benchmarks/micro/dataview.ts`.
-- **`bigint` exists**, so an `i64` at the boundary is representable. It has to
-  be: node maps wasm `i64` to `bigint` and throws a `TypeError` for a `number`
-  where one is wanted.
-- **`runtime/arraybuffer.c` names its byte order.** wasm memory is
-  little-endian whatever the host is, and `read_bytes` and `write_bytes`
-  already take the order as an argument rather than assuming one.
-
-## The decision this work is about
+## The decision the whole thing rests on
 
 **Compile the module. Do not interpret it.**
 
-Where the bytes are known when the program is compiled, translate the wasm to
-MIR and let LLVM do codegen, exactly as TypeScript is translated. Then
-`instance.exports.add(1, 2)` is a direct call to native code with no dispatch,
-no stack machine and nothing of the module surviving to run time.
+The bytes are on disk when `tsllvm build` runs, so everything an engine
+discovers at run time is known: the type section says what every export takes
+and answers, control flow is structured, and the operand stack is balanced.
+Each function becomes an LLVM function and `m.add(1, 2)` is a direct call to a
+native symbol. Nothing of the module survives to run time.
 
-This is the same decision `NEXT-ES2026.md` already made for regular
-expressions, in the same words: a literal pattern is known at compile time so
-compile it to MIR, and a computed one builds the same program at run time and
-runs it through an interpreter. Do the known one first; it covers almost every
-use.
+That is the same decision `src/regex/` made. A pattern written in the source is
+compiled to a matcher rather than fed to an engine, and a module named by an
+`import` is compiled to code rather than fed to one.
 
-It is also the project's whole thesis applied to somebody else's bytecode.
-Node and bun both JIT: they see the module for the first time when the program
-runs, so they pay a compile at startup and a warmup after it. Here the module
-is on disk when `tsllvm build` runs.
+It is written as IR rather than through the mid-level representation because
+everything here is below what that describes. A wasm value is an `i32`, an
+`i64`, a `float`, a `double` or a `<16 x i8>` in a register. Going through the
+MIR would carry every wasm number as this compiler's `number`, which is an
+`i64` or a `double`, and pay a truncation on every `i32.add`.
 
-Nothing about wasm makes it harder to translate than TypeScript. Most of it
-makes it easier:
+**The exports are typed from the binary.** `import * as m from "./add.wasm"`
+answers signatures built from the module's own type section, so there is no
+`any` at the boundary and no discovery at run time. `i32`, `f32` and `f64` are
+a `number` and `i64` is a `bigint`, which is node's own boundary; a memory
+export answers a `WebAssembly.Memory` and a global export the value it held
+when the module finished instantiating, which is what node's ESM integration
+does.
 
-- Every local, parameter and result carries a declared type.
-- Control flow is structured. `block`, `loop` and `if` are scopes, and `br n`
-  names one by depth rather than by address.
-- The stack is statically balanced, so the operand stack is a compile-time list
-  of MIR operands and never exists at run time.
-- There is no GC in the MVP, so a linear memory is one `ArrayBuffer` and
-  nothing in it is counted.
+---
 
-A wasm function becomes a MIR body with the same shape a TypeScript function
-gets. The stack machine is a translation detail, not a runtime one.
+## What is built
 
-**The loader already has the hook.** `SOURCE_EXTS` in `src/loader.rs` is the
-list of extensions read as TypeScript, and anything else is refused rather than
-guessed at, which is the comment above it about `./data.json`. `.wasm` joins
-that list as a kind of module the loader knows and hands to a different parser.
+Everything in WebAssembly 2.0:
 
-## How `exports` is typed, which is the other half of the decision
+- the core instruction set, structured control flow, `br_table`, `call_indirect`
+- sign extension, non-trapping float-to-int, multi-value blocks
+- reference types, and the tables `call_indirect` goes through
+- bulk memory: `memory.copy`, `memory.fill`, `memory.init`, `data.drop`, and
+  the table operations beside them
+- the vector proposal, all two hundred and thirty-six opcodes
 
-There is no `any` here, and `Ty::Unknown` is a closed set of six shapes with no
-function among them. Node types a wasm export `any` and finds out at run time.
+And from 3.0:
 
-**Read the module's type section and synthesise the shape.** The binary
-declares every export's signature exactly: `(func (param i32 i32) (result
-i32))` is `(a: number, b: number) => number` with nothing to infer. So
-`import * as m from "./add.wasm"` answers a `Ty::Shape` whose fields are
-`Ty::Fn` values built from the module's own types, interned into
-`Analysis::shapes` like any other object type.
+- tail calls, so a loop written as recursion runs in constant stack
+- extended constant expressions
+- multiple memories
+- a 64-bit address space
+- exception handling, as `try_table`, `throw` and `throw_ref`
 
-That is better than node's, and it is decidable only because the bytes are
-there at compile time, which is the same reason the compilation above is
-possible. The two halves of this decision are one decision.
+And `wasi_snapshot_preview1`, complete: all forty-six calls, with the preopens
+table as the sandbox.
 
-The mapping is fixed by the specification and by node's own boundary. `i32`,
-`f32` and `f64` are `number` and `i64` is `bigint`. A memory export is an
-`ArrayBuffer`. A global export is its value type, with a setter where the
-global is mutable. What is left has no value here and is refused by name:
-`v128`, a `funcref` or `externref` export, and a table export until something
-needs one.
+The measurements are in `benchmarks/micro/wasm.ts`, and `wasm.mjs` beside it is
+the engines' half. Against node: the call boundary eleven times faster, a
+one-shot run twice, startup nothing against eleven milliseconds, and a hot loop
+a tie, which is the honest answer, an optimiser and a warm JIT reaching the
+same code.
 
-## The one decision left open
+---
 
-**What a module whose bytes arrive at run time does.**
-`WebAssembly.instantiate(await res.arrayBuffer())` has no type section when the
-program is compiled and no native code to call.
+## The gaps, in the order they are worth closing
 
-Three answers, and this work should pick one deliberately rather than drift
-into the third:
+### 1. Validation is partial, and that is the sharpest edge here
 
-1. **Refuse it by name.** The contract's own answer, and it costs nothing to
-   revisit. `WebAssembly.instantiate` over bytes not known at compile time is a
-   compile error saying so, and `WebAssembly.compile` of a path is the form
-   that works. This is the right first answer.
-2. **Write an interpreter.** Around two thousand lines, no dependency, and slow
-   by construction. It is only worth it if something actually needs the dynamic
-   case.
-3. **Vendor one.** `runtime/vendor/NOTICE` is the standard to meet: what is
-   vendored here is small, single-purpose C that was measured against its
-   alternative before it landed. wasm3 is MIT and is that shape. WAMR is
-   Apache-2.0 and larger. Wasmtime's C API is a JIT and a very large Rust
-   dependency, and the README's first paragraph says this compiler has no JIT,
-   so taking it is a positioning decision and not only a build one.
+Every instruction checks the *types* of the operands it pops, so a module whose
+widths do not line up is refused by name and offset rather than translated into
+IR that miscompiles. That check found a real bug in this compiler's own
+conversion table while it was being written.
 
-Whichever is chosen, the compiled path and the dynamic path must answer the
-same values, and one conformance example should run the same module both ways
-to hold them together.
+What is not checked is the rest of validation: stack height, the arity a branch
+carries, whether a `br` target's types match, and the polymorphic stack after
+unreachable code. A module that is invalid in one of those ways may still be
+translated, and what comes out is undefined rather than refused.
 
-## Stages
+**The decision:** this is worth finishing and is not hard. `Gen` already walks
+the operand stack with a type on every value; what it needs is the branch-arity
+check at `br`, `br_if` and `br_table`, and a height check at each `end`. Do that
+before anything else here, because every other gap is safer with it.
 
-**Stage 1. The binary, declared and refused.** Parse the whole module format,
-build nothing. Every section, every opcode and every type is either understood
-or a compile error naming it and its offset. This is the working loop
-`CLAUDE.md` describes and it is what makes the gap countable: a malformed
-module and an unsupported one produce different messages.
+An engine is the reference: node refuses an invalid module with a message
+naming the function and the byte, and the two should agree about *which*
+modules are refused even where the words differ.
 
-**Stage 2. `import m from "./add.wasm"`, for a module with no imports.** The
-type section becomes a `Shape`, each exported function becomes a MIR body, and
-the calls are direct. Start with `i32` and `f64` parameters and results and no
-memory at all: that is the whole of a pure computation and it is where the
-translation of the stack machine gets settled.
+### 2. The garbage collector proposal
 
-**Stage 3. Linear memory.** One `ArrayBuffer` per memory, `memory.size` and
-`memory.grow` onto `byteLength` and `resize`, and every load and store bounds
-checked against it. A trap is `WebAssembly.RuntimeError` through
-`tsi_throw_named`. The exported memory answers as an `ArrayBuffer`, so a
-program reaches into it with the views that already exist.
+Refused by name at the `0xfb` prefix. It is the largest thing left: struct and
+array types, a subtyping lattice, `ref.cast` and `br_on_cast`, and a tracing
+collector under all of it.
 
-**Stage 4. The rest of the instruction set.** `br_table`, `call_indirect` and
-the table it goes through, the saturating and sign-extension opcodes, and
-`i64` against `bigint` at the boundary. Each of these is a stage-1 refusal
-becoming a translation.
+**The decision made:** not by adding a second memory manager. Everything this
+runtime counts is reference counted, and a wasm GC heap has cycles by
+construction, so the two do not compose. If it is built, it is built as its own
+heap with its own tracing, and what crosses into TypeScript is refused by name
+until there is a reason for it to cross. Kotlin, Dart and Java target it; C,
+C++ and Rust do not.
 
-**Stage 5. `node:wasi`.** Around forty-five preview-1 functions, and the
-easiest part of the whole piece: `fd_read`, `fd_write` and `path_open` are
-`runtime/fs.c`, `clock_time_get` is `runtime/date.c`, `random_get` is
-`runtime/math.c`, `args_get` and `environ_get` are `runtime/sys.c`. What is new
-is the preopens table, which is the sandbox: `preopens: { '/sandbox':
-'/real/path' }` and a descriptor that cannot escape it.
+### 3. Threads and atomics
 
-**Stage 6. The dynamic tier**, if the decision above chose one.
+Refused by name at the `0xfe` prefix, and a shared memory is refused where its
+limits say so.
+
+**The decision:** this is blocked on the runtime rather than on the
+translation. Every reference count here is thread-local and the encoding's
+negative half is designed and not implemented, which is the last line of
+`ROADMAP.md`'s own list. The wasm half is small once that exists: an atomic
+load is a load with an ordering, and `memory.atomic.wait` is a futex. Do not
+start it from this side.
+
+### 4. The bounds check, where an engine has a guard page
+
+Every load and store checks the address against the memory's current length.
+V8 reserves eight gigabytes of address space instead and lets the hardware do
+it, so its accesses cost nothing.
+
+It does not show on the benchmarks here, which are bandwidth-bound, and it
+would on a pointer-chasing workload. The check is one compare and a branch the
+predictor gets right, and LLVM hoists the length and the data pointer out of a
+loop that has no call in it.
+
+**The decision:** a guard page is possible and is a change to
+`runtime/arraybuffer.c` rather than to the translation: a wasm memory would
+`mmap` its maximum with `PROT_NONE` and `mprotect` what it has grown into. That
+would make the buffer's allocation strategy depend on who asked for it, which
+is a second mechanism in the one place this project has been most careful to
+keep one. Measure a random-access workload before spending it.
+
+### 5. Relaxed SIMD
+
+Refused on purpose, and this one should stay refused. Its whole point is that
+an implementation may answer either of two results, so a program's answer would
+depend on which host it ran on. This project's contract is that it does not.
+
+### 6. The legacy exception instructions
+
+`try`, `catch`, `delegate` and `rethrow`, which `try_table` replaced. Refused
+by name with a message saying so. A toolchain emits `try_table` today;
+emscripten still emits the old shape under an older flag, and the answer to
+that is the flag rather than a second unwinder shape here.
+
+### 7. A module whose bytes arrive at run time
+
+`WebAssembly.compile` and `WebAssembly.instantiate` over a buffer have no type
+section when the program is compiled and no code to call, so they are refused
+by name. `import * as m from "./m.wasm"` is the form that works.
+
+**The decision, unchanged:** refusing it is the right first answer and costs
+nothing to revisit. Writing an interpreter is around two thousand lines and
+slow by construction; vendoring one is a positioning decision, the README's
+first paragraph saying this compiler has no JIT. Neither is worth it until
+something actually needs the dynamic case.
+
+### 8. The smaller refusals
+
+Each is one message naming the construct and the byte:
+
+- an imported memory, table or global. A module's own are built; nothing yet
+  has a reason to hand one in.
+- `table.init`, an element segment copied at run time. Active segments are laid
+  out at compile time instead, which is why a table costs nothing to
+  instantiate.
+- a table of more than 2^20 entries, and a 64-bit table. A table is three
+  arrays in the module's own storage rather than an allocation, so its size is
+  a compile-time number.
+- an export answering more than one value. Node maps one to an array; here it
+  would want a `Ty::Tuple` and a rule for the order, and nothing has asked.
+- a `v128` or a reference crossing into TypeScript, in either direction.
+- a tag carrying a `v128` or an `exnref`, the payload being an array of
+  eight-byte slots.
+- WASI preview 2 and the component model, which are a different thing wearing
+  the same name: an interface type system and a canonical ABI over it.
+
+---
+
+## Traps already paid for
+
+**`unwinding_bodies` walks the MIR, and a wasm body is not in it.** A wasm
+function throws when it traps, so the wrappers are seeded into that fixpoint
+before it runs. Without the seed the caller keeps `nounwind` and LLVM deletes
+the unwind edge of the `try` around it, taking the releases on it. Seeding
+after the fixpoint is not enough: it has to carry up the call graph.
+
+**`resume` out of a `catch` clause does not do what it looks like.** A
+`try_table` lands in a pad with `catch ptr null`, because the personality
+routine has no notion of a wasm tag and must select this frame for every
+exception. Resuming from there leaves the two phases of the unwind disagreeing
+about which frame handles it, and what was observed was a trap being caught by
+a `catch_all` that had already decided not to take it. What the pass path does
+instead is raise the exception again through `ts_wasm_resume`, which is the
+shape `catch (e) { throw e }` already had.
+
+**A value the compiler laid out keeps its count in the eight bytes before the
+pointer.** Asking whether the unwinder is carrying a wasm exception by reading
+a kind word at offset four reads an `Error`'s own first field, and answered
+whatever happened to be there. The test is the counting pair the throw site
+handed over: `tsi_exc_ops == &ts_elem_wasm_exn`, which nothing else can be.
+
+**An `exnref` has no destructor.** wasm never releases one, so a `catch_ref`
+handler that neither raises it again nor is the last thing in the program would
+leak it. The frame owns it: `ts_wasm_exn_take` gives up the runtime's claim,
+the frame keeps it in a slot, `throw_ref` clears the slot, and the return path
+drops whatever is left. An earlier design had `ts_wasm_throw` discard whatever
+was held before, which double-freed a value a TypeScript `catch` already owned.
+
+**A wasm exception must not cross into TypeScript as itself.** Node hands out a
+`WebAssembly.Exception`; here there is one error class, so the export wrapper
+converts. Letting the object through would mean a `catch (e)` reading `e.name`
+at an `Error`'s offset from a `TsWasmExn`.
+
+**The section order is not the numeric order of the ids.** The tag section is
+13 and sits between the memory section and the global one; the data count is 12
+and comes before the code. Comparing the ids directly refused every module that
+had either, and a bulk-memory module has the second.
+
+**A cross-memory `memory.copy` takes its count at the narrower index type.** A
+copy from a 32-bit memory into a 64-bit one counts in `i32`, because the source
+cannot hand over more bytes than it has addresses for. Node refuses the other
+spelling.
+
+**`memory.grow` is a transfer and not a resize.** The buffer that was there
+detaches and every view over it reads as length zero, which is what the
+specification says a grow does to a view and what node does. An earlier design
+made the memory a resizable buffer, which never detaches: `resizable`,
+`maxByteLength` and the identity of `memory.buffer` after a grow are all
+observable, and all three were wrong.
+
+**A NaN an arithmetic operation synthesises has no pinned sign.** `-0.0 / 0.0`
+on x86 is `0xffc00000` and the same expression folded by the optimiser is
+`0x7fc00000`. Both are NaN to every program that prints one, and the
+specification leaves it open. It is in `ROADMAP.md`'s divergence list; matching
+node would mean stopping the optimiser folding constant float arithmetic.
+
+**A `.wasm` file wins over the `.d.ts` beside it.** The sidecar that lets `tsc`
+type the import is a candidate for `./add.wasm` under the same rule that finds
+`./m.d.ts` for `./m`, and taking it compiles the declarations and none of the
+module.
+
+**`examples/**` and `benchmarks/**` are ignored and re-included by shape.** The
+rule used to list extensions, and six `.wasm` fixtures and a `.mjs` went
+missing until someone looked. It asks whether the name has a dot now, which is
+the question its own comment was asking.
+
+---
 
 ## How to know it worked
 
-- A conformance example per stage, byte-identical under bun and node. Both
-  have `WebAssembly` and node has `node:wasi`, so there is a reference for
-  every line of this.
-- A leaks example: a memory is a buffer with views on it, and an instance
-  dropped while a view of its memory is still held is the case
-  `examples/leaks/array_buffer.ts` already has the shape of.
-- `just sanitize`, which is the gate for the bounds checks.
-- A benchmark against both engines. The claim this design makes is that an
-  ahead-of-time module beats a JIT that has to see it first, and a claim
-  nobody measured is a guess. `benchmarks/micro/` is where it goes, and it
-  needs a load average under three to mean anything.
-
-## Traps, all of which have already cost something
-
-**`memory.grow` is `resize`.** The buffer patches its live views itself, which
-is the whole reason it holds a list of them. Writing a second path that walks
-the views from the wasm side would be two mechanisms for one invariant, and the
-one that already exists is the one `just rc` and the leaks examples cover.
-
-**A detached view needs no test.** Its length is zero, and every read and
-write already goes through the bounds check that produces. Adding a detach flag
-to the element path would put a branch on the hottest loop in the runtime to
-answer a question the length already answers.
-
-**wasm memory is little-endian on a big-endian host.** `read_bytes` and
-`write_bytes` in `runtime/arraybuffer.c` take the order as an argument for this
-reason. Nothing in the translation may load at the host's order.
-
-**`i64` is `bigint` and not `number`.** Node throws a `TypeError` for a number
-where an `i64` parameter is wanted, and answers a `bigint` from an `i64`
-result. Mapping it to a double would lose values above 2^53 silently, which is
-the divergence this whole surface exists to avoid.
-
-**A `bigint` at the boundary is a heap value.** `benchmarks/micro/bigint64.ts`
-is the measurement: it went from 163 ms to 11 by killing four allocation
-patterns, and the fast path `NEXT-ES2026.md` wants is still not built. A wasm
-export with `i64` parameters called in a loop pays that. Measure before
-assuming it is fine, and if it is not, the tagged small-value path is the fix
-rather than a special case at the boundary.
-
-**A trap is not an abort.** `unreachable`, an out-of-bounds access and an
-integer division by zero are all `WebAssembly.RuntimeError` in JavaScript,
-catchable by an ordinary `try`. `tsi_throw_named` is what raises one.
-
-**The start function runs at instantiation**, before any export is called, and
-it can trap. Whatever holds the instance has to be releasable from a landing
-pad at that point.
-
-**Float results carry NaN payloads that the specification does not pin.** This
-is the same class of problem `runtime/vendor/fdlibm` is vendored for: a
-last-ulp difference is still a different answer, and a conformance example
-comparing float output against two engines will find it.
-
-**`conformance.sh` compares stderr.** A module that traps writes a stack node
-formats its own way, so an example that means to test a trap catches it and
-prints something of its own rather than letting it escape.
+- `examples/wasm/*/main.ts`, one per area, byte-identical to node.
+  `conformance.sh` runs a `main.reference.ts` beside one where node cannot run
+  the same file, which is the WASI case: node has no way to hand an import
+  object through the ESM integration.
+- `examples/leaks/wasm_memory.ts` and `wasm_exceptions.ts`, whose `live=` has
+  to be flat in the turn count. The second one covers the pair with no
+  destructor.
+- `just sanitize`, which is the gate for the bounds checks: a wasm module is
+  somebody else's bytes deciding where this program writes.
+- `tsllvm wasm <file>` prints a module, which is how a fixture checked in as
+  bytes is read and how a refusal's byte offset is placed.
+- bun runs none of these: it does not implement the WebAssembly ESM
+  integration, and every example says so with `bun-diverges` rather than
+  quietly comparing against nothing.
