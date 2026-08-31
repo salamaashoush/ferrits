@@ -1,0 +1,7 @@
+{
+  "name": "acme",
+  "port": 8080,
+  "debug": true,
+  "tags": ["cli", "compiler"],
+  "limits": { "retries": 3, "timeout": 250 }
+}

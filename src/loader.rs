@@ -85,6 +85,10 @@ pub struct Unit<'a> {
     pub sym_base: usize,
     /// A `.d.ts`: signatures with no code behind them.
     pub declaration: bool,
+    /// A `.json`, read at compile time and rewritten as the one constant it
+    /// is. Carried so an import of a name node does not export from one can
+    /// say which rule refused it rather than that the name is missing.
+    pub json: bool,
     /// In the order the specifiers are written, because that is the order a
     /// module's dependencies are evaluated in and a side effect in one of them
     /// is observable.
@@ -151,6 +155,15 @@ const SOURCE_EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "c
 /// that is not source is still refused rather than guessed at, which is what
 /// the comment on `as_file` about `./data.json` is.
 const WASM_EXT: &str = "wasm";
+
+/// The other one, which is data rather than a module. `src/api/` is the node
+/// surface and this is not part of it: a `.json` import is read here, at
+/// compile time, and never reaches a parser at run time.
+const JSON_EXT: &str = "json";
+
+/// What a `.json` file's text is wrapped in to make it a module. One line and
+/// no newline, so every line but the first keeps its number.
+const JSON_PREFIX: &str = "const json = ";
 
 /// The resolver, built once for a whole load.
 ///
@@ -293,6 +306,9 @@ impl<'a> Loader<'a> {
         if path.extension().is_some_and(|e| e == WASM_EXT) {
             return self.add_wasm(&path, from, span).map(Dep::Wasm);
         }
+        if path.extension().is_some_and(|e| e == JSON_EXT) {
+            return self.add_json(&path, from, span).map(Dep::File);
+        }
         // A format that resolves and is not source. The resolver answers for
         // node, which reads `./x.json` and a handful of others, so a path
         // arriving here is a file that exists in a format this compiler has
@@ -360,16 +376,94 @@ impl<'a> Loader<'a> {
         }
     }
 
-    fn add(&mut self, path: &Path, from: Option<(FileId, Span)>) -> Option<FileId> {
+    /// A `.json` becomes the one constant it is, at compile time.
+    ///
+    /// The file's text is already an expression: JSON is a subset of what a
+    /// JavaScript object literal may say, so wrapping it in a declaration and
+    /// a default export gives a module every later pass already understands.
+    /// The layout, the field offsets and the constant folding are the ones an
+    /// object literal written by hand would get, and nothing parses anything
+    /// at run time.
+    ///
+    /// `source` is the wrapped text rather than the file's, so that every span
+    /// in the program means the same thing here as in any other unit. What
+    /// that costs is a column on line one of a malformed file, the prefix
+    /// being that long and carrying no newline.
+    fn add_json(&mut self, path: &Path, from: FileId, span: Span) -> Option<FileId> {
         let path = absolute(path);
         if let Some(id) = self.by_path.get(&path) {
             return Some(*id);
         }
+        let text = self.read(&path, Some((from, span)))?;
+        self.timing.bytes += text.len();
+        // Node exposes a JSON module's value as its default export and nothing
+        // else, so this is the whole of the module's surface.
+        let wrapped = format!("{JSON_PREFIX}{text}\n;\nexport default json;\n");
+        let source: &'a str = self.alloc.alloc_str(&wrapped);
+
         let t = Instant::now();
-        let read = std::fs::read_to_string(&path);
+        let parsed = Parser::new(self.alloc, source, SourceType::ts().with_module(true)).parse();
+        self.timing.parse += t.elapsed();
+        let id = self.units.len() as FileId;
+        for d in &parsed.diagnostics {
+            let sp = d.labels.first().map_or(Span::default(), |l| {
+                Span::new(l.offset(), l.offset() + l.len())
+            });
+            self.errors.push(Error { file: id, span: sp, msg: d.message.to_string() });
+        }
+        let program: &'a Program<'a> = self.alloc.alloc(parsed.program);
+
+        // `{"__proto__": x}` is an own property to `JSON.parse` and the
+        // prototype to an object literal, which is the one place the two
+        // syntaxes read the same text differently. Refusing is what the
+        // contract asks for where an approximation would otherwise be silent.
+        if let Some(sp) = proto_key(program) {
+            self.errors.push(Error {
+                file: id,
+                span: sp,
+                msg: "a `__proto__` key in an imported JSON file is not built: it is an own \
+                      property here and the prototype to an object literal"
+                    .to_string(),
+            });
+        }
+
+        let t = Instant::now();
+        let semantic = SemanticBuilder::new().with_build_nodes(true).build(program).semantic;
+        self.timing.semantic += t.elapsed();
+
+        let t = Instant::now();
+        let base = self.node_base;
+        for (nid, node) in semantic.nodes().iter_enumerated() {
+            node.kind().set_node_id(NodeId::from_usize(base + nid.index()));
+        }
+        self.node_base += semantic.nodes().len();
+        self.timing.renumber += t.elapsed();
+
+        let sym_base = self.sym_base;
+        self.sym_base += semantic.scoping().symbols_len();
+
+        self.by_path.insert(path.clone(), id);
+        self.units.push(Unit {
+            declaration: false,
+            json: true,
+            path,
+            source,
+            program,
+            semantic,
+            sym_base,
+            deps: Vec::new(),
+        });
+        Some(id)
+    }
+
+    /// The file's own text, or the error that reading it produced reported
+    /// against whatever asked for it.
+    fn read(&mut self, path: &Path, from: Option<(FileId, Span)>) -> Option<String> {
+        let t = Instant::now();
+        let read = std::fs::read_to_string(path);
         self.timing.read += t.elapsed();
-        let text = match read {
-            Ok(s) => s,
+        match read {
+            Ok(s) => Some(s),
             Err(e) => {
                 match from {
                     Some((f, span)) => self.err(f, span, format!("{}: {e}", path.display())),
@@ -379,9 +473,17 @@ impl<'a> Loader<'a> {
                         msg: format!("{}: {e}", path.display()),
                     }),
                 }
-                return None;
+                None
             }
-        };
+        }
+    }
+
+    fn add(&mut self, path: &Path, from: Option<(FileId, Span)>) -> Option<FileId> {
+        let path = absolute(path);
+        if let Some(id) = self.by_path.get(&path) {
+            return Some(*id);
+        }
+        let text = self.read(&path, from)?;
         self.timing.bytes += text.len();
         let source: &'a str = self.alloc.alloc_str(&text);
 
@@ -429,6 +531,7 @@ impl<'a> Loader<'a> {
         self.by_path.insert(path.clone(), id);
         self.units.push(Unit {
             declaration: source_type.is_typescript_definition(),
+            json: false,
             path,
             source,
             program,
@@ -657,6 +760,24 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
         }
         walk::walk_call_expression(self, it);
     }
+}
+
+/// The first `__proto__` key anywhere in a parsed JSON module, if there is one.
+fn proto_key<'a>(program: &'a Program<'a>) -> Option<Span> {
+    struct Proto {
+        found: Option<Span>,
+    }
+    impl<'a> Visit<'a> for Proto {
+        fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+            if self.found.is_none() && it.key.static_name().is_some_and(|n| n == "__proto__") {
+                self.found = Some(it.key.span());
+            }
+            walk::walk_object_property(self, it);
+        }
+    }
+    let mut v = Proto { found: None };
+    v.visit_program(program);
+    v.found
 }
 
 /// A path as short as it can be said, which is relative to where the compiler

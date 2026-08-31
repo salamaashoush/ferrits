@@ -65,7 +65,7 @@ fi
 # which is what decides this rather than what the default happens to be.
 tsc_flags=(--strict --noUncheckedIndexedAccess --noEmit --target es2024
            --lib es2025 --module esnext --moduleResolution bundler
-           --allowImportingTsExtensions --types node)
+           --allowImportingTsExtensions --types node --resolveJsonModule)
 
 # A file may name the diagnostics it knowingly diverges on, with the reason, in
 # a `tsc-diverges: TS####` comment. Those codes are subtracted for that file

@@ -75,6 +75,17 @@ impl<'a> Infer<'a> {
     fn bind_module_pattern(&mut self, pat: &'a BindingPattern<'a>, dep: Dep) {
         match pat {
             BindingPattern::BindingIdentifier(id) => {
+                // `require("./x.json")` is the value, not a namespace over it.
+                // A JSON module's whole surface is its default export, so the
+                // CommonJS spelling names that rather than a module with one
+                // property called `default`.
+                if let Dep::File(f) = dep {
+                    if self.graph.unit(f).json {
+                        let local = id.name.as_str().to_string();
+                        self.bind_import(dep, "default", &local, id, id.span);
+                        return;
+                    }
+                }
                 if let Some(sym) = self.binding_sym(id) {
                     self.a.namespaces.insert(sym, dep);
                 }
@@ -145,6 +156,16 @@ impl<'a> Infer<'a> {
         };
         let Some(e) = self.exports[from as usize].get(name).cloned() else {
             let what = self.graph.unit(from).display();
+            // A JSON module's whole surface is its default export, which is
+            // what node gives it; a named import of one is a syntax error
+            // there rather than a missing name, so say the rule.
+            if self.graph.unit(from).json {
+                self.err(
+                    span,
+                    format!("{what} is JSON, whose only export is the default one"),
+                );
+                return;
+            }
             self.err(span, format!("`{name}` is not exported by {what}"));
             return;
         };
