@@ -217,6 +217,35 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       through the same path, so the two interleave as the program wrote them.
       A `Console` is two streams and its own group depth, and its methods are
       the global's run against it rather than a second implementation
+- [x] AN. Every typed array width, and the three conversions each one has. A
+      width decides how a load widens the payload and how a store narrows a
+      value back, which is a sign extension, a wraparound, a rounding that
+      clamps or a float either way. `fptosi` was already wrong for the last of
+      those and no width narrow enough had reached it: it is poison outside an
+      `i64`, so `2 ** 63 + 2 ** 11` into a `Uint16Array` stored 0 against
+      node's 2048, and the reduction is modulo 2^64 now. The whole of
+      `%TypedArray%.prototype` sits on one surface, `Self` and `Elem` making
+      one line serve all of them
+- [x] AO. `ArrayBuffer`, the views over it, and the aliasing decision behind
+      them. `elem_tbaa` keyed an alias set on the payload's type, so two views
+      of different widths over one buffer were told they could not overlap;
+      the metadata is a tree in which siblings are NoAlias, so every access
+      through a view shares one set instead. The buffer is resizable and
+      transferable, and it patches its live views rather than the views
+      polling it, which puts the whole cost on `resize` and keeps `a[i]` one
+      load and a GEP. `DataView` is the same view under a surface that carries
+      no width, and `subarray` and BYOB are what the decision unblocked
+- [x] AP. `bigint`, as sign and magnitude over 32-bit limbs, with the
+      `BigInt64Array` pair on top of it. Every operator is a call, the value
+      being a heap object of no fixed width. It found two rules in the release
+      pass that assumed a payload holds what is stored into it, which a typed
+      array does not: both leaked one value per element
+- [x] AQ. The ES2026 base64 and hex pairs, on a prototype chain. They are
+      `Uint8Array`'s and not every width's, so a lookup tries a receiver's own
+      surface before the one it shares, which is the chain the specification
+      has. Node's `Buffer` is the third level of it and is a `Prim` rather
+      than a type: a byte array by every runtime measure, under a surface of
+      its own and with seven encodings no two of which agree
 
 ## Not implemented
 
