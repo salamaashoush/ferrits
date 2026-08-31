@@ -473,7 +473,7 @@ It is not much code for the three cases in section 4, and that is the trap: the
 three cases are what got measured, not what exists. `typesVersions`, the
 two-pass `@types` walk, `exports` condition ordering and tsconfig `extends`
 chains are each small and there are dozens of them. The current 200 lines
-already gets three of the four things it was asked for wrong.
+already gets all three programs in section 4 wrong in 193 lines.
 
 ---
 
@@ -728,7 +728,7 @@ Nothing was recorded in this area before, so this is the start of the record.
 | rejected | why it lost |
 | --- | --- |
 | `oxc_resolver` for speed | 0.5 ms on a 257-file graph against 33 new crates. Resolution is under 5 percent of a compile after section 2. |
-| Hand-writing the `.d.ts` pairing and keeping our resolver | The three measured cases are cheap; the long tail behind them is not, and the current 200 lines already gets three of four wrong. |
+| Hand-writing the `.d.ts` pairing and keeping our resolver | The three measured cases are cheap; the long tail behind them is not, and 193 lines of resolution already gets all three wrong. |
 | A run-time module registry over everything reachable (bun's model) | Needs an engine to evaluate a module the compiler did not plan for. There is none, and the set is unbounded. |
 | An interpreter for the dynamic case | Same ground `NEXT-WASM.md` rejects it on. Positioning, and nothing has asked. |
 | A registry keyed on every literal specifier in the program | Folding without the type. Larger binary, later error, cannot name the site at fault. |
