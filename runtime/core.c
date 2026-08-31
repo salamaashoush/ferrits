@@ -403,6 +403,24 @@ TsMap *ts_unknown_record(void *u) {
   return m;
 }
 
+// The C++ personality is the only thing this links libstdc++ for, and its
+// terminate path demangles the type name of an uncaught exception. That drags
+// the whole demangler in behind it: ninety kilobytes and fifty page faults for
+// a name no program here has. Nothing this compiler throws is a C++ exception,
+// and a foreign one is caught by the catch-all `emit.rs` writes, so the
+// handler that would print such a name is not reachable. Defining the entry
+// point here resolves the reference without pulling the archive member in.
+char *__cxa_demangle(const char *name, char *buf, size_t *len, int *status);
+char *__cxa_demangle(const char *name, char *buf, size_t *len, int *status) {
+  (void)name;
+  (void)buf;
+  (void)len;
+  // -1 is "a memory allocation failure occurred", which is what a caller
+  // checks before using the result. Every caller falls back to the raw name.
+  if (status) *status = -1;
+  return NULL;
+}
+
 void *ts_alloc(int64_t size) {
   char *raw = tsi_bump_k((size_t)size + TS_HDR, TS_K_OBJECT);
   memset(raw, 0, (size_t)size + TS_HDR);
