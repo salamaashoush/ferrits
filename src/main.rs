@@ -391,7 +391,21 @@ fn main() {
         // libc++ beside libSystem, and on Linux libstdc++ is what clang already
         // depends on and libc++abi is a package a user would have to install
         // for no other reason.
-        .arg(if cfg!(target_os = "macos") { "-lc++" } else { "-lstdc++" })
+        //
+        // Linked statically on Linux, because loading it is 285 microseconds
+        // of dynamic relocation before `main` and a command-line program's
+        // whole run is under a millisecond. What a program does not reach is
+        // not pulled in, so the binary grows only by the personality and
+        // whatever `ada` needs where a program uses a URL.
+        .args(if cfg!(target_os = "macos") {
+            vec!["-lc++".to_string()]
+        } else {
+            vec![
+                "-Wl,-Bstatic".to_string(),
+                "-lstdc++".to_string(),
+                "-Wl,-Bdynamic".to_string(),
+            ]
+        })
         // A program that reaches no C++ should not carry a dependency on the
         // C++ standard library, and one that reaches none of the runtime
         // should not carry that either. The linker knows what was used.
