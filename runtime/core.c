@@ -459,6 +459,18 @@ TS_ELEM_OPS(ts_elem_box, void, ts_obj_dup, ts_box_drop);
 /// A closure value built by the runtime rather than laid out by the compiler,
 /// which is what `new Promise` needs: its `resolve` is a runtime function
 /// whose environment is the promise itself.
+// The value a witness carries. A witness that is not there carries nothing,
+// which is the null the caller compares against.
+void *ts_iface_data(void *w) { return w ? ((TsIface *)w)->data : NULL; }
+
+void ts_iface_drop(void *p) {
+  if (!ts_obj_release(p)) return;
+  TsIface *w = p;
+  void (*drop)(void *) = (void (*)(void *))w->vt[0];
+  if (drop) drop(w->data);
+  ts_free(p, (int64_t)sizeof(TsIface));
+}
+
 void *ts_closure_new(void *code, void *env) {
   TsClosureRef *c = ts_alloc(sizeof(TsClosureRef));
   c->code = code;

@@ -90,6 +90,9 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
     }
     match ty.inner() {
         Ty::Str => Some(("ts_str_dup", "ts_str_drop")),
+        // A witness holds its value, and letting go of it goes through the
+        // table it carries: what that value is, is not known here.
+        Ty::Iface(_) => Some(("ts_obj_dup", "ts_iface_drop")),
         // A typed array is a `TsArray` whose element operations are null,
         // so the same release walks nothing and frees the payload.
         Ty::Array(_) | Ty::TypedArray(_) => Some(("ts_array_dup", "ts_array_drop")),
@@ -193,7 +196,10 @@ fn produces_owned(rv: &RValue) -> bool {
         // The cell is fresh and the member went into it, so the caller holds
         // the only reference to the one and the cell holds the reference to
         // the other.
-        | RValue::SumNew { .. } => true,
+        | RValue::SumNew { .. }
+        // The witness is fresh and the value it carries went into it, so the
+        // caller holds the one and the witness holds the other.
+        | RValue::IfaceNew { .. } => true,
         // Concatenation allocates; the other operators do not produce
         // references at all.
         RValue::Binary(op, ..) => *op == BinOp::Concat,
@@ -213,6 +219,8 @@ fn produces_owned(rv: &RValue) -> bool {
         // reading a field does, and a re-tag hands back the same object under
         // another number.
         | RValue::SumTag(_) | RValue::SumGet { .. } | RValue::SumRetag { .. }
+        // The value is still the witness's; reading it back takes nothing.
+        | RValue::IfaceData(_)
         | RValue::Unbox(..) | RValue::ToBits(_) => false,
     }
 }
@@ -346,6 +354,8 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::SumRetag { value: o, .. }
         | RValue::SumGet { value: o, .. }
         | RValue::SumNew { value: o, .. }
+        | RValue::IfaceNew { value: o, .. }
+        | RValue::IfaceData(o)
         | RValue::NewCell(o)
         | RValue::Box(o, _)
         | RValue::Unbox(o, _)
@@ -1148,6 +1158,7 @@ fn mark_borrowed_params(body: &mut Body) {
                         RValue::NewCell(o)
                         | RValue::Box(o, _)
                         | RValue::SumNew { value: o, .. }
+                        | RValue::IfaceNew { value: o, .. }
                         | RValue::ToBits(o) => {
                             note(o, &mut retained)
                         }
@@ -1168,6 +1179,7 @@ fn mark_borrowed_params(body: &mut Body) {
                     RValue::NewCell(o)
                         | RValue::Box(o, _)
                         | RValue::SumNew { value: o, .. }
+                        | RValue::IfaceNew { value: o, .. }
                         | RValue::ToBits(o) => {
                         note(o, &mut retained)
                     }
@@ -1584,9 +1596,12 @@ fn aggregate_elements(rv: &RValue) -> Vec<Operand> {
         | RValue::Object { fields: xs, .. }
         | RValue::Tuple { items: xs, .. }
         | RValue::Closure { env: xs, .. } => xs,
-        RValue::NewCell(o) | RValue::Box(o, _) | RValue::SumNew { value: o, .. } => {
-            return vec![o.clone()]
-        }
+        RValue::NewCell(o)
+        | RValue::Box(o, _)
+        | RValue::SumNew { value: o, .. }
+        // The witness holds the value that crossed into it, and its table's
+        // first slot is the release for that value.
+        | RValue::IfaceNew { value: o, .. } => return vec![o.clone()],
         _ => return Vec::new(),
     };
     xs.iter().filter(|o| o.place().is_some()).cloned().collect()

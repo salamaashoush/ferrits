@@ -222,10 +222,10 @@ pub struct Builder<'a> {
     /// Top-level functions used as values, each of which needs a closure
     /// thunk emitted for it.
     pub fn_thunks: std::collections::BTreeSet<String>,
-    /// The bound methods a witness carries, by the symbol its closure names:
-    /// the value's type, the method, and the environment layout holding the
-    /// receiver. The emitter writes one body per entry.
-    pub method_thunks: std::collections::BTreeMap<String, (Ty, String, u32)>,
+    /// The witness tables the program needs, by the symbol each is emitted
+    /// under: the type of the value that crossed in and the layout naming the
+    /// methods. The emitter writes one table and one thunk per method.
+    pub witnesses: std::collections::BTreeMap<String, (Ty, u32)>,
     /// Whether anything indexed a string, so the emitter writes the inline
     /// form of it.
     pub str_index_used: bool,

@@ -606,10 +606,12 @@ impl<'a> Infer<'a> {
                 continue;
             }
             let idx = self.shape_by_name[file][d.id.name.as_str()];
+            let methods = Self::all_methods(&d.body.body);
             let mut fields = self.signature_fields(&d.body.body);
             let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
             fields.sort_by(layout_cmp);
             let sh = &mut self.a.shapes[idx as usize];
+            sh.iface = methods;
             sh.fields = fields;
             sh.keys = keys;
             if d.extends.is_empty() {
@@ -709,6 +711,14 @@ impl<'a> Infer<'a> {
         let sh = &mut self.a.shapes[idx as usize];
         sh.fields = fields;
         sh.keys = keys;
+    }
+
+    /// Whether every member of a signature list was written as a method,
+    /// which is what makes the type one a value satisfies rather than a layout
+    /// a value has.
+    fn all_methods(members: &[TSSignature<'_>]) -> bool {
+        !members.is_empty()
+            && members.iter().all(|m| matches!(m, TSSignature::TSMethodSignature(_)))
     }
 
     fn signature_fields(&mut self, members: &'a [TSSignature<'a>]) -> Vec<Field> {
@@ -1069,7 +1079,7 @@ impl<'a> Infer<'a> {
         // one layout, and a layout compared by index has to be that one.
         let id = (from, name.to_string(), key);
         if let Some(i) = self.instantiations.get(&id) {
-            return Ty::Shape(*i);
+            return self.a.shape_ty(*i);
         }
         if self.type_params.len() > 32 {
             self.err(r.span, format!("`{name}` instantiates itself without end"));
@@ -1419,11 +1429,24 @@ impl<'a> Infer<'a> {
         crate::api::builtin_type(module, name)
     }
 
-    pub(super) fn intern_shape(&mut self, mut fields: Vec<Field>) -> u32 {
+    pub(super) fn intern_shape(&mut self, fields: Vec<Field>) -> u32 {
+        self.intern_layout(fields, false)
+    }
+
+    /// The same, for a type every member of which was written as a method.
+    /// Interned apart from the layout with the same field types, which is what
+    /// keeps a record of function-typed properties a record.
+    pub(super) fn intern_iface(&mut self, fields: Vec<Field>) -> u32 {
+        self.intern_layout(fields, true)
+    }
+
+    fn intern_layout(&mut self, mut fields: Vec<Field>, iface: bool) -> u32 {
         let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
         fields.sort_by(layout_cmp);
-        let key: Vec<(String, Ty)> =
-            fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
+        let key: Vec<(String, Ty)> = fields
+            .iter()
+            .map(|f| (format!("{}{}", if iface { "!" } else { "" }, f.name), f.ty.clone()))
+            .collect();
         if let Some(i) = self.shape_intern.get(&key) {
             let sh = &mut self.a.shapes[*i as usize];
             match merge_keys(&sh.keys, &keys) {
@@ -1433,7 +1456,14 @@ impl<'a> Infer<'a> {
             return *i;
         }
         let idx = self.a.shapes.len() as u32;
-        self.a.shapes.push(Shape { name: None, fields, size: 0, keys, key_conflict: false });
+        self.a.shapes.push(Shape {
+            name: None,
+            iface,
+            fields,
+            size: 0,
+            keys,
+            key_conflict: false,
+        });
         self.shape_intern.insert(key, idx);
         idx
     }
@@ -1590,8 +1620,14 @@ impl<'a> Infer<'a> {
                 if let Some(v) = self.index_value(&l.members) {
                     return Ty::Dict(Box::new(v));
                 }
+                let methods = Self::all_methods(&l.members);
                 let fields = self.signature_fields(&l.members);
-                Ty::Shape(self.intern_shape(fields))
+                let i = if methods {
+                    self.intern_iface(fields)
+                } else {
+                    self.intern_shape(fields)
+                };
+                self.a.shape_ty(i)
             }
             TSType::TSFunctionType(f) => {
                 let params = self.param_types(&f.params);
@@ -1787,7 +1823,7 @@ impl<'a> Infer<'a> {
                     return self.a.enums[k].ty();
                 }
                 if let Some(i) = self.shape_by_name[file].get(&n) {
-                    return Ty::Shape(*i);
+                    return self.a.shape_ty(*i);
                 }
                 if let Some(k) = self.class_key(&n) {
                     return Ty::Class(k.clone());

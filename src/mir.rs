@@ -243,6 +243,9 @@ pub fn unwinding_bodies(bodies: &[Body], extra: &HashSet<String>) -> HashSet<Str
                             seed = true;
                         }
                     }
+                    // A method reached through a witness is whatever the value
+                    // that crossed into it declares, which is not known here.
+                    Callee::Bound { .. } => seed = true,
                     Callee::Virtual { .. } | Callee::Closure(_) => seed = true,
                     Callee::Intrinsic(..) => {}
                 }
@@ -646,6 +649,14 @@ pub enum RValue {
     SumNew { tag: u8, slot: crate::ty::SumSlot, value: Operand },
     /// Which member a sum holds, as an `i64` a test can compare.
     SumTag(Operand),
+    /// A witness over a value, as the pair `{ value, table }` behind a
+    /// pointer. The table is a module constant naming that value's type's
+    /// methods bound to it, and the release for what it carries.
+    IfaceNew { value: Operand, vtable: String },
+    /// The value a witness carries, which is the value that crossed into it.
+    /// Reading it is what makes `sink === process.stdout` the comparison it
+    /// looks like, TypeScript's coercion being nothing at run time.
+    IfaceData(Operand),
     /// The member out of the word, read as the type a tag test has proved it
     /// is. Only valid where that test has already happened.
     SumGet { value: Operand, ty: Ty, slot: crate::ty::SumSlot },
@@ -722,6 +733,11 @@ pub enum Callee {
     Virtual { recv: Operand, class: String, slot: u32 },
     /// A call through a closure value.
     Closure(Operand),
+    /// A call through a witness's table, which is what a method on a
+    /// structural type is. The value the witness carries goes in as the first
+    /// argument, so the code behind the slot is the method already bound to
+    /// it. See `Ty::Iface`.
+    Bound { witness: Operand, slot: u32 },
     /// A call through a closure whose function turned out to be known. The
     /// environment still comes out of the object, because the closure may have
     /// travelled through a local since it was built, but the call is direct and
@@ -821,6 +837,9 @@ pub fn rc_managed(ty: &Ty) -> bool {
         Ty::Str
         | Ty::StrLit(_)
         | Ty::StrSet(_)
+        // A witness owns the value it carries, and letting go of it is letting
+        // go of that: see `emit::iface_drop_body`.
+        | Ty::Iface(_)
         | Ty::Union(_)
         | Ty::Sum(_)
         | Ty::Unknown
@@ -1005,6 +1024,8 @@ impl std::fmt::Display for RValue {
             RValue::UnionTag { value, union } => write!(f, "tag#{union}({value})"),
             RValue::SumNew { tag, value, .. } => write!(f, "sum {tag} <- {value}"),
             RValue::SumTag(o) => write!(f, "sumtag {o}"),
+            RValue::IfaceNew { value, vtable } => write!(f, "witness {value} : {vtable}"),
+            RValue::IfaceData(o) => write!(f, "witnessed {o}"),
             RValue::SumGet { value, ty, .. } => write!(f, "sumget {value} as {ty}"),
             RValue::SumRetag { value, .. } => write!(f, "retag {value}"),
             RValue::Tuple { items, .. } => write!(f, "({})", join(items)),

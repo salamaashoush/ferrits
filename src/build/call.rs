@@ -1825,6 +1825,26 @@ impl<'a> Builder<'a> {
                 let rv = self.call_with(func, args, ty.clone(), repr);
                 return Ok((rv, ty, repr));
             }
+            // A method of a structural type, which the value that crossed in
+            // does not hold at any offset. The witness carries the table, and
+            // the entry is that method already bound to the value.
+            Ty::Iface(i) => {
+                let Some((slot, f)) = self
+                    .a
+                    .shapes
+                    .get(*i as usize)
+                    .and_then(|sh| sh.field(&prop).map(|(k, f)| (k as u32, f.clone())))
+                else {
+                    return err(self.file, m_span, format!("`{base}` has no method `{prop}`"));
+                };
+                let Ty::Fn(sig) = f.ty.inner().clone() else {
+                    return err(self.file, m_span, format!("`{base}.{prop}` is not a method"));
+                };
+                let args = self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
+                let func = Callee::Bound { witness: recv, slot };
+                let rv = self.call_with(func, args, ty.clone(), repr);
+                return Ok((rv, ty, repr));
+            }
             _ => {}
         }
         if let Some(rv) = self.call_field(&recv, base.clone(), &prop, c, &ty, repr)? {

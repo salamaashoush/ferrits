@@ -76,9 +76,8 @@ pub struct Emitter<'a> {
     /// Top-level functions used as values. Each gets a thunk with the closure
     /// ABI that forwards to the real one.
     pub fn_thunks: BTreeSet<String>,
-    /// The bound methods a witness carries, by the symbol its closure names.
-    /// See `Builder::witness`.
-    pub method_thunks: std::collections::BTreeMap<String, (Ty, String, u32)>,
+    /// The witness tables the program needs. See `Builder::witness`.
+    pub witnesses: std::collections::BTreeMap<String, (Ty, u32)>,
     /// Whether floating point arithmetic may be reassociated. Off by default,
     /// because `(a + b) + c` and `a + (b + c)` are different doubles.
     pub fast_math: bool,
@@ -179,7 +178,7 @@ impl<'a> Emitter<'a> {
             envs: Vec::new(),
             frames: Vec::new(),
             fn_thunks: BTreeSet::new(),
-            method_thunks: std::collections::BTreeMap::new(),
+            witnesses: std::collections::BTreeMap::new(),
             used_str_index: false,
             rc_check: false,
             retains: std::collections::BTreeMap::new(),
@@ -399,8 +398,8 @@ impl<'a> Emitter<'a> {
             m.push_str(&self.fn_thunk(&name));
         }
 
-        for (sym, (recv, method, env)) in self.method_thunks.clone() {
-            m.push_str(&self.method_thunk(&sym, &recv, &method, env));
+        for (sym, (recv, shape)) in self.witnesses.clone() {
+            m.push_str(&self.witness_table(&sym, &recv, shape));
         }
 
         // `Error` is synthesised when the program uses it without declaring
@@ -928,67 +927,141 @@ impl<'a> Emitter<'a> {
     /// A closure is called through an environment pointer and passes every
     /// `number` as a `double`, while a named function may hold its parameters
     /// as integers. The thunk is where the two conventions meet.
-    /// The code a witness's slot calls: a method bound to the value the
-    /// witness carries.
+    /// The table a witness carries: the release for the value it holds, then
+    /// one entry per method of the structural type, each already bound to that
+    /// value.
     ///
-    /// A value satisfies a structural type by having its methods, and the
-    /// layout is not the value's, so what crosses is an object of the wanted
-    /// layout holding one closure per method. The environment is the value and
-    /// this is the code: it reads the receiver back out and calls what the
-    /// member lowers to.
-    ///
-    /// `api::thunkable` is what says a member has one, and the checker asks it
-    /// where the value is assigned, so a member whose lowering is control flow
-    /// is an error naming the type rather than a symbol missing at the link.
-    fn method_thunk(&mut self, sym: &str, recv: &Ty, method: &str, env: u32) -> String {
-        let Some(m) = crate::api::method(recv, method) else { return String::new() };
-        let crate::api::Lower::Rt(helper, _) = m.lower else { return String::new() };
-        let Some(rt) = crate::rt::find(helper) else { return String::new() };
-        let params = (m.params)(recv);
-        let ret = (m.ret)(recv);
-        self.rt_used(helper);
+    /// A value satisfies the type by having the methods, and its own layout is
+    /// not the type's, so nothing can be read out of it by offset. What the
+    /// entries are depends on where the method came from: a layout holds it as
+    /// a field and the entry loads and calls it, and a builtin has it in the
+    /// api table and the entry calls what that lowers to.
+    fn witness_table(&mut self, sym: &str, recv: &Ty, shape: u32) -> String {
+        let Some(sh) = self.a.shapes.get(shape as usize).cloned() else { return String::new() };
+        let mut bodies = String::new();
+        let mut slots = Vec::new();
+        match crate::rc::counting_ops(recv) {
+            Some((_, drop)) => {
+                self.rt_used(drop);
+                slots.push(format!("ptr @{drop}"));
+            }
+            None if crate::mir::rc_managed(recv) => {
+                let owner = self.layout_of(recv).expect("a layout for a witnessed value");
+                let d = self.layout_drop(&owner);
+                slots.push(format!("ptr @{d}"));
+            }
+            None => slots.push("ptr null".to_string()),
+        }
+        for (k, f) in sh.fields.iter().enumerate() {
+            let Ty::Fn(sig) = &f.ty else {
+                slots.push("ptr null".to_string());
+                continue;
+            };
+            let entry = format!("{sym}.{k}");
+            bodies.push_str(&self.bound_entry(&entry, recv, &f.name, sig, shape));
+            slots.push(format!("ptr @{entry}"));
+        }
+        format!(
+            "{bodies}\n@{sym} = internal unnamed_addr constant [{} x ptr] [{}]\n",
+            slots.len(),
+            slots.join(", ")
+        )
+    }
 
+    /// One entry of a witness table: the method, with the value it was bound
+    /// to arriving as the first argument.
+    fn bound_entry(
+        &mut self,
+        sym: &str,
+        recv: &Ty,
+        name: &str,
+        sig: &crate::ty::FnTy,
+        shape: u32,
+    ) -> String {
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+        let ret_outer = if sig.ret.is_num() { "double" } else { sig.ret.ll() };
+        let mut done = false;
 
-        // The closure's environment is one slot holding the receiver, laid out
-        // the way a lambda's capture is.
-        let p = self.t();
-        self.line(format!("{p} = getelementptr inbounds %Env.{env}, ptr %env, i32 0, i32 0"));
-        let this = self.t();
-        self.line(format!("{this} = load ptr, ptr {p}"));
-
-        // A closure's ABI passes every number as a double, so a helper that
-        // wants an integer converts here rather than at every call.
-        let mut args = vec![format!("ptr {this}")];
-        for (i, (pt, want)) in params.iter().zip(rt.params.iter().skip(1)).enumerate() {
-            let outer = if pt.is_num() { "double" } else { pt.ll() };
-            let v = self.coerce(&format!("%p{i}"), outer, want);
-            args.push(format!("{want} {v}"));
-        }
-
-        let ret_outer = if ret.is_num() { "double" } else { ret.ll() };
-        if rt.ret == "void" {
-            self.line(format!("call void @{helper}({})", args.join(", ")));
-        } else {
-            let r = self.t();
-            self.line(format!("{r} = call {} @{helper}({})", rt.ret, args.join(", ")));
-            if ret != Ty::Void {
-                let v = self.coerce(&r, rt.ret, ret_outer);
-                self.line(format!("ret {ret_outer} {v}"));
-                let body = std::mem::replace(&mut self.body, saved);
-                self.tmp = saved_tmp;
-                let decls = thunk_params(&params);
-                return format!(
-                    "\ndefine internal {ret_outer} @{sym}({decls}) #0 {{\nentry:\n{body}}}\n"
-                );
+        if let Ty::Shape(s) = recv.inner() {
+            // The value holds the method itself, so the entry is the load and
+            // the indirect call a field of function type already is.
+            let idx = self
+                .a
+                .shapes
+                .get(*s as usize)
+                .and_then(|sh| sh.field(name).map(|(i, _)| i))
+                .unwrap_or(0);
+            let fp = self.t();
+            self.line(format!(
+                "{fp} = getelementptr inbounds %S.{s}, ptr %data, i32 0, i32 {idx}"
+            ));
+            let clo = self.t();
+            self.line(format!("{clo} = load ptr, ptr {fp}"));
+            let code = self.t();
+            self.line(format!("{code} = load ptr, ptr {clo}"));
+            let ep = self.t();
+            self.line(format!("{ep} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 1"));
+            let env = self.t();
+            self.line(format!("{env} = load ptr, ptr {ep}"));
+            let mut parts = vec![format!("ptr {env}")];
+            for (i, p) in sig.params.iter().enumerate() {
+                let outer = if p.is_num() { "double" } else { p.ll() };
+                parts.push(format!("{outer} %p{i}"));
+            }
+            if ret_outer == "void" {
+                self.line(format!("call void {code}({})", parts.join(", ")));
+                self.line("ret void");
+            } else {
+                let r = self.t();
+                self.line(format!("{r} = call {ret_outer} {code}({})", parts.join(", ")));
+                self.line(format!("ret {ret_outer} {r}"));
+            }
+            done = true;
+        } else if let Some(m) = crate::api::method(recv.inner(), name) {
+            if let crate::api::Lower::Rt(helper, _) = m.lower {
+                if let Some(rt) = crate::rt::find(helper) {
+                    self.rt_used(helper);
+                    let mut parts = vec!["ptr %data".to_string()];
+                    for (i, (p, want)) in
+                        sig.params.iter().zip(rt.params.iter().skip(1)).enumerate()
+                    {
+                        let outer = if p.is_num() { "double" } else { p.ll() };
+                        let v = self.coerce(&format!("%p{i}"), outer, want);
+                        parts.push(format!("{want} {v}"));
+                    }
+                    if rt.ret == "void" {
+                        self.line(format!("call void @{helper}({})", parts.join(", ")));
+                    } else {
+                        let r = self.t();
+                        self.line(format!("{r} = call {} @{helper}({})", rt.ret, parts.join(", ")));
+                        if ret_outer != "void" {
+                            let v = self.coerce(&r, rt.ret, ret_outer);
+                            self.line(format!("ret {ret_outer} {v}"));
+                            done = true;
+                        }
+                    }
+                    if !done {
+                        self.line("ret void");
+                        done = true;
+                    }
+                }
             }
         }
-        self.line("ret void");
+        if !done {
+            // Nothing here could write the entry, which the checker refused
+            // before the program reached this point. A trap says so rather
+            // than a function that falls off its end.
+            self.rt_used("ts_oob");
+            self.line("call void @ts_oob(i64 0, i64 0)");
+            self.line("unreachable");
+        }
+
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        let decls = thunk_params(&params);
-        format!("\ndefine internal void @{sym}({decls}) #0 {{\nentry:\n{body}}}\n")
+        let _ = shape;
+        let decls = thunk_params(&sig.params);
+        format!("\ndefine internal {ret_outer} @{sym}({decls}) #0 {{\nentry:\n{body}}}\n")
     }
 
     fn fn_thunk(&mut self, name: &str) -> String {
@@ -2179,6 +2252,30 @@ impl<'a> Emitter<'a> {
                 self.line(format!("store ptr @{ed}, ptr {pd}"));
                 (clo, "ptr".into())
             }
+            // The witness: the value and the table of its methods bound to
+            // it, behind a pointer so a slot of an interface type is the eight
+            // bytes every other slot is.
+            RValue::IfaceNew { value, vtable } => {
+                let (v, _) = self.operand(b, value);
+                self.rt_used("ts_alloc");
+                let w = self.t();
+                self.line(format!("{w} = call ptr @ts_alloc(i64 16)"));
+                self.line(format!("store ptr {v}, ptr {w}"));
+                let tp = self.t();
+                self.line(format!("{tp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 1"));
+                self.line(format!("store ptr @{vtable}, ptr {tp}"));
+                (w, "ptr".into())
+            }
+            // A witness that is not there carries nothing, so the read is a
+            // helper rather than a load: `undefined` is the null pointer and
+            // the field of one faults.
+            RValue::IfaceData(o) => {
+                let (v, _) = self.operand(b, o);
+                self.rt_used("ts_iface_data");
+                let t = self.t();
+                self.line(format!("{t} = call ptr @ts_iface_data(ptr {v})"));
+                (t, "ptr".into())
+            }
             RValue::Tuple { shape, items } => {
                 let size = (items.len().max(1) * 8) as u64;
                 self.rt_used("ts_alloc");
@@ -2882,6 +2979,45 @@ impl<'a> Emitter<'a> {
                 self.call_line(&format!("{t} = "), &format!("{ret_ll} {f}({})", parts.join(", ")));
                 (t, ret_ll.into())
             }
+            // A method reached through a witness. Slot zero is the release
+            // for the value it carries, so the methods begin at one; what the
+            // slot holds is that method already bound, so the value goes in
+            // first and the call is a load and an indirect.
+            Callee::Bound { witness, slot } => {
+                let (w, _) = self.operand(b, witness);
+                let dp = self.t();
+                self.line(format!("{dp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 0"));
+                let data = self.t();
+                self.line(format!("{data} = load ptr, ptr {dp}"));
+                let tp = self.t();
+                self.line(format!("{tp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 1"));
+                let vt = self.t();
+                self.line(format!("{vt} = load ptr, ptr {tp}"));
+                let ep = self.t();
+                self.line(format!(
+                    "{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {}",
+                    slot + 1
+                ));
+                let f = self.t();
+                self.line(format!("{f} = load ptr, ptr {ep}"));
+                let ret_ll = want.as_ref().map(|(t, r)| t.ll_repr(*r)).unwrap_or("void");
+                let mut parts = vec![format!("ptr {data}")];
+                for a in args {
+                    let (v, ll) = self.operand(b, a);
+                    // A bound method's table entry takes every number as a
+                    // double, which is the convention a closure already has.
+                    let want_ll = if ll == "i64" { "double" } else { &ll };
+                    let v = self.coerce(&v, &ll, want_ll);
+                    parts.push(format!("{want_ll} {v}"));
+                }
+                if ret_ll == "void" {
+                    self.call_line("", &format!("void {f}({})", parts.join(", ")));
+                    return (String::new(), "void".into());
+                }
+                let t = self.t();
+                self.call_line(&format!("{t} = "), &format!("{ret_ll} {f}({})", parts.join(", ")));
+                (t, ret_ll.into())
+            }
             Callee::Intrinsic(name, ret) => {
                 // One instruction, and it cannot throw, so the builder never
                 // gives it an edge. An edge left set here would be picked up
@@ -3281,7 +3417,7 @@ fn eops_symbol(ty: &Ty) -> String {
 
 /// A bound method's parameter list, in the form a closure is called with.
 fn thunk_params(params: &[Ty]) -> String {
-    let mut decls = vec!["ptr %env".to_string()];
+    let mut decls = vec!["ptr %data".to_string()];
     for (i, p) in params.iter().enumerate() {
         let outer = if p.is_num() { "double" } else { p.ll() };
         decls.push(format!("{outer} %p{i}"));
@@ -3488,6 +3624,7 @@ pub const PRELUDE: &str = r#"
 ; list here drifted from the uses and produced IR naming a symbol the module
 ; had never heard of.
 %TsElemOps = type { ptr, ptr, i32 }
+%TsIface = type { ptr, ptr }
 
 ; The bytes an `ArrayBuffer` owns, and the wasm memory that is one under a
 ; surface of its own. Both are here rather than reached through a helper

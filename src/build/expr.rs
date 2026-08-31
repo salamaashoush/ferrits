@@ -359,14 +359,12 @@ impl<'a> Builder<'a> {
             return (rv, ty, repr);
         }
         // A value with the methods a structural type names becomes a witness:
-        // an object of that layout whose fields are those methods bound to the
-        // value. The layout is not the value's, so nothing here can be a
-        // retyping; what crosses is one object and one closure per method,
-        // built where the concrete type is still in hand.
-        if let Ty::Shape(i) = want.inner() {
-            if !matches!(ty.inner(), Ty::Shape(_) | Ty::Undef | Ty::Null | Ty::Never)
-                && self.a.is_method_shape(*i)
-            {
+        // the value itself and the table of those methods bound to it. The
+        // layout is not the value's, so nothing here is a retyping; what the
+        // witness keeps is the value, which is why comparing two of them is
+        // comparing what crossed in.
+        if let Ty::Iface(i) = want.inner() {
+            if !matches!(ty.inner(), Ty::Iface(_) | Ty::Undef | Ty::Null | Ty::Never) {
                 return self.witness(rv, ty, repr, *i, want, wr);
             }
         }
@@ -511,34 +509,14 @@ impl<'a> Builder<'a> {
         want: &Ty,
         wr: Repr,
     ) -> (RValue, Ty, Repr) {
-        let recv = self.materialise(rv, ty.clone(), repr);
-        let Some(sh) = self.a.shapes.get(shape as usize).cloned() else {
-            return (RValue::Use(recv), want.clone(), wr);
-        };
-        let mut fields = Vec::new();
-        for f in &sh.fields {
-            let env_shape = self.envs.len() as u32;
-            self.envs.push(vec![crate::mir::EnvSlot {
-                ll: ty.inner().ll_repr(Repr::F64),
-                ty: ty.inner().clone(),
-                cell: false,
-            }]);
-            let func = format!(
-                "ts.bound.{}.{}",
-                crate::emit::sanitise_ty(&format!("{}", ty.inner())),
-                crate::infer::sanitise_name(&f.name)
-            );
-            self.method_thunks.insert(
-                func.clone(),
-                (ty.inner().clone(), f.name.clone(), env_shape),
-            );
-            fields.push(self.into_temp(
-                RValue::Closure { func, env: vec![recv.clone()], env_shape },
-                f.ty.clone(),
-                Repr::F64,
-            ));
-        }
-        (RValue::Object { shape, fields }, want.clone(), wr)
+        let value = self.materialise(rv, ty.clone(), repr);
+        let vtable = format!(
+            "vt.{}.{}",
+            shape,
+            crate::emit::sanitise_ty(&format!("{}", ty.inner()))
+        );
+        self.witnesses.insert(vtable.clone(), (ty.inner().clone(), shape));
+        (RValue::IfaceNew { value, vtable }, want.clone(), wr)
     }
 
     /// `x === y` where one side is a tagged cell and the other is a value of
@@ -1200,6 +1178,29 @@ impl<'a> Builder<'a> {
                         (RValue::Unary(UnOp::Not, v), Ty::Bool, Repr::Int)
                     }
                 });
+            }
+        }
+
+        // A witness compared with anything. TypeScript's coercion into a
+        // structural type is nothing at run time, so the two sides of
+        // `sink === process.stdout` are one reference there; here the witness
+        // is beside the value rather than being it, and what the comparison
+        // reads is the value it carries. Two witnesses over one value are then
+        // equal to each other and to the value, which is what node answers.
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            let witness = |t: &Ty| matches!(t.inner(), Ty::Iface(_));
+            if witness(&lt) || witness(&rt) {
+                let l = if witness(&lt) {
+                    self.into_temp(RValue::IfaceData(l), Ty::Undef, Repr::F64)
+                } else {
+                    l
+                };
+                let r = if witness(&rt) {
+                    self.into_temp(RValue::IfaceData(r), Ty::Undef, Repr::F64)
+                } else {
+                    r
+                };
+                return Ok((RValue::Binary(op, l, r), Ty::Bool, Repr::Int));
             }
         }
 

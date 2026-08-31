@@ -189,7 +189,17 @@ impl Analysis {
     /// value as well, and what it carries is code.
     pub fn is_method_shape(&self, i: u32) -> bool {
         let Some(sh) = self.shapes.get(i as usize) else { return false };
-        !sh.fields.is_empty() && sh.fields.iter().all(|f| matches!(f.ty, Ty::Fn(_)))
+        sh.iface && !sh.fields.is_empty() && sh.fields.iter().all(|f| matches!(f.ty, Ty::Fn(_)))
+    }
+
+    /// The type a named or written-out layout is.
+    ///
+    /// A layout whose members are all methods is not a layout any value has:
+    /// it is what a value satisfies by having them, and a slot of it holds a
+    /// witness. Everything else is the layout itself, so an options bag stays
+    /// a set of offsets and pays nothing.
+    pub fn shape_ty(&self, i: u32) -> Ty {
+        if self.is_method_shape(i) { Ty::Iface(i) } else { Ty::Shape(i) }
     }
 
     /// A type as a reader would write it, which is what an error has to say.
@@ -245,6 +255,10 @@ impl Analysis {
                     Ok(())
                 }
                 _ => write!(f, "{t}"),
+            },
+            Ty::Iface(i) => match self.shapes.get(*i as usize).and_then(|s| s.name.as_ref()) {
+                Some(n) => f.write_str(n),
+                None => self.write_ty(f, &Ty::Shape(*i), d),
             },
             Ty::Shape(i) => match self.shapes.get(*i as usize) {
                 Some(sh) => match &sh.name {
@@ -652,6 +666,15 @@ pub struct ExportVal {
 #[derive(Clone, Default)]
 pub struct Shape {
     pub name: Option<String>,
+    /// Every member of this type was written as a method, `write(c): void`
+    /// rather than `write: (c) => void`, which is what makes it a type a value
+    /// satisfies by having them rather than a layout a value has.
+    ///
+    /// The two spellings are one type in TypeScript and two here, and the
+    /// interning key says so: a record of function-typed properties is spread,
+    /// indexed and built as a literal, and none of that is what a witness is
+    /// for. `ROADMAP.md` names the difference.
+    pub iface: bool,
     pub fields: Vec<Field>,
     pub size: u64,
     /// The order JavaScript enumerates these properties in: integer-like keys

@@ -2202,7 +2202,13 @@ impl<'a> Infer<'a> {
     /// like it was not there at all.
     pub(super) fn callable_field(&self, recv: &Ty, prop: &str) -> Option<(Box<crate::ty::FnTy>, bool)> {
         let ty = match recv {
-            Ty::Shape(i) => self.a.shapes.get(*i as usize)?.field(prop).map(|(_, f)| &f.ty),
+            // An interface's members are the layout's fields, and a call
+            // through one goes to the witness's table rather than to a slot of
+            // the value. Which of the two it is belongs to the builder; what
+            // the signature is, is the same question either way.
+            Ty::Shape(i) | Ty::Iface(i) => {
+                self.a.shapes.get(*i as usize)?.field(prop).map(|(_, f)| &f.ty)
+            }
             Ty::Class(c) => self.a.classes.get(c)?.field(prop).map(|(_, f)| &f.ty),
             _ => None,
         }?;

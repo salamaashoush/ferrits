@@ -53,6 +53,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // that reaches a helper building an `unknown` calls it.
     rt("ts_set_unknown_layout", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_closure_new", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // A witness: the value that crossed into a structural type, and letting go
+    // of one. Slot zero of its table is the release for that value.
+    rt("ts_iface_data", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_iface_drop", "void", &["ptr"], Flag::NOUNWIND),
     // A tagged value compared with one of its members, for the two members
     // whose equality is not their pointer's: a string compares by content and
     // a number lives in a cell whose address is fresh at every widening. The

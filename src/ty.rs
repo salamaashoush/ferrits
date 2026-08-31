@@ -44,6 +44,22 @@ pub enum Ty {
     /// `Analysis::shapes`, and shapes with identical field lists are shared.
     Shape(u32),
     Fn(Box<FnTy>),
+    /// A structural type whose members are all methods: what a program writes
+    /// to say "anything I can write to" without naming what it is.
+    ///
+    /// The index is the layout in `Analysis::shapes` that holds the method
+    /// list, and no value ever has that layout. A value satisfies one by
+    /// having the methods, and its own layout is not this one, so what a slot
+    /// of this type holds is a witness: the value and the table of its methods
+    /// bound to it.
+    ///
+    /// The pair is behind a pointer rather than being two words in the slot,
+    /// which keeps every local, field and element eight bytes wide. What it
+    /// buys over an object of the interface's own layout is identity:
+    /// `sink === process.stdout` reads the value out of the witness and
+    /// compares that, so it answers what TypeScript answers, where a coercion
+    /// is erased and the two are one reference.
+    Iface(u32),
     /// `T | null`, `T | undefined`, or both. `undefined` is the null pointer
     /// and `null` is a distinct singleton address, so `x === null` and
     /// `x === undefined` give the answers JavaScript gives. Pointer-shaped `T`
@@ -616,6 +632,7 @@ impl Ty {
             Ty::Str
                 | Ty::StrLit(_)
                 | Ty::StrSet(_)
+                | Ty::Iface(_)
                 | Ty::Union(_)
                 | Ty::Sum(_)
                 | Ty::Unknown
@@ -798,6 +815,7 @@ impl std::fmt::Display for Ty {
             Ty::TypedArray(p) => f.write_str(p.name()),
             Ty::Class(n) => f.write_str(n),
             Ty::Shape(i) => write!(f, "object#{i}"),
+            Ty::Iface(i) => write!(f, "interface#{i}"),
             Ty::Opt(t, n) => {
                 write!(f, "{t}")?;
                 if n.null {

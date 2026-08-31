@@ -570,6 +570,23 @@ void ts_free(void *p, int64_t size);
 void ts_obj_dup(void *p);
 int32_t ts_obj_release(void *p);
 void *ts_closure_new(void *code, void *env);
+
+// A witness: a value and the table of its methods bound to it.
+//
+// A value satisfies a structural type by having its methods, and its own
+// layout is not that type's, so a slot of that type holds one of these rather
+// than the value. The pair is behind a pointer so every slot stays eight
+// bytes, and `data` is the value that crossed in, which is what makes
+// `sink === process.stdout` the comparison it looks like.
+//
+// Slot zero of the table is the release for `data` and the methods begin at
+// one; `src/emit.rs` writes both.
+typedef struct TsIface {
+  void *data;
+  void *const *vt;
+} TsIface;
+void *ts_iface_data(void *w);
+void ts_iface_drop(void *p);
 void ts_closure_drop(void *p);
 void ts_box_drop(void *p);
 

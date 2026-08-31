@@ -318,10 +318,7 @@ impl<'a> Infer<'a> {
             //
             // A layout of data members is not this: it stays what it is, and
             // an options bag pays nothing.
-            (g, Ty::Shape(i))
-                if !matches!(g, Ty::Shape(_) | Ty::Undef | Ty::Null | Ty::Never)
-                    && self.a.is_method_shape(*i) =>
-            {
+            (g, Ty::Iface(i)) if !matches!(g, Ty::Undef | Ty::Null | Ty::Never) => {
                 self.satisfies(g, *i)
             }
             // A layout that begins with another layout is one of them, the
@@ -388,6 +385,13 @@ impl<'a> Infer<'a> {
 
     /// The signature of a method on a value, where a witness can call it.
     pub(super) fn bound_method(&self, got: &Ty, name: &str) -> Option<crate::ty::FnTy> {
+        // A layout already holds the method as a field, so what a witness over
+        // one carries is a load and a call rather than a thunk.
+        if let Ty::Shape(s) = got.inner() {
+            let (_, f) = self.a.shapes.get(*s as usize)?.field(name)?;
+            let Ty::Fn(sig) = &f.ty else { return None };
+            return Some((**sig).clone());
+        }
         let m = crate::api::method(got.inner(), name)?;
         if !crate::api::thunkable(m) {
             return None;
