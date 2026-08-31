@@ -157,6 +157,15 @@ compile error naming it, because there is no code behind the declaration to
 call, and laying out memory according to an assertion is how this segfaults on
 someone else's package.
 
+That refusal is currently wider than it should be. A declaration and the
+implementation beside it are a pair, and resolution returns one path, so
+`./m.js` next to an `m.d.ts` and a package shipping `main` with `types` both
+find the declaration, drop the code and are refused. Node runs both.
+A `tsconfig.json` is not read at all, so a `paths` alias does not resolve, and
+a `.json` import is refused by a message about resolution rather than about the
+format. `NEXT-MODULES.md` measures all of it and says what the shape should
+be.
+
 ## The node surface
 
 Every method, static, global and node module is one line in `src/api/`, and
@@ -603,6 +612,7 @@ benchmarks/    Perry's suite, vendored; run.sh and verify.sh,
                client both server benchmarks drive,
                todo/ for a JSON API against bun, node and axum,
                json/ for the reader and the writer against serde_json,
+               modules/ for a generated module graph against node and bun,
                net/, dgram/ and dns/ for the sockets
 ```
 
@@ -611,4 +621,7 @@ traps already paid for. `NEXT-IO.md` covers the loop, files, sockets, HTTP and w
 is left after them; `NEXT-PERF.md` the optimiser and its numbers;
 `NEXT-CONCURRENCY.md` tasks, cancellation and structured concurrency;
 `NEXT-HTTP.md` `JSON.parse`, the request body and what an API server still
-needs; `NEXT-WASM.md` the module format, the translation and `node:wasi`.
+needs. `NEXT-WASM.md` covers the module format, the translation and
+`node:wasi`. `NEXT-MODULES.md` covers what a module graph costs, the
+declaration a `.js` is typed by, `.json` as a constant, and folding a computed
+`import()`.
