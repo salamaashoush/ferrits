@@ -155,6 +155,17 @@ run_engine() { # <engine> <file>
   esac
 }
 
+# What the engines run for this program.
+#
+# A `.reference.ts` beside it is the same program written the way an engine can
+# run it, which is what a `.wasm` module with WASI imports needs: node cannot
+# wire an import object through the ESM integration, so its half reads the
+# bytes and instantiates them by hand. Both files are checked by `tsc`.
+engine_file() { # <file>
+  local ref="${1%.ts}.reference.ts"
+  if [ -e "$ref" ]; then echo "$ref"; else echo "$1"; fi
+}
+
 # `examples/extensions/*.reference.ts` are ordinary TypeScript programs the
 # engines run; the extension files beside them are not, and `test.sh` is what
 # checks those against these.
@@ -176,6 +187,8 @@ one() {
   # nothing to compare against tsllvm here, so what is left is the two engines
   # against each other and `tsc` against both, and `test.sh` is where the
   # extension beside it is compared to this one.
+  local ef
+  ef=$(engine_file "$f")
   native=1
   if grep -q '^// engines-only:' "$f"; then
     native=0
@@ -206,7 +219,7 @@ one() {
       continue
     fi
     compared+=("$e")
-    run_engine "$e" "$f" > "$work/$e"
+    run_engine "$e" "$ef" > "$work/$e"
     # Nothing native to compare against, so the first engine to run stands in
     # for it and the rest have to agree with that.
     [ $native -eq 0 ] && [ ! -e "$work/mine" ] && cp "$work/$e" "$work/mine"
@@ -223,6 +236,9 @@ one() {
     fi
   done
   check_tsc "$f" >> "$res" 2>&1 || echo "FAIL  $f: tsc" >> "$res"
+  if [ "$ef" != "$f" ]; then
+    check_tsc "$ef" >> "$res" 2>&1 || echo "FAIL  $ef: tsc" >> "$res"
+  fi
   if [ $native -eq 1 ]; then
     echo "ok    $f (vs ${compared[*]}${TSC:+, tsc --strict}$note)" >> "$res"
   else
@@ -237,7 +253,7 @@ one() {
 JOBS=${JOBS:-$(nproc 2>/dev/null || echo 4)}
 root=$work
 mkdir -p "$root/res"
-for f in examples/*.ts examples/conformance/*.ts examples/async/*.ts \
+for f in examples/*.ts examples/conformance/*.ts examples/async/*.ts examples/wasm/*/main.ts \
          examples/extensions/*.reference.ts examples/modules/*/main.ts; do
   [ -e "$f" ] || continue
   one "$f" &

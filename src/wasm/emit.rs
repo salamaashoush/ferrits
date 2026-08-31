@@ -1,0 +1,2492 @@
+//! One wasm module, as the LLVM functions a call to it goes to.
+//!
+//! Written as IR rather than through the mid-level representation for the
+//! reason `src/regex/emit.rs` is: everything here is below what that
+//! describes. A wasm value is an `i32`, an `i64`, a `float` or a `double` in a
+//! register, a local is an `alloca` that `mem2reg` promotes, and nothing in a
+//! linear memory is counted. Going through the MIR would carry every wasm
+//! number as this compiler's `number`, which is an `i64` or a `double`, and
+//! pay a truncation on every `i32.add` in the module.
+//!
+//! The stack machine does not survive translation. The operand stack is a
+//! compile-time `Vec` of SSA names, so `local.get 0; local.get 1; i32.add` is
+//! one `add` with two operands and no stack at run time.
+//!
+//! Structured control flow does not survive either. `block`, `loop` and `if`
+//! open a scope with a label and a set of slots, `br n` stores into the n-th
+//! enclosing scope's slots and jumps to its label, and `mem2reg` turns the
+//! slots into the phi nodes the shape always was. Building phis here instead
+//! would mean knowing a block's predecessors before the scope closes, which
+//! one pass over a wasm body does not.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use super::*;
+
+const PAGE: u64 = 65536;
+
+/// The largest table this compiler lays out, in entries.
+///
+/// A table is three arrays in the module's own storage rather than an
+/// allocation, so its size is a compile-time number. A module wanting more is
+/// refused by name rather than given a smaller table than it asked for.
+const MAX_TABLE: u64 = 1 << 20;
+
+/// What one export gives the TypeScript that imports the module.
+#[derive(Clone, Debug)]
+pub enum Surface {
+    Func { index: u32, ty: FuncTy },
+    Memory,
+    Global { index: u32, ty: ValTy, mutable: bool },
+    Table,
+}
+
+/// A module the loader read, and what the rest of the compiler asks of it.
+#[derive(Clone, Debug)]
+pub struct Instance {
+    pub id: u32,
+    pub module: Module,
+    /// How the file was written in the `import`, for an error naming it.
+    pub path: String,
+    /// The file and the span of the `import` that reached it, which is where a
+    /// refusal is reported: a wasm binary has no lines to point at, so the
+    /// message carries the byte offset and the caret goes on the specifier.
+    pub from: (u32, u32, u32),
+}
+
+impl Instance {
+    pub fn surface(&self, name: &str) -> Option<Surface> {
+        let e = self.module.export(name)?;
+        Some(match e.kind {
+            ExternKind::Func => {
+                Surface::Func { index: e.index, ty: self.module.func_ty(e.index)?.clone() }
+            }
+            ExternKind::Memory => Surface::Memory,
+            ExternKind::Global => {
+                let (ty, mutable) = self.module.global_ty(e.index)?;
+                Surface::Global { index: e.index, ty, mutable }
+            }
+            ExternKind::Table => Surface::Table,
+        })
+    }
+
+    /// The symbol a call to this export goes to.
+    pub fn wrapper(&self, name: &str) -> Option<String> {
+        let k = self.module.exports.iter().position(|e| e.name == name)?;
+        Some(format!("ts.wasm.{}.x{k}", self.id))
+    }
+
+    pub fn init_symbol(&self) -> String {
+        format!("ts.wasm.{}.init", self.id)
+    }
+
+    pub fn memory_symbol(&self) -> String {
+        format!("ts.wasm.{}.mem", self.id)
+    }
+
+    pub fn global_symbol(&self, index: u32) -> String {
+        format!("ts.wasm.{}.g{index}", self.id)
+    }
+}
+
+/// What one module compiles to, and what the emitter around it has to know.
+pub struct Emitted {
+    pub ir: String,
+    /// Wrappers a `Callee::Static` may reach that can throw a trap, so the
+    /// unwinding fixpoint has them as seeds. Being wrong the permissive way
+    /// deletes the landing pad a `try` around a wasm call needs.
+    pub unwinding: Vec<String>,
+    pub rt_used: BTreeSet<&'static str>,
+    pub intrinsics: BTreeSet<String>,
+    /// Whether anything here needs the unwind-table attribute group.
+    pub unwinds: bool,
+}
+
+impl Emitted {
+    /// The empty one a program with no wasm in it has, and the accumulator the
+    /// modules of a program that does are folded into.
+    pub fn empty() -> Emitted {
+        Emitted::new()
+    }
+
+    /// One more module's output, added to what is already there.
+    pub fn absorb(&mut self, other: Emitted) {
+        self.ir.push_str(&other.ir);
+        self.unwinding.extend(other.unwinding);
+        self.rt_used.extend(other.rt_used);
+        self.intrinsics.extend(other.intrinsics);
+        self.unwinds |= other.unwinds;
+    }
+
+    fn new() -> Emitted {
+        Emitted {
+            ir: String::new(),
+            unwinding: Vec::new(),
+            rt_used: BTreeSet::new(),
+            intrinsics: BTreeSet::new(),
+            unwinds: false,
+        }
+    }
+}
+
+/// The trap messages, which are node's own words. A program catches a trap
+/// with an ordinary `try` and prints what it says, so these are observable and
+/// the reference for them is the engine rather than taste.
+const TRAPS: &[(&str, &str)] = &[
+    ("unreachable", "unreachable"),
+    ("oob", "memory access out of bounds"),
+    ("divzero", "divide by zero"),
+    ("divrange", "divide result unrepresentable"),
+    ("badconv", "float unrepresentable in integer range"),
+    ("tableoob", "table index is out of bounds"),
+    ("nullfn", "null function or function signature mismatch"),
+    ("sig", "function signature mismatch"),
+    ("uninit", "uninitialized element"),
+];
+
+/// The message constants and the layouts, written once for a program however
+/// many wasm modules it names.
+pub fn preamble() -> String {
+    let mut s = String::new();
+    s.push_str("\n; --- WebAssembly ---\n");
+    for (slug, text) in TRAPS {
+        let _ = writeln!(
+            s,
+            "@ts.wasm.msg.{slug} = private unnamed_addr constant [{} x i8] c\"{}\\00\"",
+            text.len() + 1,
+            text
+        );
+    }
+    s
+}
+
+// ------------------------------------------------------------- compiling
+
+pub fn module_ir(inst: &Instance, tags: (&str, &str)) -> WResult<Emitted> {
+    let m = &inst.module;
+    let mut e = Emitted::new();
+    check_supported(inst)?;
+
+    // The canonical numbering `call_indirect` compares against: wasm's type
+    // equality is structural, so one type written twice is one type at a call
+    // site.
+    let mut canon: Vec<u32> = Vec::with_capacity(m.types.len());
+    let mut seen: Vec<&FuncTy> = Vec::new();
+    for t in &m.types {
+        match seen.iter().position(|s| *s == t) {
+            Some(i) => canon.push(i as u32),
+            None => {
+                seen.push(t);
+                canon.push(seen.len() as u32 - 1);
+            }
+        }
+    }
+
+    let mut ir = String::new();
+    let _ = writeln!(ir, "\n; {}", inst.path);
+    storage(inst, &mut ir)?;
+
+    for k in 0..m.funcs.len() {
+        let index = m.imported_funcs + k as u32;
+        let g = Gen::new(inst, &canon, index, tags)?;
+        ir.push_str(&g.function(&mut e)?);
+    }
+
+    ir.push_str(&init_fn(inst, &mut e)?);
+    for k in 0..m.exports.len() {
+        ir.push_str(&wrapper(inst, k, &mut e)?);
+    }
+
+    e.ir = ir;
+    Ok(e)
+}
+
+/// What this compiler does not build, said before anything is emitted so the
+/// message names the construct rather than failing halfway through a body.
+fn check_supported(inst: &Instance) -> WResult<()> {
+    let m = &inst.module;
+    for i in &m.imports {
+        let ExternTy::Func(t) = i.ty else {
+            let what = match i.ty {
+                ExternTy::Memory(_) => "memory",
+                ExternTy::Table(..) => "table",
+                _ => "global",
+            };
+            return Err(Refusal::at(
+                i.offset,
+                format!("an imported {what}: this compiler builds a module's own {what} only"),
+            ));
+        };
+        let Some(call) = super::wasi::find(&i.module, &i.name) else {
+            return Err(Refusal::at(
+                i.offset,
+                if super::wasi::is_wasi(&i.module) {
+                    format!("`{}.{}` is not a call preview 1 has", i.module, i.name)
+                } else {
+                    format!(
+                        "`{}.{}`: this compiler resolves an imported function only against `wasi_snapshot_preview1`",
+                        i.module, i.name
+                    )
+                },
+            ));
+        };
+        if call.todo {
+            return Err(Refusal::at(
+                i.offset,
+                format!("`{}.{}` is declared and not built yet", i.module, i.name),
+            ));
+        }
+        let want = m.types.get(t as usize);
+        if want.is_none_or(|w| w.params != call.params || w.results != call.results) {
+            return Err(Refusal::at(
+                i.offset,
+                format!("`{}.{}` is imported with a signature preview 1 does not give it", i.module, i.name),
+            ));
+        }
+    }
+    if m.memories.len() > 1 {
+        return Err(Refusal::at(0, "a module with more than one memory"));
+    }
+    Ok(())
+}
+
+/// The memory's initial and maximum size in pages.
+pub fn mem_pages(m: &Module) -> Option<(u64, u64)> {
+    let l = m.memory()?;
+    // No declared maximum is the whole 32-bit space. Nothing is committed for
+    // it: the buffer is allocated at its current size and `grow` transfers
+    // into a larger one, which is what node does too.
+    let max = u64::from(l.max.unwrap_or(0x1_0000));
+    Some((u64::from(l.min), max.max(u64::from(l.min))))
+}
+
+fn storage(inst: &Instance, ir: &mut String) -> WResult<()> {
+    let m = &inst.module;
+    let id = inst.id;
+    if m.memory().is_some() {
+        let _ = writeln!(ir, "@ts.wasm.{id}.mem = internal global ptr null");
+    }
+    for (k, g) in m.globals.iter().enumerate() {
+        let index = m.imported_globals + k as u32;
+        let init = match g.init {
+            ConstExpr::I32(v) => format!("{v}"),
+            ConstExpr::I64(v) => format!("{v}"),
+            ConstExpr::F32(b) => float_const(u64::from(b), true),
+            ConstExpr::F64(b) => float_const(b, false),
+            ConstExpr::NullRef => "-1".to_string(),
+            ConstExpr::FuncRef(f) => format!("{f}"),
+            // An imported global is refused above, and the specification
+            // allows no other `global.get` in an initialiser, so nothing can
+            // reach this.
+            ConstExpr::Global(_) => "0".to_string(),
+        };
+        let _ = writeln!(ir, "@ts.wasm.{id}.g{index} = internal global {} {init}", g.ty.ll());
+    }
+
+    // Every function's canonical type and address. A `funcref` value is the
+    // function's own index, so `ref.func` allocates nothing and a table entry
+    // is three words this already knows.
+    let total = m.total_funcs();
+    if total > 0 && (!m.elems.is_empty() || uses_funcrefs(m)) {
+        let tys: Vec<String> = (0..total).map(|f| format!("i32 {}", canonical_of(m, f))).collect();
+        let ptrs: Vec<String> =
+            (0..total).map(|f| format!("ptr @{}", func_symbol(id, m, f))).collect();
+        let _ = writeln!(ir, "@ts.wasm.{id}.ftype = internal unnamed_addr constant [{total} x i32] [{}]", tys.join(", "));
+        let _ = writeln!(ir, "@ts.wasm.{id}.fptr = internal unnamed_addr constant [{total} x ptr] [{}]", ptrs.join(", "));
+    }
+
+    for (k, (_, l)) in m.tables.iter().enumerate() {
+        let n = u64::from(l.max.unwrap_or(l.min)).max(u64::from(l.min));
+        if n > MAX_TABLE {
+            return Err(Refusal::at(
+                0,
+                format!("a table of {n} entries, where this compiler lays out at most {MAX_TABLE}"),
+            ));
+        }
+        let n = n.max(1) as usize;
+        // What the element segments put there, worked out here rather than at
+        // instantiation: every offset is a constant and every entry is a
+        // function index, so the three arrays are known before the program
+        // runs and cost nothing when it does.
+        let mut entries: Vec<Option<u32>> = vec![None; n];
+        let mut filled = false;
+        for e in &m.elems {
+            if e.table != k as u32 {
+                continue;
+            }
+            let Some(ConstExpr::I32(at)) = e.offset else { continue };
+            let at = at as i64;
+            if at < 0 || at as usize + e.funcs.len() > n {
+                return Err(Refusal::at(
+                    0,
+                    format!("an element segment filling {}..{} of a table of {n}", at, at as usize + e.funcs.len()),
+                ));
+            }
+            for (j, f) in e.funcs.iter().enumerate() {
+                entries[at as usize + j] = if *f == u32::MAX { None } else { Some(*f) };
+                filled = true;
+            }
+        }
+        if filled {
+            let idx: Vec<String> = entries
+                .iter()
+                .map(|e| format!("i32 {}", e.map_or(-1i64, i64::from)))
+                .collect();
+            let tys: Vec<String> = entries
+                .iter()
+                .map(|e| format!("i32 {}", e.map_or(0, |f| canonical_of(m, f) + 1)))
+                .collect();
+            let fps: Vec<String> = entries
+                .iter()
+                .map(|e| match e {
+                    Some(f) => format!("ptr @{}", func_symbol(id, m, *f)),
+                    None => "ptr null".to_string(),
+                })
+                .collect();
+            let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.idx = internal global [{n} x i32] [{}]", idx.join(", "));
+            let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.ty = internal global [{n} x i32] [{}]", tys.join(", "));
+            let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.fp = internal global [{n} x ptr] [{}]", fps.join(", "));
+        } else {
+            let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.idx = internal global [{n} x i32] zeroinitializer");
+            let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.ty = internal global [{n} x i32] zeroinitializer");
+            let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.fp = internal global [{n} x ptr] zeroinitializer");
+        }
+        let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.n = internal global i64 {}", l.min);
+        let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.cap = internal unnamed_addr constant i64 {n}");
+    }
+
+    // A global export is the value it held when the module finished
+    // instantiating, not a window onto the module's own storage. That is
+    // node's ESM integration: a program that reads one after the module has
+    // written to it sees what it saw at the start.
+    for (k, e) in m.exports.iter().enumerate() {
+        if e.kind != ExternKind::Global {
+            continue;
+        }
+        let Some((ty, _)) = m.global_ty(e.index) else { continue };
+        let zero = if matches!(ty, ValTy::F32 | ValTy::F64) { "0.0" } else { "zeroinitializer" };
+        let _ = writeln!(ir, "@ts.wasm.{id}.gs{k} = internal global {} {zero}", ty.ll());
+    }
+
+    for (k, d) in m.datas.iter().enumerate() {
+        if !d.bytes.is_empty() {
+            let _ = writeln!(
+                ir,
+                "@ts.wasm.{id}.d{k} = private unnamed_addr constant [{} x i8] c\"{}\"",
+                d.bytes.len(),
+                escape(&d.bytes)
+            );
+        }
+        // An active segment is copied at instantiation and then behaves as
+        // dropped, which is what the specification says it is: `memory.init`
+        // over one traps rather than copying it a second time.
+        let live = if d.offset.is_none() { d.bytes.len() } else { 0 };
+        let _ = writeln!(ir, "@ts.wasm.{id}.dl{k} = internal global i64 {live}");
+    }
+    Ok(())
+}
+
+fn uses_funcrefs(m: &Module) -> bool {
+    m.code.iter().any(|c| {
+        c.body.iter().any(|i| {
+            matches!(
+                i,
+                Instr::RefFunc(_)
+                    | Instr::TableSet(_)
+                    | Instr::TableGrow(_)
+                    | Instr::TableFill(_)
+                    | Instr::TableInit { .. }
+            )
+        })
+    })
+}
+
+/// The canonical type id of a function, by its index in the whole space.
+fn canonical_of(m: &Module, f: u32) -> u32 {
+    let Some(ty) = m.func_ty(f) else { return 0 };
+    let mut seen: Vec<&FuncTy> = Vec::new();
+    for t in &m.types {
+        if !seen.contains(&t) {
+            seen.push(t);
+        }
+    }
+    seen.iter().position(|t| *t == ty).unwrap_or(0) as u32
+}
+
+/// The symbol of a function by its index in the whole space, imports first.
+fn func_symbol(id: u32, m: &Module, f: u32) -> String {
+    if f < m.imported_funcs {
+        let imp = m
+            .imports
+            .iter()
+            .filter(|i| matches!(i.ty, ExternTy::Func(_)))
+            .nth(f as usize);
+        match imp.and_then(|i| super::wasi::find(&i.module, &i.name)) {
+            Some(w) => w.symbol.to_string(),
+            None => format!("ts.wasm.{id}.missing{f}"),
+        }
+    } else {
+        format!("ts.wasm.{id}.f{f}")
+    }
+}
+
+fn escape(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b.is_ascii_graphic() && b != b'"' && b != b'\\' {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "\\{b:02X}");
+        }
+    }
+    out
+}
+
+/// LLVM writes a float constant as the bit pattern of the double it widens to.
+/// That is exact for every finite `f32` and keeps the payload of a NaN, which
+/// the specification does not pin and an engine does not either.
+fn float_const(bits: u64, single: bool) -> String {
+    if single {
+        let f = f32::from_bits(bits as u32);
+        if f.is_nan() {
+            // A double whose low bits are zero is what LLVM accepts for a
+            // `float`, and the widening of a quiet NaN is one.
+            return format!("0x{:016X}", f64::from(f).to_bits());
+        }
+        return format!("0x{:016X}", f64::from(f).to_bits());
+    }
+    format!("0x{bits:016X}")
+}
+
+// ------------------------------------------------------------- one body
+
+/// A value on the compile-time operand stack.
+#[derive(Clone, Debug)]
+pub(super) struct Val {
+    pub(super) v: String,
+    pub(super) t: ValTy,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Block,
+    Loop,
+    If,
+}
+
+/// One open `block`, `loop` or `if`, and the function's own scope.
+pub(super) struct Frame {
+    kind: Kind,
+    /// Where a `br` to this depth goes, and the slots it writes on the way.
+    br_label: String,
+    br_slots: Vec<String>,
+    br_tys: Vec<ValTy>,
+    /// Where falling off the end of the scope goes.
+    end_label: String,
+    end_slots: Vec<String>,
+    end_tys: Vec<ValTy>,
+    /// The `else` half of an `if`, and the values both halves start with.
+    else_label: String,
+    entry_params: Vec<Val>,
+    saw_else: bool,
+    height: usize,
+    /// Opened where control could reach it. A scope opened in unreachable code
+    /// is never resurrected: nothing branches into it, so its end has no
+    /// predecessor and what follows it is unreachable too.
+    live: bool,
+}
+
+pub(super) struct Gen<'a> {
+    pub(super) inst: &'a Instance,
+    pub(super) m: &'a Module,
+    pub(super) canon: &'a [u32],
+    pub(super) index: u32,
+    pub(super) ty: FuncTy,
+    pub(super) code: &'a Code,
+    pub(super) out: String,
+    pub(super) allocas: String,
+    pub(super) tmp: u32,
+    pub(super) lbl: u32,
+    pub(super) stack: Vec<Val>,
+    pub(super) frames: Vec<Frame>,
+    pub(super) reachable: bool,
+    pub(super) locals: Vec<(String, ValTy)>,
+    pub(super) traps: BTreeSet<&'static str>,
+    /// Slots free for reuse, by LLVM type. A scope's slots go back when it
+    /// closes, so nesting costs slots and a long function does not.
+    pub(super) free: BTreeMap<&'static str, Vec<String>>,
+    pub(super) slot_n: u32,
+    pub(super) rt: BTreeSet<&'static str>,
+    pub(super) intr: BTreeSet<String>,
+    /// Instructions that belong in the entry block after the allocas: the one
+    /// read of the memory's bytes and length a function that cannot move them
+    /// needs.
+    pub(super) prologue: String,
+    /// Nothing in this body can replace the buffer, so its length and its data
+    /// pointer are read once rather than at every access.
+    ///
+    /// Only `memory.grow` and a call can: a grow transfers into a new buffer,
+    /// and a call may reach one, or may reach TypeScript through an import and
+    /// be handed a `transfer`. Without this the header loads sit inside every
+    /// loop, because LLVM cannot prove a store *into* the memory does not land
+    /// on the header describing it.
+    pub(super) stable_mem: bool,
+    pub(super) cached: Option<(String, String)>,
+    /// The alias sets, which the emitter around this owns: the bytes share one
+    /// with every typed array, because that is what a program reaches them
+    /// with, and the header has one of its own.
+    pub(super) tbaa_mem: String,
+    pub(super) tbaa_hdr: String,
+}
+
+impl<'a> Gen<'a> {
+    fn new(
+        inst: &'a Instance,
+        canon: &'a [u32],
+        index: u32,
+        tags: (&str, &str),
+    ) -> WResult<Gen<'a>> {
+        let m = &inst.module;
+        let k = (index - m.imported_funcs) as usize;
+        let ty = m.func_ty(index).cloned().unwrap_or_default();
+        let code = &m.code[k];
+        Ok(Gen {
+            inst,
+            m,
+            canon,
+            index,
+            ty,
+            code,
+            out: String::new(),
+            allocas: String::new(),
+            tmp: 0,
+            lbl: 0,
+            stack: Vec::new(),
+            frames: Vec::new(),
+            reachable: true,
+            locals: Vec::new(),
+            traps: BTreeSet::new(),
+            free: BTreeMap::new(),
+            slot_n: 0,
+            rt: BTreeSet::new(),
+            intr: BTreeSet::new(),
+            prologue: String::new(),
+            stable_mem: !code.body.iter().any(|i| {
+                matches!(i, Instr::Call(_) | Instr::CallIndirect { .. } | Instr::MemoryGrow)
+            }),
+            cached: None,
+            tbaa_mem: tags.0.to_string(),
+            tbaa_hdr: tags.1.to_string(),
+        })
+    }
+
+    pub(super) fn t(&mut self) -> String {
+        self.tmp += 1;
+        format!("%t{}", self.tmp)
+    }
+
+    fn label(&mut self, tag: &str) -> String {
+        self.lbl += 1;
+        format!("{tag}{}", self.lbl)
+    }
+
+    pub(super) fn line(&mut self, s: impl AsRef<str>) {
+        let _ = writeln!(self.out, "  {}", s.as_ref());
+    }
+
+    fn open(&mut self, l: &str) {
+        let _ = writeln!(self.out, "{l}:");
+    }
+
+    pub(super) fn slot(&mut self, ll: &'static str) -> String {
+        if let Some(s) = self.free.get_mut(ll).and_then(Vec::pop) {
+            return s;
+        }
+        self.slot_n += 1;
+        let name = format!("%s{}", self.slot_n);
+        let _ = writeln!(self.allocas, "  {name} = alloca {ll}");
+        name
+    }
+
+    fn slots_for(&mut self, tys: &[ValTy]) -> Vec<String> {
+        tys.iter().map(|t| self.slot(t.ll())).collect()
+    }
+
+    fn release(&mut self, slots: &[String], tys: &[ValTy]) {
+        for (s, t) in slots.iter().zip(tys) {
+            self.free.entry(t.ll()).or_default().push(s.clone());
+        }
+    }
+
+    pub(super) fn push(&mut self, v: String, t: ValTy) {
+        self.stack.push(Val { v, t });
+    }
+
+    pub(super) fn pop(&mut self) -> WResult<Val> {
+        self.stack
+            .pop()
+            .ok_or_else(|| Refusal::at(self.code.offset, "an instruction reading an empty operand stack"))
+    }
+
+    pub(super) fn pop2(&mut self) -> WResult<(Val, Val)> {
+        let b = self.pop()?;
+        let a = self.pop()?;
+        Ok((a, b))
+    }
+
+    fn trap_to(&mut self, slug: &'static str) -> String {
+        self.traps.insert(slug);
+        format!("wtrap.{slug}")
+    }
+
+    /// Branch to a trap when `cond` holds, and carry on where it does not.
+    pub(super) fn guard(&mut self, cond: &str, slug: &'static str) {
+        let t = self.trap_to(slug);
+        let ok = self.label("ok");
+        self.line(format!("br i1 {cond}, label %{t}, label %{ok}, !prof !902"));
+        self.open(&ok);
+    }
+
+    fn block_ty(&self, b: BlockTy) -> WResult<(Vec<ValTy>, Vec<ValTy>)> {
+        Ok(match b {
+            BlockTy::Empty => (Vec::new(), Vec::new()),
+            BlockTy::Value(v) => (Vec::new(), vec![v]),
+            BlockTy::Func(i) => {
+                let t = self.m.types.get(i as usize).ok_or_else(|| {
+                    Refusal::at(self.code.offset, format!("a block naming type {i}, which the module does not have"))
+                })?;
+                (t.params.clone(), t.results.clone())
+            }
+        })
+    }
+}
+
+/// The LLVM return type of a wasm result list. Multi-value answers a literal
+/// struct, which is what LLVM's own multiple-return is.
+fn ret_ll(results: &[ValTy]) -> String {
+    match results.len() {
+        0 => "void".to_string(),
+        1 => results[0].ll().to_string(),
+        _ => format!("{{ {} }}", results.iter().map(|t| t.ll()).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+impl Gen<'_> {
+    fn function(mut self, e: &mut Emitted) -> WResult<String> {
+        let id = self.inst.id;
+        let sym = format!("ts.wasm.{id}.f{}", self.index);
+        let ty = self.ty.clone();
+
+        let mut params = Vec::new();
+        for (i, p) in ty.params.iter().enumerate() {
+            let name = format!("%L{i}");
+            let _ = writeln!(self.allocas, "  {name} = alloca {}", p.ll());
+            let _ = writeln!(self.allocas, "  store {} %p{i}, ptr {name}", p.ll());
+            params.push(format!("{} %p{i}", p.ll()));
+            self.locals.push((name, *p));
+        }
+        for (k, l) in self.code.locals.clone().iter().enumerate() {
+            let name = format!("%L{}", ty.params.len() + k);
+            let zero = match l {
+                ValTy::F32 | ValTy::F64 => "0.0",
+                ValTy::V128 => "zeroinitializer",
+                _ => "0",
+            };
+            let _ = writeln!(self.allocas, "  {name} = alloca {}", l.ll());
+            let _ = writeln!(self.allocas, "  store {} {zero}, ptr {name}", l.ll());
+            self.locals.push((name, *l));
+        }
+
+        let exit = self.label("exit");
+        let ret_slots = self.slots_for(&ty.results);
+        self.frames.push(Frame {
+            kind: Kind::Block,
+            br_label: exit.clone(),
+            br_slots: ret_slots.clone(),
+            br_tys: ty.results.clone(),
+            end_label: exit,
+            end_slots: ret_slots,
+            end_tys: ty.results.clone(),
+            else_label: String::new(),
+            entry_params: Vec::new(),
+            saw_else: false,
+            height: 0,
+            live: true,
+        });
+
+        let body = self.code.body.clone();
+        let start = self.label("b");
+        self.line(format!("br label %{start}"));
+        self.open(&start);
+        for i in &body {
+            self.step(i)?;
+        }
+        if !self.frames.is_empty() {
+            return Err(Refusal::at(self.code.offset, "a function body whose scopes are not all closed"));
+        }
+
+        // The last `end` opened the exit block and put the results on the
+        // stack, so what is left is the return itself.
+        let rt = ret_ll(&ty.results);
+        match ty.results.len() {
+            0 => self.line("ret void"),
+            1 => {
+                let v = self.pop()?;
+                self.line(format!("ret {} {}", v.t.ll(), v.v));
+            }
+            n => {
+                let mut vals = Vec::new();
+                for _ in 0..n {
+                    vals.push(self.pop()?);
+                }
+                vals.reverse();
+                let mut acc = "poison".to_string();
+                for (k, v) in vals.iter().enumerate() {
+                    let t = self.t();
+                    self.line(format!("{t} = insertvalue {rt} {acc}, {} {}, {k}", v.t.ll(), v.v));
+                    acc = t;
+                }
+                self.line(format!("ret {rt} {acc}"));
+            }
+        }
+
+        for slug in self.traps.clone() {
+            self.open(&format!("wtrap.{slug}"));
+            self.line(format!("call void @ts_wasm_trap(ptr @ts.wasm.msg.{slug})"));
+            self.line("unreachable");
+        }
+
+        let unwinds = !self.traps.is_empty() || self.calls_out();
+        e.rt_used.extend(self.rt.iter().copied());
+        if !self.traps.is_empty() {
+            e.rt_used.insert("ts_wasm_trap");
+        }
+        e.intrinsics.extend(self.intr.iter().cloned());
+        e.unwinds |= unwinds;
+
+        // A wasm loop with no exit is a legal program that has to keep
+        // looping, so these carry `nounwind` where they can and never
+        // `mustprogress`, which would let the optimiser delete one.
+        let attrs = if unwinds { "#3" } else { "#2" };
+        let mut out = String::new();
+        let _ = writeln!(out, "\ndefine internal {rt} @{sym}({}) {attrs} {{", params.join(", "));
+        let _ = writeln!(out, "entry:");
+        out.push_str(&self.allocas);
+        out.push_str(&self.prologue);
+        out.push_str(&self.out);
+        let _ = writeln!(out, "}}");
+        Ok(out)
+    }
+
+    /// Whether this body can reach something that throws. A call reaches
+    /// another function, whose traps are this one's; `memory.grow` allocates.
+    fn calls_out(&self) -> bool {
+        self.code
+            .body
+            .iter()
+            .any(|i| matches!(i, Instr::Call(_) | Instr::CallIndirect { .. } | Instr::MemoryGrow))
+    }
+
+    // -------------------------------------------------------- one instruction
+
+    fn step(&mut self, i: &Instr) -> WResult<()> {
+        if !self.reachable {
+            return self.step_dead(i);
+        }
+        match *i {
+            Instr::Unreachable => {
+                let t = self.trap_to("unreachable");
+                self.line(format!("br label %{t}"));
+                self.reachable = false;
+            }
+            Instr::Nop => {}
+            Instr::Block(bt) => self.begin_block(bt)?,
+            Instr::Loop(bt) => self.begin_loop(bt)?,
+            Instr::If(bt) => self.begin_if(bt)?,
+            Instr::Else => self.do_else()?,
+            Instr::End => self.do_end()?,
+            Instr::Br(d) => {
+                self.branch(d)?;
+                self.reachable = false;
+            }
+            Instr::BrIf(d) => self.branch_if(d)?,
+            Instr::BrTable(k) => {
+                self.branch_table(k)?;
+                self.reachable = false;
+            }
+            Instr::Return => {
+                let d = self.frames.len() as u32 - 1;
+                self.branch(d)?;
+                self.reachable = false;
+            }
+            Instr::Call(f) => self.call(f)?,
+            Instr::CallIndirect { ty, table } => self.call_indirect(ty, table)?,
+            Instr::ReturnCall(f) => {
+                self.call_tail(Some(f), 0, 0)?;
+                self.reachable = false;
+            }
+            Instr::ReturnCallIndirect { ty, table } => {
+                self.call_tail(None, ty, table)?;
+                self.reachable = false;
+            }
+            Instr::Drop => {
+                self.pop()?;
+            }
+            Instr::Select | Instr::SelectT(_) => {
+                let c = self.pop()?;
+                let (a, b) = self.pop2()?;
+                let cond = self.t();
+                self.line(format!("{cond} = icmp ne i32 {}, 0", c.v));
+                let r = self.t();
+                self.line(format!("{r} = select i1 {cond}, {} {}, {} {}", a.t.ll(), a.v, b.t.ll(), b.v));
+                self.push(r, a.t);
+            }
+            Instr::LocalGet(k) => {
+                let (slot, t) = self.local(k)?;
+                let v = self.t();
+                self.line(format!("{v} = load {}, ptr {slot}", t.ll()));
+                self.push(v, t);
+            }
+            Instr::LocalSet(k) => {
+                let val = self.pop()?;
+                let (slot, t) = self.local(k)?;
+                self.line(format!("store {} {}, ptr {slot}", t.ll(), val.v));
+            }
+            Instr::LocalTee(k) => {
+                let val = self.pop()?;
+                let (slot, t) = self.local(k)?;
+                self.line(format!("store {} {}, ptr {slot}", t.ll(), val.v));
+                self.push(val.v, t);
+            }
+            Instr::GlobalGet(k) => {
+                let (t, _) = self.global(k)?;
+                let v = self.t();
+                self.line(format!("{v} = load {}, ptr @{}", t.ll(), self.inst.global_symbol(k)));
+                self.push(v, t);
+            }
+            Instr::GlobalSet(k) => {
+                let val = self.pop()?;
+                let (t, _) = self.global(k)?;
+                self.line(format!("store {} {}, ptr @{}", t.ll(), val.v, self.inst.global_symbol(k)));
+            }
+            Instr::Load(kind, arg) => self.load(kind, arg)?,
+            Instr::Store(kind, arg) => self.store(kind, arg)?,
+            Instr::MemorySize => {
+                let len = self.mem_len()?;
+                let p = self.t();
+                self.line(format!("{p} = lshr i64 {len}, 16"));
+                let r = self.t();
+                self.line(format!("{r} = trunc i64 {p} to i32"));
+                self.push(r, ValTy::I32);
+            }
+            Instr::MemoryGrow => {
+                let d = self.pop()?;
+                let mem = self.mem_ptr()?;
+                let n = self.t();
+                self.line(format!("{n} = sext i32 {} to i64", d.v));
+                let r = self.t();
+                self.rt.insert("ts_wasm_mem_grow");
+                self.line(format!("{r} = call i64 @ts_wasm_mem_grow(ptr {mem}, i64 {n})"));
+                let out = self.t();
+                self.line(format!("{out} = trunc i64 {r} to i32"));
+                self.push(out, ValTy::I32);
+            }
+            Instr::MemoryFill => self.memory_fill()?,
+            Instr::MemoryCopy => self.memory_copy()?,
+            Instr::MemoryInit(seg) => self.memory_init(seg)?,
+            Instr::DataDrop(seg) => {
+                self.line(format!("store i64 0, ptr @ts.wasm.{}.dl{seg}", self.inst.id));
+            }
+            Instr::I32Const(v) => self.push(format!("{v}"), ValTy::I32),
+            Instr::I64Const(v) => self.push(format!("{v}"), ValTy::I64),
+            Instr::F32Const(b) => self.push(float_const(u64::from(b), true), ValTy::F32),
+            Instr::F64Const(b) => self.push(float_const(b, false), ValTy::F64),
+            Instr::Int(op, w) => self.int_op(op, w)?,
+            Instr::Float(op, w) => self.float_op(op, w)?,
+            Instr::Cvt(op) => self.convert(op)?,
+            Instr::RefNull(_) => self.push("-1".to_string(), ValTy::FuncRef),
+            Instr::RefIsNull => {
+                let v = self.pop()?;
+                let c = self.t();
+                self.line(format!("{c} = icmp eq i32 {}, -1", v.v));
+                let r = self.t();
+                self.line(format!("{r} = zext i1 {c} to i32"));
+                self.push(r, ValTy::I32);
+            }
+            Instr::RefFunc(f) => self.push(format!("{f}"), ValTy::FuncRef),
+            Instr::TableGet(t) => self.table_get(t)?,
+            Instr::TableSet(t) => self.table_set(t)?,
+            Instr::TableSize(t) => {
+                let n = self.t();
+                self.line(format!("{n} = load i64, ptr @ts.wasm.{}.t{t}.n", self.inst.id));
+                let r = self.t();
+                self.line(format!("{r} = trunc i64 {n} to i32"));
+                self.push(r, ValTy::I32);
+            }
+            Instr::TableGrow(t) => self.table_grow(t)?,
+            Instr::TableFill(t) => self.table_fill(t)?,
+            Instr::TableCopy { dst, src } => self.table_copy(dst, src)?,
+            Instr::TableInit { elem, table } => self.table_init(elem, table)?,
+            Instr::ElemDrop(_) => {}
+            Instr::Simd(op) => self.simd(op)?,
+        }
+        Ok(())
+    }
+
+    /// While control cannot get here, only the nesting is tracked. wasm makes
+    /// the operand stack polymorphic after a branch, so an instruction in this
+    /// region may pop values that were never pushed; emitting it would mean
+    /// inventing an operand whose type nothing states.
+    fn step_dead(&mut self, i: &Instr) -> WResult<()> {
+        match *i {
+            Instr::Block(_) | Instr::Loop(_) | Instr::If(_) => {
+                let h = self.stack.len();
+                self.frames.push(Frame {
+                    kind: Kind::Block,
+                    br_label: String::new(),
+                    br_slots: Vec::new(),
+                    br_tys: Vec::new(),
+                    end_label: String::new(),
+                    end_slots: Vec::new(),
+                    end_tys: Vec::new(),
+                    else_label: String::new(),
+                    entry_params: Vec::new(),
+                    saw_else: false,
+                    height: h,
+                    live: false,
+                });
+            }
+            Instr::Else => {
+                if self.frames.last().is_some_and(|f| f.live) {
+                    self.do_else()?;
+                }
+            }
+            Instr::End => {
+                if self.frames.last().is_some_and(|f| f.live) {
+                    self.do_end()?;
+                } else {
+                    self.frames.pop();
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn local(&self, k: u32) -> WResult<(String, ValTy)> {
+        self.locals
+            .get(k as usize)
+            .cloned()
+            .ok_or_else(|| Refusal::at(self.code.offset, format!("local {k}, which this function does not have")))
+    }
+
+    fn global(&self, k: u32) -> WResult<(ValTy, bool)> {
+        self.m
+            .global_ty(k)
+            .ok_or_else(|| Refusal::at(self.code.offset, format!("global {k}, which this module does not have")))
+    }
+}
+
+// ------------------------------------------------------------ control flow
+
+impl Gen<'_> {
+    fn begin_block(&mut self, bt: BlockTy) -> WResult<()> {
+        let (params, results) = self.block_ty(bt)?;
+        let end = self.label("end");
+        let slots = self.slots_for(&results);
+        let h = self.stack.len().saturating_sub(params.len());
+        self.frames.push(Frame {
+            kind: Kind::Block,
+            br_label: end.clone(),
+            br_slots: slots.clone(),
+            br_tys: results.clone(),
+            end_label: end,
+            end_slots: slots,
+            end_tys: results,
+            else_label: String::new(),
+            entry_params: Vec::new(),
+            saw_else: false,
+            height: h,
+            live: true,
+        });
+        Ok(())
+    }
+
+    fn begin_loop(&mut self, bt: BlockTy) -> WResult<()> {
+        let (params, results) = self.block_ty(bt)?;
+        let hdr = self.label("loop");
+        let end = self.label("end");
+        let pslots = self.slots_for(&params);
+        let rslots = self.slots_for(&results);
+        // The loop's parameters arrive through slots, because a `br` back to
+        // the header carries new ones and the header has to read whichever
+        // arrival it was.
+        let mut vals = Vec::new();
+        for _ in 0..params.len() {
+            vals.push(self.pop()?);
+        }
+        vals.reverse();
+        for (v, s) in vals.iter().zip(&pslots) {
+            self.line(format!("store {} {}, ptr {s}", v.t.ll(), v.v));
+        }
+        let h = self.stack.len();
+        self.line(format!("br label %{hdr}"));
+        self.open(&hdr);
+        for (t, s) in params.iter().zip(&pslots) {
+            let v = self.t();
+            self.line(format!("{v} = load {}, ptr {s}", t.ll()));
+            self.push(v, *t);
+        }
+        self.frames.push(Frame {
+            kind: Kind::Loop,
+            br_label: hdr,
+            br_slots: pslots,
+            br_tys: params,
+            end_label: end,
+            end_slots: rslots,
+            end_tys: results,
+            else_label: String::new(),
+            entry_params: Vec::new(),
+            saw_else: false,
+            height: h,
+            live: true,
+        });
+        Ok(())
+    }
+
+    fn begin_if(&mut self, bt: BlockTy) -> WResult<()> {
+        let (params, results) = self.block_ty(bt)?;
+        let cond = self.pop()?;
+        let then = self.label("then");
+        let els = self.label("else");
+        let end = self.label("end");
+        let slots = self.slots_for(&results);
+        let h = self.stack.len().saturating_sub(params.len());
+        // Both halves start with the same values, and those were computed
+        // before the branch, so they dominate each half and need no slot.
+        let entry_params: Vec<Val> = self.stack[h..].to_vec();
+        let c = self.t();
+        self.line(format!("{c} = icmp ne i32 {}, 0", cond.v));
+        self.line(format!("br i1 {c}, label %{then}, label %{els}"));
+        self.open(&then);
+        self.frames.push(Frame {
+            kind: Kind::If,
+            br_label: end.clone(),
+            br_slots: slots.clone(),
+            br_tys: results.clone(),
+            end_label: end,
+            end_slots: slots,
+            end_tys: results,
+            else_label: els,
+            entry_params,
+            saw_else: false,
+            height: h,
+            live: true,
+        });
+        Ok(())
+    }
+
+    fn do_else(&mut self) -> WResult<()> {
+        let Some(f) = self.frames.last() else {
+            return Err(Refusal::at(self.code.offset, "an `else` outside any `if`"));
+        };
+        if f.kind != Kind::If {
+            return Err(Refusal::at(self.code.offset, "an `else` closing something that is not an `if`"));
+        }
+        let (els, end, tys, slots, height, params) = (
+            f.else_label.clone(),
+            f.end_label.clone(),
+            f.end_tys.clone(),
+            f.end_slots.clone(),
+            f.height,
+            f.entry_params.clone(),
+        );
+        if self.reachable {
+            self.store_results(&tys, &slots)?;
+            self.line(format!("br label %{end}"));
+        }
+        self.open(&els);
+        self.stack.truncate(height);
+        for p in params {
+            self.stack.push(p);
+        }
+        self.reachable = true;
+        if let Some(f) = self.frames.last_mut() {
+            f.saw_else = true;
+        }
+        Ok(())
+    }
+
+    fn do_end(&mut self) -> WResult<()> {
+        let Some(f) = self.frames.pop() else {
+            return Err(Refusal::at(self.code.offset, "an `end` closing nothing"));
+        };
+        if self.reachable {
+            self.store_results(&f.end_tys, &f.end_slots)?;
+            self.line(format!("br label %{}", f.end_label));
+        }
+        // An `if` with no `else` falls straight through with the values it
+        // started with, which the specification only allows where those are
+        // also its results.
+        if f.kind == Kind::If && !f.saw_else {
+            self.open(&f.else_label);
+            for (p, s) in f.entry_params.iter().zip(&f.end_slots) {
+                self.line(format!("store {} {}, ptr {s}", p.t.ll(), p.v));
+            }
+            self.line(format!("br label %{}", f.end_label));
+        }
+        self.open(&f.end_label);
+        self.stack.truncate(f.height);
+        for (t, s) in f.end_tys.iter().zip(&f.end_slots) {
+            let v = self.t();
+            self.line(format!("{v} = load {}, ptr {s}", t.ll()));
+            self.push(v, *t);
+        }
+        self.reachable = true;
+        if f.kind == Kind::Loop {
+            let (bs, bt) = (f.br_slots.clone(), f.br_tys.clone());
+            self.release(&bs, &bt);
+        }
+        let (es, et) = (f.end_slots.clone(), f.end_tys.clone());
+        self.release(&es, &et);
+        Ok(())
+    }
+
+    fn store_results(&mut self, tys: &[ValTy], slots: &[String]) -> WResult<()> {
+        let mut vals = Vec::new();
+        for _ in 0..tys.len() {
+            vals.push(self.pop()?);
+        }
+        vals.reverse();
+        for (v, s) in vals.iter().zip(slots) {
+            self.line(format!("store {} {}, ptr {s}", v.t.ll(), v.v));
+        }
+        Ok(())
+    }
+
+    /// The frame a `br` at this depth names.
+    fn target(&self, depth: u32) -> WResult<usize> {
+        let n = self.frames.len();
+        if depth as usize >= n {
+            return Err(Refusal::at(self.code.offset, format!("a branch of depth {depth} with {n} scope(s) open")));
+        }
+        Ok(n - 1 - depth as usize)
+    }
+
+    fn branch(&mut self, depth: u32) -> WResult<()> {
+        let i = self.target(depth)?;
+        let (label, slots, tys) = {
+            let f = &self.frames[i];
+            (f.br_label.clone(), f.br_slots.clone(), f.br_tys.clone())
+        };
+        self.store_results(&tys, &slots)?;
+        self.line(format!("br label %{label}"));
+        Ok(())
+    }
+
+    fn branch_if(&mut self, depth: u32) -> WResult<()> {
+        let cond = self.pop()?;
+        let i = self.target(depth)?;
+        let (label, slots, tys) = {
+            let f = &self.frames[i];
+            (f.br_label.clone(), f.br_slots.clone(), f.br_tys.clone())
+        };
+        let taken = self.label("taken");
+        let fall = self.label("fall");
+        let c = self.t();
+        self.line(format!("{c} = icmp ne i32 {}, 0", cond.v));
+        self.line(format!("br i1 {c}, label %{taken}, label %{fall}"));
+        // The branch carries values off the stack, and the fallthrough keeps
+        // them, so the stores go in a block of their own rather than before
+        // the test.
+        self.open(&taken);
+        let mut vals = Vec::new();
+        for k in 0..tys.len() {
+            vals.push(self.stack[self.stack.len() - tys.len() + k].clone());
+        }
+        for (v, s) in vals.iter().zip(&slots) {
+            self.line(format!("store {} {}, ptr {s}", v.t.ll(), v.v));
+        }
+        self.line(format!("br label %{label}"));
+        self.open(&fall);
+        Ok(())
+    }
+
+    fn branch_table(&mut self, k: u32) -> WResult<()> {
+        let table = self
+            .m
+            .br_tables
+            .get(k as usize)
+            .cloned()
+            .ok_or_else(|| Refusal::at(self.code.offset, "a branch table the module does not have"))?;
+        let idx = self.pop()?;
+        // Every target of one `br_table` carries the same values, which the
+        // specification requires, so they are read once here and each landing
+        // block stores the ones its own target wants.
+        let dflt = self.target(table.default)?;
+        let arity = self.frames[dflt].br_tys.len();
+        let vals: Vec<Val> = self.stack[self.stack.len() - arity..].to_vec();
+
+        let mut landings: BTreeMap<u32, String> = BTreeMap::new();
+        let mut arms = Vec::new();
+        for (case, d) in table.targets.iter().enumerate() {
+            let l = match landings.get(d) {
+                Some(l) => l.clone(),
+                None => {
+                    let l = self.label("case");
+                    landings.insert(*d, l.clone());
+                    l
+                }
+            };
+            arms.push(format!("i32 {case}, label %{l}"));
+        }
+        let dl = match landings.get(&table.default) {
+            Some(l) => l.clone(),
+            None => {
+                let l = self.label("case");
+                landings.insert(table.default, l.clone());
+                l
+            }
+        };
+        self.line(format!("switch i32 {}, label %{dl} [{}]", idx.v, arms.join(" ")));
+        for (d, l) in landings {
+            let i = self.target(d)?;
+            let (label, slots, tys) = {
+                let f = &self.frames[i];
+                (f.br_label.clone(), f.br_slots.clone(), f.br_tys.clone())
+            };
+            self.open(&l);
+            for (v, s) in vals.iter().rev().take(tys.len()).rev().zip(&slots) {
+                self.line(format!("store {} {}, ptr {s}", v.t.ll(), v.v));
+            }
+            self.line(format!("br label %{label}"));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- calls
+
+impl Gen<'_> {
+    fn pop_args(&mut self, tys: &[ValTy]) -> WResult<Vec<Val>> {
+        let mut vals = Vec::new();
+        for _ in 0..tys.len() {
+            vals.push(self.pop()?);
+        }
+        vals.reverse();
+        Ok(vals)
+    }
+
+    fn push_results(&mut self, call: &str, results: &[ValTy]) {
+        let rt = ret_ll(results);
+        match results.len() {
+            0 => self.line(format!("call void {call}")),
+            1 => {
+                let v = self.t();
+                self.line(format!("{v} = call {rt} {call}"));
+                self.push(v, results[0]);
+            }
+            _ => {
+                let v = self.t();
+                self.line(format!("{v} = call {rt} {call}"));
+                for (k, t) in results.iter().enumerate() {
+                    let e = self.t();
+                    self.line(format!("{e} = extractvalue {rt} {v}, {k}"));
+                    self.push(e, *t);
+                }
+            }
+        }
+    }
+
+    fn call(&mut self, f: u32) -> WResult<()> {
+        let ty = self
+            .m
+            .func_ty(f)
+            .cloned()
+            .ok_or_else(|| Refusal::at(self.code.offset, format!("a call to function {f}, which this module does not have")))?;
+        let vals = self.pop_args(&ty.params)?;
+        let args: Vec<String> = vals.iter().map(|v| format!("{} {}", v.t.ll(), v.v)).collect();
+        let sym = func_symbol(self.inst.id, self.m, f);
+        // A WASI call is handed the memory it reads and writes through, since
+        // its arguments are offsets into it and nothing else says which.
+        let args = if f < self.m.imported_funcs {
+            let mem = self.mem_ptr_or_null();
+            let mut a = vec![format!("ptr {mem}")];
+            a.extend(args);
+            if let Some(h) = super::wasi::helper_name(self.m, f) {
+                self.rt.insert(h);
+            }
+            a
+        } else {
+            args
+        };
+        let call = format!("@{sym}({})", args.join(", "));
+        self.push_results(&call, &ty.results);
+        Ok(())
+    }
+
+    /// `return_call` and `return_call_indirect`: the frame is replaced rather
+    /// than pushed, which is what makes a loop written as recursion run in
+    /// constant stack.
+    ///
+    /// `musttail` is the guarantee, and LLVM gives it only where the caller
+    /// and the callee have the same prototype. Where they do not the call is
+    /// marked `tail`, which the backend takes when the argument area allows
+    /// and ignores when it does not: the answer is the same either way and
+    /// only the stack it runs in differs.
+    fn call_tail(&mut self, direct: Option<u32>, tyidx: u32, table: u32) -> WResult<()> {
+        let (ty, target) = match direct {
+            Some(f) => {
+                let ty = self.m.func_ty(f).cloned().ok_or_else(|| {
+                    Refusal::at(self.code.offset, format!("a tail call to function {f}, which this module does not have"))
+                })?;
+                (ty, format!("@{}", func_symbol(self.inst.id, self.m, f)))
+            }
+            None => {
+                let ty = self.m.types.get(tyidx as usize).cloned().ok_or_else(|| {
+                    Refusal::at(self.code.offset, format!("`return_call_indirect` naming type {tyidx}, which this module does not have"))
+                })?;
+                let f = self.indirect_target(tyidx, table)?;
+                (ty, f)
+            }
+        };
+        if ty.results != self.ty.results {
+            return Err(Refusal::at(
+                self.code.offset,
+                "a tail call whose results are not the caller's, which the specification does not allow",
+            ));
+        }
+        let vals = self.pop_args(&ty.params)?;
+        let args: Vec<String> = vals.iter().map(|v| format!("{} {}", v.t.ll(), v.v)).collect();
+        let rt = ret_ll(&ty.results);
+        let exact = ty.params == self.ty.params;
+        let kind = if exact { "musttail" } else { "tail" };
+        if ty.results.is_empty() {
+            self.line(format!("{kind} call void {target}({})", args.join(", ")));
+            self.line("ret void");
+        } else {
+            let v = self.t();
+            self.line(format!("{v} = {kind} call {rt} {target}({})", args.join(", ")));
+            self.line(format!("ret {rt} {v}"));
+        }
+        Ok(())
+    }
+
+    /// The address `call_indirect` and `return_call_indirect` both go through,
+    /// with the bounds and signature checks either of them needs.
+    fn indirect_target(&mut self, tyidx: u32, table: u32) -> WResult<String> {
+        if self.m.tables.is_empty() {
+            return Err(Refusal::at(self.code.offset, "an indirect call in a module with no table"));
+        }
+        let want = self.canon[tyidx as usize] + 1;
+        let id = self.inst.id;
+        let idx = self.pop()?;
+        let n = self.t();
+        self.line(format!("{n} = load i64, ptr @ts.wasm.{id}.t{table}.n"));
+        let i64v = self.t();
+        self.line(format!("{i64v} = zext i32 {} to i64", idx.v));
+        let oob = self.t();
+        self.line(format!("{oob} = icmp uge i64 {i64v}, {n}"));
+        self.guard(&oob, "tableoob");
+        let tp = self.t();
+        self.line(format!("{tp} = getelementptr inbounds i32, ptr @ts.wasm.{id}.t{table}.ty, i64 {i64v}"));
+        let got = self.t();
+        self.line(format!("{got} = load i32, ptr {tp}"));
+        let bad = self.t();
+        // A slot that was never filled holds zero, and every real type is one
+        // more than its canonical number, so the same test answers both the
+        // empty slot and the wrong signature. That is also the one message
+        // node writes for either.
+        self.line(format!("{bad} = icmp ne i32 {got}, {want}"));
+        self.guard(&bad, "sig");
+        let fp = self.t();
+        self.line(format!("{fp} = getelementptr inbounds ptr, ptr @ts.wasm.{id}.t{table}.fp, i64 {i64v}"));
+        let f = self.t();
+        self.line(format!("{f} = load ptr, ptr {fp}"));
+        Ok(f)
+    }
+
+    fn call_indirect(&mut self, tyidx: u32, table: u32) -> WResult<()> {
+        let ty = self
+            .m
+            .types
+            .get(tyidx as usize)
+            .cloned()
+            .ok_or_else(|| Refusal::at(self.code.offset, format!("`call_indirect` naming type {tyidx}, which this module does not have")))?;
+        // The index is on top of the arguments, so the target is worked out
+        // first and the arguments come off underneath it.
+        let f = self.indirect_target(tyidx, table)?;
+        let vals = self.pop_args(&ty.params)?;
+        let args: Vec<String> = vals.iter().map(|v| format!("{} {}", v.t.ll(), v.v)).collect();
+        let call = format!("{f}({})", args.join(", "));
+        self.push_results(&call, &ty.results);
+        Ok(())
+    }
+}
+
+// --------------------------------------------------------------- memory
+
+impl Gen<'_> {
+    fn mem_ptr(&mut self) -> WResult<String> {
+        if self.m.memory().is_none() {
+            return Err(Refusal::at(self.code.offset, "a memory instruction in a module with no memory"));
+        }
+        Ok(self.mem_ptr_or_null())
+    }
+
+    fn mem_ptr_or_null(&mut self) -> String {
+        if self.m.memory().is_none() {
+            return "null".to_string();
+        }
+        let v = self.t();
+        self.line(format!("{v} = load ptr, ptr @ts.wasm.{}.mem{}", self.inst.id, self.tbaa_hdr));
+        v
+    }
+
+    /// The buffer the memory currently holds. `memory.grow` replaces it, and a
+    /// program that transferred it away detached it, so this is read rather
+    /// than cached: what a stale copy would give is a write into freed bytes.
+    fn mem_buf(&mut self) -> WResult<String> {
+        let m = self.mem_ptr()?;
+        let p = self.t();
+        self.line(format!("{p} = getelementptr inbounds %TsWasmMemory, ptr {m}, i32 0, i32 2"));
+        let b = self.t();
+        self.line(format!("{b} = load ptr, ptr {p}{}", self.tbaa_hdr));
+        Ok(b)
+    }
+
+    /// The bytes and the length, read once where nothing here can replace them
+    /// and at the access where something can.
+    fn mem_pair(&mut self) -> WResult<(String, String)> {
+        if let Some(p) = &self.cached {
+            return Ok(p.clone());
+        }
+        if self.m.memory().is_none() {
+            return Err(Refusal::at(self.code.offset, "a memory instruction in a module with no memory"));
+        }
+        let held = std::mem::take(&mut self.out);
+        let b = self.mem_buf()?;
+        let lp = self.t();
+        self.line(format!("{lp} = getelementptr inbounds %TsBuffer, ptr {b}, i32 0, i32 2"));
+        let len = self.t();
+        self.line(format!("{len} = load i64, ptr {lp}{}", self.tbaa_hdr));
+        let dp = self.t();
+        self.line(format!("{dp} = getelementptr inbounds %TsBuffer, ptr {b}, i32 0, i32 4"));
+        let data = self.t();
+        self.line(format!("{data} = load ptr, ptr {dp}{}", self.tbaa_hdr));
+        let written = std::mem::replace(&mut self.out, held);
+        if self.stable_mem {
+            self.prologue.push_str(&written);
+            self.cached = Some((data.clone(), len.clone()));
+        } else {
+            self.out.push_str(&written);
+        }
+        Ok((data, len))
+    }
+
+    fn mem_len(&mut self) -> WResult<String> {
+        Ok(self.mem_pair()?.1)
+    }
+
+    pub(super) fn mem_data(&mut self) -> WResult<String> {
+        Ok(self.mem_pair()?.0)
+    }
+
+    /// The address a load or a store reaches, checked against the memory.
+    ///
+    /// The address is 32 bits and the static offset is at most 32, so the sum
+    /// is 33 bits and an `i64` holds it exactly: nothing here can wrap, which
+    /// is what makes one unsigned compare the whole of the check.
+    pub(super) fn address(&mut self, addr: &Val, arg: MemArg, width: u64) -> WResult<String> {
+        if arg.offset > u64::from(u32::MAX) {
+            let t = self.trap_to("oob");
+            self.line(format!("br label %{t}"));
+            let dead = self.label("dead");
+            self.open(&dead);
+            let data = self.mem_data()?;
+            return Ok(data);
+        }
+        let a = self.t();
+        self.line(format!("{a} = zext i32 {} to i64", addr.v));
+        let ea = if arg.offset == 0 {
+            a
+        } else {
+            let e = self.t();
+            self.line(format!("{e} = add nuw nsw i64 {a}, {}", arg.offset));
+            e
+        };
+        let end = self.t();
+        self.line(format!("{end} = add nuw nsw i64 {ea}, {width}"));
+        let len = self.mem_len()?;
+        let bad = self.t();
+        self.line(format!("{bad} = icmp ugt i64 {end}, {len}"));
+        self.guard(&bad, "oob");
+        let data = self.mem_data()?;
+        let p = self.t();
+        self.line(format!("{p} = getelementptr inbounds i8, ptr {data}, i64 {ea}"));
+        Ok(p)
+    }
+
+    fn load(&mut self, kind: LoadKind, arg: MemArg) -> WResult<()> {
+        let addr = self.pop()?;
+        let (ll, width, out, ext) = match kind {
+            LoadKind::I32 => ("i32", 4, ValTy::I32, None),
+            LoadKind::I64 => ("i64", 8, ValTy::I64, None),
+            LoadKind::F32 => ("float", 4, ValTy::F32, None),
+            LoadKind::F64 => ("double", 8, ValTy::F64, None),
+            LoadKind::Narrow { bits, signed, to } => {
+                let ll = match bits {
+                    8 => "i8",
+                    16 => "i16",
+                    _ => "i32",
+                };
+                let out = if to == Width::W32 { ValTy::I32 } else { ValTy::I64 };
+                (ll, u64::from(bits / 8), out, Some(signed))
+            }
+        };
+        let p = self.address(&addr, arg, width)?;
+        let v = self.t();
+        // Every access is byte-aligned, because a module may name any
+        // alignment it likes and the specification treats what it names as a
+        // hint rather than a promise.
+        self.line(format!("{v} = load {ll}, ptr {p}, align 1{}", self.tbaa_mem));
+        match ext {
+            None => self.push(v, out),
+            Some(signed) => {
+                let w = self.t();
+                let op = if signed { "sext" } else { "zext" };
+                self.line(format!("{w} = {op} {ll} {v} to {}", out.ll()));
+                self.push(w, out);
+            }
+        }
+        Ok(())
+    }
+
+    fn store(&mut self, kind: StoreKind, arg: MemArg) -> WResult<()> {
+        let val = self.pop()?;
+        let addr = self.pop()?;
+        let (ll, width) = match kind {
+            StoreKind::I32 => ("i32", 4),
+            StoreKind::I64 => ("i64", 8),
+            StoreKind::F32 => ("float", 4),
+            StoreKind::F64 => ("double", 8),
+            StoreKind::Narrow { bits, .. } => (
+                match bits {
+                    8 => "i8",
+                    16 => "i16",
+                    _ => "i32",
+                },
+                u64::from(bits / 8),
+            ),
+        };
+        let p = self.address(&addr, arg, width)?;
+        let v = if matches!(kind, StoreKind::Narrow { .. }) {
+            let t = self.t();
+            self.line(format!("{t} = trunc {} {} to {ll}", val.t.ll(), val.v));
+            t
+        } else {
+            val.v
+        };
+        self.line(format!("store {ll} {v}, ptr {p}, align 1{}", self.tbaa_mem));
+        Ok(())
+    }
+
+    /// The range check `memory.fill`, `memory.copy` and `memory.init` share:
+    /// `off + n` inside the memory, computed where neither can wrap.
+    fn range_ok(&mut self, off: &str, n: &str, limit: &str, slug: &'static str) {
+        let o = self.t();
+        self.line(format!("{o} = zext i32 {off} to i64"));
+        let c = self.t();
+        self.line(format!("{c} = zext i32 {n} to i64"));
+        let end = self.t();
+        self.line(format!("{end} = add nuw nsw i64 {o}, {c}"));
+        let bad = self.t();
+        self.line(format!("{bad} = icmp ugt i64 {end}, {limit}"));
+        self.guard(&bad, slug);
+    }
+
+    fn memory_fill(&mut self) -> WResult<()> {
+        let n = self.pop()?;
+        let val = self.pop()?;
+        let dst = self.pop()?;
+        let len = self.mem_len()?;
+        self.range_ok(&dst.v, &n.v, &len, "oob");
+        let data = self.mem_data()?;
+        let off = self.t();
+        self.line(format!("{off} = zext i32 {} to i64", dst.v));
+        let p = self.t();
+        self.line(format!("{p} = getelementptr inbounds i8, ptr {data}, i64 {off}"));
+        let b = self.t();
+        self.line(format!("{b} = trunc i32 {} to i8", val.v));
+        let c = self.t();
+        self.line(format!("{c} = zext i32 {} to i64", n.v));
+        self.intr.insert("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)".into());
+        self.line(format!("call void @llvm.memset.p0.i64(ptr align 1 {p}, i8 {b}, i64 {c}, i1 false)"));
+        Ok(())
+    }
+
+    fn memory_copy(&mut self) -> WResult<()> {
+        let n = self.pop()?;
+        let src = self.pop()?;
+        let dst = self.pop()?;
+        let len = self.mem_len()?;
+        self.range_ok(&dst.v, &n.v, &len, "oob");
+        let len2 = self.mem_len()?;
+        self.range_ok(&src.v, &n.v, &len2, "oob");
+        let data = self.mem_data()?;
+        let doff = self.t();
+        self.line(format!("{doff} = zext i32 {} to i64", dst.v));
+        let soff = self.t();
+        self.line(format!("{soff} = zext i32 {} to i64", src.v));
+        let dp = self.t();
+        self.line(format!("{dp} = getelementptr inbounds i8, ptr {data}, i64 {doff}"));
+        let sp = self.t();
+        self.line(format!("{sp} = getelementptr inbounds i8, ptr {data}, i64 {soff}"));
+        let c = self.t();
+        self.line(format!("{c} = zext i32 {} to i64", n.v));
+        self.intr.insert("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)".into());
+        self.line(format!("call void @llvm.memmove.p0.p0.i64(ptr align 1 {dp}, ptr align 1 {sp}, i64 {c}, i1 false)"));
+        Ok(())
+    }
+
+    fn memory_init(&mut self, seg: u32) -> WResult<()> {
+        let d = self
+            .m
+            .datas
+            .get(seg as usize)
+            .ok_or_else(|| Refusal::at(self.code.offset, format!("`memory.init` naming segment {seg}, which this module does not have")))?;
+        let empty = d.bytes.is_empty();
+        let n = self.pop()?;
+        let src = self.pop()?;
+        let dst = self.pop()?;
+        let len = self.mem_len()?;
+        self.range_ok(&dst.v, &n.v, &len, "oob");
+        let id = self.inst.id;
+        let dl = self.t();
+        self.line(format!("{dl} = load i64, ptr @ts.wasm.{id}.dl{seg}"));
+        self.range_ok(&src.v, &n.v, &dl, "oob");
+        let data = self.mem_data()?;
+        let doff = self.t();
+        self.line(format!("{doff} = zext i32 {} to i64", dst.v));
+        let soff = self.t();
+        self.line(format!("{soff} = zext i32 {} to i64", src.v));
+        let dp = self.t();
+        self.line(format!("{dp} = getelementptr inbounds i8, ptr {data}, i64 {doff}"));
+        let base = if empty { "null".to_string() } else { format!("@ts.wasm.{id}.d{seg}") };
+        let sp = self.t();
+        self.line(format!("{sp} = getelementptr inbounds i8, ptr {base}, i64 {soff}"));
+        let c = self.t();
+        self.line(format!("{c} = zext i32 {} to i64", n.v));
+        self.intr.insert("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)".into());
+        self.line(format!("call void @llvm.memcpy.p0.p0.i64(ptr align 1 {dp}, ptr align 1 {sp}, i64 {c}, i1 false)"));
+        Ok(())
+    }
+}
+
+// ----------------------------------------------------------- arithmetic
+
+impl Gen<'_> {
+    fn bool_to_i32(&mut self, c: &str) {
+        let r = self.t();
+        self.line(format!("{r} = zext i1 {c} to i32"));
+        self.push(r, ValTy::I32);
+    }
+
+    fn unary_intr(&mut self, name: &str, ll: &str, x: &str) -> String {
+        self.intr.insert(format!("declare {ll} @{name}({ll})"));
+        let r = self.t();
+        self.line(format!("{r} = call {ll} @{name}({ll} {x})"));
+        r
+    }
+
+    fn int_op(&mut self, op: IntOp, w: Width) -> WResult<()> {
+        let ll = w.ll();
+        let ty = if w == Width::W32 { ValTy::I32 } else { ValTy::I64 };
+        if op == IntOp::Eqz {
+            let a = self.pop()?;
+            let c = self.t();
+            self.line(format!("{c} = icmp eq {ll} {}, 0", a.v));
+            self.bool_to_i32(&c);
+            return Ok(());
+        }
+        if let IntOp::Extend(bits) = op {
+            let a = self.pop()?;
+            let n = self.t();
+            self.line(format!("{n} = trunc {ll} {} to i{bits}", a.v));
+            let r = self.t();
+            self.line(format!("{r} = sext i{bits} {n} to {ll}"));
+            self.push(r, ty);
+            return Ok(());
+        }
+        if matches!(op, IntOp::Clz | IntOp::Ctz | IntOp::Popcnt) {
+            let a = self.pop()?;
+            let r = match op {
+                IntOp::Clz => {
+                    self.intr.insert(format!("declare {ll} @llvm.ctlz.{ll}({ll}, i1)"));
+                    let r = self.t();
+                    self.line(format!("{r} = call {ll} @llvm.ctlz.{ll}({ll} {}, i1 false)", a.v));
+                    r
+                }
+                IntOp::Ctz => {
+                    self.intr.insert(format!("declare {ll} @llvm.cttz.{ll}({ll}, i1)"));
+                    let r = self.t();
+                    self.line(format!("{r} = call {ll} @llvm.cttz.{ll}({ll} {}, i1 false)", a.v));
+                    r
+                }
+                _ => self.unary_intr(&format!("llvm.ctpop.{ll}"), ll, &a.v),
+            };
+            self.push(r, ty);
+            return Ok(());
+        }
+
+        let (a, b) = self.pop2()?;
+        let cmp = |o: &str| Some(o.to_string());
+        let pred: Option<String> = match op {
+            IntOp::Eq => cmp("eq"),
+            IntOp::Ne => cmp("ne"),
+            IntOp::LtS => cmp("slt"),
+            IntOp::LtU => cmp("ult"),
+            IntOp::GtS => cmp("sgt"),
+            IntOp::GtU => cmp("ugt"),
+            IntOp::LeS => cmp("sle"),
+            IntOp::LeU => cmp("ule"),
+            IntOp::GeS => cmp("sge"),
+            IntOp::GeU => cmp("uge"),
+            _ => None,
+        };
+        if let Some(p) = pred {
+            let c = self.t();
+            self.line(format!("{c} = icmp {p} {ll} {}, {}", a.v, b.v));
+            self.bool_to_i32(&c);
+            return Ok(());
+        }
+
+        let r = match op {
+            IntOp::Add => self.bin("add", ll, &a.v, &b.v),
+            IntOp::Sub => self.bin("sub", ll, &a.v, &b.v),
+            IntOp::Mul => self.bin("mul", ll, &a.v, &b.v),
+            IntOp::And => self.bin("and", ll, &a.v, &b.v),
+            IntOp::Or => self.bin("or", ll, &a.v, &b.v),
+            IntOp::Xor => self.bin("xor", ll, &a.v, &b.v),
+            IntOp::Shl | IntOp::ShrS | IntOp::ShrU => {
+                // wasm takes the shift count modulo the width; LLVM makes a
+                // count at or past the width poison, so the mask is not an
+                // optimisation but the semantics.
+                let m = self.t();
+                self.line(format!("{m} = and {ll} {}, {}", b.v, w.bits() - 1));
+                let o = match op {
+                    IntOp::Shl => "shl",
+                    IntOp::ShrS => "ashr",
+                    _ => "lshr",
+                };
+                self.bin(o, ll, &a.v, &m)
+            }
+            IntOp::Rotl | IntOp::Rotr => {
+                let name = if op == IntOp::Rotl { "fshl" } else { "fshr" };
+                self.intr.insert(format!("declare {ll} @llvm.{name}.{ll}({ll}, {ll}, {ll})"));
+                let r = self.t();
+                self.line(format!("{r} = call {ll} @llvm.{name}.{ll}({ll} {}, {ll} {}, {ll} {})", a.v, a.v, b.v));
+                r
+            }
+            IntOp::DivS | IntOp::DivU | IntOp::RemS | IntOp::RemU => {
+                let z = self.t();
+                self.line(format!("{z} = icmp eq {ll} {}, 0", b.v));
+                self.guard(&z, "divzero");
+                match op {
+                    IntOp::DivS => {
+                        let min = if w == Width::W32 { i64::from(i32::MIN) } else { i64::MIN };
+                        let am = self.t();
+                        self.line(format!("{am} = icmp eq {ll} {}, {min}", a.v));
+                        let bm = self.t();
+                        self.line(format!("{bm} = icmp eq {ll} {}, -1", b.v));
+                        let both = self.t();
+                        self.line(format!("{both} = and i1 {am}, {bm}"));
+                        self.guard(&both, "divrange");
+                        self.bin("sdiv", ll, &a.v, &b.v)
+                    }
+                    IntOp::DivU => self.bin("udiv", ll, &a.v, &b.v),
+                    IntOp::RemS => {
+                        // The one case wasm answers and LLVM calls undefined:
+                        // the smallest value taken modulo -1 is zero, and
+                        // `srem` of that pair is poison.
+                        let bm = self.t();
+                        self.line(format!("{bm} = icmp eq {ll} {}, -1", b.v));
+                        let safe = self.t();
+                        self.line(format!("{safe} = select i1 {bm}, {ll} 1, {ll} {}", b.v));
+                        let r0 = self.bin("srem", ll, &a.v, &safe);
+                        let r = self.t();
+                        self.line(format!("{r} = select i1 {bm}, {ll} 0, {ll} {r0}"));
+                        r
+                    }
+                    _ => self.bin("urem", ll, &a.v, &b.v),
+                }
+            }
+            _ => return Err(Refusal::at(self.code.offset, format!("an integer operation this compiler does not build: {op:?}"))),
+        };
+        self.push(r, ty);
+        Ok(())
+    }
+
+    pub(super) fn bin(&mut self, op: &str, ll: &str, a: &str, b: &str) -> String {
+        let r = self.t();
+        self.line(format!("{r} = {op} {ll} {a}, {b}"));
+        r
+    }
+
+    fn float_op(&mut self, op: FloatOp, w: Width) -> WResult<()> {
+        let ll = w.float_ll();
+        let ty = if w == Width::W32 { ValTy::F32 } else { ValTy::F64 };
+        let pred = match op {
+            FloatOp::Eq => Some("oeq"),
+            // A comparison for inequality is true where either side is a NaN,
+            // which is the one predicate here that is unordered.
+            FloatOp::Ne => Some("une"),
+            FloatOp::Lt => Some("olt"),
+            FloatOp::Gt => Some("ogt"),
+            FloatOp::Le => Some("ole"),
+            FloatOp::Ge => Some("oge"),
+            _ => None,
+        };
+        if let Some(p) = pred {
+            let (a, b) = self.pop2()?;
+            let c = self.t();
+            self.line(format!("{c} = fcmp {p} {ll} {}, {}", a.v, b.v));
+            self.bool_to_i32(&c);
+            return Ok(());
+        }
+        let unary = matches!(
+            op,
+            FloatOp::Abs | FloatOp::Neg | FloatOp::Ceil | FloatOp::Floor
+                | FloatOp::Trunc | FloatOp::Nearest | FloatOp::Sqrt
+        );
+        let r = if unary {
+            let a = self.pop()?;
+            match op {
+                FloatOp::Neg => {
+                    let r = self.t();
+                    self.line(format!("{r} = fneg {ll} {}", a.v));
+                    r
+                }
+                FloatOp::Abs => self.unary_intr(&format!("llvm.fabs.{}", suffix(w)), ll, &a.v),
+                FloatOp::Ceil => self.unary_intr(&format!("llvm.ceil.{}", suffix(w)), ll, &a.v),
+                FloatOp::Floor => self.unary_intr(&format!("llvm.floor.{}", suffix(w)), ll, &a.v),
+                FloatOp::Trunc => self.unary_intr(&format!("llvm.trunc.{}", suffix(w)), ll, &a.v),
+                // Ties to even, which is what wasm's `nearest` is and what
+                // `round` is not.
+                FloatOp::Nearest => self.unary_intr(&format!("llvm.roundeven.{}", suffix(w)), ll, &a.v),
+                _ => self.unary_intr(&format!("llvm.sqrt.{}", suffix(w)), ll, &a.v),
+            }
+        } else {
+            let (a, b) = self.pop2()?;
+            match op {
+                FloatOp::Add => self.bin("fadd", ll, &a.v, &b.v),
+                FloatOp::Sub => self.bin("fsub", ll, &a.v, &b.v),
+                FloatOp::Mul => self.bin("fmul", ll, &a.v, &b.v),
+                FloatOp::Div => self.bin("fdiv", ll, &a.v, &b.v),
+                // `minimum` and `maximum` are the IEEE-754 2019 pair: a NaN
+                // wins and -0 is below +0, which is what wasm says and what
+                // `minnum` does not.
+                FloatOp::Min | FloatOp::Max => {
+                    let n = if op == FloatOp::Min { "minimum" } else { "maximum" };
+                    let name = format!("llvm.{n}.{}", suffix(w));
+                    self.intr.insert(format!("declare {ll} @{name}({ll}, {ll})"));
+                    let r = self.t();
+                    self.line(format!("{r} = call {ll} @{name}({ll} {}, {ll} {})", a.v, b.v));
+                    r
+                }
+                _ => {
+                    let name = format!("llvm.copysign.{}", suffix(w));
+                    self.intr.insert(format!("declare {ll} @{name}({ll}, {ll})"));
+                    let r = self.t();
+                    self.line(format!("{r} = call {ll} @{name}({ll} {}, {ll} {})", a.v, b.v));
+                    r
+                }
+            }
+        };
+        self.push(r, ty);
+        Ok(())
+    }
+}
+
+fn suffix(w: Width) -> &'static str {
+    match w {
+        Width::W32 => "f32",
+        Width::W64 => "f64",
+    }
+}
+
+// ---------------------------------------------------------- conversions
+
+/// A float constant, written as the bit pattern LLVM wants. A `float` literal
+/// is spelled as the double it widens to, so both go through one function and
+/// neither depends on how a decimal string is parsed twice.
+fn fconst(w: Width, bits32: u32, bits64: u64) -> String {
+    match w {
+        Width::W32 => format!("0x{:016X}", f64::from(f32::from_bits(bits32)).to_bits()),
+        Width::W64 => format!("0x{bits64:016X}"),
+    }
+}
+
+/// What a trapping truncation admits, at each of the eight pairs.
+///
+/// The low bound is written as the trap test rather than the accept test,
+/// because whether it is `<` or `<=` differs by whether the source type can
+/// hold anything between the bound and the smallest integer: an `f64` holds
+/// -2147483648.5, which truncates into range, and an `f32` does not.
+fn trunc_bounds(from: Width, to: Width, signed: bool) -> (&'static str, String, String) {
+    match (from, to, signed) {
+        // f32
+        (Width::W32, Width::W32, true) => (
+            "ult",
+            fconst(from, 0xCF00_0000, 0),
+            fconst(from, 0x4F00_0000, 0),
+        ),
+        (Width::W32, Width::W32, false) => (
+            "ule",
+            fconst(from, 0xBF80_0000, 0),
+            fconst(from, 0x4F80_0000, 0),
+        ),
+        (Width::W32, Width::W64, true) => (
+            "ult",
+            fconst(from, 0xDF00_0000, 0),
+            fconst(from, 0x5F00_0000, 0),
+        ),
+        (Width::W32, Width::W64, false) => (
+            "ule",
+            fconst(from, 0xBF80_0000, 0),
+            fconst(from, 0x5F80_0000, 0),
+        ),
+        // f64
+        (Width::W64, Width::W32, true) => (
+            "ule",
+            fconst(from, 0, 0xC1E0_0000_0020_0000),
+            fconst(from, 0, 0x41E0_0000_0000_0000),
+        ),
+        (Width::W64, Width::W32, false) => (
+            "ule",
+            fconst(from, 0, 0xBFF0_0000_0000_0000),
+            fconst(from, 0, 0x41F0_0000_0000_0000),
+        ),
+        (Width::W64, Width::W64, true) => (
+            "ult",
+            fconst(from, 0, 0xC3E0_0000_0000_0000),
+            fconst(from, 0, 0x43E0_0000_0000_0000),
+        ),
+        (Width::W64, Width::W64, false) => (
+            "ule",
+            fconst(from, 0, 0xBFF0_0000_0000_0000),
+            fconst(from, 0, 0x43F0_0000_0000_0000),
+        ),
+    }
+}
+
+impl Gen<'_> {
+    fn convert(&mut self, op: CvtOp) -> WResult<()> {
+        let a = self.pop()?;
+        match op {
+            CvtOp::I32WrapI64 => {
+                let r = self.t();
+                self.line(format!("{r} = trunc i64 {} to i32", a.v));
+                self.push(r, ValTy::I32);
+            }
+            CvtOp::I64ExtendI32 { signed } => {
+                let o = if signed { "sext" } else { "zext" };
+                let r = self.t();
+                self.line(format!("{r} = {o} i32 {} to i64", a.v));
+                self.push(r, ValTy::I64);
+            }
+            CvtOp::ConvertI { from, to, signed } => {
+                let o = if signed { "sitofp" } else { "uitofp" };
+                let r = self.t();
+                self.line(format!("{r} = {o} {} {} to {}", from.ll(), a.v, to.float_ll()));
+                self.push(r, if to == Width::W32 { ValTy::F32 } else { ValTy::F64 });
+            }
+            CvtOp::F32DemoteF64 => {
+                let r = self.t();
+                self.line(format!("{r} = fptrunc double {} to float", a.v));
+                self.push(r, ValTy::F32);
+            }
+            CvtOp::F64PromoteF32 => {
+                let r = self.t();
+                self.line(format!("{r} = fpext float {} to double", a.v));
+                self.push(r, ValTy::F64);
+            }
+            CvtOp::I32ReinterpretF32 => self.bitcast(&a.v, "float", "i32", ValTy::I32),
+            CvtOp::I64ReinterpretF64 => self.bitcast(&a.v, "double", "i64", ValTy::I64),
+            CvtOp::F32ReinterpretI32 => self.bitcast(&a.v, "i32", "float", ValTy::F32),
+            CvtOp::F64ReinterpretI64 => self.bitcast(&a.v, "i64", "double", ValTy::F64),
+            CvtOp::TruncF { from, to, signed } => {
+                let fll = from.float_ll();
+                let (pred, lo, hi) = trunc_bounds(from, to, signed);
+                // Both tests are unordered, so a NaN fails each of them and
+                // reaches the same trap an out-of-range value does. That is
+                // one message in node for both, which is why it is one here.
+                let l = self.t();
+                self.line(format!("{l} = fcmp {pred} {fll} {}, {lo}", a.v));
+                let h = self.t();
+                self.line(format!("{h} = fcmp uge {fll} {}, {hi}", a.v));
+                let bad = self.t();
+                self.line(format!("{bad} = or i1 {l}, {h}"));
+                self.guard(&bad, "badconv");
+                let o = if signed { "fptosi" } else { "fptoui" };
+                let r = self.t();
+                self.line(format!("{r} = {o} {fll} {} to {}", a.v, to.ll()));
+                self.push(r, if to == Width::W32 { ValTy::I32 } else { ValTy::I64 });
+            }
+            CvtOp::TruncSatF { from, to, signed } => {
+                let name = format!(
+                    "llvm.fpto{}.sat.{}.{}",
+                    if signed { "si" } else { "ui" },
+                    to.ll(),
+                    suffix(from)
+                );
+                self.intr.insert(format!("declare {} @{name}({})", to.ll(), from.float_ll()));
+                let r = self.t();
+                self.line(format!("{r} = call {} @{name}({} {})", to.ll(), from.float_ll(), a.v));
+                self.push(r, if to == Width::W32 { ValTy::I32 } else { ValTy::I64 });
+            }
+        }
+        Ok(())
+    }
+
+    fn bitcast(&mut self, v: &str, from: &str, to: &str, ty: ValTy) {
+        let r = self.t();
+        self.line(format!("{r} = bitcast {from} {v} to {to}"));
+        self.push(r, ty);
+    }
+}
+
+// --------------------------------------------------------------- tables
+
+impl Gen<'_> {
+    fn table_bounds(&mut self, table: u32, idx: &str) -> String {
+        let id = self.inst.id;
+        let n = self.t();
+        self.line(format!("{n} = load i64, ptr @ts.wasm.{id}.t{table}.n"));
+        let i = self.t();
+        self.line(format!("{i} = zext i32 {idx} to i64"));
+        let bad = self.t();
+        self.line(format!("{bad} = icmp uge i64 {i}, {n}"));
+        self.guard(&bad, "tableoob");
+        i
+    }
+
+    fn table_get(&mut self, table: u32) -> WResult<()> {
+        let idx = self.pop()?;
+        let i = self.table_bounds(table, &idx.v);
+        let id = self.inst.id;
+        let p = self.t();
+        self.line(format!("{p} = getelementptr inbounds i32, ptr @ts.wasm.{id}.t{table}.idx, i64 {i}"));
+        let v = self.t();
+        self.line(format!("{v} = load i32, ptr {p}"));
+        self.push(v, ValTy::FuncRef);
+        Ok(())
+    }
+
+    /// Writing one entry: the function's index, its canonical type and its
+    /// address, all read out of the module's own constant tables so a
+    /// `funcref` value stays the index and nothing is allocated for one.
+    fn write_entry(&mut self, table: u32, at: &str, f: &str) {
+        let id = self.inst.id;
+        let null = self.t();
+        self.line(format!("{null} = icmp eq i32 {f}, -1"));
+        let safe = self.t();
+        self.line(format!("{safe} = select i1 {null}, i32 0, i32 {f}"));
+        let fi = self.t();
+        self.line(format!("{fi} = zext i32 {safe} to i64"));
+
+        let typ = self.t();
+        self.line(format!("{typ} = getelementptr inbounds i32, ptr @ts.wasm.{id}.ftype, i64 {fi}"));
+        let tv = self.t();
+        self.line(format!("{tv} = load i32, ptr {typ}"));
+        let tv1 = self.t();
+        self.line(format!("{tv1} = add i32 {tv}, 1"));
+        let tw = self.t();
+        self.line(format!("{tw} = select i1 {null}, i32 0, i32 {tv1}"));
+
+        let fpp = self.t();
+        self.line(format!("{fpp} = getelementptr inbounds ptr, ptr @ts.wasm.{id}.fptr, i64 {fi}"));
+        let fv = self.t();
+        self.line(format!("{fv} = load ptr, ptr {fpp}"));
+
+        let a = self.t();
+        self.line(format!("{a} = getelementptr inbounds i32, ptr @ts.wasm.{id}.t{table}.idx, i64 {at}"));
+        self.line(format!("store i32 {f}, ptr {a}"));
+        let b = self.t();
+        self.line(format!("{b} = getelementptr inbounds i32, ptr @ts.wasm.{id}.t{table}.ty, i64 {at}"));
+        self.line(format!("store i32 {tw}, ptr {b}"));
+        let c = self.t();
+        self.line(format!("{c} = getelementptr inbounds ptr, ptr @ts.wasm.{id}.t{table}.fp, i64 {at}"));
+        self.line(format!("store ptr {fv}, ptr {c}"));
+    }
+
+    fn table_set(&mut self, table: u32) -> WResult<()> {
+        let val = self.pop()?;
+        let idx = self.pop()?;
+        let i = self.table_bounds(table, &idx.v);
+        self.write_entry(table, &i, &val.v);
+        Ok(())
+    }
+
+    fn table_grow(&mut self, table: u32) -> WResult<()> {
+        let n = self.pop()?;
+        let val = self.pop()?;
+        let id = self.inst.id;
+        let old = self.t();
+        self.line(format!("{old} = load i64, ptr @ts.wasm.{id}.t{table}.n"));
+        let cap = self.t();
+        self.line(format!("{cap} = load i64, ptr @ts.wasm.{id}.t{table}.cap"));
+        let d = self.t();
+        self.line(format!("{d} = zext i32 {} to i64", n.v));
+        let want = self.t();
+        self.line(format!("{want} = add nuw nsw i64 {old}, {d}"));
+        let over = self.t();
+        self.line(format!("{over} = icmp ugt i64 {want}, {cap}"));
+        let no = self.label("nogrow");
+        let yes = self.label("grow");
+        let done = self.label("grown");
+        let slot = self.slot("i32");
+        self.line(format!("br i1 {over}, label %{no}, label %{yes}"));
+        self.open(&no);
+        self.line(format!("store i32 -1, ptr {slot}"));
+        self.line(format!("br label %{done}"));
+        self.open(&yes);
+        self.line(format!("store i64 {want}, ptr @ts.wasm.{id}.t{table}.n"));
+        let oldi = self.t();
+        self.line(format!("{oldi} = trunc i64 {old} to i32"));
+        self.line(format!("store i32 {oldi}, ptr {slot}"));
+        // The new entries hold the value the instruction was given.
+        let head = self.label("fillh");
+        let bodyl = self.label("fillb");
+        let iv = self.slot("i64");
+        self.line(format!("store i64 {old}, ptr {iv}"));
+        self.line(format!("br label %{head}"));
+        self.open(&head);
+        let cur = self.t();
+        self.line(format!("{cur} = load i64, ptr {iv}"));
+        let more = self.t();
+        self.line(format!("{more} = icmp ult i64 {cur}, {want}"));
+        self.line(format!("br i1 {more}, label %{bodyl}, label %{done}"));
+        self.open(&bodyl);
+        self.write_entry(table, &cur, &val.v);
+        let nx = self.t();
+        self.line(format!("{nx} = add nuw nsw i64 {cur}, 1"));
+        self.line(format!("store i64 {nx}, ptr {iv}"));
+        self.line(format!("br label %{head}"));
+        self.open(&done);
+        let r = self.t();
+        self.line(format!("{r} = load i32, ptr {slot}"));
+        self.push(r, ValTy::I32);
+        Ok(())
+    }
+
+    fn table_fill(&mut self, table: u32) -> WResult<()> {
+        let n = self.pop()?;
+        let val = self.pop()?;
+        let at = self.pop()?;
+        let id = self.inst.id;
+        let len = self.t();
+        self.line(format!("{len} = load i64, ptr @ts.wasm.{id}.t{table}.n"));
+        self.range_ok(&at.v, &n.v, &len, "tableoob");
+        let start = self.t();
+        self.line(format!("{start} = zext i32 {} to i64", at.v));
+        let cnt = self.t();
+        self.line(format!("{cnt} = zext i32 {} to i64", n.v));
+        let end = self.t();
+        self.line(format!("{end} = add nuw nsw i64 {start}, {cnt}"));
+        self.loop_over(&start, &end, |g, cur| {
+            g.write_entry(table, cur, &val.v.clone());
+        });
+        Ok(())
+    }
+
+    fn table_copy(&mut self, dst: u32, src: u32) -> WResult<()> {
+        let n = self.pop()?;
+        let s = self.pop()?;
+        let d = self.pop()?;
+        let id = self.inst.id;
+        let dl = self.t();
+        self.line(format!("{dl} = load i64, ptr @ts.wasm.{id}.t{dst}.n"));
+        self.range_ok(&d.v, &n.v, &dl, "tableoob");
+        let sl = self.t();
+        self.line(format!("{sl} = load i64, ptr @ts.wasm.{id}.t{src}.n"));
+        self.range_ok(&s.v, &n.v, &sl, "tableoob");
+        let d0 = self.t();
+        self.line(format!("{d0} = zext i32 {} to i64", d.v));
+        let s0 = self.t();
+        self.line(format!("{s0} = zext i32 {} to i64", s.v));
+        let cnt = self.t();
+        self.line(format!("{cnt} = zext i32 {} to i64", n.v));
+        let zero = "0".to_string();
+        self.loop_over(&zero, &cnt, |g, k| {
+            let si = g.t();
+            g.line(format!("{si} = add nuw nsw i64 {s0}, {k}"));
+            let di = g.t();
+            g.line(format!("{di} = add nuw nsw i64 {d0}, {k}"));
+            let p = g.t();
+            g.line(format!("{p} = getelementptr inbounds i32, ptr @ts.wasm.{id}.t{src}.idx, i64 {si}"));
+            let v = g.t();
+            g.line(format!("{v} = load i32, ptr {p}"));
+            g.write_entry(dst, &di, &v);
+        });
+        Ok(())
+    }
+
+    fn table_init(&mut self, elem: u32, table: u32) -> WResult<()> {
+        let _ = elem;
+        let _ = table;
+        Err(Refusal::at(self.code.offset, "`table.init`: this compiler copies an element segment at instantiation only"))
+    }
+
+    /// A counted loop over `[from, to)`, for the table operations that have to
+    /// walk entries one at a time because each carries three words.
+    fn loop_over(&mut self, from: &str, to: &str, mut body: impl FnMut(&mut Self, &str)) {
+        let head = self.label("lh");
+        let inner = self.label("lb");
+        let done = self.label("ld");
+        let iv = self.slot("i64");
+        self.line(format!("store i64 {from}, ptr {iv}"));
+        self.line(format!("br label %{head}"));
+        self.open(&head);
+        let cur = self.t();
+        self.line(format!("{cur} = load i64, ptr {iv}"));
+        let more = self.t();
+        self.line(format!("{more} = icmp ult i64 {cur}, {to}"));
+        self.line(format!("br i1 {more}, label %{inner}, label %{done}"));
+        self.open(&inner);
+        body(self, &cur);
+        let nx = self.t();
+        self.line(format!("{nx} = add nuw nsw i64 {cur}, 1"));
+        self.line(format!("store i64 {nx}, ptr {iv}"));
+        self.line(format!("br label %{head}"));
+        self.open(&done);
+        self.free.entry("i64").or_default().push(iv);
+    }
+}
+
+// -------------------------------------------------- instantiation and exports
+
+/// The function that builds the module's state, run before the program's own
+/// first statement in the order the imports were resolved.
+fn init_fn(inst: &Instance, e: &mut Emitted) -> WResult<String> {
+    let m = &inst.module;
+    let id = inst.id;
+    let mut b = String::new();
+    let mut n = 0u32;
+    let mut t = || {
+        n += 1;
+        format!("%i{n}")
+    };
+    let mut unwinds = false;
+
+    if let Some((min, max)) = mem_pages(m) {
+        e.rt_used.insert("ts_wasm_mem_new");
+        let v = t();
+        let _ = writeln!(b, "  {v} = call ptr @ts_wasm_mem_new(i64 {min}, i64 {max})");
+        let _ = writeln!(b, "  store ptr {v}, ptr @ts.wasm.{id}.mem");
+        let bytes = min * PAGE;
+        let bp = t();
+        let _ = writeln!(b, "  {bp} = getelementptr inbounds %TsWasmMemory, ptr {v}, i32 0, i32 2");
+        let buf = t();
+        let _ = writeln!(b, "  {buf} = load ptr, ptr {bp}");
+        let dp = t();
+        let _ = writeln!(b, "  {dp} = getelementptr inbounds %TsBuffer, ptr {buf}, i32 0, i32 4");
+        let data = t();
+        let _ = writeln!(b, "  {data} = load ptr, ptr {dp}");
+        for (k, d) in m.datas.iter().enumerate() {
+            let Some(off) = d.offset else { continue };
+            let ConstExpr::I32(at) = off else {
+                return Err(Refusal::at(0, "a data segment whose offset is not a constant"));
+            };
+            let at = i64::from(at);
+            // The offsets and the initial size are both known here, so a
+            // segment that does not fit is a compile error rather than a trap
+            // the program finds at startup.
+            if at < 0 || at as u64 + d.bytes.len() as u64 > bytes {
+                return Err(Refusal::at(
+                    0,
+                    format!(
+                        "a data segment writing {}..{} of a memory of {bytes} bytes",
+                        at,
+                        at as u64 + d.bytes.len() as u64
+                    ),
+                ));
+            }
+            if d.bytes.is_empty() {
+                continue;
+            }
+            let p = t();
+            let _ = writeln!(b, "  {p} = getelementptr inbounds i8, ptr {data}, i64 {at}");
+            e.intrinsics.insert("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)".into());
+            let _ = writeln!(
+                b,
+                "  call void @llvm.memcpy.p0.p0.i64(ptr align 1 {p}, ptr align 1 @ts.wasm.{id}.d{k}, i64 {}, i1 false)",
+                d.bytes.len()
+            );
+        }
+    } else if m.datas.iter().any(|d| d.offset.is_some()) {
+        return Err(Refusal::at(0, "a data segment in a module with no memory"));
+    }
+
+    if let Some(s) = m.start {
+        let ty = m
+            .func_ty(s)
+            .ok_or_else(|| Refusal::at(0, format!("a start function {s}, which this module does not have")))?;
+        if !ty.params.is_empty() || !ty.results.is_empty() {
+            return Err(Refusal::at(0, "a start function that takes or answers a value"));
+        }
+        let _ = writeln!(b, "  call void @{}()", func_symbol(id, m, s));
+        unwinds = true;
+    }
+    // The snapshot every global export answers, taken once the module has
+    // finished starting.
+    for (k, ex) in m.exports.iter().enumerate() {
+        if ex.kind != ExternKind::Global {
+            continue;
+        }
+        let Some((ty, _)) = m.global_ty(ex.index) else { continue };
+        let v = t();
+        let _ = writeln!(b, "  {v} = load {}, ptr @{}", ty.ll(), inst.global_symbol(ex.index));
+        let _ = writeln!(b, "  store {} {v}, ptr @ts.wasm.{id}.gs{k}", ty.ll());
+    }
+    e.unwinds |= unwinds;
+    if unwinds {
+        e.unwinding.push(inst.init_symbol());
+    }
+    let attrs = if unwinds { "#3" } else { "#2" };
+    Ok(format!(
+        "\ndefine internal void @{}() {attrs} {{\nentry:\n{b}  ret void\n}}\n",
+        inst.init_symbol()
+    ))
+}
+
+/// How a wasm value crosses into TypeScript.
+///
+/// The mapping is the specification's and node's boundary both: `i32`, `f32`
+/// and `f64` are a `number` and `i64` is a `bigint`. Mapping an `i64` to a
+/// double would lose every value above 2^53 without saying so.
+pub fn js_ll(v: ValTy) -> &'static str {
+    match v {
+        ValTy::I32 => "i64",
+        ValTy::I64 => "ptr",
+        ValTy::F32 | ValTy::F64 => "double",
+        // Neither crosses the boundary: a `v128` has no JavaScript value at
+        // all and a reference has none here. Both are refused by name where an
+        // export would have to answer one.
+        ValTy::V128 | ValTy::FuncRef | ValTy::ExternRef => "ptr",
+    }
+}
+
+fn wrapper(inst: &Instance, k: usize, e: &mut Emitted) -> WResult<String> {
+    let m = &inst.module;
+    let id = inst.id;
+    let ex = &m.exports[k];
+    let sym = format!("ts.wasm.{id}.x{k}");
+    let mut b = String::new();
+    let mut n = 0u32;
+    let mut t = |b: &mut String, line: String| {
+        n += 1;
+        let v = format!("%w{n}");
+        let _ = writeln!(b, "  {v} = {line}");
+        v
+    };
+    match ex.kind {
+        ExternKind::Func => {
+            let ty = m
+                .func_ty(ex.index)
+                .cloned()
+                .ok_or_else(|| Refusal::at(ex.offset, format!("`{}` names function {}, which this module does not have", ex.name, ex.index)))?;
+            if ty.results.len() > 1 {
+                return Err(Refusal::at(
+                    ex.offset,
+                    format!("`{}` answers {} values, and this compiler builds an export answering at most one", ex.name, ty.results.len()),
+                ));
+            }
+            let params: Vec<String> = ty
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!("{} %a{i}", js_ll(*p)))
+                .collect();
+            let mut args = Vec::new();
+            for (i, p) in ty.params.iter().enumerate() {
+                let v = match p {
+                    ValTy::I32 => t(&mut b, format!("trunc i64 %a{i} to i32")),
+                    ValTy::I64 => {
+                        e.rt_used.insert("ts_bigint_to_i64_wrap");
+                        t(&mut b, format!("call i64 @ts_bigint_to_i64_wrap(ptr %a{i})"))
+                    }
+                    ValTy::F32 => t(&mut b, format!("fptrunc double %a{i} to float")),
+                    ValTy::F64 => format!("%a{i}"),
+                    ValTy::V128 | ValTy::FuncRef | ValTy::ExternRef => {
+                        return Err(Refusal::at(ex.offset, format!("`{}` takes a `{}`, which has no TypeScript type here", ex.name, p.name())))
+                    }
+                };
+                args.push(format!("{} {v}", p.ll()));
+            }
+            let inner = func_symbol(id, m, ex.index);
+            let out = match ty.results.first() {
+                None => {
+                    let _ = writeln!(b, "  call void @{inner}({})", args.join(", "));
+                    "void".to_string()
+                }
+                Some(r) => {
+                    let v = t(&mut b, format!("call {} @{inner}({})", r.ll(), args.join(", ")));
+                    let w = match r {
+                        ValTy::I32 => t(&mut b, format!("sext i32 {v} to i64")),
+                        ValTy::I64 => {
+                            e.rt_used.insert("ts_bigint_from_i64");
+                            t(&mut b, format!("call ptr @ts_bigint_from_i64(i64 {v})"))
+                        }
+                        ValTy::F32 => t(&mut b, format!("fpext float {v} to double")),
+                        ValTy::F64 => v,
+                        ValTy::V128 | ValTy::FuncRef | ValTy::ExternRef => {
+                            return Err(Refusal::at(ex.offset, format!("`{}` answers a `{}`, which has no TypeScript type here", ex.name, r.name())))
+                        }
+                    };
+                    let _ = writeln!(b, "  ret {} {w}", js_ll(*r));
+                    js_ll(*r).to_string()
+                }
+            };
+            if out == "void" {
+                let _ = writeln!(b, "  ret void");
+            }
+            // Every wasm function may trap, and a trap is an exception the
+            // caller's `try` can take, so the wrapper says it unwinds.
+            e.unwinding.push(sym.clone());
+            e.unwinds = true;
+            Ok(format!("\ndefine internal {out} @{sym}({}) #3 {{\nentry:\n{b}}}\n", params.join(", ")))
+        }
+        ExternKind::Memory => {
+            e.rt_used.insert("ts_wasm_mem_dup");
+            let _ = writeln!(b, "  %m = load ptr, ptr @ts.wasm.{id}.mem");
+            let _ = writeln!(b, "  call void @ts_wasm_mem_dup(ptr %m)");
+            let _ = writeln!(b, "  ret ptr %m");
+            Ok(format!("\ndefine internal ptr @{sym}() #2 {{\nentry:\n{b}}}\n"))
+        }
+        ExternKind::Global => {
+            let (ty, _) = m
+                .global_ty(ex.index)
+                .ok_or_else(|| Refusal::at(ex.offset, format!("`{}` names global {}, which this module does not have", ex.name, ex.index)))?;
+            let v = t(&mut b, format!("load {}, ptr @ts.wasm.{id}.gs{k}", ty.ll()));
+            let w = match ty {
+                ValTy::I32 => t(&mut b, format!("sext i32 {v} to i64")),
+                ValTy::I64 => {
+                    e.rt_used.insert("ts_bigint_from_i64");
+                    t(&mut b, format!("call ptr @ts_bigint_from_i64(i64 {v})"))
+                }
+                ValTy::F32 => t(&mut b, format!("fpext float {v} to double")),
+                ValTy::F64 => v,
+                ValTy::V128 | ValTy::FuncRef | ValTy::ExternRef => {
+                    return Err(Refusal::at(ex.offset, format!("`{}` is a `{}`, which has no TypeScript type here", ex.name, ty.name())))
+                }
+            };
+            let _ = writeln!(b, "  ret {} {w}", js_ll(ty));
+            Ok(format!("\ndefine internal {} @{sym}() #2 {{\nentry:\n{b}}}\n", js_ll(ty)))
+        }
+        // Nothing reaches this: a table export has no TypeScript type, and the
+        // type checker refuses the name before the emitter sees it.
+        ExternKind::Table => Ok(String::new()),
+    }
+}

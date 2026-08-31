@@ -294,6 +294,39 @@ for f in examples/extensions/*.ts; do
   fi
 done
 
+# A `.wasm` module, compiled rather than interpreted.
+#
+# node runs the same program: its ESM integration reaches a module through an
+# `import` exactly as this does, so most of these are compared against it
+# directly. A module with WASI imports is the exception, node having no way to
+# hand an import object through that path, and its half is the
+# `main.reference.ts` beside it.
+for f in examples/wasm/*/main.ts; do
+  [ -e "$f" ] || continue
+  ref="${f%.ts}.reference.ts"
+  [ -e "$ref" ] || ref="$f"
+  if ! $BIN "$f" -o "$tmp/exe" 2>"$tmp/err"; then
+    echo "FAIL  $f (compile)"; head -3 "$tmp/err"; fail=1; continue
+  fi
+  with_timeout "$tmp/exe" > "$tmp/native" 2>&1; mine=$?
+  if [ $mine -eq 124 ]; then
+    echo "FAIL  $f (timed out after ${TIMEOUT_S}s)"; fail=1; continue
+  fi
+  $ENGINE "$ref" > "$tmp/js" 2>&1; theirs=$?
+  if [ $mine -ne $theirs ]; then
+    echo "FAIL  $f (exit $mine, the engine exits $theirs on $ref)"; fail=1; continue
+  fi
+  if diff -q "$tmp/native" "$tmp/js" >/dev/null; then
+    if [ "$ref" = "$f" ]; then
+      echo "ok    $f (vs the engine)"
+    else
+      echo "ok    $f (vs $(basename "$ref") under the engine)"
+    fi
+  else
+    echo "FAIL  $f vs $ref"; diff "$tmp/native" "$tmp/js" | head -6; fail=1
+  fi
+done
+
 # Programs whose observable is the exit status, the output being empty: an
 # `await` that nothing can ever settle. The failure these catch is a spin, so a
 # timeout here is the bug rather than a slow machine. bun hangs on the same

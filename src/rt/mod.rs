@@ -129,6 +129,7 @@ mod stream;
 mod string;
 mod text;
 mod url;
+mod wasm;
 
 /// One table per surface, so a helper's signature sits beside the members
 /// that call it rather than in a list of four hundred.
@@ -158,6 +159,7 @@ static TABLES: &[&[Rt]] = &[
     string::MEMBERS,
     text::MEMBERS,
     url::MEMBERS,
+    wasm::MEMBERS,
 ];
 
 pub fn all() -> impl Iterator<Item = &'static Rt> {
@@ -306,6 +308,8 @@ const SHARED_LAYOUTS: &[(&str, &str)] = &[
     ("TsArray", "TsArray"),
     ("TsElemOps", "TsElemOps"),
     ("TsClosure", "TsClosureRef"),
+    ("TsBuffer", "TsBuffer"),
+    ("TsWasmMemory", "TsWasmMemory"),
 ];
 
 pub fn shared_layouts() -> usize {

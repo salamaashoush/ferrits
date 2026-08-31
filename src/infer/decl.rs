@@ -52,6 +52,11 @@ impl<'a> Infer<'a> {
                             Dep::File(_) => {
                                 self.bind_import(dep, "default", &local, &ds.local, ds.span)
                             }
+                            // The WebAssembly ESM integration gives a module
+                            // no default export: what it has is its own
+                            // exports and nothing else.
+                            Dep::Wasm(_) => self
+                                .err(ds.span, "a `.wasm` module has no default export"),
                         }
                     }
                     ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
@@ -130,6 +135,10 @@ impl<'a> Infer<'a> {
                 if let Some(sym) = self.binding_sym(binding) {
                     self.a.imports.insert(sym, (module.to_string(), name.to_string()));
                 }
+                return;
+            }
+            Dep::Wasm(w) => {
+                self.bind_wasm_import(w, name, local, span);
                 return;
             }
             Dep::File(f) => f,
@@ -215,6 +224,10 @@ impl<'a> Infer<'a> {
                         Some(Dep::File(f)) => f,
                         Some(Dep::Builtin(_)) => {
                             self.err(d.span, "re-exporting a node builtin is not supported");
+                            continue;
+                        }
+                        Some(Dep::Wasm(_)) => {
+                            self.err(d.span, "re-exporting a `.wasm` module is not supported");
                             continue;
                         }
                         None => continue,
@@ -386,6 +399,7 @@ impl<'a> Infer<'a> {
                     Ty::Num
                 }
             },
+            Dep::Wasm(w) => self.wasm_member_ty(w, prop, span),
             Dep::File(f) => {
                 let Some(e) = self.exported(f, prop, span) else { return Ty::Num };
                 if let Some(v) = e.var {
@@ -429,6 +443,17 @@ impl<'a> Infer<'a> {
                     return Ty::Num;
                 }
             },
+            Dep::Wasm(w) => {
+                let key = crate::wasm::fn_key(w, prop);
+                let Some(sig) = self.a.fns.get(&key).cloned() else {
+                    let e = self.wasm_at(w).func_sig(prop).err().unwrap_or_else(|| {
+                        format!("`{prop}` is not exported by {}", self.wasm_at(w).path)
+                    });
+                    self.err(span, e);
+                    return Ty::Num;
+                };
+                (sig.params, sig.ret, sig.min_args, false)
+            }
             Dep::File(f) => {
                 let Some(e) = self.exported(f, prop, span) else { return Ty::Num };
                 let Some(k) = &e.func else {
@@ -2633,4 +2658,100 @@ fn type_params_of<'a>(
             default: p.default.as_ref(),
         })
         .collect()
+}
+
+// ------------------------------------------------------------ wasm modules
+
+impl Infer<'_> {
+    /// Every exported function of every `.wasm` module the program names.
+    ///
+    /// The binary's type section says what each takes and answers exactly, so
+    /// there is nothing to infer and nothing to defer: the signature goes into
+    /// the same table a source file's functions use, and every later pass sees
+    /// a direct call to a known symbol.
+    pub(super) fn declare_wasm(&mut self) {
+        for i in 0..self.a.wasm.len() {
+            let inst = self.a.wasm[i].clone();
+            for name in inst.module.exports.iter().map(|e| e.name.clone()).collect::<Vec<_>>() {
+                if !inst.is_func(&name) {
+                    continue;
+                }
+                match inst.func_sig(&name) {
+                    Ok(s) => {
+                        let key = crate::wasm::fn_key(inst.id, &name);
+                        self.a.wasm_fns.insert(key.clone());
+                        self.a.fns.insert(
+                            key,
+                            FnSig {
+                                ll_name: s.ll_name,
+                                min_args: s.params.len(),
+                                rest: false,
+                                is_async: false,
+                                is_generator: false,
+                                yields: Ty::Void,
+                                params: s.params,
+                                ret: s.ret,
+                                param_repr: s.param_repr,
+                                ret_repr: s.ret_repr,
+                            },
+                        );
+                    }
+                    // A signature with nothing to say in TypeScript is not an
+                    // error until something reaches for it, which is what the
+                    // lookups below report.
+                    Err(_) => continue,
+                }
+            }
+        }
+    }
+
+    fn wasm_at(&self, w: u32) -> &crate::wasm::Instance {
+        &self.a.wasm[w as usize]
+    }
+
+    /// `import { add } from "./add.wasm"`.
+    fn bind_wasm_import(&mut self, w: u32, name: &str, local: &str, span: Span) {
+        let inst = self.wasm_at(w);
+        if inst.module.export(name).is_none() {
+            let what = inst.path.clone();
+            self.err(span, format!("`{name}` is not exported by {what}"));
+            return;
+        }
+        if !inst.is_func(name) {
+            let what = inst.path.clone();
+            self.err(
+                span,
+                format!("`{name}` is not a function exported by {what}; reach it through `import * as m from ...` instead"),
+            );
+            return;
+        }
+        if let Err(e) = inst.func_sig(name) {
+            self.err(span, e);
+            return;
+        }
+        let key = crate::wasm::fn_key(w, name);
+        let file = self.file as usize;
+        self.a.fn_scope[file].insert(local.to_string(), key);
+    }
+
+    /// The type of `m.prop` where `m` is a namespace import of a `.wasm` file.
+    pub(super) fn wasm_member_ty(&mut self, w: u32, prop: &str, span: Span) -> Ty {
+        let inst = self.wasm_at(w).clone();
+        if inst.is_func(prop) {
+            return match inst.func_sig(prop) {
+                Ok(s) => Ty::Fn(Box::new(crate::ty::FnTy { params: s.params, ret: s.ret })),
+                Err(e) => {
+                    self.err(span, e);
+                    Ty::Num
+                }
+            };
+        }
+        match inst.value_ty(prop) {
+            Ok((t, _, _)) => t,
+            Err(e) => {
+                self.err(span, e);
+                Ty::Num
+            }
+        }
+    }
 }

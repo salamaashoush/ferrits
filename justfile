@@ -120,7 +120,7 @@ sanitize: build
 
     for f in examples/*.ts examples/conformance/*.ts examples/async/*.ts \
              examples/extensions/*.ts examples/modules/*/main.ts \
-             examples/timing/*.ts; do
+             examples/wasm/*/main.ts examples/timing/*.ts; do
       [ -f "$f" ] || continue
       one "$f" &
       while [ "$(jobs -r | wc -l)" -ge "$JOBS" ]; do wait -n; done

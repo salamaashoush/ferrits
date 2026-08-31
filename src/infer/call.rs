@@ -693,6 +693,61 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// What `new WASI` accepts, which is node's option list and no more.
+    fn tc_wasi_options(&mut self, n: &'a NewExpression<'a>) {
+        let Some(opts) = n.arguments.first().and_then(|a| a.as_expression()) else {
+            return;
+        };
+        let Expression::ObjectExpression(o) = opts else {
+            self.err(n.span, "the options for `new WASI` have to be written out at the call");
+            return;
+        };
+        let strings = Ty::Array(Box::new(Ty::Str));
+        let record = Ty::Dict(Box::new(Ty::Str));
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                self.err(o.span, "a spread cannot name a `WASI` option");
+                continue;
+            };
+            let Some(name) = p.key.static_name() else {
+                self.err(o.span, "a computed key cannot name a `WASI` option");
+                continue;
+            };
+            let want = match name.as_ref() {
+                "args" => strings.clone(),
+                "env" | "preopens" => record.clone(),
+                "version" => Ty::Str,
+                "returnOnExit" => Ty::Bool,
+                // Redirecting a descriptor is node's, and this host hands the
+                // module the process's own three. Saying so beats accepting a
+                // number nothing reads.
+                "stdin" | "stdout" | "stderr" => {
+                    self.err(p.span, format!("`{name}` is not a `WASI` option this compiler builds; the module is given this process's own descriptors"));
+                    continue;
+                }
+                _ => {
+                    self.err(p.span, format!("`{name}` is not a `WASI` option"));
+                    continue;
+                }
+            };
+            let got = self.tc_expr(&p.value, Some(&want));
+            self.check_assign(p.value.span(), &got, &want);
+            if name == "version" {
+                if let Expression::StringLiteral(s) = &p.value {
+                    if s.value != "preview1" {
+                        self.err(p.span, format!("`{}` is not a WASI version this compiler builds", s.value));
+                    }
+                }
+            }
+            if name == "returnOnExit" {
+                let on = matches!(&p.value, Expression::BooleanLiteral(b) if b.value);
+                if on {
+                    self.err(p.span, "`returnOnExit: true` is not built: `proc_exit` ends this process rather than returning through `start`");
+                }
+            }
+        }
+    }
+
     pub(super) fn tc_new(&mut self, n: &'a NewExpression<'a>) -> Ty {
         let Some(cname) = self.new_target(&n.callee, n.span) else { return Ty::Num };
         // The synthesised `AggregateError` inherits `Error`'s constructor,
@@ -710,6 +765,13 @@ impl<'a> Infer<'a> {
         // that the type is right while the member is missing: a program that
         // writes `new DataView(b).getInt32(0)` is told `getInt32` is not built
         // rather than that a `number` has no such member.
+        // `new WASI({ version, args, env, preopens, returnOnExit })`. The
+        // options are node's own, and each is checked here because what a
+        // module can reach is decided by them: `preopens` is the sandbox.
+        if cname == "WASI" {
+            self.tc_wasi_options(n);
+            return Ty::Wasi;
+        }
         if cname == "ArrayBuffer" {
             match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
@@ -2071,6 +2133,30 @@ impl<'a> Infer<'a> {
                 && matches!(recv.inner(), Ty::NetServer | Ty::HttpServer)
             {
                 return self.tc_net_listen(&recv, c, m.span);
+            }
+            // `wasi.start(m)` names a module rather than passing a value, so
+            // its argument has no type to check against: what it has to be is
+            // a namespace import of a `.wasm` file, and that is a question
+            // about the specifier.
+            if recv.inner() == &Ty::Wasi && matches!(prop.as_str(), "start" | "initialize") {
+                let want = if prop == "start" { "_start" } else { "_initialize" };
+                match c.arguments.first().and_then(|a| a.as_expression()) {
+                    Some(e) => match self.module_of(e) {
+                        Some(Dep::Wasm(w)) => {
+                            let inst = &self.a.wasm[w as usize];
+                            if inst.module.export(want).is_none() {
+                                let path = inst.path.clone();
+                                self.err(m.span, format!("{path} exports no `{want}`"));
+                            }
+                        }
+                        _ => self.err(
+                            e.span(),
+                            format!("`{prop}` takes a `.wasm` module imported as a namespace"),
+                        ),
+                    },
+                    None => self.err(c.span, format!("`{prop}` needs the module to run")),
+                }
+                return Ty::Void;
             }
             // Every receiver surface is in the table now, so this is the only
             // place a method's signature comes from. A type the table does not

@@ -811,7 +811,7 @@ impl<'a> Infer<'a> {
                             Dep::File(f) => self.a.exports[f as usize]
                                 .get(m.property.name.as_str())
                                 .and_then(|e| e.class.clone()),
-                            Dep::Builtin(_) => None,
+                            Dep::Builtin(_) | Dep::Wasm(_) => None,
                         })
                         .unwrap_or_default(),
                     _ => String::new(),
@@ -1113,9 +1113,14 @@ impl<'a> Infer<'a> {
                 }
             }
             if let Some(dep) = self.module_of(&m.object) {
-                let Dep::File(f) = dep else { return self.rp_args(c) };
-                let key = self.a.exports[f as usize].get(&prop).and_then(|e| e.func.clone());
-                let Some(key) = key else { return self.rp_args(c) };
+                let key = match dep {
+                    Dep::File(f) => self.a.exports[f as usize].get(&prop).and_then(|e| e.func.clone()),
+                    Dep::Wasm(w) => Some(crate::wasm::fn_key(w, &prop)),
+                    Dep::Builtin(_) => None,
+                };
+                let Some(key) = key.filter(|k| self.a.fns.contains_key(k)) else {
+                    return self.rp_args(c);
+                };
                 return self.rp_named_call(&key, c);
             }
             let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
@@ -1260,7 +1265,12 @@ impl<'a> Infer<'a> {
         for (i, arg) in c.arguments.iter().enumerate() {
             let Some(e) = arg.as_expression() else { continue };
             let r = self.rp_expr(e);
-            if r == Repr::F64 && i < fixed && sig.param_repr[i] != Repr::F64 {
+            // A wasm export's parameters are the module's own types and the
+            // wrapper is already written for them, so a double argument is
+            // converted at the call site rather than moving the signature.
+            if r == Repr::F64 && i < fixed && sig.param_repr[i] != Repr::F64
+                && !self.a.wasm_fns.contains(name)
+            {
                 if let Some(f) = self.a.fns.get_mut(name) {
                     f.param_repr[i] = Repr::F64;
                     self.changed = true;

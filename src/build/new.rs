@@ -4,6 +4,30 @@
 use super::*;
 
 impl<'a> Builder<'a> {
+    /// One `WASI` option, as the value it holds or the null pointer where it
+    /// was not written. The runtime reads a missing one as empty, so an
+    /// absent `preopens` is a module that can reach no file at all.
+    fn wasi_option(
+        &mut self,
+        opts: Option<&'a Expression<'a>>,
+        key: &str,
+        want: &Ty,
+    ) -> R<Operand> {
+        let Some(Expression::ObjectExpression(o)) = opts else {
+            return Ok(Operand::Const(Const::Undef));
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+            if p.key.static_name().is_none_or(|n| n != key) {
+                continue;
+            }
+            let (rv, ty, repr) = self.expr(&p.value)?;
+            let _ = want;
+            return Ok(self.materialise(rv, ty, repr));
+        }
+        Ok(Operand::Const(Const::Undef))
+    }
+
     pub(in crate::build) fn new_expr(&mut self, n: &'a NewExpression<'a>) -> R<(RValue, Ty, Repr)> {
         let cname = match &n.callee {
             Expression::Identifier(id) => {
@@ -45,6 +69,23 @@ impl<'a> Builder<'a> {
         // off the literal here and passed as the two flags they are, so the
         // runtime is never handed an object whose layout it would have to be
         // told. A non-literal options argument is refused rather than ignored.
+        // `new WASI({...})`. The three that matter are values rather than
+        // flags, so they are evaluated here and handed over; `preopens` is the
+        // sandbox and nothing else decides it.
+        if cname == "WASI" {
+            let opts = n.arguments.first().and_then(|a| a.as_expression());
+            let args = self.wasi_option(opts, "args", &Ty::Array(Box::new(Ty::Str)))?;
+            let env = self.wasi_option(opts, "env", &Ty::Dict(Box::new(Ty::Str)))?;
+            let pre = self.wasi_option(opts, "preopens", &Ty::Dict(Box::new(Ty::Str)))?;
+            let ret = self.literal_flag(opts, "returnOnExit", n.span)?;
+            let rv = self.rt_call(
+                "ts_wasi_new",
+                vec![args, env, pre, Operand::Const(Const::Bool(ret))],
+                Ty::Wasi,
+                Repr::F64,
+            );
+            return Ok((rv, Ty::Wasi, Repr::F64));
+        }
         if cname == "TextDecoder" {
             let label = match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {

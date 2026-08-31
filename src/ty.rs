@@ -142,6 +142,21 @@ pub enum Ty {
     /// A pattern built at run time, which is an object the runtime holds
     /// rather than a matcher the compiler emitted. See `runtime/regexp.c`.
     RegExp,
+    /// A WASI instance: the arguments, the environment and the preopened
+    /// directories a module runs with.
+    ///
+    /// It carries no state of its own at run time. What `new WASI(...)`
+    /// settles is process-wide, because the descriptors it opens are this
+    /// process's, and what `start` needs beyond that is which module to run,
+    /// which is a compile-time question.
+    Wasi,
+    /// A wasm module's linear memory, as the object node hands out for one.
+    ///
+    /// Not an `ArrayBuffer`, though that is what the bytes are. `memory.grow`
+    /// detaches the buffer and answers a new one, so `m.buffer` has to be a
+    /// question asked rather than a value stored, and a type with a member is
+    /// the only thing that can be asked. See `src/wasm/`.
+    WasmMemory,
     /// What a `function*` returns: a suspended state machine that hands back
     /// one value per `next()`. Unlike `Iter`, which is a snapshot the runtime
     /// already built, this is lazy and may never end.
@@ -822,6 +837,8 @@ impl std::fmt::Display for Ty {
             Ty::ArrayBuffer => f.write_str("ArrayBuffer"),
             Ty::DataView => f.write_str("DataView"),
             Ty::Regex | Ty::RegExp => f.write_str("RegExp"),
+            Ty::WasmMemory => f.write_str("WebAssembly.Memory"),
+            Ty::Wasi => f.write_str("WASI"),
             Ty::MatchResult => f.write_str("RegExpMatchArray"),
             Ty::StrLit(v) => write!(f, "\"{v}\""),
             Ty::StrSet(vs) => {
@@ -928,6 +945,8 @@ pub static BUILTINS: &[Builtin] = &[
     // The dup is an array's, because the count is at an array's offset; only
     // the release differs, having the subject and the two fields to give back.
     b(Ty::MatchResult, Some("RegExpMatchArray.prototype"), ("ts_array_dup", "ts_match_drop"), "@ts_elem_match"),
+    b(Ty::WasmMemory, Some("WebAssembly.Memory.prototype"), ("ts_wasm_mem_dup", "ts_wasm_mem_drop"), "@ts_elem_wasm_mem"),
+    b(Ty::Wasi, Some("WASI.prototype"), ("ts_wasi_dup", "ts_wasi_drop"), "@ts_elem_wasi"),
 ];
 
 /// The row for a type, where it is one of these.

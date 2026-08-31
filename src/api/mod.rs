@@ -485,6 +485,8 @@ use Lit::Str as S;
 
 mod array;
 mod arraybuffer;
+mod wasi;
+mod wasm;
 mod assert;
 mod bigint;
 mod buffer;
@@ -539,6 +541,8 @@ mod worker_threads;
 static TABLES: &[&[Member]] = &[
     array::MEMBERS,
     arraybuffer::MEMBERS,
+    wasi::MEMBERS,
+    wasm::MEMBERS,
     assert::MEMBERS,
     bigint::MEMBERS,
     buffer::MEMBERS,
@@ -591,6 +595,10 @@ static TABLES: &[&[Member]] = &[
 /// statics live in the same table and are not among them.
 pub static MODULES: &[&str] = &[
     "assert",
+    // The WASI host, which is a class rather than a set of functions: what a
+    // module needs is the arguments, the environment and the preopens, and
+    // those are settled once by a constructor.
+    "wasi",
     // `node:console` is the same surface as the global, plus the class. A
     // program that imports it gets the object it would have had anyway.
     "console",

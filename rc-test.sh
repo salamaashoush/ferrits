@@ -97,7 +97,8 @@ check_one() {
 work_root=$work
 for f in examples/*.ts examples/conformance/*.ts examples/cli/*.ts examples/async/*.ts \
          examples/timing/*.ts examples/divergent/*.ts examples/leaks/*.ts \
-         examples/extensions/*.ts examples/modules/*/main.ts benchmarks/suite/*.ts; do
+         examples/extensions/*.ts examples/modules/*/main.ts examples/wasm/*/main.ts \
+         benchmarks/suite/*.ts; do
   [ -f "$f" ] || continue
   check_one "$f" &
   while [ "$(jobs -r | wc -l)" -ge "$JOBS" ]; do wait -n; done

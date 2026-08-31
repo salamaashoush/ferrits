@@ -124,6 +124,35 @@ gates for this and not `cargo build`.
 A type that carries another type, `Map<K, V>` or a stream of something, is not
 in that table and still costs an arm in each of the five.
 
+## WebAssembly is compiled, not interpreted
+
+`src/wasm/` is its own mechanism and does not go through the API table. A
+`.wasm` file is a `Dep::Wasm` in the loader, its type section becomes the
+signatures `infer` reads, and each function becomes an LLVM function
+`src/wasm/emit.rs` writes directly, exactly as `src/regex/` writes a matcher.
+Going through the MIR would carry every wasm number as this compiler's
+`number`, which is an `i64` or a `double`, and pay a truncation on every
+`i32.add`.
+
+Three things there are load-bearing and easy to undo by accident.
+
+**Linear memory is the `ArrayBuffer` that already exists.** A wasm memory is a
+`TsWasmMemory` holding a `TsBuffer`, so a program reaches into it with the
+views, the counting and the detach-on-`transfer` that are already built.
+`memory.grow` is `ts_buffer_transfer`, which is what makes the old buffer
+detach the way node's does. Writing a second path that walks the views from the
+wasm side would be two mechanisms for one invariant.
+
+**A trap is an exception.** `ts_wasm_trap` goes through `tsi_throw_named`, so a
+`try` around a wasm call takes it. That only works because the wrappers are
+seeded into `mir::unwinding_bodies`: a wasm body is not in the MIR, so without
+the seed the caller keeps `nounwind` and LLVM deletes the landing pad along
+with the releases on it.
+
+**What is not built is refused by name and by byte offset.** `Refusal` carries
+the offset because a wasm binary has no lines. A module using a proposal this
+compiler declines stops the build; it never runs approximately.
+
 **A constructor is still not a member.** `new X(...)` is an arm in `tc_new`
 (`src/infer/call.rs`) and in `new_expr` (`src/build/new.rs`), so those two
 halves are written by hand and can disagree. What the table can say is that it

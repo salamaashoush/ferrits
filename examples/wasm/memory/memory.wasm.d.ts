@@ -1,0 +1,10 @@
+export function poke(addr: number, value: number): void;
+export function peek(addr: number): number;
+export function byteAt(addr: number): number;
+export function shortAt(addr: number): number;
+export function pages(): number;
+export function grow(pages: number): number;
+export function fill(addr: number, byte: number, len: number): void;
+export function copy(dst: number, src: number, len: number): void;
+export function sum(addr: number, len: number): number;
+export const memory: { buffer: ArrayBuffer };

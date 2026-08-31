@@ -156,6 +156,43 @@ compile error naming it, because there is no code behind the declaration to
 call, and laying out memory according to an assertion is how this segfaults on
 someone else's package.
 
+## WebAssembly
+
+`import * as m from "./add.wasm"` reads the module and compiles it. The bytes
+are on disk when the compiler runs, so the type section says what every export
+takes and answers: `m.add(1, 2)` is a direct call to a native symbol, typed
+without an `any` anywhere, and nothing of the module survives to run time.
+There is no engine to start and no warm-up to wait for.
+
+The operand stack is a compile-time list of SSA names, so `local.get 0;
+local.get 1; i32.add` is one instruction. `block`, `loop` and `if` become
+labels and slots that `mem2reg` turns back into the phi nodes they always were.
+Linear memory is the `ArrayBuffer` this runtime already has, so a program
+reaches into it with the views it already has and `memory.grow` detaches the
+old buffer exactly as node's does. A trap is a `WebAssembly.RuntimeError`
+through the same unwinder a `throw` uses, and an ordinary `try` takes one.
+
+`i32`, `f32` and `f64` are a `number` and `i64` is a `bigint`, which is node's
+own boundary; mapping an `i64` to a double would lose every value above 2^53
+without saying so. A memory export answers a `WebAssembly.Memory`, and a global
+export the value it held when the module finished instantiating.
+
+The whole of wasm 2.0 is built, and tail calls and extended constant
+expressions on top of it. The vector proposal is LLVM's own vectors: one
+bitcast and one instruction per opcode, so a target with the instruction gets
+the instruction. What is not built is refused by name and by byte offset, which
+is the same contract the TypeScript side holds to.
+
+`node:wasi` is complete for `wasi_snapshot_preview1`. The preopens table is the
+sandbox: a module reaches nothing it cannot name from a descriptor it was
+given, an absolute path is refused, and a `..` that would climb past the root
+is refused rather than followed.
+
+Against node, the call boundary is eleven times faster and a one-shot run
+twice; a hot loop is a tie, which is the honest answer, since an optimiser and
+a warm JIT reach the same code. `benchmarks/micro/wasm.ts` is the measurement
+and `benchmarks/micro/wasm.mjs` beside it is the engines' half.
+
 ## instanceof
 
 The hierarchy settles most of these where they are written. A value already
@@ -473,6 +510,10 @@ src/verify.rs  invariants checked between passes
 src/emit.rs    MIR to LLVM IR; contains no type inference
 src/main.rs    driver
 src/api/       the API surface, one file per service; infer and build read it
+src/wasm/      WebAssembly: the binary decoded, and the LLVM functions a
+               module becomes. mod.rs the shapes, parse.rs the format,
+               emit.rs the translation, simd.rs the vector proposal,
+               wasi.rs what preview 1 declares and which of it is built
 src/rt/        the runtime's C surface, one file per service, beside its api/
 runtime/       strings (ropes), arrays, bump allocator, printing,
                the loop and its poller, the threadpool, files, sockets, HTTP,
@@ -492,4 +533,4 @@ traps already paid for. `NEXT-IO.md` covers the loop, files, sockets, HTTP and w
 is left after them; `NEXT-PERF.md` the optimiser and its numbers;
 `NEXT-CONCURRENCY.md` tasks, cancellation and structured concurrency;
 `NEXT-HTTP.md` `JSON.parse`, the request body and what an API server still
-needs.
+needs; `NEXT-WASM.md` the module format, the translation and `node:wasi`.

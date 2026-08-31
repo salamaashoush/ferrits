@@ -11,6 +11,7 @@ mod regex;
 mod rt;
 mod ty;
 mod verify;
+mod wasm;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -764,12 +765,12 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 31] = [
+const RUNTIME_UNITS: [&str; 33] = [
     "core.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "except.c",
     "poll.c", "pool.c", "sys.c", "fs.c", "addr.c", "emitter.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c",
     "url.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
-    "regex.c", "regexp.c",
+    "regex.c", "regexp.c", "wasm.c", "wasi.c",
 ];
 
 /// The vendored ones, which are somebody else's code and are compiled without
@@ -963,6 +964,35 @@ fn build_via_mir(
     let te = std::time::Instant::now();
     let strings = b.strings.clone();
     let mut e = emit::Emitter::new(analysis, &strings);
+
+    // The wasm modules, compiled before the emitter walks the bodies so that a
+    // construct one of them uses and this compiler does not build is an error
+    // naming it and the byte it was found at, reported against the `import`
+    // that reached it. A wasm binary has no lines, so the caret goes on the
+    // specifier.
+    let mut wasm = wasm::Emitted::empty();
+    let mut wasm_inits = Vec::new();
+    if !analysis.wasm.is_empty() {
+        let (mem, hdr) = e.wasm_tbaa();
+        wasm.ir.push_str(&wasm::preamble());
+        for inst in &analysis.wasm {
+            match wasm::module_ir(inst, (&mem, &hdr)) {
+                Ok(one) => {
+                    wasm.absorb(one);
+                    wasm_inits.push(inst.init_symbol());
+                }
+                Err(r) => {
+                    let (file, lo, hi) = inst.from;
+                    return Err(infer::Error {
+                        file,
+                        span: oxc_span::Span::new(lo, hi),
+                        msg: format!("{}: {r}", inst.path),
+                    });
+                }
+            }
+        }
+    }
+    e.set_wasm(wasm, wasm_inits);
     e.envs = std::mem::take(&mut b.envs);
     e.frames = frames;
     e.fn_thunks = std::mem::take(&mut b.fn_thunks);

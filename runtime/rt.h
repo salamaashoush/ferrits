@@ -70,6 +70,8 @@ enum {
   TS_OBJ_DNSQ = 0x5D,
   TS_OBJ_BUFFER = 0x5E,
   TS_OBJ_BIGINT = 0x5F,
+  TS_OBJ_WASM_MEMORY = 0x60,
+  TS_OBJ_WASI = 0x61,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

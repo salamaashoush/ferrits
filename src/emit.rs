@@ -128,6 +128,11 @@ pub struct Emitter<'a> {
     /// Whether any function in the module needed the attribute set without
     /// `nounwind` in it.
     unwind_attr_used: bool,
+    /// The wasm modules, already compiled: their IR, the calls that start them
+    /// and the wrappers a trap can leave.
+    wasm_ir: String,
+    wasm_inits: Vec<String>,
+    wasm_unwinding: Vec<String>,
 }
 
 /// LLVM name for a local's slot.
@@ -157,6 +162,9 @@ impl<'a> Emitter<'a> {
             personality_used: false,
             unwinding: HashSet::default(),
             unwind_attr_used: false,
+            wasm_ir: String::new(),
+            wasm_inits: Vec::new(),
+            wasm_unwinding: Vec::new(),
             used_rt: BTreeSet::new(),
             drains_loop: true,
             globals: String::new(),
@@ -190,6 +198,34 @@ impl<'a> Emitter<'a> {
             let init = if *ll == "double" { "0.0" } else { "zeroinitializer" };
             let _ = writeln!(self.globals, "@{name} = internal global {ll} {init}");
             self.global_ll.insert(name.clone(), ll);
+        }
+    }
+
+    /// The wasm modules this program names, compiled before anything here
+    /// runs. Their bodies are IR of their own, so what the emitter needs is
+    /// the text, the helpers they call and which of their entry points can
+    /// leave an exception behind.
+    /// The two alias sets a wasm memory access uses.
+    ///
+    /// The bytes share `ts.elem.view` with every typed array, because a
+    /// program reaches a wasm memory through exactly those and the two have to
+    /// be seen as the same storage. The header is a separate allocation and
+    /// gets a set of its own, which is what lets LLVM hoist the length and the
+    /// data pointer out of a loop that writes bytes.
+    pub fn wasm_tbaa(&mut self) -> (String, String) {
+        (self.tbaa("ts.elem.view"), self.tbaa("ts.wasm.header"))
+    }
+
+    pub fn set_wasm(&mut self, w: crate::wasm::Emitted, inits: Vec<String>) {
+        self.wasm_ir = w.ir;
+        self.wasm_inits = inits;
+        self.wasm_unwinding = w.unwinding;
+        for r in w.rt_used {
+            self.rt_used(r);
+        }
+        self.intrinsics.extend(w.intrinsics);
+        if w.unwinds {
+            self.unwind_attr_used = true;
         }
     }
 
@@ -329,6 +365,10 @@ impl<'a> Emitter<'a> {
             m.push_str(&crate::regex::emit::matcher(re, &format!("ts.re.{i}")));
         }
 
+        // Every wasm module the program imports, as the functions a call to it
+        // goes to. Written before the bodies because a body may call one.
+        m.push_str(&self.wasm_ir);
+
         // `s[i]`, inline. The whole of it for a string that is already flat
         // and all ASCII is a load and an index into the shared characters, and
         // the call it replaces cost more than the work: a scan was three times
@@ -378,7 +418,23 @@ impl<'a> Emitter<'a> {
             );
         }
 
-        self.unwinding = crate::mir::unwinding_bodies(bodies);
+        // A wasm function traps by throwing, and `unwinding_bodies` walks the
+        // MIR, which a wasm body is not in. Without these seeds the caller of
+        // an export keeps `nounwind`, and LLVM deletes the unwind edge of the
+        // `try` around it along with the releases on it.
+        let mut seeds: HashSet<String> = self
+            .wasm_unwinding
+            .iter()
+            .map(|w| w.trim_start_matches('@').to_string())
+            .collect();
+        // An instantiation runs before the program's first statement, and a
+        // start function can trap there, so the entry body inherits it.
+        if !seeds.is_empty() {
+            if let Some(entry) = bodies.iter().find(|b| b.is_entry) {
+                seeds.insert(entry.name.trim_start_matches('@').to_string());
+            }
+        }
+        self.unwinding = crate::mir::unwinding_bodies(bodies, &seeds);
         for b in bodies {
             let text = self.function(b);
             // A body can ask for a constant while it is being written, and the
@@ -489,6 +545,13 @@ impl<'a> Emitter<'a> {
             m.push_str("\ndeclare i32 @__gxx_personality_v0(...)\n");
         }
         m.push_str("\nattributes #0 = { nounwind mustprogress }\n");
+        // The two a wasm function takes. Neither claims `mustprogress`: a
+        // `loop` with no exit is a legal wasm program that has to keep
+        // looping, and that attribute is a licence to delete one.
+        if !self.wasm_ir.is_empty() {
+            m.push_str("attributes #2 = { nounwind }\n");
+            m.push_str("attributes #3 = { uwtable }\n");
+        }
         // A function with a landing pad in it does unwind, and saying so is
         // what the whole mechanism rests on. `uwtable` goes with it: without
         // that attribute LLVM emits no unwind information for the function at
@@ -513,6 +576,11 @@ impl<'a> Emitter<'a> {
         // machinery needs to compute a trip count.
         m.push_str("!900 = !{i64 0, i64 4611686018427387904}\n");
         m.push_str("!901 = !{}\n");
+        // A bounds check that fails ends the program, so the taken edge is the
+        // cold one and the fall-through is what the layout should favour.
+        if !self.wasm_ir.is_empty() {
+            m.push_str("!902 = !{!\"branch_weights\", i32 1, i32 2000}\n");
+        }
         let mut sets: Vec<(&String, &u32)> = self.tbaa.iter().collect();
         sets.sort_by_key(|(_, n)| **n);
         for (name, n) in sets {
@@ -604,6 +672,12 @@ impl<'a> Emitter<'a> {
             // be handed it before any top-level statement runs.
             self.rt_used("ts_init_argv");
             let _ = writeln!(entry, "  call void @ts_init_argv(i32 %argc, ptr %argvp)");
+            // Every wasm module is instantiated before the program's first
+            // statement, in the order the loader reached them, which is the
+            // order a dependency's body runs in.
+            for init in self.wasm_inits.clone() {
+                let _ = writeln!(entry, "  call void @{init}()");
+            }
             // Where an `Error` keeps its message, how big one is, and how to
             // count it. Only the compiler knows: subclassing `Error` makes it
             // polymorphic, which puts a vtable pointer in front of the message.
@@ -3274,6 +3348,13 @@ pub const PRELUDE: &str = r#"
 ; list here drifted from the uses and produced IR naming a symbol the module
 ; had never heard of.
 %TsElemOps = type { ptr, ptr }
+
+; The bytes an `ArrayBuffer` owns, and the wasm memory that is one under a
+; surface of its own. Both are here rather than reached through a helper
+; because a wasm load reads the length and the data pointer on every access,
+; and a call for each would cost more than the access.
+%TsBuffer = type { i32, i32, i64, i64, ptr, ptr, i64, i64, i32, i32 }
+%TsWasmMemory = type { i32, i32, ptr, i64 }
 
 ; `undefined` is the null pointer and `null` is this singleton, so the two
 ; compare unequal exactly as they do in JavaScript. It is shaped like a string

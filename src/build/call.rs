@@ -813,6 +813,20 @@ impl<'a> Builder<'a> {
             Dep::Builtin(m) => m,
             // A namespace import of a source file is resolved at compile time,
             // so `m.parse(s)` is the same direct call `parse(s)` would be.
+            // A wasm export is a signature the binary already carries, so this
+            // is the same direct call `add(a, b)` would be. Nothing of the
+            // module survives to run time.
+            Dep::Wasm(w) => {
+                let key = crate::wasm::fn_key(w, member);
+                let Some(sig) = self.a.fns.get(&key).cloned() else {
+                    return err(
+                        self.file,
+                        c.span,
+                        format!("`{member}` is not a function exported by that module"),
+                    );
+                };
+                return self.call_free(&sig, c, ty, repr);
+            }
             Dep::File(f) => {
                 let e = self.a.exports[f as usize].get(member).cloned().unwrap_or_default();
                 let Some(k) = e.func else {
@@ -1293,6 +1307,25 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         let module = match dep {
             Dep::Builtin(m) => m,
+            // A memory or a global answers through a function of its own,
+            // because both change: `memory.grow` replaces the buffer and the
+            // module's own code writes a mutable global.
+            Dep::Wasm(w) => {
+                let inst = self.a.wasm[w as usize].clone();
+                if inst.is_func(name) {
+                    let key = crate::wasm::fn_key(w, name);
+                    let Some(sig) = self.a.fns.get(&key).cloned() else {
+                        return err(self.file, span, format!("`{name}` is not exported by {}", inst.path));
+                    };
+                    return Ok(self.fn_as_value(&key, &sig));
+                }
+                let (ty, repr, sym) = match inst.value_ty(name) {
+                    Ok(v) => v,
+                    Err(e) => return err(self.file, span, e),
+                };
+                let rv = RValue::Call { func: Callee::Static(sym), args: Vec::new() };
+                return Ok((rv, ty, repr));
+            }
             Dep::File(f) => {
                 let e = self.a.exports[f as usize].get(name).cloned().unwrap_or_default();
                 if let Some(sym) = e.var {

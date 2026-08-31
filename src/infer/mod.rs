@@ -284,6 +284,16 @@ pub struct Analysis {
     /// type arguments picked, and inference is where that is worked out, so
     /// this is where the answer is written down rather than worked out twice.
     pub call_target: HashMap<(u32, NodeId), String>,
+    /// Every `.wasm` module the program imports, in the order the loader
+    /// reached them, which is the order their instantiation runs in.
+    pub wasm: Vec<crate::wasm::Instance>,
+    /// The keys in `fns` that name a wasm export.
+    ///
+    /// Their representations are the module's own and cannot move: the wrapper
+    /// takes an `i32` parameter as an integer because that is what it is, and
+    /// the demotion the fixpoint applies to a body it can rewrite would leave
+    /// the call site passing a double to a function expecting an integer.
+    pub wasm_fns: HashSet<String>,
     /// Every pattern the program writes, and which one each literal and each
     /// `const` bound to one is.
     ///
@@ -764,6 +774,11 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
     inf.builtin_error();
     inf.builtin_aggregate_error();
     inf.builtin_cancellation_error();
+    // A wasm module's exports are signatures the binary already carries, so
+    // they go in before any file is read: an import of one then resolves the
+    // way an import of a source file's function does, and the call is direct.
+    inf.a.wasm = graph.wasm.clone();
+    inf.declare_wasm();
     // Dependency-first, so that by the time a file's imports are bound the
     // file they name has had its declarations collected.
     for f in graph.order.clone() {

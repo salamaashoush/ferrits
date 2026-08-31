@@ -205,9 +205,14 @@ impl Body {
 ///
 /// A call through a closure or a vtable is assumed to unwind. The callee is
 /// not known here, and being wrong in that direction only costs optimisation.
-pub fn unwinding_bodies(bodies: &[Body]) -> HashSet<String> {
+/// `extra` names functions that are not bodies here and do unwind, which is
+/// what a wasm export's wrapper is: a trap throws, and a caller that keeps
+/// `nounwind` loses the landing pad the `try` around it needs. They are seeds
+/// rather than an afterthought because the fixpoint has to carry them up the
+/// call graph like any other.
+pub fn unwinding_bodies(bodies: &[Body], extra: &HashSet<String>) -> HashSet<String> {
     let mut calls: HashMap<&str, Vec<&str>> = HashMap::default();
-    let mut unwinds: HashSet<String> = HashSet::default();
+    let mut unwinds: HashSet<String> = extra.clone();
 
     for body in bodies {
         let mut direct: Vec<&str> = Vec::new();
@@ -850,6 +855,8 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Response
         | Ty::Headers
         | Ty::RegExp
+        | Ty::WasmMemory
+        | Ty::Wasi
         | Ty::MatchResult
         | Ty::TextDecoder
         | Ty::TextEncoder

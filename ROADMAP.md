@@ -246,6 +246,24 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       has. Node's `Buffer` is the third level of it and is a `Prim` rather
       than a type: a byte array by every runtime measure, under a surface of
       its own and with seven encodings no two of which agree
+- [x] AR. WebAssembly, compiled rather than interpreted. The bytes are on disk
+      when the compiler runs, so the type section says what every export takes
+      and answers and each function becomes an LLVM function: `m.add(1, 2)` is
+      a direct call to a native symbol and nothing of the module survives to
+      run time. The operand stack is a compile-time list of SSA names and the
+      structured control flow becomes slots that `mem2reg` turns into the phis
+      it always was. Linear memory is the `ArrayBuffer` that already existed,
+      so a program reaches into it with the views it already has and
+      `memory.grow` is a `transfer`, which detaches the old buffer exactly as
+      node's does. A trap is a `WebAssembly.RuntimeError` through the same
+      unwinder a `throw` uses, so an ordinary `try` takes one. The whole of
+      wasm 2.0 is built, plus tail calls and extended constant expressions;
+      the vector proposal is LLVM's own vectors, one bitcast and one
+      instruction per opcode. `wasi_snapshot_preview1` is complete, and the
+      preopens table is the sandbox: a path that climbs out of one is refused
+      rather than followed. Against node the boundary is eleven times faster
+      and a cold run twice, and a hot loop is a tie, which is the honest
+      answer: an optimiser and a warm JIT reach the same code
 
 ## Not implemented
 
@@ -277,6 +295,14 @@ These are compile errors with a specific message, never silent divergence:
 - cancelling a task, and any scope that owns its children
 - threads: every count is thread-local, and the encoding's negative half
   is designed and not implemented
+- a wasm module whose bytes are not known when the program is compiled.
+  `WebAssembly.compile` and `WebAssembly.instantiate` over a buffer have no
+  type section to read and no code to call, so they are refused by name;
+  `import * as m from "./m.wasm"` is the form that works
+- the wasm proposals this compiler declines by name and by byte offset: the
+  garbage collector, exception handling, threads and atomics, multiple
+  memories, a 64-bit address space, and relaxed SIMD, whose whole point is
+  that the answer may differ between hosts
 
 ## Next, in order
 
@@ -438,6 +464,14 @@ that nobody wrote down is the failure mode, not the approximation.
 - **An entry added while a collection is being walked is not visited**, where
   node visits it. `for...of` and `forEach` both read a snapshot of the keys and
   the values, which is one answer for both rather than two.
+- **A wasm arithmetic operation that synthesises a NaN may answer one whose
+  sign differs from node's.** The specification leaves the payload and the
+  sign of such a NaN unspecified, and node's is whatever the host processor
+  produces: `-0.0 / 0.0` on x86 is `0xffc00000`, and the same expression
+  folded at compile time is `0x7fc00000`. Both are NaN to every program that
+  prints one, and matching node would mean stopping the optimiser folding
+  constant float arithmetic at all. `examples/wasm/simd/main.ts` covers the
+  228 vector opcodes where the answer is pinned; this is the one that is not.
 
 ## What holds while doing any of it
 

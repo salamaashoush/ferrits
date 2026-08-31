@@ -36,6 +36,12 @@ pub enum Dep {
     File(FileId),
     /// A `node:` module the runtime already implements.
     Builtin(&'static str),
+    /// A `.wasm` file, by its index in `Graph::wasm`.
+    ///
+    /// The bytes are on disk when the compiler runs, so the module's own type
+    /// section says what every export is and the functions become code rather
+    /// than something an engine reads later. See `src/wasm/`.
+    Wasm(u32),
 }
 
 pub struct Unit<'a> {
@@ -74,6 +80,9 @@ pub struct Graph<'a> {
     pub units: Vec<Unit<'a>>,
     /// Dependency-first, which is the order module bodies run in.
     pub order: Vec<FileId>,
+    /// Every `.wasm` file the program names, in the order they were reached,
+    /// which is the order their instantiation runs in.
+    pub wasm: Vec<crate::wasm::Instance>,
 }
 
 impl<'a> Graph<'a> {
@@ -105,6 +114,12 @@ const NODE_BUILTINS: &[&str] = &[
 /// Extensions this compiler will read as source.
 const SOURCE_EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 
+/// The one extension that is a module and is not source. A `.wasm` file is
+/// parsed by `src/wasm/` and compiled to functions of its own; everything else
+/// that is not source is still refused rather than guessed at, which is what
+/// the comment on `as_file` about `./data.json` is.
+const WASM_EXT: &str = "wasm";
+
 /// Reads the entry file and everything it reaches. The graph comes back even
 /// when something failed, because the errors name files and the caller needs
 /// their text to print a line under each one.
@@ -113,6 +128,8 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         alloc,
         units: Vec::new(),
         by_path: HashMap::default(),
+        wasm: Vec::new(),
+        by_wasm: HashMap::default(),
         errors: Vec::new(),
         // Node id 0 belongs to no file. A node the semantic builder never
         // reached keeps it, and a lookup with it finds nothing, which is what
@@ -123,7 +140,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
 
     let entry = absolute(entry);
     if l.add(&entry, None).is_none() {
-        return (Graph { units: l.units, order: Vec::new() }, l.errors);
+        return (Graph { units: l.units, order: Vec::new(), wasm: l.wasm }, l.errors);
     }
 
     let mut next = 0;
@@ -147,11 +164,11 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
     }
 
     if !l.errors.is_empty() {
-        return (Graph { units: l.units, order: Vec::new() }, l.errors);
+        return (Graph { units: l.units, order: Vec::new(), wasm: l.wasm }, l.errors);
     }
     match order(&l.units) {
-        Ok(order) => (Graph { units: l.units, order }, Vec::new()),
-        Err(e) => (Graph { units: l.units, order: Vec::new() }, vec![e]),
+        Ok(order) => (Graph { units: l.units, order, wasm: l.wasm }, Vec::new()),
+        Err(e) => (Graph { units: l.units, order: Vec::new(), wasm: l.wasm }, vec![e]),
     }
 }
 
@@ -159,6 +176,8 @@ struct Loader<'a> {
     alloc: &'a Allocator,
     units: Vec<Unit<'a>>,
     by_path: HashMap<PathBuf, FileId>,
+    wasm: Vec<crate::wasm::Instance>,
+    by_wasm: HashMap<PathBuf, u32>,
     errors: Vec<Error>,
     node_base: usize,
     sym_base: usize,
@@ -181,7 +200,42 @@ impl<'a> Loader<'a> {
                 return None;
             }
         };
+        if path.extension().is_some_and(|e| e == WASM_EXT) {
+            return self.add_wasm(&path, from, span).map(Dep::Wasm);
+        }
         self.add(&path, Some((from, span))).map(Dep::File)
+    }
+
+    fn add_wasm(&mut self, path: &Path, from: FileId, span: Span) -> Option<u32> {
+        let path = absolute(path);
+        if let Some(id) = self.by_wasm.get(&path) {
+            return Some(*id);
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.err(from, span, format!("{}: {e}", path.display()));
+                return None;
+            }
+        };
+        let id = self.wasm.len() as u32;
+        let display = shortest(&path);
+        match crate::wasm::parse(&bytes) {
+            Ok(module) => {
+                self.by_wasm.insert(path, id);
+                self.wasm.push(crate::wasm::Instance {
+                    id,
+                    module,
+                    path: display,
+                    from: (from, span.start, span.end),
+                });
+                Some(id)
+            }
+            Err(r) => {
+                self.err(from, span, format!("{display}: {r}"));
+                None
+            }
+        }
     }
 
     fn add(&mut self, path: &Path, from: Option<(FileId, Span)>) -> Option<FileId> {
@@ -473,6 +527,16 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
     }
 }
 
+/// A path as short as it can be said, which is relative to where the compiler
+/// was invoked when that is shorter.
+fn shortest(p: &Path) -> String {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    match p.strip_prefix(&cwd) {
+        Ok(r) => r.display().to_string(),
+        Err(_) => p.display().to_string(),
+    }
+}
+
 // --------------------------------------------------------------- resolution
 
 fn resolve(dir: &Path, spec: &str) -> Option<PathBuf> {
@@ -487,6 +551,13 @@ fn resolve(dir: &Path, spec: &str) -> Option<PathBuf> {
 /// means the `./m.ts` it was compiled from.
 fn as_file(p: &Path) -> Option<PathBuf> {
     let s = p.to_string_lossy().to_string();
+    // A `.wasm` file wins over anything spelled from it. The sidecar
+    // `add.wasm.d.ts` that lets `tsc` type the import is a candidate for
+    // `./add.wasm` under the same rule that finds `./m.d.ts` for `./m`, and
+    // taking it would compile the declarations and none of the module.
+    if p.extension().is_some_and(|e| e == WASM_EXT) && p.is_file() {
+        return Some(p.to_path_buf());
+    }
     let mut cands: Vec<PathBuf> = Vec::new();
     for (from, to) in [
         (".js", ".ts"),

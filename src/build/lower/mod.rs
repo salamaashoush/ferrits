@@ -73,3 +73,4 @@ pub mod string;
 pub mod text;
 pub mod url;
 pub mod util;
+pub mod wasm;

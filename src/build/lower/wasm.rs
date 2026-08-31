@@ -1,0 +1,38 @@
+//! `WASI.start`, which is the one member whose argument is a module.
+//!
+//! Everything else about a wasm module is settled before the builder runs:
+//! the functions are IR, the exports are signatures and a call to one is
+//! direct. What is left is the entry point, and naming it means naming the
+//! module the `import` brought in rather than a value.
+
+use super::super::*;
+use super::Cx;
+
+/// `wasi.start(m)` and `wasi.initialize(m)`.
+///
+/// Node takes an `Instance` because it has one; here the module is code, so
+/// what the argument names is the specifier and what this emits is a direct
+/// call to the export it asks for.
+pub fn start<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let want = if cx.name() == "start" { "_start" } else { "_initialize" };
+    let recv = cx.receiver(b)?;
+    let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, format!("`{}` needs the module to run", cx.name()));
+    };
+    let Some(crate::loader::Dep::Wasm(w)) = b.module_of(arg) else {
+        return err(
+            b.file,
+            cx.span,
+            format!("`{}` takes a `.wasm` module imported as a namespace", cx.name()),
+        );
+    };
+    let inst = b.a.wasm[w as usize].clone();
+    let Some(sym) = inst.wrapper(want) else {
+        return err(b.file, cx.span, format!("{} exports no `{want}`", inst.path));
+    };
+    // The state the module runs with, installed before its first instruction.
+    let install = b.rt_call("ts_wasi_install", vec![recv], Ty::Void, Repr::F64);
+    b.emit(StmtKind::Eval(install));
+    let rv = RValue::Call { func: Callee::Static(sym), args: Vec::new() };
+    Ok((rv, Ty::Void, Repr::F64))
+}

@@ -6,23 +6,33 @@ node_modules/
 # machine produced for it, both regenerated on every run.
 runtime/tests/linux/stage/
 
-# Compiled example and benchmark binaries carry no extension.
+# Compiled example and benchmark binaries carry no extension, and a name with
+# one is source or a fixture: a `.ts` program, a `.wasm` module it imports, the
+# `.mjs` half a benchmark is measured against, the `.c` load generator, and the
+# two vendored crates.
+#
+# Listing the extensions instead is what this used to do, and every new kind of
+# file went missing until someone noticed: six `.wasm` fixtures and a `.mjs`
+# were ignored by a rule written before either existed. Asking whether the name
+# has a dot at all is the question the comment above was always asking.
 examples/**
 benchmarks/**
 !examples/**/
 !benchmarks/**/
-!**/*.ts
-!**/*.sh
+!**/*.*
 !benchmarks/NOTICE
 
-# The load generator and the reference implementations a benchmark is measured
-# against are source and not output: `load.c` is the pipelining client both
-# server benchmarks drive, and the two crates are `serde_json` and axum, each
-# its own workspace. `target/` above already covers what they build.
-!**/*.c
-!**/*.rs
-!**/*.toml
-!**/*.lock
+# ...except the few things a build makes that do have an extension, which the
+# rule above re-included: `*.ll` at the top of this file no longer reaches
+# under here, the last matching pattern being the one that decides. This list
+# is short and stays short, where the one it replaced grew with every kind of
+# source anyone added.
+**/*.ll
+**/*.o
+**/*.a
+**/*.so
+**/*.dylib
+**/a.out
 
 # ...but not what those two crates build. `target/` at the top of this file
 # stopped applying to them the moment `!benchmarks/**/` re-included every
