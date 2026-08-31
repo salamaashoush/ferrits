@@ -130,23 +130,36 @@ work whatever happens to the rest of it. **24 of its 43 packages ship that same
 pair**, so the pairing is not an edge case in a dependency tree; it is the
 majority of one.
 
-### What actually blocks it, counted
+### What actually blocks it, counted twice
 
-Every diagnostic from that load, grouped:
+Every diagnostic from that load, grouped, before any of this work and after:
 
 ```
-46   is a `.json` file, which this compiler does not import yet
-13   a computed `require` or `import()` cannot be resolved ahead of time
-12   not one of the node modules this compiler implements
- 4   cannot resolve an optional peer dependency
+before  after
+    46      0   is a `.json` file, which this compiler does not import yet
+    13     13   a computed `require` or `import()` cannot be resolved
+    12     14   not one of the node modules this compiler implements
+     4     31   cannot resolve an optional peer dependency
 ```
 
-**The format gap is bigger than everything else together**, and it is the
-smallest piece of work in this document. 77 `.json` specifiers appear across
-those 43 packages and 18 of them are `package.json`, usually to read a version
-string. Section 4's compile-time constant answers all of them.
+The format gap was bigger than everything else together and is gone: `.json`
+is a compile-time constant now. 77 `.json` specifiers appear across those 43
+packages and 18 of them are `package.json`, usually to read a version string.
+The graph also reaches further than it did, 1,300 files and 13.1 MB against
+1,076 and 11.5, because the declarations and the JSON are loaded too.
 
-The twelve node modules are the API table's business rather than the graph's.
+**The order changed with the numbers, which is why they are counted twice.**
+The optional dependency was fourth on four diagnostics and is now first on
+thirty-one: `@swc/core`, `@swc/css`, `@swc/html`, `esbuild`, `uglify-js`,
+`lightningcss`, `postcss`, `html-minifier-terser` and `@minify-html/node`,
+each named twice because the code reads the package and then its
+`package.json` for a version. Every one is declared optional and guarded by a
+`try`.
+
+Nothing about the cost or the typing argument below changed, so this is not a
+reversal. What changed is that it is no longer competing with a bigger item.
+
+The node modules are the API table's business rather than the graph's.
 
 ### An optional dependency that is not installed
 
@@ -860,6 +873,49 @@ Two more that node has no opinion about, both `tsc`'s: a `tsconfig.json`
 `paths` alias does not resolve, and a `.d.ts` reached through
 `/// <reference path>` is not followed.
 
+### A branch the target cannot reach
+
+A cross-runtime library ships one implementation per runtime and picks between
+them at startup. Every check it picks with is a constant here, because the
+target is known when the program is compiled, so the arms that cannot run are
+not merely dead code: **their specifiers are never collected, so the files
+behind them are never read, parsed or compiled.**
+
+`unjs/std-env` is the library that names the forms, and reading it was worth
+more than surveying for them: its checks are `"Bun" in globalThis` rather than
+`typeof Bun`, which a survey of `typeof` would have missed entirely, and its
+`isNode` is `!!process?.versions?.node`, which is the check the
+`process.versions` work above repaired. What folds:
+
+- `typeof X`, including through `globalThis.X`
+- `"X" in globalThis`
+- `globalThis.X` for its truthiness
+- `process.versions.node`, with or without the optional chain
+- `process.platform` and `process.arch` against a literal
+- `&&`, `||`, `!`, a ternary, and an `if` / `else if` chain over any of those
+
+`api::global_typeof` is the table behind them and its answers are node 26's
+own, read from node rather than assumed. Two sets are deliberately absent:
+`navigator` and `fetch`, which node has and this does not fully, so an answer
+either way is a claim this compiler cannot keep; and `module`, `require`,
+`__dirname` and `__filename`, whose answer turns on whether the file is a
+module rather than on the runtime.
+
+Measured across 2,981 files of real packages, the checks that actually appear
+are `typeof globalThis` 64 times, `self` 52, `window` 49, `process` 47,
+`document` 47, `global` 37, `process.versions` 29 and `process.platform` 21.
+The browser globals dominate, and they are the ones that have to fold to
+`undefined` for the node branch to be reached at all.
+
+**The loader, the checker and the builder all ask `loader::fold_bool`.** That
+is not tidiness. Eliding in the loader alone left the checker typing an import
+whose module had never been loaded, and fixing that left the builder doing the
+same; an arm that is dead for one of the three and alive for another is a
+miscompile rather than an error.
+
+`examples/modules/runtime` is the fixture. Four implementations, one of which
+imports `bun:sqlite`, and two files loaded out of five.
+
 ### A program that reads its user's config
 
 Worth its own answer, because it is the shape most command-line programs have
@@ -978,18 +1034,16 @@ Nothing was recorded in this area before, so this is the start of the record.
 
 0. **`oxc_resolver`. Done**, and out of order: it was step 2 and it closed the
    `exports` condition divergence, which outranked everything.
-1. **`.json` as a compile-time constant, section 4.** Moved to the front by the
-   census above: 46 of the 75 diagnostics on a real dependency tree, and the
-   smallest piece of work here. Do this first.
+1. **`.json` as a compile-time constant, section 4. Done.** It was 46 of the 75
+   diagnostics on a real dependency tree and is now none of them.
 2. **Not the optional-dependency fix.** It was second here on a twenty-line
    estimate that the work disproved, and the honest replacement, resolving what
    a program can reach rather than what it mentions, is a design rather than a
    fix. See the section above. Skip to step 3.
-3. **The `Module` pair, section 4.** The largest unlock and the largest of these:
-   24 of 43 packages need it, and it is a type-checker change rather than a
-   loader one, because a `.js` parameter has no annotation and the declaration
-   is what supplies one. `Dep::File(FileId)` need not change; the pairing goes
-   on `Unit`, which is where the consumers already read `exports[f]` from.
+3. **The declaration pair, section 4. Done.** `Dep::File(FileId)` did not have
+   to change: the pairing sits on `Unit` as `types`, resolution answers twice,
+   and `collect_fns` takes a JavaScript function's types from its declaration
+   while the implementation supplies the arity and the code.
 4. **Cycles whose cross-edges are all inside function bodies.** The analysis is
    available. Its frequency is the one thing here that is not measured: webpack
    stops before the sort runs, so nothing yet says how often a real tree needs
