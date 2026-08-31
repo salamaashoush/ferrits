@@ -3,6 +3,8 @@
 # stdout under tsllvm and under a real JS engine, in both representation modes.
 set -u
 cd "$(dirname "$0")"
+# `stdin_of`, which every gate that runs a program shares.
+. ./stdin.sh
 cargo build --release --quiet || exit 1
 BIN=./target/release/tsllvm
 # The node the gate compares against is pinned in `mise.toml`. A shell without
@@ -66,7 +68,11 @@ OPT=$(command -v opt || echo /opt/homebrew/opt/llvm/bin/opt)
 # Runs a command with a wall-clock limit; a hang is a failure, not a hang.
 TIMEOUT_S=${TIMEOUT_S:-60}
 with_timeout() {
-  "$@" &
+  # `<&0` and not nothing: bash redirects an asynchronous command's standard
+  # input from /dev/null unless there is an explicit redirection, so a program
+  # the caller fed a file read an empty stream instead. Naming fd 0 is the
+  # redirection, and it is the one the caller already set up.
+  "$@" <&0 &
   local p=$!
   local n=0
   # A twentieth of a second, not a whole one. This polled at one second, so
@@ -112,10 +118,12 @@ check_body() { # <slot> <file> <mode-args...>
   if ! $BIN "$@" "$f" -o "$d/exe" 2>"$d/err"; then
     { echo "FAIL  $f $* (compile)"; head -3 "$d/err"; } > "$res"; return
   fi
-  if ! with_timeout "$d/exe" > "$d/native" 2>&1; then
+  local input
+  input=$(stdin_of "$f" "$d")
+  if ! with_timeout "$d/exe" > "$d/native" 2>&1 < "$input"; then
     [ $? -eq 124 ] && { echo "FAIL  $f $* (timed out after ${TIMEOUT_S}s)" > "$res"; return; }
   fi
-  $ENGINE "$f" > "$d/js" 2>&1
+  $ENGINE "$f" > "$d/js" 2>&1 < "$input"
   if diff -q "$d/native" "$d/js" >/dev/null; then
     echo "ok    $f $*" > "$res"
   else

@@ -33,12 +33,23 @@ mapfile -t VENDOR_CXX < <(sed -n '/^const VENDOR_CXX_UNITS/,/;$/p' src/main.rs \
                           | grep -oE '"[a-z_/.0-9]*\.(cpp|cc)"' | tr -d '"' \
                           | sed 's|^|runtime/|')
 [ ${#VENDOR_CXX[@]} -gt 0 ] || { echo "cannot read VENDOR_CXX_UNITS from src/main.rs" >&2; exit 1; }
+# The feature macros and the version define, read from the same two places the
+# build reads them: `C_FEATURE_MACROS` in `src/main.rs` and the version in
+# `Cargo.toml`. Both used to be spelled out below, and the second one did not
+# exist here at all, so adding `process.version` broke every test in this file
+# at the compile with an undeclared identifier.
+mapfile -t FEATURES < <(sed -n '/^const C_FEATURE_MACROS/,/^];/p' src/main.rs \
+                        | grep -o '"-D[^"]*"' | tr -d '"')
+[ ${#FEATURES[@]} -gt 0 ] || { echo "cannot read C_FEATURE_MACROS from src/main.rs" >&2; exit 1; }
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+[ -n "$VERSION" ] || { echo "cannot read the version from Cargo.toml" >&2; exit 1; }
+FEATURES+=("-DTSLLVM_VERSION=\"$VERSION\"")
 INC=(-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada)
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 fail=0
 
-if ! $CC -O2 -std=c23 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE \
-     -D_DEFAULT_SOURCE -c "${VENDOR[@]}" -o "$out/vendor.o" 2>"$out/verr"; then
+if ! $CC -O2 -std=c23 "${FEATURES[@]}" \
+     -c "${VENDOR[@]}" -o "$out/vendor.o" 2>"$out/verr"; then
   echo "FAIL  the vendored parser"; sed -n 1,3p "$out/verr"; exit 1
 fi
 CXXOBJ=()
@@ -54,8 +65,7 @@ for t in runtime/tests/*_test.c; do
   n=$(basename "$t" .c)
   # The same standard and the same warnings the compiler builds the runtime
   # with, so a test cannot pass under a laxer setting than the real build.
-  if ! $CC -O2 -std=c23 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE \
-        -D_DEFAULT_SOURCE \
+  if ! $CC -O2 -std=c23 "${FEATURES[@]}" \
         -DTS_STATS -DTS_RC_CHECK \
         -Wall -Wextra -Wpedantic -Wcast-align -Wcast-qual -Wdouble-promotion \
         -Wsign-conversion -Wshadow -Wstrict-prototypes -Wvla -Wformat=2 \
@@ -81,8 +91,7 @@ if [ "$(uname -s)" = "Darwin" ] || [ "$(uname -s)" = "FreeBSD" ]; then
 else
   other="kqueue"; undef=(-D__FreeBSD__=1)
 fi
-if ! $CC -fsyntax-only -O2 -std=c23 -D_POSIX_C_SOURCE=200809L \
-      -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -DTS_STATS -DTS_RC_CHECK \
+if ! $CC -fsyntax-only -O2 -std=c23 "${FEATURES[@]}" -DTS_STATS -DTS_RC_CHECK \
       -Wall -Wextra -Wpedantic -Wcast-align -Wcast-qual -Wdouble-promotion \
       -Wsign-conversion -Wshadow -Wstrict-prototypes -Wvla -Wformat=2 \
       -Wcast-function-type-strict -Wmissing-variable-declarations \

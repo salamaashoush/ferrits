@@ -5,13 +5,19 @@
 # and are checked separately by test.sh.
 set -u
 cd "$(dirname "$0")"
+# `stdin_of`, which every gate that runs a program shares.
+. ./stdin.sh
 cargo build --release --quiet || exit 1
 BIN=./target/release/tsllvm
 
 # Runs a command with a wall-clock limit; a hang is a failure, not a hang.
 TIMEOUT_S=${TIMEOUT_S:-60}
 with_timeout() {
-  "$@" &
+  # `<&0` and not nothing: bash redirects an asynchronous command's standard
+  # input from /dev/null unless there is an explicit redirection, so a program
+  # the caller fed a file read an empty stream instead. Naming fd 0 is the
+  # redirection, and it is the one the caller already set up.
+  "$@" <&0 &
   local p=$!
   local n=0
   while kill -0 $p 2>/dev/null; do
@@ -148,10 +154,10 @@ if [ -n "$NODE" ]; then
 fi
 [ ${#engines[@]} -eq 0 ] && { echo "no JS engine available" >&2; exit 1; }
 
-run_engine() { # <engine> <file>
+run_engine() { # <engine> <file> <stdin>
   case $1 in
-    bun) bun "$2" 2>&1 ;;
-    node) "$NODE" --no-warnings $NODE_TS "$2" 2>&1 ;;
+    bun) bun "$2" 2>&1 < "$3" ;;
+    node) "$NODE" --no-warnings $NODE_TS "$2" 2>&1 < "$3" ;;
   esac
 }
 
@@ -196,8 +202,10 @@ one() {
   elif ! $BIN "$f" -o "$work/exe" >/dev/null 2>"$work/err"; then
     echo "FAIL  $f (compile): $(sed -n 1p "$work/err")" > "$res"; return 1
   fi
+  local input
+  input=$(stdin_of "$f" "$work")
   if [ $native -eq 1 ]; then
-    if ! with_timeout "$work/exe" > "$work/mine" 2>&1; then
+    if ! with_timeout "$work/exe" > "$work/mine" 2>&1 < "$input"; then
       [ $? -eq 124 ] && { echo "FAIL  $f: timed out after ${TIMEOUT_S}s" > "$res"; return 1; }
     fi
   fi
@@ -219,7 +227,7 @@ one() {
       continue
     fi
     compared+=("$e")
-    run_engine "$e" "$ef" > "$work/$e"
+    run_engine "$e" "$ef" "$input" > "$work/$e"
     # Nothing native to compare against, so the first engine to run stands in
     # for it and the rest have to agree with that.
     [ $native -eq 0 ] && [ ! -e "$work/mine" ] && cp "$work/$e" "$work/mine"

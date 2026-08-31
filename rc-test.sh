@@ -8,6 +8,8 @@
 # plausible answer several seconds later rather than an abort at the mistake.
 set -u
 cd "$(dirname "$0")"
+# `stdin_of`, which every gate that runs a program shares.
+. ./stdin.sh
 cargo build --release --quiet || exit 1
 T=./target/release/tsllvm
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
@@ -25,7 +27,10 @@ JOBS=${JOBS:-$(nproc 2>/dev/null || echo 4)}
 TIMEOUT_S=${TIMEOUT_S:-30}
 run() {
   local out=$1; shift
-  "$@" > "$out" 2>&1 &
+  # `<&0` and not nothing: bash redirects an asynchronous command's standard
+  # input from /dev/null unless there is an explicit redirection, so a program
+  # the caller fed a file read an empty stream instead.
+  "$@" > "$out" 2>&1 <&0 &
   local pid=$! n=0
   # A twentieth of a second, not a whole one: a program that finishes promptly
   # should not still cost most of a second of waiting.
@@ -67,8 +72,12 @@ check_one() {
     echo "FAIL  $b (--rc-check): $(sed -n 1p "$work/err")" > "$res"; return 1
   fi
 
-  run "$work/a0" "$work/plain" $ARG; ma=$?
-  run "$work/b0" "$work/checked" $ARG; mb=$?
+  # A program that reads its standard input says what to feed it at the top of
+  # the file; `stdin.sh` is what reads that, for every gate that runs one.
+  local input
+  input=$(stdin_of "$f" "$work")
+  run "$work/a0" "$work/plain" $ARG < "$input"; ma=$?
+  run "$work/b0" "$work/checked" $ARG < "$input"; mb=$?
   if [ $ma -eq 124 ] || [ $mb -eq 124 ]; then
     echo "FAIL  $b: timed out after ${TIMEOUT_S}s" > "$res"; return 1
   fi

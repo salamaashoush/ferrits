@@ -81,6 +81,10 @@ sanitize: build
     # example was unlucky.
     work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
     mkdir -p "$work/res"
+    # The same `stdin_of` the other gates read, so a program that reads its
+    # input is sanitised against the bytes it was written for rather than
+    # against whatever the shell had open.
+    . ./stdin.sh
     # One example is independent of the next, so they run at once. In turn this
     # was the slowest thing in the gate; the lines are printed in name order
     # afterwards so what it says does not depend on which finished first.
@@ -97,8 +101,9 @@ sanitize: build
       if ! ./target/release/tsllvm build --sanitize "$f" -o "$d/san" 2>"$d/err"; then
         { echo "FAIL  $f (compile)"; head -3 "$d/err"; } > "$res"; return 1
       fi
-      local out got want
-      out=$("$d/san" 2>&1); got=$?
+      local out got want input
+      input=$(stdin_of "$f" "$d")
+      out=$("$d/san" 2>&1 < "$input"); got=$?
       # A program whose observable is a non-zero exit says so at the top of the
       # file. What is being looked for here is a sanitiser report, which is on
       # stderr either way; the status is only how the ordinary programs say
