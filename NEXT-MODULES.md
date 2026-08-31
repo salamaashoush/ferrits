@@ -71,11 +71,13 @@ rc      17 ms
 emit    28 ms      6.5 MB of IR
 ```
 
-Loading is 12.5 percent of the front end. On clap-ts it is 1.3 ms against 6 ms
-of type checking, and that compile stops at a type error in `parser.ts` rather
-than finishing, so the share of a whole build there is smaller still.
-**Halving what is left of resolution would move a whole compile by two
-percent.** That number is the reason section 3 recommends `oxc_resolver`
+Loading is 12.5 percent of the front end. On clap-ts, which is real code and
+now compiles end to end, it is smaller again: 1.4 ms of load against 6 ms of
+type checking and 32 ms of everything after it, which is **3.5 percent of a
+compile**, and resolution inside that rounds to nothing because six files and
+fifteen specifiers cost 14 probes. **Halving what is left of resolution would
+move a whole compile by two percent on the generated graph and by nothing at
+all on the real program.** That number is the reason section 3 recommends `oxc_resolver`
 for what it knows rather than for what it costs, and the reason no cache,
 mmap or parallel read is proposed here.
 
