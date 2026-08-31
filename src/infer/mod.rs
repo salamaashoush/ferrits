@@ -180,6 +180,153 @@ impl Analysis {
         }
     }
 
+    /// A type as a reader would write it, which is what an error has to say.
+    ///
+    /// `Display for Ty` cannot: a sum, a discriminated union and a layout are
+    /// each an index into a table this holds, so it prints `sum#5`, which
+    /// names nothing. Here the members are in hand, so the same type reads
+    /// `boolean | string | undefined` and a layout reads by the name the
+    /// program gave it.
+    ///
+    /// The depth bound is for a layout that holds itself: a linked list is one
+    /// and the fields would not end. Past it the name is printed alone, which
+    /// is what a reader wanted at that depth anyway.
+    pub fn show(&self, t: &Ty) -> Shown<'_> {
+        Shown { a: self, ty: t.clone(), depth: 0 }
+    }
+
+    /// Whether this renders with a `|` in it, so an array of it needs
+    /// brackets around the whole.
+    fn is_union(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Opt(..) => true,
+            Ty::Sum(i) => self.sums.get(*i as usize).is_some_and(|s| s.members.len() > 1),
+            Ty::Union(i) => self.unions.get(*i as usize).is_some_and(|u| u.members.len() > 1),
+            Ty::StrSet(m) => m.len() > 1,
+            _ => false,
+        }
+    }
+
+    fn write_ty(&self, f: &mut std::fmt::Formatter<'_>, t: &Ty, d: u32) -> std::fmt::Result {
+        let inner = |f: &mut std::fmt::Formatter<'_>, t: &Ty| self.write_ty(f, t, d + 1);
+        match t {
+            Ty::Sum(i) => match self.sums.get(*i as usize) {
+                Some(s) if d < 3 => {
+                    for (n, m) in s.members.iter().enumerate() {
+                        if n > 0 {
+                            f.write_str(" | ")?;
+                        }
+                        self.write_ty(f, m, d + 1)?;
+                    }
+                    Ok(())
+                }
+                _ => write!(f, "{t}"),
+            },
+            Ty::Union(i) => match self.unions.get(*i as usize) {
+                Some(u) if d < 3 => {
+                    for (n, (_, sh)) in u.members.iter().enumerate() {
+                        if n > 0 {
+                            f.write_str(" | ")?;
+                        }
+                        self.write_ty(f, &Ty::Shape(*sh), d + 1)?;
+                    }
+                    Ok(())
+                }
+                _ => write!(f, "{t}"),
+            },
+            Ty::Shape(i) => match self.shapes.get(*i as usize) {
+                Some(sh) => match &sh.name {
+                    Some(n) => f.write_str(n),
+                    None if d < 3 => {
+                        // In the order the program wrote them. The field list
+                        // is alphabetical, that being the layout, and a reader
+                        // looking for what they declared would not find it.
+                        f.write_str("{ ")?;
+                        for (n, name) in sh.keys.iter().enumerate() {
+                            let Some((_, x)) = sh.field(name) else { continue };
+                            if n > 0 {
+                                f.write_str("; ")?;
+                            }
+                            write!(f, "{name}: ")?;
+                            self.write_ty(f, &x.ty, d + 1)?;
+                        }
+                        f.write_str(" }")
+                    }
+                    None => write!(f, "{t}"),
+                },
+                None => write!(f, "{t}"),
+            },
+            Ty::Array(e) => {
+                // A union inside an array needs the brackets to bind to the
+                // whole of it: `PossibleValue | { name: string }[]` reads as
+                // one member being an array, which is not what it says.
+                let paren = self.is_union(e);
+                if paren {
+                    f.write_str("(")?;
+                }
+                inner(f, e)?;
+                if paren {
+                    f.write_str(")")?;
+                }
+                f.write_str("[]")
+            }
+            Ty::Opt(e, n) => {
+                inner(f, e)?;
+                if n.null {
+                    f.write_str(" | null")?;
+                }
+                if n.undef {
+                    f.write_str(" | undefined")?;
+                }
+                Ok(())
+            }
+            Ty::Dict(v) => {
+                f.write_str("Record<string, ")?;
+                inner(f, v)?;
+                f.write_str(">")
+            }
+            Ty::Map(k, v) => {
+                f.write_str("Map<")?;
+                inner(f, k)?;
+                f.write_str(", ")?;
+                inner(f, v)?;
+                f.write_str(">")
+            }
+            Ty::Set(e) => {
+                f.write_str("Set<")?;
+                inner(f, e)?;
+                f.write_str(">")
+            }
+            Ty::Promise(e) => {
+                f.write_str("Promise<")?;
+                inner(f, e)?;
+                f.write_str(">")
+            }
+            Ty::Tuple(items) => {
+                f.write_str("[")?;
+                for (n, x) in items.iter().enumerate() {
+                    if n > 0 {
+                        f.write_str(", ")?;
+                    }
+                    self.write_ty(f, x, d + 1)?;
+                }
+                f.write_str("]")
+            }
+            Ty::Fn(sig) => {
+                f.write_str("(")?;
+                for (n, x) in sig.params.iter().enumerate() {
+                    if n > 0 {
+                        f.write_str(", ")?;
+                    }
+                    self.write_ty(f, x, d + 1)?;
+                }
+                f.write_str(") => ")?;
+                inner(f, &sig.ret)
+            }
+            other => write!(f, "{other}"),
+        }
+    }
+
     /// The global a static field lives in.
     pub fn static_global(owner: &str, name: &str) -> String {
         format!("g.{}.{}", sanitise_name(owner), sanitise_name(name))
@@ -199,6 +346,20 @@ pub fn sanitise_name(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '.' { c } else { '_' }).collect()
 }
 
+/// A type rendered against the tables that hold its members. See
+/// `Analysis::show`.
+pub struct Shown<'a> {
+    a: &'a Analysis,
+    ty: Ty,
+    depth: u32,
+}
+
+impl std::fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.a.write_ty(f, &self.ty, self.depth)
+    }
+}
+
 #[derive(Default)]
 pub struct Analysis {
     pub ty: HashMap<NodeId, Ty>,
@@ -216,6 +377,14 @@ pub struct Analysis {
     pub class_order: Vec<String>,
     /// Computed-member nodes whose index is provably within bounds.
     pub unchecked: HashSet<NodeId>,
+    /// The `Boolean` of `filter(Boolean)`, at the nodes where it stands for a
+    /// predicate rather than for a binding a program made.
+    ///
+    /// A builtin is not a value here, so there is no closure to pass; the
+    /// array lowering reads this and asks the element for its truth in place
+    /// of the call. The set is what tells the global apart from a `Boolean` a
+    /// program declared, which the checker resolved and this did not.
+    pub boolean_preds: HashSet<NodeId>,
     /// `new` expressions whose object provably does not escape its frame.
     pub stack_new: HashSet<NodeId>,
     pub unchecked_index: bool,

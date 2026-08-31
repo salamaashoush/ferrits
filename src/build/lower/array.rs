@@ -378,8 +378,18 @@ impl<'a> Builder<'a> {
             },
             _ => None,
         };
-        let (frv, fty, fr) = self.expr(arg)?;
-        let cb = self.materialise(frv, fty, fr);
+        // `filter(Boolean)` names the global rather than a value: there is no
+        // closure to build, so the loop asks the element for its truth where
+        // it would have called one. `Analysis::boolean_preds` is what the
+        // checker put the node in, which is what tells it from a `Boolean` a
+        // program declared.
+        let bare_truth = self.a.boolean_preds.contains(&arg.node_id());
+        let cb = if bare_truth {
+            Operand::Const(Const::Undef)
+        } else {
+            let (frv, fty, fr) = self.expr(arg)?;
+            self.materialise(frv, fty, fr)
+        };
 
         let Some(base) = recv.local() else {
             return err(self.file, span, format!("`Array.{prop}` on this expression is not supported yet"));
@@ -574,8 +584,13 @@ impl<'a> Builder<'a> {
             _ => Ty::Bool,
         };
         let _ = &cb_ret;
-        let callee = Callee::Closure(cb);
-        let rv = self.indirect_call(callee, call_args, cb_ret.clone(), Repr::F64);
+        let rv = if bare_truth {
+            let t = self.truthy(item.clone(), &elem_ty);
+            RValue::Use(t)
+        } else {
+            let callee = Callee::Closure(cb);
+            self.indirect_call(callee, call_args, cb_ret.clone(), Repr::F64)
+        };
 
         match prop {
             "map" => {

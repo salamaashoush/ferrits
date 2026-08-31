@@ -353,7 +353,8 @@ impl<'a> Infer<'a> {
 
     pub(super) fn check_assign(&mut self, span: Span, got: &Ty, want: &Ty) {
         if !self.compatible(got, want) {
-            self.err(span, format!("expected `{want}`, found `{got}`"));
+            let (w, g) = (self.a.show(want), self.a.show(got));
+            self.err(span, format!("expected `{w}`, found `{g}`"));
         }
     }
 
@@ -466,7 +467,7 @@ impl<'a> Infer<'a> {
                 if arr.nullish().is_some() {
                     self.err(
                         s.right.span(),
-                        format!("`{arr}` may be null; use `!` or narrow it before iterating"),
+                        format!("`{}` may be null; use `!` or narrow it before iterating", self.a.show(&arr)),
                     );
                 }
                 let elem = match arr.inner() {
@@ -604,7 +605,8 @@ impl<'a> Infer<'a> {
                     if let Some(t) = &case.test {
                         let got = self.tc_expr(t, Some(&d));
                         if !self.compatible(&got, &d) && !self.compatible(&d, &got) {
-                            self.err(t.span(), format!("cannot compare `{got}` with `{d}`"));
+                            let (g, dd) = (self.a.show(&got), self.a.show(&d));
+                            self.err(t.span(), format!("cannot compare `{g}` with `{dd}`"));
                         }
                     }
                     // One arm of several, so what it assigned is not what

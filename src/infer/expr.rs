@@ -145,9 +145,19 @@ impl<'a> Infer<'a> {
                     return self.tc_expr(&a.expression, hint);
                 }
                 let want = self.resolve(&a.type_annotation);
+                // `never` is the bottom type, so nothing is one and the
+                // assertion cannot be checked. What it can be is the identity:
+                // the expression keeps its value and its type, and whatever
+                // position it is going into has to accept that type on its own
+                // terms. That is the only reading with no reinterpretation in
+                // it, and it is what `styleText(codes as never, text)` means.
+                if want == Ty::Never {
+                    return self.tc_expr(&a.expression, hint);
+                }
                 let got = self.tc_expr(&a.expression, Some(&want));
                 if got != want && !(got.is_num() && want.is_num()) {
-                    self.err(a.span, format!("cannot reinterpret `{got}` as `{want}`"));
+                    let (g, w) = (self.a.show(&got), self.a.show(&want));
+                    self.err(a.span, format!("cannot reinterpret `{g}` as `{w}`"));
                 }
                 want
             }
@@ -186,6 +196,18 @@ impl<'a> Infer<'a> {
                 None if id.name == "undefined" => Ty::Undef,
                 None if id.name == "NaN" => Ty::Num,
                 None if id.name == "Infinity" => Ty::Num,
+                // `filter(Boolean)`, which is how a list is cleared of what is
+                // absent or empty. A builtin is not a value here, so what this
+                // answers is the predicate the position asked for and the
+                // array lowering asks the element for its truth in place of
+                // the call. Only that position: `const f = Boolean` still has
+                // no value to name.
+                None if id.name == "Boolean"
+                    && matches!(hint, Some(Ty::Fn(f)) if f.ret == Ty::Bool) =>
+                {
+                    self.a.boolean_preds.insert(id.node_id());
+                    hint.cloned().unwrap_or(Ty::Bool)
+                }
                 None => {
                     self.err(id.span, format!("`{}` is not defined", id.name));
                     Ty::Num
@@ -1089,7 +1111,8 @@ impl<'a> Infer<'a> {
                     // `ToUint8` does, so any `number` is assignable.
                     Ty::TypedArray(p) => p.elem_ty(),
                     other => {
-                        self.err(m.span, format!("cannot index into `{other}`"));
+                        let o = self.a.show(&other);
+                        self.err(m.span, format!("cannot index into `{o}`"));
                         Ty::Num
                     }
                 }

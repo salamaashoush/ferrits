@@ -31,7 +31,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `util`'s two string helpers. `styleText` throws on a format name it does
     // not have, which is the one thing about it that can fail.
     rt("ts_strip_vt", "ptr", &["ptr"], Flag::NOUNWIND),
-    rt("ts_style_text", "ptr", &["ptr", "ptr"], Flag::NONE),
+    // The format arrives as an `unknown`, one style name or a list of them,
+    // there being no spelling for `string | string[]` in a `'static` table.
+    rt("ts_style_text", "ptr", &["ptr", "ptr", "i32"], Flag::UNKNOWN),
     rt("ts_str_slice", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
     rt("ts_str_substring", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
     rt("ts_str_substr", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),

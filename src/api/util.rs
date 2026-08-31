@@ -27,10 +27,18 @@ members! {
         // narrow first.
         fn stripVTControlCharacters(Str) -> Str =
             Lower::Rt("ts_strip_vt", &[At(0)]);
-        // `styleText` writes nothing when the destination is not a terminal,
-        // which is node's own check: a colour code in a pipe is noise.
-        fn styleText(Str, Str) -> Str =
-            Lower::Rt("ts_style_text", &[At(0), At(1)]);
+        // `styleText(format, text[, options])`. The format is one style name
+        // or a list of them applied in order, and the codes are written only
+        // where the destination is a terminal unless `validateStream: false`
+        // says otherwise; both are node's own rules.
+        //
+        // The first parameter is `unknown` because this table has no spelling
+        // for `string | string[]`: a union with no layout in common is
+        // interned per program and this list is `'static`. The lowering is
+        // what refuses anything else, by name and before the program runs,
+        // where node throws at the call.
+        opt2 styleText(Unknown, Str, Opts) -> Str =
+            Lower::Custom(crate::build::lower::console::style_text);
         // A string here cannot hold a lone surrogate at all, which
         // `examples/divergent/surrogates.ts` records, so this is the identity
         // and says so rather than pretending to repair something.

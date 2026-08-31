@@ -1502,6 +1502,56 @@ pub fn util_text<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.util_text(cx.name(), cx.call)
 }
 
+/// Whether a value of this type is a format `styleText` accepts: one style
+/// name, or a list of them.
+fn is_style_format(t: &Ty, sums: &[crate::infer::SumInfo]) -> bool {
+    match t {
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => true,
+        // A list written at the call takes its element type from the
+        // position, which declares an `unknown`; the runtime reads the
+        // descriptor either way and refuses an element that is not a name.
+        Ty::Array(e) => {
+            matches!(**e, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Unknown)
+        }
+        Ty::Sum(i) => sums
+            .get(*i as usize)
+            .is_some_and(|s| s.members.iter().all(|m| is_style_format(m, sums))),
+        _ => false,
+    }
+}
+
+/// `util.styleText(format, text[, options])`.
+///
+/// The format is one style name or a list of them, which the api table cannot
+/// spell: a union with no layout in common is interned per program and that
+/// table is `'static`. So the parameter is declared `unknown` and the check is
+/// here, where the argument's own type is in front of us; the runtime reads
+/// the tag to tell the one case from the other.
+pub fn style_text<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let (Some(fmt), Some(text)) = (
+        cx.call.arguments.first().and_then(|a| a.as_expression()),
+        cx.call.arguments.get(1).and_then(|a| a.as_expression()),
+    ) else {
+        return err(b.file, cx.span, "`styleText` takes a format and the text to style");
+    };
+    let ft = b.node_ty(fmt.node_id());
+    if !is_style_format(ft.inner(), &b.a.sums) {
+        return err(
+            b.file,
+            cx.span,
+            format!("`styleText` takes a style name or a list of them, not a `{ft}`"),
+        );
+    }
+    let (rv, t, r) = b.expr_as(fmt, &Ty::Unknown, Repr::F64)?;
+    let f = b.materialise(rv, t, r);
+    let (rv, t, r) = b.expr_as(text, &Ty::Str, Repr::F64)?;
+    let s = b.materialise(rv, t, r);
+    let opts = cx.call.arguments.get(2).and_then(|a| a.as_expression());
+    let validate = b.literal_flag_opt(opts, "validateStream", cx.span)?.unwrap_or(true);
+    let v = Operand::Const(Const::Int(i64::from(validate)));
+    Ok((b.rt_call("ts_style_text", vec![f, s, v], Ty::Str, Repr::F64), Ty::Str, Repr::F64))
+}
+
 /// A method on a `Console`, which is the global's run against that object's
 /// own streams: bind it, run the same walk `console` runs, and put the
 /// previous one back. One implementation, which is what node has too.

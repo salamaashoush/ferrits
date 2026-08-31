@@ -1351,12 +1351,26 @@ impl<'a> Builder<'a> {
         key: &str,
         span: Span,
     ) -> R<bool> {
-        let Some(e) = arg else { return Ok(false) };
+        Ok(self.literal_flag_opt(arg, key, span)?.unwrap_or(false))
+    }
+
+    /// The same, telling a key that was written `false` from one that was not
+    /// written at all. `validateStream` defaults to true, so the two answers
+    /// are not the same there.
+    pub(in crate::build) fn literal_flag_opt(
+        &mut self,
+        arg: Option<&'a Expression<'a>>,
+        key: &str,
+        span: Span,
+    ) -> R<Option<bool>> {
+        let Some(e) = arg else { return Ok(None) };
         let Expression::ObjectExpression(o) = e else {
             return err(
                 self.file,
                 span,
-                "the options have to be written out at the call here, as `{ fatal: true }`",
+                format!(
+                    "the options have to be written out at the call here, as `{{ {key}: true }}`"
+                ),
             );
         };
         for p in &o.properties {
@@ -1366,7 +1380,7 @@ impl<'a> Builder<'a> {
                 continue;
             }
             return match &p.value {
-                Expression::BooleanLiteral(b) => Ok(b.value),
+                Expression::BooleanLiteral(b) => Ok(Some(b.value)),
                 _ => err(
                     self.file,
                     span,
@@ -1374,7 +1388,7 @@ impl<'a> Builder<'a> {
                 ),
             };
         }
-        Ok(false)
+        Ok(None)
     }
 
     fn lit(&mut self, l: crate::api::Lit) -> Const {
