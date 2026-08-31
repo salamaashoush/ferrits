@@ -226,6 +226,8 @@ impl<'a> Infer<'a> {
 
         let prev = self.cur_fn.replace(FnKey::Lambda(node));
         let prev_async = std::mem::replace(&mut self.in_async, is_async);
+        let prev_hinted =
+            std::mem::replace(&mut self.ret_hinted, ret_ann.is_none() && inner_ret == Ty::Bool);
         // What a lambda's body proves is about that body. It runs whenever it
         // is called rather than where it is written, so nothing it establishes
         // holds for the code after it.
@@ -234,13 +236,14 @@ impl<'a> Infer<'a> {
             LamBody::Block(b) => self.tc_seq(&b.statements),
             LamBody::Expr(e) => {
                 let got = self.tc_expr(e, Some(&inner_ret));
-                if inner_ret != Ty::Void {
+                if inner_ret != Ty::Void && !self.ret_hinted {
                     self.check(e.span(), &got, &inner_ret);
                 }
             }
         }
         self.cur_fn = prev;
         self.in_async = prev_async;
+        self.ret_hinted = prev_hinted;
         self.narrowed = outer;
 
         let caps = self.free_vars(params, &body);

@@ -748,7 +748,7 @@ impl<'a> Infer<'a> {
         }
     }
 
-    pub(super) fn tc_new(&mut self, n: &'a NewExpression<'a>) -> Ty {
+    pub(super) fn tc_new(&mut self, n: &'a NewExpression<'a>, hint: Option<&Ty>) -> Ty {
         let Some(cname) = self.new_target(&n.callee, n.span) else { return Ty::Num };
         // The synthesised `AggregateError` inherits `Error`'s constructor,
         // which takes a message and would leave `errors` empty. Rather than
@@ -1284,6 +1284,14 @@ impl<'a> Infer<'a> {
             } else {
                 None
             };
+            // Failing both, the position the value is going into says it:
+            // `const m: Map<string, V> = new Map()` writes the arguments once
+            // rather than twice, and node's own types read it the same way.
+            let want = want.or_else(|| match hint.map(|h| h.inner()) {
+                Some(t @ Ty::Set(_)) if cname == "Set" => Some(t.clone()),
+                Some(t @ Ty::Map(..)) if cname == "Map" => Some(t.clone()),
+                _ => None,
+            });
             // `new Map([["a", 1]])` with nothing said about it. The literal
             // has to be read as pairs before it is typed at all: an array of
             // arrays unifies its elements, and `["a", 1]` unified is

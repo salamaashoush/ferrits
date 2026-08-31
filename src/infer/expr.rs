@@ -532,7 +532,13 @@ impl<'a> Infer<'a> {
                         };
                         let got = self.tc_expr(&a.right, Some(&want));
                         self.check(a.right.span(), &got, &want);
-                        if a.operator == AssignmentOperator::LogicalNullish && !target.is_opt() {
+                        // An `unknown` is nullish: the absent case is the
+                        // null pointer, which is what `catch (e)` leaves a
+                        // binding holding before anything is thrown into it.
+                        if a.operator == AssignmentOperator::LogicalNullish
+                            && !target.is_opt()
+                            && target != Ty::Unknown
+                        {
                             self.err(a.span, format!("`{target}` is never nullish, so `??=` never stores"));
                         }
                         return want;
@@ -548,7 +554,7 @@ impl<'a> Infer<'a> {
                 Ty::Num
             }
             Expression::CallExpression(c) => self.tc_call(c, hint),
-            Expression::NewExpression(n) => self.tc_new(n),
+            Expression::NewExpression(n) => self.tc_new(n, hint),
             Expression::StaticMemberExpression(m) => self.tc_static_member(m),
             Expression::ComputedMemberExpression(m) => {
                 self.tc_computed_member(m, e.node_id())
@@ -570,7 +576,11 @@ impl<'a> Infer<'a> {
                     }
                     return Ty::Tuple(want);
                 }
-                let elem = match hint {
+                // Through an option too: `let g: T[] | undefined` assigned
+                // `[]` wants `T`, and reading the hint without unwrapping left
+                // the literal with nothing to say and a second error naming
+                // the `number[]` it fell back to.
+                let elem = match hint.map(|h| h.inner()) {
                     Some(Ty::Array(e)) => Some((**e).clone()),
                     _ => None,
                 };
@@ -653,9 +663,21 @@ impl<'a> Infer<'a> {
             }
             Expression::ObjectExpression(o) => {
                 // A record is what the literal is when a record is what the
-                // position wants. The keys go into a table rather than a
-                // layout, so nothing here interns a shape and the literal's
-                // own field list is never a type.
+                // position wants, and also when it copies one: `{ ...r }` has
+                // the keys `r` has, which no layout knows. The keys go into a
+                // table rather than a layout, so nothing here interns a shape
+                // and the literal's own field list is never a type.
+                let spread_dict = match hint.map(|h| h.inner()) {
+                    Some(Ty::Dict(_)) => None,
+                    _ => o.properties.iter().find_map(|prop| {
+                        let ObjectPropertyKind::SpreadProperty(sp) = prop else { return None };
+                        match self.tc_expr(&sp.argument, None).inner() {
+                            Ty::Dict(v) => Some(Ty::Dict(v.clone())),
+                            _ => None,
+                        }
+                    }),
+                };
+                let hint = spread_dict.as_ref().or(hint);
                 if let Some(Ty::Dict(v)) = hint.map(|h| h.inner()) {
                     let v = (**v).clone();
                     for prop in &o.properties {
@@ -1576,6 +1598,21 @@ impl<'a> Infer<'a> {
 
     /// The type a path was declared with, before any test or store narrowed
     /// it. `None` where the expression is not a path.
+    /// What a path holds where the test is written, which is what the checker
+    /// worked out for that very expression.
+    ///
+    /// `path_ty` answers what the path was *declared* with, which is what a
+    /// comparison against `null` has to read; a narrowing wants the type here
+    /// and now. The two differ for a chain through a module: `process.stdout`
+    /// is a member of a surface rather than a binding, so walking it from the
+    /// name answers nothing and the node does.
+    fn current_ty(&mut self, e: &'a Expression<'a>) -> Ty {
+        match self.a.ty.get(&e.node_id()) {
+            Some(t) => t.clone(),
+            None => self.path_ty(e),
+        }
+    }
+
     fn declared_ty(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
         self.path_key(e)?;
         Some(self.path_ty(e))
@@ -1583,7 +1620,13 @@ impl<'a> Infer<'a> {
 
     pub(super) fn path_key(&self, e: &Expression<'_>) -> Option<String> {
         match e {
-            Expression::Identifier(id) => self.sym_of(id).map(|s| format!("v{}", s.index())),
+            // A name with no binding is a global, and `process.stdout.columns`
+            // is as much a path as a local's field is. It is keyed apart from
+            // a symbol so the two cannot collide.
+            Expression::Identifier(id) => Some(
+                self.sym_of(id)
+                    .map_or_else(|| format!("g{}", id.name), |s| format!("v{}", s.index())),
+            ),
             Expression::ThisExpression(_) => Some("this".into()),
             Expression::StaticMemberExpression(m) => self.member_key(m),
             Expression::ParenthesizedExpression(p) => self.path_key(&p.expression),
@@ -1972,7 +2015,7 @@ impl<'a> Infer<'a> {
         let key = self.path_key(target)?;
         let cur = match self.narrowed.get(&key) {
             Some(t) => t.clone(),
-            None => self.path_ty(target),
+            None => self.current_ty(target),
         };
         let of = cur.inner().clone();
         let members = match self.a.tagged_members(&of) {
@@ -2082,7 +2125,12 @@ impl<'a> Infer<'a> {
                         .and_then(|ci| ci.field(prop))
                         .map(|(_, f)| f.ty.clone())
                         .unwrap_or(Ty::Num),
-                    _ => Ty::Num,
+                    // A property the table declares rather than a field of a
+                    // layout: `process.stdout.columns` is one, and answering
+                    // `number` for it left `typeof it === "number"` with
+                    // nothing to narrow.
+                    other => crate::api::property_on(other, prop)
+                        .map_or(Ty::Num, |m| (m.ret)(other)),
                 }
             }
             Expression::ParenthesizedExpression(p) => self.path_ty(&p.expression),

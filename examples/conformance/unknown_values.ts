@@ -89,3 +89,20 @@ for (const m of many) {
   const u: unknown = m;
   console.log(describe(u));
 }
+
+// Whether a tagged value is true is the question its member answers, not
+// whether the word is there. Testing the word made `false`, `0` and the empty
+// string all truthy, which is the answer JavaScript gives for none of them.
+const falsy: (string | number | boolean)[] = ["", "a", 0, 1, false, true];
+for (const f of falsy) {
+  console.log(f ? "truthy" : "falsy");
+}
+const each: unknown[] = ["", "a", 0, 1, false, true, null, words, counts];
+for (const e of each) {
+  console.log(e ? "truthy" : "falsy");
+}
+
+// `NaN` is falsy, and it is the one number that is not equal to zero and is
+// not there either: an unordered compare answers that it is.
+const notANumber = Number("nope");
+console.log(notANumber ? "truthy" : "falsy", (0 / 0) ? "truthy" : "falsy");

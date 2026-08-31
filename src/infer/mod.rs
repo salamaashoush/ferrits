@@ -642,6 +642,15 @@ pub struct Infer<'a> {
     /// `noUncheckedIndexedAccess`.
     unchecked_index: bool,
     in_async: bool,
+    /// Whether the function being checked took its `boolean` return from the
+    /// position it is going into rather than from an annotation of its own.
+    ///
+    /// A predicate is asked whether what it answers is true, which every value
+    /// is, and TypeScript declares that return `unknown` on `some`, `every`,
+    /// `filter` and the `find` family for exactly that. A `boolean` the
+    /// program wrote down is still checked: an annotation is the author saying
+    /// what the body answers.
+    ret_hinted: bool,
     /// What `yield` in the body being checked must hand over, when that body
     /// is a generator.
     yield_ty: Option<Ty>,
@@ -759,6 +768,7 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         force_f64: false,
         unchecked_index: opts.unchecked_index,
         in_async: false,
+        ret_hinted: false,
         yield_ty: None,
         narrowed: Narrowed::default(),
         recording: false,

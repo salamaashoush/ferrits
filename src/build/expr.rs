@@ -255,6 +255,15 @@ impl<'a> Builder<'a> {
         if matches!(want, Ty::Void | Ty::Never) || (ty == *want && repr == wr) {
             return (rv, ty, repr);
         }
+        // A value where a `boolean` is wanted is the truth of it. Nothing but
+        // a callback whose declared return is `boolean` reaches here with a
+        // type that is not one, the checker refusing the rest, and there it is
+        // what JavaScript does at the branch the caller writes.
+        if *want == Ty::Bool && ty != Ty::Bool && !ty.is_num() {
+            let o = self.materialise(rv, ty.clone(), repr);
+            let b = self.truthy(o, &ty);
+            return (RValue::Use(b), Ty::Bool, Repr::Int);
+        }
         // A literal null or undefined flowing into a slot that cannot hold one
         // only happens on a branch the condition already excluded, but the
         // value still has to be well typed.
@@ -1792,6 +1801,13 @@ impl<'a> Builder<'a> {
                 Repr::Int,
             );
         }
+        // A tagged value is whichever member the tag says, and each is asked
+        // its own question. Comparing the word against the null pointer
+        // instead made `false`, `0` and `""` truthy inside a union, which is
+        // the answer JavaScript gives for none of them.
+        if matches!(ty.inner(), Ty::Sum(_) | Ty::Unknown) {
+            return self.tagged_truthy(o, ty);
+        }
         // Everything else compares against its own zero, which for a pointer is
         // null and for a number is the zero of whichever representation it is
         // held in.
@@ -1802,11 +1818,82 @@ impl<'a> Builder<'a> {
         } else {
             Const::F64(0)
         };
-        self.into_temp(
-            RValue::Binary(BinOp::Ne, o, Operand::Const(zero)),
+        let ne = self.into_temp(
+            RValue::Binary(BinOp::Ne, o.clone(), Operand::Const(zero)),
             Ty::Bool,
             Repr::Int,
-        )
+        );
+        // `NaN` is falsy, and it is not equal to zero: an unordered compare
+        // answers that it is there. Only a double can be one, and `x == x` is
+        // the ordered test that rules it out. LLVM folds the pair back into
+        // one `fcmp one`.
+        if ty.is_num() && self.operand_repr(&o) == Repr::F64 {
+            let ordered = self.into_temp(
+                RValue::Binary(BinOp::Eq, o.clone(), o),
+                Ty::Bool,
+                Repr::Int,
+            );
+            return self.into_temp(
+                RValue::Binary(BinOp::BitAnd, ne, ordered),
+                Ty::Bool,
+                Repr::Int,
+            );
+        }
+        ne
+    }
+
+    /// Whether a tagged value is truthy, as the switch its release and
+    /// `typeof` already are.
+    ///
+    /// Tag zero is `undefined` and `null` and neither is truthy, which is what
+    /// the default arm answers; every other member is asked the question its
+    /// own type asks. A member held as a pointer is an object and every object
+    /// is truthy, so those arms need no read at all, which is what keeps this
+    /// off the payload of a container that could not answer for one.
+    fn tagged_truthy(&mut self, o: Operand, ty: &Ty) -> Operand {
+        let of = ty.inner().clone();
+        let members = self.a.tagged_members(&of).unwrap_or_default();
+        let out = self.temp(Ty::Bool, Repr::Int);
+        let done = self.fresh();
+        let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
+        let mut arms: Vec<(Const, BlockId)> = Vec::new();
+        let mut plan: Vec<(BlockId, Ty)> = Vec::new();
+        for m in &members {
+            let Some((slot, t)) = self.a.slot_of(&of, m) else { continue };
+            if slot == crate::ty::SumSlot::Null {
+                continue;
+            }
+            let b = self.fresh();
+            arms.push((Const::Int(i64::from(t)), b));
+            plan.push((b, m.clone()));
+        }
+        let default = self.fresh();
+        self.terminate(Term::Switch { scrutinee: tag, arms, default });
+        for (b, m) in plan {
+            self.start(b);
+            let v = if matches!(
+                m,
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::Bool
+            ) {
+                // The cell holds all sixty-four bits whatever representation a
+                // `number` has elsewhere in the program.
+                let rv = self.sum_get(&of, &m, o.clone());
+                let inner = self.into_temp(rv, m.clone(), Repr::F64);
+                self.truthy(inner, &m)
+            } else {
+                Operand::Const(Const::Bool(true))
+            };
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
+            self.terminate(Term::Goto(done));
+        }
+        self.start(default);
+        self.emit(StmtKind::Assign(
+            Place::Local(out),
+            RValue::Use(Operand::Const(Const::Bool(false))),
+        ));
+        self.terminate(Term::Goto(done));
+        self.start(done);
+        Operand::Copy(Place::Local(out))
     }
 
     fn conditional(&mut self, c: &'a ConditionalExpression<'a>) -> R<(RValue, Ty, Repr)> {

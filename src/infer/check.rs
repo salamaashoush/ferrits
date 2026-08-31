@@ -308,9 +308,19 @@ impl<'a> Infer<'a> {
                 Some(ms) => ms.iter().any(|m| self.compatible(g, m)),
                 None => false,
             },
+            // A layout that begins with another layout is one of them, the
+            // way a subclass is its base: the fields it shares are at the
+            // offsets the narrower type reads, so the pointer needs no work
+            // and the value keeps its identity.
+            //
+            // Everything else structural is refused. A shape here is a fixed
+            // set of offsets rather than a set of names, so a type whose
+            // fields are the same in a different order is a different layout,
+            // and answering it would mean copying the object and losing the
+            // identity a caller can observe.
             (Ty::Shape(a), Ty::Shape(b)) => {
                 let (sa, sb) = (&self.a.shapes[*a as usize], &self.a.shapes[*b as usize]);
-                sa.fields.len() == sb.fields.len()
+                sa.fields.len() >= sb.fields.len()
                     && sa.fields.iter().zip(&sb.fields).all(|(x, y)| {
                         x.name == y.name && self.compatible(&x.ty, &y.ty)
                     })
@@ -325,7 +335,17 @@ impl<'a> Infer<'a> {
             (Ty::Fn(a), Ty::Fn(b)) => {
                 a.params.len() <= b.params.len()
                     && a.params.iter().zip(&b.params).all(|(x, y)| self.compatible(x, y))
-                    && (b.ret == Ty::Void || self.compatible(&a.ret, &b.ret))
+                    // A position asking for a `boolean` is asking whether what
+                    // it gets is true, which every value answers.
+                    // TypeScript's own `some`, `every`, `filter` and the
+                    // `find` family declare that return as `unknown` for this
+                    // reason, and `some(v => v.help)` over a
+                    // `string | undefined` is what it buys. The truthiness
+                    // test is the conversion at the callback's return, so what
+                    // reaches the caller is still a boolean.
+                    && (b.ret == Ty::Void
+                        || b.ret == Ty::Bool
+                        || self.compatible(&a.ret, &b.ret))
             }
             _ => false,
         }
@@ -372,7 +392,7 @@ impl<'a> Infer<'a> {
                                 r.span,
                                 format!("an `async` function here returns a `{t}` rather than a promise of one; write `return await ...`"),
                             );
-                        } else {
+                        } else if !(self.ret_hinted && t == Ty::Bool) {
                             self.check(e.span(), &got, &t);
                         }
                     }
