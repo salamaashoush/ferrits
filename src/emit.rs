@@ -1378,7 +1378,9 @@ impl<'a> Emitter<'a> {
             return sym.to_string();
         }
         self.unknown_tags_written = true;
-        let members = crate::ty::unknown_members();
+        // The whole list, described member included, so the runtime is handed
+        // the same numbering the emitted code uses.
+        let members = self.a.tagged_members(&Ty::Unknown).unwrap_or_default();
         let slots = crate::ty::sum_slots(&members).expect("`unknown` fits in a tagged pointer");
         let tags: Vec<String> =
             slots.iter().map(|(_, _, tag)| format!("i32 {tag}")).collect();

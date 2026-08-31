@@ -1039,8 +1039,12 @@ pub fn type_of_name(t: &Ty) -> &'static str {
     }
 }
 
-/// The seven shapes an `unknown` can hold, in the order their tags are handed
-/// out.
+/// The six shapes an `unknown` can hold whatever the program does, in the
+/// order their tags are handed out.
+///
+/// A seventh, the described box, is appended by `Analysis::tagged_members` for
+/// a program that has one, so a program that never boxes narrows against the
+/// six it can actually reach.
 ///
 /// `undefined` is not one of them: it is the null pointer, so a value that is
 /// absent needs no cell and `u === undefined` is a pointer compare. `null` is,
@@ -1054,7 +1058,6 @@ pub fn unknown_members() -> Vec<Ty> {
         Ty::Null,
         Ty::Array(Box::new(Ty::Unknown)),
         Ty::Dict(Box::new(Ty::Unknown)),
-        Ty::Described,
     ]
 }
 

@@ -175,7 +175,13 @@ impl Analysis {
     pub fn tagged_members(&self, ty: &Ty) -> Option<Vec<Ty>> {
         match ty {
             Ty::Sum(u) => self.sums.get(*u as usize).map(|s| s.members.clone()),
-            Ty::Unknown => Some(crate::ty::unknown_members()),
+            Ty::Unknown => {
+                let mut ms = crate::ty::unknown_members();
+                if !self.described.is_empty() {
+                    ms.push(Ty::Described);
+                }
+                Some(ms)
+            }
             _ => None,
         }
     }
@@ -420,6 +426,12 @@ pub struct Analysis {
     pub shapes: Vec<Shape>,
     /// Discriminated unions, indexed by `Ty::Union`.
     pub unions: Vec<UnionInfo>,
+    /// The types this program puts in a described `unknown` box, sorted.
+    ///
+    /// Empty for a program that never widens past `unknown`'s six shapes, and
+    /// what makes the seventh member present only where it can be reached:
+    /// the narrowing, the printer and the release all read it.
+    pub described: Vec<Ty>,
     /// Unions with no layout in common, indexed by `Ty::Sum`.
     pub sums: Vec<SumInfo>,
     /// One entry per arrow function or function expression.
@@ -780,6 +792,12 @@ impl Export<'_> {
 
 pub struct Infer<'a> {
     graph: &'a Graph<'a>,
+    /// The types this pass saw cross into an `unknown` as a described box.
+    ///
+    /// Behind a cell because the assignability rule that decides it answers
+    /// without mutating anything else, and threading a `&mut` through every
+    /// caller of it to record one set would be the wrong trade.
+    boxed: std::cell::RefCell<std::collections::BTreeSet<Ty>>,
     /// Whether a diagnostic is being dropped rather than reported.
     ///
     /// One pass looks at a function body before the pass that checks it, to
@@ -942,7 +960,32 @@ pub struct Options {
     pub unchecked_index: bool,
 }
 
+/// Type check the program, and again if it turns out to box.
+///
+/// Whether a value of a type outside `unknown`'s six shapes ever crosses into
+/// one is whole-program information, and the narrowing needs it: with the
+/// described member present `typeof x === "object"` admits a box, and a
+/// program that has none would narrow to a wider set than it can reach. So the
+/// first pass runs without it and records the coercions that wanted it, and
+/// only a program that actually boxes pays for the second.
+///
+/// Recording is independent of the member list: `boxable` is asked of the
+/// value's own type, so what the first pass finds is what the second will.
 pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<Error>> {
+    let mut boxed = Vec::new();
+    let first = analyze_once(graph, opts, &[], &mut boxed);
+    if boxed.is_empty() {
+        return first;
+    }
+    analyze_once(graph, opts, &boxed, &mut Vec::new())
+}
+
+fn analyze_once<'a>(
+    graph: &'a Graph<'a>,
+    opts: Options,
+    described: &[Ty],
+    boxed_out: &mut Vec<Ty>,
+) -> Result<Analysis, Vec<Error>> {
     let strict_f64 = opts.strict_f64;
     let n = graph.units.len();
     let mut inf = Infer {
@@ -980,7 +1023,9 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         this_sym: Vec::new(),
         loop_facts: Vec::new(),
         elem_cb: HashSet::default(),
+        boxed: std::cell::RefCell::new(std::collections::BTreeSet::new()),
     };
+    inf.a.described = described.to_vec();
     inf.a.fn_scope = vec![HashMap::default(); n];
     inf.a.class_scope = vec![HashMap::default(); n];
     inf.a.enum_scope = vec![HashMap::default(); n];
@@ -1039,6 +1084,7 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         })
         .collect();
     if !inf.errors.is_empty() {
+        *boxed_out = inf.boxed.borrow().iter().cloned().collect();
         return Err(inf.errors);
     }
 
@@ -1055,6 +1101,7 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
     // the queue is empty rather than as part of the walk.
     inf.drain_instances();
     if !inf.errors.is_empty() {
+        *boxed_out = inf.boxed.borrow().iter().cloned().collect();
         return Err(inf.errors);
     }
 
@@ -1100,6 +1147,7 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
     // Pass D: escape analysis.
     inf.each_file(|inf, p| inf.escape_pass(p));
 
+    *boxed_out = inf.boxed.borrow().iter().cloned().collect();
     Ok(inf.a)
 }
 
