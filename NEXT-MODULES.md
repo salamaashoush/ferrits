@@ -387,16 +387,16 @@ writing down because the name invites the assumption.
 
 ### What it costs
 
-Its tree is 59 unique crates, 73 packages locked. Against what tsllvm has
-today, **34 are new**: `dashmap`, `rustix`, `simd-json`, `serde`,
-`serde_json`, `indexmap`, `tracing`, `thiserror`, `once_cell`, `fast-glob`,
-`parking_lot_core` and twenty-three more. A clean release build of it is 3.3
+Against what tsllvm resolves today, **it adds 33 crates**: `dashmap`,
+`rustix`, `simd-json`, `serde`, `serde_json`, `indexmap`, `tracing`,
+`thiserror`, `once_cell`, `fast-glob`, `parking_lot_core` and twenty-two
+more. A clean release build of it is 3.3
 seconds of wall clock on 32 cores and about 21 CPU-seconds.
 
 That is the real objection, and it is a positioning one rather than a technical
 one. This compiler has eight dependencies, forbids `unsafe_code`, and says in
 `Cargo.toml` that every pointer trick lives under `runtime/` where C can be
-held to it by the warning set. Several of the 34 contain `unsafe` and one of
+held to it by the warning set. Several of the 33 contain `unsafe` and one of
 them is a SIMD JSON parser. `forbid(unsafe_code)` is per-crate and does not
 reach a dependency, so nothing breaks; what changes is that the claim gets
 quieter.
@@ -453,7 +453,7 @@ fixed list of seven names.
 
 **Adopt it, for `resolve_dts` and tsconfig, and say plainly that speed is not
 the reason.** Resolution is under 5 percent of a compile after section 2; nobody
-should trade 34 dependencies for half a millisecond. What is being bought is
+should trade 33 dependencies for half a millisecond. What is being bought is
 that a TypeScript compiler currently cannot consume a JavaScript package with
 types, cannot read a `paths` alias, and gets `exports` conditions right by
 coincidence. Those are the cases every real dependency is made of, and the long
@@ -465,7 +465,7 @@ Keep `Dep::Wasm` ahead of both: a `.wasm` file wins over the `add.wasm.d.ts`
 sidecar beside it, and that rule is already load-bearing.
 
 **Rejected: replacing the hand-written resolver for speed.** It loses on the
-numbers above, 0.5 ms against 34 crates, and would have been the wrong reason
+numbers above, 0.5 ms against 33 crates, and would have been the wrong reason
 to do the right thing.
 
 **Rejected: keeping the hand-written resolver and adding the pairing by hand.**
@@ -727,7 +727,7 @@ Nothing was recorded in this area before, so this is the start of the record.
 
 | rejected | why it lost |
 | --- | --- |
-| `oxc_resolver` for speed | 0.5 ms on a 257-file graph against 34 new crates. Resolution is 4 percent of a compile after section 2. |
+| `oxc_resolver` for speed | 0.5 ms on a 257-file graph against 33 new crates. Resolution is under 5 percent of a compile after section 2. |
 | Hand-writing the `.d.ts` pairing and keeping our resolver | The three measured cases are cheap; the long tail behind them is not, and the current 200 lines already gets three of four wrong. |
 | A run-time module registry over everything reachable (bun's model) | Needs an engine to evaluate a module the compiler did not plan for. There is none, and the set is unbounded. |
 | An interpreter for the dynamic case | Same ground `NEXT-WASM.md` rejects it on. Positioning, and nothing has asked. |
