@@ -208,11 +208,11 @@ fn main() {
             ms(t.order),
         );
         eprintln!(
-            "  {} files, {} KB, {} specifiers, {} probes",
+            "  {} files, {} KB, {} specifiers, {} resolved",
             graph.units.len(),
             t.bytes / 1024,
             t.specifiers,
-            t.probes,
+            t.resolved,
         );
     }
 

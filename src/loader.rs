@@ -51,8 +51,9 @@ pub enum Dep {
 /// reading is syscalls against the page cache, parsing is the file's own
 /// bytes, resolving is a `stat` for every candidate path a specifier could
 /// have named, and the order is the graph rather than any file in it.
-/// `TSLLVM_PHASES` prints the split, and `probes` is the count that says
-/// whether a resolver cache would buy anything.
+/// `TSLLVM_PHASES` prints the split. `specifiers` counts what was written and
+/// `resolved` what reached the resolver, the difference being the ones a file
+/// had already asked for.
 #[derive(Default)]
 pub struct Timing {
     pub read: Duration,
@@ -64,7 +65,7 @@ pub struct Timing {
     pub order: Duration,
     pub bytes: usize,
     pub specifiers: usize,
-    pub probes: usize,
+    pub resolved: usize,
 }
 
 impl Timing {
@@ -151,6 +152,36 @@ const SOURCE_EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "c
 /// the comment on `as_file` about `./data.json` is.
 const WASM_EXT: &str = "wasm";
 
+/// The resolver, built once for a whole load.
+///
+/// Once, because it carries a cache of what it has asked the filesystem, and a
+/// resolver per specifier measured ten times slower than doing it by hand
+/// where one for the graph measured twice as fast.
+///
+/// The conditions are deliberately short. `exports` is an ordered object and
+/// the package decides which of its keys wins, so naming more conditions here
+/// means claiming to be more things, not preferring them more strongly.
+/// `types` is not among them: the type half of a specifier goes through
+/// `resolve_dts`, which is TypeScript's own algorithm, and asking for `types`
+/// here is what made a declaration arrive where the implementation belonged.
+fn resolver() -> oxc_resolver::Resolver {
+    oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
+        extensions: SOURCE_EXTS.iter().map(|e| format!(".{e}")).collect(),
+        // `./m.js` means the `./m.ts` it was compiled from, which is what
+        // `moduleResolution: nodenext` does and what a published package is
+        // written against.
+        extension_alias: vec![
+            (".js".into(), vec![".ts".into(), ".tsx".into(), ".js".into()]),
+            (".mjs".into(), vec![".mts".into(), ".mjs".into()]),
+            (".cjs".into(), vec![".cts".into(), ".cjs".into()]),
+        ],
+        main_fields: vec!["module".into(), "main".into()],
+        condition_names: vec!["import".into(), "node".into(), "default".into()],
+        tsconfig: Some(oxc_resolver::TsconfigDiscovery::Auto),
+        ..oxc_resolver::ResolveOptions::default()
+    })
+}
+
 /// Reads the entry file and everything it reaches. The graph comes back even
 /// when something failed, because the errors name files and the caller needs
 /// their text to print a line under each one.
@@ -168,6 +199,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         node_base: 1,
         sym_base: 0,
         timing: Timing::default(),
+        resolver: resolver(),
     };
 
     let entry = absolute(entry);
@@ -189,12 +221,12 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         };
         l.timing.scan += t.elapsed();
         l.timing.specifiers += specs.len();
-        let dir = l.units[id as usize].path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let file = l.units[id as usize].path.clone();
         for (spec, span) in specs {
             if l.units[id as usize].dep(&spec).is_some() {
                 continue;
             }
-            let dep = l.dep(&dir, &spec, id, span);
+            let dep = l.dep(&file, &spec, id, span);
             if let Some(d) = dep {
                 l.units[id as usize].deps.push((spec, d));
             }
@@ -231,10 +263,14 @@ struct Loader<'a> {
     node_base: usize,
     sym_base: usize,
     timing: Timing,
+    resolver: oxc_resolver::Resolver,
 }
 
 impl<'a> Loader<'a> {
-    fn dep(&mut self, dir: &Path, spec: &str, from: FileId, span: Span) -> Option<Dep> {
+    /// `file` is the importer itself rather than its directory, because that
+    /// is what carries a `tsconfig.json`: discovery walks up from the file, so
+    /// `resolve_file` finds the `paths` map that `resolve` cannot see.
+    fn dep(&mut self, file: &Path, spec: &str, from: FileId, span: Span) -> Option<Dep> {
         if let Some(m) = builtin(spec) {
             return Some(Dep::Builtin(m));
         }
@@ -244,12 +280,13 @@ impl<'a> Loader<'a> {
             return None;
         }
         let t = Instant::now();
-        let resolved = resolve(dir, spec, &mut self.timing.probes);
+        let resolved = self.resolver.resolve_file(file, spec);
         self.timing.resolve += t.elapsed();
+        self.timing.resolved += 1;
         let path = match resolved {
-            Some(p) => p,
-            None => {
-                self.err(from, span, format!("cannot resolve `{spec}` from {}", dir.display()));
+            Ok(r) => r.into_path_buf(),
+            Err(e) => {
+                self.err(from, span, format!("cannot resolve `{spec}` from {}: {e}", shortest(file)));
                 return None;
             }
         };
@@ -605,198 +642,6 @@ fn shortest(p: &Path) -> String {
     }
 }
 
-// --------------------------------------------------------------- resolution
-
-/// `probes` counts every candidate path this asks the filesystem about, which
-/// is the cost of resolution rather than the specifier count: a bare specifier
-/// walks a `node_modules` chain and each rung is a directory test.
-fn resolve(dir: &Path, spec: &str, probes: &mut usize) -> Option<PathBuf> {
-    if spec.starts_with('.') || spec.starts_with('/') {
-        let p = if spec.starts_with('/') { PathBuf::from(spec) } else { dir.join(spec) };
-        return as_file(&p, probes).or_else(|| as_dir(&p, probes));
-    }
-    from_node_modules(dir, spec, probes)
-}
-
-fn is_file(p: &Path, probes: &mut usize) -> bool {
-    *probes += 1;
-    p.is_file()
-}
-
-/// A specifier that names a file, including the TypeScript rule that `./m.js`
-/// means the `./m.ts` it was compiled from.
-fn as_file(p: &Path, probes: &mut usize) -> Option<PathBuf> {
-    let s = p.to_string_lossy().to_string();
-    // A `.wasm` file wins over anything spelled from it. The sidecar
-    // `add.wasm.d.ts` that lets `tsc` type the import is a candidate for
-    // `./add.wasm` under the same rule that finds `./m.d.ts` for `./m`, and
-    // taking it would compile the declarations and none of the module.
-    if p.extension().is_some_and(|e| e == WASM_EXT) && is_file(p, probes) {
-        return Some(p.to_path_buf());
-    }
-    let mut cands: Vec<PathBuf> = Vec::new();
-    for (from, to) in [
-        (".js", ".ts"),
-        (".js", ".tsx"),
-        (".js", ".d.ts"),
-        (".mjs", ".mts"),
-        (".mjs", ".d.mts"),
-        (".cjs", ".cts"),
-        (".cjs", ".d.cts"),
-        (".jsx", ".tsx"),
-    ] {
-        if let Some(stem) = s.strip_suffix(from) {
-            cands.push(PathBuf::from(format!("{stem}{to}")));
-        }
-    }
-    // The literal path counts only when it is something we can read as source;
-    // otherwise `./data.json` would be parsed as TypeScript.
-    //
-    // It goes before the extensions are appended and after the rewrites above,
-    // which is the whole of what `./m.ts` costs to resolve. Appending first
-    // asks for `./m.ts.ts` and the seven after it before asking for the file
-    // the specifier actually named, so a specifier carrying its own extension
-    // cost nine `stat` calls where it now costs one. The rewrites stay ahead
-    // of it because `./m.js` means the `./m.ts` it was compiled from, which is
-    // what `moduleResolution: nodenext` does and what a published package is
-    // written against.
-    let ext = p.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
-    if SOURCE_EXTS.contains(&ext.as_str()) || s.ends_with(".d.ts") {
-        cands.push(p.to_path_buf());
-    }
-    for ext in SOURCE_EXTS {
-        cands.push(PathBuf::from(format!("{s}.{ext}")));
-    }
-    for ext in ["d.ts", "d.mts", "d.cts"] {
-        cands.push(PathBuf::from(format!("{s}.{ext}")));
-    }
-    cands.into_iter().find(|c| is_file(c, probes))
-}
-
-fn as_dir(p: &Path, probes: &mut usize) -> Option<PathBuf> {
-    if is_file(&p.join("package.json"), probes) {
-        if let Some(m) = pkg_entry(p, None, probes) {
-            return Some(m);
-        }
-    }
-    as_file(&p.join("index"), probes)
-}
-
-/// Splits `@scope/pkg/sub/path` into the package and the subpath.
-fn split_pkg(spec: &str) -> (String, Option<String>) {
-    let parts: Vec<&str> = spec.splitn(if spec.starts_with('@') { 3 } else { 2 }, '/').collect();
-    if spec.starts_with('@') && parts.len() >= 2 {
-        let pkg = format!("{}/{}", parts[0], parts[1]);
-        let sub = parts.get(2).map(|s| (*s).to_string());
-        (pkg, sub)
-    } else {
-        (parts[0].to_string(), parts.get(1).map(|s| (*s).to_string()))
-    }
-}
-
-fn from_node_modules(dir: &Path, spec: &str, probes: &mut usize) -> Option<PathBuf> {
-    let (pkg, sub) = split_pkg(spec);
-    let mut here = Some(dir);
-    while let Some(d) = here {
-        for prefix in [pkg.clone(), format!("@types/{}", pkg.replace('/', "__"))] {
-            let root = d.join("node_modules").join(&prefix);
-            *probes += 1;
-            if !root.is_dir() {
-                continue;
-            }
-            if let Some(p) = pkg_entry(&root, sub.as_deref(), probes) {
-                return Some(p);
-            }
-            if let Some(s) = &sub {
-                if let Some(p) =
-                    as_file(&root.join(s), probes).or_else(|| as_dir(&root.join(s), probes))
-                {
-                    return Some(p);
-                }
-            } else if let Some(p) = as_file(&root.join("index"), probes) {
-                return Some(p);
-            }
-        }
-        here = d.parent();
-    }
-    None
-}
-
-/// What a package's own manifest says its entry point is. `exports` wins where
-/// it exists, because a package that publishes one has opted out of having its
-/// internals reached any other way.
-fn pkg_entry(root: &Path, sub: Option<&str>, probes: &mut usize) -> Option<PathBuf> {
-    *probes += 1;
-    let text = std::fs::read_to_string(root.join("package.json")).ok()?;
-    let json = Json::parse(&text)?;
-    let key = match sub {
-        None => ".".to_string(),
-        Some(s) => format!("./{s}"),
-    };
-    if let Some(exports) = json.get("exports") {
-        if let Some(target) = export_target(exports, &key) {
-            if let Some(p) = as_file(&root.join(target.trim_start_matches("./")), probes) {
-                return Some(p);
-            }
-        }
-    }
-    if sub.is_some() {
-        return None;
-    }
-    // An implementation before a declaration: a `.d.ts` alone has nothing to
-    // run, and `main` is where the code is.
-    for field in ["module", "main", "types", "typings"] {
-        if let Some(Json::Str(v)) = json.get(field) {
-            if let Some(p) = as_file(&root.join(v.trim_start_matches("./")), probes)
-                .or_else(|| as_dir(&root.join(v), probes))
-            {
-                return Some(p);
-            }
-        }
-    }
-    None
-}
-
-/// Walks an `exports` entry down to a path, trying our conditions in the order
-/// a type-aware ESM consumer would.
-fn export_target(exports: &Json, key: &str) -> Option<String> {
-    match exports {
-        Json::Str(s) if key == "." => Some(s.clone()),
-        Json::Arr(xs) => xs.iter().find_map(|x| export_target(x, key)),
-        Json::Obj(fields) => {
-            let subpaths = fields.iter().any(|(k, _)| k.starts_with('.'));
-            if subpaths {
-                let v = fields.iter().find(|(k, _)| k == key)?;
-                return conditions(&v.1);
-            }
-            if key == "." {
-                conditions(exports)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-fn conditions(v: &Json) -> Option<String> {
-    match v {
-        Json::Str(s) => Some(s.clone()),
-        Json::Arr(xs) => xs.iter().find_map(conditions),
-        Json::Obj(fields) => {
-            for want in ["types", "typescript", "import", "module", "node", "require", "default"] {
-                if let Some((_, x)) = fields.iter().find(|(k, _)| k == want) {
-                    if let Some(s) = conditions(x) {
-                        return Some(s);
-                    }
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
 // -------------------------------------------------------------------- order
 
 /// Dependency-first order, which is the order module bodies run in. A cycle
@@ -881,133 +726,3 @@ fn absolute(p: &Path) -> PathBuf {
     })
 }
 
-// --------------------------------------------------------------------- json
-
-/// Just enough JSON to read a `package.json`. Numbers, booleans and null are
-/// parsed and thrown away, because no field this reads is one of them.
-#[derive(Debug, Clone)]
-pub enum Json {
-    Null,
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(Vec<(String, Json)>),
-}
-
-impl Json {
-    pub fn parse(s: &str) -> Option<Json> {
-        let b = s.as_bytes();
-        let mut i = 0;
-        let v = parse_value(b, &mut i)?;
-        Some(v)
-    }
-
-    fn get(&self, key: &str) -> Option<&Json> {
-        match self {
-            Json::Obj(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-}
-
-fn skip_ws(b: &[u8], i: &mut usize) {
-    while *i < b.len() && (b[*i] as char).is_ascii_whitespace() {
-        *i += 1;
-    }
-}
-
-fn parse_value(b: &[u8], i: &mut usize) -> Option<Json> {
-    skip_ws(b, i);
-    match *b.get(*i)? {
-        b'"' => parse_string(b, i).map(Json::Str),
-        b'{' => {
-            *i += 1;
-            let mut fields = Vec::new();
-            loop {
-                skip_ws(b, i);
-                match *b.get(*i)? {
-                    b'}' => {
-                        *i += 1;
-                        return Some(Json::Obj(fields));
-                    }
-                    b',' => *i += 1,
-                    b'"' => {
-                        let k = parse_string(b, i)?;
-                        skip_ws(b, i);
-                        if *b.get(*i)? != b':' {
-                            return None;
-                        }
-                        *i += 1;
-                        fields.push((k, parse_value(b, i)?));
-                    }
-                    _ => return None,
-                }
-            }
-        }
-        b'[' => {
-            *i += 1;
-            let mut items = Vec::new();
-            loop {
-                skip_ws(b, i);
-                match *b.get(*i)? {
-                    b']' => {
-                        *i += 1;
-                        return Some(Json::Arr(items));
-                    }
-                    b',' => *i += 1,
-                    _ => items.push(parse_value(b, i)?),
-                }
-            }
-        }
-        _ => {
-            let start = *i;
-            while *i < b.len() && !matches!(b[*i], b',' | b'}' | b']') {
-                *i += 1;
-            }
-            if *i == start {
-                return None;
-            }
-            Some(Json::Null)
-        }
-    }
-}
-
-fn parse_string(b: &[u8], i: &mut usize) -> Option<String> {
-    if *b.get(*i)? != b'"' {
-        return None;
-    }
-    *i += 1;
-    let mut out = String::new();
-    loop {
-        match *b.get(*i)? {
-            b'"' => {
-                *i += 1;
-                return Some(out);
-            }
-            b'\\' => {
-                *i += 1;
-                let c = *b.get(*i)?;
-                *i += 1;
-                out.push(match c {
-                    b'n' => '\n',
-                    b't' => '\t',
-                    b'r' => '\r',
-                    b'b' => '\u{8}',
-                    b'f' => '\u{c}',
-                    b'u' => {
-                        let hex = std::str::from_utf8(b.get(*i..*i + 4)?).ok()?;
-                        *i += 4;
-                        char::from_u32(u32::from_str_radix(hex, 16).ok()?)?
-                    }
-                    other => other as char,
-                });
-            }
-            _ => {
-                let start = *i;
-                while *i < b.len() && b[*i] != b'"' && b[*i] != b'\\' {
-                    *i += 1;
-                }
-                out.push_str(std::str::from_utf8(b.get(start..*i)?).ok()?);
-            }
-        }
-    }
-}

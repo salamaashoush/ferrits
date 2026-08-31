@@ -11,6 +11,16 @@ oxc_parser = "=0.147.0"
 oxc_semantic = "=0.147.0"
 oxc_span = "=0.147.0"
 oxc_syntax = "=0.147.0"
+# Node and TypeScript module resolution, which is a specification rather than
+# an algorithm anyone should transcribe twice. It shares the organisation's
+# name and none of its crates, so it is not held to the pin above.
+#
+# What it answers that 193 hand-written lines did not: an `exports` object's
+# conditions in the order the package wrote them rather than in an order we
+# prefer, which was a silent divergence; `exports` subpath patterns;
+# `imports`; `typesVersions`; and `resolve_dts`, which finds the declaration a
+# `.js` is typed by instead of finding it *instead of* the `.js`.
+oxc_resolver = "=11.24.3"
 # The same hasher oxc already pulls in. Keys here are node, symbol and block
 # ids, which are small integers: SipHash exists to survive hostile keys and
 # these come from the file being compiled. It is also seeded rather than
