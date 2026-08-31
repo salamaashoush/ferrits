@@ -293,6 +293,33 @@ impl<'a> Loader<'a> {
         if path.extension().is_some_and(|e| e == WASM_EXT) {
             return self.add_wasm(&path, from, span).map(Dep::Wasm);
         }
+        // A format that resolves and is not source. The resolver answers for
+        // node, which reads `./x.json` and a handful of others, so a path
+        // arriving here is a file that exists in a format this compiler has
+        // not built rather than a specifier that named nothing.
+        //
+        // Saying which is the whole point. Handing it to the TypeScript parser
+        // reports a missing semicolon on line 2 of somebody's `package.json`,
+        // which is what pointing this compiler at webpack used to print.
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let ext = path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+        let source = SOURCE_EXTS.contains(&ext.as_str())
+            || name.ends_with(".d.ts")
+            || name.ends_with(".d.mts")
+            || name.ends_with(".d.cts");
+        if !source {
+            let what = if ext.is_empty() {
+                "a file with no extension".to_string()
+            } else {
+                format!("a `.{ext}` file")
+            };
+            self.err(
+                from,
+                span,
+                format!("`{spec}` is {what}, which this compiler does not import yet"),
+            );
+            return None;
+        }
         self.add(&path, Some((from, span))).map(Dep::File)
     }
 
