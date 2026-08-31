@@ -507,6 +507,41 @@ something to hold the assertion against: **a `.d.ts` beside a `.js` is an
 assertion, not a proof**, and every value crossing that boundary is trusted for
 calling and unproven for layout.
 
+### What the pair reaches, and what it does not
+
+The published `clap-ts@0.3.0` is the honest test: `main: dist/index.js`,
+`types: dist/index.d.ts`, and an `exports` map with a `types` condition per
+subpath, which is exactly the shape 24 of webpack's 43 packages have.
+
+The pairing works on it. Thirteen files load, every `.js` finds the `.d.ts`
+beside it, and the surface types. What is left is fourteen diagnostics and all
+of them say the same thing:
+
+```
+function readEnv(name)                       parameter needs a type annotation
+function makeSpec(key, def, argsOverrideSelf)
+function registerAliases(aliases, spec, longs, shorts)
+constructor(message)
+```
+
+**Every one is an internal helper, and a `.d.ts` describes only the public
+surface.** `readEnv` and `makeSpec` are not exported, so nothing declares them
+anywhere; the shipped JavaScript is the only description of them and it has no
+types in it. This is not a gap in the pairing. It is the ceiling the pairing
+runs into, and it is worth stating plainly because "24 of 43 packages ship the
+pair" reads like 24 packages become usable and that is not what it means.
+
+So the pair buys **calling into** a JavaScript package, and it does not buy
+**compiling** one, because compiling one means compiling its internals.
+
+The whole-program answer is available and is not attempted here: **infer an
+unannotated parameter from its call sites.** Every call site is in hand by
+construction, `infer_returns` already runs a two-round fixpoint over
+unannotated returns, and this is that idea's dual. A helper called only with a
+`string` takes a `string`. Until that exists, a package whose internals are
+unannotated needs its TypeScript source rather than its `dist`, which many
+publish and `exports`' `types` condition already points at.
+
 ### Formats, one row each
 
 | format | resolved by | what the types say | what is emitted |
