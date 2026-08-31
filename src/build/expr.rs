@@ -552,7 +552,7 @@ impl<'a> Builder<'a> {
         let Some((_, tag)) = self.a.slot_of(&of, &member) else {
             return Ok((rv, got, r));
         };
-        let v = self.materialise(rv, got.clone(), r);
+        let v = self.materialise(rv, got, r);
         let seen = self.into_temp(RValue::SumTag(v.clone()), Ty::Num, Repr::Int);
         let ok = self.into_temp(
             RValue::Binary(BinOp::Eq, seen, Operand::Const(Const::Int(i64::from(tag)))),

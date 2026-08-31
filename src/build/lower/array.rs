@@ -266,7 +266,7 @@ impl<'a> Builder<'a> {
                 if acc_ty == ty && acc_repr == repr {
                     return Ok((read, ty, repr));
                 }
-                return Ok(self.convert(read, acc_ty, acc_repr, &ty, repr));
+                Ok(self.convert(read, acc_ty, acc_repr, &ty, repr))
             }
             "sort" => {
                 // With no comparator the runtime uses its own ordering for the
@@ -799,7 +799,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
 
         self.start(head);
-        let len = self.into_temp(RValue::Len(from.clone()), Ty::Num, Repr::Int);
+        let len = self.into_temp(RValue::Len(from), Ty::Num, Repr::Int);
         let more = self.into_temp(
             RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
             Ty::Bool,

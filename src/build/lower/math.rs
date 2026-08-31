@@ -236,7 +236,7 @@ fn spread_fold<'a>(
     b.terminate(Term::Goto(head));
 
     b.start(head);
-    let len = b.into_temp(RValue::Len(from.clone()), Ty::Num, Repr::Int);
+    let len = b.into_temp(RValue::Len(from), Ty::Num, Repr::Int);
     let more = b.into_temp(
         RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
         Ty::Bool,
@@ -250,7 +250,7 @@ fn spread_fold<'a>(
             base,
             index: Box::new(Operand::Copy(Place::Local(idx))),
         }),
-        elem.clone(),
+        elem,
         elem_repr,
     );
     let v = b.coerce(item, Ty::Num, elem_repr, Repr::F64);
