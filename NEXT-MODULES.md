@@ -96,9 +96,19 @@ clock and needs no subtraction.
   1025   3058    121.3   13.0    72.1   61.5    230.9  208.7    54.0   40.7
 ```
 
-**On graph work alone we are 4.7 times faster than node at 1,025 files, 16
-times faster than node reading the same graph as TypeScript, and 3.1 times
-faster than bun.** That margin holds at every size. `node.ts` is the honest
+**On graph work alone we are 4.7 times faster than node at 1,025 files and 16
+times faster than node reading the same graph as TypeScript.** That margin
+holds at every size. A second run at a load average of 4.6 gave 13.2, 62.7 and
+213.8 for the three graph figures at that size against 13.0, 61.5 and 208.7
+here, so the table reproduces and the ratios are not an artefact of one quiet
+moment.
+
+**The bun column does not reproduce and should not be quoted.** Its floor
+moved from 13.3 ms to 19.0 between runs, and subtracting a floor that noisy
+from a total of the same order gave a negative graph cost at 65 files. Bun is
+somewhere between two and three times slower than us on graph work and this
+harness cannot say more than that; measuring it properly wants bun's own
+timing rather than a subtraction. `node.ts` is the honest
 comparison for a program written in TypeScript, and it is the column where node
 is worst: stripping types off 1,025 files costs it 208.7 ms against our 13.0.
 
@@ -283,7 +293,47 @@ implementation was found and thrown away.
 `Dep::File(FileId)` cannot express that, and that is the structural change this
 document is asking for.
 
-A fourth, for completeness: `@types/node`'s `index.d.ts` is 82
+### Packages, where one of these is silent
+
+A bare specifier walks `node_modules` from the importing directory, trying
+`<pkg>` and then `@types/<pkg with / turned into __>` at each level, and reads
+the manifest with `pkg_entry`. `exports` wins where it exists, otherwise the
+fields `module`, `main`, `types`, `typings` in that order. The `@types`
+mangling is there and right. Two things after it are not.
+
+**An `exports` subpath pattern does not resolve.** `export_target` matches the
+key exactly, so a package publishing `"./*": "./dist/*.js"`, which is most of
+them, answers nothing for `star/util`:
+
+```
+tsllvm:  error: cannot resolve `star/util`
+node:    2
+```
+
+**And the condition order is ours rather than the package's.** `conditions`
+walks a fixed list, `types`, `typescript`, `import`, `module`, `node`,
+`require`, `default`, and takes the first key the object happens to have. Node
+walks *the object's own keys in order* and takes the first whose condition is
+active. For `{ "node": "./node.js", "import": "./import.js" }` those disagree:
+
+```
+tsllvm:  import condition
+node:    node condition
+```
+
+**That one is a silent divergence and it is the most serious thing in this
+document.** Nothing is refused and nothing is reported; a different file is
+compiled in. `CLAUDE.md` is unambiguous that the alternative to a divergence is
+stopping and never an approximation, and a fixed preference list over someone
+else's ordered object is exactly an approximation. It is also not fixable by
+reordering the list, because the order is a property of each package rather
+than of this compiler.
+
+This is the strongest single argument in section 5. `oxc_resolver` implements
+the ordered walk, the subpath patterns and the `imports` map, and none of the
+three is a feature anybody here wants to own.
+
+A fourth kind of gap, for completeness: `@types/node`'s `index.d.ts` is 82
 `/// <reference path="..." />` directives and no imports. The loader follows
 none of them, so the package that is 89 files and 50,704 lines loads as two
 files and 5 KB. Nothing depends on this today because the node surface is
@@ -650,6 +700,8 @@ produced an answer:
 | imports `./m.js` beside an `m.d.ts` | runs | refused | section 4 |
 | depends on a package with `main` and `types` | runs | refused | section 4 |
 | imports a `.json` file | runs | refused | section 4 |
+| imports `pkg/sub` through an `exports` `"./*"` pattern | runs | refused | section 5 |
+| depends on a package whose `exports` orders its own conditions | runs | **silently picks a different file** | section 5 |
 | has an import cycle | runs | refused | section 3, not yet designed |
 | calls `import(expr)` with a computed specifier | runs | refused | section 6 |
 | imports `node:cluster`, `node:vm`, `node:repl` | runs | refused by name | out of scope here |
@@ -734,6 +786,7 @@ Nothing was recorded in this area before, so this is the start of the record.
 | A registry keyed on every literal specifier in the program | Folding without the type. Larger binary, later error, cannot name the site at fault. |
 | Caching resolution across builds, mmap, parallel reads | Loading is 12.5 percent of a compile and reading is 7 percent of loading. There is no number here to chase. |
 | Incrementality now | The analyses are whole-program by construction. See section 3. |
+| Reordering `conditions`'s fixed list to match node | The order belongs to each package's own `exports` object, not to this compiler. No list is right for two packages that disagree. |
 | Following `/// <reference path>` | Worth doing eventually, worth nothing today: the node surface is `src/api/` and no program here reaches a package that needs it. Noted so the next reader knows it was seen, not missed. |
 
 ---
@@ -749,6 +802,11 @@ Nothing was recorded in this area before, so this is the start of the record.
    JavaScript package with types compiles.
 3. **`.json` as a compile-time constant.** Small, self-contained, and better
    than node rather than equal to it.
+
+   Steps 1 and 2 together close the `exports` condition-order divergence, which
+   is the one thing here that is currently wrong rather than absent. If they
+   are going to be split up or deferred, close that first on its own: a wrong
+   answer with no diagnostic outranks every refusal in this document.
 4. **Cycles whose cross-edges are all inside function bodies.** The analysis is
    available and the refusal is the one most likely to stop a real package.
 5. **Dynamic import folding, section 6.** The largest piece, and it wants the
