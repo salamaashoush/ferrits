@@ -470,6 +470,14 @@ This is the strongest single argument in section 5. `oxc_resolver` implements
 the ordered walk, the subpath patterns and the `imports` map, and none of the
 three is a feature anybody here wants to own.
 
+**A declaration's own imports are followed, and the order lets them resolve.**
+`parser.d.ts` writes `CommandDef` and means the interface `types.d.ts` exports,
+reached through a specifier naming `./types.js`. Two things had to be true for
+that: an export is looked up across the pair rather than on the code half
+alone, and a file is ordered after the declaration beside each of its
+dependencies, or the declaration holding the type is collected last and every
+name in it reads as unknown. Both are in `deps_of` and `export_of`.
+
 A fourth kind of gap, for completeness: `@types/node`'s `index.d.ts` is 82
 `/// <reference path="..." />` directives and no imports. The loader follows
 none of them, so the package that is 89 files and 50,704 lines loads as two
@@ -534,13 +542,34 @@ pair" reads like 24 packages become usable and that is not what it means.
 So the pair buys **calling into** a JavaScript package, and it does not buy
 **compiling** one, because compiling one means compiling its internals.
 
-The whole-program answer is available and is not attempted here: **infer an
-unannotated parameter from its call sites.** Every call site is in hand by
-construction, `infer_returns` already runs a two-round fixpoint over
-unannotated returns, and this is that idea's dual. A helper called only with a
-`string` takes a `string`. Until that exists, a package whose internals are
-unannotated needs its TypeScript source rather than its `dist`, which many
-publish and `exports`' `types` condition already points at.
+The whole-program answer is the dual of `infer_returns`, and it is now
+attempted: **an unannotated parameter is inferred from its call sites**, in
+`infer_params` beside it in `src/infer/check.rs`. Every call site is in hand by
+construction, which is the assumption an ordinary TypeScript checker cannot
+make.
+
+Types travel forward from the declaration, which pins the exported signatures,
+rather than out of a constraint system. Each round settles the helpers reached
+from whatever settled last, and a call written inside a function whose own
+parameters are still unknown says nothing until the round that settles that
+function. Every call site has to agree, a literal is widened to its base type,
+and anything the walk cannot settle keeps the diagnostic it had, which is what
+makes the whole thing additive: a parameter with no annotation is an error
+before any of it runs.
+
+**Fourteen was the cap, not the count.** `Infer::err` stops at twenty
+diagnostics, so "fourteen and six" above is what fit. Across the four `.js`
+files that load, **196** parameters have nothing to say for them, and **189**
+of those now have a type. Thirteen of the fourteen named above are gone; the
+fourteenth is `constructor(message)`, which is a class member, and `typed_by`
+looks at top-level functions only.
+
+The seven that remain are one shape: a call site whose argument took a fallback
+type after a diagnostic the walk suppressed, so two sites report passing
+different things. An empty array literal is most of them, `[]` with nothing to
+say what it holds being an error here that leaves `number[]` behind. Reading a
+container's element type off what is put into it is a different pass and is not
+attempted.
 
 ### The source a package can ship instead
 
