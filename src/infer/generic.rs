@@ -257,6 +257,10 @@ impl<'a> Infer<'a> {
                 .params
                 .iter()
                 .any(|p| p.is_const && !out.contains_key(&p.name));
+            // Quietly: this pass is working out what `T` is, and `tc_sig_call`
+            // types every argument again against the parameter it settled on.
+            // Reporting from both said the same thing twice.
+            let quiet = std::mem::replace(&mut self.quiet, true);
             let saved = std::mem::replace(&mut self.const_ctx, want_const);
             // What a `const` parameter's constraint says each entry is. The
             // value read for it keeps its literal types and takes that layout,
@@ -285,6 +289,7 @@ impl<'a> Infer<'a> {
                 self.unify_arg(&ann.type_annotation, arg, &names, g.file, &entry, &mut out);
             }
             self.const_ctx = saved;
+            self.quiet = quiet;
         }
         for p in &g.params {
             if out.contains_key(&p.name) {
