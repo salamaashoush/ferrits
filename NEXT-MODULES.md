@@ -566,12 +566,27 @@ class what `typed_by` does for a function. A declared class also carries its
 fields, because a compiled one writes `this.count = start` in its constructor
 and declares nothing.
 
-The six that remain are one shape: a call site whose argument took a fallback
-type after a diagnostic the walk suppressed, so two sites report passing
-different things. An empty array literal is most of them, `[]` with nothing to
-say what it holds being an error here that leaves `number[]` behind. Reading a
-container's element type off what is put into it is a different pass and is not
-attempted.
+**A generic function is declared next door too.** `tsc` erases `<T>` with
+everything else, so `defineCommand<const T extends ArgsDef>` arrives as a plain
+`function defineCommand(def)` and the declaration's `T` resolved against
+nothing. `GenericFn` now carries the body apart from the signature, the
+signature staying the declaration's, and `collect_fns` looks next door for the
+type parameters the `.js` cannot have. That was ten of the sixteen left on
+`clap-ts@0.3.0`, six of them `unknown type T` and four `keyof` on the `number`
+it fell back to.
+
+The six that remain are one shape, and they are not really call sites
+disagreeing. `[]` with nothing to say what it holds is an error here, the type
+it leaves behind is `number[]`, and a caller reports passing that. All four
+spellings already refuse by name, and across the four `.js` files that load
+there are 53 of them: 35 `= []`, 10 `new Map()`, 4 `new Set()` and 4
+`new WeakMap()`. So clearing the six does not save six, it trades them for the
+53 underneath, which is one fix and not two: an unannotated binding initialised
+empty takes its element type from what is first put into it, every such site
+agreeing or the message stands. Most of clap-ts's are inside an object
+literal, `const state = { errors: [], warnings: [] }`, so what is put in has to
+be followed through `state.errors.push(...)` rather than a local, which is what
+makes it a pass rather than a special case. It is not attempted.
 
 ### The source a package can ship instead
 
