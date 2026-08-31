@@ -828,6 +828,55 @@ impl<'a> Infer<'a> {
     /// `void | Promise<void>` is a promise or the absence of one and not a
     /// three-member sum. What remains is a set, so two spellings of the same
     /// union are the same type, and a single member is not a union at all.
+    /// The parameter a conditional distributes over, and the members it takes
+    /// in turn.
+    ///
+    /// `None` where there is nothing to distribute: a checked type that is not
+    /// a bare parameter, a parameter bound to something that is not a union,
+    /// or a union of a shape this cannot take apart. In every one of those the
+    /// conditional is the single test it looks like.
+    fn distributes_over(&mut self, check: &TSType<'a>) -> Option<(String, Vec<Ty>)> {
+        let TSType::TSTypeReference(r) = check else { return None };
+        let TSTypeName::IdentifierReference(id) = &r.type_name else { return None };
+        if r.type_arguments.is_some() {
+            return None;
+        }
+        let name = id.name.as_str().to_string();
+        let bound = self.type_params.iter().rev().find_map(|s| s.get(&name))?.clone();
+        let mut out = Vec::new();
+        // The nullish half is a member like any other here: `T | undefined`
+        // distributes to `undefined` as well, and `typeof undefined` is its
+        // own word rather than one of the others.
+        let inner = match &bound {
+            Ty::Opt(t, n) => {
+                if n.null {
+                    out.push(Ty::Null);
+                }
+                if n.undef {
+                    out.push(Ty::Undef);
+                }
+                (**t).clone()
+            }
+            other => other.clone(),
+        };
+        match &inner {
+            Ty::StrSet(lits) => out.extend(lits.iter().map(|l| Ty::StrLit(l.clone()))),
+            Ty::Sum(i) => out.extend(self.a.sums.get(*i as usize)?.members.clone()),
+            Ty::Union(u) => {
+                let ms = self.a.unions.get(*u as usize)?.members.clone();
+                out.extend(ms.into_iter().map(|(_, sh)| self.a.shape_ty(sh)));
+            }
+            // A parameter bound to one type is one test, and the option above
+            // is the whole of what distributing over it buys.
+            _ if out.is_empty() => return None,
+            other => out.push(other.clone()),
+        }
+        if out.len() < 2 {
+            return None;
+        }
+        Some((name, out))
+    }
+
     fn union_ty(&mut self, span: Span, types: &'a [TSType<'a>]) -> Ty {
         let mut n = Nullish { null: false, undef: false };
         let mut lits: Vec<String> = Vec::new();
@@ -1944,7 +1993,41 @@ impl<'a> Infer<'a> {
             // `A extends B ? X : Y`, decided here rather than deferred: every
             // type this compiler has is known once its arguments are, so there
             // is no case where the answer depends on something later.
+            // `T extends U ? A : B`, which distributes over `T` where `T` is
+            // a naked type parameter: `V<"a" | "b">` is `V<"a"> | V<"b">`
+            // rather than whichever branch the whole union happened to match.
+            //
+            // Not a nicety. A union matches no literal, so without this it
+            // falls to the last `else` and answers one member's type for a
+            // value that can be any of them. That is what
+            // `InferArgValue<ArgDef>` is: `string`, for a value that is a
+            // `string | number | boolean | string[]`.
+            //
+            // Only a naked parameter, which is the rule and also the idiom:
+            // `[T] extends [U]` is how a program asks for the union to be
+            // tested whole, and an indexed access such as `A["type"]` is not
+            // one either.
             TSType::TSConditionalType(c) => {
+                if let Some((name, members)) = self.distributes_over(&c.check_type) {
+                    let mut n = Nullish { null: false, undef: false };
+                    let mut lits: Vec<String> = Vec::new();
+                    let mut out: Vec<Ty> = Vec::new();
+                    for m in members {
+                        let mut scope = HashMap::default();
+                        scope.insert(name.clone(), m);
+                        self.type_params.push(scope);
+                        let check = self.resolve(&c.check_type);
+                        let extends = self.resolve(&c.extends_type);
+                        let r = if self.extends(&check, &extends) {
+                            self.resolve(&c.true_type)
+                        } else {
+                            self.resolve(&c.false_type)
+                        };
+                        self.type_params.pop();
+                        self.collect_member(r, &mut n, &mut lits, &mut out);
+                    }
+                    return self.assemble_union(c.span, n, lits, out);
+                }
                 let check = self.resolve(&c.check_type);
                 let extends = self.resolve(&c.extends_type);
                 if self.extends(&check, &extends) {
