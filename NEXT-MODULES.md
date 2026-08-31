@@ -575,18 +575,41 @@ type parameters the `.js` cannot have. That was ten of the sixteen left on
 `clap-ts@0.3.0`, six of them `unknown type T` and four `keyof` on the `number`
 it fell back to.
 
-The six that remain are one shape, and they are not really call sites
-disagreeing. `[]` with nothing to say what it holds is an error here, the type
-it leaves behind is `number[]`, and a caller reports passing that. All four
-spellings already refuse by name, and across the four `.js` files that load
-there are 53 of them: 35 `= []`, 10 `new Map()`, 4 `new Set()` and 4
-`new WeakMap()`. So clearing the six does not save six, it trades them for the
-53 underneath, which is one fix and not two: an unannotated binding initialised
-empty takes its element type from what is first put into it, every such site
-agreeing or the message stands. Most of clap-ts's are inside an object
-literal, `const state = { errors: [], warnings: [] }`, so what is put in has to
-be followed through `state.errors.push(...)` rather than a local, which is what
-makes it a pass rather than a special case. It is not attempted.
+**An empty container takes its type from what is put into it.** 53 of these
+are in the same `dist`, 35 `= []`, 10 `new Map()`, 4 `new Set()` and 4
+`new WeakMap()`, each of which this compiler refuses by name. `filled_with`
+reads `lines.push(s)` instead, over the file's nodes so a write inside a lambda
+counts and by symbol so a `lines` in one function says nothing about a `lines`
+in another. It settles in the same rounds as a parameter and drives them
+jointly: a write's argument cannot be typed until the names around it have
+types.
+
+**Where that stops, and it is worth writing down.** A container reached only
+through a different binding is out of reach. `clap-ts`'s parser threads one
+`state` object through every helper:
+
+```
+const state = { errors: [], warnings: [], explicitlySet: new Set(), ... };
+...
+function applyFlagOnly(spec, negated, state) { state.warnings.push(msg); }
+```
+
+`state.errors.push` is written in the function that built the literal and
+settles; `state.warnings.push` is written inside `applyFlagOnly`, where `state`
+is a parameter and therefore a different symbol, and nothing attributes it
+back. Following it would mean an alias analysis over every value a field can be
+reached through, which is a different pass from this one and a much larger
+one. `tsc` itself only knows the answer because the source said
+`const state: ParseState = {...}`, and `ParseState` is internal so the `.d.ts`
+does not carry it.
+
+**So `clap-ts@0.3.0` stops at eleven diagnostics over seven helpers**,
+`applyFlagOnly`, `byDisplayOrder`, `fail`, `formatFlagForError`,
+`handleHelpRequest`, `renderAlignedEntries` and `wrapText`, every one of them
+downstream of a field of that `state`. That is the honest end of what a
+published `dist` can be read from, and it is the argument for the section
+below: a package that ships what it was built from has none of this, and
+`clap-ts@0.4.0` compiles and runs.
 
 ### The source a package can ship instead
 
