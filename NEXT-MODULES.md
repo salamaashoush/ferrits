@@ -571,6 +571,23 @@ Concretely:
    a widening, it throws the error node throws, `ERR_MODULE_NOT_FOUND`, which
    is what perry's runtime fallback does.
 
+**`Graph` needs no new variant for any of this**, which is the part worth
+knowing before starting. A folded member is a specifier string like any other,
+so it goes in `Unit::deps` as its own `(String, Dep)` and the topological order
+picks it up unchanged. What is new is a side table from the `import()` site to
+the set of strings it folded to, which is what the lowering switches on. A
+`Dep::Wasm` or a `Dep::Builtin` in a folded set works for free.
+
+One ordering rule has to be decided rather than inherited. A statically
+imported module runs its body before the importer's; a dynamically imported one
+runs its body at the first `import()` that reaches it, and node's order is
+observable through a top-level side effect the way `examples/modules/reexport`
+already tests. Folding every member into the static graph would run all of them
+at startup, which diverges. The answer that keeps node's order is a
+once-flag per module: a folded member that no static import reaches gets its
+body behind a guard, and the switch arm runs it on first arrival. A member that
+some static import already reaches is already ordered and the guard folds away.
+
 **What it gives up.** A specifier genuinely computed at run time, from a file
 read or an environment variable, does not fold and is a compile error. That is
 a real loss against node and it is the same loss the project already takes
