@@ -59,7 +59,24 @@ impl<'a> Builder<'a> {
             Expression::ParenthesizedExpression(p) => self.expr(&p.expression),
             // `as`, `as const` and `satisfies` are all checks: what they lower
             // to is what they were applied to.
-            Expression::TSAsExpression(t) => self.expr(&t.expression),
+            // `x as T` on a tagged value is the programmer naming which
+            // member is in there. The tag is what says whether they were
+            // right, so it is tested and a value that is something else stops
+            // the program by name: an assertion that read the member without
+            // asking would be a wrong load.
+            Expression::TSAsExpression(t) => {
+                let want = self.a.ty.get(&e.node_id()).cloned();
+                let (rv, got, r) = self.expr(&t.expression)?;
+                match want {
+                    Some(w)
+                        if matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)
+                            && !matches!(w.inner(), Ty::Sum(_) | Ty::Unknown) =>
+                    {
+                        self.checked_narrow(rv, got, r, &w)
+                    }
+                    _ => Ok((rv, got, r)),
+                }
+            }
             Expression::TSSatisfiesExpression(t) => self.expr(&t.expression),
             // `x!` strips the nullish part, which for a payload that is not a
             // pointer means reading the value back out of its box. Forwarding
@@ -513,6 +530,49 @@ impl<'a> Builder<'a> {
                     .flatten()
                     .filter(|m| members.contains(m))
             })
+    }
+
+    /// A member read out of a tagged value after checking the tag says so.
+    ///
+    /// The read itself is the one a proved narrowing makes; what is added is
+    /// the test, because nothing proved this one. `ts_unknown_opaque` is the
+    /// refusal, so the program stops naming what happened rather than reading
+    /// a box as whatever the assertion said.
+    fn checked_narrow(
+        &mut self,
+        rv: RValue,
+        got: Ty,
+        r: Repr,
+        want: &Ty,
+    ) -> R<(RValue, Ty, Repr)> {
+        let of = got.inner().clone();
+        let Some(member) = self.tagged_member_for(&of, want.inner()) else {
+            return Ok((rv, got, r));
+        };
+        let Some((_, tag)) = self.a.slot_of(&of, &member) else {
+            return Ok((rv, got, r));
+        };
+        let v = self.materialise(rv, got.clone(), r);
+        let seen = self.into_temp(RValue::SumTag(v.clone()), Ty::Num, Repr::Int);
+        let ok = self.into_temp(
+            RValue::Binary(BinOp::Eq, seen, Operand::Const(Const::Int(i64::from(tag)))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let good = self.fresh();
+        let bad = self.fresh();
+        self.terminate(Term::If { cond: ok, then: good, else_: bad });
+        self.start(bad);
+        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(refuse));
+        self.terminate(Term::Goto(good));
+        self.start(good);
+        // The cell holds all sixty-four bits whatever representation a
+        // `number` has elsewhere in the program.
+        let wr = if want.is_num() { Repr::F64 } else { r };
+        let read = self.tagged_member_read(&of, &member, v, wr);
+        let (rv, ty, rr) = self.convert(RValue::Use(read), member, wr, want, wr);
+        Ok((rv, ty, rr))
     }
 
     /// The object a value crosses into a structural type as.

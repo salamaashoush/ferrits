@@ -384,6 +384,18 @@ _Noreturn void ts_unknown_opaque(void) {
                   "write; narrow it with `instanceof` first");
 }
 
+// An `x as T` whose value turned out not to be a `T`.
+//
+// TypeScript's assertion is unchecked and there is nothing under it at run
+// time, so node reads the property off whatever is really there and answers
+// `undefined`. Reading a string as a record here is a wrong load rather than
+// a wrong answer, so the assertion is checked and a wrong one stops.
+_Noreturn void ts_unknown_cast(void) {
+  tsi_throw_named("TypeError",
+                  "this value is not the type the assertion named, so reading "
+                  "it as one would read memory that is not there");
+}
+
 TsMap *ts_unknown_record(void *u) {
   TsMap *m = (TsMap *)((uintptr_t)u & ~(uintptr_t)7);
   tsi_unknown_record_check(m);

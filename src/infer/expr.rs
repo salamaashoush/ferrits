@@ -163,7 +163,17 @@ impl<'a> Infer<'a> {
                 // Narrowing is not here. `unknown as T` wants a tag test and a
                 // throw, and `Record<string, A> as Record<string, B>` is a
                 // wrong load rather than a missing feature.
-                if got != want
+                // A tagged value narrowed to one of its members is the one
+                // assertion that can be checked rather than reinterpreted: the
+                // tag says which member is in there, so the read is guarded
+                // and a value that is not that member stops the program by
+                // name. That is what `next as Record<string, unknown>` after a
+                // `typeof` test means, and the alternative to it is a wrong
+                // load rather than a missing feature.
+                let narrowing = matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)
+                    && self.tagged_member_of(&got, &want).is_some();
+                if !narrowing
+                    && got != want
                     && !(got.is_num() && want.is_num())
                     && !self.compatible(&got, &want)
                 {
@@ -1873,6 +1883,22 @@ impl<'a> Infer<'a> {
         self.narrowed = saved;
     }
 
+
+    /// Which member of a tagged type this type is, for an assertion that
+    /// narrows one. `unknown`'s array member stands for any array and its
+    /// record member for any record, so a shape lands on the tag it went in
+    /// under.
+    pub(super) fn tagged_member_of(&self, of: &Ty, ty: &Ty) -> Option<Ty> {
+        let members = self.a.tagged_members(of)?;
+        let want = ty.inner();
+        members
+            .iter()
+            .find(|m| *m == want)
+            .cloned()
+            .or_else(|| {
+                crate::ty::unknown_member_for(want).filter(|u| members.contains(u))
+            })
+    }
 
     /// One arm of a ternary rebuilt at the other arm's layout.
     ///
