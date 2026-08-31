@@ -231,7 +231,13 @@ impl<'a> Infer<'a> {
         // the shape that reaches it: the hint says the handler answers with a
         // number, the body answers with nothing, and the reaction reads a
         // double that was never written.
-        if inner_ret != Ty::Void && inner_ret != Ty::Never {
+        // A declared return that admits the absence is one a body may fall
+        // off the end of: `void | Promise<void>` is what a `run(ctx)` handler
+        // answers, and TypeScript reads a `void` in a union the same way.
+        let voidable = inner_ret == Ty::Void
+            || inner_ret == Ty::Never
+            || inner_ret.nullish().is_some_and(|n| n.undef);
+        if !voidable {
             if let LamBody::Block(b) = &body {
                 let answered = {
                     let ex = self.exhaustive_in(self.file);

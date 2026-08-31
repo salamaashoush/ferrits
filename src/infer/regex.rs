@@ -39,7 +39,7 @@ impl<'a> Infer<'a> {
                     Ty::MatchResult.opt_with(Nullish::NULL)
                 }
                 other => {
-                    self.err(span, format!("`RegExp` has no method `{other}` here"));
+                    self.err(span, format!("`RegExp` has no method `{}` here", other));
                     Ty::Num
                 }
             });

@@ -747,11 +747,14 @@ impl<'a> Infer<'a> {
                         Some(a) => self.resolve(&a.type_annotation),
                         None => Ty::Void,
                     };
-                    fields.push(Field {
-                        name,
-                        ty: Ty::Fn(Box::new(crate::ty::FnTy { params, ret })),
-                        repr: Repr::Int,
-                    });
+                    // `setup?(ctx): void` is optional the same way
+                    // `setup?: (ctx) => void` is. Dropping the mark made every
+                    // literal that left one out miss a required property.
+                    let mut ty = Ty::Fn(Box::new(crate::ty::FnTy { params, ret }));
+                    if m2.optional {
+                        ty = ty.opt_with(Nullish::UNDEF);
+                    }
+                    fields.push(Field { name, ty, repr: Repr::Int });
                 }
                 // An index signature is not a field: it says the keys are
                 // not known, which is what makes the type a record rather
@@ -981,14 +984,20 @@ impl<'a> Infer<'a> {
             match obj.inner() {
                 Ty::Shape(i) => match me.a.shapes[*i as usize].field(name) {
                     Some((_, f)) => f.ty.clone(),
+                    // Inside an instantiation the access was licensed by the
+                    // parameter's constraint rather than by this layout:
+                    // `A['action']` on an `A extends ArgDef` is legal because
+                    // `ArgDef` declares `action`, and a value that left the
+                    // optional one out reads `undefined`.
+                    None if !me.type_params.is_empty() => Ty::Undef,
                     None => {
-                        me.err(span, format!("`{obj}` has no property `{name}`"));
+                        me.err(span, format!("`{}` has no property `{name}`", me.a.show(obj)));
                         Ty::Never
                     }
                 },
                 Ty::Dict(v) => (**v).clone().opt(),
                 other => {
-                    me.err(span, format!("`{other}` cannot be indexed by a type"));
+                    me.err(span, format!("`{}` cannot be indexed by a type", me.a.show(other)));
                     Ty::Never
                 }
             }
@@ -1009,12 +1018,12 @@ impl<'a> Infer<'a> {
             Ty::Str => match obj.inner() {
                 Ty::Dict(v) => (**v).clone().opt(),
                 other => {
-                    self.err(span, format!("`{other}` cannot be indexed by `string`"));
+                    self.err(span, format!("`{}` cannot be indexed by `string`", self.a.show(other)));
                     Ty::Never
                 }
             },
             other => {
-                self.err(span, format!("`{other}` is not a set of property names"));
+                self.err(span, format!("`{}` is not a set of property names", self.a.show(other)));
                 Ty::Never
             }
         }
@@ -1054,7 +1063,7 @@ impl<'a> Infer<'a> {
             }
             Ty::Never => Vec::new(),
             other => {
-                self.err(m.span, format!("a mapped type's keys have to be names, got `{other}`"));
+                self.err(m.span, format!("a mapped type's keys have to be names, got `{}`", self.a.show(other)));
                 return Ty::Num;
             }
         };
@@ -1382,7 +1391,7 @@ impl<'a> Infer<'a> {
             Ty::StrLit(v) => vec![v.clone()],
             Ty::StrSet(vs) => vs.clone(),
             other => {
-                self.err(span, format!("`{name}` needs literal keys; `{other}` is not a set of them"));
+                self.err(span, format!("`{name}` needs literal keys; `{}` is not a set of them", self.a.show(other)));
                 return t;
             }
         };
@@ -1845,7 +1854,7 @@ impl<'a> Infer<'a> {
                     "Parameters" | "ReturnType" => {
                         let t = arg(self, 0);
                         let Ty::Fn(f) = t.inner() else {
-                            self.err(r.span, format!("`{n}` needs a function, got `{t}`"));
+                            self.err(r.span, format!("`{n}` needs a function, got `{}`", self.a.show(&t)));
                             return Ty::Num;
                         };
                         return if n == "Parameters" {
@@ -1954,7 +1963,7 @@ impl<'a> Infer<'a> {
                     }
                     Ty::Dict(_) | Ty::Map(..) => Ty::Str,
                     other => {
-                        self.err(o.span, format!("`keyof` needs an object, got `{other}`"));
+                        self.err(o.span, format!("`keyof` needs an object, got `{}`", self.a.show(other)));
                         Ty::Never
                     }
                 }
@@ -2164,7 +2173,7 @@ impl<'a> Infer<'a> {
                 }
             };
             if !matches!(t, Ty::Array(_)) {
-                self.err(rest.span, format!("a rest parameter is an array, not `{t}`"));
+                self.err(rest.span, format!("a rest parameter is an array, not `{}`", self.a.show(&t)));
             }
             out.push(t);
         }
@@ -2785,6 +2794,7 @@ impl<'a> Infer<'a> {
                 continue;
             }
             let name = self.unique(&local);
+            self.plain_fns.insert(name.clone(), (f, self.file));
             self.a.fn_scope[file].insert(local, name.clone());
             let params = self.param_types(&f.params);
             let declared = match &f.return_type {
@@ -3043,6 +3053,7 @@ fn type_params_of<'a>(
             name: p.name.name.as_str().to_string(),
             constraint: p.constraint.as_ref(),
             default: p.default.as_ref(),
+            is_const: p.r#const,
         })
         .collect()
 }

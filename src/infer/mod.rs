@@ -303,7 +303,18 @@ impl Analysis {
                 f.write_str("[]")
             }
             Ty::Opt(e, n) => {
+                // A function type reads to the end of its return type, so
+                // `(c) => void | undefined` says nothing about which of the
+                // two the option is around. The brackets are what tell an
+                // optional method from one that may answer with nothing.
+                let wrap = matches!(e.as_ref(), Ty::Fn(_));
+                if wrap {
+                    f.write_str("(")?;
+                }
                 inner(f, e)?;
+                if wrap {
+                    f.write_str(")")?;
+                }
                 if n.null {
                     f.write_str(" | null")?;
                 }
@@ -583,6 +594,11 @@ pub struct TypeParam<'a> {
     pub name: String,
     pub constraint: Option<&'a TSType<'a>>,
     pub default: Option<&'a TSType<'a>>,
+    /// `<const T>`, which asks that what a call site reads for it keeps the
+    /// literal types the value was written with. Without it
+    /// `{ type: "number" }` is a `{ type: string }` and every conditional over
+    /// it answers for the whole of `ArgType`.
+    pub is_const: bool,
 }
 
 /// A `function f<T>(x: A): B`, kept whole until a call site says what `T` is.
@@ -797,6 +813,23 @@ pub struct Infer<'a> {
     /// string literals needs no `default`, so a function whose every arm
     /// returns has answered on every path.
     exhaustive: HashSet<(u32, u32)>,
+    /// Top-level functions that are not generic, by the name their signature
+    /// is filed under, which is unique across the program, and the file they
+    /// were declared in. A call that hands a structural parameter a layout it
+    /// merely contains compiles the callee again against that layout, and
+    /// this is how that pass finds the syntax to compile.
+    plain_fns: HashMap<String, (&'a Function<'a>, FileId)>,
+    /// The pairs the assignability rule is already deciding.
+    ///
+    /// A layout that holds itself, which `CommandDef.subCommands` is, walks
+    /// back to the pair it started from, and a walk that never ends decides
+    /// nothing. Re-entering a pair answers yes, which is the reading that
+    /// makes a recursive type decidable: the two are compatible unless some
+    /// field reachable from them is not, and that field is still checked.
+    assuming: std::cell::RefCell<HashSet<(Ty, Ty)>>,
+    /// Whether literals are being read for a `const` type parameter, which is
+    /// what keeps `"number"` a `"number"` rather than a `string`.
+    const_ctx: bool,
     /// The types this pass saw cross into an `unknown` as a described box.
     ///
     /// Behind a cell because the assignability rule that decides it answers
@@ -1028,6 +1061,9 @@ fn analyze_once<'a>(
         this_sym: Vec::new(),
         loop_facts: Vec::new(),
         elem_cb: HashSet::default(),
+        plain_fns: HashMap::default(),
+        assuming: std::cell::RefCell::new(HashSet::default()),
+        const_ctx: false,
         exhaustive: HashSet::default(),
         boxed: std::cell::RefCell::new(std::collections::BTreeSet::new()),
     };

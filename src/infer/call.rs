@@ -68,7 +68,7 @@ impl<'a> Infer<'a> {
             if !matches!(t.inner(), Ty::Num | Ty::Str | Ty::StrLit(_)) {
                 self.err(
                     sp.span(),
-                    format!("`JSON.stringify`'s spacing is a number or a string; this is a {t}"),
+                    format!("`JSON.stringify`'s spacing is a number or a string; this is a {}", self.a.show(&t)),
                 );
             }
         }
@@ -166,9 +166,7 @@ impl<'a> Infer<'a> {
                 members.iter().find_map(|m| self.json_unwritable(m, seen))
             }
             Ty::Undef => Some(UNDEFINED_JSON.into()),
-            other => Some(format!(
-                "`JSON.stringify` of a {other} is not written yet; the standard makes it `{{}}` or drops it, which is never what a program meant"
-            )),
+            other => Some(format!("`JSON.stringify` of a {} is not written yet; the standard makes it `{{}}` or drops it, which is never what a program meant", self.a.show(other))),
         }
     }
 
@@ -213,7 +211,7 @@ impl<'a> Infer<'a> {
         if self.compatible(got, &entries) {
             return;
         }
-        self.err(span, format!("a `{want}` is built from a `{entries}`, and this is a `{got}`"));
+        self.err(span, format!("a `{}` is built from a `{entries}`, and this is a `{}`", self.a.show(want), self.a.show(got)));
     }
 
     /// A literal of callbacks at a call site, checked against the names the
@@ -312,7 +310,7 @@ impl<'a> Infer<'a> {
             other => {
                 self.err(
                     n.span,
-                    format!("a `{what}` carries `Uint8Array` or `string` chunks here; this one says {other}"),
+                    format!("a `{what}` carries `Uint8Array` or `string` chunks here; this one says {}", self.a.show(&other)),
                 );
                 Ty::TypedArray(crate::ty::Prim::U8)
             }
@@ -620,7 +618,7 @@ impl<'a> Infer<'a> {
         let Some(ev) = crate::api::event::find(surface, &name) else {
             self.err(
                 name_expr.span(),
-                format!("`{recv}` has no `{name}` event. One of `{known}`"),
+                format!("`{}` has no `{name}` event. One of `{known}`", self.a.show(recv)),
             );
             return recv.clone();
         };
@@ -777,7 +775,7 @@ impl<'a> Infer<'a> {
                 Some(e) => {
                     let got = self.tc_expr(e, Some(&Ty::Num));
                     if got.inner() != &Ty::Num {
-                        self.err(e.span(), format!("`new ArrayBuffer` takes a length; this is a {got}"));
+                        self.err(e.span(), format!("`new ArrayBuffer` takes a length; this is a {}", self.a.show(&got)));
                     }
                 }
                 None => self.err(n.span, "`new ArrayBuffer` needs a length"),
@@ -798,7 +796,7 @@ impl<'a> Infer<'a> {
                 Some(e) => {
                     let got = self.tc_expr(e, None);
                     if got.inner() != &Ty::ArrayBuffer {
-                        self.err(e.span(), format!("`new DataView` takes an `ArrayBuffer`; this is a {got}"));
+                        self.err(e.span(), format!("`new DataView` takes an `ArrayBuffer`; this is a {}", self.a.show(&got)));
                     }
                 }
                 None => self.err(n.span, "`new DataView` needs an `ArrayBuffer`"),
@@ -860,7 +858,7 @@ impl<'a> Infer<'a> {
             if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
                 let got = self.tc_expr(e, Some(&Ty::Str));
                 if got.inner() != &Ty::Str {
-                    self.err(e.span(), format!("a `TextDecoder` label is a string; this is a {got}"));
+                    self.err(e.span(), format!("a `TextDecoder` label is a string; this is a {}", self.a.show(&got)));
                 }
             }
             if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
@@ -886,7 +884,7 @@ impl<'a> Infer<'a> {
                             "`new Date(string)` is not built: parsing a date outside the ISO form is V8's own grammar, and answering NaN where node answers a number would be a divergence",
                         );
                     } else if got.inner() != &Ty::Num {
-                        self.err(e.span(), format!("`new Date` takes a number of milliseconds; this is a {got}"));
+                        self.err(e.span(), format!("`new Date` takes a number of milliseconds; this is a {}", self.a.show(&got)));
                     }
                 }
             } else {
@@ -915,7 +913,7 @@ impl<'a> Infer<'a> {
                     if got.inner() != &Ty::Stdio {
                         self.err(
                             e.span(),
-                            format!("`new Console` takes a writable stream such as `process.stdout`; this is a {got}"),
+                            format!("`new Console` takes a writable stream such as `process.stdout`; this is a {}", self.a.show(&got)),
                         );
                     }
                 }
@@ -1032,7 +1030,7 @@ impl<'a> Infer<'a> {
                         _ => false,
                     };
                     if !ok {
-                        self.err(e.span(), format!("`new {cname}` takes a `{what}`; this is a {got}"));
+                        self.err(e.span(), format!("`new {cname}` takes a `{what}`; this is a {}", self.a.show(&got)));
                     }
                 }
                 None => self.err(n.span, format!("`new {cname}` needs a `{what}` to lock")),
@@ -1080,7 +1078,7 @@ impl<'a> Infer<'a> {
                     if got.inner() != &Ty::Str {
                         self.err(
                             e.span(),
-                            format!("`new RegExp` takes strings here; this is a {got}"),
+                            format!("`new RegExp` takes strings here; this is a {}", self.a.show(&got)),
                         );
                     }
                 }
@@ -1124,7 +1122,7 @@ impl<'a> Infer<'a> {
                     if got.inner() != &Ty::Str {
                         self.err(
                             e.span(),
-                            format!("`new {cname}` takes a string here; this is a {got}"),
+                            format!("`new {cname}` takes a string here; this is a {}", self.a.show(&got)),
                         );
                     }
                 }
@@ -1163,9 +1161,7 @@ impl<'a> Infer<'a> {
                 if !ok {
                     self.err(
                         e.span(),
-                        format!(
-                            "`new Response` takes a string, a `Uint8Array` or a `ReadableStream` body here; this is a {got}"
-                        ),
+                        format!("`new Response` takes a string, a `Uint8Array` or a `ReadableStream` body here; this is a {}", self.a.show(&got)),
                     );
                 }
             }
@@ -1340,9 +1336,7 @@ impl<'a> Infer<'a> {
                     other => {
                         self.err(
                             span,
-                            format!(
-                                "`new Set` reads its entries from an array or another `Set`, not from `{other}`"
-                            ),
+                            format!("`new Set` reads its entries from an array or another `Set`, not from `{}`", self.a.show(other)),
                         );
                         Ty::Set(Box::new(Ty::Num))
                     }
@@ -1356,7 +1350,7 @@ impl<'a> Infer<'a> {
                     other => {
                         self.err(
                             span,
-                            format!("`new Map` reads its entries from an array of `[key, value]` pairs, and this is an array of `{other}`"),
+                            format!("`new Map` reads its entries from an array of `[key, value]` pairs, and this is an array of `{}`", self.a.show(other)),
                         );
                         Ty::Map(Box::new(Ty::Str), Box::new(Ty::Num))
                     }
@@ -1365,7 +1359,7 @@ impl<'a> Infer<'a> {
                 other => {
                     self.err(
                         span,
-                        format!("`new Map` reads its entries from an array of pairs or another `Map`, not from `{other}`"),
+                        format!("`new Map` reads its entries from an array of pairs or another `Map`, not from `{}`", self.a.show(other)),
                     );
                     Ty::Map(Box::new(Ty::Str), Box::new(Ty::Num))
                 }
@@ -1635,7 +1629,7 @@ impl<'a> Infer<'a> {
                                 // has no written form yet, and each says so by
                                 // name.
                                 if matches!(t.inner(), Ty::Class(_) | Ty::Void) {
-                                    self.err(e.span(), format!("console.log cannot print a `{t}`"));
+                                    self.err(e.span(), format!("console.log cannot print a `{}`", self.a.show(&t)));
                                 }
                             }
                         }
@@ -1680,7 +1674,7 @@ impl<'a> Infer<'a> {
                                 Ty::Array(Box::new(elem))
                             }
                             other => {
-                                self.err(e.span(), format!("`Array.from` cannot take a `{other}`"));
+                                self.err(e.span(), format!("`Array.from` cannot take a `{}`", self.a.show(other)));
                                 Ty::Num
                             }
                         };
@@ -1848,7 +1842,7 @@ impl<'a> Infer<'a> {
             let obj = self.tc_expr(&m.object, None);
             let opt_call = m.optional || c.optional;
             if obj.is_opt() && !matches!(obj, Ty::Null | Ty::Undef) && !opt_call {
-                self.err(m.span, format!("`{obj}` may be null; use `?.` or narrow it"));
+                self.err(m.span, format!("`{}` may be null; use `?.` or narrow it", self.a.show(&obj)));
             }
             // `a?.m()` is `undefined` when `a` is nullish.
             let make_opt = opt_call && obj.is_opt();
@@ -1964,7 +1958,7 @@ impl<'a> Infer<'a> {
                     }
                     let got = self.tc_expr(e, Some(&cb));
                     let Ty::Fn(f) = got.inner() else {
-                        self.err(e.span(), format!("`then` takes a function, found `{got}`"));
+                        self.err(e.span(), format!("`then` takes a function, found `{}`", self.a.show(&got)));
                         return Ty::Num;
                     };
                     if f.params.len() > 1 {
@@ -1974,7 +1968,7 @@ impl<'a> Infer<'a> {
                         if !self.compatible(&value, want) {
                             self.err(
                                 e.span(),
-                                format!("`then`'s callback takes `{want}`, but the                                          promise settles with `{value}`"),
+                                format!("`then`'s callback takes `{}`, but the                                          promise settles with `{value}`", self.a.show(want)),
                             );
                         }
                     }
@@ -1991,7 +1985,7 @@ impl<'a> Infer<'a> {
                     };
                     let got = self.tc_expr(e, Some(&cb));
                     let Ty::Fn(f) = got.inner() else {
-                        self.err(e.span(), format!("`catch` takes a function, found `{got}`"));
+                        self.err(e.span(), format!("`catch` takes a function, found `{}`", self.a.show(&got)));
                         return Ty::Num;
                     };
                     if f.params.len() > 1 {
@@ -2027,7 +2021,7 @@ impl<'a> Infer<'a> {
                     };
                     let got = self.tc_expr(e, Some(&cb));
                     let Ty::Fn(f) = got.inner() else {
-                        self.err(e.span(), format!("`finally` takes a function, found `{got}`"));
+                        self.err(e.span(), format!("`finally` takes a function, found `{}`", self.a.show(&got)));
                         return Ty::Num;
                     };
                     if !f.params.is_empty() {
@@ -2070,7 +2064,7 @@ impl<'a> Infer<'a> {
                         return Ty::Promise(Box::new(Ty::Array(Box::new(elem))));
                     }
                     _ => {
-                        self.err(m.span, format!("`{recv}` has no method `{prop}`"));
+                        self.err(m.span, format!("`{}` has no method `{prop}`", self.a.show(&recv)));
                         return Ty::Num;
                     }
                 }
@@ -2125,7 +2119,7 @@ impl<'a> Infer<'a> {
                         other => {
                             self.err(
                                 e.span(),
-                                format!("`pipeThrough` takes a `TransformStream`, a `TextDecoderStream` or a `TextEncoderStream`; this is a {other}"),
+                                format!("`pipeThrough` takes a `TransformStream`, a `TextDecoderStream` or a `TextEncoderStream`; this is a {}", self.a.show(other)),
                             );
                             return Ty::ReadableStream(Box::new(elem));
                         }
@@ -2133,7 +2127,7 @@ impl<'a> Infer<'a> {
                     if takes != elem {
                         self.err(
                             e.span(),
-                            format!("this transform takes a {takes} and the stream carries a {elem}"),
+                            format!("this transform takes a {takes} and the stream carries a {}", self.a.show(&elem)),
                         );
                     }
                     if c.arguments.len() > 1 {
@@ -2174,7 +2168,7 @@ impl<'a> Infer<'a> {
                     let step = Ty::Shape(self.intern_shape(fields));
                     return Ty::Promise(Box::new(step));
                 }
-                self.err(m.span, format!("`{recv}` has no method `{prop}`"));
+                self.err(m.span, format!("`{}` has no method `{prop}`", self.a.show(&recv)));
                 return Ty::Num;
             }
 
@@ -2189,7 +2183,7 @@ impl<'a> Infer<'a> {
                     ];
                     return Ty::Shape(self.intern_shape(fields));
                 }
-                self.err(m.span, format!("`{recv}` has no method `{prop}`"));
+                self.err(m.span, format!("`{}` has no method `{prop}`", self.a.show(&recv)));
                 return Ty::Num;
             }
 
@@ -2202,7 +2196,7 @@ impl<'a> Infer<'a> {
                     ];
                     return Ty::Shape(self.intern_shape(fields));
                 }
-                self.err(m.span, format!("`{recv}` has no method `{prop}`"));
+                self.err(m.span, format!("`{}` has no method `{prop}`", self.a.show(&recv)));
                 return Ty::Num;
             }
             // A pattern's own members, and the string members that take one.
@@ -2357,7 +2351,7 @@ impl<'a> Infer<'a> {
             }
 
             let Ty::Class(cname) = &recv else {
-                self.err(m.span, format!("`{recv}` has no method `{prop}`"));
+                self.err(m.span, format!("`{}` has no method `{prop}`", self.a.show(&recv)));
                 return Ty::Num;
             };
             let Some(sig) = self.a.classes.get(cname).and_then(|ci| ci.methods.get(&prop)).cloned()
@@ -2466,6 +2460,18 @@ impl<'a> Infer<'a> {
                 }
             }
             if let Some(sig) = self.fn_sig(&name).cloned().filter(|_| !shadowed) {
+                // A structural parameter handed a layout that merely contains
+                // it compiles the callee again against that layout, the same
+                // way a type argument picks a body. `runMain` is not generic
+                // and still takes a `CommandDef` whose `args` is whatever the
+                // call declared.
+                if let Some(key) = self.specialise_plain(c, &name, &sig) {
+                    if let Some(sig) = self.a.fns.get(&key).cloned() {
+                        self.a.call_target.insert((self.scope, c.node_id()), key);
+                        let what = format!("`{name}`");
+                        return self.tc_sig_call(c, &sig, &what);
+                    }
+                }
                 let what = format!("`{name}`");
                 return self.tc_sig_call(c, &sig, &what);
             }
@@ -2639,7 +2645,7 @@ impl<'a> Infer<'a> {
                 Ty::Void
             }
             _ => {
-                self.err(span, format!("`{recv}` has no method `{prop}`"));
+                self.err(span, format!("`{}` has no method `{prop}`", self.a.show(recv)));
                 Ty::Num
             }
         }

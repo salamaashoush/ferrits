@@ -114,7 +114,7 @@ impl<'a> Infer<'a> {
                 let ex = self.exhaustive_in(self.file);
                 always_returns(&body.statements, &ex)
             };
-            if sig.ret != Ty::Void && !answered {
+            if !voidable_ret(&sig.ret) && !answered {
                 self.err(f.span, "not all code paths return a value");
             }
         } else {
@@ -170,7 +170,7 @@ impl<'a> Infer<'a> {
                         let ex = self.exhaustive_in(self.file);
                         always_returns(&b.statements, &ex)
                     };
-                    if sig.ret != Ty::Void && !answered {
+                    if !voidable_ret(&sig.ret) && !answered {
                         self.err(m.span, "not all code paths return a value");
                     }
                 }
@@ -200,7 +200,7 @@ impl<'a> Infer<'a> {
                             let ex = self.exhaustive_in(self.file);
                             always_returns(&b.statements, &ex)
                         };
-                        if sig.ret != Ty::Void && !answered {
+                        if !voidable_ret(&sig.ret) && !answered {
                             self.err(m.span, "not all code paths return a value");
                         }
                     }
@@ -264,6 +264,25 @@ impl<'a> Infer<'a> {
         if got.assignable_to(want) {
             return true;
         }
+        // Only a layout can be the one that comes back round, so the rest
+        // pays nothing for this.
+        let cyclic = matches!(
+            (got.inner(), want.inner()),
+            (Ty::Shape(_) | Ty::Iface(_), Ty::Shape(_) | Ty::Iface(_))
+        );
+        if !cyclic {
+            return self.compatible_inner(got, want);
+        }
+        let key = (got.clone(), want.clone());
+        if !self.assuming.borrow_mut().insert(key.clone()) {
+            return true;
+        }
+        let answer = self.compatible_inner(got, want);
+        self.assuming.borrow_mut().remove(&key);
+        answer
+    }
+
+    fn compatible_inner(&self, got: &Ty, want: &Ty) -> bool {
         match (got, want) {
             // A `Buffer` is a `Uint8Array`, which is what node's own
             // declaration says and what makes `writeFile(p, buf)` compile.
@@ -378,7 +397,14 @@ impl<'a> Infer<'a> {
             (Ty::Promise(a), Ty::Promise(b)) => self.compatible(a, b),
             (Ty::Fn(a), Ty::Fn(b)) => {
                 a.params.len() <= b.params.len()
-                    && a.params.iter().zip(&b.params).all(|(x, y)| self.compatible(x, y))
+                    // Either way round, which is what TypeScript does for a
+                    // member declared as a method: `cleanup?(ctx: C<T>)` and
+                    // `cleanup?(ctx: C<U>)` are one type there, and the
+                    // contravariant reading would refuse every generic
+                    // interface passed at another instantiation.
+                    && a.params.iter().zip(&b.params).all(|(x, y)| {
+                        self.compatible(x, y) || self.compatible(y, x)
+                    })
                     // A position asking for a `boolean` is asking whether what
                     // it gets is true, which every value answers.
                     // TypeScript's own `some`, `every`, `filter` and the
@@ -432,8 +458,107 @@ impl<'a> Infer<'a> {
 
     pub(super) fn check_assign(&mut self, span: Span, got: &Ty, want: &Ty) {
         if !self.compatible(got, want) {
-            let (w, g) = (self.a.show(want), self.a.show(got));
+            let (w, g) = (self.a.show(want).to_string(), self.a.show(got).to_string());
+            // Two layouts can render the same and be different: an interface
+            // with a type parameter is a layout per instantiation, and both
+            // carry the name it was declared with. Saying which field
+            // disagrees is the only part of that a reader can act on.
+            if w == g {
+                if let Some(why) = self.first_disagreement(got, want) {
+                    self.err(span, format!("expected `{w}`, found another `{g}`: {why}"));
+                    return;
+                }
+            }
             self.err(span, format!("expected `{w}`, found `{g}`"));
+        }
+    }
+
+    /// The path to the first thing two types disagree about, rendered.
+    ///
+    /// Two layouts can render the same and be different, an interface with a
+    /// type parameter being a layout per instantiation, and the disagreement
+    /// is often several fields down. Naming the path is the only part of that
+    /// a reader can act on.
+    fn first_disagreement(&self, got: &Ty, want: &Ty) -> Option<String> {
+        let mut path = Vec::new();
+        let reason = self.why_not(got, want, &mut path, 0)?;
+        if path.is_empty() {
+            return Some(reason);
+        }
+        Some(format!("{} {reason}", path.join("")))
+    }
+
+    fn why_not(
+        &self,
+        got: &Ty,
+        want: &Ty,
+        path: &mut Vec<String>,
+        d: u32,
+    ) -> Option<String> {
+        if d > 6 {
+            return None;
+        }
+        let plain = |me: &Self| {
+            let (a, b) = (me.a.show(got), me.a.show(want));
+            format!("is a `{a}` where a `{b}` is wanted")
+        };
+        match (got.inner(), want.inner()) {
+            (Ty::Shape(gi), Ty::Shape(wi)) => {
+                let gf = self.a.shapes.get(*gi as usize)?.fields.clone();
+                let wf = self.a.shapes.get(*wi as usize)?.fields.clone();
+                for f in &wf {
+                    match gf.iter().find(|h| h.name == f.name) {
+                        Some(h) if !self.compatible(&h.ty, &f.ty) => {
+                            path.push(format!(".{}", f.name));
+                            return Some(
+                                self.why_not(&h.ty, &f.ty, path, d + 1)
+                                    .unwrap_or_else(|| {
+                                        let (a, b) =
+                                            (self.a.show(&h.ty), self.a.show(&f.ty));
+                                        format!("is a `{a}` where a `{b}` is wanted")
+                                    }),
+                            );
+                        }
+                        None if !f.ty.is_opt() => {
+                            path.push(format!(".{}", f.name));
+                            return Some("is missing".to_string());
+                        }
+                        _ => {}
+                    }
+                }
+                for h in &gf {
+                    if !wf.iter().any(|f| f.name == h.name) {
+                        path.push(format!(".{}", h.name));
+                        return Some("is not a property there".to_string());
+                    }
+                }
+                None
+            }
+            (Ty::Fn(a), Ty::Fn(b)) => {
+                for (i, (x, y)) in a.params.iter().zip(&b.params).enumerate() {
+                    if !self.compatible(x, y) && !self.compatible(y, x) {
+                        path.push(format!("'s argument {}", i + 1));
+                        return Some(
+                            self.why_not(x, y, path, d + 1).unwrap_or_else(|| {
+                                let (p, q) = (self.a.show(x), self.a.show(y));
+                                format!("is a `{p}` where a `{q}` is wanted")
+                            }),
+                        );
+                    }
+                }
+                if !self.compatible(&a.ret, &b.ret) {
+                    path.push("'s result".to_string());
+                    return Some(self.why_not(&a.ret, &b.ret, path, d + 1).unwrap_or_else(
+                        || {
+                            let (p, q) = (self.a.show(&a.ret), self.a.show(&b.ret));
+                            format!("is a `{p}` where a `{q}` is wanted")
+                        },
+                    ));
+                }
+                None
+            }
+            _ if !self.compatible(got, want) => Some(plain(self)),
+            _ => None,
         }
     }
 
@@ -447,7 +572,7 @@ impl<'a> Infer<'a> {
                 let want = self.cur_ret();
                 match (&r.argument, want) {
                     (None, Ty::Void) => {}
-                    (None, t) => self.err(r.span, format!("expected a `{t}` return value")),
+                    (None, t) => self.err(r.span, format!("expected a `{}` return value", self.a.show(&t))),
                     (Some(e), Ty::Void) => {
                         self.tc_expr(e, None);
                         if self.yield_ty.is_some() {
@@ -470,7 +595,7 @@ impl<'a> Infer<'a> {
                         if self.in_async && matches!(got.inner(), Ty::Promise(inner) if **inner == t) {
                             self.err(
                                 r.span,
-                                format!("an `async` function here returns a `{t}` rather than a promise of one; write `return await ...`"),
+                                format!("an `async` function here returns a `{}` rather than a promise of one; write `return await ...`", self.a.show(&t)),
                             );
                         } else if !(self.ret_hinted && t == Ty::Bool) {
                             self.check(e.span(), &got, &t);
@@ -589,7 +714,7 @@ impl<'a> Infer<'a> {
                     other => {
                         self.err(
                             s.right.span(),
-                            format!("`for...of` needs an array, typed array, generator, iterator, set or string, got `{other}`"),
+                            format!("`for...of` needs an array, typed array, generator, iterator, set or string, got `{}`", self.a.show(other)),
                         );
                         Ty::Num
                     }
@@ -635,7 +760,7 @@ impl<'a> Infer<'a> {
                     ),
                     other => self.err(
                         s.right.span(),
-                        format!("`for...in` needs an object or an array, got `{other}`"),
+                        format!("`for...in` needs an object or an array, got `{}`", self.a.show(other)),
                     ),
                 }
                 if let ForStatementLeft::VariableDeclaration(d) = &s.left {
@@ -649,7 +774,7 @@ impl<'a> Infer<'a> {
             Statement::ThrowStatement(t) => {
                 let ty = self.tc_expr(&t.argument, None);
                 if !ty.is_ptr() {
-                    self.err(t.span, format!("cannot throw a `{ty}`; throw an object"));
+                    self.err(t.span, format!("cannot throw a `{}`; throw an object", self.a.show(&ty)));
                 }
             }
             Statement::TryStatement(t) => {
@@ -707,7 +832,7 @@ impl<'a> Infer<'a> {
                         let got = self.tc_expr(t, Some(&d));
                         if !self.compatible(&got, &d) && !self.compatible(&d, &got) {
                             let (g, dd) = (self.a.show(&got), self.a.show(&d));
-                            self.err(t.span(), format!("cannot compare `{g}` with `{dd}`"));
+                            self.err(t.span(), format!("cannot compare `{}` with `{}`", g, dd));
                         }
                     }
                     // One arm of several, so what it assigned is not what
@@ -763,7 +888,7 @@ impl<'a> Infer<'a> {
     pub(super) fn tc_cond(&mut self, e: &'a Expression<'a>) {
         let t = self.tc_expr(e, None);
         if !(matches!(t, Ty::Bool | Ty::Num | Ty::Str) || t.is_opt() || t.is_ptr()) {
-            self.err(e.span(), format!("`{t}` is not usable as a condition"));
+            self.err(e.span(), format!("`{}` is not usable as a condition", self.a.show(&t)));
         }
     }
 
@@ -822,7 +947,7 @@ impl<'a> Infer<'a> {
                         }
                         other => self.err(
                             rest.span,
-                            format!("a rest element of `{other}` is not supported"),
+                            format!("a rest element of `{}` is not supported", self.a.show(other)),
                         ),
                     }
                 }
@@ -838,7 +963,7 @@ impl<'a> Infer<'a> {
                 let elem = match ty.inner() {
                     Ty::Array(e) => (**e).clone().opt(),
                     other => {
-                        self.err(ap.span, format!("cannot destructure a `{other}` as an array"));
+                        self.err(ap.span, format!("cannot destructure a `{}` as an array", self.a.show(other)));
                         Ty::Num
                     }
                 };
@@ -1060,6 +1185,15 @@ impl Infer<'_> {
         let set = &self.exhaustive;
         move |start| set.contains(&(file, start))
     }
+}
+
+/// Whether a body may fall off the end.
+///
+/// `void` and `never` are the obvious ones. A union that admits the absence is
+/// the third: `void | Promise<void>` resolves to `Promise<void> | undefined`
+/// here, and a handler declared that way answers by returning nothing.
+pub(super) fn voidable_ret(ret: &Ty) -> bool {
+    *ret == Ty::Void || *ret == Ty::Never || ret.nullish().is_some_and(|n| n.undef)
 }
 
 /// Whether a switch at this offset was proved to name every value its

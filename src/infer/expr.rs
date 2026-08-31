@@ -82,6 +82,10 @@ impl<'a> Infer<'a> {
                 Some(Ty::StrLit(_) | Ty::StrSet(_)) => {
                     Ty::StrLit(sl.value.as_str().to_string())
                 }
+                // Under a `const` type parameter the narrowest type is what
+                // the call site wants, so the literal is kept where nothing
+                // else asked for one.
+                _ if self.const_ctx => Ty::StrLit(sl.value.as_str().to_string()),
                 _ => Ty::Str,
             },
             // A pattern is parsed where it is written, and refused there
@@ -106,7 +110,7 @@ impl<'a> Infer<'a> {
                 for x in &t.expressions {
                     let ty = self.tc_expr(x, None);
                     if matches!(ty, Ty::Array(_) | Ty::TypedArray(_) | Ty::Class(_) | Ty::Void) {
-                        self.err(x.span(), format!("cannot interpolate a `{ty}`"));
+                        self.err(x.span(), format!("cannot interpolate a `{}`", self.a.show(&ty)));
                     }
                 }
                 Ty::Str
@@ -301,7 +305,7 @@ impl<'a> Infer<'a> {
                             if !self.in_async {
                                 self.err(
                                     e.span(),
-                                    format!("`yield* {got}` suspends, so it needs an `async function*`"),
+                                    format!("`yield* {}` suspends, so it needs an `async function*`", self.a.show(&got)),
                                 );
                             }
                             (**t).clone()
@@ -309,7 +313,7 @@ impl<'a> Infer<'a> {
                         other => {
                             self.err(
                                 e.span(),
-                                format!("`yield*` needs a generator, array, iterator, set or string, got `{other}`"),
+                                format!("`yield*` needs a generator, array, iterator, set or string, got `{}`", self.a.show(other)),
                             );
                             return Ty::Undef;
                         }
@@ -324,7 +328,7 @@ impl<'a> Infer<'a> {
                     }
                     None => {
                         if want != Ty::Undef && want != Ty::Void {
-                            self.err(y.span, format!("`yield` here has to hand over a {want}"));
+                            self.err(y.span, format!("`yield` here has to hand over a {}", self.a.show(&want)));
                         }
                     }
                 }
@@ -395,9 +399,7 @@ impl<'a> Infer<'a> {
                             ),
                             DeleteTarget::Fixed(name, ty) => self.err(
                                 u.span,
-                                format!(
-                                    "`delete` needs `{name}` to admit `undefined`, and it is `{ty}`"
-                                ),
+                                format!("`delete` needs `{name}` to admit `undefined`, and it is `{}`", self.a.show(&ty)),
                             ),
                             DeleteTarget::Other => self.err(
                                 u.span,
@@ -413,7 +415,7 @@ impl<'a> Infer<'a> {
             Expression::LogicalExpression(l) => {
                 let lt = self.tc_expr(&l.left, hint);
                 if !(matches!(lt, Ty::Bool | Ty::Num | Ty::Str) || lt.is_opt() || lt.is_ptr()) {
-                    self.err(l.left.span(), format!("`{lt}` is not usable as a condition"));
+                    self.err(l.left.span(), format!("`{}` is not usable as a condition", self.a.show(&lt)));
                 }
                 // The left operand of `??` and the true branch of `||` have
                 // already been tested, so the result cannot be nullish there.
@@ -627,7 +629,7 @@ impl<'a> Infer<'a> {
             Expression::UpdateExpression(u) => {
                 let t = self.tc_simple_target(&u.argument);
                 if !t.is_num() {
-                    self.err(u.span, format!("`++`/`--` needs a number, found `{t}`"));
+                    self.err(u.span, format!("`++`/`--` needs a number, found `{}`", self.a.show(&t)));
                 }
                 Ty::Num
             }
@@ -672,7 +674,7 @@ impl<'a> Infer<'a> {
                             Ty::Str => Ty::Str,
                             Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
                             other => {
-                                self.err(sp.span, format!("cannot spread a `{other}`"));
+                                self.err(sp.span, format!("cannot spread a `{}`", self.a.show(other)));
                                 Ty::Num
                             }
                         };
@@ -687,6 +689,19 @@ impl<'a> Infer<'a> {
                         continue;
                     };
                     let t = self.tc_expr(x, inferred.as_ref());
+                    // Under a `const` type parameter the elements keep the
+                    // literal types they were written with, so a list of
+                    // different ones is the set of them rather than a
+                    // mismatch against the first: `["hello", "hi"]` is
+                    // `"hello" | "hi"`.
+                    if self.const_ctx {
+                        if let Some(joined) =
+                            inferred.as_ref().and_then(|w| join_str_lits(w, &t))
+                        {
+                            inferred = Some(joined);
+                            continue;
+                        }
+                    }
                     match &inferred {
                         Some(w) => self.check(x.span(), &t, w),
                         None => inferred = Some(t),
@@ -769,7 +784,7 @@ impl<'a> Infer<'a> {
                                 }
                                 other => self.err(
                                     sp.span,
-                                    format!("spreading `{other}` into a record needs a record"),
+                                    format!("spreading `{}` into a record needs a record", self.a.show(other)),
                                 ),
                             }
                             continue;
@@ -830,7 +845,7 @@ impl<'a> Infer<'a> {
                         let Ty::Shape(i) = from.inner() else {
                             self.err(
                                 sp.span,
-                                format!("spreading `{from}` needs an object with a declared layout"),
+                                format!("spreading `{}` needs an object with a declared layout", self.a.show(&from)),
                             );
                             continue;
                         };
@@ -1014,7 +1029,7 @@ impl<'a> Infer<'a> {
             }
             B::LessThan | B::LessEqualThan | B::GreaterThan | B::GreaterEqualThan => {
                 if l != r || !(l.is_num() || l == Ty::Str || l == Ty::BigInt) {
-                    self.err(b.span, format!("cannot compare `{l}` with `{r}`"));
+                    self.err(b.span, format!("cannot compare `{}` with `{}`", self.a.show(&l), self.a.show(&r)));
                 }
                 Ty::Bool
             }
@@ -1030,7 +1045,7 @@ impl<'a> Infer<'a> {
                 let null_cmp = (nullish(&l) && (rd.is_opt() || rd.is_ptr()))
                     || (nullish(&r) && (ld.is_opt() || ld.is_ptr()));
                 if !null_cmp && !self.compatible(&l, &r) && !self.compatible(&r, &l) {
-                    self.err(b.span, format!("cannot compare `{l}` with `{r}`"));
+                    self.err(b.span, format!("cannot compare `{}` with `{}`", self.a.show(&l), self.a.show(&r)));
                 }
                 Ty::Bool
             }
@@ -1074,7 +1089,7 @@ impl<'a> Infer<'a> {
                             );
                         }
                     }
-                    other => self.err(b.span, format!("`in` is not defined for `{other}`")),
+                    other => self.err(b.span, format!("`in` is not defined for `{}`", self.a.show(other))),
                 }
                 Ty::Bool
             }
@@ -1149,7 +1164,7 @@ impl<'a> Infer<'a> {
                     return st.sig(obj.inner()).params.first().cloned().unwrap_or(Ty::Str);
                 }
                 if crate::api::property_on(obj.inner(), prop).is_some() {
-                    self.err(m.span, format!("`{obj}`'s `{prop}` is read-only: it has no setter"));
+                    self.err(m.span, format!("`{}`'s `{prop}` is read-only: it has no setter", self.a.show(&obj)));
                     return Ty::Num;
                 }
                 self.tc_member_of(obj.inner().clone(), prop, m.span)
@@ -1434,7 +1449,7 @@ impl<'a> Infer<'a> {
         if obj.is_opt() && !m.optional {
             self.err(
                 m.span,
-                format!("`{obj}` may be null; use `?.`, `!`, or narrow it"),
+                format!("`{}` may be null; use `?.`, `!`, or narrow it", self.a.show(&obj)),
             );
         }
         let chained = m.optional && obj.is_opt();
@@ -1473,7 +1488,7 @@ impl<'a> Infer<'a> {
         }
         let obj = self.tc_expr(&m.object, None);
         if obj.is_opt() && !m.optional {
-            self.err(m.span, format!("`{obj}` may be null; use `?.`, `!`, or narrow it"));
+            self.err(m.span, format!("`{}` may be null; use `?.`, `!`, or narrow it", self.a.show(&obj)));
         }
         // A record is keyed by strings, so the index is one and the answer may
         // be missing. `noUncheckedIndexedAccess` says so for an array and says
@@ -1547,7 +1562,7 @@ impl<'a> Infer<'a> {
                 }
             }
             other => {
-                self.err(m.span, format!("cannot index into `{other}`"));
+                self.err(m.span, format!("cannot index into `{}`", self.a.show(other)));
                 Ty::Num
             }
         };
@@ -1659,7 +1674,7 @@ impl<'a> Infer<'a> {
                 }
             }
             (t, _) => {
-                self.err(m_span, format!("`{t}` has no property `{prop}`"));
+                self.err(m_span, format!("`{}` has no property `{prop}`", self.a.show(t)));
                 Ty::Num
             }
         }

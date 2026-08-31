@@ -54,7 +54,13 @@ impl<'a> Infer<'a> {
             if !matches!(want.inner(), Ty::Shape(_)) {
                 continue;
             }
+            // Quietly, and at no hint: this is a question about the layout the
+            // argument already has, and `tc_sig_call` is what types it for
+            // real once the body has been picked. Reporting from here would
+            // say what a literal looks like before its hint reached it.
+            let quiet = std::mem::replace(&mut self.quiet, true);
             let got = self.tc_expr(e, None);
+            self.quiet = quiet;
             if self.compatible(&got, want) || !self.contains_layout(&got, want) {
                 continue;
             }
@@ -67,6 +73,120 @@ impl<'a> Infer<'a> {
             out.push((i, with));
         }
         out
+    }
+
+    /// A non-generic callee compiled again against the layouts this call hands
+    /// its structural parameters.
+    ///
+    /// The same answer `tc_generic_call` reaches through a type argument, for
+    /// a function that has none. `None` where every argument already fits, so
+    /// an ordinary call costs nothing.
+    pub(super) fn specialise_plain(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        name: &str,
+        sig: &FnSig,
+    ) -> Option<String> {
+        // The name a call writes is local; the declaration is filed under the
+        // unique one the whole program shares, which is also what an import
+        // resolves to.
+        let key = self.fn_key(name)?.clone();
+        let (decl, decl_file) = *self.plain_fns.get(&key)?;
+        let mut over = Vec::new();
+        for (i, want) in sig.params.iter().enumerate() {
+            // An argument that was left off says nothing about the layout, and
+            // giving up on the whole call for one is what kept `runMain(cmd)`
+            // from specialising at all: its second parameter is optional.
+            let Some(e) = c.arguments.get(i).and_then(|a| a.as_expression()) else {
+                continue;
+            };
+            if !matches!(want.inner(), Ty::Shape(_)) {
+                continue;
+            }
+            let quiet = std::mem::replace(&mut self.quiet, true);
+            let got = self.tc_expr(e, None);
+            self.quiet = quiet;
+            if self.compatible(&got, want) || !self.contains_layout(&got, want) {
+                continue;
+            }
+            let with = match want.nullish() {
+                Some(n) => Ty::Opt(Box::new(got.inner().clone()), n),
+                None => got.inner().clone(),
+            };
+            over.push((i, with));
+        }
+        if over.is_empty() {
+            return None;
+        }
+        let g = GenericFn {
+            file: decl_file,
+            name: key.clone(),
+            params: Vec::new(),
+            decl,
+        };
+        self.instantiate_fn(c.span, &g, HashMap::default(), &over)
+    }
+
+    /// An object literal read as a layout whose every entry is an `X`.
+    ///
+    /// Each value is typed against `X`, so it comes out with that layout and
+    /// with whatever literal types `X`'s own fields asked for. The result is a
+    /// layout rather than a record, which is what a mapped type over it needs.
+    fn entries_at(&mut self, o: &'a ObjectExpression<'a>, x: &Ty) -> Option<Ty> {
+        let Ty::Shape(xi) = x.inner() else { return None };
+        let xf = self.a.shapes.get(*xi as usize)?.fields.clone();
+        let mut fields = Vec::new();
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(pr) = p else { return None };
+            if pr.computed {
+                return None;
+            }
+            let name = prop_name(&pr.key)?;
+            let Expression::ObjectExpression(inner) = &pr.value else { return None };
+            let t = self.narrowed_at(inner, &xf)?;
+            fields.push(crate::infer::Field { name, ty: t, repr: Repr::Int });
+        }
+        Some(Ty::Shape(self.intern_shape(fields)))
+    }
+
+    /// One entry, at `X`'s field list and with the types it actually wrote.
+    ///
+    /// The whole list keeps the layout `X` has, so the code that walks the
+    /// record reads the fields it declares; a field the literal wrote takes
+    /// the narrower type it wrote, which is what a mapped type over the whole
+    /// then reads. Neither alone is enough: `X`'s types lose the literal and
+    /// the literal's fields lose the layout.
+    fn narrowed_at(
+        &mut self,
+        o: &'a ObjectExpression<'a>,
+        xf: &[crate::infer::Field],
+    ) -> Option<Ty> {
+        let mut written: HashMap<String, Ty> = HashMap::default();
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(pr) = p else { return None };
+            if pr.computed {
+                return None;
+            }
+            let name = prop_name(&pr.key)?;
+            let hint = xf.iter().find(|f| f.name == name).map(|f| f.ty.clone());
+            let t = self.tc_expr(&pr.value, hint.as_ref());
+            written.insert(name, t);
+        }
+        let fields = xf
+            .iter()
+            .map(|f| crate::infer::Field {
+                name: f.name.clone(),
+                // A field the literal left out holds nothing, and saying so
+                // is what lets a conditional over it decide: `A['action']`
+                // read as the whole of `ArgAction | undefined` distributes
+                // over every action and answers with all of their values.
+                ty: written.remove(&f.name).unwrap_or_else(|| {
+                    if f.ty.is_opt() { Ty::Undef } else { f.ty.clone() }
+                }),
+                repr: f.repr,
+            })
+            .collect();
+        Some(Ty::Shape(self.intern_shape(fields)))
     }
 
     /// Whether every field the wanted layout names is in this one, at the same
@@ -82,10 +202,13 @@ impl<'a> Infer<'a> {
             Some(s) => s.fields.clone(),
             None => return false,
         };
-        !wf.is_empty()
-            && wf.iter().all(|f| {
-                gf.iter().any(|h| h.name == f.name && self.compatible(&h.ty, &f.ty))
-            })
+        // By name rather than by type: specialising is what happens *because*
+        // the types differ, so requiring them to agree first would refuse
+        // exactly the calls this exists for. `runMain(command)` is the shape,
+        // where the parameter is declared `CommandDef<any>` and the argument
+        // is one instantiation of it. What the body then makes of the layout
+        // is checked when the body is checked, and reported there.
+        !wf.is_empty() && wf.iter().all(|f| gf.iter().any(|h| h.name == f.name))
     }
 
     /// What each type parameter is at this call site.
@@ -111,13 +234,43 @@ impl<'a> Infer<'a> {
         }
         if out.len() < g.params.len() {
             let names: Vec<String> = g.params.iter().map(|p| p.name.clone()).collect();
+            // `<const T>` asks that what is read here keeps the literal types
+            // the value was written with. It is a property of the parameter
+            // rather than of the position, and every parameter of one call is
+            // read in one pass, so the whole pass is under it where any
+            // parameter still to be settled is `const`.
+            let want_const = g
+                .params
+                .iter()
+                .any(|p| p.is_const && !out.contains_key(&p.name));
+            let saved = std::mem::replace(&mut self.const_ctx, want_const);
+            // What a `const` parameter's constraint says each entry is. The
+            // value read for it keeps its literal types and takes that layout,
+            // which is what makes `{ type: "number" }` both a `"number"` for
+            // the mapped type over it and an `ArgDef` for the code that walks
+            // the record.
+            let mut entry: HashMap<String, Ty> = HashMap::default();
+            for p in &g.params {
+                if !p.is_const || out.contains_key(&p.name) {
+                    continue;
+                }
+                let Some(cst) = p.constraint else { continue };
+                let save = self.file;
+                self.file = g.file;
+                let t = self.resolve(cst);
+                self.file = save;
+                if let Ty::Dict(v) = t.inner() {
+                    entry.insert(p.name.clone(), (**v).clone());
+                }
+            }
             for (i, param) in g.decl.params.items.iter().enumerate() {
                 let Some(ann) = param.type_annotation.as_ref() else { continue };
                 let Some(arg) = c.arguments.get(i).and_then(|a| a.as_expression()) else {
                     continue;
                 };
-                self.unify_arg(&ann.type_annotation, arg, &names, &mut out);
+                self.unify_arg(&ann.type_annotation, arg, &names, g.file, &entry, &mut out);
             }
+            self.const_ctx = saved;
         }
         for p in &g.params {
             if out.contains_key(&p.name) {
@@ -156,15 +309,28 @@ impl<'a> Infer<'a> {
         want: &'a TSType<'a>,
         arg: &'a Expression<'a>,
         names: &[String],
+        decl_file: FileId,
+        entry: &HashMap<String, Ty>,
         out: &mut HashMap<String, Ty>,
     ) {
         // `f(x: T)`: `T` is whatever `x` turned out to be. Typing it with no
         // hint is what a value in a position with no expectation gets anyway.
         if let Some(n) = param_named(want, names) {
-            if let std::collections::hash_map::Entry::Vacant(e) = out.entry(n) {
-                let t = self.tc_expr(arg, None);
-                e.insert(t);
+            if out.contains_key(&n) {
+                return;
             }
+            // A `const T extends Record<string, X>` reads its value as a
+            // layout of entries, each built at `X` so the code that walks the
+            // record finds the fields it declares, and each keeping the
+            // literal types the mapped type over `T` is about to read.
+            if let (Some(x), Expression::ObjectExpression(o)) = (entry.get(&n), arg) {
+                if let Some(t) = self.entries_at(o, &x.clone()) {
+                    out.insert(n, t);
+                    return;
+                }
+            }
+            let t = self.tc_expr(arg, None);
+            out.insert(n, t);
             return;
         }
 
@@ -173,7 +339,7 @@ impl<'a> Infer<'a> {
         // it. That is what lets `defineCommand({ args: { ... } })` know its
         // arguments without the literal having a type first.
         if let Expression::ObjectExpression(o) = arg {
-            self.unify_literal(want, o, names, out);
+            self.unify_literal(want, o, names, decl_file, entry, out);
             return;
         }
         // A function has no type until its position gives it one, and the
@@ -196,12 +362,18 @@ impl<'a> Infer<'a> {
         want: &'a TSType<'a>,
         o: &'a ObjectExpression<'a>,
         names: &[String],
+        decl_file: FileId,
+        entry: &HashMap<String, Ty>,
         out: &mut HashMap<String, Ty>,
     ) {
         let TSType::TSTypeReference(r) = want else { return };
         let TSTypeName::IdentifierReference(id) = &r.type_name else { return };
         let n = id.name.as_str();
-        let file = self.file as usize;
+        // The annotation is syntax from the file the generic was declared in,
+        // so the name it uses is resolved there. Looking it up in the caller's
+        // file found nothing for every library whose types live beside it
+        // rather than in the module the function is in.
+        let file = decl_file as usize;
         let Some((_, d)) = self.generic_shapes[file].get(n).copied() else { return };
         let Some(ps) = &d.type_parameters else { return };
         // The name `G` gives its own parameter in the position this call's
@@ -223,7 +395,7 @@ impl<'a> Infer<'a> {
             };
             let Some(outer) = passed.get(at) else { continue };
             let Some(value) = object_property(o, &name) else { continue };
-            self.unify_arg(outer, value, names, out);
+            self.unify_arg(outer, value, names, decl_file, entry, out);
         }
     }
 
@@ -337,7 +509,7 @@ impl<'a> Infer<'a> {
         let mangled = format!(
             "{}${}",
             g.name,
-            key.iter().map(|t| sanitise_name(&format!("{t}"))).collect::<Vec<_>>().join(".")
+            key.iter().map(|t| sanitise_name(&format!("{}", self.a.show(t)))).collect::<Vec<_>>().join(".")
         );
         let name = self.unique(&mangled);
         self.fn_instances.insert(id, name.clone());
