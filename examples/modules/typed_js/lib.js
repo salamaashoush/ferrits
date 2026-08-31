@@ -27,3 +27,16 @@ export class Counter {
     return this.count * 2;
   }
 }
+
+// `tsc` erases `<T>` along with everything else, so this reads as a plain
+// function here and the whole of its generic signature is next door.
+export function pair(a, b) {
+  return [a, b];
+}
+
+// A parameter whose layout the caller's value merely contains: the body is
+// compiled again against the layout it was handed, and the signature it is
+// compiled against still has to come from the declaration.
+export function readA(s) {
+  return s.a;
+}

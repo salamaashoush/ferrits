@@ -611,11 +611,29 @@ pub struct TypeParam<'a> {
 /// A `function f<T>(x: A): B`, kept whole until a call site says what `T` is.
 #[derive(Clone)]
 pub struct GenericFn<'a> {
+    /// The file the signature is read and resolved in.
     pub file: FileId,
     /// The name before mangling, which is what an error message says.
     pub name: String,
     pub params: Vec<TypeParam<'a>>,
+    /// The syntax the signature is read from.
     pub decl: &'a Function<'a>,
+    /// The body, where the signature is not standing over it.
+    ///
+    /// `tsc` erases a type parameter along with everything else, so
+    /// `defineCommand<const T extends ArgsDef>` reaches this compiler as a
+    /// plain `function defineCommand(def)` with the whole of `<T>` next door
+    /// in the `.d.ts`. Signature and body are then two files, exactly as they
+    /// already are for a function that is not generic.
+    pub body: Option<(FileId, &'a Function<'a>)>,
+}
+
+impl<'a> GenericFn<'a> {
+    /// The file and the syntax the body is compiled from, which is the
+    /// declaration's own unless something else is standing in for it.
+    pub fn code(&self) -> (FileId, &'a Function<'a>) {
+        self.body.unwrap_or((self.file, self.decl))
+    }
 }
 
 /// One instantiation of a generic function./// One instantiation of a generic function.

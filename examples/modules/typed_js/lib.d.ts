@@ -7,3 +7,8 @@ export declare class Counter {
   bump(by: number): number;
   get doubled(): number;
 }
+export declare function pair<T>(a: T, b: T): T[];
+export interface Small {
+  a: number;
+}
+export declare function readA(s: Small): number;

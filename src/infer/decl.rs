@@ -2932,7 +2932,17 @@ impl<'a> Infer<'a> {
     /// `Unit::types` is set only for a file that carries no annotations of its
     /// own, so this asks nothing of the `.ts` that nearly every import names.
     fn typed_by(&self, name: &str) -> Option<(FileId, &'a Function<'a>)> {
-        let d = self.graph.unit(self.file).types?;
+        self.typed_by_in(self.file, name)
+    }
+
+    /// The same, for a file that is not the one being walked. `specialise_plain`
+    /// asks about a callee's own file rather than the caller's.
+    pub(super) fn typed_by_in(
+        &self,
+        file: FileId,
+        name: &str,
+    ) -> Option<(FileId, &'a Function<'a>)> {
+        let d = self.graph.unit(file).types?;
         let body = &self.graph.unit(d).program.body;
         crate::loader::top_level(body).iter().find_map(|t| {
             let f = t.as_fn()?;
@@ -3028,14 +3038,38 @@ impl<'a> Infer<'a> {
             // A generic function has no signature until a call site says what
             // its parameters are, so what is kept is the declaration and the
             // signature is built once per set of arguments.
-            if let Some(ps) = &f.type_parameters {
+            //
+            // A `.js` carries no type parameters, `tsc` having erased them
+            // along with the rest, so a generic function in a published
+            // package looks plain here and `<T extends ArgsDef>` is written
+            // down only next door. The declaration is then the signature and
+            // the file is still the body.
+            let generic = match &f.type_parameters {
+                Some(ps) => Some((self.file, f, type_params_of(ps), None)),
+                None => self.typed_by(&local).and_then(|(d, decl)| {
+                    let ps = decl.type_parameters.as_ref()?;
+                    Some((d, decl, type_params_of(ps), Some((self.file, f))))
+                }),
+            };
+            if let Some((sig_file, sig_decl, params, body)) = generic {
+                if sig_decl.params.items.len() != f.params.items.len() {
+                    self.err(
+                        f.span,
+                        format!(
+                            "`{local}` takes {} parameters and its declaration declares {}",
+                            f.params.items.len(),
+                            sig_decl.params.items.len()
+                        ),
+                    );
+                }
                 self.generic_fns[file].insert(
                     local.clone(),
                     crate::infer::GenericFn {
-                        file: self.file,
+                        file: sig_file,
                         name: local,
-                        params: type_params_of(ps),
-                        decl: f,
+                        params,
+                        decl: sig_decl,
+                        body,
                     },
                 );
                 continue;

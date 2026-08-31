@@ -132,11 +132,28 @@ impl<'a> Infer<'a> {
         if over.is_empty() {
             return None;
         }
-        let g = GenericFn {
-            file: decl_file,
-            name: key.clone(),
-            params: Vec::new(),
-            decl,
+        // The signature is the declaration's where there is one. Reading it
+        // off the `.js` instead is reading a function whose annotations were
+        // erased, which answers that every parameter needs one.
+        let typed = decl
+            .id
+            .as_ref()
+            .and_then(|id| self.typed_by_in(decl_file, id.name.as_str()));
+        let g = match typed {
+            Some((d, sig)) => GenericFn {
+                file: d,
+                name: key.clone(),
+                params: Vec::new(),
+                decl: sig,
+                body: Some((decl_file, decl)),
+            },
+            None => GenericFn {
+                file: decl_file,
+                name: key.clone(),
+                params: Vec::new(),
+                decl,
+                body: None,
+            },
         };
         self.instantiate_fn(c.span, &g, HashMap::default(), &over)
     }
@@ -506,9 +523,10 @@ impl<'a> Infer<'a> {
                 ret_repr: Repr::Int,
             },
         );
+        let (body_file, body) = g.code();
         self.a.instances.push(FnInstance {
-            file: g.file,
-            node: g.decl.node_id(),
+            file: body_file,
+            node: body.node_id(),
             scope,
             key: name.clone(),
         });
@@ -526,16 +544,17 @@ impl<'a> Infer<'a> {
                 self.err(g.decl.span, format!("`{}` instantiates itself without end", g.name));
                 return;
             }
-            if g.decl.body.is_none() {
+            let (body_file, body) = g.code();
+            if body.body.is_none() {
                 continue;
             }
             let Some(sig) = self.a.fns.get(&name).cloned() else { continue };
             let save_file = self.file;
             let save_scope = self.scope;
-            self.file = g.file;
+            self.file = body_file;
             self.scope = scope;
             self.type_params.push(args);
-            self.tc_body_of(g.decl, &name, &sig);
+            self.tc_body_of(body, &name, &sig);
             self.type_params.pop();
             self.scope = save_scope;
             self.file = save_file;

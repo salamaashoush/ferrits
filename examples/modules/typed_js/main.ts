@@ -12,7 +12,7 @@
 // A class is the same pair. `lib.js` writes `constructor(start)` and
 // `bump(by)`, which a declaration describes as fully as it describes a
 // function, and reading it is what `class_typed_by` does.
-import { add, greet, VERSION, Counter } from "./lib.js";
+import { add, greet, VERSION, Counter, pair, readA } from "./lib.js";
 
 // A declaration with nothing beside it is types and nothing else, which still
 // resolves and still contributes no code.
@@ -29,3 +29,15 @@ const c = new Counter(40);
 console.log(c.bump(2));
 console.log(c.doubled);
 console.log(c.count);
+
+console.log(pair("a", "b").join("-"));
+
+// `Big` holds everything `Small` names and holds it at a different offset,
+// `Z` sorting before `a`.
+interface Big {
+  Z: string;
+  a: number;
+}
+const big: Big = { Z: "q", a: 7 };
+console.log(readA(big));
+console.log(pair(big, big).length);
