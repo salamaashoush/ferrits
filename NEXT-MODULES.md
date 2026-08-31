@@ -126,7 +126,7 @@ but it is a trade and the table should not be quoted as though it were not.
 ## 2. The nine stats a specifier cost, and why
 
 `as_file` built a candidate list and asked the filesystem about each in turn.
-The list appended each of the eight source extensions *before* it tried the
+That list appended each of the eight source extensions *before* it tried the
 path the specifier actually wrote, so `./m.ts` asked for `./m.ts.ts`,
 `./m.ts.tsx`, `./m.ts.mts` and five more before asking for `./m.ts`.
 
@@ -143,8 +143,8 @@ one style this project's own examples are written in. `./m.js` was already at
 one probe because the `.js` to `.ts` rewrite is tried first, and bare `./m` was
 already at one because `ts` is the first entry in `SOURCE_EXTS`.
 
-The fix is ordering, not caching. The literal path now goes after the `.js` to
-`.ts` rewrites and before the extensions are appended. The rewrites have to
+Ordering is the fix, not caching. The literal path now goes after the `.js` to
+`.ts` rewrites and before the extensions are appended. Those rewrites have to
 stay in front, because `./m.js` meaning the `./m.ts` it was compiled from is
 what `moduleResolution: nodenext` does and what every published package is
 written against. After the change all three styles cost one probe,
@@ -208,7 +208,8 @@ and better than node's: with every binding and every call site in hand, the
 compiler can tell a cycle whose cross-edges are all inside function bodies
 (safe, order does not matter, break the cycle anywhere) from one with a
 top-level read across the cycle (genuinely ordered, and node would throw).
-The first should compile; the second should be a compile error saying which
+A cycle of the first kind should compile; one of the second should be a
+compile error saying which
 read at which line, which is strictly better than node's run-time
 `ReferenceError`. **This is the highest-value correctness item in this
 document and it is not in the recommended order below only because dynamic
@@ -365,7 +366,7 @@ pub struct Module {
   what `Unit::declaration` means today and where the existing refusal belongs.
 
 `infer` reads the declaration for signatures and `build` compiles the
-implementation. The refusal that exists now stays, narrowed to the case it was
+implementation. What is refused now stays refused, narrowed to the case the message was
 written for: a declaration with no implementation anywhere. The rule from
 `NEXT-ES2026.md` stage 2 stands and gets sharper, because now there is
 something to hold the assertion against: **a `.d.ts` beside a `.js` is an
@@ -432,7 +433,7 @@ version 11.24.3.
 ### It does not conflict with the oxc pin
 
 **`oxc_resolver` depends on no `oxc_*` crate at all.** It is a standalone crate
-that happens to share the organisation's name. The `=0.147.0` pin across
+that happens to share the organisation's name. That `=0.147.0` pin across
 allocator, ast, parser, semantic, span and syntax has nothing to agree or
 disagree with. The brief's concern here does not apply, and that is worth
 writing down because the name invites the assumption.
@@ -829,17 +830,23 @@ accident through the resolver.
 - `TSLLVM_PHASES=1 tsllvm check <entry>` for the split and the candidate-path
   count. The probe count is the one that catches a resolution regression,
   because it is exact and does not need a quiet machine.
-- The three programs in section 4 belong in `examples/modules/` as fixtures the
-  moment step 1 lands. They are the reason the work is happening and there is
-  currently no gate that would notice them breaking again.
-- `just ready`. Be aware that `just clippy` is currently red on `node-surface`
-  for two lints that predate this work, `redundant clone` at
-  `src/build/expr.rs:555` from `ec35c9b` and `unneeded return` at
-  `src/build/lower/array.rs:260` from `d28d45e`. Neither is touched here.
+- The five programs in sections 4 and 7 belong in `examples/modules/` as
+  fixtures the moment step 1 lands: the `.js` with a `.d.ts`, the package with
+  `main` and `types`, the `exports` subpath pattern, the ordered `exports`
+  conditions and the `.json` import. They are the reason the work is happening
+  and no gate would notice any of them breaking again. The conditions one
+  belongs in `conformance.sh` rather than `test.sh`, because what is wrong with
+  it is that it answers, and only a comparison against node catches that.
+- `just ready`, which is green here except for `just linux`. That one has been
+  red since `aa7f983`: `runtime/tests/linux/run.sh` compiles the runtime with
+  its own copy of the flag list and never had the `-DTSLLVM_VERSION` that
+  `main.rs::version_define` supplies, so `runtime/sys.c` fails on an undeclared
+  identifier. Nothing in this work touches it. It is the fourth copy of a list
+  whose own comment in `main.rs` says one list rather than three.
 
 ## 12. What this branch changed
 
-Three commits, all measured above.
+Three commits of code, all measured above, and the rest documentation.
 
 - `5ff746b` the load split under `TSLLVM_PHASES`, the candidate-path counter,
   and `benchmarks/modules/`, because there was no multi-file sample to measure.
