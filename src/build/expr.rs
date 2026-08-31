@@ -341,15 +341,36 @@ impl<'a> Builder<'a> {
                     let Some((slot, tag)) = self.a.slot_of(&w, &m) else {
                         return (rv, ty, repr);
                     };
+                    // The described member is not a type of its own, so there
+                    // is nothing to convert to: the value goes into the box as
+                    // what it is and the box records that.
+                    if m == Ty::Described {
+                        let o = self.materialise(rv, ty.clone(), repr);
+                        let desc = Some(ty.inner().clone());
+                        return (RValue::SumNew { tag, slot, value: o, desc }, want.clone(), wr);
+                    }
                     let mr = if m.is_num() { Repr::F64 } else { repr };
                     let (rv, ty, repr) = self.convert(rv, ty, repr, &m, mr);
                     let o = self.materialise(rv, ty, repr);
-                    return (RValue::SumNew { tag, slot, value: o }, want.clone(), wr);
+                    return (
+                        RValue::SumNew { tag, slot, value: o, desc: None },
+                        want.clone(),
+                        wr,
+                    );
                 }
                 return (rv, ty, repr);
             }
             // Narrowing out of one. A tag test has already decided which member
             // is in the cell, so this is the load that reads it.
+            //
+            // A described box is read at the type the test named rather than
+            // at a member's: `instanceof Error` proved the class, and the
+            // seventh member stands for every type rather than for one.
+            if g == Ty::Unknown && crate::ty::boxable(want.inner()) {
+                let o = self.materialise(rv, ty, repr);
+                let got = self.tagged_member_read(&g, want.inner(), o, wr);
+                return (RValue::Use(got), want.clone(), wr);
+            }
             if let Some(m) = self.tagged_member_for(&g, want.inner()) {
                 let mr = if m.is_num() { Repr::F64 } else { wr };
                 let o = self.materialise(rv, ty, repr);
@@ -575,8 +596,11 @@ impl<'a> Builder<'a> {
                 let Some((_, tagn)) = self.a.slot_of(&of, &m) else {
                     return (RValue::Use(Operand::Const(Const::Bool(!eq))), Ty::Bool, Repr::Int);
                 };
-                let w =
-                    self.into_temp(RValue::SumNew { tag: tagn, slot, value: o }, of, Repr::F64);
+                let w = self.into_temp(
+                    RValue::SumNew { tag: tagn, slot, value: o, desc: None },
+                    of,
+                    Repr::F64,
+                );
                 let op = if eq { BinOp::Eq } else { BinOp::Ne };
                 (RValue::Binary(op, tv, w), ty, repr)
             }
@@ -973,8 +997,30 @@ impl<'a> Builder<'a> {
             let Some(target) = self.class_value(&b.right) else {
                 return err(self.file, b.span, "`instanceof` needs a class name on the right");
             };
-            let (lrv, lt, lr) = self.expr(&b.left)?;
+            // Read at the declared type: the branch this test decides is
+            // where the narrowing applies, and reading the narrowed name here
+            // would have already re-tagged the value into the class it is
+            // about to prove.
+            let raw = matches!(&b.left, Expression::Identifier(_));
+            let (lrv, lt, lr) = if raw {
+                let prev = std::mem::replace(&mut self.no_narrow, true);
+                let read = self.expr(&b.left);
+                self.no_narrow = prev;
+                read?
+            } else {
+                self.expr(&b.left)?
+            };
             let v = self.materialise(lrv, lt.clone(), lr);
+            // An `unknown` answers from the id its described box carries.
+            // Every other member answers false, which the emitted test says by
+            // checking the tag before it reads anything.
+            if lt.inner() == &Ty::Unknown {
+                return Ok((
+                    RValue::DescIs { value: v, ask: crate::mir::DescAsk::Class(target) },
+                    Ty::Bool,
+                    Repr::Int,
+                ));
+            }
             let Ty::Class(base) = lt.inner().clone() else {
                 return Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int));
             };
@@ -1612,9 +1658,14 @@ impl<'a> Builder<'a> {
         let members = self.a.tagged_members(&of).unwrap_or_default();
         let tags: Vec<i64> = members
             .iter()
-            .filter(|m| crate::ty::type_of_name(m) == word)
+            .filter(|m| **m != Ty::Described && crate::ty::type_of_name(m) == word)
             .filter_map(|m| self.a.slot_of(&of, m).map(|(_, t)| i64::from(t)))
             .collect();
+        // One tag stands for every type outside the other six, so the word it
+        // answers is the box's own question rather than the tag's. `describes`
+        // checks the tag before it reads the id, so it is safe to ask of a
+        // value that turns out to be a string.
+        let described = members.contains(&Ty::Described).then(|| interned_word(word)).flatten();
 
         let (rv, t, r) = self.convert(rv, t, r, &at, r);
         let v = self.materialise(rv, t, r);
@@ -1641,6 +1692,13 @@ impl<'a> Builder<'a> {
         }
 
         let mut acc: Option<Operand> = None;
+        if let Some(w) = described {
+            acc = Some(self.into_temp(
+                RValue::DescIs { value: v.clone(), ask: crate::mir::DescAsk::Word(w) },
+                Ty::Bool,
+                Repr::Int,
+            ));
+        }
         if !tags.is_empty() {
             let tag = self.into_temp(RValue::SumTag(v), Ty::Num, Repr::Int);
             for t in tags {
@@ -1711,14 +1769,21 @@ impl<'a> Builder<'a> {
             self.start(no);
         }
 
-        let tag = self.into_temp(RValue::SumTag(v), Ty::Num, Repr::Int);
+        let tag = self.into_temp(RValue::SumTag(v.clone()), Ty::Num, Repr::Int);
         let mut arms: Vec<(Const, BlockId)> = Vec::new();
         let mut blocks: Vec<(BlockId, &'static str)> = Vec::new();
+        // One tag stands for every type outside the other six, so its word is
+        // read out of the box rather than written here.
+        let mut described: Option<BlockId> = None;
         for m in &members {
             let Some((_, t)) = self.a.slot_of(of, m) else { continue };
             let b = self.fresh();
             arms.push((Const::Int(i64::from(t)), b));
-            blocks.push((b, type_of_name(m)));
+            if *m == Ty::Described {
+                described = Some(b);
+            } else {
+                blocks.push((b, type_of_name(m)));
+            }
         }
         // Every tag in the cell was written by a widening into this sum, so
         // the default is unreachable; it answers `"object"` rather than
@@ -1733,6 +1798,11 @@ impl<'a> Builder<'a> {
                 Place::Local(out),
                 RValue::Use(Operand::Const(Const::Str(i))),
             ));
+            self.terminate(Term::Goto(join));
+        }
+        if let Some(b) = described {
+            self.start(b);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::DescWord(v)));
             self.terminate(Term::Goto(join));
         }
         self.start(default);
@@ -2051,6 +2121,19 @@ impl<'a> Builder<'a> {
 }
 
 /// `typeof e` compared against a string literal, as the pair a tag test needs.
+/// The word a `typeof` comparison names, as one of the seven JavaScript has.
+///
+/// `DescAsk::Word` holds a `&'static str` because the answer is a compile-time
+/// fact and the emitted test switches on it; a word that is none of the seven
+/// can never match, so the comparison is settled without one.
+fn interned_word(word: &str) -> Option<&'static str> {
+    [
+        "string", "number", "boolean", "undefined", "object", "function", "bigint",
+    ]
+    .into_iter()
+    .find(|w| *w == word)
+}
+
 fn typeof_literal<'x>(
     a: &'x Expression<'x>,
     b: &'x Expression<'x>,

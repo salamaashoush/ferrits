@@ -219,6 +219,9 @@ fn produces_owned(rv: &RValue) -> bool {
         // reading a field does, and a re-tag hands back the same object under
         // another number.
         | RValue::SumTag(_) | RValue::SumGet { .. } | RValue::SumRetag { .. }
+        // The box still owns what it describes, so asking which type that is
+        // or what `typeof` calls it takes nothing.
+        | RValue::DescIs { .. } | RValue::DescWord(_)
         // The value is still the witness's; reading it back takes nothing.
         | RValue::IfaceData(_)
         | RValue::Unbox(..) | RValue::ToBits(_) => false,
@@ -351,6 +354,8 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::IsInstance { value: o, .. }
         | RValue::UnionTag { value: o, .. }
         | RValue::SumTag(o)
+        | RValue::DescIs { value: o, .. }
+        | RValue::DescWord(o)
         | RValue::SumRetag { value: o, .. }
         | RValue::SumGet { value: o, .. }
         | RValue::SumNew { value: o, .. }

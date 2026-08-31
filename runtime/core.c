@@ -372,6 +372,18 @@ TsArray *ts_unknown_array(void *u) {
   return a;
 }
 
+// A described box reaching a walk that has no arm for what is inside it.
+//
+// The printer and the JSON writer are emitted over the shapes an `unknown`
+// names, and the seventh stands for every type outside those. Until each walk
+// carries the switch over the box's id, a value that reaches one stops the
+// program by name rather than being read as a shape it is not.
+_Noreturn void ts_unknown_opaque(void) {
+  tsi_throw_named("TypeError",
+                  "this `unknown` holds a value of a type this walk cannot "
+                  "write; narrow it with `instanceof` first");
+}
+
 TsMap *ts_unknown_record(void *u) {
   TsMap *m = (TsMap *)((uintptr_t)u & ~(uintptr_t)7);
   tsi_unknown_record_check(m);

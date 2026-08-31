@@ -140,6 +140,16 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Switch { scrutinee: tag, arms, default });
             for (b, m) in plan {
                 self.start(b);
+                // The seventh member stands for every type outside the other
+                // six, so there is no one shape to print it as. See the walk
+                // inside a container, which refuses the same way.
+                if m == Ty::Described {
+                    let refuse =
+                        self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(refuse));
+                    self.terminate(Term::Goto(join));
+                    continue;
+                }
                 // The same as the one inside a container: the cell holds all
                 // sixty-four bits whatever representation a `number` has
                 // elsewhere in the program.
@@ -600,6 +610,17 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Switch { scrutinee: tag, arms, default });
                 for (b, m) in plan {
                     self.start(b);
+                    // The seventh member stands for every type outside the
+                    // other six, so there is no one shape to print it as. The
+                    // switch over the box's id is what this wants and is not
+                    // built, so it stops by name here.
+                    if m == Ty::Described {
+                        let refuse =
+                            self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(refuse));
+                        self.terminate(Term::Goto(join));
+                        continue;
+                    }
                     // A member comes out of the cell in the form it went in,
                     // and a `number` goes in as a double. Asking the element
                     // representation instead read a cell of sixty-four bits as

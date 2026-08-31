@@ -78,6 +78,18 @@ pub struct Emitter<'a> {
     pub fn_thunks: BTreeSet<String>,
     /// The witness tables the program needs. See `Builder::witness`.
     pub witnesses: std::collections::BTreeMap<String, (Ty, u32)>,
+    /// The types a described `unknown` box holds anywhere in this program, in
+    /// the order their ids are handed out.
+    ///
+    /// Sorted, so the number a type carries depends on the set and not on the
+    /// order the bodies happened to be walked in. `reproducible.sh` is what
+    /// that is for.
+    desc_types: Vec<Ty>,
+    /// What the program asks a described box about.
+    desc_tests: BTreeSet<crate::mir::DescAsk>,
+    /// String constants this file wrote for itself, by content. The intern
+    /// table is the builder's and closed by the time these are wanted.
+    static_strings: std::collections::BTreeMap<String, String>,
     /// Whether floating point arithmetic may be reassociated. Off by default,
     /// because `(a + b) + c` and `a + (b + c)` are different doubles.
     pub fast_math: bool,
@@ -179,6 +191,9 @@ impl<'a> Emitter<'a> {
             frames: Vec::new(),
             fn_thunks: BTreeSet::new(),
             witnesses: std::collections::BTreeMap::new(),
+            desc_types: Vec::new(),
+            desc_tests: BTreeSet::new(),
+            static_strings: std::collections::BTreeMap::new(),
             used_str_index: false,
             rc_check: false,
             retains: std::collections::BTreeMap::new(),
@@ -279,6 +294,7 @@ impl<'a> Emitter<'a> {
         self.drains_loop = drains_loop(bodies);
         self.sets_exit_code = reaches_helper(bodies, |n| n == "ts_set_exit_code");
         self.builds_unknown = builds_unknown(bodies);
+        self.desc_types = described_types(bodies);
         let mut m = String::new();
         let _ = writeln!(m, "; ModuleID = '{module_name}'");
         m.push_str(PRELUDE);
@@ -501,6 +517,28 @@ impl<'a> Emitter<'a> {
                 m,
                 "@{sym} = internal unnamed_addr constant %TsElemOps {{ ptr @{dup}, ptr @{drop}, i32 {any} }}"
             );
+        }
+
+        // The described box's three helpers. They go ahead of the releases
+        // below because writing the box's own asks for the release of every
+        // type it can hold, and that loop is what writes those.
+        //
+        // Written unconditionally: the release is named by the `unknown`'s
+        // own, which the loop below is what writes, so whether one is reached
+        // is not known until after this point. They are internal, so the
+        // backend deletes the ones a program does not call.
+        {
+            let text = self.desc_word_body();
+            for g in std::mem::take(&mut self.pending_globals) {
+                m.push_str(&g);
+            }
+            m.push_str(&text);
+            for ask in self.desc_tests.clone() {
+                let text = self.desc_is_body(&ask);
+                m.push_str(&text);
+            }
+            let text = self.desc_drop_body();
+            m.push_str(&text);
         }
 
         // The retains a tagged type needs, which is a switch on the tag: a
@@ -1352,6 +1390,158 @@ impl<'a> Emitter<'a> {
         sym.to_string()
     }
 
+    /// The id a described box carries for this type, which is its index in
+    /// the program's sorted set of them.
+    fn desc_id(&self, ty: &Ty) -> i64 {
+        self.desc_types.iter().position(|t| t == ty).map_or(-1, |i| i as i64)
+    }
+
+    /// A `TsString` this file wrote for itself, persistent the way an interned
+    /// literal is.
+    ///
+    /// The intern table belongs to the builder and is closed by the time the
+    /// described-box helpers are written, and the words `typeof` answers are
+    /// decided here rather than there.
+    fn static_string(&mut self, text: &str) -> String {
+        if let Some(sym) = self.static_strings.get(text) {
+            return sym.clone();
+        }
+        let n = self.static_strings.len();
+        let sym = format!("@ts.desc.word.{n}");
+        let bytes = text.as_bytes();
+        self.pending_globals.push(format!(
+            "@ts.desc.wdata.{n} = private unnamed_addr constant [{} x i8] c\"{}\\00\"\n             {sym} = private unnamed_addr constant %TsString {{ i32 0, i32 0, i64 {}, ptr @ts.desc.wdata.{n}, ptr null, ptr null, i64 {}, i32 {}, i32 0 }}, align 16\n",
+            bytes.len() + 1,
+            escape(bytes),
+            bytes.len(),
+            text.encode_utf16().count(),
+            str_hash(bytes) as i32
+        ));
+        self.static_strings.insert(text.to_string(), sym.clone());
+        sym
+    }
+
+    /// The word `typeof` answers for whatever a described box holds.
+    ///
+    /// A switch rather than a word stored beside the value: which types the
+    /// program can box is known here, so the arms are constants and a program
+    /// that boxes one type folds to that one.
+    fn desc_word_body(&mut self) -> String {
+        let words: Vec<String> = self
+            .desc_types
+            .clone()
+            .iter()
+            .map(|t| self.static_string(crate::ty::type_of_name(t)))
+            .collect();
+        let mut arms = String::new();
+        let mut labels = Vec::new();
+        for (i, w) in words.iter().enumerate() {
+            labels.push(format!("i64 {i}, label %w{i}"));
+            let _ = write!(arms, "w{i}:\n  ret ptr {w}\n");
+        }
+        // Nothing reaches the default: every box was written by a widening
+        // that named one of these types. It answers what JavaScript answers
+        // for an object rather than trapping, an unreachable arm still having
+        // to be well formed.
+        let fallback = self.static_string("object");
+        format!(
+            "\ndefine internal ptr @ts.desc.word(ptr %p) #0 {{\nentry:\n               %z = ptrtoint ptr %p to i64\n               %bare = and i64 %z, -8\n               %at = inttoptr i64 %bare to ptr\n               %id = load i64, ptr %at\n               switch i64 %id, label %other [ {} ]\n{arms}other:\n  ret ptr {fallback}\n}}\n",
+            labels.join(" ")
+        )
+    }
+
+    /// Whether a tagged value is a described box whose type answers the
+    /// question: an instance of a class, or a value `typeof` gives a word to.
+    ///
+    /// A subclass is one of its base, so the class arms are every boxed type
+    /// that derives from the one asked about. That is the same hierarchy an
+    /// ordinary `instanceof` reads and it is settled here rather than at run
+    /// time. The tag test is inside rather than at the call, because reading
+    /// the id word out of a value under another tag would read a string's
+    /// length.
+    fn desc_is_body(&mut self, ask: &crate::mir::DescAsk) -> String {
+        let tag = self
+            .a
+            .slot_of(&Ty::Unknown, &Ty::Described)
+            .map_or(0, |(_, t)| i64::from(t));
+        let hits: Vec<String> = self
+            .desc_types
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| match ask {
+                crate::mir::DescAsk::Class(class) => match t {
+                    Ty::Class(c) => crate::infer::Infer::derives_from(self.a, c, class),
+                    _ => false,
+                },
+                crate::mir::DescAsk::Word(w) => crate::ty::type_of_name(t) == *w,
+            })
+            .map(|(i, _)| format!("i64 {i}, label %yes"))
+            .collect();
+        let sym = desc_is_symbol(ask);
+        if hits.is_empty() {
+            return format!(
+                "\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n  ret i1 false\n}}\n"
+            );
+        }
+        format!(
+            "\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n               %z = ptrtoint ptr %p to i64\n               %tag = and i64 %z, 7\n               %is = icmp eq i64 %tag, {tag}\n               br i1 %is, label %read, label %no\n             read:\n               %bare = and i64 %z, -8\n               %at = inttoptr i64 %bare to ptr\n               %id = load i64, ptr %at\n               switch i64 %id, label %no [ {} ]\n             yes:\n  ret i1 true\n             no:\n  ret i1 false\n}}\n",
+            hits.join(" ")
+        )
+    }
+
+    /// Releasing a described box: the value it holds goes first, through that
+    /// type's own release, and then the sixteen bytes.
+    ///
+    /// The switch is over the same ids `typeof` reads. A boxed type that is
+    /// not counted has no arm, so a program boxing only those is a decrement
+    /// and a free.
+    fn desc_drop_body(&mut self) -> String {
+        let saved = std::mem::take(&mut self.body);
+        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+        let live: Vec<(usize, Ty)> = self
+            .desc_types
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter(|(_, t)| crate::mir::rc_managed(t))
+            .collect();
+        self.rt_used("ts_obj_release");
+        let dead = self.t();
+        self.line(format!("{dead} = call i32 @ts_obj_release(ptr %p)"));
+        let last = self.t();
+        self.line(format!("{last} = icmp ne i32 {dead}, 0"));
+        self.line(format!("br i1 {last}, label %free, label %done"));
+        self.body.push_str("free:\n");
+        if live.is_empty() {
+            self.line("br label %gone");
+        } else {
+            let id = self.t();
+            self.line(format!("{id} = load i64, ptr %p"));
+            let _ = &id;
+            let arms: Vec<String> =
+                live.iter().map(|(i, _)| format!("i64 {i}, label %held{i}")).collect();
+            self.line(format!("switch i64 {id}, label %gone [ {} ]", arms.join(" ")));
+            for (i, t) in &live {
+                let _ = writeln!(self.body, "held{i}:");
+                let slot = self.t();
+                self.line(format!("{slot} = getelementptr inbounds i8, ptr %p, i64 8"));
+                let v = self.t();
+                self.line(format!("{v} = load ptr, ptr {slot}"));
+                self.emit_release(&v, t);
+                self.line("br label %gone");
+            }
+        }
+        self.body.push_str("gone:\n");
+        self.rt_used("ts_free");
+        self.line("call void @ts_free(ptr %p, i64 16)");
+        self.line("br label %done");
+        self.body.push_str("done:\n");
+        self.line("ret void");
+        let body = std::mem::replace(&mut self.body, saved);
+        self.tmp = saved_tmp;
+        format!("\ndefine internal void @ts.desc.drop(ptr %p) #0 {{\nentry:\n{body}}}\n")
+    }
+
     /// `CancellationError`'s layout, when the program can reach one.
     fn cancel_layout(&mut self) -> Option<(u64, u64, String, String)> {
         let info = self.a.classes.get("CancellationError").cloned()?;
@@ -1671,6 +1861,17 @@ impl<'a> Emitter<'a> {
                         self.line(format!("call void @ts_free(ptr {bare}, i64 8)"));
                         self.line("br label %done");
                         let _ = writeln!(self.body, "{keep}:");
+                    }
+                } else if *slot == crate::ty::SumSlot::Desc {
+                    // The box owns what it describes, so its release is one
+                    // function for the whole program rather than an arm per
+                    // type here: which type is in there is the box's own
+                    // question and is answered by the id it carries.
+                    if retain {
+                        self.rt_used("ts_obj_dup");
+                        self.line(format!("call void @ts_obj_dup(ptr {bare})"));
+                    } else {
+                        self.line(format!("call void @ts.desc.drop(ptr {bare})"));
                     }
                 } else if retain {
                     self.emit_retain(&bare, m);
@@ -2389,7 +2590,7 @@ impl<'a> Emitter<'a> {
             // every block the allocator hands out is sixteen-byte aligned and
             // every payload eight past one. Only a `number` keeps a cell,
             // needing all sixty-four bits.
-            RValue::SumNew { tag, slot, value } => {
+            RValue::SumNew { tag, slot, value, desc } => {
                 let (v, ll) = self.operand(b, value);
                 let t = i64::from(*tag);
                 let word = match slot {
@@ -2418,6 +2619,26 @@ impl<'a> Emitter<'a> {
                             "{p} = call ptr @ts_alloc_raw(i64 8, i32 {TS_OBJ_PLAIN})"
                         ));
                         self.line(format!("store double {v}, ptr {p}"));
+                        let z = self.t();
+                        self.line(format!("{z} = ptrtoint ptr {p} to i64"));
+                        z
+                    }
+                    // Sixteen bytes: which type it is, and the value. The box
+                    // takes the value over rather than a reference to it, the
+                    // operand already having been moved in by `rc.rs`.
+                    crate::ty::SumSlot::Desc => {
+                        let id = desc.as_ref().map_or(-1, |t| self.desc_id(t));
+                        self.rt_used("ts_alloc_raw");
+                        let p = self.t();
+                        self.line(format!(
+                            "{p} = call ptr @ts_alloc_raw(i64 16, i32 {TS_OBJ_PLAIN})"
+                        ));
+                        self.line(format!("store i64 {id}, ptr {p}"));
+                        let slot = self.t();
+                        self.line(format!(
+                            "{slot} = getelementptr inbounds i8, ptr {p}, i64 8"
+                        ));
+                        self.line(format!("store ptr {v}, ptr {slot}"));
                         let z = self.t();
                         self.line(format!("{z} = ptrtoint ptr {p} to i64"));
                         z
@@ -2463,7 +2684,33 @@ impl<'a> Emitter<'a> {
                         self.line(format!("{t} = load double, ptr {bare}"));
                         (t, "double".into())
                     }
+                    // The value is the second word. What it is has already
+                    // been decided by the test that narrowed the box.
+                    crate::ty::SumSlot::Desc => {
+                        let bare = self.untag(&v);
+                        let slot = self.t();
+                        self.line(format!(
+                            "{slot} = getelementptr inbounds i8, ptr {bare}, i64 8"
+                        ));
+                        let t = self.t();
+                        self.line(format!("{t} = load ptr, ptr {slot}"));
+                        (t, "ptr".into())
+                    }
                 }
+            }
+            RValue::DescIs { value, ask } => {
+                let (v, _) = self.operand(b, value);
+                self.desc_tests.insert(ask.clone());
+                let sym = desc_is_symbol(ask);
+                let t = self.t();
+                self.line(format!("{t} = call i1 @{sym}(ptr {v})"));
+                (t, "i1".into())
+            }
+            RValue::DescWord(value) => {
+                let (v, _) = self.operand(b, value);
+                let t = self.t();
+                self.line(format!("{t} = call ptr @ts.desc.word(ptr {v})"));
+                (t, "ptr".into())
             }
             // The same value under another sum's tags. Only the number naming
             // the member changes; what it points at is the same object.
@@ -3498,6 +3745,38 @@ fn drains_loop(bodies: &[Body]) -> bool {
 /// costs a hello world the element operations for a type it never holds; being
 /// wrong the other way is a null pointer where the tags should be, which is
 /// why the flag is checked by `abi-check` against the helpers that have one.
+/// Every type the program puts in a described `unknown` box, sorted.
+///
+/// The id a box carries is this list's index, so the whole program's set has
+/// to be known before the first one is written. That is what makes the
+/// dispatch a switch the optimiser can see through rather than a table the
+/// runtime walks.
+fn described_types(bodies: &[Body]) -> Vec<Ty> {
+    let mut seen: BTreeSet<Ty> = BTreeSet::new();
+    for body in bodies {
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                let rv = match &st.kind {
+                    StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rv,
+                    _ => continue,
+                };
+                if let RValue::SumNew { desc: Some(t), .. } = rv {
+                    seen.insert(t.clone());
+                }
+            }
+        }
+    }
+    seen.into_iter().collect()
+}
+
+/// The symbol for one question asked of a described box.
+fn desc_is_symbol(ask: &crate::mir::DescAsk) -> String {
+    match ask {
+        crate::mir::DescAsk::Class(c) => format!("ts.desc.is.{c}"),
+        crate::mir::DescAsk::Word(w) => format!("ts.desc.word.is.{w}"),
+    }
+}
+
 fn builds_unknown(bodies: &[Body]) -> bool {
     reaches_helper(bodies, |n| {
         crate::rt::find(n).is_some_and(|r| r.flags.has(crate::rt::Flag::UNKNOWN))

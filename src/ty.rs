@@ -149,6 +149,19 @@ pub enum Ty {
     /// same `kind` word. It is a variant of its own rather than an interned
     /// member list because it is recursive: two of the six are made of it.
     Unknown,
+    /// The seventh shape an `unknown` can hold: a value whose type is none of
+    /// the other six, held beside the identity of that type.
+    ///
+    /// Not a type a program can write. It is the member `unknown_member_for`
+    /// hands a `Error`, a `Date` or a `Map` when one crosses into an
+    /// `unknown`, and what a value of it is at run time is a pointer to
+    /// sixteen bytes: the type's compile-time id and the value itself. The id
+    /// is what `typeof` and `instanceof` switch on, and what the release
+    /// reaches the member's own destructor through.
+    ///
+    /// The box is what keeps the identity `unknown`'s other members keep. A
+    /// copy at the coercion would answer false for `caught === thrown`.
+    Described,
     /// A regular expression whose pattern is known where it is written.
     ///
     /// It has no runtime object: what a use of it compiles to is a call to the
@@ -806,6 +819,9 @@ impl std::fmt::Display for Ty {
         match self {
             Ty::Num => f.write_str("number"),
             Ty::Bool => f.write_str("boolean"),
+            // Never a type a program wrote. It is one member of an `unknown`,
+            // so an `unknown` is what a reader of a message would call it.
+            Ty::Described => f.write_str("unknown"),
             Ty::Str => f.write_str("string"),
             Ty::Void => f.write_str("void"),
             Ty::Null => f.write_str("null"),
@@ -1023,7 +1039,7 @@ pub fn type_of_name(t: &Ty) -> &'static str {
     }
 }
 
-/// The six shapes an `unknown` can hold, in the order their tags are handed
+/// The seven shapes an `unknown` can hold, in the order their tags are handed
 /// out.
 ///
 /// `undefined` is not one of them: it is the null pointer, so a value that is
@@ -1038,6 +1054,7 @@ pub fn unknown_members() -> Vec<Ty> {
         Ty::Null,
         Ty::Array(Box::new(Ty::Unknown)),
         Ty::Dict(Box::new(Ty::Unknown)),
+        Ty::Described,
     ]
 }
 
@@ -1059,7 +1076,29 @@ pub fn unknown_member_for(t: &Ty) -> Option<Ty> {
         Ty::Null => Some(Ty::Null),
         Ty::Array(e) if describable(e) => Some(Ty::Array(Box::new(Ty::Unknown))),
         Ty::Dict(e) if describable(e) => Some(Ty::Dict(Box::new(Ty::Unknown))),
+        other if boxable(other) => Some(Ty::Described),
         _ => None,
+    }
+}
+
+/// Whether a value of this type crosses into an `unknown` as a described box.
+///
+/// An array and a record are excluded even where their elements have no word
+/// to describe them: those two shapes have tags of their own, and a `Date[]`
+/// under the described tag would answer `Array.isArray` false where node
+/// answers true. A refusal naming the element type is the honest answer there
+/// and is the one that was already given.
+///
+/// Everything else the allocator hands out goes in. The payload is one word,
+/// so a type that is not a pointer has nothing to put there; the two that are
+/// not, `number` and `boolean`, are members in their own right already.
+pub fn boxable(t: &Ty) -> bool {
+    match t {
+        Ty::Array(_) | Ty::Dict(_) | Ty::TypedArray(_) => false,
+        Ty::Sum(_) | Ty::Unknown | Ty::Described | Ty::Opt(..) => false,
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::Bool | Ty::BoolLit(_) => false,
+        Ty::Null | Ty::Undef | Ty::Void | Ty::Never => false,
+        other => other.is_ptr(),
     }
 }
 
@@ -1127,6 +1166,10 @@ pub enum SumSlot {
     Null,
     /// A `number`, which needs all sixty-four bits and so keeps its cell.
     Box,
+    /// A value of a type the tag alone cannot name, in sixteen bytes holding
+    /// that type's compile-time id and the value. The box owns the value, so
+    /// its release is the id's switch and then the sixteen bytes.
+    Desc,
 }
 
 /// Each member's slot and tag.
@@ -1147,6 +1190,7 @@ pub fn sum_slots(members: &[Ty]) -> Option<Vec<(Ty, SumSlot, u8)>> {
         // one; `intern_sum` collapses that pair into `boolean` first.
         Ty::Bool | Ty::BoolLit(_) => Some(SumSlot::Bool),
         Ty::Num => Some(SumSlot::Box),
+        Ty::Described => Some(SumSlot::Desc),
         other if other.is_ptr() => Some(SumSlot::Ptr),
         _ => None,
     };
@@ -1163,9 +1207,10 @@ pub fn sum_slots(members: &[Ty]) -> Option<Vec<(Ty, SumSlot, u8)>> {
     // test against it is the same comparison it has always been.
     let class = |m: &Ty, slot: SumSlot| match slot {
         SumSlot::Null | SumSlot::Bool => 0,
-        // The cell a `number` keeps is one of the allocator's, so its count
-        // sits behind the pointer as every compiler-laid-out value's does.
-        SumSlot::Box => 2,
+        // The cell a `number` keeps and the box a described value keeps are
+        // both the allocator's, so their counts sit behind the pointer as
+        // every compiler-laid-out value's does.
+        SumSlot::Box | SumSlot::Desc => 2,
         SumSlot::Ptr if !crate::mir::rc_managed(m) => 0,
         SumSlot::Ptr => u8::from(crate::rc::rc_before_pointer(m)) + 1,
     };
@@ -1204,12 +1249,13 @@ pub fn sum_thresholds(slots: &[(Ty, SumSlot, u8)]) -> (u8, u8) {
     let mut counted = 8;
     let mut before = 8;
     for (m, slot, tag) in slots {
-        let cnt = *slot == SumSlot::Box || crate::mir::rc_managed(m);
+        let own = matches!(slot, SumSlot::Box | SumSlot::Desc);
+        let cnt = own || crate::mir::rc_managed(m);
         if !cnt {
             continue;
         }
         counted = counted.min(*tag);
-        if *slot == SumSlot::Box || crate::rc::rc_before_pointer(m) {
+        if own || crate::rc::rc_before_pointer(m) {
             before = before.min(*tag);
         }
     }

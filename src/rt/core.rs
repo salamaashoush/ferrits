@@ -69,4 +69,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     // there being no reading of its slots as tagged words.
     rt("ts_unknown_array", "ptr", &["ptr"], Flag::NONE),
     rt("ts_unknown_record", "ptr", &["ptr"], Flag::NONE),
+    // A described box reaching a walk with no arm for what it holds. The
+    // switch over the box's id is what removes this; until then a program
+    // stops by name rather than reading the value as a shape it is not.
+    rt("ts_unknown_opaque", "void", &[], Flag::NONE),
 ];

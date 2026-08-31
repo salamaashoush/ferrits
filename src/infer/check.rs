@@ -296,6 +296,12 @@ impl<'a> Infer<'a> {
             // Reading one back would have to guess, and the alternative to a
             // divergence is stopping.
             (Ty::Array(e) | Ty::Dict(e), Ty::Unknown) => crate::ty::describable(e),
+            // Everything else the allocator hands out crosses as a described
+            // box: sixteen bytes holding the type's compile-time id and the
+            // value. The value itself goes in, so `caught === thrown` is the
+            // comparison it looks like, and the id is what `typeof` and
+            // `instanceof` read back out.
+            (g, Ty::Unknown) if crate::ty::boxable(g) => true,
             // A member of a tagged type is a value of it, and so is `undefined`
             // for an `unknown`, whose absent case is the null pointer. Nothing
             // goes the other way: which member is in the cell is not known

@@ -899,11 +899,17 @@ impl<'a> Infer<'a> {
                 return Ty::Bool;
             };
             match l.inner() {
-                Ty::Class(_) => {}
-                other => self.err(
-                    b.span,
-                    format!("`instanceof` needs an object on the left, found `{other}`"),
-                ),
+                // An `unknown` is asked which class it holds through the id
+                // its described box carries, and every other member answers
+                // false: a string is not an instance of anything.
+                Ty::Class(_) | Ty::Unknown => {}
+                other => {
+                    let shown = self.a.show(other);
+                    self.err(
+                        b.span,
+                        format!("`instanceof` needs an object on the left, found `{shown}`"),
+                    );
+                }
             }
             let _ = target;
             return Ty::Bool;
@@ -1894,6 +1900,13 @@ impl<'a> Infer<'a> {
                     Some(t) => t.clone(),
                     None => self.path_ty(&b.left),
                 };
+                // An `unknown` narrows to the class outright: what the test
+                // asked is exactly what the box records, so there is no
+                // hierarchy to walk and no declared type to compare against.
+                if cur.inner() == &Ty::Unknown {
+                    let prev = self.narrowed.insert(key.clone(), Ty::Class(to));
+                    return vec![(key, prev)];
+                }
                 let Ty::Class(from) = cur.inner().clone() else { return Vec::new() };
                 // Only a downcast tells us anything the declared type did not.
                 if from == to || !Self::derives_from(&self.a, &to, &from) {

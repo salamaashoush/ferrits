@@ -586,6 +586,19 @@ pub enum Const {
     FrameSize(u32),
 }
 
+/// What a described box is being asked about.
+///
+/// Both questions are the same switch over the id the box carries, and both
+/// are settled where the program's set of boxed types is known, which is the
+/// emitter.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum DescAsk {
+    /// `x instanceof C`, which a subclass of `C` also answers.
+    Class(String),
+    /// The word `typeof` would give, for the fused comparison.
+    Word(&'static str),
+}
+
 #[derive(Debug, Clone)]
 pub enum RValue {
     Use(Operand),
@@ -646,9 +659,23 @@ pub enum RValue {
     /// member that is itself a pointer needs nothing allocated: the value is
     /// that pointer with the tag in it. Only a `number` keeps a cell, because
     /// it needs all sixty-four bits.
-    SumNew { tag: u8, slot: crate::ty::SumSlot, value: Operand },
+    /// A value of a type none of `unknown`'s other members name goes in a box
+    /// of sixteen bytes instead, and `desc` is the type that box records. The
+    /// number standing for it is the emitter's, which is where the whole
+    /// program's set of them is known.
+    SumNew { tag: u8, slot: crate::ty::SumSlot, value: Operand, desc: Option<Ty> },
     /// Which member a sum holds, as an `i64` a test can compare.
     SumTag(Operand),
+    /// Whether a tagged value is a described box holding a type that answers
+    /// this question, which is the whole of `x instanceof C` and of the
+    /// described half of `typeof x === "function"` for an `unknown`.
+    ///
+    /// The tag test and the identity test are one `RValue` because the second
+    /// is only meaningful after the first: reading the id word out of a value
+    /// under any other tag would read a string's length or a number's bits.
+    DescIs { value: Operand, ask: DescAsk },
+    /// The word `typeof` answers for what a described box holds.
+    DescWord(Operand),
     /// A witness over a value, as the pair `{ value, table }` behind a
     /// pointer. The table is a module constant naming that value's type's
     /// methods bound to it, and the release for what it carries.
@@ -843,6 +870,9 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Union(_)
         | Ty::Sum(_)
         | Ty::Unknown
+        // The box is sixteen bytes of the allocator's, holding the value it
+        // describes, so letting go of it is letting go of that too.
+        | Ty::Described
         | Ty::Array(_)
         | Ty::TypedArray(_)
         // Counted before the runtime can count them, which is the staging
@@ -1022,7 +1052,15 @@ impl std::fmt::Display for RValue {
             RValue::Array { items, .. } => write!(f, "[{}]", join(items)),
             RValue::Object { shape, fields } => write!(f, "shape#{shape} {{{}}}", join(fields)),
             RValue::UnionTag { value, union } => write!(f, "tag#{union}({value})"),
+            RValue::SumNew { tag, value, desc: Some(d), .. } => {
+                write!(f, "sum {tag} <- {value} : {d}")
+            }
             RValue::SumNew { tag, value, .. } => write!(f, "sum {tag} <- {value}"),
+            RValue::DescIs { value, ask } => match ask {
+                DescAsk::Class(c) => write!(f, "{value} describes {c}"),
+                DescAsk::Word(w) => write!(f, "{value} describes a {w}"),
+            },
+            RValue::DescWord(value) => write!(f, "typeof {value}"),
             RValue::SumTag(o) => write!(f, "sumtag {o}"),
             RValue::IfaceNew { value, vtable } => write!(f, "witness {value} : {vtable}"),
             RValue::IfaceData(o) => write!(f, "witnessed {o}"),

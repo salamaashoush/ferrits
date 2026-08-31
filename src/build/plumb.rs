@@ -276,10 +276,17 @@ impl<'a> Builder<'a> {
     /// The slot says how it is held: a pointer member is the word with its tag
     /// masked off, and only a `number` is behind one.
     pub(in crate::build) fn sum_get(&self, of: &Ty, member: &Ty, value: Operand) -> RValue {
+        // A described box is read at the type the test proved, which is not
+        // one of the seven members and so has no slot of its own to find.
         let slot = self
             .a
             .slot_of(of, member)
-            .map_or(crate::ty::SumSlot::Ptr, |(s, _)| s);
+            .map(|(s, _)| s)
+            .or_else(|| {
+                (*of == Ty::Unknown && crate::ty::boxable(member))
+                    .then_some(crate::ty::SumSlot::Desc)
+            })
+            .unwrap_or(crate::ty::SumSlot::Ptr);
         RValue::SumGet { value, ty: member.clone(), slot }
     }
 
