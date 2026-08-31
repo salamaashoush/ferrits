@@ -709,10 +709,15 @@ impl<'a> Infer<'a> {
                 }
                 match inferred {
                     Some(t) => Ty::Array(Box::new(t)),
-                    None => {
-                        self.err(a.span, "empty array literal needs a type annotation");
-                        Ty::Array(Box::new(Ty::Num))
-                    }
+                    // Nothing in it and nothing around it saying what it
+                    // holds, so what does is what is put into it later.
+                    None => match self.settled_container(a.node_id(), Empty::Array) {
+                        Some(t) => t,
+                        None => {
+                            self.err(a.span, "empty array literal needs a type annotation");
+                            Ty::Array(Box::new(Ty::Num))
+                        }
+                    },
                 }
             }
             Expression::ArrowFunctionExpression(f) => {
@@ -832,6 +837,9 @@ impl<'a> Infer<'a> {
                     _ => None,
                 };
                 let want = want_shape.map(|i| self.a.shapes[i as usize].clone());
+                // Taken rather than read, so a literal nested deeper than one
+                // property is not mistaken for a field of this binding.
+                let bound = std::mem::take(&mut self.bound_to).and_then(|(s, f)| f.is_none().then_some(s));
                 let mut fields: Vec<Field> = Vec::new();
                 for prop in &o.properties {
                     // `{ ...a, y: 2 }`. Every layout here is known at compile
@@ -867,7 +875,15 @@ impl<'a> Infer<'a> {
                         continue;
                     };
                     let fhint = want.as_ref().and_then(|w| w.field(&name)).map(|(_, f)| f.ty.clone());
+                    // `const state = { errors: [] }` puts the container one
+                    // level below the binding, and `state.errors.push(...)` is
+                    // where it says what it holds.
+                    let outer = std::mem::replace(
+                        &mut self.bound_to,
+                        bound.as_ref().map(|s| (*s, Some(name.clone()))),
+                    );
                     let got = self.tc_expr(&pr.value, fhint.as_ref());
+                    self.bound_to = outer;
                     let ty = match fhint {
                         Some(w) => {
                             self.check_assign(pr.value.span(), &got, &w);

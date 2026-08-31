@@ -1317,6 +1317,12 @@ impl<'a> Infer<'a> {
             // holds. A refusal here names the member rather than answering a
             // collection of the wrong type.
             let Some((got, span)) = init else {
+                // Nothing in it and nothing around it saying what it holds, so
+                // what does is what is put into it later.
+                let kind = if cname == "Set" { Empty::Set } else { Empty::Map };
+                if let Some(t) = self.settled_container(n.node_id(), kind) {
+                    return t;
+                }
                 let which = if cname == "Set" {
                     "`new Set` needs a type argument here"
                 } else {

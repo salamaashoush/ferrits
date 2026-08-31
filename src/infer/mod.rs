@@ -38,6 +38,8 @@ mod repr;
 mod bce;
 mod escape;
 mod closure;
+mod fill;
+use fill::Empty;
 
 // The pass files are where these live now; the crate has always named them
 // `infer::x`, so the module tree is not what callers see.
@@ -1007,6 +1009,18 @@ pub struct Infer<'a> {
     /// Whether the walk is collecting what call sites pass rather than
     /// checking a program.
     probing: bool,
+    /// The binding a value being typed is on its way to, and the property of
+    /// it where the value is a field of an object literal.
+    ///
+    /// An empty container has to look at what is put into it, and what is put
+    /// into it is written `state.errors.push(...)`, so the walk has to know
+    /// the literal is on its way to `state`.
+    bound_to: Option<(SymbolId, Option<String>)>,
+    /// What each empty container settled on, by the node it was written at.
+    container: HashMap<NodeId, Ty>,
+    /// Whether any file writes a container with nothing in it. A program with
+    /// none, and no parameter missing a type, pays for none of the rounds.
+    empties: bool,
     /// Lambdas written inline as an array method's callback.
     ///
     /// Every closure takes and returns a `number` as a double, because a
@@ -1149,6 +1163,9 @@ fn analyze_once<'a>(
         pending: Vec::new(),
         unsettled: HashSet::default(),
         probing: false,
+        bound_to: None,
+        container: HashMap::default(),
+        empties: false,
         plain_fns: HashMap::default(),
         assuming: std::cell::RefCell::new(HashSet::default()),
         const_ctx: false,
@@ -1181,6 +1198,7 @@ fn analyze_once<'a>(
         inf.define_classes(body);
         inf.collect_fns(body);
         inf.collect_exports(body);
+        inf.empties |= inf.has_empty();
     }
     // A `.d.ts` has no bodies to check and nothing to run. Its types are
     // collected above; its values are an error at whichever import reaches

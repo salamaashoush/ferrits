@@ -107,7 +107,7 @@ impl<'a> Infer<'a> {
     /// with no annotation is an error before this runs, so no program that
     /// compiles today reaches any of it.
     pub(super) fn infer_params(&mut self) {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && !self.empties {
             return;
         }
         let quiet = std::mem::replace(&mut self.quiet, true);
@@ -139,12 +139,18 @@ impl<'a> Infer<'a> {
                     s.clash = None;
                 }
             }
+            // A container settles from the names around its writes, and those
+            // are worth what the last round made of them, so this starts over
+            // too and the two drive one loop. A round that moves neither has
+            // nothing left to read.
+            let was = std::mem::take(&mut self.container);
             for f in self.code.clone() {
                 self.file = f;
                 let p = self.graph.unit(f).program;
                 self.typecheck(p);
             }
-            if !self.settle() {
+            let settled = self.settle();
+            if !settled && self.container == was {
                 break;
             }
         }
@@ -224,7 +230,15 @@ impl<'a> Infer<'a> {
         let seen: Vec<Option<Ty>> = c
             .arguments
             .iter()
-            .map(|a| a.as_expression().map(|e| self.tc_expr(e, None)))
+            .map(|a| {
+                let e = a.as_expression()?;
+                // `f([])` says nothing about what `f` takes: the container is
+                // empty and the position it is going into is the very thing
+                // being worked out. Left to type itself it answers with the
+                // fallback the refusal leaves behind, which then reads as a
+                // call site insisting on `number[]`.
+                (!empty_container(e)).then(|| self.tc_expr(e, None))
+            })
             .collect();
         let Some(p) = self.pending.iter_mut().find(|p| p.key == key) else { return };
         for slot in &mut p.slots {
@@ -1359,7 +1373,13 @@ impl<'a> Infer<'a> {
                     if let Some(t) = self.predicted_ty(e) {
                         self.pre_bind(id, &t, decl.kind);
                     }
-                    self.init_scope(id, |me| me.tc_expr(e, None))
+                    // An empty container looks at what is put into it, and
+                    // what is put into it names this binding.
+                    let here = self.binding_sym(id).map(|s| (s, None));
+                    let outer = std::mem::replace(&mut self.bound_to, here);
+                    let got = self.init_scope(id, |me| me.tc_expr(e, None));
+                    self.bound_to = outer;
+                    got
                 }
                 (None, None) => {
                     self.err(d.span, "declaration needs a type or an initializer");
@@ -1428,6 +1448,21 @@ fn join_branches(
             }
             out
         }
+    }
+}
+
+/// A container written with nothing in it and nothing said about what it
+/// holds, which is a question rather than a type.
+fn empty_container(e: &Expression<'_>) -> bool {
+    match e {
+        Expression::ArrayExpression(a) => a.elements.is_empty(),
+        Expression::NewExpression(n) => {
+            let Expression::Identifier(id) = &n.callee else { return false };
+            n.type_arguments.is_none()
+                && n.arguments.is_empty()
+                && matches!(id.name.as_str(), "Set" | "Map" | "WeakSet" | "WeakMap")
+        }
+        _ => false,
     }
 }
 

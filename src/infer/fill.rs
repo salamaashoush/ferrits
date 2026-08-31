@@ -1,0 +1,146 @@
+//! What an empty container turns out to hold, from what is put into it.
+//!
+//! `const lines = []` says nothing about what it holds and neither does the
+//! position it is bound to, so this compiler refuses it and says which. What
+//! does say is `lines.push(s)` further down, and in a whole-program compiler
+//! every such write is in hand exactly the way a call site is. It is the same
+//! idea as inferring a parameter from its calls and it settles in the same
+//! rounds, for the same reason: a write's argument cannot be typed until the
+//! names around it have types.
+//!
+//! `tsc` leaves 53 of these in `clap-ts`'s published `dist`, which is what it
+//! emits for `const errors: string[] = []` once the annotation is gone.
+
+use oxc_ast::AstKind;
+
+use super::*;
+
+/// The three shapes a container with nothing in it comes in. `WeakSet` and
+/// `WeakMap` are a `Set` and a `Map` here, as `src/api/weak.rs` explains.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Empty {
+    Array,
+    Set,
+    Map,
+}
+
+impl Empty {
+    /// The member that puts something into one.
+    fn method(self) -> &'static str {
+        match self {
+            Empty::Array => "push",
+            Empty::Set => "add",
+            Empty::Map => "set",
+        }
+    }
+}
+
+impl<'a> Infer<'a> {
+    /// The container an empty literal turns out to be, from every write to the
+    /// binding it is on its way to.
+    ///
+    /// Every write has to agree. Two that do not are a refusal rather than a
+    /// union, for the same reason two call sites that do not are: a union
+    /// nobody wrote down is a guess, and the alternative to a divergence is
+    /// stopping. Where this answers nothing the literal keeps the message it
+    /// has today, which is what keeps the rule additive.
+    fn filled_with(&mut self, kind: Empty) -> Option<Ty> {
+        let (target, field) = self.bound_to.clone()?;
+        let method = kind.method();
+        // Every node in the file rather than a walk from here: a write may be
+        // anywhere a statement is not, `xs.forEach(x => out.push(x))` putting
+        // one inside a lambda inside a call. The nodes carry the arena's own
+        // lifetime, so what comes back can be typed after the scan.
+        let mut args: Vec<&'a Expression<'a>> = Vec::new();
+        let mut vals: Vec<&'a Expression<'a>> = Vec::new();
+        for node in self.sem().nodes().iter() {
+            let AstKind::CallExpression(c) = node.kind() else { continue };
+            let Expression::StaticMemberExpression(m) = &c.callee else { continue };
+            if m.property.name.as_str() != method {
+                continue;
+            }
+            // Matched by symbol and not by name, so a `lines` in one function
+            // says nothing about a `lines` in another.
+            let hit = match (&field, &m.object) {
+                (None, Expression::Identifier(id)) => self.sym_of(id) == Some(target),
+                (Some(f), Expression::StaticMemberExpression(o)) => {
+                    o.property.name.as_str() == f
+                        && matches!(&o.object, Expression::Identifier(id)
+                            if self.sym_of(id) == Some(target))
+                }
+                _ => false,
+            };
+            if !hit {
+                continue;
+            }
+            if let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) {
+                args.push(e);
+            }
+            if let Some(e) = c.arguments.get(1).and_then(|a| a.as_expression()) {
+                vals.push(e);
+            }
+        }
+        let one = self.agreed(&args)?;
+        Some(match kind {
+            Empty::Array => Ty::Array(Box::new(one)),
+            Empty::Set => Ty::Set(Box::new(one)),
+            Empty::Map => Ty::Map(Box::new(one), Box::new(self.agreed(&vals)?)),
+        })
+    }
+
+    /// The one type every write passed, or nothing where two disagreed.
+    fn agreed(&mut self, es: &[&'a Expression<'a>]) -> Option<Ty> {
+        let mut out: Option<Ty> = None;
+        for e in es {
+            // `never` is a `throw` and what a call that has not settled
+            // answers; `void` is a function that answers nothing. Neither
+            // describes a value, so a container filled only with those is
+            // refused rather than given one of them to hold.
+            let t = self.tc_expr(e, None).widen_lits();
+            if matches!(t, Ty::Never | Ty::Void) {
+                return None;
+            }
+            match &out {
+                None => out = Some(t),
+                Some(prev) if *prev == t => {}
+                Some(_) => return None,
+            }
+        }
+        out
+    }
+
+    /// What this empty container settled on, where a round settled one.
+    ///
+    /// Answered once per node and remembered, because the layout the object
+    /// literal around it interns has to be the same one the checking pass
+    /// sees.
+    pub(super) fn settled_container(&mut self, node: NodeId, kind: Empty) -> Option<Ty> {
+        if let Some(t) = self.container.get(&node) {
+            return Some(t.clone());
+        }
+        if !self.probing {
+            return None;
+        }
+        let t = self.filled_with(kind)?;
+        self.container.insert(node, t.clone());
+        Some(t)
+    }
+
+    /// Whether this file writes a container with nothing in it.
+    ///
+    /// The rounds are needed for that as well as for a parameter with no type,
+    /// and a program with neither must not pay for them, so this is asked once
+    /// per file while the declarations are being collected.
+    pub(super) fn has_empty(&self) -> bool {
+        self.sem().nodes().iter().any(|node| match node.kind() {
+            AstKind::ArrayExpression(a) => a.elements.is_empty(),
+            AstKind::NewExpression(n) => {
+                let Expression::Identifier(id) = &n.callee else { return false };
+                n.type_arguments.is_none()
+                    && n.arguments.is_empty()
+                    && matches!(id.name.as_str(), "Set" | "Map" | "WeakSet" | "WeakMap")
+            }
+            _ => false,
+        })
+    }
+}
