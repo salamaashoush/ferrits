@@ -2262,7 +2262,19 @@ impl<'a> Infer<'a> {
             // A field holding a function is callable through the property that
             // names it. It is not a method: there is no receiver, and the call
             // goes through the closure the field holds.
-            if let Some((ft, declared_opt)) = self.callable_field(&recv, &prop) {
+            // A test that decided which member a field holds is what makes
+            // the call legal. `typeof def.valueParser === "function"` proves
+            // the function half of a union the layout still declares both
+            // halves of, so the narrowed type of the path is asked before the
+            // declaration.
+            let proved = self
+                .path_key(&c.callee)
+                .and_then(|k| self.narrowed.get(&k).cloned())
+                .and_then(|t| match t.inner() {
+                    Ty::Fn(f) => Some((f.clone(), t.is_opt())),
+                    _ => None,
+                });
+            if let Some((ft, declared_opt)) = proved.or_else(|| self.callable_field(&recv, &prop)) {
                 // A test that ruled the field's `undefined` out is what makes
                 // the call legal, so what decides is the narrowed type of the
                 // path rather than what the layout declares. Reading only the

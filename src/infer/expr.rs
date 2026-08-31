@@ -1861,6 +1861,85 @@ impl<'a> Infer<'a> {
     }
 
 
+    /// One string literal ruled in or out of a set of them.
+    ///
+    /// `keep` is whether this branch is the one where the value equals the
+    /// literal. Equal leaves exactly that literal and rules the absent case
+    /// out with it, a value that is `undefined` not being equal to a string;
+    /// unequal leaves the rest of the set and keeps whatever option the
+    /// declaration had, `undefined !== "help"` being true.
+    fn narrow_str_set(
+        &mut self,
+        target: &'a Expression<'a>,
+        want: &str,
+        keep: bool,
+    ) -> Option<Vec<(String, Option<Ty>)>> {
+        let key = self.path_key(target)?;
+        let cur = match self.narrowed.get(&key) {
+            Some(t) => t.clone(),
+            None => self.path_ty(target),
+        };
+        let members: Vec<String> = match cur.inner() {
+            Ty::StrSet(ms) => ms.clone(),
+            Ty::StrLit(l) => vec![l.clone()],
+            _ => return None,
+        };
+        if !members.iter().any(|m| m == want) {
+            return None;
+        }
+        let left: Vec<String> = if keep {
+            vec![want.to_string()]
+        } else {
+            members.into_iter().filter(|m| m != want).collect()
+        };
+        let inner = match left.len() {
+            0 => return None,
+            1 => Ty::StrLit(left.into_iter().next().expect("one member")),
+            _ => Ty::StrSet(left),
+        };
+        let t = match (keep, cur.nullish()) {
+            (false, Some(n)) => Ty::Opt(Box::new(inner), n),
+            _ => inner,
+        };
+        let prev = self.narrowed.insert(key.clone(), t);
+        Some(vec![(key, prev)])
+    }
+
+    /// What two branches of a `||` agree on, for the branch that took it.
+    ///
+    /// Each side is narrowed on its own and undone, so neither is standing
+    /// while the other is measured; a name only one side narrows is left
+    /// alone, that side not having been the one that decided it.
+    fn narrow_either(
+        &mut self,
+        left: &'a Expression<'a>,
+        right: &'a Expression<'a>,
+        positive: bool,
+    ) -> Vec<(String, Option<Ty>)> {
+        let proved = |inf: &mut Self, e: &'a Expression<'a>| {
+            let undo = inf.narrow(e, positive);
+            let got: Vec<(String, Ty)> = undo
+                .iter()
+                .filter_map(|(k, _)| inf.narrowed.get(k).map(|t| (k.clone(), t.clone())))
+                .collect();
+            inf.unnarrow(undo);
+            got
+        };
+        let l = proved(self, left);
+        if l.is_empty() {
+            return Vec::new();
+        }
+        let r = proved(self, right);
+        let mut saved = Vec::new();
+        for (k, lt) in l {
+            let Some((_, rt)) = r.iter().find(|(rk, _)| *rk == k) else { continue };
+            let joined = self.either(right.span(), &lt, rt);
+            let prev = self.narrowed.insert(k.clone(), joined);
+            saved.push((k, prev));
+        }
+        saved
+    }
+
     /// Flow narrowing for the shapes that actually appear in code:
     /// `if (x)`, `if (x !== null)`, and their negations.
     pub(super) fn narrow(&mut self, test: &'a Expression<'a>, positive: bool) -> Vec<(String, Option<Ty>)> {
@@ -1883,7 +1962,12 @@ impl<'a> Infer<'a> {
                 saved.extend(self.narrow(&l.right, positive));
                 return saved;
             }
-            return Vec::new();
+            // The other way round, one side decided it and which one is not
+            // known. Nothing follows in general, but where both sides narrow
+            // the same name what holds there is the union of what each proved,
+            // which is what a chain of equality tests against one key is:
+            // `a === "x" || a === "y"` leaves `a` one of the two.
+            return self.narrow_either(&l.left, &l.right, positive);
         }
         // `remove` is which nullish members the true branch rules out.
         // `x instanceof C` proves `x` is a `C` on the branch that took it, which
@@ -1964,6 +2048,28 @@ impl<'a> Infer<'a> {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+        // `a === "help"` decides a set of string literals the way a
+        // discriminant decides a union of shapes: the branch that took it
+        // keeps the one member and the other branch keeps the rest. Without
+        // it a set stayed whole through a test that had already settled it,
+        // and a chain of them proved nothing at all.
+        if let Expression::BinaryExpression(b) = test {
+            if matches!(b.operator, B::StrictEquality | B::StrictInequality) {
+                let eq = b.operator == B::StrictEquality;
+                let lit = |e: &Expression<'_>| match e {
+                    Expression::StringLiteral(s) => Some(s.value.to_string()),
+                    _ => None,
+                };
+                let pair = lit(&b.right)
+                    .map(|l| (&b.left, l))
+                    .or_else(|| lit(&b.left).map(|l| (&b.right, l)));
+                if let Some((target, want)) = pair {
+                    if let Some(r) = self.narrow_str_set(target, &want, eq == positive) {
+                        return r;
                     }
                 }
             }
