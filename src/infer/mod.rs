@@ -31,7 +31,7 @@ mod util;
 mod decl;
 mod generic;
 mod regex;
-mod check;
+pub mod check;
 mod call;
 mod expr;
 mod repr;
@@ -273,14 +273,21 @@ impl Analysis {
                         // In the order the program wrote them. The field list
                         // is alphabetical, that being the layout, and a reader
                         // looking for what they declared would not find it.
+                        // A long layout is elided: a reader looking for what
+                        // disagrees is not helped by fifty fields, and
+                        // `first_disagreement` names the one that does.
+                        const SHOWN: usize = 6;
                         f.write_str("{ ")?;
-                        for (n, name) in sh.keys.iter().enumerate() {
+                        for (n, name) in sh.keys.iter().take(SHOWN).enumerate() {
                             let Some((_, x)) = sh.field(name) else { continue };
                             if n > 0 {
                                 f.write_str("; ")?;
                             }
                             write!(f, "{name}: ")?;
                             self.write_ty(f, &x.ty, d + 1)?;
+                        }
+                        if sh.keys.len() > SHOWN {
+                            write!(f, "; and {} more", sh.keys.len() - SHOWN)?;
                         }
                         f.write_str(" }")
                     }

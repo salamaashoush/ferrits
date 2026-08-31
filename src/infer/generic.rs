@@ -273,8 +273,8 @@ impl<'a> Infer<'a> {
                 self.file = g.file;
                 let t = self.resolve(cst);
                 self.file = save;
-                if let Ty::Dict(v) = t.inner() {
-                    entry.insert(p.name.clone(), (**v).clone());
+                if matches!(t.inner(), Ty::Dict(_)) {
+                    entry.insert(p.name.clone(), t.clone());
                 }
             }
             for (i, param) in g.decl.params.items.iter().enumerate() {
@@ -333,15 +333,17 @@ impl<'a> Infer<'a> {
             if out.contains_key(&n) {
                 return;
             }
-            // A `const T extends Record<string, X>` reads its value as a
-            // layout of entries, each built at `X` so the code that walks the
-            // record finds the fields it declares, and each keeping the
-            // literal types the mapped type over `T` is about to read.
-            if let (Some(x), Expression::ObjectExpression(o)) = (entry.get(&n), arg) {
-                if let Some(t) = self.entries_at(o, &x.clone()) {
-                    out.insert(n, t);
-                    return;
-                }
+            // A `const T extends Record<string, X>` reads its value at the
+            // constraint, so the entries are the record the constraint names
+            // and the code that walks them finds a record where it expects
+            // one. A layout of the same names would be a run of fields at run
+            // time, which is a different thing to release and a different
+            // thing to index.
+            if let (Some(x), Expression::ObjectExpression(_)) = (entry.get(&n), arg) {
+                let want = x.clone();
+                let t = self.tc_expr(arg, Some(&want));
+                out.insert(n, t);
+                return;
             }
             let t = self.tc_expr(arg, None);
             out.insert(n, t);

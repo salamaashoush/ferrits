@@ -322,6 +322,17 @@ impl<'a> Builder<'a> {
                 }
                 if lam.ret == Ty::Void {
                     self.terminate(Term::Return(None));
+                } else if crate::infer::check::voidable_ret(&lam.ret) {
+                    // A declared return that admits the absence is one a body may
+                    // fall off the end of, and what it answers there is `undefined`.
+                    // An `unreachable` was the terminator instead, so the last `if`
+                    // of such a body ran whichever arm the optimiser folded it into.
+                    let v = self.into_temp(
+                        RValue::Use(Operand::Const(Const::Undef)),
+                        lam.ret.clone(),
+                        Repr::F64,
+                    );
+                    self.terminate(Term::Return(Some(v)));
                 } else {
                     self.terminate(Term::Unreachable);
                 }
@@ -335,6 +346,17 @@ impl<'a> Builder<'a> {
                     }
                     if lam.ret == Ty::Void {
                         self.terminate(Term::Return(None));
+                    } else if crate::infer::check::voidable_ret(&lam.ret) {
+                        // A declared return that admits the absence is one a body may
+                        // fall off the end of, and what it answers there is `undefined`.
+                        // An `unreachable` was the terminator instead, so the last `if`
+                        // of such a body ran whichever arm the optimiser folded it into.
+                        let v = self.into_temp(
+                            RValue::Use(Operand::Const(Const::Undef)),
+                            lam.ret.clone(),
+                            Repr::F64,
+                        );
+                        self.terminate(Term::Return(Some(v)));
                     } else {
                         self.terminate(Term::Unreachable);
                     }

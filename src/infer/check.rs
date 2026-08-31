@@ -396,7 +396,7 @@ impl<'a> Infer<'a> {
                 let (sa, sb) = (&self.a.shapes[*a as usize], &self.a.shapes[*b as usize]);
                 sa.fields.len() >= sb.fields.len()
                     && sa.fields.iter().zip(&sb.fields).all(|(x, y)| {
-                        x.name == y.name && self.compatible(&x.ty, &y.ty)
+                        x.name == y.name && self.same_slot(&x.ty, &y.ty)
                     })
             }
             (g, Ty::Opt(w, _)) => self.compatible(g, w),
@@ -481,6 +481,43 @@ impl<'a> Infer<'a> {
                 }
             }
             self.err(span, format!("expected `{w}`, found `{g}`"));
+        }
+    }
+
+    /// Whether a value of `got` can sit in a slot declared `want` with the
+    /// pointer reused rather than converted.
+    ///
+    /// Assignable is not enough. The rule above hands the same pointer to a
+    /// reader that will release the slot the way its own declaration says, so
+    /// the two have to be released the same way. `Record<string, ArgDef>` and
+    /// a layout of the same names are assignable in both directions and are a
+    /// hash table and a run of fields at run time: a slot declared as the one
+    /// and holding the other called `ts_map_drop` on an object that was never
+    /// a map, and the count of a record it freed went negative three
+    /// statements later.
+    fn same_slot(&self, got: &Ty, want: &Ty) -> bool {
+        if got == want {
+            return true;
+        }
+        let (g, w) = (got.inner(), want.inner());
+        if g == w {
+            return got.is_opt() == want.is_opt() || (g.is_ptr() && w.is_ptr());
+        }
+        match (g, w) {
+            // A derived class in a base's slot is released through the vtable,
+            // which is what that indirection is for.
+            (Ty::Class(a), Ty::Class(b)) => {
+                Self::derives_from(&self.a, a, b) || Self::derives_from(&self.a, b, a)
+            }
+            // A layout the compiler wrote is released field by field, so only
+            // the same layout releases the same fields.
+            (Ty::Shape(_) | Ty::Union(_) | Ty::Sum(_) | Ty::Tuple(_) | Ty::Unknown, _)
+            | (_, Ty::Shape(_) | Ty::Union(_) | Ty::Sum(_) | Ty::Tuple(_) | Ty::Unknown) => {
+                false
+            }
+            // The rest the runtime counts, and which release a value needs is
+            // decided by its own type rather than by what it holds.
+            _ => crate::rc::counting_ops(g) == crate::rc::counting_ops(w),
         }
     }
 
@@ -1208,7 +1245,7 @@ impl Infer<'_> {
 /// `void` and `never` are the obvious ones. A union that admits the absence is
 /// the third: `void | Promise<void>` resolves to `Promise<void> | undefined`
 /// here, and a handler declared that way answers by returning nothing.
-pub(super) fn voidable_ret(ret: &Ty) -> bool {
+pub fn voidable_ret(ret: &Ty) -> bool {
     *ret == Ty::Void || *ret == Ty::Never || ret.nullish().is_some_and(|n| n.undef)
 }
 

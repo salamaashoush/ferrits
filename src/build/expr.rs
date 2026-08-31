@@ -192,6 +192,46 @@ impl<'a> Builder<'a> {
                 let repr = self.node_repr(node);
                 let (rv, pt, pr) = self.expr(&aw.argument)?;
                 let p = self.materialise(rv, pt.clone(), pr);
+                // `await undefined` is `undefined`. A promise that may not be
+                // there is the absence first: handing the null pointer to
+                // `ts_await` read a promise that was never allocated, which is
+                // what `await command.run(ctx)` is when the handler answered
+                // with nothing.
+                if pt.is_opt() && matches!(pt.inner(), Ty::Promise(_)) {
+                    // A promise of nothing has no slot to answer through, and
+                    // a local of `void` is not a local at all.
+                    let out = (!matches!(ty, Ty::Void | Ty::Never))
+                        .then(|| self.temp(ty.clone(), repr));
+                    let join = self.fresh();
+                    let absent = self.is_nullish(p.clone(), &pt);
+                    let gone = self.fresh();
+                    let here = self.fresh();
+                    self.terminate(Term::If { cond: absent, then: gone, else_: here });
+                    self.start(gone);
+                    if let Some(o) = out {
+                        self.emit(StmtKind::Assign(
+                            Place::Local(o),
+                            RValue::Use(Operand::Const(Const::Undef)),
+                        ));
+                    }
+                    self.terminate(Term::Goto(join));
+                    self.start(here);
+                    let inner = pt.inner().clone();
+                    let (crv, ct, cr) =
+                        self.convert(RValue::Use(p), pt, pr, &inner, Repr::F64);
+                    let held = self.materialise(crv, ct, cr);
+                    let got = self.await_one(held, &ty, repr, aw.span)?;
+                    if let Some(o) = out {
+                        self.emit(StmtKind::Assign(Place::Local(o), RValue::Use(got)));
+                    }
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                    let answer = match out {
+                        Some(o) => Operand::Copy(Place::Local(o)),
+                        None => Operand::Const(Const::Undef),
+                    };
+                    return Ok((RValue::Use(answer), ty, repr));
+                }
                 // `await` of something that is not a promise still suspends.
                 // JavaScript wraps it in a resolved one, so a body that awaits
                 // a plain value comes back on the next turn rather than
@@ -631,6 +671,37 @@ impl<'a> Builder<'a> {
         self.start(join);
         let _ = (ty, repr);
         (RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int)
+    }
+
+    /// Park on a promise and come back with what it settled with.
+    ///
+    /// Factored out so an optional promise can take the same path once the
+    /// absence has been ruled out.
+    fn await_one(
+        &mut self,
+        p: Operand,
+        ty: &Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<Operand> {
+        let _ = span;
+        let dest = self.temp(Ty::Num, Repr::Int);
+        let next = self.fresh();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Await {
+            promise: p,
+            dest: Some(Place::Local(dest)),
+            ret: next,
+            unwind,
+        });
+        self.start(next);
+        if matches!(ty, Ty::Void | Ty::Never) {
+            return Ok(Operand::Const(Const::Undef));
+        }
+        let bits = Operand::Copy(Place::Local(dest));
+        let v = self.into_temp(RValue::FromBits(bits, ty.clone()), ty.clone(), Repr::F64);
+        let (rv, t, r) = self.convert(RValue::Use(v), ty.clone(), Repr::F64, ty, repr);
+        Ok(self.materialise(rv, t, r))
     }
 
     /// The object a value crosses into a structural type as.
