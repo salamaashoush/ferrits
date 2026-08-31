@@ -281,6 +281,48 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       compiler's own conversion table on the way. `tsllvm wasm <file>` prints a
       module, because a fixture checked in as bytes is otherwise a wall of them
       and a refusal names an offset
+- [x] AT. The node surface a command-line program is written against, in full
+      rather than in the pieces that a first example happened to need.
+      `node:os` is every member node has, including `cpus()` and `userInfo()`,
+      which answer records the runtime lays out and the compiler counts, and
+      `os.constants` under its three namespaces, whose numbers are the
+      platform's and say so per platform rather than being one list that is
+      right on one of them. `node:path` is node's own algorithms transcribed:
+      `join("/a", "b", "../c")` was `/a/b/../c` here and is `/a/c`,
+      `resolve("a", "b")` never reached the working directory, and
+      `basename(p, ".txt")` had its suffix declared and dropped. The whole of
+      `process`: `hrtime` and its `bigint`, `memoryUsage`, `cpuUsage`,
+      `resourceUsage`, `nextTick`, `kill`, `umask`, the identity members and
+      `exitCode`, which `main` reads back only in a program that sets one.
+      `node:fs`'s synchronous half, every function of it, reporting through
+      node's own error table rather than `strerror`'s: the same missing file
+      used to read differently depending on which half of `fs` a program
+      called. `node:readline` and `node:readline/promises`, where a line is a
+      promise and the end of the input is a question about it, which is the
+      pair `for await` already walks; a descriptor no poller will take is read
+      on the loop instead, because `prog < input.txt` is how a test feeds one.
+      `node:module`'s two answerable members, from the same list `import` is
+      resolved against. Measured against both engines rather than assumed:
+      `benchmarks/micro/nodepath.ts` 34 ms against bun's 72 and node's 133,
+      `readline` 8 against 55 and 28, `nodeproc` 10 against 14 and 90,
+      `nodefs` 19 against 28 and 42, the last of those being three quarters
+      system time and so as close to the floor as any of the three can get
+- [x] AU. `queueMicrotask` and `process.nextTick` on the queues they belong to.
+      The first was a timer of zero milliseconds, so it ran after every promise
+      reaction and after every timer already armed:
+      `queueMicrotask(a); Promise.resolve().then(b)` printed `b` then `a` where
+      node prints `a` then `b`. The ready queue is this loop's microtask queue,
+      so a callback joins the reactions in the order it was queued, and the
+      tick queue is drained ahead of it to exhaustion, a tick queued from a
+      tick included
+- [x] AV. `interface B extends A`, at any depth, over several bases, and with a
+      base declared below the interface that extends it. The base's names come
+      first and in its own order, which is what `Object.keys` and
+      `JSON.stringify` print; a name declared again has to be the same type,
+      one layout having one slot for a name. Every typed array's statics with
+      it (`from`, `of` and `BYTES_PER_ELEMENT`), and the two forms of
+      building one from values, `new Int32Array([...])` and `set([...])`, which
+      convert at the receiving width rather than moving bytes
 
 ## Not implemented
 
@@ -481,6 +523,19 @@ that nobody wrote down is the failure mode, not the approximation.
 - **An entry added while a collection is being walked is not visited**, where
   node visits it. `for...of` and `forEach` both read a snapshot of the keys and
   the values, which is one answer for both rather than two.
+- **A `readline` interface never drops a line, where node sometimes does.**
+  Node's `question` resumes the stream, so a chunk carrying two lines fires two
+  `line` events and the second has no listener: the line is gone. Whether that
+  happens depends on where the chunk boundary fell, so `printf 'a\nb\n' | node
+  prog` loses `b` and the same two lines written a tenth of a second apart do
+  not. Nothing here reads ahead of a waiter, so a program that asks twice gets
+  both answers whatever the timing was. Reproducing the loss would mean
+  throwing input away on a schedule nobody can predict.
+- **`process.version` and `process.versions` name this compiler**, and
+  `process.versions.node` is absent rather than invented. A program asking
+  whether it is running under node deserves the answer it would get anywhere
+  else that is not node, and a number that is not true would send feature
+  detection the wrong way.
 - **A wasm arithmetic operation that synthesises a NaN may answer one whose
   sign differs from node's.** The specification leaves the payload and the
   sign of such a NaN unspecified, and node's is whatever the host processor

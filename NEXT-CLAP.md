@@ -26,50 +26,67 @@ It also finishes: nine test files and a `mitata` benchmark already exist, so
 ## Where this stands, measured rather than guessed
 
 `clap-ts` is 7,945 lines across nineteen modules now, not the 3,967 across seven
-this file was written against. The error surface was never twenty either: the
-checker stopped at `types.ts` and everything downstream inherited its twenty.
+this file was written against.
 
-`types.ts` compiles clean. So does everything it exports, which is what was
-blocking every other module. What is left is **70 distinct errors** across the
-library, and six modules are one error away:
+`types.ts` compiles clean, and so does everything it exports. What is left is
+**81 distinct errors** across the library, and four modules are one error away:
 
 ```
 0   types.ts
-1   config.ts, install.ts   os.homedir
-1   output.ts               Int32Array
-1   plugins.ts              node:module
-1   prompt.ts               node:readline/promises
-1   spec.ts                 a type outside the subset
-6   progress.ts
+1   config.ts       narrowing through an optional chain
+1   output.ts       narrowing an optional number by a comparison
+1   spec.ts         an intersection type
+3   progress.ts     `Parameters<typeof f>`
+4   prompt.ts       the same, and an intersection
 8   parser.ts
 9   man.ts
-13  markdown.ts
-14  argfile.ts
+11  argfile.ts
+13  markdown.ts, plugins.ts
 17  log.ts
 18  completions.ts
-20+ help.ts, runner.ts, testing.ts, validation.ts, index.ts
+20  help.ts, index.ts, install.ts, runner.ts, testing.ts, validation.ts
 ```
 
-The 70, by what they are:
+The 81, by what they are:
 
 ```
-25  expected X, found Y     mostly a literal against an interface with
+28  expected X, found Y     mostly a literal against an interface with
                             optional members, where the hint does not reach
                             through `.map`
- 5  not all code paths return a value
- 4  unknown type            Int32Array, and three utility types
- 3  cannot take a           Array.from over a Set and an array-like
- 3  outside the subset
- 3  cannot reinterpret      `as` through a type this compiler cannot relate
- 2  not a node module       node:module, node:readline/promises
- 2  os.homedir
+ 8  cannot reinterpret      `as` through a type this compiler cannot relate
+ 6  not all code paths return a value
+ 4  may be null             narrowing that does not reach through a chain
+ 4  outside the subset      intersection types, all four
+ 3  is not callable         a function declared with `const f = ...` and used
+                            before the declaration is read
+ 3  is not a set of property names
+ 3  cannot take a           `Array.from` over an array-like
+ 2  has no method           a member on a union the checker has not narrowed
+ 2  unknown type            `Parameters`
+ 2  a numeric literal type
+ 2  missing property
+ 2  cannot compare
+ 9  one each
 ```
 
 Two things about that list are worth saying. Nothing in it is a union, a
 record, a generic, a mapped type, a conditional type, an `unknown`, a weak
-table or a regular expression: those are built. And nothing in it is a
-divergence. Every one is a refusal naming what it refused, which is the
-contract.
+table, a regular expression, an `interface extends` or a node module: those are
+built. And nothing in it is a divergence. Every one is a refusal naming what it
+refused, which is the contract.
+
+**Four modules were unblocked and then went up rather than down**, which is the
+shape to expect: `install.ts` and `plugins.ts` were one error each because the
+checker stopped at their first import, and reading past it found what was
+behind. `os.homedir` was that import for one and `node:module` for the other.
+
+**The node surface is no longer what is in the way.** `os`, `path`, `process`,
+`fs`'s synchronous half, `readline`, `readline/promises` and `module` are built,
+in full rather than in the pieces a first example needed. Each is measured
+against both engines rather than assumed. `benchmarks/micro/` carries
+`nodepath` at 34 ms against bun's 72 and node's 133, `readline` at 8 against 55
+and 28, `nodeproc` at 10 against 14 and 90, and `nodefs` at 19 against 28 and
+42. What is left is the type system.
 
 ## What was built, and what it is measured at
 
@@ -194,16 +211,25 @@ than falling through.
 
 ## What to do first
 
+The node surface, `interface extends` and the typed array statics are done, so
+what is left is the checker. In order of how many modules each unblocks:
+
 1. **A literal against an interface with optional members, through a callback.**
-   Twenty-five of the seventy errors, and the only one of these that is a
-   design question rather than a line: the hint has to reach a callback's
-   return from the enclosing function's declared return type.
-2. **`os.homedir` and `Int32Array`.** Four modules become clean.
-3. **`node:readline/promises` and `node:module`**, which is the whole of
-   `prompt.ts` and `plugins.ts`.
-4. **`Array.from` over a `Set` and over `{ length: n }`.**
-5. The rest, each of which is a compiler error naming what it wants.
-6. Then the tests under `src/__tests__/`, then `bench/parse.bench.ts` ported to
+   Twenty-eight of the eighty-one, and the only one of these that is a design
+   question rather than a line: the hint has to reach a callback's return from
+   the enclosing function's declared return type.
+2. **Intersection types**, `A & B`. Four errors and two modules, and the same
+   merge `interface extends` already does: one layout holding both sets of
+   fields, with a name in both required to agree.
+3. **`Parameters<typeof f>`**, which is the parameter list of a function type
+   as a tuple. Two modules, and it needs the numeric literal index with it.
+4. **Narrowing through an optional chain**, so that
+   `opts?.x === undefined ? a : opts.x` sees what the test proved.
+   `typeof x === "number"` over a `number | undefined` is the same shape and is
+   done; this is the chained one.
+5. **`Array.from({ length: n })`**, an array-like rather than an iterable.
+6. The rest, each of which is a compiler error naming what it wants.
+7. Then the tests under `src/__tests__/`, then `bench/parse.bench.ts` ported to
    a plain timing loop, then `just ready`.
 
 Two traps this file did not have. **A container of a new type needs its element

@@ -133,7 +133,8 @@ object to link.
 
 What resolves: relative paths, `node_modules` including scoped packages and
 subpaths, a package's `exports`, `module` or `main`, and the `node:` builtins
-in `src/modules.rs`. A specifier written `./m.js` finds `./m.ts`, which is what
+in `MODULES` in `src/api/mod.rs`, which is the same list `module.isBuiltin`
+answers from. A specifier written `./m.js` finds `./m.ts`, which is what
 `moduleResolution: nodenext` does. `export` in every form, including
 `export default`, `export { a as b } from`, and `export *`. `import * as m`
 resolves at compile time, so `m.parse(s)` is the direct call `parse(s)` is.
@@ -155,6 +156,50 @@ A `.d.ts` contributes types and nothing else. Importing a value from one is a
 compile error naming it, because there is no code behind the declaration to
 call, and laying out memory according to an assertion is how this segfaults on
 someone else's package.
+
+## The node surface
+
+Every method, static, global and node module is one line in `src/api/`, and
+`infer.rs` and `build.rs` both read it, so the two cannot disagree about arity
+or about what a member lowers to. `tsllvm abi-check` holds that table against
+the runtime's own: a helper a member names has to exist and take the number of
+arguments the member passes it.
+
+What a command-line program is written against is built in full rather than in
+the pieces a first example needed:
+
+- **`node:os`**, every member node has. `cpus()` and `userInfo()` answer
+  records the runtime lays out and the compiler counts, which is what
+  `src/api/record.rs` is for: the fields are fixed, so the layout is known
+  before any program is read, and the counting operations travel to the
+  runtime as an argument rather than the runtime naming a shape. `os.constants`
+  is three namespaces of platform numbers, and a signal one platform has and
+  the other has not is absent there rather than answered wrongly.
+- **`node:path`**, node's own algorithms transcribed rather than
+  reimplemented. The answers are full of cases nobody arrives at twice the same
+  way, and the three that were wrong here before this file existed were
+  `join("/a", "b", "../c")` (concatenated rather than normalised),
+  `resolve("a", "b")` (never reached the working directory) and
+  `basename(p, ".txt")` (the suffix declared and dropped).
+- **`process`**, including `hrtime` and its `bigint`, `memoryUsage`,
+  `cpuUsage`, `resourceUsage`, `nextTick`, `kill`, `umask` and `exitCode`.
+  `main` reads the exit code back only in a program that sets one, so nothing
+  else pays for it. `arch` and `platform` are constants, being settled by what
+  the program is compiled for.
+- **`node:fs`'s synchronous half**, every function of it, reporting through
+  node's own error table rather than `strerror`'s. `ENOENT: no such file or
+  directory, open '/x'` and not `ENOENT: cannot open '/x': No such file or
+  directory`: the same missing file used to read differently depending on
+  which half of `fs` a program called.
+- **`node:readline` and `node:readline/promises`**. A line is a promise and the
+  end of the input is a question about it, which is the pair `for await`
+  already walks for an async generator and a `ReadableStream`, so the loop is
+  the one that was already written. A descriptor no poller will take is read on
+  the loop instead of waited on, because `prog < input.txt` is how a test feeds
+  one and `epoll_ctl` refuses a regular file.
+- **`node:module`**'s two answerable members. The rest load code by a name
+  computed at run time, which a compiler that resolves every import ahead of
+  time does not do, and each says so.
 
 ## WebAssembly
 
@@ -352,6 +397,32 @@ Eisel-Lemire, which is what took the table of readings from 1,691 ms to 699 and
 took `strtod` and the locale it reads its decimal point from off the path.
 `runtime/tests/dec2flt_test.c` holds that against `strtod` over two million
 values.
+
+### The node surface a command-line program is written against
+
+`benchmarks/micro/run.sh`, which generates the input a case declares and feeds
+every engine the same bytes. Milliseconds for the inner loop, lower is better.
+
+| case | tsllvm | bun | node | what it does |
+|---|---:|---:|---:|---|
+| `nodepath` | **34** | 72 | 133 | `join`, `resolve`, `basename`, `dirname`, `extname`, `normalize`, `relative` over six paths |
+| `readline` | **8** | 55 | 28 | 300,000 lines off standard input, one `for await` |
+| `nodeproc` | **10** | 14 | 90 | `process.env`, `pid`, `arch`, `platform`, `hrtime` and `hrtime.bigint` |
+| `nodefs` | **19** | 28 | 42 | `existsSync`, `statSync`, `openSync`, `fstatSync`, `closeSync`, `readdirSync` |
+
+Two of these are worth reading rather than glancing at.
+
+`nodepath` was 264 ms before it was measured, which is worse than both engines.
+Three quarters of that was system time: `join` alone was an array for its
+segments, a string for the concatenation and a string for the normalised
+answer, so a loop that keeps nothing was asking the kernel for memory. Every
+path is now built in a buffer on the stack and allocated once, and a call whose
+arity the compiler knew passes its segments rather than packing them.
+
+`nodefs` is the narrowest win and cannot be much wider: six syscalls an
+iteration and thirteen of its nineteen milliseconds are the kernel's. What the
+three differ in is what each wraps around the same `stat`, which is six
+milliseconds here against bun's fifteen and node's twenty-nine.
 
 ### Reading the table honestly
 
