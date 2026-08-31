@@ -287,11 +287,25 @@ impl<'a> Builder<'a> {
                 // so this is a re-tag rather than a move. Where the two agree,
                 // which is the same type twice, it is nothing.
                 let (from, to) = (self.a.tagged_slots(&g), self.a.tagged_slots(&w));
+                // A member the target does not name exactly may still have a
+                // tag there by its shape: an `unknown`'s array member stands
+                // for any array, so a `string[]` inside a sum lands on it and
+                // the value is still the pointer it was.
                 let arms: Vec<(u8, u8)> = match (from, to) {
                     (Some(f), Some(t)) => f
                         .iter()
                         .filter_map(|(m, _, tag)| {
-                            t.iter().find(|(n, _, _)| n == m).map(|(_, _, g2)| (*tag, *g2))
+                            let by_shape = || {
+                                (w == Ty::Unknown)
+                                    .then(|| crate::ty::unknown_member_for(m))
+                                    .flatten()
+                            };
+                            t.iter()
+                                .find(|(n, _, _)| n == m)
+                                .or_else(|| {
+                                    by_shape().and_then(|u| t.iter().find(|(n, _, _)| *n == u))
+                                })
+                                .map(|(_, _, g2)| (*tag, *g2))
                         })
                         .filter(|(a, b)| a != b)
                         .collect(),
@@ -330,8 +344,7 @@ impl<'a> Builder<'a> {
             if let Some(m) = self.tagged_member_for(&g, want.inner()) {
                 let mr = if m.is_num() { Repr::F64 } else { wr };
                 let o = self.materialise(rv, ty, repr);
-                let rv = self.sum_get(&g, &m, o);
-                let got = self.into_temp(rv, m.clone(), mr);
+                let got = self.tagged_member_read(&g, &m, o, mr);
                 return self.convert(RValue::Use(got), m, mr, want, wr);
             }
             return (rv, ty, repr);
@@ -446,6 +459,79 @@ impl<'a> Builder<'a> {
             .find(|m| *m == ty)
             .or_else(|| members.iter().find(|m| ty.assignable_to(m)))
             .cloned()
+            // An `unknown`'s array member stands for any array and its record
+            // member for any record, so a `string[]` goes in under the tag its
+            // shape gives it and comes back out under the same one.
+            .or_else(|| {
+                (*of == Ty::Unknown)
+                    .then(|| crate::ty::unknown_member_for(ty))
+                    .flatten()
+                    .filter(|m| members.contains(m))
+            })
+    }
+
+    /// `x === y` where one side is a tagged cell and the other is a value of
+    /// one of its members.
+    ///
+    /// A member the tagged type does not name can never be in the cell, so the
+    /// answer is a constant. Otherwise the encoding decides: `null` and the
+    /// two booleans are singletons and an object is itself, so all three are
+    /// the word compared against the word the widening would have built. A
+    /// string is its contents and a number is a cell of its own, and those two
+    /// go to a helper.
+    fn tagged_eq(
+        &mut self,
+        tagged: (Operand, Ty),
+        other: (Operand, Ty, Repr),
+        eq: bool,
+        out: (Ty, Repr),
+    ) -> (RValue, Ty, Repr) {
+        let (tv, tt) = tagged;
+        let (ov, ot, or_) = other;
+        let (ty, repr) = out;
+        let of = tt.inner().clone();
+        let not = |v: RValue, s: &mut Self| {
+            if eq {
+                v
+            } else {
+                let o = s.into_temp(v, Ty::Bool, Repr::Int);
+                RValue::Unary(UnOp::Not, o)
+            }
+        };
+        let Some(m) = self.tagged_member_for(&of, ot.inner()) else {
+            return (RValue::Use(Operand::Const(Const::Bool(!eq))), Ty::Bool, Repr::Int);
+        };
+        let Some((slot, tag)) = self.a.slot_of(&of, &m) else {
+            return (RValue::Use(Operand::Const(Const::Bool(!eq))), Ty::Bool, Repr::Int);
+        };
+        let tag = Operand::Const(Const::Int(i64::from(tag)));
+        match m {
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                let (rv, t, r) =
+                    self.convert(RValue::Use(ov), ot, or_, &Ty::Str, Repr::F64);
+                let s = self.materialise(rv, t, r);
+                let c = self.rt_call("ts_sum_eq_str", vec![tv, s, tag], Ty::Bool, Repr::Int);
+                let c = not(c, self);
+                (c, Ty::Bool, Repr::Int)
+            }
+            Ty::Num => {
+                let d = self.coerce(ov, ot, or_, Repr::F64);
+                let c = self.rt_call("ts_sum_eq_num", vec![tv, d, tag], Ty::Bool, Repr::Int);
+                let c = not(c, self);
+                (c, Ty::Bool, Repr::Int)
+            }
+            _ => {
+                let (rv, t, r) = self.convert(RValue::Use(ov), ot, or_, &m, or_);
+                let o = self.materialise(rv, t, r);
+                let Some((_, tagn)) = self.a.slot_of(&of, &m) else {
+                    return (RValue::Use(Operand::Const(Const::Bool(!eq))), Ty::Bool, Repr::Int);
+                };
+                let w =
+                    self.into_temp(RValue::SumNew { tag: tagn, slot, value: o }, of, Repr::F64);
+                let op = if eq { BinOp::Eq } else { BinOp::Ne };
+                (RValue::Binary(op, tv, w), ty, repr)
+            }
+        }
     }
 
     /// How an element of `T[]` is held. Only `number` has a choice, and it is
@@ -1043,6 +1129,37 @@ impl<'a> Builder<'a> {
                         (RValue::Unary(UnOp::Not, v), Ty::Bool, Repr::Int)
                     }
                 });
+            }
+        }
+
+        // A tagged value compared with one of its members. What the cell
+        // holds is the member's own value, so the comparison is the member's:
+        // two strings by their contents, two numbers by their doubles, and
+        // everything else by the identity the pointer already carries.
+        //
+        // Falling through instead emitted an `icmp` between a pointer and an
+        // `i1`, which the module refused to assemble; where the types happened
+        // to line up it compared a fresh cell's address, so `u === "a"` was
+        // false for every string.
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            let tagged = |t: &Ty| matches!(t.inner(), Ty::Sum(_) | Ty::Unknown);
+            let pair = match (tagged(&lt), tagged(&rt)) {
+                (true, false) => Some(((l.clone(), lt.clone()), (r.clone(), rt.clone(), rr))),
+                (false, true) => Some(((r.clone(), rt.clone()), (l.clone(), lt.clone(), lr))),
+                _ => None,
+            };
+            // `=== null` and `=== undefined` already compare the word itself:
+            // the singleton and the null pointer are what a tagged value holds
+            // for those, under a tag of zero.
+            if let Some(((tv, tt), (ov, ot, or_))) = pair {
+                if !matches!(ot.inner(), Ty::Null | Ty::Undef | Ty::Never) {
+                    return Ok(self.tagged_eq(
+                        (tv, tt),
+                        (ov, ot, or_),
+                        op == BinOp::Eq,
+                        (ty, repr),
+                    ));
+                }
             }
         }
 

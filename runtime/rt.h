@@ -347,9 +347,35 @@ static inline int64_t u16_len_of(const char *d, int64_t n) {
 // Whoever builds the array decides. That is what keeps a borrowed payload
 // (`Map.keys()` hands back the map's own keys) from being released by an array
 // that never took a reference to it.
+// What one element of a payload is, for the one reader that cannot know it
+// statically: an `unknown` holding an array or a record. The tag on such a
+// value says only that it is an array, so the array itself has to say what its
+// slots mean before one can be read out as an `unknown` or written back into.
+//
+// `src/rt/mod.rs::any_kind` is the other half and `abi-check` holds the two
+// together. Zero is what a payload nobody described answers, and the compiler
+// refuses to widen such a container into an `unknown` rather than letting a
+// read of one guess.
+enum {
+  TSI_ANY_NONE = 0,
+  // The slots are already `unknown`s: what `JSON.parse` builds, and the case
+  // where reading one back is the load it always was.
+  TSI_ANY_UNKNOWN,
+  TSI_ANY_STR,
+  TSI_ANY_F64,
+  TSI_ANY_INT,
+  TSI_ANY_BOOL,
+  TSI_ANY_ARR,
+  TSI_ANY_REC,
+};
+
 typedef struct TsElemOps {
   void (*dup)(void *);
   void (*drop)(void *);
+  // One of `TSI_ANY_*`. Not a function pointer pair, because the six answers
+  // are the same in every program and a switch here folds where a call could
+  // not.
+  int32_t any;
 } TsElemOps;
 
 // A typed array's element width, as the compiler's `ty::Prim` numbers it.
@@ -523,6 +549,13 @@ void ts_set_unknown_layout(void *true_v, void *false_v, const int32_t *tags,
 // message naming itself.
 static inline int tsi_unknown_ready(void);
 
+// Whether the container a tagged `unknown` holds is one whose slots are
+// `unknown`s. The tag says which of the two shapes it is and nothing about
+// what is inside, so every reading of the payload asks this first and a
+// container that reached the `unknown` from a typed value stops the program.
+void tsi_unknown_array_check(const void *bare);
+void tsi_unknown_record_check(const void *bare);
+
 // A pointer under one of those tags. The block is sixteen-byte aligned and the
 // payload eight past one, so the bits are free.
 static inline void *tsi_unknown(const void *p, int slot) {
@@ -540,10 +573,17 @@ void *ts_closure_new(void *code, void *env);
 void ts_closure_drop(void *p);
 void ts_box_drop(void *p);
 
-#define TS_ELEM_OPS(table, type, dup, drop)              \
+// A table holds `void (*)(void *)`, and the counting functions take their own
+// pointer type. Casting between the two is undefined even where every ABI
+// passes pointers the same way, and it is what control-flow integrity checks
+// for, so each entry gets a shim the optimiser inlines rather than a cast.
+#define TS_ELEM_OPS_ANY(table, type, dup, drop, any)     \
   static void table##_dup(void *p) { dup((type *)p); }   \
   static void table##_drop(void *p) { drop((type *)p); } \
   extern const TsElemOps table;                          \
-  const TsElemOps table = { table##_dup, table##_drop }
+  const TsElemOps table = { table##_dup, table##_drop, any }
+
+#define TS_ELEM_OPS(table, type, dup, drop) \
+  TS_ELEM_OPS_ANY(table, type, dup, drop, TSI_ANY_NONE)
 
 #endif

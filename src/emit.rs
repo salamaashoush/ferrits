@@ -489,9 +489,10 @@ impl<'a> Emitter<'a> {
                     "ts_obj_dup".to_string()
                 }
             };
+            let any = crate::rt::any_kind(&ty, false);
             let _ = writeln!(
                 m,
-                "@{sym} = internal unnamed_addr constant %TsElemOps {{ ptr @{dup}, ptr @{drop} }}"
+                "@{sym} = internal unnamed_addr constant %TsElemOps {{ ptr @{dup}, ptr @{drop}, i32 {any} }}"
             );
         }
 
@@ -1062,6 +1063,28 @@ impl<'a> Emitter<'a> {
         sym.to_string()
     }
 
+    /// The table a container names for its slots, which is the one it walks
+    /// its payload with wherever there is one.
+    ///
+    /// An element type that owns nothing still gets a table here: an `unknown`
+    /// holding an array knows only that it is one, so the array itself is the
+    /// only thing that can say what its slots mean. Those tables carry neither
+    /// `dup` nor `drop`, which is what keeps the payload unwalked, and they go
+    /// only to a container: a promise or a stream handed one would call
+    /// through the null it holds.
+    fn any_ops_symbol(&mut self, elem: &Ty) -> String {
+        let sym = self.elem_ops_symbol(elem);
+        if sym != "null" {
+            return sym;
+        }
+        match crate::rt::any_kind(elem, self.a.elem_repr(elem) == Repr::Int) {
+            3 => self.rt_eops("@ts_elem_f64"),
+            4 => self.rt_eops("@ts_elem_int"),
+            5 => self.rt_eops("@ts_elem_bool"),
+            _ => "null".into(),
+        }
+    }
+
     /// The `TsElemOps` constant an array of this element type walks its
     /// payload with, or `null` where the elements are not counted.
     ///
@@ -1103,7 +1126,12 @@ impl<'a> Emitter<'a> {
             }
             Ty::Group(_) => self.rt_eops("@ts_elem_group"),
             Ty::Promise(_) => self.rt_eops("@ts_elem_promise"),
-            Ty::Map(..) | Ty::Dict(_) | Ty::Set(_) => self.rt_eops("@ts_elem_map"),
+            // A record and a map are one runtime object under two types, and
+            // only the first is what an `unknown` calls a record: reading a
+            // `Map` out of one is the described box. So the pair is shared and
+            // the word beside it is not.
+            Ty::Dict(_) => self.rt_eops("@ts_elem_rec"),
+            Ty::Map(..) | Ty::Set(_) => self.rt_eops("@ts_elem_map"),
             Ty::Fn(_) => self.rt_eops("@ts_elem_closure"),
             // A union in a container is counted like any other object the
             // compiler laid out. Without this the element operations were
@@ -2451,6 +2479,7 @@ impl<'a> Emitter<'a> {
                 format!("@{n}")
             }
             Const::ElemOps(t) => self.elem_ops_symbol(t),
+            Const::AnyOps(t) => self.any_ops_symbol(t),
             Const::BigIntSlot(i) => {
                 let sym = format!("@ts.bigint.{i}");
                 if self.bigint_slots.insert(*i) {
@@ -2626,7 +2655,7 @@ impl<'a> Emitter<'a> {
         let (size, _) = elem.layout(elem_repr);
         self.rt_used("ts_array_new");
         let arr = self.t();
-        let eops = self.elem_ops_symbol(elem);
+        let eops = self.any_ops_symbol(elem);
         self.line(format!(
             "{arr} = call ptr @ts_array_new(i64 {size}, i64 {}, ptr {eops})",
             items.len()
@@ -3196,6 +3225,7 @@ fn const_ll(c: &Const) -> String {
         | Const::FnRef(_)
         | Const::Global(_)
         | Const::ElemOps(_)
+        | Const::AnyOps(_)
         | Const::BigIntSlot(_) => "ptr".into(),
     }
 }
@@ -3376,7 +3406,7 @@ pub const PRELUDE: &str = r#"
 ; Each one is declared where it is used rather than listed here, because a
 ; list here drifted from the uses and produced IR naming a symbol the module
 ; had never heard of.
-%TsElemOps = type { ptr, ptr }
+%TsElemOps = type { ptr, ptr, i32 }
 
 ; The bytes an `ArrayBuffer` owns, and the wasm memory that is one under a
 ; surface of its own. Both are here rather than reached through a helper

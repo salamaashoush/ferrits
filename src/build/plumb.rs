@@ -282,6 +282,36 @@ impl<'a> Builder<'a> {
         RValue::SumGet { value, ty: member.clone(), slot }
     }
 
+    /// One member read out of a tagged cell, asking a container first.
+    ///
+    /// For a sum the load is the whole of it: a sum names its members exactly,
+    /// so the tag that got here proved the type. An `unknown`'s array tag is
+    /// any array and its record tag is any record, so what the tag proved is
+    /// the shape; the container is asked what its slots hold before any of
+    /// them is read as a tagged word.
+    pub(in crate::build) fn tagged_member_read(
+        &mut self,
+        of: &Ty,
+        member: &Ty,
+        value: Operand,
+        repr: Repr,
+    ) -> Operand {
+        let guard = if *of == Ty::Unknown {
+            match member {
+                Ty::Array(_) => Some("ts_unknown_array"),
+                Ty::Dict(_) => Some("ts_unknown_record"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let rv = match guard {
+            Some(h) => self.rt_call(h, vec![value], member.clone(), repr),
+            None => self.sum_get(of, member, value),
+        };
+        self.into_temp(rv, member.clone(), repr)
+    }
+
     pub(in crate::build) fn into_temp(&mut self, rv: RValue, ty: Ty, repr: Repr) -> Operand {
         let t = self.temp(ty, repr);
         self.emit(StmtKind::Assign(Place::Local(t), rv));

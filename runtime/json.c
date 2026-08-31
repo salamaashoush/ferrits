@@ -1553,6 +1553,13 @@ void ts_json_unknown(void *w, void *v) {
       ts_json_bool(w, bare == tsi_unknown_true);
     } else {
       int is_obj = slot == TSI_UNK_REC;
+      // The tag says which of the two shapes this is and nothing about what
+      // its slots hold, so a container that reached the `unknown` from a
+      // typed value would be walked as tagged words it never held. See
+      // `ts_unknown_array`, which is the same question asked where a program
+      // narrows one.
+      if (is_obj) tsi_unknown_record_check(bare);
+      else tsi_unknown_array_check(bare);
       if (is_obj) ts_json_obj_open(w);
       else ts_json_arr_open(w);
       if (n == cap) {

@@ -1000,6 +1000,42 @@ pub fn unknown_members() -> Vec<Ty> {
     ]
 }
 
+/// Which of `unknown`'s members a value of this type is held as, when the tag
+/// falls out of the value's shape.
+///
+/// The array member stands for any array and the record member for any record:
+/// the tag says which of the two shapes it is and nothing about what is
+/// inside, and the container itself carries the word that says what its slots
+/// hold. So widening one moves nothing, and a
+/// `string | number | boolean | string[]` becoming an `unknown` is a change of
+/// tag rather than a walk.
+pub fn unknown_member_for(t: &Ty) -> Option<Ty> {
+    match t {
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Some(Ty::Str),
+        Ty::Num => Some(Ty::Num),
+        Ty::Bool => Some(Ty::Bool),
+        Ty::Null => Some(Ty::Null),
+        Ty::Array(e) if describable(e) => Some(Ty::Array(Box::new(Ty::Unknown))),
+        Ty::Dict(e) if describable(e) => Some(Ty::Dict(Box::new(Ty::Unknown))),
+        _ => None,
+    }
+}
+
+/// Whether a container of this element type can say what its slots hold.
+///
+/// `rt::any_kind` is the word it would carry and zero means there is none: an
+/// array of `Date` has slots nothing can read back as an `unknown`, so it is
+/// refused where it is widened rather than where it is read.
+pub fn describable(elem: &Ty) -> bool {
+    if crate::rt::any_kind(elem, false) == 0 {
+        return false;
+    }
+    match elem.inner() {
+        Ty::Array(e) | Ty::Dict(e) => describable(e),
+        _ => true,
+    }
+}
+
 /// The two doubles that stand for `undefined` and `null` in an optional number.
 ///
 /// A `number | undefined` is a double rather than a pointer to one. There is no

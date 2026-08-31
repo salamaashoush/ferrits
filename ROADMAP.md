@@ -328,9 +328,11 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
 
 These are compile errors with a specific message, never silent divergence:
 
-- `any`, and generics. `unknown` is built and is the six shapes
-  `ty::unknown_members` names; a `Date` or a class instance inside one is a
-  compile error naming the type
+- `any`, and generics. `unknown` holds a string, a number, a boolean, `null`,
+  any array and any record; a `Date`, a class instance or a `Map` inside one is
+  a compile error naming the type, and so is an array or a record whose
+  elements are one of those, `rt::any_kind` being what says a container can
+  describe its own slots
 - unions other than `T | null`, `T | undefined`, string literals, and
   discriminated unions of object shapes. Each rejection names the member that
   made it one
@@ -473,6 +475,19 @@ things it is waiting on. What is left before Express is `Buffer`, a general
 `EventEmitter` over a declared event list, and node's own stream classes, in
 that order; `NEXT-HTTP.md` carries why each is where it is.
 
+**1a. Reading an array out of an `unknown` without asking it first.** The one
+divergence the top type left, and the design is written rather than open. A
+container already carries the word that says what its slots hold, which is what
+`rt::any_kind` computes and what the narrowing checks; what is missing is the
+other half, an element read that dispatches on that word and boxes rather than
+loading. The cost is that every `unknown[]` read becomes a call where it is a
+load today, so it needs the read to be dynamic only where the array might be
+foreign, which means a type of its own for an array narrowed out of an
+`unknown` rather than reusing `Array<Unknown>`. Its surface is the small one a
+program actually uses on such a value: the length, the index, `map`, `join` and
+the iteration, each a helper, and a member not on the list a compile error
+naming it.
+
 **2. `fetch`.** Last, because it needs all three: a client, `URL`, streams for
 the body, and connection pooling.
 
@@ -505,6 +520,18 @@ Every one of these is a place where the observable result is not node's. They
 are here rather than in a comment because the contract says an approximation
 that nobody wrote down is the failure mode, not the approximation.
 
+- **The slots of an array or a record inside an `unknown` are read only if it
+  went in as one of `unknown`s.** The tag says which of the two shapes it is
+  and nothing about what the slots hold, which is what lets a `string[]` cross
+  into an `unknown` for the cost of an `or` and keeps the array's identity
+  rather than copying it. Reading a `TsString *` slot as a tagged word answers
+  whatever its low three bits are, so the container is asked first, in the
+  three places a payload is walked: the narrowing, the printer and
+  `JSON.stringify`. One that came from a typed value throws a `TypeError`
+  naming itself, where node reads it and answers its elements.
+  `examples/divergent/unknown_array.ts` is the case, and everything the tag
+  alone can answer, `Array.isArray`, `typeof`, identity and a comparison with
+  `undefined`, agrees with node.
 - **A document nested deeper than ten thousand is refused**, as a `RangeError`,
   where node and bun read a million. The reader is iterative and could read one
   too; what cannot is letting it go again, a nested container's release being

@@ -275,10 +275,27 @@ impl<'a> Infer<'a> {
             // member's own and means the same thing in both.
             (Ty::Sum(_) | Ty::Unknown, Ty::Sum(_) | Ty::Unknown) => {
                 match (self.a.tagged_members(got), self.a.tagged_members(want)) {
-                    (Some(xs), Some(ys)) => xs.iter().all(|m| ys.contains(m)),
+                    (Some(xs), Some(ys)) => xs.iter().all(|m| {
+                        ys.contains(m)
+                            || (*want == Ty::Unknown
+                                && crate::ty::unknown_member_for(m)
+                                    .is_some_and(|u| ys.contains(&u)))
+                    }),
                     _ => false,
                 }
             }
+            // An `unknown` holds an array under one tag and a record under
+            // another whatever their elements are: the tag says which of the
+            // two shapes it is and nothing about what is inside, and the
+            // container carries the word that says what its slots mean. So
+            // widening one moves nothing, which is what makes a
+            // `string | number | boolean | string[]` into an `unknown` a
+            // change of tag rather than a walk.
+            //
+            // A container whose elements have no such word is refused here.
+            // Reading one back would have to guess, and the alternative to a
+            // divergence is stopping.
+            (Ty::Array(e) | Ty::Dict(e), Ty::Unknown) => crate::ty::describable(e),
             // A member of a tagged type is a value of it, and so is `undefined`
             // for an `unknown`, whose absent case is the null pointer. Nothing
             // goes the other way: which member is in the cell is not known

@@ -80,6 +80,41 @@ pub fn elem_kind(t: &crate::ty::Ty, int_repr: bool) -> i32 {
     }
 }
 
+/// What one slot of a container's payload is, for the reader that cannot know
+/// it statically: an `unknown` holding an array or a record.
+///
+/// The tag on such a value says only that it is an array, so the array has to
+/// say what its slots mean before one can be read out. These are the numbers
+/// `TSI_ANY_*` in `runtime/rt.h` and nothing may reorder them; `abi-check`
+/// holds the two lists together.
+///
+/// Zero is what a payload nobody described answers, and a container whose
+/// elements answer it is refused where a program widens it into an `unknown`,
+/// rather than letting a read of one guess.
+pub fn any_kind(t: &crate::ty::Ty, int_repr: bool) -> i32 {
+    use crate::ty::Ty;
+    match t {
+        // A value that may be absent is a pointer either side: the null
+        // pointer is `undefined` and the singleton is `null`, and both have
+        // the tag zero the encoding gives them. An optional number is a spare
+        // NaN instead, which no tag can be read out of.
+        Ty::Opt(inner, _) if inner.is_ptr() => any_kind(inner, int_repr),
+        Ty::Unknown => 1,
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => 2,
+        Ty::Num => {
+            if int_repr {
+                4
+            } else {
+                3
+            }
+        }
+        Ty::Bool => 5,
+        Ty::Array(_) => 6,
+        Ty::Dict(_) => 7,
+        _ => 0,
+    }
+}
+
 pub struct Rt {
     pub name: &'static str,
     pub ret: &'static str,

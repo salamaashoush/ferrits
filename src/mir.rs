@@ -559,6 +559,15 @@ pub enum Const {
     /// walker. The emitter resolves it, because for a class or an object the
     /// release is a function it emits itself.
     ElemOps(Ty),
+    /// The table a container names for its slots.
+    ///
+    /// Separate from `ElemOps` because a container has a question nothing else
+    /// asks: an `unknown` holding an array knows only that it is one, so the
+    /// array itself has to say what its slots mean. An element type that owns
+    /// nothing still gets a table for that, carrying neither `dup` nor `drop`,
+    /// and a promise or a stream that was handed the same table would call
+    /// through the null it holds.
+    AnyOps(Ty),
     /// Where a `bigint` literal's value is kept, by the index of the string
     /// its digits interned to.
     ///
@@ -967,6 +976,7 @@ impl std::fmt::Display for Const {
             Const::FnRef(n) => write!(f, "fn {n}"),
             Const::Global(n) => write!(f, "@{n}"),
             Const::ElemOps(t) => write!(f, "@eops({t})"),
+            Const::AnyOps(t) => write!(f, "@anyops({t})"),
             Const::BigIntSlot(i) => write!(f, "@bigint#{i}"),
             Const::FrameSize(i) => write!(f, "sizeof(frame {i})"),
         }

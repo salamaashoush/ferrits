@@ -144,11 +144,7 @@ impl<'a> Builder<'a> {
                 // sixty-four bits whatever representation a `number` has
                 // elsewhere in the program.
                 let mr = Repr::F64;
-                let inner = self.into_temp(
-                    self.sum_get(&of, &m, o.clone()),
-                    m.clone(),
-                    mr,
-                );
+                let inner = self.tagged_member_read(&of, &m, o.clone(), mr);
                 self.log_one(inner, &m, mr)?;
                 self.terminate(Term::Goto(join));
             }
@@ -609,11 +605,7 @@ impl<'a> Builder<'a> {
                     // representation instead read a cell of sixty-four bits as
                     // an integer, so `0.1` printed as `0`.
                     let mr = Repr::F64;
-                    let inner = self.into_temp(
-                        self.sum_get(&of, &m, o.clone()),
-                        m.clone(),
-                        mr,
-                    );
+                    let inner = self.tagged_member_read(&of, &m, o.clone(), mr);
                     self.ins_one(inner, &m, mr, depth)?;
                     self.terminate(Term::Goto(join));
                 }

@@ -1,6 +1,8 @@
 // Reference counting, the bump allocator the counts hand blocks back to, and
 // the allocation statistics `--stats` reads.
 #include "rt.h"
+#include "collections.h"
+#include "except.h"
 #include "text.h"
 
 #include <pthread.h>
@@ -306,6 +308,75 @@ void ts_set_unknown_layout(void *true_v, void *false_v, const int32_t *tags,
     tsi_unknown_slot[tags[i] & 7] = (unsigned char)i;
   }
   tsi_unknown_ops = ops;
+}
+
+// A tagged value compared with one of its members, where the member's own
+// equality is not the pointer's.
+//
+// Two strings are equal by their contents, so comparing the tagged word
+// against a string answered false for two equal strings built separately. A
+// number lives in a cell of its own, so every widening makes a fresh address
+// and the pointers never matched at all. The tag is passed rather than looked
+// up because the same encoding serves every sum and each hands its members
+// different numbers.
+int32_t ts_sum_eq_str(void *u, TsString *s, int32_t tag) {
+  if (!u || !s) return u == (void *)s;
+  if ((int32_t)((uintptr_t)u & 7) != tag) return 0;
+  return ts_str_eq((TsString *)((uintptr_t)u & ~(uintptr_t)7), s);
+}
+
+int32_t ts_sum_eq_num(void *u, double d, int32_t tag) {
+  if (!u) return 0;
+  if ((int32_t)((uintptr_t)u & 7) != tag) return 0;
+  double x;
+  memcpy(&x, (void *)((uintptr_t)u & ~(uintptr_t)7), sizeof x);
+  return x == d;
+}
+
+// The array or the record a tagged `unknown` holds, checked to be one whose
+// slots are `unknown`s.
+//
+// The tag says an array and nothing about what is in it, which is what lets a
+// `string[]` be widened into an `unknown` for the cost of an `or`. Coming back
+// out is the other direction and it is not free: the slots of a `string[]` are
+// `TsString *`, and reading one as a tagged word answers whatever its low
+// three bits happen to be. So the container is asked what it holds, and one
+// that holds something else stops the program here rather than answering a
+// value it never had.
+//
+// `ROADMAP.md` carries this under "Divergences, named": node reads the array
+// and answers its elements.
+void tsi_unknown_array_check(const void *bare) {
+  const TsArray *a = bare;
+  if (a && a->eops && a->eops->any == TSI_ANY_UNKNOWN) return;
+  tsi_throw_named("TypeError",
+                  "this array reached the `unknown` from a typed value, so its "
+                  "elements cannot be read back as `unknown`");
+}
+
+void tsi_unknown_record_check(const void *bare) {
+  const TsMap *m = bare;
+  if (m && tsi_map_vops(m) && tsi_map_vops(m)->any == TSI_ANY_UNKNOWN) return;
+  tsi_throw_named("TypeError",
+                  "this record reached the `unknown` from a typed value, so its "
+                  "values cannot be read back as `unknown`");
+}
+
+TsArray *ts_unknown_array(void *u) {
+  TsArray *a = (TsArray *)((uintptr_t)u & ~(uintptr_t)7);
+  tsi_unknown_array_check(a);
+  // The convention is that a helper handing a value back is handing back a
+  // reference: the caller releases what it is given, and the `unknown` it was
+  // read out of is very often released first.
+  ts_array_dup(a);
+  return a;
+}
+
+TsMap *ts_unknown_record(void *u) {
+  TsMap *m = (TsMap *)((uintptr_t)u & ~(uintptr_t)7);
+  tsi_unknown_record_check(m);
+  ts_map_dup(m);
+  return m;
 }
 
 void *ts_alloc(int64_t size) {

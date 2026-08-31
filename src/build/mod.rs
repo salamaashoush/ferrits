@@ -501,7 +501,7 @@ fn json_key_order(sh: &crate::infer::Shape) -> Vec<String> {
 }
 
 fn elem_ops_operand(elem: &Ty) -> Operand {
-    Operand::Const(Const::ElemOps(elem.clone()))
+    Operand::Const(Const::AnyOps(elem.clone()))
 }
 
 /// Which of `then`, `catch` and `finally` a reaction is. All three are the same

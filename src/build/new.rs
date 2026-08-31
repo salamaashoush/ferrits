@@ -482,7 +482,7 @@ impl<'a> Builder<'a> {
                 vec![
                     Operand::Const(Const::Int(p.size())),
                     len,
-                    Operand::Const(Const::ElemOps(Ty::Num)),
+                    Operand::Const(Const::AnyOps(Ty::Num)),
                 ],
                 ty.clone(),
                 Repr::F64,

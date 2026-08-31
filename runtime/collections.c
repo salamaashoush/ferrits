@@ -55,7 +55,7 @@ void ts_array_drop(TsArray *a) {
     rc_fail("drop of an array with a corrupt kind, probably already freed", a);
 #endif
   if (--a->rc > 0) return;
-  if (a->eops) {
+  if (a->eops && a->eops->drop) {
     for (int64_t i = 0; i < a->len; i++)
       a->eops->drop(ts_load_ptr(a->data + i * a->elem_size));
   }
@@ -91,7 +91,7 @@ void ts_array_drop(TsArray *a) {
 /// release its payload must not retain it either, and one that will must,
 /// whichever array the bytes were copied from.
 static void array_retain_all(TsArray *r) {
-  if (!r->eops) return;
+  if (!r->eops || !r->eops->dup) return;
   for (int64_t i = 0; i < r->len; i++)
     r->eops->dup(ts_load_ptr(r->data + i * r->elem_size));
 }
@@ -99,17 +99,7 @@ static void array_retain_all(TsArray *r) {
 // The element operations for the types the runtime itself builds arrays of.
 // The compiler names these directly; a class gets one emitted alongside its
 // release function.
-// A table holds `void (*)(void *)`, and the counting functions take their own
-// pointer type. Casting between the two is undefined even where every ABI
-// passes pointers the same way, and it is what control-flow integrity checks
-// for, so each entry gets a shim the optimiser inlines rather than a cast.
-#define TS_ELEM_OPS(table, type, dup, drop)              \
-  static void table##_dup(void *p) { dup((type *)p); }   \
-  static void table##_drop(void *p) { drop((type *)p); } \
-  extern const TsElemOps table;                          \
-  const TsElemOps table = { table##_dup, table##_drop }
-
-TS_ELEM_OPS(ts_elem_str, TsString, ts_str_dup, ts_str_drop);
+TS_ELEM_OPS_ANY(ts_elem_str, TsString, ts_str_dup, ts_str_drop, TSI_ANY_STR);
 
 // Whether a string array holds this string. `includes` on an array is emitted
 // as a loop, because the comparison depends on the element type; this is the
@@ -122,7 +112,7 @@ int32_t ts_str_array_has(TsArray *a, TsString *s) {
   }
   return 0;
 }
-TS_ELEM_OPS(ts_elem_array, TsArray, ts_array_dup, ts_array_drop);
+TS_ELEM_OPS_ANY(ts_elem_array, TsArray, ts_array_dup, ts_array_drop, TSI_ANY_ARR);
 void ts_iter_dup(TsIter *it);
 void ts_iter_drop(TsIter *it);
 TS_ELEM_OPS(ts_elem_iter, TsIter, ts_iter_dup, ts_iter_drop);
@@ -462,8 +452,8 @@ typedef struct TsMap {
 
 static void map_release_entry(TsMap *m, MapEntry *e) {
   if (m->key_kind == TS_MAP_KEY_STR) ts_str_drop(e->ks);
-  else if (m->key_kind == TS_MAP_KEY_OBJ && m->kops) m->kops->drop(e->ks);
-  if (m->vops) {
+  else if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->drop) m->kops->drop(e->ks);
+  if (m->vops && m->vops->drop) {
     void *v;
     memcpy(&v, &e->val, 8);
     m->vops->drop(v);
@@ -655,7 +645,7 @@ uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
   if (found) {
     // The entry keeps its original key, and the caller is about to overwrite
     // the value through this slot, so the one already there is let go here.
-    if (m->vops) {
+    if (m->vops && m->vops->drop) {
       void *v;
       memcpy(&v, found, 8);
       m->vops->drop(v);
@@ -683,7 +673,7 @@ uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
   if ((m->len + 1) * 4 > m->index_cap * 3) map_reindex(m, m->index_cap * 2);
   uint32_t h = map_hash(m, kn, ks);
   if (m->key_kind == TS_MAP_KEY_STR) ts_str_dup(ks);
-  else if (m->key_kind == TS_MAP_KEY_OBJ && m->kops) m->kops->dup(ks);
+  else if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->dup) m->kops->dup(ks);
   MapEntry *e = &m->entries[m->used];
   e->kn = kn;
   e->ks = ks;
@@ -764,6 +754,24 @@ void ts_map_drop(TsMap *m) {
 }
 
 TS_ELEM_OPS(ts_elem_map, TsMap, ts_map_dup, ts_map_drop);
+
+// A table's value operations, for the one caller outside this file that has to
+// ask: `ts_unknown_record` checks that a record narrowed out of an `unknown`
+// holds `unknown`s. `TsMap` is opaque everywhere else and stays so.
+const TsElemOps *tsi_map_vops(const TsMap *m) { return m->vops; }
+// The same table under a second name, because a `Record<string, T>` and a
+// `Map<K, V>` are one runtime object under two types and only the first is
+// what an `unknown` calls a record. Reading a map out of one is the described
+// box, not this.
+TS_ELEM_OPS_ANY(ts_elem_rec, TsMap, ts_map_dup, ts_map_drop, TSI_ANY_REC);
+
+// Element types that own nothing, which had no table at all until a container
+// of them had to be able to say what its slots mean. `dup` and `drop` are
+// still absent, so nothing walks the payload; what the table carries is the
+// one word that makes a read through an `unknown` possible.
+const TsElemOps ts_elem_f64 = { NULL, NULL, TSI_ANY_F64 };
+const TsElemOps ts_elem_int = { NULL, NULL, TSI_ANY_INT };
+const TsElemOps ts_elem_bool = { NULL, NULL, TSI_ANY_BOOL };
 
 /// Dense snapshot of the live entries, so iteration is a plain array walk.
 ///
@@ -1302,7 +1310,7 @@ void ts_map_extend(TsMap *into, TsMap *from) {
     void *slot = ts_map_insert(into, e->kn, e->ks);
     // The slot holds whatever the map holds: a counted value takes a
     // reference, and raw bits are copied as they are.
-    if (into->vops) {
+    if (into->vops && into->vops->dup) {
       void *v;
       memcpy(&v, &e->val, 8);
       into->vops->dup(v);

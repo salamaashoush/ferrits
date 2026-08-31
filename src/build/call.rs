@@ -472,7 +472,7 @@ impl<'a> Builder<'a> {
                                         vec![
                                             Operand::Const(Const::Int(8)),
                                             len,
-                                            Operand::Const(Const::ElemOps((*elem).clone())),
+                                            Operand::Const(Const::AnyOps((*elem).clone())),
                                         ],
                                         ty.clone(),
                                         repr,

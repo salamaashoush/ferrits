@@ -19,6 +19,7 @@ uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks);
 // slots, tombstones included, and a slot that is not live answers zero.
 int64_t tsi_map_slots(const TsMap *m);
 int tsi_map_at(const TsMap *m, int64_t i, TsString **key, void **val);
+const TsElemOps *tsi_map_vops(const TsMap *m);
 void ts_map_dup(TsMap *m);
 void ts_map_drop(TsMap *m);
 
@@ -33,6 +34,11 @@ void ts_iter_drop(TsIter *it);
 uint32_t tsi_hash_bytes(const char *p, int64_t n);
 
 extern const TsElemOps ts_elem_str;
+extern const TsElemOps ts_elem_map;
+extern const TsElemOps ts_elem_rec;
+extern const TsElemOps ts_elem_f64;
+extern const TsElemOps ts_elem_int;
+extern const TsElemOps ts_elem_bool;
 extern const TsElemOps ts_elem_array;
 extern const TsElemOps ts_elem_iter;
 

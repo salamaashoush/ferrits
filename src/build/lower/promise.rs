@@ -395,7 +395,7 @@ impl<'a> Builder<'a> {
             vec![
                 Operand::Const(Const::Int(8)),
                 n.clone(),
-                Operand::Const(Const::ElemOps(Ty::Class("Error".into()))),
+                Operand::Const(Const::AnyOps(Ty::Class("Error".into()))),
             ],
             errs_ty.clone(),
             Repr::F64,
@@ -557,7 +557,7 @@ impl<'a> Builder<'a> {
             vec![
                 Operand::Const(Const::Int(8)),
                 n.clone(),
-                Operand::Const(Const::ElemOps(elem.clone())),
+                Operand::Const(Const::AnyOps(elem.clone())),
             ],
             arr_ty.clone(),
             Repr::F64,

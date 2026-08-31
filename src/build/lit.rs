@@ -440,11 +440,7 @@ impl<'a> Builder<'a> {
                     // Every member is read out of the cell in the form it was
                     // stored in, and a `number` goes in as a double.
                     let mr = Repr::F64;
-                    let inner = self.into_temp(
-                        self.sum_get(&of, &m, o.clone()),
-                        m.clone(),
-                        mr,
-                    );
+                    let inner = self.tagged_member_read(&of, &m, o.clone(), mr);
                     match &m {
                         Ty::Array(e) => {
                             let e = (**e).clone();

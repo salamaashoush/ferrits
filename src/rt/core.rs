@@ -53,4 +53,16 @@ pub(super) static MEMBERS: &[Rt] = &[
     // that reaches a helper building an `unknown` calls it.
     rt("ts_set_unknown_layout", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_closure_new", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // A tagged value compared with one of its members, for the two members
+    // whose equality is not their pointer's: a string compares by content and
+    // a number lives in a cell whose address is fresh at every widening. The
+    // tag is an argument because each sum numbers its members differently.
+    rt("ts_sum_eq_str", "i32", &["ptr", "ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_sum_eq_num", "i32", &["ptr", "double", "i32"], Flag::NOUNWIND),
+    // The array or the record a tagged `unknown` holds. The tag says which of
+    // the two shapes it is and nothing about what is inside, so the container
+    // is asked; one that reached the `unknown` from a typed value throws,
+    // there being no reading of its slots as tagged words.
+    rt("ts_unknown_array", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_unknown_record", "ptr", &["ptr"], Flag::NONE),
 ];
