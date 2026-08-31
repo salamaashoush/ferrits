@@ -354,10 +354,54 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       `if (s)` on a `string | undefined` emitted `br i1` against a pointer and
       would not assemble
 
+- [x] AX. A command-line program written against `~/Workspace/clap-ts`
+      compiles, runs, and answers what bun answers byte for byte.
+      `examples/todo.ts` there is a todo list with nested subcommands and an
+      alias, a required positional, typed options with defaults, an enum with
+      allowed values, a repeated option, one backed by an environment
+      variable, a comma-delimited list, a counted flag and a conflict pair.
+      Thirty-six invocations agree with bun on stdout, stderr, exit status and
+      the JSON file the program writes; `todo list` runs in 785 microseconds
+      against bun's 12 milliseconds and node's 25, which is half a millisecond
+      over the cost of starting `/bin/true`.
+
+      The library went from 11 type errors to none and then through eleven
+      refusals in the MIR builder. Four of what those turned up were wrong
+      answers rather than gaps, and each is the same shape: something handed
+      back a reference it had not taken. `styleText` answered with the text
+      unchanged when the stream is not a terminal and returned it borrowed, so
+      a help heading printed as whatever was written over it next. A layout
+      that begins with another had its pointer reused where the shared fields
+      were merely assignable rather than the same thing at run time, so a slot
+      declared `Record<string, ArgDef>` held a run of fields and `ts_map_drop`
+      freed something that was never a map. A body whose declared return
+      admits the absence may fall off the end and was still terminated with
+      `unreachable`, so the last `if` of one ran whichever arm the optimiser
+      folded it into. And `await` of a promise that may not be there read one
+      that was never allocated.
+
+      What the checker grew for it, in order of what each unblocked.
+      `<const T>` keeps the literal types a value was written with and reads
+      each entry at its constraint. A callee is specialised on the layout it
+      was handed, which is the answer a whole-program compiler has where a
+      per-call one has to copy. The spread operator follows tsc's own rule,
+      that a spread argument is either a tuple or goes to a rest parameter. A
+      switch that names every value its discriminant can take needs no
+      `default`. `a === "x" || a === "y"` proves the union on the branch that
+      took it. And assignability is decided coinductively, so a layout that
+      holds itself has an answer
+
 ## Not implemented
 
 These are compile errors with a specific message, never silent divergence:
 
+- a record whose keys are known: `Record<string, T>` with a type per key. A
+  layout has fixed offsets and a record is a hash table, and a mapped type over
+  a record of definitions wants both, the precise type per key for the reader
+  and the table for the code that walks it. `ctx.args.times` is the union a
+  record read answers rather than the `number` its definition asked for, which
+  is what a clap-ts program narrows at each use. Nothing is wrong at run time;
+  what is missing is the precision
 - `any`, and generics. `unknown` holds a string, a number, a boolean, `null`,
   any array and any record; a `Date`, a class instance or a `Map` inside one is
   a compile error naming the type, and so is an array or a record whose
