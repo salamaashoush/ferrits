@@ -17,12 +17,75 @@ impl<'a> Infer<'a> {
         g: &GenericFn<'a>,
     ) -> Ty {
         let Some(args) = self.type_args_for(c, g) else { return Ty::Num };
-        let Some(key) = self.instantiate_fn(c.span, g, args) else { return Ty::Num };
+        let over = self.layout_overrides(c, g, &args);
+        let Some(key) = self.instantiate_fn(c.span, g, args, &over) else { return Ty::Num };
         let scope = self.scope;
         self.a.call_target.insert((scope, c.node_id()), key.clone());
         let Some(sig) = self.a.fns.get(&key).cloned() else { return Ty::Num };
         let what = format!("`{}`", g.name);
         self.tc_sig_call(c, &sig, &what)
+    }
+
+    /// Parameters whose declared layout the argument merely contains, and the
+    /// layout it actually has.
+    ///
+    /// `{ stdout, stderr }` and a `RunIO` share both fields and neither is at
+    /// the other's offset, layout order being alphabetical: `RunIO` is
+    /// `[finish, stderr, stdout, styles]`. A per-call compiler has to copy,
+    /// which loses the value's identity. A whole-program one compiles the
+    /// callee against the layout it was handed, and a parameter that is read
+    /// and never stored costs nothing at run time for it.
+    fn layout_overrides(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        g: &GenericFn<'a>,
+        args: &HashMap<String, Ty>,
+    ) -> Vec<(usize, Ty)> {
+        let save = self.file;
+        self.file = g.file;
+        self.type_params.push(args.clone());
+        let declared = self.param_types(&g.decl.params);
+        self.type_params.pop();
+        self.file = save;
+
+        let mut out = Vec::new();
+        for (i, want) in declared.iter().enumerate() {
+            let Some(e) = c.arguments.get(i).and_then(|a| a.as_expression()) else { continue };
+            if !matches!(want.inner(), Ty::Shape(_)) {
+                continue;
+            }
+            let got = self.tc_expr(e, None);
+            if self.compatible(&got, want) || !self.contains_layout(&got, want) {
+                continue;
+            }
+            // The absent case travels with it: a parameter declared optional
+            // stays optional at the layout it was given.
+            let with = match want.nullish() {
+                Some(n) => Ty::Opt(Box::new(got.inner().clone()), n),
+                None => got.inner().clone(),
+            };
+            out.push((i, with));
+        }
+        out
+    }
+
+    /// Whether every field the wanted layout names is in this one, at the same
+    /// type. The offsets are not shared, which is the whole reason the callee
+    /// is compiled again rather than the value being converted.
+    fn contains_layout(&mut self, got: &Ty, want: &Ty) -> bool {
+        let (Ty::Shape(w), Ty::Shape(gi)) = (want.inner(), got.inner()) else { return false };
+        let wf = match self.a.shapes.get(*w as usize) {
+            Some(s) => s.fields.clone(),
+            None => return false,
+        };
+        let gf = match self.a.shapes.get(*gi as usize) {
+            Some(s) => s.fields.clone(),
+            None => return false,
+        };
+        !wf.is_empty()
+            && wf.iter().all(|f| {
+                gf.iter().any(|h| h.name == f.name && self.compatible(&h.ty, &f.ty))
+            })
     }
 
     /// What each type parameter is at this call site.
@@ -228,15 +291,20 @@ impl<'a> Infer<'a> {
         span: Span,
         g: &GenericFn<'a>,
         args: HashMap<String, Ty>,
+        over: &[(usize, Ty)],
     ) -> Option<String> {
-        let key: Vec<Ty> =
+        // The layout a parameter was handed is part of what picks a body, the
+        // same way a type argument is: two call sites passing different
+        // layouts to one structural parameter need two bodies.
+        let mut key: Vec<Ty> =
             g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
+        key.extend(over.iter().map(|(_, t)| t.clone()));
         // A type argument decides the layout of everything in the body that
         // mentions it, and a `number` there would decide how a local is held
         // as well, which the representation fixpoint has already answered for
         // the first instantiation. Naming it is the answer until that fixpoint
         // is per instantiation too.
-        for (p, t) in g.params.iter().zip(&key) {
+        for (p, t) in g.params.iter().zip(key.iter()) {
             if !t.is_ptr() {
                 self.err(
                     span,
@@ -277,7 +345,12 @@ impl<'a> Infer<'a> {
         let save_file = self.file;
         self.file = g.file;
         self.type_params.push(args.clone());
-        let params = self.param_types(&g.decl.params);
+        let mut params = self.param_types(&g.decl.params);
+        for (i, t) in over {
+            if let Some(slot) = params.get_mut(*i) {
+                *slot = t.clone();
+            }
+        }
         let declared = match &g.decl.return_type {
             Some(a) => self.resolve(&a.type_annotation),
             None => Ty::Void,
