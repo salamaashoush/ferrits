@@ -170,7 +170,7 @@ The thing whole-program compilation makes possible that node cannot have: **the
 resolution can fail the build.** Node discovers a missing module when control
 reaches the import, which for a lazily imported module can be in production. A
 compiler that resolves everything ahead of time turns that into a compile
-error, and the same property is what makes section 5 possible at all.
+error, and the same property is what makes section 6 possible at all.
 
 ### File formats
 
@@ -230,7 +230,7 @@ generated 1,025-file graph is not it.
 
 ### Dynamic imports
 
-Section 5.
+Section 6.
 
 ---
 
