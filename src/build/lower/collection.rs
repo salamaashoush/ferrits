@@ -399,14 +399,21 @@ impl<'a> Builder<'a> {
         self.terminate(Term::If { cond: more, then: body_b, else_: exit });
 
         self.start(body_b);
-        let item = self.into_temp(
-            RValue::Load(Place::Index {
-                base,
-                index: Box::new(Operand::Copy(Place::Local(idx))),
-            }),
-            elem.clone(),
-            elem_repr,
-        );
+        let load = RValue::Load(Place::Index {
+            base,
+            index: Box::new(Operand::Copy(Place::Local(idx))),
+        });
+        // The `BigInt64Array` pair loads its payload raw and builds the value
+        // from it, so what is copied out is what the load answers rather than
+        // the load. Every other width is already the element it hands over.
+        let load = match self.body.locals[base as usize].ty.inner() {
+            Ty::TypedArray(p) if p.is_big() => {
+                let p = *p;
+                self.elem_after_load(p, load).0
+            }
+            _ => load,
+        };
+        let item = self.into_temp(load, elem.clone(), elem_repr);
         let slot = self.slot_temp(elem.clone(), elem_repr, &Operand::Copy(Place::Local(dst)));
         let call = self.rt_call(
             "ts_array_push_slot",

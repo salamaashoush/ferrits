@@ -45,6 +45,8 @@ void ts_bigint_drop(TsBigInt *b);
 // second implementation of one is what that would be.
 TsBigInt *ts_bigint_parse(TsString *s);
 TsBigInt *ts_bigint_from_i64(int64_t v);
+// The same bits unsigned, which is what a `BigUint64Array` reads.
+TsBigInt *ts_bigint_from_u64(int64_t v);
 // `BigInt(x)`, which refuses a number that is not an integer.
 TsBigInt *ts_bigint_from_f64(double v);
 TsString *ts_bigint_to_str(TsBigInt *b);

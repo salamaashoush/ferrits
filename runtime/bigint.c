@@ -211,6 +211,18 @@ TsBigInt *ts_bigint_from_i64(int64_t v) {
   return from_mag(b, v < 0 ? -1 : 1);
 }
 
+// The same bits read the other way, which is what `BigUint64Array` loads and
+// what tells `18446744073709551615n` from `-1n`. Signedness is the reader's,
+// exactly as it is for every narrower width.
+TsBigInt *ts_bigint_from_u64(int64_t v) {
+  uint64_t u = (uint64_t)v;
+  TsBigInt *b = make(2);
+  b->limbs[0] = (uint32_t)u;
+  b->limbs[1] = (uint32_t)(u >> 32);
+  trim(b);
+  return from_mag(b, 1);
+}
+
 // A single limb, which the exponent and the shift count both want.
 static TsBigInt *from_u32(uint32_t v) {
   TsBigInt *b = make(1);

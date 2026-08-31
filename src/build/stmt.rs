@@ -1057,7 +1057,7 @@ impl<'a> Builder<'a> {
         };
         let elem = match subject_ty.inner().clone() {
             Ty::Array(elem) => (*elem).clone(),
-            Ty::TypedArray(_) => Ty::Num,
+            Ty::TypedArray(p) => p.elem_ty(),
             other => {
                 return err(self.file, 
                     s.span,
@@ -1294,17 +1294,22 @@ impl<'a> Builder<'a> {
             let (rv, t, r) = self.await_value(p, inner, ir)?;
             (rv, t, r)
         } else {
-            let got = if elem.is_num() { Ty::Num } else { elem };
             // A typed array's element arrives in the representation its width
             // asks for, whatever the whole program settled on for a `number`
-            // element elsewhere. That is an integer for every integer width
-            // and a double for the two float ones, there being no `i64`
-            // holding what a `Float64Array` reads back.
-            let er = match self.body.locals[base as usize].ty.inner() {
-                Ty::TypedArray(p) => p.repr(),
-                _ => self.elem_r(&got),
-            };
-            (load, got, er)
+            // element elsewhere. That is an integer for every integer width, a
+            // double for the two float ones, and a counted object the load has
+            // to build for the `BigInt64Array` pair.
+            match self.body.locals[base as usize].ty.inner() {
+                Ty::TypedArray(p) => {
+                    let p = *p;
+                    self.elem_after_load(p, load)
+                }
+                _ => {
+                    let got = if elem.is_num() { Ty::Num } else { elem };
+                    let er = self.elem_r(&got);
+                    (load, got, er)
+                }
+            }
         };
         match &bound {
             Some((item, var_ty, var_repr)) => {

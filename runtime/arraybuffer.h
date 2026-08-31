@@ -85,6 +85,12 @@ TsArray *ts_bytes_subarray(TsArray *a, double from, double to);
 double ts_view_get(TsArray *a, double offset, int64_t width, int32_t little);
 void ts_view_set(TsArray *a, double offset, double value, int64_t width, int32_t little);
 
+// The four whose value is a `bigint`. Eight bytes do not fit a double exactly,
+// so these are not the same call at a wider width.
+struct TsBigInt *ts_view_get_big(TsArray *a, double offset, int64_t width, int32_t little);
+void ts_view_set_big(TsArray *a, double offset, struct TsBigInt *v, int64_t width,
+                     int32_t little);
+
 // Whether a value is a view over a buffer, which every typed array is.
 int32_t ts_buffer_is_view(TsArray *a);
 

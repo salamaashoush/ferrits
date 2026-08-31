@@ -429,12 +429,12 @@ impl Prim {
 
     /// Whether a program may name this width yet.
     ///
-    /// The `BigInt64Array` pair is the whole of what is left: its element is a
-    /// `bigint`, and there is no such value here yet. Refusing them by name is
-    /// what stops one being reached with a `number`-shaped lowering, which
-    /// would be a wrong answer rather than a missing one.
+    /// Every width is now, which is what this is left saying. It stays because
+    /// the next one added starts here: a width whose lowerings are not written
+    /// is a compile error naming it rather than a byte-shaped answer to a
+    /// wider question.
     pub fn built(self) -> bool {
-        !self.is_big()
+        true
     }
 
     /// What the runtime calls this width, as the `TsPrim` in `runtime/rt.h`.
@@ -488,7 +488,9 @@ impl Prim {
     /// cannot be held as an `i64`, so this is the one place a width reaches
     /// representation selection rather than stopping at the payload.
     pub fn repr(self) -> Repr {
-        if self.is_float() { Repr::F64 } else { Repr::Int }
+        // A `bigint` is a pointer, which is the pointer representation here,
+        // and neither of the two a `number` uses.
+        if self.is_float() || self.is_big() { Repr::F64 } else { Repr::Int }
     }
 
     /// The representation a value has to be in for the store to narrow it
@@ -500,7 +502,11 @@ impl Prim {
     /// `i64` first throws away the fraction the rounding needs, which is a
     /// wrong answer rather than a lost optimisation.
     pub fn store_repr(self) -> Repr {
-        if self.is_float() || self == Prim::U8C { Repr::F64 } else { Repr::Int }
+        if self.is_float() || self.is_big() || self == Prim::U8C {
+            Repr::F64
+        } else {
+            Repr::Int
+        }
     }
 }
 

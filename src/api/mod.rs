@@ -862,6 +862,11 @@ pub fn property(module: &str, name: &str) -> Option<Ty> {
 fn own_surface_of(t: &Ty) -> Option<&'static str> {
     match t.inner() {
         Ty::TypedArray(crate::ty::Prim::U8) => Some("Uint8Array.prototype"),
+        // The `BigInt64Array` pair shadows every shared member that takes or
+        // answers an element. Those are shaped for a `number` and would hand
+        // the runtime a double where the value is a counted pointer, which is
+        // IR that verifies and then reads the wrong eight bytes.
+        Ty::TypedArray(p) if p.is_big() => Some("BigIntArray.prototype"),
         _ => None,
     }
 }

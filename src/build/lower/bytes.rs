@@ -16,6 +16,15 @@ impl<'a> Builder<'a> {
         repr: Repr,
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
+        let Some(base) = recv.local() else {
+            return err(self.file, span, "this receiver is not supported yet in the MIR builder");
+        };
+        let prim = match self.body.locals[base as usize].ty.inner() {
+            Ty::TypedArray(p) => *p,
+            _ => return err(self.file, span, "this receiver is not a typed array"),
+        };
+        let elem_repr = prim.repr();
+
         // The callback-taking methods are the array loop with a different
         // element width, which `array_iter` reads off the receiver, so there
         // is one traversal here rather than a second copy of it.
@@ -33,7 +42,7 @@ impl<'a> Builder<'a> {
                 | "reduce"
                 | "reduceRight"
         ) {
-            return self.array_method(prop, recv, &Ty::Num, c, ty, repr, span);
+            return self.array_method(prop, recv, &prim.elem_ty(), c, ty, repr, span);
         }
         // `toBase64`, whose two options select behaviour rather than being
         // carried into it: the alphabet names one of two tables and the
@@ -69,14 +78,6 @@ impl<'a> Builder<'a> {
         if !matches!(prop, "at" | "sort" | "toSorted") {
             return err(self.file, span, format!("a typed array has no method `{prop}`"));
         }
-        let Some(base) = recv.local() else {
-            return err(self.file, span, "this receiver is not supported yet in the MIR builder");
-        };
-        let prim = match self.body.locals[base as usize].ty.inner() {
-            Ty::TypedArray(p) => *p,
-            _ => return err(self.file, span, "this receiver is not a typed array"),
-        };
-        let elem_repr = prim.repr();
 
         // The default order is numeric and the runtime has it. A comparator
         // calls back into the program once per comparison, which is a loop
@@ -91,7 +92,15 @@ impl<'a> Builder<'a> {
                     format!("`{prop}` with a comparator is not built yet; it sorts numerically without one"),
                 );
             }
-            let helper = if prop == "sort" { "ts_bytes_sort" } else { "ts_bytes_to_sorted" };
+            // A sixty-four bit element does not round-trip through a double,
+            // so the `BigInt64Array` pair sorts its raw payload with the
+            // comparison its signedness asks for.
+            let helper = match (prop, prim.is_big()) {
+                ("sort", false) => "ts_bytes_sort",
+                ("sort", true) => "ts_bytes_sort_big",
+                (_, false) => "ts_bytes_to_sorted",
+                (_, true) => "ts_bytes_to_sorted_big",
+            };
             let rv = self.rt_call(
                 helper,
                 vec![recv, Operand::Const(Const::Int(prim.tag()))],
@@ -155,7 +164,9 @@ impl<'a> Builder<'a> {
             base,
             index: Box::new(Operand::Copy(Place::Local(at))),
         });
-        let (boxed, _, _) = self.convert(load, Ty::Num, elem_repr, &ty, repr);
+        let (load, et, er) = self.elem_after_load(prim, load);
+        let _ = elem_repr;
+        let (boxed, _, _) = self.convert(load, et, er, &ty, repr);
         self.emit(StmtKind::Assign(Place::Local(out), boxed));
         self.terminate(Term::Goto(join));
 

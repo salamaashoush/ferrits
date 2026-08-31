@@ -126,6 +126,23 @@ impl<'a> Infer<'a> {
         if self.force_f64 {
             return Repr::F64;
         }
+        // A `number | undefined` is carried as a double with two of its NaNs
+        // spoken for, so reading one as an integer truncates the value that is
+        // there. That is what the layout is rather than something the fixpoint
+        // may decide, and the demotions below all ask `is_num()`, which an
+        // optional number is not.
+        //
+        // It only showed once a width could hold a fraction: every element a
+        // `Uint8Array` answers is an integer, so the truncation was invisible
+        // until `Float64Array` existed and `t.at(-1)` read back 2 for 2.5.
+        if self
+            .a
+            .var_ty
+            .get(&s)
+            .is_some_and(|t| matches!(t, Ty::Opt(inner, _) if **inner == Ty::Num))
+        {
+            return Repr::F64;
+        }
         self.a.var_repr.get(&s).copied().unwrap_or(Repr::Int)
     }
 

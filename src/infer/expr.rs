@@ -580,7 +580,7 @@ impl<'a> Infer<'a> {
                         let t = self.tc_expr(&sp.argument, None);
                         let e = match t.inner() {
                             Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => (**x).clone(),
-                            Ty::TypedArray(_) => Ty::Num,
+                            Ty::TypedArray(p) => p.elem_ty(),
                             Ty::Str => Ty::Str,
                             Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
                             other => {
@@ -1049,7 +1049,7 @@ impl<'a> Infer<'a> {
                     Ty::Array(e) => *e,
                     // The store truncates to the element width, which is what
                     // `ToUint8` does, so any `number` is assignable.
-                    Ty::TypedArray(_) => Ty::Num,
+                    Ty::TypedArray(p) => p.elem_ty(),
                     other => {
                         self.err(m.span, format!("cannot index into `{other}`"));
                         Ty::Num
@@ -1389,13 +1389,14 @@ impl<'a> Infer<'a> {
                     (**e).clone().opt()
                 }
             }
-            // A typed array's element is always a `number`; the width is
-            // storage rather than type.
-            Ty::TypedArray(_) => {
+            // A typed array's element is a `number` at every width but the
+            // `BigInt64Array` pair, whose values are not numbers at any size.
+            Ty::TypedArray(p) => {
+                let e = p.elem_ty();
                 if self.unchecked_index || self.a.unchecked.contains(&node) {
-                    Ty::Num
+                    e
                 } else {
-                    Ty::Num.opt()
+                    e.opt()
                 }
             }
             other => {

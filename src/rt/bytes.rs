@@ -32,6 +32,17 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_bytes_from_hex", "ptr", &["ptr"], Flag::NONE),
     rt("ts_bytes_to_base64", "ptr", &["ptr", "i32", "i32"], Flag::NOUNWIND),
     rt("ts_bytes_from_base64", "ptr", &["ptr", "i32", "i32"], Flag::NONE),
+    // The `BigInt64Array` pair's forms of the members that take or answer an
+    // element: the value is a counted pointer rather than a double, and eight
+    // bytes of payload do not fit one exactly.
+    rt("ts_bytes_fill_big", "ptr", &["ptr", "ptr", "double", "double", "i64"], Flag::NOUNWIND),
+    rt("ts_bytes_index_of_big", "i64", &["ptr", "ptr", "double", "i64"], Flag::NOUNWIND),
+    rt("ts_bytes_last_index_of_big", "i64", &["ptr", "ptr", "double", "i64"], Flag::NOUNWIND),
+    rt("ts_bytes_includes_big", "i32", &["ptr", "ptr", "double", "i64"], Flag::NOUNWIND),
+    rt("ts_bytes_with_big", "ptr", &["ptr", "double", "ptr", "i64"], Flag::NONE),
+    rt("ts_bytes_sort_big", "ptr", &["ptr", "i64"], Flag::NOUNWIND),
+    rt("ts_bytes_to_sorted_big", "ptr", &["ptr", "i64"], Flag::NOUNWIND),
+    rt("ts_bytes_join_big", "ptr", &["ptr", "ptr", "i64"], Flag::NOUNWIND),
     // `ToInt64`, which the hardware conversion is not: a double outside an
     // `i64`'s range is poison under `fptosi` and defined in JavaScript, so
     // every store of one that is not already an integer comes through here.

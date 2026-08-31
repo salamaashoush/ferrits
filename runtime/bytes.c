@@ -10,6 +10,7 @@
 // three four-byte widths differ in size. That is what the `TsPrim` argument
 // carries, and it is a constant at every call site because the width is the
 // receiver's type.
+#include "bigint.h"
 #include "collections.h"
 #include "except.h"
 #include "rt.h"
@@ -599,4 +600,148 @@ TsArray *ts_bytes_from_base64(TsString *s, int32_t url, int32_t chunk) {
   }
   ts_bytes_truncate(out, written);
   return out;
+}
+
+// --------------------------------------------------- the bigint widths
+//
+// `BigInt64Array` and `BigUint64Array` take and answer a `bigint`, so the
+// members that read or write an element need a second form: the value arrives
+// as a counted pointer rather than a double, and eight bytes of payload do not
+// fit one exactly.
+//
+// Signedness is the width's, exactly as it is for every narrower pair: the
+// same eight bytes are -1 through one and 18446744073709551615 through the
+// other, and that decides the order a sort puts them in and the digits a join
+// writes.
+
+static int big_signed(TsPrim p) { return p == TS_P_I64; }
+
+// The payload a `bigint` stores as, and whether it is that value exactly.
+//
+// `indexOf` has to answer -1 for a value no element could hold rather than
+// for its wrapped low bits, so the round trip is the test: node answers -1 for
+// `2n ** 64n` in a `BigInt64Array` and not the index of a zero.
+static int64_t big_bits(TsBigInt *v, TsPrim p, int *exact) {
+  int64_t bits = ts_bigint_to_i64_wrap(v);
+  TsBigInt *back = big_signed(p) ? ts_bigint_from_i64(bits) : ts_bigint_from_u64(bits);
+  *exact = ts_bigint_cmp(back, v) == 0;
+  ts_bigint_drop(back);
+  return bits;
+}
+
+static int64_t elem_i64(const TsArray *a, int64_t i) {
+  int64_t v;
+  memcpy(&v, a->data + i * 8, sizeof v);
+  return v;
+}
+
+TsArray *ts_bytes_fill_big(TsArray *a, TsBigInt *v, double from, double to, int64_t width) {
+  int64_t s = elem_bound(from, a->len);
+  int64_t e = elem_bound(to, a->len);
+  int exact;
+  int64_t bits = big_bits(v, (TsPrim)width, &exact);
+  // A value that does not fit wraps, which is what a store does too: there is
+  // no refusal here at any width.
+  (void)exact;
+  for (int64_t i = s; i < e; i++) memcpy(a->data + i * 8, &bits, sizeof bits);
+  ts_array_dup(a);
+  return a;
+}
+
+int64_t ts_bytes_index_of_big(TsArray *a, TsBigInt *v, double from, int64_t width) {
+  int64_t s = elem_bound(from, a->len);
+  int exact;
+  int64_t bits = big_bits(v, (TsPrim)width, &exact);
+  if (!exact) return -1;
+  for (int64_t i = s; i < a->len; i++)
+    if (elem_i64(a, i) == bits) return i;
+  return -1;
+}
+
+int64_t ts_bytes_last_index_of_big(TsArray *a, TsBigInt *v, double from, int64_t width) {
+  int exact;
+  int64_t bits = big_bits(v, (TsPrim)width, &exact);
+  if (!exact) return -1;
+  int64_t s = from >= (double)a->len ? a->len - 1 : elem_bound(from, a->len);
+  for (int64_t i = s; i >= 0; i--)
+    if (elem_i64(a, i) == bits) return i;
+  return -1;
+}
+
+int32_t ts_bytes_includes_big(TsArray *a, TsBigInt *v, double from, int64_t width) {
+  // No `NaN` to separate the two questions, an integer having none, so this is
+  // the one width where `includes` really is `indexOf` and a comparison.
+  return ts_bytes_index_of_big(a, v, from, width) >= 0;
+}
+
+TsArray *ts_bytes_with_big(TsArray *a, double index, TsBigInt *v, int64_t width) {
+  double at = index < 0 ? (double)a->len + index : index;
+  if (!(at >= 0) || at >= (double)a->len || at != (double)(int64_t)at) {
+    tsi_throw_named("RangeError", "Invalid index");
+  }
+  int exact;
+  int64_t bits = big_bits(v, (TsPrim)width, &exact);
+  (void)exact;
+  TsArray *out = copy_of(a);
+  memcpy(out->data + (int64_t)at * 8, &bits, sizeof bits);
+  return out;
+}
+
+static int cmp_i64(const void *x, const void *y) {
+  int64_t a, b;
+  memcpy(&a, x, sizeof a);
+  memcpy(&b, y, sizeof b);
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+static int cmp_u64(const void *x, const void *y) {
+  uint64_t a, b;
+  memcpy(&a, x, sizeof a);
+  memcpy(&b, y, sizeof b);
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+static void sort_big(TsArray *a, TsPrim p) {
+  if (a->len < 2) return;
+  qsort(a->data, (size_t)a->len, 8, big_signed(p) ? cmp_i64 : cmp_u64);
+}
+
+TsArray *ts_bytes_sort_big(TsArray *a, int64_t width) {
+  sort_big(a, (TsPrim)width);
+  ts_array_dup(a);
+  return a;
+}
+
+TsArray *ts_bytes_to_sorted_big(TsArray *a, int64_t width) {
+  TsArray *out = copy_of(a);
+  sort_big(out, (TsPrim)width);
+  return out;
+}
+
+TsString *ts_bytes_join_big(TsArray *a, TsString *sep, int64_t width) {
+  if (a->len == 0) return ts_str_new_lit("");
+  TsPrim p = (TsPrim)width;
+  const char *sd = ts_str_flatten(sep);
+  int64_t gaps = a->len - 1;
+  // Twenty digits and a sign is the widest a sixty-four bit value writes.
+  const int64_t widest = 21;
+  if (a->len > (INT64_MAX - 1) / (widest + sep->len + 1)) {
+    trap("joined string is too long");
+  }
+  char *data;
+  TsString *s = tsi_str_grow(a->len * (widest + sep->len) + 1, &data);
+  char *o = data;
+  for (int64_t i = 0; i < a->len; i++) {
+    if (i) o = tsi_copy_small(o, sd, (size_t)sep->len);
+    int64_t raw = elem_i64(a, i);
+    TsBigInt *v = big_signed(p) ? ts_bigint_from_i64(raw) : ts_bigint_from_u64(raw);
+    TsString *d = ts_bigint_to_str(v);
+    o = tsi_copy_small(o, ts_str_flatten(d), (size_t)d->len);
+    ts_str_drop(d);
+    ts_bigint_drop(v);
+  }
+  *o = 0;
+  s->len = o - data;
+  s->u16len = s->len - gaps * (sep->len - sep->u16len);
+  return s;
 }

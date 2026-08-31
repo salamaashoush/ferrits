@@ -153,3 +153,23 @@ for (let i = 0; i < N; i++) {
   Uint8Array.fromHex(hex);
 }
 console.log(coded);
+
+// The `BigInt64Array` pair, where the element is a counted value and the
+// payload is not. Every read builds a `bigint` and every write consumes one,
+// so a loop over one allocates per element where every other width allocates
+// nothing, and the payload still has to release nothing: it is eight bytes an
+// element and not eight bytes of pointer.
+let wide64 = 0n;
+for (let i = 0; i < N; i++) {
+  const t = new BigInt64Array(4);
+  t[0] = BigInt(i);
+  t[1] = -1n;
+  for (const v of t) wide64 = (wide64 + v) % 251n;
+  wide64 = (wide64 + BigInt(t.indexOf(-1n)) + BigInt(t.join(",").length)) % 251n;
+  wide64 = (wide64 + t.map((v) => v + 1n)[0]!) % 251n;
+  // Answered and dropped on the spot rather than bound.
+  t.toSorted();
+  t.at(0);
+  t.with(0, 3n);
+}
+console.log(wide64);

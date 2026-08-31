@@ -25,6 +25,26 @@ members! {
         opt0 toBase64(Opts) -> Str = Lower::Custom(crate::build::lower::bytes::method);
     }
 
+    // What the `BigInt64Array` pair answers ahead of the shared surface. Only
+    // the members that take or give back an element are here; everything that
+    // moves bytes without reading them is the shared one's and works unchanged.
+    "BigIntArray.prototype" {
+        opt1 fill(Elem, Num, Num) -> Self =
+            Lower::Rt("ts_bytes_fill_big", &[Recv, At(0), AtOr(1, I(0)), AtOrLen(2), RecvWidth]);
+        opt1 indexOf(Elem, Num) -> Num =
+            Lower::Rt("ts_bytes_index_of_big", &[Recv, At(0), AtOr(1, I(0)), RecvWidth]);
+        opt1 includes(Elem, Num) -> Bool =
+            Lower::Rt("ts_bytes_includes_big", &[Recv, At(0), AtOr(1, I(0)), RecvWidth]);
+        opt1 lastIndexOf(Elem, Num) -> Num =
+            Lower::Rt("ts_bytes_last_index_of_big", &[Recv, At(0), AtOrLen(1), RecvWidth]);
+        opt0 join(Str) -> Str =
+            Lower::Rt("ts_bytes_join_big", &[Recv, AtOr(0, S(",")), RecvWidth]);
+        fn toString() -> Str =
+            Lower::Rt("ts_bytes_join_big", &[Recv, Const(S(",")), RecvWidth]);
+        fn with(Num, Elem) -> Self =
+            Lower::Rt("ts_bytes_with_big", &[Recv, At(0), At(1), RecvWidth]);
+    }
+
     "TypedArray.prototype" {
         // `fill(v)` is `fill(v, 0, this.length)`, which is what the two length
         // forms are for. The store truncates, so 300 fills with 44.
@@ -58,7 +78,7 @@ members! {
         // test is a branch and only the branch that has an element allocates.
         // A negative index counts back from the end, which is the whole
         // difference between this and `b[i]`.
-        fn at(Num) -> (Opt<Num>) = Lower::Custom(crate::build::lower::bytes::method);
+        fn at(Num) -> (Opt<Elem>) = Lower::Custom(crate::build::lower::bytes::method);
 
         // Overlapping by design, which is why it is a `memmove` and not a
         // `set` of a `slice`.

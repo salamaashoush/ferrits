@@ -31,4 +31,6 @@ pub(super) static MEMBERS: &[Rt] = &[
     // of a typed array answers `undefined`, so both of these throw.
     rt("ts_view_get", "double", &["ptr", "double", "i64", "i32"], Flag::NONE),
     rt("ts_view_set", "void", &["ptr", "double", "double", "i64", "i32"], Flag::NONE),
+    rt("ts_view_get_big", "ptr", &["ptr", "double", "i64", "i32"], Flag::NONE),
+    rt("ts_view_set_big", "void", &["ptr", "double", "ptr", "i64", "i32"], Flag::NONE),
 ];

@@ -502,7 +502,7 @@ impl<'a> Builder<'a> {
                     // one. Which `number` is the width's to say: an integer
                     // for every integer width, and a double for the two float
                     // ones, there being no `i64` holding 3.7.
-                    Ty::TypedArray(p) => (Ty::Num, p.repr()),
+                    Ty::TypedArray(p) => (p.elem_ty(), p.repr()),
                     _ => (Ty::Num, Repr::Int),
                 };
                 let idx = self.to_int(idx);
@@ -516,6 +516,10 @@ impl<'a> Builder<'a> {
                 if !ty.is_opt() || self.a.unchecked.contains(&node) {
                     self.bounds_check(o, idx.clone(), node);
                     let load = RValue::Load(Place::Index { base: l, index: Box::new(idx) });
+                    let (load, elem_ty, er) = match ot.inner() {
+                        Ty::TypedArray(p) => self.elem_after_load(*p, load),
+                        _ => (load, elem_ty, er),
+                    };
                     return Ok(self.convert(load, elem_ty, er, &ty, repr));
                 }
 
@@ -540,6 +544,10 @@ impl<'a> Builder<'a> {
 
                 self.start(have);
                 let load = RValue::Load(Place::Index { base: l, index: Box::new(idx) });
+                let (load, elem_ty, er) = match ot.inner() {
+                    Ty::TypedArray(p) => self.elem_after_load(*p, load),
+                    _ => (load, elem_ty, er),
+                };
                 let (widened, _, _) = self.convert(load, elem_ty, er, &ty, repr);
                 self.emit(StmtKind::Assign(Place::Local(out), widened));
                 self.terminate(Term::Goto(join));

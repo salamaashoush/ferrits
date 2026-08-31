@@ -9,6 +9,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // are not digits of the radix they claim.
     rt("ts_bigint_parse", "ptr", &["ptr"], Flag::NONE),
     rt("ts_bigint_from_i64", "ptr", &["i64"], Flag::NOUNWIND),
+    rt("ts_bigint_from_u64", "ptr", &["i64"], Flag::NOUNWIND),
     // `BigInt(x)` refuses a number that is not an integer.
     rt("ts_bigint_from_f64", "ptr", &["double"], Flag::NONE),
     rt("ts_bigint_to_str", "ptr", &["ptr"], Flag::NOUNWIND),

@@ -431,7 +431,7 @@ impl<'a> Infer<'a> {
                     Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) | Ty::Gen(e) => (**e).clone(),
                     // A typed array's element is a `number` whatever its
                     // width: the width is storage, and the load widens it.
-                    Ty::TypedArray(_) => Ty::Num,
+                    Ty::TypedArray(p) => p.elem_ty(),
                     // An async generator hands over one promise per step, so
                     // it is reachable only through `for await`. Without the
                     // `await` the binding would be the step rather than the

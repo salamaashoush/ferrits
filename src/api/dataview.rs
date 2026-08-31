@@ -64,13 +64,16 @@ members! {
         opt2 setFloat64(Num, Num, Bool) -> Void =
             Lower::Rt("ts_view_set", &[Recv, At(0), At(1), Const(I(8)), AtOr(2, B(false))]);
 
-        // The four that answer and take a `bigint` rather than a `number`,
-        // which is the whole of why `Ty::BigInt` exists before anything can
-        // produce one. Declared so a program reaching for one is told what it
-        // is waiting on.
-        opt1 getBigInt64(Num, Bool) -> BigInt = Lower::Todo;
-        opt1 getBigUint64(Num, Bool) -> BigInt = Lower::Todo;
-        opt2 setBigInt64(Num, BigInt, Bool) -> Void = Lower::Todo;
-        opt2 setBigUint64(Num, BigInt, Bool) -> Void = Lower::Todo;
+        // The four whose value is a `bigint` rather than a `number`. Eight
+        // bytes do not fit a double exactly, so these are not the pair above
+        // at a wider width: the value is a counted object at both ends.
+        opt1 getBigInt64(Num, Bool) -> BigInt =
+            Lower::Rt("ts_view_get_big", &[Recv, At(0), Const(I(9)), AtOr(1, B(false))]);
+        opt1 getBigUint64(Num, Bool) -> BigInt =
+            Lower::Rt("ts_view_get_big", &[Recv, At(0), Const(I(10)), AtOr(1, B(false))]);
+        opt2 setBigInt64(Num, BigInt, Bool) -> Void =
+            Lower::Rt("ts_view_set_big", &[Recv, At(0), At(1), Const(I(9)), AtOr(2, B(false))]);
+        opt2 setBigUint64(Num, BigInt, Bool) -> Void =
+            Lower::Rt("ts_view_set_big", &[Recv, At(0), At(1), Const(I(10)), AtOr(2, B(false))]);
     }
 }

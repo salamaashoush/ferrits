@@ -308,7 +308,7 @@ impl<'a> Builder<'a> {
                 let is_match = matches!(ty.inner(), Ty::MatchResult);
                 let elem: Box<Ty> = match ty.inner() {
                     Ty::Array(e) => e.clone(),
-                    Ty::TypedArray(_) => Box::new(Ty::Num),
+                    Ty::TypedArray(p) => Box::new(p.elem_ty()),
                     _ => Box::new(Ty::Str.opt()),
                 };
                 let elem_repr = match prim {
@@ -379,15 +379,19 @@ impl<'a> Builder<'a> {
                 );
                 self.terminate(Term::If { cond, then: body_b, else_: exit });
                 self.start(body_b);
-                let ev = self.into_temp(
-                    RValue::Load(Place::Index {
-                        base,
-                        index: Box::new(Operand::Copy(Place::Local(idx))),
-                    }),
-                    (*elem).clone(),
-                    elem_repr,
-                );
-                self.ins_one(ev, &elem, elem_repr, depth + 1)?;
+                let load = RValue::Load(Place::Index {
+                    base,
+                    index: Box::new(Operand::Copy(Place::Local(idx))),
+                });
+                // The `BigInt64Array` pair loads its payload raw and builds
+                // the value from it, so what is printed is what the load
+                // answers rather than the load.
+                let (load, et, er) = match prim {
+                    Some(p) => self.elem_after_load(p, load),
+                    None => (load, (*elem).clone(), elem_repr),
+                };
+                let ev = self.into_temp(load, et.clone(), er);
+                self.ins_one(ev, &et, er, depth + 1)?;
                 self.emit(StmtKind::Assign(
                     Place::Local(idx),
                     RValue::Binary(

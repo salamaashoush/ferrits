@@ -1,6 +1,7 @@
 // `ArrayBuffer`, and the views that read it. `arraybuffer.h` has the design.
 #include "arraybuffer.h"
 
+#include "bigint.h"
 #include "collections.h"
 #include "except.h"
 #include "rt.h"
@@ -439,4 +440,23 @@ void ts_view_set(TsArray *a, double offset, double value, int64_t width, int32_t
       break;
   }
   write_bytes(a->data + at, n, little, bits);
+}
+
+// The four accessors whose value is a `bigint` rather than a `number`. Eight
+// bytes do not fit a double exactly, so these are not the same call with a
+// wider width: the value is a counted object on the way in and on the way out.
+TsBigInt *ts_view_get_big(TsArray *a, double offset, int64_t width, int32_t little) {
+  TsPrim p = (TsPrim)width;
+  uint64_t bits = read_bytes(a->data + view_at(a, offset, 8), 8, little);
+  return p == TS_P_I64 ? ts_bigint_from_i64((int64_t)bits)
+                       : ts_bigint_from_u64((int64_t)bits);
+}
+
+void ts_view_set_big(TsArray *a, double offset, TsBigInt *v, int64_t width, int32_t little) {
+  (void)width;
+  // The low sixty-four bits, two's complement, which is what a
+  // `BigInt64Array` store writes too and is `BigInt.asIntN(64, v)` by another
+  // name: a value that does not fit wraps rather than being refused.
+  int64_t at = view_at(a, offset, 8);
+  write_bytes(a->data + at, 8, little, (uint64_t)ts_bigint_to_i64_wrap(v));
 }

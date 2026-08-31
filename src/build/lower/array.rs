@@ -403,7 +403,14 @@ impl<'a> Builder<'a> {
             Some(p) => p.repr(),
             None => self.elem_r(&elem_ty),
         };
-        let out_elem = ty.inner().clone().into_elem().unwrap_or(Ty::Num);
+        // A typed array's payload is raw bytes whatever its width, so the
+        // element type here is what a stored value is converted *to* and not
+        // what the allocation counts: its element operations are null at every
+        // width, including the two whose values are counted pointers.
+        let out_elem = match out_prim {
+            Some(p) => p.elem_ty(),
+            None => ty.inner().clone().into_elem().unwrap_or(Ty::Num),
+        };
         let out_repr = match out_prim {
             Some(p) => p.store_repr(),
             None => self.elem_r(&out_elem),
@@ -426,12 +433,16 @@ impl<'a> Builder<'a> {
                     Some(p) => p.size(),
                     None => out_elem.layout(out_repr).0 as i64,
                 };
+                // A payload of raw bytes releases nothing, which is what
+                // `Ty::Num` spells here: a `BigInt64Array` holds eight bytes
+                // an element and not eight bytes of pointer.
+                let ops = if out_prim.is_some() { Ty::Num } else { out_elem.clone() };
                 let rv = self.rt_call(
                     "ts_array_new",
                     vec![
                         Operand::Const(Const::Int(size)),
                         cap,
-                        elem_ops_operand(&out_elem),
+                        elem_ops_operand(&ops),
                     ],
                     ty.clone(),
                     repr,
@@ -528,7 +539,11 @@ impl<'a> Builder<'a> {
             base,
             index: Box::new(Operand::Copy(Place::Local(idx))),
         });
-        let item = self.into_temp(load, elem_ty.clone(), elem_repr);
+        let (load, item_ty, item_repr) = match recv_prim {
+            Some(p) => self.elem_after_load(p, load),
+            None => (load, elem_ty.clone(), elem_repr),
+        };
+        let item = self.into_temp(load, item_ty, item_repr);
         let arg_item = self.coerce(item.clone(), elem_ty.clone(), elem_repr, Repr::F64);
         let index_arg = self.coerce(
             Operand::Copy(Place::Local(idx)),
@@ -552,7 +567,7 @@ impl<'a> Builder<'a> {
             // A typed array's `map` answers one of the same width, so what the
             // callback returns is a `number` rather than the element type of an
             // array that has none.
-            "map" if out_prim.is_some() => Ty::Num,
+            "map" if out_prim.is_some() => out_elem.clone(),
             "map" => ty.inner().clone().into_elem().unwrap_or(Ty::Num),
             "reduce" | "reduceRight" => ty.clone(),
             "forEach" => Ty::Void,

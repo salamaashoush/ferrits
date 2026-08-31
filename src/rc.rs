@@ -281,6 +281,13 @@ fn last_read_move(body: &Body, k: &StmtKind, live: &HashSet<LocalId>) -> Option<
             if *base == src || index.local() == Some(src) {
                 return None;
             }
+            // A typed array's payload is raw bits at every width, including
+            // the two whose elements are counted: the store writes sixty-four
+            // of them and the array holds no reference, so handing the value
+            // over here hands it to nobody.
+            if matches!(body.ty_of(*base).inner(), Ty::TypedArray(_)) {
+                return None;
+            }
         }
         Place::Global(_) => {}
     }
@@ -1370,10 +1377,22 @@ fn rewrite_block(
                 let mut retained: Vec<Stmt> = Vec::new();
                 let mut replaces: Option<(LocalId, bool)> = None;
                 if let StmtKind::Assign(place, rv) = &st.kind {
-                    let container = matches!(
-                        place,
-                        Place::Field { .. } | Place::Index { .. } | Place::Cell(_) | Place::Global(_)
-                    );
+                    let container = match place {
+                        // A typed array's payload is raw bits at every width,
+                        // including the two whose elements are counted: the
+                        // store writes sixty-four of them and the array holds
+                        // no reference, so retaining one leaks the value.
+                        Place::Index { base, .. }
+                            if matches!(body.ty_of(*base).inner(), Ty::TypedArray(_)) =>
+                        {
+                            false
+                        }
+                        Place::Field { .. }
+                        | Place::Index { .. }
+                        | Place::Cell(_)
+                        | Place::Global(_) => true,
+                        Place::Local(_) => false,
+                    };
                     if container && !produces_owned(rv) {
                         if let Some(o) = stored_operand(rv) {
                             if counted_operand(body, &o) {

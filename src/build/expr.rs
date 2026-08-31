@@ -1090,6 +1090,31 @@ impl<'a> Builder<'a> {
         self.into_temp(RValue::Cast { op: CastOp::F64ToInt, val: o }, Ty::Num, Repr::Int)
     }
 
+    /// The value a typed array element load answers.
+    ///
+    /// Every width but the `BigInt64Array` pair is the load itself, widened by
+    /// the emitter. Those two answer a counted object built from the payload,
+    /// and it is built here rather than in the emitter because a load is a
+    /// borrow to the release pass: a borrow of something freshly allocated is
+    /// a count that never comes back down, which is a leak of one value per
+    /// element read.
+    pub(in crate::build) fn elem_after_load(
+        &mut self,
+        prim: crate::ty::Prim,
+        load: RValue,
+    ) -> (RValue, Ty, Repr) {
+        if !prim.is_big() {
+            return (load, prim.elem_ty(), prim.repr());
+        }
+        let raw = self.into_temp(load, Ty::Num, Repr::Int);
+        // Signedness is the reader's here as at every other width: the same
+        // eight bytes are -1 through a `BigInt64Array` and
+        // 18446744073709551615 through a `BigUint64Array`.
+        let f = if prim.is_signed() { "ts_bigint_from_i64" } else { "ts_bigint_from_u64" };
+        let rv = self.rt_call(f, vec![raw], Ty::BigInt, Repr::F64);
+        (rv, Ty::BigInt, Repr::F64)
+    }
+
     pub(in crate::build) fn to_f64(&mut self, o: Operand) -> Operand {
         if self.operand_repr(&o) == Repr::F64 {
             return o;

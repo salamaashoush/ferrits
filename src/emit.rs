@@ -1639,6 +1639,10 @@ impl<'a> Emitter<'a> {
             // double, because rounding half to even needs the fraction that
             // truncating to an integer first would have discarded.
             Place::Index { base, .. } => match b.locals[*base as usize].ty.inner() {
+                // A `bigint` arrives as the pointer it is and the store is what
+                // narrows it, so the place's type is the value's and not the
+                // payload's.
+                Ty::TypedArray(p) if p.is_big() => "ptr".into(),
                 Ty::TypedArray(p) => p.store_repr().ll().into(),
                 _ => self.elem_ll(b, *base).into(),
             },
@@ -1663,6 +1667,11 @@ impl<'a> Emitter<'a> {
             // A width is storage and the element is a `number` either way, but
             // which `number` is not the same: an integer width arrives as an
             // `i64` and a float width cannot, there being no `i64` holding 3.7.
+            // The `BigInt64Array` pair loads its payload raw. Building the
+            // `bigint` from it is the builder's, not this one's: a load is a
+            // borrow to the release pass, and a borrow of something freshly
+            // allocated is a count that never comes back down.
+            Ty::TypedArray(p) if p.is_big() => "i64",
             Ty::TypedArray(p) => p.repr().ll(),
             _ => "ptr",
         }
@@ -2749,6 +2758,16 @@ impl<'a> Emitter<'a> {
     /// one line. `Uint8ClampedArray` is neither a truncation nor a rounding
     /// but both in an order, so it is the one width that does not appear here.
     fn narrow(&mut self, v: &str, from: &str, to: &str, p: Option<crate::ty::Prim>) -> String {
+        // A `bigint` on its way into sixty-four bits is `BigInt.asIntN(64, v)`
+        // by another name: the low bits, two's complement, and no refusal for
+        // a value that does not fit, which is what a typed array store does at
+        // every other width too.
+        if p.is_some_and(|p| p.is_big()) {
+            self.rt_used("ts_bigint_to_i64_wrap");
+            let t = self.t();
+            self.line(format!("{t} = call i64 @ts_bigint_to_i64_wrap(ptr {v})"));
+            return t;
+        }
         if p == Some(crate::ty::Prim::U8C) {
             return self.clamp_byte(v, from);
         }
