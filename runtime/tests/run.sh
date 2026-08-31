@@ -44,6 +44,12 @@ mapfile -t FEATURES < <(sed -n '/^const C_FEATURE_MACROS/,/^];/p' src/main.rs \
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 [ -n "$VERSION" ] || { echo "cannot read the version from Cargo.toml" >&2; exit 1; }
 FEATURES+=("-DTSLLVM_VERSION=\"$VERSION\"")
+# And the node this compiler claims compatibility with, from the one place it
+# is written. Same reason as the line above: `sys.c` names it, so spelling it
+# out here would be a second copy that goes stale the first time it moves.
+NODE_VERSION=$(sed -n 's/^const NODE_COMPAT: &str = "\(.*\)";/\1/p' src/main.rs | head -1)
+[ -n "$NODE_VERSION" ] || { echo "cannot read NODE_COMPAT from src/main.rs" >&2; exit 1; }
+FEATURES+=("-DTSLLVM_NODE_VERSION=\"$NODE_VERSION\"")
 INC=(-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada)
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 fail=0

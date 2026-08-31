@@ -1054,12 +1054,41 @@ TsMap *ts_versions(void) {
     ts_map_dup(cache);
     return cache;
   }
+  // `node` first, because that is the key a cross-runtime program reads and
+  // node itself writes it first. It is the version this compiler is held
+  // identical to by `conformance.sh`, not a version of node that is running:
+  // there is none. Every node-compatible runtime answers this the same way,
+  // bun and deno included, because the question it is asked is whether the
+  // node API surface is there.
+  //
+  // Nothing else is invented. This runtime links libm and the C++ standard
+  // library and nothing else, so it has no `openssl`, no `v8`, no `uv` and no
+  // `icu` to report, and a number that is not true would send the feature
+  // detection that reads these the wrong way.
+  //
+  // TODO: this list grows with the runtime rather than ahead of it. zlib,
+  // crypto (`openssl` or whichever library backs it), `icu` and `unicode`, and
+  // `zstd` and `brotli` beside them, are each a key here the day the library
+  // is linked, reporting that library's own version and not node's. Add the
+  // row in the same commit that adds the dependency: a program checks these to
+  // decide whether a codec or a cipher is there, so a key that appears before
+  // the code does is worse than one that is missing.
+  // 1 is the string key kind. It is not a capacity, which is the mistake this
+  // comment exists to stop: passing 2 builds an object-keyed table, every
+  // lookup by a string misses, and iteration still answers, so the map reads
+  // as full and every `.node` reads as undefined.
   cache = ts_map_new(1, NULL, NULL);
   tsi_map_persist(cache);
-  TsString *k = ts_str_new_lit("tsllvm");
-  TsString *v = ts_str_new_lit(TSLLVM_VERSION);
-  uint64_t *slot = ts_map_insert(cache, 0, k);
-  memcpy(slot, &v, 8);
+  static const char *const pairs[][2] = {
+      {"node", TSLLVM_NODE_VERSION},
+      {"tsllvm", TSLLVM_VERSION},
+  };
+  for (size_t i = 0; i < sizeof pairs / sizeof pairs[0]; i++) {
+    TsString *k = ts_str_new_lit(pairs[i][0]);
+    TsString *v = ts_str_new_lit(pairs[i][1]);
+    uint64_t *slot = ts_map_insert(cache, 0, k);
+    memcpy(slot, &v, 8);
+  }
   return cache;
 }
 

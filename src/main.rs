@@ -81,6 +81,30 @@ fn version_define() -> String {
     format!("-DTSLLVM_VERSION=\"{}\"", env!("CARGO_PKG_VERSION"))
 }
 
+/// The node this compiler answers `process.versions.node` with.
+///
+/// A compatibility claim rather than a boast, and the same one bun and deno
+/// make: both report `26.3.0` beside their own key, so a cross-runtime program
+/// that compares this against a floor lands in the same bucket as the other
+/// two node-compatible runtimes rather than in one of its own.
+///
+/// Reporting it at all is the point. The field is how such a program asks
+/// whether the node API surface is present, not whose binary is running.
+/// Answering `undefined`, which this used to, sent every one of them past its
+/// bun, deno and node branches into the browser branch, which is the surface
+/// supported least here.
+///
+/// It is deliberately not `mise.toml`'s pin. That pin says which node
+/// `conformance.sh` compares output against, which is a question about the
+/// test bench; this says which node's API a program may expect, which is a
+/// question about the runtime. Tying them would move this every time the
+/// bench moved.
+const NODE_COMPAT: &str = "26.3.0";
+
+fn node_version_define() -> String {
+    format!("-DTSLLVM_NODE_VERSION=\"{NODE_COMPAT}\"")
+}
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -347,6 +371,7 @@ fn main() {
     ];
     cflags.extend(C_FEATURE_MACROS.iter().map(|s| (*s).to_string()));
     cflags.push(version_define());
+    cflags.push(node_version_define());
     cflags.extend(C_WARNINGS.iter().map(|s| (*s).to_string()));
     // C has no exceptions, so clang marks every function in the runtime
     // `nounwind`. Under LTO that is fatal rather than untidy: `ts_throw`
@@ -516,10 +541,12 @@ fn abi_check() {
         // check that holds the ABI together never ran on Linux.
         let mut flags: Vec<&str> = vec!["-S", "-emit-llvm", "-O0", "-o", "-"];
         let define = version_define();
+        let node_define = node_version_define();
         if i < c_end {
             flags.push("-std=c23");
             flags.extend(C_FEATURE_MACROS);
             flags.push(&define);
+            flags.push(&node_define);
         } else {
             flags.push("-std=c++20");
         }

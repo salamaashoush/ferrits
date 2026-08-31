@@ -74,12 +74,22 @@ VENDOR_CXX=$(sed -n '/^const VENDOR_CXX_UNITS/,/;$/p' src/main.rs \
 [ -n "$VENDOR_CXX" ] || { echo "cannot read VENDOR_CXX_UNITS from src/main.rs" >&2; exit 1; }
 
 docker build -q -t tsllvm-linux runtime/tests/linux >/dev/null || exit 1
-docker run --rm -i -v "$PWD:/src:ro" tsllvm-linux bash -s "$CASES" "$UNITS" "$VENDOR" "$VENDOR_CXX" <<'SH'
+# `sys.c` names both of these and the container has neither file: only
+# `runtime/` is copied in. Read them here, where they are, and pass them.
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+NODE_VERSION=$(sed -n 's/^const NODE_COMPAT: &str = "\(.*\)";/\1/p' src/main.rs | head -1)
+[ -n "$VERSION" ] && [ -n "$NODE_VERSION" ] || {
+  echo "cannot read the versions from Cargo.toml and src/main.rs" >&2; exit 1; }
+
+docker run --rm -i -v "$PWD:/src:ro" tsllvm-linux bash -s \
+  "$CASES" "$UNITS" "$VENDOR" "$VENDOR_CXX" "$VERSION" "$NODE_VERSION" <<'SH'
 set -u
 cases="$1"
 units="$2"
 vendor="$3"
 vendor_cxx="$4"
+version="$5"
+node_version="$6"
 cp -r /src/runtime /work/runtime
 cd /work
 W="-Wall -Wextra -Wpedantic -Wcast-align -Wcast-qual -Wdouble-promotion
@@ -90,6 +100,12 @@ W="-Wall -Wextra -Wpedantic -Wcast-align -Wcast-qual -Wdouble-promotion
 # the Linux half of it: glibc guards `realpath` behind a macro POSIX 2008 does
 # not set, and without it `fs.c` compiles here and not there.
 STD="-std=c23 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE"
+# `sys.c` names both of these, and neither was here, so this gate has been red
+# since `process.version` arrived: every unit failed on an undeclared
+# identifier before any of the platform code it exists to check was reached.
+# They arrive as arguments because only `/src` is mounted and the container
+# copies `runtime/` alone, so `Cargo.toml` and `src/main.rs` are not here.
+STD="$STD -DTSLLVM_VERSION=\"$version\" -DTSLLVM_NODE_VERSION=\"$node_version\""
 UNITS=""
 fail=0
 

@@ -52,12 +52,17 @@ members! {
         prop title() -> Str = Lower::Rt("ts_title", &[]);
         set title(Str) -> Void = Lower::Rt("ts_set_title", &[At(0)]);
 
-        // This runtime's version under its own name. `process.versions.node`
-        // is absent rather than invented: a program asking whether it is
-        // running under node deserves the answer it would get anywhere else
-        // that is not node, and a number that is not true would send feature
-        // detection the wrong way. `examples/divergent/process_identity.ts`
-        // records it.
+        // `process.version` is this compiler's, and `process.versions` carries
+        // `node` beside `tsllvm`. The `node` key is a claim about the API
+        // surface rather than about which binary is running, which is how bun
+        // and deno both answer it, and it is the version `mise.toml` pins so
+        // that the claim and the gate cannot drift.
+        //
+        // It used to be absent, on the reasoning that a program asking whether
+        // it is under node deserves the truth. What that produced was worse:
+        // every cross-runtime library fell past its bun, deno and node
+        // branches into the browser one, which is the surface this compiler
+        // supports least. `examples/conformance/versions.ts` pins both halves.
         prop version() -> Str = Lower::Rt("ts_version", &[]);
         prop versions() -> (Record<Str>) = Lower::Rt("ts_versions", &[]);
 

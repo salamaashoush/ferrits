@@ -648,11 +648,19 @@ that nobody wrote down is the failure mode, not the approximation.
   not. Nothing here reads ahead of a waiter, so a program that asks twice gets
   both answers whatever the timing was. Reproducing the loss would mean
   throwing input away on a schedule nobody can predict.
-- **`process.version` and `process.versions` name this compiler**, and
-  `process.versions.node` is absent rather than invented. A program asking
-  whether it is running under node deserves the answer it would get anywhere
-  else that is not node, and a number that is not true would send feature
-  detection the wrong way.
+- **`process.versions` carries `node` beside `tsllvm`**, and `process.version`
+  is this compiler's own. This entry used to say the opposite, that
+  `versions.node` was absent rather than invented, on the reasoning that a
+  program asking whether it is under node deserves the truth. Measurement
+  reversed it: bun answers `node: 26.3.0` beside `bun`, deno answers the same
+  beside `deno`, and the field is asked whether the node API surface is present
+  rather than whose binary is running. Absent sent every cross-runtime library
+  past its bun, deno and node branches into the browser one, which is the
+  surface supported least here. The value is the version `mise.toml` pins, so
+  the claim is exactly what `conformance.sh` holds this compiler identical to,
+  and `examples/conformance/versions.ts` fails if the two drift. Nothing else
+  is invented: there is no `openssl`, `v8`, `uv` or `icu` here to report, and
+  each becomes a key the day its library is linked.
 - **A `WeakMap` and a `WeakSet` retain their keys**, where node's collect them.
   Nothing a program can *ask* differs: a weak table has no `size`, is not
   iterable, and answers `has` only for a key the caller is already holding, so
