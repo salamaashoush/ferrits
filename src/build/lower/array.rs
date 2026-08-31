@@ -162,7 +162,14 @@ impl<'a> Builder<'a> {
                     return err(self.file, span, format!("`{prop}` needs a value"));
                 };
                 let want_index = prop != "includes";
-                let out = self.temp(ty.clone(), repr);
+                // The scan accumulates at the type the answer has, not at the
+                // type the expression has: `xs?.includes(v)` is a
+                // `boolean | undefined`, which is boxed and so a pointer, and
+                // seeding that with `false` stored an `i1` into a pointer
+                // slot. The chain converts what this hands back.
+                let (acc_ty, acc_repr) =
+                    if want_index { (Ty::Num, Repr::Int) } else { (Ty::Bool, Repr::Int) };
+                let out = self.temp(acc_ty.clone(), acc_repr);
                 let seed = if want_index {
                     Operand::Const(Const::Int(-1))
                 } else {
@@ -246,7 +253,11 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Goto(head));
 
                 self.start(exit);
-                Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+                let read = RValue::Use(Operand::Copy(Place::Local(out)));
+                if acc_ty == ty && acc_repr == repr {
+                    return Ok((read, ty, repr));
+                }
+                return Ok(self.convert(read, acc_ty, acc_repr, &ty, repr));
             }
             "sort" => {
                 // With no comparator the runtime uses its own ordering for the
@@ -427,7 +438,19 @@ impl<'a> Builder<'a> {
         };
 
         // The result, seeded by what the method produces.
-        let out = self.temp(ty.clone(), repr);
+        //
+        // A method whose answer is a fixed primitive keeps that type here even
+        // where the expression's is optional: `xs?.some(f)` is a
+        // `boolean | undefined`, which is boxed and so a pointer, and seeding
+        // the accumulator with `false` at that type stored an `i1` into a
+        // pointer slot. The chain converts what this hands back, so the
+        // narrower type is the right one to accumulate in.
+        let (acc_ty, acc_repr) = match prop {
+            "some" | "every" => (Ty::Bool, Repr::Int),
+            "findIndex" | "findLastIndex" => (Ty::Num, Repr::Int),
+            _ => (ty.clone(), repr),
+        };
+        let out = self.temp(acc_ty.clone(), acc_repr);
         match prop {
             "map" | "filter" => {
                 let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
@@ -721,7 +744,11 @@ impl<'a> Builder<'a> {
             // verifier rejects.
             return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, repr));
         }
-        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+        let read = RValue::Use(Operand::Copy(Place::Local(out)));
+        if acc_ty == ty && acc_repr == repr {
+            return Ok((read, ty, repr));
+        }
+        Ok(self.convert(read, acc_ty, acc_repr, &ty, repr))
     }
 }
 
