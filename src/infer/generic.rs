@@ -141,68 +141,6 @@ impl<'a> Infer<'a> {
         self.instantiate_fn(c.span, &g, HashMap::default(), &over)
     }
 
-    /// An object literal read as a layout whose every entry is an `X`.
-    ///
-    /// Each value is typed against `X`, so it comes out with that layout and
-    /// with whatever literal types `X`'s own fields asked for. The result is a
-    /// layout rather than a record, which is what a mapped type over it needs.
-    fn entries_at(&mut self, o: &'a ObjectExpression<'a>, x: &Ty) -> Option<Ty> {
-        let Ty::Shape(xi) = x.inner() else { return None };
-        let xf = self.a.shapes.get(*xi as usize)?.fields.clone();
-        let mut fields = Vec::new();
-        for p in &o.properties {
-            let ObjectPropertyKind::ObjectProperty(pr) = p else { return None };
-            if pr.computed {
-                return None;
-            }
-            let name = prop_name(&pr.key)?;
-            let Expression::ObjectExpression(inner) = &pr.value else { return None };
-            let t = self.narrowed_at(inner, &xf)?;
-            fields.push(crate::infer::Field { name, ty: t, repr: Repr::Int });
-        }
-        Some(Ty::Shape(self.intern_shape(fields)))
-    }
-
-    /// One entry, at `X`'s field list and with the types it actually wrote.
-    ///
-    /// The whole list keeps the layout `X` has, so the code that walks the
-    /// record reads the fields it declares; a field the literal wrote takes
-    /// the narrower type it wrote, which is what a mapped type over the whole
-    /// then reads. Neither alone is enough: `X`'s types lose the literal and
-    /// the literal's fields lose the layout.
-    fn narrowed_at(
-        &mut self,
-        o: &'a ObjectExpression<'a>,
-        xf: &[crate::infer::Field],
-    ) -> Option<Ty> {
-        let mut written: HashMap<String, Ty> = HashMap::default();
-        for p in &o.properties {
-            let ObjectPropertyKind::ObjectProperty(pr) = p else { return None };
-            if pr.computed {
-                return None;
-            }
-            let name = prop_name(&pr.key)?;
-            let hint = xf.iter().find(|f| f.name == name).map(|f| f.ty.clone());
-            let t = self.tc_expr(&pr.value, hint.as_ref());
-            written.insert(name, t);
-        }
-        let fields = xf
-            .iter()
-            .map(|f| crate::infer::Field {
-                name: f.name.clone(),
-                // A field the literal left out holds nothing, and saying so
-                // is what lets a conditional over it decide: `A['action']`
-                // read as the whole of `ArgAction | undefined` distributes
-                // over every action and answers with all of their values.
-                ty: written.remove(&f.name).unwrap_or_else(|| {
-                    if f.ty.is_opt() { Ty::Undef } else { f.ty.clone() }
-                }),
-                repr: f.repr,
-            })
-            .collect();
-        Some(Ty::Shape(self.intern_shape(fields)))
-    }
-
     /// Whether every field the wanted layout names is in this one, at the same
     /// type. The offsets are not shared, which is the whole reason the callee
     /// is compiled again rather than the value being converted.
