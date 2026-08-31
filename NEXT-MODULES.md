@@ -555,6 +555,27 @@ esbuild: the set comes out of the type checker, so it is exact rather than a
 directory listing, and a reader added to the directory but not to the type does
 not silently enter the binary.**
 
+The first program to make pass, which node runs and this compiler refuses:
+
+```ts
+// readers/json.ts and readers/yaml.ts each export `read(): string`
+async function load(kind: "json" | "yaml"): Promise<string> {
+  const m = await import(`./readers/${kind}.ts`);
+  return m.read();
+}
+console.log(await load("json"));
+console.log(await load("yaml"));
+```
+
+```
+node:    json reader / yaml reader
+tsllvm:  error: a computed `import()` cannot be resolved ahead of time
+```
+
+`kind` is a `StrSet` of two members before the fold ever runs, so the set is
+two and both are reachable. The message is also the one section 6 complains
+about: it says the compiler gave up and not what would have worked.
+
 Concretely:
 
 1. `Specs` stops erroring on a computed `import()` and records the expression.
@@ -603,7 +624,55 @@ error later, and it cannot say which site is at fault.
 
 ---
 
-## 7. Prior art
+## 7. Node compatibility
+
+What a program written against node gets from this graph today, and what the
+design in sections 4 to 6 adds. Everything in the first list is exercised by
+`examples/` or was run while writing this; everything in the second was run and
+diverged.
+
+**Works now.** Relative specifiers in every spelling, `./m`, `./m.ts` and
+`./m.js` alike. `node_modules`, including scoped packages and subpaths. A
+package's `exports`, `module` or `main`. The `node:` builtins that `src/api/`
+declares, under both `node:fs` and `fs`. Every export form, including
+`export default`, `export { a as b } from` and `export *`. `import * as m`,
+resolved at compile time so `m.parse(s)` is the direct call. `require("./m")`
+and `await import("./m")` with a literal. `import.meta.url`, `.filename` and
+`.dirname`. `.wasm` imports. Dependency-first evaluation, depth first in
+specifier order, which is observable through a top-level side effect and is
+what `examples/modules/reexport` pins.
+
+**Does not work now.** Each of these was run against node 26.8.1 and node
+produced an answer:
+
+| a node program that | node | here | fixed by |
+| --- | --- | --- | --- |
+| imports `./m.js` beside an `m.d.ts` | runs | refused | section 4 |
+| depends on a package with `main` and `types` | runs | refused | section 4 |
+| imports a `.json` file | runs | refused | section 4 |
+| has an import cycle | runs | refused | section 3, not yet designed |
+| calls `import(expr)` with a computed specifier | runs | refused | section 6 |
+| imports `node:cluster`, `node:vm`, `node:repl` | runs | refused by name | out of scope here |
+| calls `WebAssembly.instantiate` on a buffer | runs | refused by name | `NEXT-WASM.md` section 7 |
+
+Two more that node has no opinion about, both `tsc`'s: a `tsconfig.json`
+`paths` alias does not resolve, and a `.d.ts` reached through
+`/// <reference path>` is not followed.
+
+**What stays refused after all of it.** A specifier computed from something
+the compiler cannot see, a module whose bytes arrive at run time, and an import
+cycle with a top-level read across it. The first two are the standing trade
+this compiler makes and the third is a program node itself throws a
+`ReferenceError` for; saying so at compile time is the better answer, not a
+worse one.
+
+**The refusals must name the format, not the resolution.** `./conf.json` today
+reports `cannot resolve`, which sends the reader to look for a missing file
+that is right there. Whatever of section 4 lands first, that message goes with
+it.
+
+
+## 8. Prior art
 
 Read from source, cloned to `~/Workspace/vendor/`.
 
@@ -652,7 +721,7 @@ query system properly first, because this document has not.
 
 ---
 
-## 8. What was rejected, and what it cost
+## 9. What was rejected, and what it cost
 
 Nothing was recorded in this area before, so this is the start of the record.
 
@@ -669,7 +738,7 @@ Nothing was recorded in this area before, so this is the start of the record.
 
 ---
 
-## 9. The order to build it
+## 10. The order to build it
 
 1. **The `Module` pair, section 4.** Everything else depends on the shape.
    `Dep::File(FileId)` to a pair, `infer` reading the declaration and `build`
@@ -692,7 +761,7 @@ accident through the resolver.
 
 ---
 
-## 10. How to know it worked
+## 11. How to know it worked
 
 - `benchmarks/modules/run.sh` at `RUNS=7` on a quiet machine, and the `graph`
   columns against node. A module-graph change that does not move one of those
@@ -708,7 +777,7 @@ accident through the resolver.
   `src/build/expr.rs:555` from `ec35c9b` and `unneeded return` at
   `src/build/lower/array.rs:260` from `d28d45e`. Neither is touched here.
 
-## 11. What this branch changed
+## 12. What this branch changed
 
 Three commits, all measured above.
 
