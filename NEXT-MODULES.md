@@ -71,15 +71,62 @@ rc      17 ms
 emit    28 ms      6.5 MB of IR
 ```
 
-Loading is 12.5 percent of the front end. On clap-ts, which is real code and
-now compiles end to end, it is smaller again: 1.4 ms of load against 6 ms of
-type checking and 32 ms of everything after it, which is **3.5 percent of a
-compile**, and resolution inside that rounds to nothing because six files and
-fifteen specifiers cost 14 probes. **Halving what is left of resolution would
-move a whole compile by two percent on the generated graph and by nothing at
-all on the real program.** That number is the reason section 3 recommends `oxc_resolver`
+Loading is 12.5 percent of the front end. On clap-ts, which is somebody else's
+library and now compiles *and runs*, it is smaller again: the `examples/todo.ts`
+CLI is 1.4 ms of load against 8 ms of type checking and 32 ms of everything
+after it, which is **3.4 percent of a compile**, and resolution inside that is
+0.1 ms across seven files and seventeen specifiers. **Halving what is left of
+resolution would move a whole compile by two percent on the generated graph and
+by nothing measurable on the real program.**
+
+That CLI is also where the whole arrangement pays for itself, and the figure
+belongs next to the loading ones because it is what they are spent on.
+Median of fifteen runs of `todo --help`, at a load average of 4.5 so read the
+ratios rather than the digits:
+
+```
+tsllvm, native      0.3 ms      565 KB binary
+bun                12.5 ms
+node, type-stripped 23.4 ms
+/usr/bin/true       0.2 ms      the fork and exec floor
+```
+
+The output is byte-identical to bun's. **Startup is at the floor**, because
+there is no graph to walk at run time: the work in the table above happened
+once, when the program was compiled. That number is the reason section 3 recommends `oxc_resolver`
 for what it knows rather than for what it costs, and the reason no cache,
 mmap or parallel read is proposed here.
+
+### A large graph that nobody here wrote
+
+The generated sample controls the shape; webpack is the one that does not.
+Installed fresh, 43 packages and 425,540 lines of JavaScript, of which 247,225
+are webpack's own `lib`. `import webpack from "webpack"` reaches:
+
+```
+load: 101.0 ms (read 3.6, parse 43.0, semantic 31.3, renumber 0.6,
+                scan 11.5, resolve 11.1, order 0.0)
+  1,076 files, 11,457 KB, 4,112 specifiers, 3,925 resolved
+```
+
+**The graph is not what stops it.** Eleven megabytes across a thousand files
+resolve and parse in a tenth of a second, resolution is 11 percent of that, and
+the topological sort over 3,925 edges does not register. The shape of the cost
+is the same as the generated graph's, at ten times the bytes: parsing 43
+percent, the semantic build 31, resolution 11.
+
+What stops it is `require("../schemas/WebpackOptions.json")`, and then the
+things a whole-program compiler declines on purpose. Counted across those 43
+packages: 73 computed `require`, 14 computed `import()`, 27 `eval` or
+`new Function`, 127 `delete` of a property, 4 `new Proxy`. Section 6 folds some
+of the first two and nothing reaches the rest. **webpack is a module loader, so
+compiling it is asking a closed world to host an open one**, and it is the
+wrong target for that reason rather than for any number here. It is a good
+sample precisely because nobody wrote it for this.
+
+It also ships `main: lib/index.js` beside `types: types.d.ts` and 393 `.d.ts`
+files, which is section 4's pairing, so it is a ready-made fixture for that
+work whatever happens to the rest of it.
 
 ### Against node
 
