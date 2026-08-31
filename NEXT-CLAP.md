@@ -25,6 +25,36 @@ It also finishes: nine test files and a `mitata` benchmark already exist, so
 
 ## Where this stands, measured rather than guessed
 
+**Fifteen errors left**, from 68. What is above this line was written when the
+node surface was the thing in the way and the type system was next; the type
+system is most of the way through now, and what is left is a short list rather
+than a shape. In order of what each costs:
+
+- **`unknown` holding what is not one of its six shapes** (3). `catch (e)`
+  gives an `unknown` and `runError = error` puts an `Error` in one, which is
+  the described box `NEXT-CLAP.md` called item 1a: tag six, a pointer to
+  `{ type id, payload }`, and a table from the id to that type's counting pair,
+  the word `typeof` answers and the class `instanceof` compares against.
+  `instanceof` on an `unknown` is the same three lines.
+- **`Record<string, A> as Record<string, B>`** (4, at two sites). Refused on
+  purpose: the values are tagged cells one side and `TsString *` the other, so
+  it is a wrong load rather than a missing feature. What would make
+  `runner.ts` compile is either a checked conversion, which builds a second
+  record and loses the identity, or `runCommand` taking the wider type. The
+  second is a change to clap-ts and this file's premise says the library
+  chooses; the decision is open and belongs in "Divergences, named" either way.
+- **A layout narrowed to a subset of its fields** (2). `RunIO` into
+  `{ stdout, stderr }`. Layout order is alphabetical, so the shared fields are
+  not at the shared offsets and the prefix rule cannot fire. Monomorphising the
+  callee on the argument's layout is the answer a whole-program compiler has
+  and a per-call one; a copy is the answer that loses identity.
+- **`parser.ts`'s six**, which are four features: an array of a union assigned
+  to an array of one member, narrowing a string set by a chain of `||` tests on
+  one path, calling a function-typed property after `typeof x === "function"`,
+  and the `not all code paths return a value` those leave behind.
+
+
+
 `clap-ts` is 7,945 lines across nineteen modules now, not the 3,967 across seven
 this file was written against.
 

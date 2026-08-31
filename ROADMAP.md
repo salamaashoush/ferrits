@@ -324,6 +324,36 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       building one from values, `new Int32Array([...])` and `set([...])`, which
       convert at the receiving width rather than moving bytes
 
+- [x] AW. The type system a real library needs, measured against
+      `~/Workspace/clap-ts`, which went from 68 errors to 15. `unknown` holds
+      any array and any record: the tag says which of the two shapes it is and
+      the container carries the word that says what its slots hold, so a
+      `string | number | boolean | string[]` becomes one by renumbering tags
+      rather than by walking anything, which is nine of `validation.ts`'s ten
+      errors. A value satisfies a structural type by having its methods, as a
+      witness carrying the value and the table of those methods bound to it,
+      which is what `process.stdout` reaching an `OutputSink` is and what
+      `sink === process.stdout` still answers true through. `true` and `false`
+      are types, so `a && b` contributes the half of `a` that decided it and
+      `(!short && long) || plain` reads `string | undefined`. `styleText` is
+      node's whole surface, the aliases and the hex colours included. Seven
+      smaller gaps: a record spread answers a record, an empty array literal
+      and a bare `new Map()` take their type from the position, a layout that
+      begins with another is one of it, a path through a global narrows,
+      `filter(Boolean)` is the truth of the element, and `x as T` allows the
+      widening an assignment already makes.
+
+      Four latent divergences came out of it, each now pinned against node.
+      A tagged value compared with one of its members emitted an `icmp`
+      between a pointer and an `i1`, and where the types lined up it compared
+      a fresh cell's address, so `u === "a"` was false for every string.
+      Truthiness of one was a test on the word rather than on the member, so
+      `false`, `0` and `""` inside a union were all true. `NaN` was true, an
+      unordered compare answering that it is not zero. And the condition of an
+      `if`, a `while`, a `do` and a `for` went to the terminator as it was, so
+      `if (s)` on a `string | undefined` emitted `br i1` against a pointer and
+      would not assemble
+
 ## Not implemented
 
 These are compile errors with a specific message, never silent divergence:
