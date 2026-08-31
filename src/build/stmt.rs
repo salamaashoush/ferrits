@@ -398,6 +398,19 @@ impl<'a> Builder<'a> {
     /// terminator emitted `br i1` on a pointer, which the module refused to
     /// assemble; `truthy` is the same test the ternary and `&&` already used.
     fn if_stmt(&mut self, s: &'a IfStatement<'a>) -> R<()> {
+        // The arm a runtime check cannot reach is not built, because the
+        // loader never read what it imports and the checker never typed it.
+        // All three ask `loader::fold_bool`, so a branch cannot be alive for
+        // one of them and dead for another.
+        if let Some(live) = crate::loader::fold_bool(&s.test) {
+            if live {
+                return self.stmt(&s.consequent);
+            }
+            return match &s.alternate {
+                Some(a) => self.stmt(a),
+                None => Ok(()),
+            };
+        }
         let (rv, ty, repr) = self.expr(&s.test)?;
         let v = self.materialise(rv, ty.clone(), repr);
         let cond = self.truthy(v, &ty);

@@ -989,6 +989,48 @@ pub fn setter(surface: &str, name: &str) -> Option<&'static Member> {
     index().get(&(surface, name, Half::Setter)).copied()
 }
 
+/// What `typeof <name>` answers for a global, where the answer is the same in
+/// every program this compiler builds.
+///
+/// The values are node 26's own, read from it rather than assumed, because the
+/// contract is that the observable result is node's. They are what lets a
+/// cross-runtime program be resolved at compile time: `typeof window` is
+/// `"undefined"` here and in node, so the browser branch is dead and the
+/// loader never reads what it imports.
+///
+/// Deliberately absent, and each for a reason:
+///
+/// - `navigator` and `fetch`, which node has and this does not fully, so an
+///   answer either way is a claim this compiler cannot keep.
+/// - `module`, `require`, `__dirname` and `__filename`, whose answer depends on
+///   whether the file is a module or a script rather than on the runtime.
+///
+/// `src/loader.rs` reads this to decide which arm of a runtime check is dead.
+/// Adding a name here therefore changes what is compiled, not only what
+/// `typeof` says, so a name belongs here only when its answer cannot vary.
+pub fn global_typeof(name: &str) -> Option<&'static str> {
+    // The runtime keys the WinterCG proposal names, which is the same list a
+    // package's `exports` conditions are keyed on and the one `std-env`
+    // detects. This compiler is none of them but node.
+    const TABLE: &[(&str, &str)] = &[
+        ("globalThis", "object"),
+        ("process", "object"),
+        ("global", "object"),
+        ("Bun", "undefined"),
+        ("Deno", "undefined"),
+        ("EdgeRuntime", "undefined"),
+        ("Netlify", "undefined"),
+        ("fastly", "undefined"),
+        ("WorkerGlobalScope", "undefined"),
+        ("importScripts", "undefined"),
+        ("window", "undefined"),
+        ("document", "undefined"),
+        ("self", "undefined"),
+        ("location", "undefined"),
+    ];
+    TABLE.iter().find(|(n, _)| *n == name).map(|(_, t)| *t)
+}
+
 /// `node:fs` and `fs` name the same module; anything else is not one we have.
 pub fn normalise(spec: &str) -> Option<&'static str> {
     let bare = spec.trim_start_matches("node:");

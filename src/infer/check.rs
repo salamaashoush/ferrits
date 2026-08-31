@@ -658,6 +658,24 @@ impl<'a> Infer<'a> {
             }
             Statement::BlockStatement(b) => self.tc_seq(&b.body),
             Statement::IfStatement(s) => {
+                // An arm a runtime check cannot reach is not checked, because
+                // the loader did not read what it imports. The two ask the one
+                // function so they cannot disagree: a branch elided there and
+                // checked here would be typed against a module that was never
+                // loaded, which is the error this used to report.
+                if let Some(live) = crate::loader::fold_bool(&s.test) {
+                    // The test itself is not checked. What it names are this
+                    // compiler's own constants rather than the program's
+                    // values, and `globalThis` is not a value here at all, so
+                    // checking it would report the very expression the fold
+                    // just answered.
+                    if live {
+                        self.tc_stmt(&s.consequent);
+                    } else if let Some(a) = &s.alternate {
+                        self.tc_stmt(a);
+                    }
+                    return;
+                }
                 self.tc_cond(&s.test);
                 let before = self.narrowed.clone();
 

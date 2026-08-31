@@ -17,7 +17,46 @@ impl<'a> Infer<'a> {
     /// from another source file is bound to the exporting file's declaration,
     /// so the two are one thing rather than two that have to agree.
     pub(super) fn collect_imports(&mut self, body: &'a [Statement<'a>]) {
+        self.collect_imports_in(body);
+    }
+
+    /// The same walk, and it goes into blocks.
+    ///
+    /// `const m = await import("./impl.node.ts")` is the shape a cross-runtime
+    /// program uses and it is never at the top level: it sits in the arm of a
+    /// runtime check. Binding only the top level left `m` with no module
+    /// behind it, which surfaced as the module's type having no property the
+    /// program then read off it.
+    ///
+    /// Nested is safe because a binding is keyed on its `SymbolId`, which is
+    /// already scope-correct: two blocks that each declare `m` are two symbols
+    /// and get two entries.
+    fn collect_imports_in(&mut self, body: &'a [Statement<'a>]) {
         for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
+            match stmt {
+                Statement::BlockStatement(b) => self.collect_imports_in(&b.body),
+                Statement::IfStatement(i) => {
+                    if let Statement::BlockStatement(b) = &i.consequent {
+                        self.collect_imports_in(&b.body);
+                    }
+                    if let Some(Statement::BlockStatement(b)) = &i.alternate {
+                        self.collect_imports_in(&b.body);
+                    }
+                    if let Some(alt @ Statement::IfStatement(_)) = &i.alternate {
+                        self.collect_imports_in(std::slice::from_ref(alt));
+                    }
+                }
+                Statement::TryStatement(t) => {
+                    self.collect_imports_in(&t.block.body);
+                    if let Some(h) = &t.handler {
+                        self.collect_imports_in(&h.body.body);
+                    }
+                    if let Some(f) = &t.finalizer {
+                        self.collect_imports_in(&f.body);
+                    }
+                }
+                _ => {}
+            }
             if let Statement::VariableDeclaration(v) = stmt {
                 for d in &v.declarations {
                     let Some(init) = &d.init else { continue };

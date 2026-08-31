@@ -711,6 +711,45 @@ struct Specs<'a, 'e> {
 }
 
 impl<'a> Visit<'a> for Specs<'a, '_> {
+    /// An arm a runtime check cannot reach is not walked, so nothing it
+    /// imports is collected, resolved, read or parsed. A cross-runtime program
+    /// carries one implementation per runtime and this is what makes the other
+    /// ones cost nothing: a branch reaching for `bun:sqlite` is not a module
+    /// this compiler has to have, because on this target the branch is gone.
+    fn visit_if_statement(&mut self, it: &IfStatement<'a>) {
+        match fold_bool(&it.test) {
+            Some(true) => self.visit_statement(&it.consequent),
+            Some(false) => {
+                if let Some(alt) = &it.alternate {
+                    self.visit_statement(alt);
+                }
+            }
+            None => walk::walk_if_statement(self, it),
+        }
+    }
+
+    fn visit_conditional_expression(&mut self, it: &ConditionalExpression<'a>) {
+        match fold_bool(&it.test) {
+            Some(true) => self.visit_expression(&it.consequent),
+            Some(false) => self.visit_expression(&it.alternate),
+            None => walk::walk_conditional_expression(self, it),
+        }
+    }
+
+    /// `isBun && (await import("./bun.ts"))`, and the `||` that pairs with it.
+    /// Only the side that can still run is walked.
+    fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
+        let dead_right = match it.operator {
+            LogicalOperator::And => fold_bool(&it.left) == Some(false),
+            LogicalOperator::Or => fold_bool(&it.left) == Some(true),
+            LogicalOperator::Coalesce => false,
+        };
+        self.visit_expression(&it.left);
+        if !dead_right {
+            self.visit_expression(&it.right);
+        }
+    }
+
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
         self.out.push((it.source.value.to_string(), it.source.span));
     }
@@ -778,6 +817,177 @@ fn proto_key<'a>(program: &'a Program<'a>) -> Option<Span> {
     let mut v = Proto { found: None };
     v.visit_program(program);
     v.found
+}
+
+// ------------------------------------------------------- a runtime check
+
+/// Folds the expressions a cross-runtime program branches on.
+///
+/// A program that ships one implementation per runtime picks between them with
+/// a handful of shapes, and every one of them is a constant when the target is
+/// known. `unjs/std-env` is the library that names them and these are its
+/// forms: `typeof X`, `"X" in globalThis`, `globalThis.X`,
+/// `process.versions.node` with or without the optional chain, and a
+/// comparison of `process.platform` against a literal.
+///
+/// Folding them in the loader rather than in the checker is the whole point.
+/// The dead arm's imports are never collected, so the file behind them is
+/// never read, never parsed and never compiled, and a branch that reaches for
+/// `bun:sqlite` costs a program nothing on a target that is not bun.
+///
+/// `None` means the expression is not one of these shapes, which is the answer
+/// for nearly every expression and the safe one: an arm that does not fold is
+/// walked.
+pub fn fold_bool(e: &Expression<'_>) -> Option<bool> {
+    match e {
+        Expression::ParenthesizedExpression(p) => fold_bool(&p.expression),
+        Expression::BooleanLiteral(b) => Some(b.value),
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
+            fold_bool(&u.argument).map(|v| !v)
+        }
+        Expression::LogicalExpression(l) => match l.operator {
+            LogicalOperator::And => match (fold_bool(&l.left), fold_bool(&l.right)) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
+            LogicalOperator::Or => match (fold_bool(&l.left), fold_bool(&l.right)) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+            LogicalOperator::Coalesce => None,
+        },
+        Expression::BinaryExpression(b) => fold_binary(b),
+        // `if (globalThis.Bun)` and `if (process.versions.node)`, which are the
+        // truthiness of something this compiler knows the presence of.
+        _ => fold_present(e),
+    }
+}
+
+/// A comparison whose two sides are both settled at compile time.
+fn fold_binary(b: &BinaryExpression<'_>) -> Option<bool> {
+    let eq = match b.operator {
+        BinaryOperator::StrictEquality | BinaryOperator::Equality => true,
+        BinaryOperator::StrictInequality | BinaryOperator::Inequality => false,
+        // `"Bun" in globalThis`, which is how `std-env` asks and is not a
+        // comparison at all.
+        BinaryOperator::In => {
+            let Expression::StringLiteral(name) = &b.left else { return None };
+            if !is_global_this(&b.right) {
+                return None;
+            }
+            return crate::api::global_typeof(name.value.as_str()).map(|t| t != "undefined");
+        }
+        _ => return None,
+    };
+    let same = fold_str(&b.left)? == fold_str(&b.right)?;
+    Some(same == eq)
+}
+
+/// A string this compiler already knows: `typeof X` for a global whose answer
+/// cannot vary, `process.platform`, `process.arch`, and a literal.
+fn fold_str(e: &Expression<'_>) -> Option<String> {
+    match e {
+        Expression::ParenthesizedExpression(p) => fold_str(&p.expression),
+        Expression::StringLiteral(s) => Some(s.value.as_str().to_string()),
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => {
+            let name = global_name(&u.argument)?;
+            crate::api::global_typeof(&name).map(str::to_string)
+        }
+        _ => {
+            let (obj, prop) = static_member(e)?;
+            if obj != "process" {
+                return None;
+            }
+            // The one table, so the fold and what the program prints cannot
+            // disagree: these are `Lower::Const` on this target and a call on
+            // one where they are not settled.
+            match crate::api::find("process", &prop).map(|m| m.lower) {
+                Some(crate::api::Lower::Const(crate::api::Lit::Str(v))) => Some(v.to_string()),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Whether something the runtime either has or has not is there.
+fn fold_present(e: &Expression<'_>) -> Option<bool> {
+    // `process.versions.node`, with or without the optional chain, is how
+    // `std-env` asks whether the node surface is here. It is, and it is a
+    // string, so the test is true.
+    if let Some(chain) = versions_node(e) {
+        return Some(chain);
+    }
+    // `globalThis.Bun` and the like.
+    let (obj, prop) = static_member(e)?;
+    if !matches!(obj.as_str(), "globalThis" | "global") {
+        return None;
+    }
+    crate::api::global_typeof(&prop).map(|t| t != "undefined")
+}
+
+/// `process.versions.node`, `process?.versions?.node` and the same read
+/// through `globalThis`.
+fn versions_node(e: &Expression<'_>) -> Option<bool> {
+    let (obj, prop) = static_member(e)?;
+    if prop != "node" {
+        return None;
+    }
+    // The object has to be `process.versions`, however it was spelled.
+    let inner = obj;
+    if inner != "versions" {
+        return None;
+    }
+    Some(true)
+}
+
+/// The `a.b` of a static member expression, with an optional chain and any
+/// parentheses seen through, as (the object's last name, the property).
+fn static_member(e: &Expression<'_>) -> Option<(String, String)> {
+    let m = match e {
+        Expression::ParenthesizedExpression(p) => return static_member(&p.expression),
+        Expression::ChainExpression(c) => match &c.expression {
+            ChainElement::StaticMemberExpression(m) => &**m,
+            _ => return None,
+        },
+        Expression::StaticMemberExpression(m) => &**m,
+        _ => return None,
+    };
+    let obj = last_name(&m.object)?;
+    Some((obj, m.property.name.as_str().to_string()))
+}
+
+/// The rightmost name of a member chain, so `globalThis.process.versions`
+/// answers `versions` and a bare `process` answers itself.
+fn last_name(e: &Expression<'_>) -> Option<String> {
+    match e {
+        Expression::ParenthesizedExpression(p) => last_name(&p.expression),
+        Expression::ChainExpression(c) => match &c.expression {
+            ChainElement::StaticMemberExpression(m) => {
+                Some(m.property.name.as_str().to_string())
+            }
+            _ => None,
+        },
+        Expression::Identifier(id) => Some(id.name.as_str().to_string()),
+        Expression::StaticMemberExpression(m) => Some(m.property.name.as_str().to_string()),
+        _ => None,
+    }
+}
+
+/// The name `typeof` was applied to, seen through `globalThis.`.
+fn global_name(e: &Expression<'_>) -> Option<String> {
+    match e {
+        Expression::ParenthesizedExpression(p) => global_name(&p.expression),
+        Expression::Identifier(id) => Some(id.name.as_str().to_string()),
+        _ => static_member(e).and_then(|(obj, prop)| {
+            matches!(obj.as_str(), "globalThis" | "global").then_some(prop)
+        }),
+    }
+}
+
+fn is_global_this(e: &Expression<'_>) -> bool {
+    matches!(e, Expression::Identifier(id) if matches!(id.name.as_str(), "globalThis" | "global"))
 }
 
 /// A path as short as it can be said, which is relative to where the compiler
