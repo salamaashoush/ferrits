@@ -542,6 +542,56 @@ unannotated returns, and this is that idea's dual. A helper called only with a
 unannotated needs its TypeScript source rather than its `dist`, which many
 publish and `exports`' `types` condition already points at.
 
+### The source a package can ship instead
+
+The ceiling above is `tsc`'s doing rather than any package's, so the way past
+it is for a package to publish what it was built from. The resolver activates
+a **`source`** condition, first in `condition_names` and first in
+`main_fields`, which is Parcel's spelling of this rather than one invented
+here.
+
+Measured before building it: across **132 packages**, the condition names that
+appear in `exports` are `default` 46, `types` 36, `require` 19, `import` 17,
+`node` 5, `browser` 4, `module` 3, `react-native` 2 and `bun` 1. **`source`
+appears nowhere**, and no package carries a top-level `source` field either.
+Nine of 124 ship usable TypeScript at all, and eight more ship only
+`*.test-d.ts` files, which are noise. So this buys nothing from the registry as
+it stands and costs nothing either: a package without the key resolves exactly
+as it did.
+
+It is there so a package can opt in, and `clap-ts@0.4.0` is the first that
+does. `src` in `files`, a `source` condition ahead of the others in each
+`exports` entry, and a top-level `source` field. An `exports` object is ordered
+and the package decides which condition wins, so node and bun still take
+`import` and `tsc` still takes `types`.
+
+**The result, on the package as installed from npm:**
+
+```
+clap-ts@0.3.0    13 files    20 diagnostics   14 of them an internal helper
+clap-ts@0.4.0     7 files     0 diagnostics   compiles, and the binary runs
+```
+
+`hello world`, byte-identical to node and bun. That is a program depending on a
+registry package, compiled to a native binary.
+
+### JSR ships the source already
+
+`jsr.io` publishes TypeScript as the artifact, and through its npm
+compatibility registry a package arrives with both halves side by side.
+`@jsr/std__encoding@1.0.11` is 35 `.ts`, 20 `.js` and 18 `.d.ts`, with
+`base32.ts` beside `base32.js` under the same stem.
+
+**Nothing had to be built for this.** The `exports` map names `./base32.js` and
+the `.js` to `.ts` extension alias already applies to an `exports` target, so
+the source is what loads: `base32.ts` and `_types.ts`, no `.js` anywhere. What
+stops that package today is the type system rather than the graph, at
+`ReturnType<Uint8Array["slice"]>`.
+
+Worth knowing before anyone designs a heuristic that maps a `dist` path back to
+a `src` one: for JSR there is nothing to map, and for everyone else the
+`source` condition says it without guessing.
+
 ### Formats, one row each
 
 | format | resolved by | what the types say | what is emitted |

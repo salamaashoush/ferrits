@@ -210,8 +210,29 @@ fn resolver() -> oxc_resolver::Resolver {
             (".mjs".into(), vec![".mts".into(), ".mjs".into(), ".d.mts".into()]),
             (".cjs".into(), vec![".cts".into(), ".cjs".into(), ".d.cts".into()]),
         ],
-        main_fields: vec!["module".into(), "main".into()],
-        condition_names: vec!["import".into(), "node".into(), "default".into()],
+        // `source` first, in both, and it is the only one here that is not
+        // about which runtime this is.
+        //
+        // A package that ships its TypeScript alongside its build can say so,
+        // and then this compiles the source rather than the `dist`. That is
+        // worth more here than to a bundler: `tsc` erases annotations into the
+        // `.js` and re-declares only exports into the `.d.ts`, so a published
+        // build has types for about a quarter of its functions and none for
+        // its internals, where the source has them for everything.
+        //
+        // It is the name Parcel uses, as a top-level field and as a condition,
+        // rather than one invented here. Nothing in a 132-package sample sets
+        // it, so this buys nothing today and costs nothing either: a package
+        // without the key resolves exactly as before. It is here so that a
+        // package that wants to be compiled can opt in, and `clap-ts` is the
+        // first that does.
+        main_fields: vec!["source".into(), "module".into(), "main".into()],
+        condition_names: vec![
+            "source".into(),
+            "import".into(),
+            "node".into(),
+            "default".into(),
+        ],
         tsconfig: Some(oxc_resolver::TsconfigDiscovery::Auto),
         ..oxc_resolver::ResolveOptions::default()
     })
