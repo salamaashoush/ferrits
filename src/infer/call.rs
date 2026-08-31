@@ -1823,9 +1823,20 @@ impl<'a> Infer<'a> {
                 let e = (**elem).clone();
                 match prop.as_str() {
                     "map" => {
+                        // What the call is being read as decides what the
+                        // callback answers. Without it a callback returning
+                        // one of two shapes builds a union, and an array of a
+                        // union is a payload of tagged cells where an array of
+                        // the wider shape is a payload of pointers: sound to
+                        // assign in TypeScript and a different thing at run
+                        // time. With it the literal is built at the wider
+                        // layout in the first place and there is no union.
+                        let want = hint
+                            .and_then(|h| h.inner().clone().into_elem())
+                            .unwrap_or(Ty::Never);
                         let hint = Ty::Fn(Box::new(crate::ty::FnTy {
                             params: vec![e, Ty::Num],
-                            ret: Ty::Never,
+                            ret: want,
                         }));
                         let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
                             self.err(c.span, "`map` needs a callback");

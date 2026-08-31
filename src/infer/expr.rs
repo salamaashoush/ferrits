@@ -522,6 +522,19 @@ impl<'a> Infer<'a> {
                 if self.compatible(&a, &b) {
                     return b;
                 }
+                // Two object layouts join to a union, and an array of one is a
+                // payload of tagged cells where an array of either alone is a
+                // payload of pointers. Where an arm is a literal that the
+                // other arm's type would have accepted, it is built at that
+                // layout instead and there is no union at all:
+                // `cond ? { name: v } : pv` is a `pv`. Only a literal, nothing
+                // else being free to change the layout it already has.
+                if let Some(t) = self.arm_at_layout(c, &a, &b, true) {
+                    return t;
+                }
+                if let Some(t) = self.arm_at_layout(c, &b, &a, false) {
+                    return t;
+                }
                 self.either(c.span, &a, &b)
             }
             Expression::AssignmentExpression(a) => {
@@ -1861,6 +1874,38 @@ impl<'a> Infer<'a> {
     }
 
 
+    /// One arm of a ternary rebuilt at the other arm's layout.
+    ///
+    /// `first` says which arm is the literal, which is also which way the test
+    /// has to be narrowed to type it again. A retry that does not fit is
+    /// undone by typing the arm a third time at the hint it started with, so
+    /// what the nodes carry is what the answer was.
+    fn arm_at_layout(
+        &mut self,
+        c: &'a ConditionalExpression<'a>,
+        _lit_ty: &Ty,
+        want: &Ty,
+        first: bool,
+    ) -> Option<Ty> {
+        let arm = if first { &c.consequent } else { &c.alternate };
+        if !matches!(arm, Expression::ObjectExpression(_)) {
+            return None;
+        }
+        if !matches!(want.inner(), Ty::Shape(_)) {
+            return None;
+        }
+        let saved = self.narrow(&c.test, first);
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let again = self.tc_expr(arm, Some(want));
+        self.quiet = quiet;
+        let fits = self.compatible(&again, want);
+        if !fits {
+            self.tc_expr(arm, None);
+        }
+        self.unnarrow(saved);
+        fits.then(|| want.clone())
+    }
+
     /// One string literal ruled in or out of a set of them.
     ///
     /// `keep` is whether this branch is the one where the value equals the
@@ -1944,6 +1989,12 @@ impl<'a> Infer<'a> {
     /// `if (x)`, `if (x !== null)`, and their negations.
     pub(super) fn narrow(&mut self, test: &'a Expression<'a>, positive: bool) -> Vec<(String, Option<Ty>)> {
         use BinaryOperator as B;
+        // Parentheses are a node here, and every test below asks what kind of
+        // expression it has. `a && (b || c)` reached this with the `||` behind
+        // one and proved nothing at all.
+        if let Expression::ParenthesizedExpression(p) = test {
+            return self.narrow(&p.expression, positive);
+        }
         // `a && b` is true only where both are, so the branch that took it
         // knows everything either side proved. `a || b` is false only where
         // both are, which is the same rule read from the other end.
