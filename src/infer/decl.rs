@@ -575,7 +575,14 @@ impl<'a> Infer<'a> {
     /// The module a member expression is reaching into, if any: either an
     /// imported namespace or the ambient `process` global.
     pub fn module_of(&self, e: &Expression<'_>) -> Option<Dep> {
-        let Expression::Identifier(id) = e else { return None };
+        // `(await import("./m.ts")).f` and `require("./m.ts").f` name the
+        // module where they stand rather than through a binding. Both are
+        // already linked, so this is the same lookup a binding would have
+        // done, done one expression earlier.
+        if let Some(spec) = crate::loader::module_specifier(crate::loader::see_parens(e)) {
+            return self.graph.unit(self.file).dep(spec);
+        }
+        let Expression::Identifier(id) = crate::loader::see_parens(e) else { return None };
         match self.sym_of(id) {
             Some(s) => self.a.namespaces.get(&s).copied(),
             None => match id.name.as_str() {

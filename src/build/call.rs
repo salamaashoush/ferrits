@@ -1599,7 +1599,12 @@ impl<'a> Builder<'a> {
     /// The module an expression names, whether through a namespace import or
     /// the bare global.
     pub(in crate::build) fn module_of(&self, e: &'a Expression<'a>) -> Option<Dep> {
-        let Expression::Identifier(id) = e else { return None };
+        // The other half of `infer::decl::module_of`: a module named where it
+        // stands rather than through a binding.
+        if let Some(spec) = crate::loader::module_specifier(crate::loader::see_parens(e)) {
+            return self.graph.unit(self.file).dep(spec);
+        }
+        let Expression::Identifier(id) = crate::loader::see_parens(e) else { return None };
         match self.sym_of_ref(id) {
             Some(sym) => self.a.namespaces.get(&sym).copied(),
             None => crate::api::normalise(id.name.as_str()).map(Dep::Builtin),

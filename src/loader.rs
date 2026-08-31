@@ -663,6 +663,14 @@ impl Unit<'_> {
     }
 }
 
+/// The expression a pair of parentheses is around, however many there are.
+pub fn see_parens<'a>(e: &'a Expression<'a>) -> &'a Expression<'a> {
+    match e {
+        Expression::ParenthesizedExpression(p) => see_parens(&p.expression),
+        other => other,
+    }
+}
+
 /// `require("./m")` or `await import("./m")`: the specifier it names.
 ///
 /// Both are binding forms rather than values here. The module is already

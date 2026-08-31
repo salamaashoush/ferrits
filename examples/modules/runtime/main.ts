@@ -17,20 +17,14 @@ declare const document: unknown;
 // would not be: every import in it is inside a branch.
 export {};
 
-// The module has to be bound before it is read from: a member access straight
-// off `await import(...)` is not built here.
 let label: () => string;
 if (typeof Bun !== "undefined") {
-  const m = await import("./impl.bun.ts");
-  label = m.label;
+  label = (await import("./impl.bun.ts")).label;
 } else if ("Deno" in globalThis) {
-  const m = await import("./impl.deno.ts");
-  label = m.label;
+  label = (await import("./impl.deno.ts")).label;
 } else if (typeof window !== "undefined" || typeof document !== "undefined") {
-  const m = await import("./impl.browser.ts");
-  label = m.label;
+  label = (await import("./impl.browser.ts")).label;
 } else {
-  const m = await import("./impl.node.ts");
-  label = m.label;
+  label = (await import("./impl.node.ts")).label;
 }
 console.log(label());
