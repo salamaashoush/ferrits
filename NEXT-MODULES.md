@@ -559,12 +559,14 @@ before any of it runs.
 
 **Fourteen was the cap, not the count.** `Infer::err` stops at twenty
 diagnostics, so "fourteen and six" above is what fit. Across the four `.js`
-files that load, **196** parameters have nothing to say for them, and **189**
-of those now have a type. Thirteen of the fourteen named above are gone; the
-fourteenth is `constructor(message)`, which is a class member, and `typed_by`
-looks at top-level functions only.
+files that load, **196** parameters have nothing to say for them, and **190**
+of those now have a type. All fourteen named above are gone; the last of
+them is `constructor(message)`, which `class_typed_by` reaches by doing for a
+class what `typed_by` does for a function. A declared class also carries its
+fields, because a compiled one writes `this.count = start` in its constructor
+and declares nothing.
 
-The seven that remain are one shape: a call site whose argument took a fallback
+The six that remain are one shape: a call site whose argument took a fallback
 type after a diagnostic the walk suppressed, so two sites report passing
 different things. An empty array literal is most of them, `[]` with nothing to
 say what it holds being an error here that leaves `number[]` behind. Reading a
