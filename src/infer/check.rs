@@ -296,6 +296,16 @@ impl<'a> Infer<'a> {
                     _ => false,
                 }
             }
+            // An optional goes into an optional whose absence covers it and
+            // whose inner type accepts what it holds. `boolean | undefined`
+            // into `string | boolean | undefined` is the member widening with
+            // the same absence either side, and the absence travels as the
+            // null pointer in both.
+            (Ty::Opt(gi, gn), Ty::Opt(wi, wn))
+                if (!gn.null || wn.null) && (!gn.undef || wn.undef) =>
+            {
+                self.compatible(gi, wi)
+            }
             // An `unknown` holds an array under one tag and a record under
             // another whatever their elements are: the tag says which of the
             // two shapes it is and nothing about what is inside, and the

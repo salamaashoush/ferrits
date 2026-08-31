@@ -357,6 +357,7 @@ impl<'a> Builder<'a> {
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
+        self.reserve_argc(info.ctor_min, info.ctor.as_ref().map_or(0, Vec::len));
         // A constructor's parameters can be captured too, and the cells they
         // need are owed here rather than left for whichever body is built
         // next.
@@ -447,6 +448,7 @@ impl<'a> Builder<'a> {
             self.bind_param(&rest.rest.argument, ty, repr);
         }
 
+        self.reserve_argc(sig.min_args, sig.params.len());
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
@@ -471,6 +473,21 @@ impl<'a> Builder<'a> {
     /// parameter. The caller passes a slot for every parameter plus the count
     /// it actually supplied, and each defaulted parameter is overwritten when
     /// the count says it was not given.
+    /// The count of arguments actually passed, as a parameter of its own.
+    ///
+    /// It is allocated here, with the declared parameters, because the emitter
+    /// reads parameters positionally and `bind_defaults` runs after the body
+    /// may have taken locals of its own.
+    fn reserve_argc(&mut self, min_args: usize, total: usize) {
+        self.argc = None;
+        if min_args >= total {
+            return;
+        }
+        let l = self.body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
+        self.body.params.push(l);
+        self.argc = Some(l);
+    }
+
     fn bind_defaults(
         &mut self,
         params: &'a FormalParameters<'a>,
@@ -481,8 +498,18 @@ impl<'a> Builder<'a> {
         if min_args >= tys.len() {
             return Ok(());
         }
-        let argc = self.body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
-        self.body.params.push(argc);
+        // Reserved with the declared parameters rather than here: the emitter
+        // reads parameters positionally, so one appended after a cell or an
+        // unpacked pattern has taken a local is no longer among the first.
+        // A captured parameter is what makes that reachable.
+        let argc = match self.argc.take() {
+            Some(l) => l,
+            None => {
+                let l = self.body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
+                self.body.params.push(l);
+                l
+            }
+        };
 
         for (i, p) in params.items.iter().enumerate() {
             if i < min_args {
@@ -550,6 +577,8 @@ impl<'a> Builder<'a> {
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
             self.bind_param(&rest.rest.argument, ty, repr);
         }
+
+        self.reserve_argc(sig.min_args, sig.params.len());
 
         let entry = self.fresh();
         self.reachable.clear();

@@ -366,7 +366,18 @@ impl<'a> Builder<'a> {
                         let desc = Some(ty.inner().clone());
                         return (RValue::SumNew { tag, slot, value: o, desc }, want.clone(), wr);
                     }
-                    let mr = if m.is_num() { Repr::F64 } else { repr };
+                    // The boolean slot holds the singleton the value picks,
+                    // so what goes in is the bit rather than the box a
+                    // `boolean | undefined` arrives as: at the incoming
+                    // representation the unboxing was skipped and every value
+                    // picked `true`.
+                    let mr = if m.is_num() {
+                        Repr::F64
+                    } else if m.is_bool() {
+                        Repr::Int
+                    } else {
+                        repr
+                    };
                     let (rv, ty, repr) = self.convert(rv, ty, repr, &m, mr);
                     let o = self.materialise(rv, ty, repr);
                     return (
@@ -494,9 +505,13 @@ impl<'a> Builder<'a> {
         ));
         self.terminate(Term::Goto(join));
         self.start(here);
-        let inner = ty.inner().clone();
+        // At the full type rather than its inner one: where the absence is
+        // boxed, which is what `boolean | undefined` is, the value here is
+        // still the box and saying it is a `boolean` handed a pointer to the
+        // `select` that picks the singleton. Where the inner type is a
+        // pointer the two are the same value and this costs nothing.
         let (wrapped, _, _) =
-            self.convert(RValue::Use(o), inner, repr, want.inner(), wr);
+            self.convert(RValue::Use(o), ty.clone(), repr, want.inner(), wr);
         self.emit(StmtKind::Assign(Place::Local(out), wrapped));
         self.terminate(Term::Goto(join));
         self.start(join);
@@ -573,6 +588,49 @@ impl<'a> Builder<'a> {
         let read = self.tagged_member_read(&of, &member, v, wr);
         let (rv, ty, rr) = self.convert(RValue::Use(read), member, wr, want, wr);
         Ok((rv, ty, rr))
+    }
+
+    /// A boxed optional compared with a value of the type it holds.
+    ///
+    /// Absent equals nothing, which is what `undefined === true` answers, so
+    /// the test is the absence first and the held value second.
+    fn boxed_opt_eq(
+        &mut self,
+        (bv, bt): (Operand, Ty),
+        (ov, ot, or_): (Operand, Ty, Repr),
+        eq: bool,
+        (ty, repr): (Ty, Repr),
+    ) -> (RValue, Ty, Repr) {
+        let held = bt.inner().clone();
+        let out = self.temp(Ty::Bool, Repr::Int);
+        let join = self.fresh();
+        let absent = self.is_nullish(bv.clone(), &bt);
+        let gone = self.fresh();
+        let here = self.fresh();
+        self.terminate(Term::If { cond: absent, then: gone, else_: here });
+
+        self.start(gone);
+        self.emit(StmtKind::Assign(
+            Place::Local(out),
+            RValue::Use(Operand::Const(Const::Bool(!eq))),
+        ));
+        self.terminate(Term::Goto(join));
+
+        self.start(here);
+        let hr = if held.is_bool() { Repr::Int } else { Repr::F64 };
+        let inner = self.into_temp(RValue::Unbox(bv, held.clone()), held.clone(), hr);
+        let (orv, ot, or_) = self.convert(RValue::Use(ov), ot, or_, &held, hr);
+        let other = self.materialise(orv, ot, or_);
+        let op = if eq { BinOp::Eq } else { BinOp::Ne };
+        self.emit(StmtKind::Assign(
+            Place::Local(out),
+            RValue::Binary(op, inner, other),
+        ));
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        let _ = (ty, repr);
+        (RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int)
     }
 
     /// The object a value crosses into a structural type as.
@@ -1341,6 +1399,31 @@ impl<'a> Builder<'a> {
             }
         }
 
+        // A boxed optional compared with a value of what it holds. The box is
+        // an allocation rather than the value, so comparing the word compares
+        // an address with the value: `o.flag === true` on a
+        // `boolean | undefined` emitted an `icmp` between a pointer and an
+        // `i1` and would not assemble. Absent is equal to nothing.
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            let boxed =
+                |t: &Ty| t.nullish().is_some() && crate::ty::opt_boxed(t.inner());
+            let pair = match (boxed(&lt), boxed(&rt)) {
+                (true, false) => Some(((l.clone(), lt.clone()), (r.clone(), rt.clone(), rr))),
+                (false, true) => Some(((r.clone(), rt.clone()), (l.clone(), lt.clone(), lr))),
+                _ => None,
+            };
+            if let Some(((bv, bt), (ov, ot, or_))) = pair {
+                if !matches!(ot.inner(), Ty::Null | Ty::Undef | Ty::Never) {
+                    return Ok(self.boxed_opt_eq(
+                        (bv, bt),
+                        (ov, ot, or_),
+                        op == BinOp::Eq,
+                        (ty, repr),
+                    ));
+                }
+            }
+        }
+
         if is_bitwise(op) {
             return Ok(self.bitwise(op, (l, lt, lr), (r, rt, rr), ty, repr));
         }
@@ -2000,6 +2083,33 @@ impl<'a> Builder<'a> {
         // the answer JavaScript gives for none of them.
         if matches!(ty.inner(), Ty::Sum(_) | Ty::Unknown) {
             return self.tagged_truthy(o, ty);
+        }
+        // An absence that is boxed is an allocation rather than the value, so
+        // the same comparison would answer for the box: a `boolean | undefined`
+        // holding `false` is a pointer that is not null, and every one of them
+        // was true.
+        if ty.is_opt() && crate::ty::opt_boxed(ty.inner()) {
+            let held = ty.inner().clone();
+            let out = self.temp(Ty::Bool, Repr::Int);
+            let join = self.fresh();
+            let absent = self.is_nullish(o.clone(), ty);
+            let gone = self.fresh();
+            let here = self.fresh();
+            self.terminate(Term::If { cond: absent, then: gone, else_: here });
+            self.start(gone);
+            self.emit(StmtKind::Assign(
+                Place::Local(out),
+                RValue::Use(Operand::Const(Const::Bool(false))),
+            ));
+            self.terminate(Term::Goto(join));
+            self.start(here);
+            let hr = if held.is_bool() { Repr::Int } else { Repr::F64 };
+            let inner = self.into_temp(RValue::Unbox(o, held.clone()), held.clone(), hr);
+            let t = self.truthy(inner, &held);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(t)));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Operand::Copy(Place::Local(out));
         }
         // Everything else compares against its own zero, which for a pointer is
         // null and for a number is the zero of whichever representation it is

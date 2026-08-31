@@ -654,6 +654,7 @@ impl<'a> Builder<'a> {
             reachable: std::mem::take(&mut self.reachable),
             dead: self.dead,
             body: std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))),
+            argc: self.argc.take(),
             cur: self.cur,
             vars: std::mem::take(&mut self.vars),
             loops: std::mem::take(&mut self.loops),
@@ -666,6 +667,7 @@ impl<'a> Builder<'a> {
 
     pub(in crate::build) fn swap_in(&mut self, s: SavedState<'a>) {
         self.body = s.body;
+        self.argc = s.argc;
         self.cur = s.cur;
         self.vars = s.vars;
         self.loops = s.loops;

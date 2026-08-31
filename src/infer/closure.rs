@@ -149,6 +149,22 @@ impl<'a> Infer<'a> {
         // signature of `map`, so the annotation is optional in the common case.
         let hint_fn = match hint.map(|h| h.inner()) {
             Some(Ty::Fn(f)) => Some((**f).clone()),
+            // A union with one function member contextually types a lambda
+            // the same way that member alone would. Without it the body was
+            // typed with nothing to go on and `() => ({ n: 2 })` interned a
+            // second layout for a shape the union already names, which then
+            // matched no member and went into the cell untagged.
+            Some(t @ (Ty::Sum(_) | Ty::Unknown)) => {
+                let members = self.a.tagged_members(t).unwrap_or_default();
+                let mut fns = members.iter().filter_map(|m| match m {
+                    Ty::Fn(f) => Some((**f).clone()),
+                    _ => None,
+                });
+                match (fns.next(), fns.next()) {
+                    (Some(f), None) => Some(f),
+                    _ => None,
+                }
+            }
             _ => None,
         };
         let mut ptys: Vec<Ty> = Vec::new();

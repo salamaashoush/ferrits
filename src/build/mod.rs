@@ -45,6 +45,9 @@ enum LamBody<'x> {
 /// Builder state parked while a lifted body is built.
 struct SavedState<'a> {
     body: Body,
+    /// The argument-count parameter of the body being built, reserved with the
+    /// declared parameters so it stays among the first locals.
+    argc: Option<LocalId>,
     cur: BlockId,
     vars: HashMap<SymbolId, LocalId>,
     loops: Vec<LoopTargets>,
@@ -166,6 +169,9 @@ pub struct Builder<'a> {
     /// everything that is not one.
     scope: u32,
     body: Body,
+    /// The argument-count parameter of the body being built, reserved with the
+    /// declared parameters so it stays among the first locals.
+    argc: Option<LocalId>,
     /// Block currently being appended to.
     cur: BlockId,
     vars: HashMap<SymbolId, LocalId>,

@@ -1800,6 +1800,29 @@ impl<'a> Infer<'a> {
                         // A variadic member repeats its last parameter, which
                         // is what lets one line describe any number of them.
                         for (i, arg) in c.arguments.iter().enumerate() {
+                            // A spread stands for however many arguments it
+                            // holds, so only a variadic member can take one.
+                            // Its expression is still typed either way, or the
+                            // lambda inside it would never be recorded.
+                            if let Argument::SpreadElement(sp) = arg {
+                                let want = sig.params.last().cloned().unwrap_or(Ty::Num);
+                                let t = self.tc_expr(&sp.argument, None);
+                                if !member.is_variadic {
+                                    self.err(
+                                        sp.span,
+                                        "a spread argument must either have a tuple type or be passed to a rest parameter",
+                                    );
+                                } else if let Some(e) = t.inner().clone().into_elem() {
+                                    self.check_assign(sp.span, &e, &want);
+                                } else {
+                                    let shown = self.a.show(&t);
+                                    self.err(
+                                        sp.span,
+                                        format!("a spread of `{shown}` is not an array or a tuple"),
+                                    );
+                                }
+                                continue;
+                            }
                             if let Some(e) = arg.as_expression() {
                                 let want = sig
                                     .params
