@@ -11,20 +11,34 @@ use oxc_ast_visit::Visit;
 /// the difference is the subtree's free variables.
 struct FreeVars<'x, 'a> {
     sem: &'x Semantic<'a>,
+    /// This file's symbol numbering shifted into the program's, which is what
+    /// every table in `Analysis` is keyed on. Without it a lambda in any file
+    /// but the entry looked its captures up under another file's numbers,
+    /// found nothing, and took each for a name it could reach directly: an
+    /// imported module's closures captured nothing at all.
+    base: usize,
     declared: HashSet<SymbolId>,
     referenced: Vec<SymbolId>,
+}
+
+impl FreeVars<'_, '_> {
+    fn global(&self, s: SymbolId) -> SymbolId {
+        SymbolId::from_usize(s.index() + self.base)
+    }
 }
 
 impl<'a> Visit<'a> for FreeVars<'_, 'a> {
     fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
         if let Some(s) = it.symbol_id.get() {
-            self.declared.insert(s);
+            let g = self.global(s);
+            self.declared.insert(g);
         }
     }
     fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
         if let Some(rid) = it.reference_id.get() {
             if let Some(s) = self.sem.scoping().get_reference(rid).symbol_id() {
-                self.referenced.push(s);
+                let g = self.global(s);
+                self.referenced.push(g);
             }
         }
     }
@@ -40,7 +54,12 @@ impl<'a> Infer<'a> {
     /// is deterministic. Top-level bindings are excluded: they are reachable as
     /// module globals and need no capture.
     fn free_vars(&self, params: &'a FormalParameters<'a>, body: &LamBody<'a>) -> Vec<SymbolId> {
-        let mut fv = FreeVars { sem: self.sem(), declared: HashSet::default(), referenced: Vec::new() };
+        let mut fv = FreeVars {
+            sem: self.sem(),
+            base: self.graph.unit(self.file).sym_base,
+            declared: HashSet::default(),
+            referenced: Vec::new(),
+        };
         fv.visit_formal_parameters(params);
         match body {
             LamBody::Block(b) => fv.visit_function_body(b),
