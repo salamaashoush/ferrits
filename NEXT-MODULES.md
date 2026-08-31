@@ -167,14 +167,40 @@ the branch runs, and the `catch` is there precisely because it usually is not
 installed. **Here it is a hard compile error and the build stops**, on a
 package node runs without complaint.
 
-Resolving eagerly is what makes every other guarantee in this document
-possible, so the answer is not to stop. The answer is that **an unresolvable
-specifier a manifest declares optional is absent rather than missing**: compile
-the `require` to a throw of `MODULE_NOT_FOUND` and let the `catch` that is
-already written take it, which is what node does at that line. It is cheap, it
-is exact, and without it a dependency tree with any optional peer in it cannot
-build. `peerDependenciesMeta` and `optionalDependencies` are where the manifest
-says so, and both are already in front of the resolver.
+The obvious answer is that an unresolvable specifier a manifest declares
+optional is absent rather than missing: compile the `require` to a throw of
+`MODULE_NOT_FOUND` and let the written `catch` take it, which is what node does
+at that line. **That was costed at twenty lines here and both halves of the
+estimate were wrong.** What the work found:
+
+**It is not twenty lines.** The builder has never synthesised a throw. Every
+`Term::Throw` in the MIR comes from a source `throw`, and an `Error` is a
+`Ty::Class` built through the class machinery rather than a runtime helper. A
+throw with no AST behind it therefore needs a new runtime function, a row in
+`src/rt/`'s table that is `NORETURN` and pointedly not `NOUNWIND`, a call site
+in the builder, and a seed into `mir::unwinding_bodies` exactly as the wasm
+wrappers need one. Call it a hundred and fifty lines across six files.
+
+**And it would buy less than it looks.** `tsc` accepts the guarded `require`
+and rejects the static `import` of the same missing module, which is node's own
+rule, and it accepts the first one *because `require` is typed `any`*. This
+compiler has no `any`. So `const x = require("optional")` has no type to give
+`x` here even in principle, for the same reason an untyped `.js` parameter is
+refused, and the pattern only reaches code that discards the value.
+
+Both were measured: `tsc --strict` exits 0 on the guarded `require` of a
+package that is not installed and reports `TS2307` on
+`import * as m from` the same specifier.
+
+**So the ranking changes.** The cheap version is not cheap and helps only a
+program that ignores what it required. The version worth having is a different
+idea entirely: **resolve what the program can reach rather than what it
+mentions.** `swcMinifyHtml` is dead in almost every build that includes it, and
+a graph that resolved a `require` inside a function body only once something
+called that function would never meet `@swc/html` at all. That is a real
+design, it interacts with section 6's folding, and it is not a twenty-line
+change to the loader. It is not attempted here and it is written down so the
+next reader starts from the measurement rather than from the estimate.
 
 ### Against node
 
@@ -942,6 +968,7 @@ Nothing was recorded in this area before, so this is the start of the record.
 | A registry keyed on every literal specifier in the program | Folding without the type. Larger binary, later error, cannot name the site at fault. |
 | Caching resolution across builds, mmap, parallel reads | Loading is 12.5 percent of a compile and reading is 7 percent of loading. There is no number here to chase. |
 | Incrementality now | The analyses are whole-program by construction. See section 3. |
+| An optional dependency compiled to a runtime `MODULE_NOT_FOUND` | Estimated at twenty lines, measured at ~150 across six files, and worth less than that: `require` is only typeable in `tsc` because it answers `any`, which this compiler does not have. |
 | Reordering `conditions`'s fixed list to match node | The order belongs to each package's own `exports` object, not to this compiler. No list is right for two packages that disagree. |
 | Following `/// <reference path>` | Worth doing eventually, worth nothing today: the node surface is `src/api/` and no program here reaches a package that needs it. Noted so the next reader knows it was seen, not missed. |
 
@@ -954,9 +981,10 @@ Nothing was recorded in this area before, so this is the start of the record.
 1. **`.json` as a compile-time constant, section 4.** Moved to the front by the
    census above: 46 of the 75 diagnostics on a real dependency tree, and the
    smallest piece of work here. Do this first.
-2. **An optional dependency that is not installed** is absent rather than
-   missing. Perhaps twenty lines, and without it no tree containing an optional
-   peer builds at all.
+2. **Not the optional-dependency fix.** It was second here on a twenty-line
+   estimate that the work disproved, and the honest replacement, resolving what
+   a program can reach rather than what it mentions, is a design rather than a
+   fix. See the section above. Skip to step 3.
 3. **The `Module` pair, section 4.** The largest unlock and the largest of these:
    24 of 43 packages need it, and it is a type-checker change rather than a
    loader one, because a `.js` parameter has no annotation and the declaration
