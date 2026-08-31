@@ -2578,6 +2578,12 @@ impl<'a> Infer<'a> {
         }
         for (class, local) in &classes {
             let Some(name) = self.class_key(local).cloned() else { continue };
+            // A JavaScript class carries no annotations, so where one is
+            // declared beside it the members take their types from there. It
+            // is `typed_by` for a class, and the reason it exists is that a
+            // published `.js` declares its exported classes and describes
+            // their members nowhere else.
+            let declared = self.class_typed_by(local);
             let mut fields: Vec<Field> = Vec::new();
             let mut methods = HashMap::default();
             let mut getters = HashMap::default();
@@ -2594,9 +2600,10 @@ impl<'a> Infer<'a> {
                             self.err(p.span, "computed field names are not supported");
                             continue;
                         };
-                        let ty = match &p.type_annotation {
-                            Some(a) => self.resolve(&a.type_annotation),
-                            None => {
+                        let ty = match (&p.type_annotation, self.declared_field(declared, p)) {
+                            (Some(a), _) => self.resolve(&a.type_annotation),
+                            (None, Some(t)) => t,
+                            (None, None) => {
                                 self.err(p.span, "field needs a type annotation");
                                 Ty::Num
                             }
@@ -2617,10 +2624,16 @@ impl<'a> Infer<'a> {
                             self.err(m.span, "computed method names are not supported");
                             continue;
                         };
-                        let params = self.param_types(&f.params);
-                        let ret = match &f.return_type {
-                            Some(a) => self.resolve(&a.type_annotation),
-                            None => Ty::Void,
+                        let (params, ret) = match self.declared_member(declared, m) {
+                            Some((p, r)) => (p, r.unwrap_or(Ty::Void)),
+                            None => {
+                                let p = self.param_types(&f.params);
+                                let r = match &f.return_type {
+                                    Some(a) => self.resolve(&a.type_annotation),
+                                    None => Ty::Void,
+                                };
+                                (p, r)
+                            }
                         };
                         let n = params.len();
                         // A static and an instance method may share a name, so
@@ -2654,7 +2667,17 @@ impl<'a> Infer<'a> {
                     }
                     ClassElement::MethodDefinition(m) => {
                         let f = &m.value;
-                        let params = self.param_types(&f.params);
+                        let (params, ret_ann) = match self.declared_member(declared, m) {
+                            Some(pair) => pair,
+                            None => {
+                                let p = self.param_types(&f.params);
+                                let r = f
+                                    .return_type
+                                    .as_ref()
+                                    .map(|a| self.resolve(&a.type_annotation));
+                                (p, r)
+                            }
+                        };
                         match m.kind {
                             MethodDefinitionKind::Constructor => {
                                 if f.params.rest.is_some() {
@@ -2672,10 +2695,7 @@ impl<'a> Infer<'a> {
                                     self.err(m.span, "computed method names are not supported");
                                     continue;
                                 };
-                                let ret = match &f.return_type {
-                                    Some(a) => self.resolve(&a.type_annotation),
-                                    None => Ty::Void,
-                                };
+                                let ret = ret_ann.unwrap_or(Ty::Void);
                                 // The body returns `T`; callers see
                                 // `Promise<T>`, exactly as for a function.
                                 let ret = unwrap_async(ret, f.r#async);
@@ -2705,8 +2725,8 @@ impl<'a> Infer<'a> {
                             MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
                                 let Some(pname) = prop_name(&m.key) else { continue };
                                 let is_get = m.kind == MethodDefinitionKind::Get;
-                                let ret = match &f.return_type {
-                                    Some(a) => self.resolve(&a.type_annotation),
+                                let ret = match ret_ann {
+                                    Some(t) => t,
                                     None if is_get => {
                                         self.err(m.span, "a getter needs a return type");
                                         Ty::Num
@@ -2739,6 +2759,31 @@ impl<'a> Infer<'a> {
                     }
                     _ => self.err(el.span(), "unsupported class element"),
                 }
+            }
+            // A declared class says what it holds. A `.js` writes its fields
+            // in the constructor rather than declaring them, so `this.count`
+            // has nothing next to it to carry a type and the declaration's own
+            // list is the only one there is.
+            if let Some((d, dc)) = declared {
+                let save = self.file;
+                self.file = d;
+                for el in &dc.body.body {
+                    let ClassElement::PropertyDefinition(dp) = el else { continue };
+                    let Some(fname) = field_name(&dp.key) else { continue };
+                    let here = if dp.r#static { &statics } else { &fields };
+                    if here.iter().any(|f| f.name == fname) {
+                        continue;
+                    }
+                    let Some(a) = &dp.type_annotation else { continue };
+                    let ty = self.resolve(&a.type_annotation);
+                    let f = Field { name: fname, ty, repr: Repr::Int };
+                    if dp.r#static {
+                        statics.push(f);
+                    } else {
+                        fields.push(f);
+                    }
+                }
+                self.file = save;
             }
             let c = self.a.classes.get_mut(&name).unwrap();
             c.statics = statics;
@@ -2894,6 +2939,80 @@ impl<'a> Infer<'a> {
             let id = f.id.as_ref()?;
             (id.name.as_str() == name).then_some((d, f))
         })
+    }
+
+    /// The class in this file's declaration that describes the one being
+    /// defined here.
+    ///
+    /// `typed_by` above looks at top-level functions, which is what a `.d.ts`
+    /// mostly holds, and a class's members are declared exactly as a
+    /// function's are. `constructor(message)` in a published `.js` is the case
+    /// it missed: `parser.d.ts` says `constructor(message: string)` and
+    /// nothing was reading it.
+    fn class_typed_by(&self, name: &str) -> Option<(FileId, &'a Class<'a>)> {
+        let d = self.graph.unit(self.file).types?;
+        let body = &self.graph.unit(d).program.body;
+        crate::loader::top_level(body).iter().find_map(|t| {
+            let (c, n) = t.as_class()?;
+            (n == name).then_some((d, c))
+        })
+    }
+
+    /// What a declared class says one member takes and answers, resolved in
+    /// the declaration's own scope, because a type it names is in scope there
+    /// and not here.
+    fn declared_member(
+        &mut self,
+        declared: Option<(FileId, &'a Class<'a>)>,
+        m: &'a MethodDefinition<'a>,
+    ) -> Option<(Vec<Ty>, Option<Ty>)> {
+        let (d, c) = declared?;
+        let want = prop_name(&m.key);
+        let ctor = m.kind == MethodDefinitionKind::Constructor;
+        let decl = c.body.body.iter().find_map(|el| {
+            let ClassElement::MethodDefinition(dm) = el else { return None };
+            (dm.kind == m.kind
+                && dm.r#static == m.r#static
+                && (ctor || prop_name(&dm.key) == want))
+            .then_some(dm)
+        })?;
+        let what = if ctor { "constructor".to_string() } else { want.unwrap_or_default() };
+        if decl.value.params.items.len() != m.value.params.items.len() {
+            self.err(
+                m.span,
+                format!(
+                    "`{what}` takes {} parameters and its declaration declares {}",
+                    m.value.params.items.len(),
+                    decl.value.params.items.len()
+                ),
+            );
+        }
+        let save = self.file;
+        self.file = d;
+        let p = self.param_types(&decl.value.params);
+        let r = decl.value.return_type.as_ref().map(|a| self.resolve(&a.type_annotation));
+        self.file = save;
+        Some((p, r))
+    }
+
+    /// The type a declared class gives one field, in the declaration's scope.
+    fn declared_field(
+        &mut self,
+        declared: Option<(FileId, &'a Class<'a>)>,
+        p: &'a PropertyDefinition<'a>,
+    ) -> Option<Ty> {
+        let (d, c) = declared?;
+        let want = field_name(&p.key);
+        let decl = c.body.body.iter().find_map(|el| {
+            let ClassElement::PropertyDefinition(dp) = el else { return None };
+            (dp.r#static == p.r#static && field_name(&dp.key) == want).then_some(dp)
+        })?;
+        let ann = decl.type_annotation.as_ref()?;
+        let save = self.file;
+        self.file = d;
+        let t = self.resolve(&ann.type_annotation);
+        self.file = save;
+        Some(t)
     }
 
     pub(super) fn collect_fns(&mut self, body: &'a [Statement<'a>]) {

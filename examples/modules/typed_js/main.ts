@@ -8,7 +8,11 @@
 // happen, and it made a JavaScript package impossible to call into: the code
 // was found and thrown away, and the error said the implementation was not
 // compiled.
-import { add, greet, VERSION } from "./lib.js";
+//
+// A class is the same pair. `lib.js` writes `constructor(start)` and
+// `bump(by)`, which a declaration describes as fully as it describes a
+// function, and reading it is what `class_typed_by` does.
+import { add, greet, VERSION, Counter } from "./lib.js";
 
 // A declaration with nothing beside it is types and nothing else, which still
 // resolves and still contributes no code.
@@ -20,3 +24,8 @@ console.log(VERSION);
 
 const p: Point = { x: 3, y: 4 };
 console.log(p.x + p.y);
+
+const c = new Counter(40);
+console.log(c.bump(2));
+console.log(c.doubled);
+console.log(c.count);
