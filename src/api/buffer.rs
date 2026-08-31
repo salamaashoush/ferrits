@@ -67,9 +67,9 @@ members! {
 
         // One byte has no byte order, which is why these four take no suffix.
         opt1 readUInt8(Num) -> Num =
-            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(1)), Const(I(1))]);
+            Lower::Rt("ts_view_get_int", &[Recv, AtOr(0, I(0)), Const(I(1)), Const(I(1))]);
         opt1 readInt8(Num) -> Num =
-            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(0)), Const(I(1))]);
+            Lower::Rt("ts_view_get_int", &[Recv, AtOr(0, I(0)), Const(I(0)), Const(I(1))]);
         opt1 writeUInt8(Num, Num) -> Num = Lower::Rt(
             "ts_buf_write_num",
             &[Recv, AtOr(1, I(0)), At(0), Const(I(1)), Const(I(1))],
@@ -80,21 +80,21 @@ members! {
         );
 
         opt1 readUInt16BE(Num) -> Num =
-            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(4)), Const(I(0))]);
+            Lower::Rt("ts_view_get_int", &[Recv, AtOr(0, I(0)), Const(I(4)), Const(I(0))]);
         opt1 readUInt16LE(Num) -> Num =
-            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(4)), Const(I(1))]);
+            Lower::Rt("ts_view_get_int", &[Recv, AtOr(0, I(0)), Const(I(4)), Const(I(1))]);
         opt1 readInt16BE(Num) -> Num =
-            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(3)), Const(I(0))]);
+            Lower::Rt("ts_view_get_int", &[Recv, AtOr(0, I(0)), Const(I(3)), Const(I(0))]);
         opt1 readInt16LE(Num) -> Num =
-            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(3)), Const(I(1))]);
+            Lower::Rt("ts_view_get_int", &[Recv, AtOr(0, I(0)), Const(I(3)), Const(I(1))]);
         opt1 readUInt32BE(Num) -> Num =
-            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(6)), Const(I(0))]);
+            Lower::Rt("ts_view_get_int", &[Recv, AtOr(0, I(0)), Const(I(6)), Const(I(0))]);
         opt1 readUInt32LE(Num) -> Num =
-            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(6)), Const(I(1))]);
+            Lower::Rt("ts_view_get_int", &[Recv, AtOr(0, I(0)), Const(I(6)), Const(I(1))]);
         opt1 readInt32BE(Num) -> Num =
-            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(5)), Const(I(0))]);
+            Lower::Rt("ts_view_get_int", &[Recv, AtOr(0, I(0)), Const(I(5)), Const(I(0))]);
         opt1 readInt32LE(Num) -> Num =
-            Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(5)), Const(I(1))]);
+            Lower::Rt("ts_view_get_int", &[Recv, AtOr(0, I(0)), Const(I(5)), Const(I(1))]);
         opt1 readFloatBE(Num) -> Num =
             Lower::Rt("ts_view_get", &[Recv, AtOr(0, I(0)), Const(I(7)), Const(I(0))]);
         opt1 readFloatLE(Num) -> Num =

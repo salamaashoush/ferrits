@@ -364,25 +364,89 @@ static int64_t prim_size(TsPrim p) {
 // takes an offset here throws for one outside the view, which is what node
 // does and is not what an indexed read of a typed array does.
 static int64_t view_at(TsArray *a, double offset, int64_t n) {
-  if (!(offset >= 0) || offset != (double)(int64_t)offset
-      || (double)(int64_t)offset + (double)n > (double)a->len) {
+  // Two comparisons make the conversion safe, and everything after them is
+  // integer. Testing the end in doubles instead meant converting the view's
+  // length on every access, which is a `cvtsi2sd` per element around a move
+  // that is one instruction: `benchmarks/micro/dataview.ts` had ten floating
+  // point instructions of bounds check in its loop body.
+  if (!(offset >= 0) || !(offset <= 9007199254740991.0)) {
     tsi_throw_named("RangeError", "Offset is outside the bounds of the DataView");
   }
-  return (int64_t)offset;
+  int64_t at = (int64_t)offset;
+  if ((double)at != offset || at > a->len - n) {
+    tsi_throw_named("RangeError", "Offset is outside the bounds of the DataView");
+  }
+  return at;
 }
 
+// Whether the machine's own order is the one the caller asked for.
+//
+// This was a byte-at-a-time assembly, chosen so that nothing here had to know
+// which order the machine uses, and the comment above claimed a constant width
+// and a constant flag would fold it back to a load and a swap. They did not:
+// `benchmarks/micro/dataview.ts` measured 16 ms against a typed array's 2 for
+// the same work, and the loop was still indexing a byte at a time in the
+// emitted code. An exact-width load and one `bswap` is what that claim was
+// worth, and it is no less portable: each case names the type it moves, so the
+// compiler places the bytes rather than this code.
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define TS_HOST_LITTLE 0
+#else
+#define TS_HOST_LITTLE 1
+#endif
+
 static uint64_t read_bytes(const char *at, int64_t n, int32_t little) {
-  uint64_t v = 0;
-  for (int64_t i = 0; i < n; i++) {
-    uint64_t byte = (uint8_t)at[i];
-    v |= byte << (8 * (little ? i : n - 1 - i));
+  int same = (little != 0) == TS_HOST_LITTLE;
+  switch (n) {
+    case 1: {
+      uint8_t x;
+      memcpy(&x, at, sizeof x);
+      return x;
+    }
+    case 2: {
+      uint16_t x;
+      memcpy(&x, at, sizeof x);
+      return same ? x : __builtin_bswap16(x);
+    }
+    case 4: {
+      uint32_t x;
+      memcpy(&x, at, sizeof x);
+      return same ? x : __builtin_bswap32(x);
+    }
+    default: {
+      uint64_t x;
+      memcpy(&x, at, sizeof x);
+      return same ? x : __builtin_bswap64(x);
+    }
   }
-  return v;
 }
 
 static void write_bytes(char *at, int64_t n, int32_t little, uint64_t v) {
-  for (int64_t i = 0; i < n; i++) {
-    at[i] = (char)((v >> (8 * (little ? i : n - 1 - i))) & 0xFFu);
+  int same = (little != 0) == TS_HOST_LITTLE;
+  switch (n) {
+    case 1: {
+      uint8_t x = (uint8_t)v;
+      memcpy(at, &x, sizeof x);
+      return;
+    }
+    case 2: {
+      uint16_t x = (uint16_t)v;
+      if (!same) x = __builtin_bswap16(x);
+      memcpy(at, &x, sizeof x);
+      return;
+    }
+    case 4: {
+      uint32_t x = (uint32_t)v;
+      if (!same) x = __builtin_bswap32(x);
+      memcpy(at, &x, sizeof x);
+      return;
+    }
+    default: {
+      uint64_t x = v;
+      if (!same) x = __builtin_bswap64(x);
+      memcpy(at, &x, sizeof x);
+      return;
+    }
   }
 }
 
@@ -413,6 +477,30 @@ double ts_view_get(TsArray *a, double offset, int64_t width, int32_t little) {
     // and refused by name.
     default:
       return (double)bits;
+  }
+}
+
+// The same read for the eight integer widths, answering an `i64`.
+//
+// Every value one of them holds fits exactly, so this loses nothing and saves
+// the pair of conversions a `double` return forces on the caller: reading a
+// `Uint32Array` through a `DataView` and adding it to an integer was two
+// `cvtsi2sd` and a `cvttsd2si` per element around a load that is one
+// instruction. The float widths keep the other one, a double being what they
+// hold.
+int64_t ts_view_get_int(TsArray *a, double offset, int64_t width, int32_t little) {
+  TsPrim p = (TsPrim)width;
+  int64_t n = prim_size(p);
+  uint64_t bits = read_bytes(a->data + view_at(a, offset, n), n, little);
+  switch (p) {
+    case TS_P_I8:
+      return (int8_t)bits;
+    case TS_P_I16:
+      return (int16_t)bits;
+    case TS_P_I32:
+      return (int32_t)bits;
+    default:
+      return (int64_t)bits;
   }
 }
 

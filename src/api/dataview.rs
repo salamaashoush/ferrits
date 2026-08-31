@@ -29,8 +29,8 @@ members! {
         // One byte has no byte order, which is why these four take no flag and
         // every pair below does. The width is a constant the table supplies
         // and the source never wrote, as `TsPrim` numbers it.
-        fn getInt8(Num) -> Num = Lower::Rt("ts_view_get", &[Recv, At(0), Const(I(0)), Const(I(1))]);
-        fn getUint8(Num) -> Num = Lower::Rt("ts_view_get", &[Recv, At(0), Const(I(1)), Const(I(1))]);
+        fn getInt8(Num) -> Num = Lower::Rt("ts_view_get_int", &[Recv, At(0), Const(I(0)), Const(I(1))]);
+        fn getUint8(Num) -> Num = Lower::Rt("ts_view_get_int", &[Recv, At(0), Const(I(1)), Const(I(1))]);
         fn setInt8(Num, Num) -> Void =
             Lower::Rt("ts_view_set", &[Recv, At(0), At(1), Const(I(0)), Const(I(1))]);
         fn setUint8(Num, Num) -> Void =
@@ -39,13 +39,13 @@ members! {
         // Big-endian by default, which is the one default in this whole
         // surface that is not the machine's own order.
         opt1 getInt16(Num, Bool) -> Num =
-            Lower::Rt("ts_view_get", &[Recv, At(0), Const(I(3)), AtOr(1, B(false))]);
+            Lower::Rt("ts_view_get_int", &[Recv, At(0), Const(I(3)), AtOr(1, B(false))]);
         opt1 getUint16(Num, Bool) -> Num =
-            Lower::Rt("ts_view_get", &[Recv, At(0), Const(I(4)), AtOr(1, B(false))]);
+            Lower::Rt("ts_view_get_int", &[Recv, At(0), Const(I(4)), AtOr(1, B(false))]);
         opt1 getInt32(Num, Bool) -> Num =
-            Lower::Rt("ts_view_get", &[Recv, At(0), Const(I(5)), AtOr(1, B(false))]);
+            Lower::Rt("ts_view_get_int", &[Recv, At(0), Const(I(5)), AtOr(1, B(false))]);
         opt1 getUint32(Num, Bool) -> Num =
-            Lower::Rt("ts_view_get", &[Recv, At(0), Const(I(6)), AtOr(1, B(false))]);
+            Lower::Rt("ts_view_get_int", &[Recv, At(0), Const(I(6)), AtOr(1, B(false))]);
         opt1 getFloat32(Num, Bool) -> Num =
             Lower::Rt("ts_view_get", &[Recv, At(0), Const(I(7)), AtOr(1, B(false))]);
         opt1 getFloat64(Num, Bool) -> Num =

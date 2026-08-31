@@ -83,6 +83,9 @@ TsArray *ts_bytes_subarray(TsArray *a, double from, double to);
 // caller names, in a byte order the caller names, at an offset that need not
 // be aligned and is refused rather than clamped when it is outside.
 double ts_view_get(TsArray *a, double offset, int64_t width, int32_t little);
+// The eight integer widths, answering an `i64` so that an integer caller needs
+// no conversion. Every value they hold fits one exactly.
+int64_t ts_view_get_int(TsArray *a, double offset, int64_t width, int32_t little);
 void ts_view_set(TsArray *a, double offset, double value, int64_t width, int32_t little);
 
 // The four whose value is a `bigint`. Eight bytes do not fit a double exactly,
