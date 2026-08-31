@@ -126,7 +126,55 @@ sample precisely because nobody wrote it for this.
 
 It also ships `main: lib/index.js` beside `types: types.d.ts` and 393 `.d.ts`
 files, which is section 4's pairing, so it is a ready-made fixture for that
-work whatever happens to the rest of it.
+work whatever happens to the rest of it. **24 of its 43 packages ship that same
+pair**, so the pairing is not an edge case in a dependency tree; it is the
+majority of one.
+
+### What actually blocks it, counted
+
+Every diagnostic from that load, grouped:
+
+```
+46   is a `.json` file, which this compiler does not import yet
+13   a computed `require` or `import()` cannot be resolved ahead of time
+12   not one of the node modules this compiler implements
+ 4   cannot resolve an optional peer dependency
+```
+
+**The format gap is bigger than everything else together**, and it is the
+smallest piece of work in this document. 77 `.json` specifiers appear across
+those 43 packages and 18 of them are `package.json`, usually to read a version
+string. Section 4's compile-time constant answers all of them.
+
+The twelve node modules are the API table's business rather than the graph's.
+
+### An optional dependency that is not installed
+
+The four unresolvable ones are a pattern this document had not seen, and they
+are not a webpack quirk:
+
+```js
+try {
+  swcMinifier = require("@swc/html");
+} catch (err) {
+  return { /* not installed, degrade */ };
+}
+```
+
+`@swc/html` is declared `{"optional": true}` in that package's
+`peerDependenciesMeta`, along with five others. Node never resolves it unless
+the branch runs, and the `catch` is there precisely because it usually is not
+installed. **Here it is a hard compile error and the build stops**, on a
+package node runs without complaint.
+
+Resolving eagerly is what makes every other guarantee in this document
+possible, so the answer is not to stop. The answer is that **an unresolvable
+specifier a manifest declares optional is absent rather than missing**: compile
+the `require` to a throw of `MODULE_NOT_FOUND` and let the `catch` that is
+already written take it, which is what node does at that line. It is cheap, it
+is exact, and without it a dependency tree with any optional peer in it cannot
+build. `peerDependenciesMeta` and `optionalDependencies` are where the manifest
+says so, and both are already in front of the resolver.
 
 ### Against node
 
@@ -901,24 +949,25 @@ Nothing was recorded in this area before, so this is the start of the record.
 
 ## 10. The order to build it
 
-1. **The `Module` pair, section 4.** Everything else depends on the shape.
-   `Dep::File(FileId)` to a pair, `infer` reading the declaration and `build`
-   compiling the implementation, and the existing refusal narrowed to a
-   declaration with no implementation anywhere.
-2. **`oxc_resolver` behind it**, `resolve` and `resolve_dts`, one instance per
-   load. Steps 1 and 2 are the same change from a user's point of view: a
-   JavaScript package with types compiles.
-3. **`.json` as a compile-time constant.** Small, self-contained, and better
-   than node rather than equal to it.
-
-   Steps 1 and 2 together close the `exports` condition-order divergence, which
-   is the one thing here that is currently wrong rather than absent. If they
-   are going to be split up or deferred, close that first on its own: a wrong
-   answer with no diagnostic outranks every refusal in this document.
+0. **`oxc_resolver`. Done**, and out of order: it was step 2 and it closed the
+   `exports` condition divergence, which outranked everything.
+1. **`.json` as a compile-time constant, section 4.** Moved to the front by the
+   census above: 46 of the 75 diagnostics on a real dependency tree, and the
+   smallest piece of work here. Do this first.
+2. **An optional dependency that is not installed** is absent rather than
+   missing. Perhaps twenty lines, and without it no tree containing an optional
+   peer builds at all.
+3. **The `Module` pair, section 4.** The largest unlock and the largest of these:
+   24 of 43 packages need it, and it is a type-checker change rather than a
+   loader one, because a `.js` parameter has no annotation and the declaration
+   is what supplies one. `Dep::File(FileId)` need not change; the pairing goes
+   on `Unit`, which is where the consumers already read `exports[f]` from.
 4. **Cycles whose cross-edges are all inside function bodies.** The analysis is
-   available and the refusal is the one most likely to stop a real package.
-5. **Dynamic import folding, section 6.** The largest piece, and it wants the
-   type checker, which is why it is last.
+   available. Its frequency is the one thing here that is not measured: webpack
+   stops before the sort runs, so nothing yet says how often a real tree needs
+   it. Measure before building.
+5. **Dynamic import folding, section 6.** 13 sites in that tree. The largest
+   piece, and it wants the type checker, which is why it is last.
 
 `tsconfig.json` arrives with step 2 and needs a decision that is not resolution:
 which of `strict`, `target` and `noUncheckedIndexedAccess` this compiler reads
