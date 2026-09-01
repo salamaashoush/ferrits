@@ -26,7 +26,10 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
 - [x] N. `instanceof` and the narrowing it buys, tagged templates, tuple
       spread, class expressions
 - [x] O. Table-driven unwinding: `invoke`, landing pads and DWARF rather than
-      `setjmp`, so a throw releases the frames it passes through
+      `setjmp`, so a throw releases the frames it passes through. The
+      personality is this project's own, because a catch-all matches no type:
+      a hello world reached libstdc++ for that one function and is 42,616 bytes
+      with it against 17,824 without
 - [x] P. Stackless coroutines: an async body is split at each `await` into a
       state machine over a counted heap frame, so a dropped task releases what
       it was holding and nothing owns a stack
