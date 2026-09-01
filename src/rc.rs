@@ -688,7 +688,7 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     // into a successor as it is decided would let the next block's rewrite read
     // that release as if the program had asked for it, and release again.
     let given = mark_store_moves(body, &live_out);
-    let mut pending: Vec<(BlockId, Vec<LocalId>)> = Vec::new();
+    let mut pending: Vec<(BlockId, Post)> = Vec::new();
     for b in 0..body.blocks.len() as BlockId {
         if let Some(after) = rewrite_block(body, b, &live_out, slots, &given, &mut report) {
             pending.push((b, after));
@@ -700,8 +700,8 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     // that threw was released on the way back and not on the way out: every
     // `await` of a rejecting promise stranded whatever the body was holding.
     insert_edge_drops(body, &live_out, &live_in, &mut report);
-    for (b, dying) in pending {
-        place_after_call(body, b, dying, &mut report);
+    for (b, post) in pending {
+        place_after_call(body, b, post, &mut report);
     }
     seed_locals(body, &mut report);
     report
@@ -1611,6 +1611,18 @@ fn borrowed_to_the_end(
     !reads.contains(&l) && !reads.contains(&container)
 }
 
+/// What a block's terminator leaves for the edges out of it to release.
+///
+/// The two are placed differently, which is why they are not one list. A value
+/// the call borrowed is still this frame's whichever way the call left, so it
+/// goes on both edges. A value the call *produced* only exists on the way
+/// back: putting its release on the unwind edge would free something the call
+/// never returned.
+struct Post {
+    borrowed: Vec<LocalId>,
+    produced: Vec<LocalId>,
+}
+
 fn rewrite_block(
     body: &mut Body,
     b: BlockId,
@@ -1618,7 +1630,7 @@ fn rewrite_block(
     slots: &Slots,
     given: &HashMap<(BlockId, usize), LocalId>,
     report: &mut Report,
-) -> Option<Vec<LocalId>> {
+) -> Option<Post> {
     let mut live: HashSet<LocalId> = live_out[&b].clone();
     // The locals a store in this block hands to a container. Their release at
     // the end of their life is the reference the container took, so neither is
@@ -1638,7 +1650,20 @@ fn rewrite_block(
         .copied()
         .filter(|l| counted(body, *l) && !live.contains(l))
         .collect();
+    // A call whose result nothing reads still produced one, and the runtime's
+    // convention is that it belongs to the caller. The rule that catches this
+    // for an ordinary statement is `wanted_after` below; a call that can throw
+    // is a terminator rather than a statement, so it never reached that rule
+    // and the value was never released at all.
+    //
+    // Not one the terminator also read: there the local's old value is what
+    // dies, the call having written over it, and releasing twice would give
+    // back the result as well.
+    let mut term_made: Vec<LocalId> = Vec::new();
     if let Some(w) = terminator_writes(&body.blocks[b as usize].term) {
+        if counted(body, w) && !live.contains(&w) && !term_last.contains(&w) {
+            term_made.push(w);
+        }
         live.remove(&w);
     }
     for l in &term_reads {
@@ -1873,28 +1898,33 @@ fn rewrite_block(
 
     out.reverse();
     body.blocks[b as usize].stmts = out;
-    if post_call.is_empty() {
+    if post_call.is_empty() && term_made.is_empty() {
         None
     } else {
-        Some(post_call)
+        Some(Post { borrowed: post_call, produced: term_made })
     }
 }
 
 /// Put releases on the path a call returns to, rather than before it.
-fn place_after_call(body: &mut Body, b: BlockId, dying: Vec<LocalId>, report: &mut Report) {
+fn place_after_call(body: &mut Body, b: BlockId, post: Post, report: &mut Report) {
     let (ret, unwind) = match &body.blocks[b as usize].term {
         Term::Call { ret, unwind, .. } | Term::Await { ret, unwind, .. } => (*ret, *unwind),
         // Nothing else both borrows and continues, so there is nowhere else to
         // put them and nothing that needs them put there.
         _ => return,
     };
+    let Post { borrowed: dying, produced } = post;
     // A call borrows its arguments, so a value whose last read is one of them
     // is still this frame's when the call throws. Releasing it only on the
     // way back leaked it on the way out: `await` of a promise that rejects
     // took the unwind edge every time, and the promise, the error it held and
     // that error's message went with it, once per rejection.
     for edge in std::iter::once(ret).chain(unwind) {
-        place_on_edge(body, b, edge, &dying, report);
+        let mut here = dying.clone();
+        if edge == ret {
+            here.extend(produced.iter().copied());
+        }
+        place_on_edge(body, b, edge, &here, report);
     }
 }
 
