@@ -783,6 +783,18 @@ struct TsHttp {
   int32_t interest;
   int32_t role;
 
+  // The record layer, where there is one. On a listener it is the context
+  // every connection it accepts is wrapped in; on a connection it is that
+  // connection's own state. Both are opaque here, and the table is how they
+  // are used: naming anything inside would make every program that serves
+  // plain HTTP link BoringSSL's SSL layer, which is 1.2 MB.
+  void *tls;
+  const TsTlsOps *tls_ops;
+  // Whether the handshake has finished, and which readiness it is waiting for
+  // while it has not. A record is a unit, so a read may need to write.
+  int32_t tls_ready;
+  int32_t tls_want;
+
   // A listener. The handler is the closure object rather than a copy of its
   // fields, because keeping it means keeping a reference: a helper borrows its
   // arguments and dups whatever it holds on to, which is what `ts_set_timeout`
@@ -967,6 +979,11 @@ static int http_arm(TsHttp *h, int mask) {
 static void conn_rearm(TsHttp *c) {
   int mask = 0;
   if (!c->closing && c->fd >= 0) {
+    // The record layer waiting on the direction it does not belong to, which
+    // is a handshake flight going out under a read or a write that needs one
+    // more record in first. It is added rather than substituted: the two rules
+    // below still say what this connection owes.
+    mask |= c->tls_want;
     // Behind on writing, so the socket has to say when it can take more. This
     // is a direction of its own rather than an alternative to reading: a
     // handler answering the request's own body streams in and out at once, and
@@ -1004,6 +1021,18 @@ static void http_shut(TsHttp *h) {
     tsi_stream_fail(body, "the connection closed before the body arrived");
   }
   h->collecting = 0;
+  if (h->tls) {
+    // A connection's own state; a listener's is the context, which is counted
+    // and goes back through its own release rather than this one.
+    if (h->role == ROLE_CONN) {
+      h->tls_ops->shutdown(h->tls);
+      h->tls_ops->release(h->tls);
+    } else {
+      ts_tlsctx_drop(h->tls);
+    }
+    h->tls = NULL;
+    h->tls_ops = NULL;
+  }
   int had = h->interest;
   if (had) {
     tsi_loop_watch(h->fd, had, 0, h);
@@ -1098,7 +1127,24 @@ static int flush_span(TsHttp *c, const char *data, size_t len) {
   }
   size_t off = 0;
   while (off < len) {
-    ssize_t n = send(c->fd, data + off, len - off, TS_SEND_FLAGS);
+    ssize_t n;
+    if (c->tls) {
+      int64_t got = 0;
+      const char *msg = NULL;
+      int r = c->tls_ops->write(c->tls, data + off, (int64_t)(len - off), &got, &msg);
+      if (r == TS_TLS_FAILED) return 0;
+      if (r != TS_TLS_DONE) {
+        // The record layer has the bytes and the socket would not take them,
+        // so what is left is the readiness it named. `conn_rearm` reads
+        // `tls_want`, which is why it is set rather than acted on here.
+        c->tls_want = r == TS_TLS_WANT_WRITE ? TS_POLL_WRITE : TS_POLL_READ;
+        break;
+      }
+      c->tls_want = 0;
+      n = (ssize_t)got;
+    } else {
+      n = send(c->fd, data + off, len - off, TS_SEND_FLAGS);
+    }
     if (n > 0) {
       off += (size_t)n;
       continue;
@@ -2170,7 +2216,30 @@ static int drain(TsHttp *c, char *base, size_t off, size_t have,
   return parked ? DRAIN_PARKED : DRAIN_MORE;
 }
 
+// The negotiation, before anything on this connection is read as a request.
+// Answers zero where it has not finished, having said what it is waiting for.
+static int conn_handshake(TsHttp *c) {
+  if (!c->tls || c->tls_ready) return 1;
+  const char *msg = NULL;
+  int r = c->tls_ops->handshake(c->tls, &msg);
+  if (r == TS_TLS_DONE) {
+    c->tls_ready = 1;
+    c->tls_want = 0;
+    return 1;
+  }
+  if (r == TS_TLS_FAILED) {
+    // A client this server cannot negotiate with gets nothing: there is no
+    // session to write a status line into, and node closes the connection too.
+    http_shut(c);
+    return 0;
+  }
+  c->tls_want = r == TS_TLS_WANT_WRITE ? TS_POLL_WRITE : TS_POLL_READ;
+  conn_rearm(c);
+  return 0;
+}
+
 static void conn_readable(TsHttp *c) {
+  if (!conn_handshake(c)) return;
   for (;;) {
     size_t pre = c->partial_len - c->partial_off;
     if (pre >= MAX_HEADER_BYTES) {
@@ -2178,7 +2247,26 @@ static void conn_readable(TsHttp *c) {
       return;
     }
     if (pre) memcpy(shared_recv, c->partial + c->partial_off, pre);
-    ssize_t got = recv(c->fd, shared_recv + pre, RECV_LEN - pre, 0);
+    ssize_t got;
+    if (c->tls) {
+      int64_t n = 0;
+      const char *msg = NULL;
+      int r = c->tls_ops->read(c->tls, shared_recv + pre, (int64_t)(RECV_LEN - pre),
+                               &n, &msg);
+      if (r == TS_TLS_FAILED) {
+        http_shut(c);
+        return;
+      }
+      if (r != TS_TLS_DONE) {
+        c->tls_want = r == TS_TLS_WANT_WRITE ? TS_POLL_WRITE : TS_POLL_READ;
+        conn_rearm(c);
+        return;
+      }
+      c->tls_want = 0;
+      got = (ssize_t)n;
+    } else {
+      got = recv(c->fd, shared_recv + pre, RECV_LEN - pre, 0);
+    }
     if (got < 0 && errno == EINTR) continue;
     if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
     if (got <= 0) {
@@ -2301,6 +2389,14 @@ static void listener_readable(TsHttp *s) {
     }
     tsi_socket_prepare(fd);
     TsHttp *c = http_new(fd, ROLE_CONN);
+    if (s->tls) {
+      c->tls = tsi_tls_new(s->tls, fd, &c->tls_ops);
+      if (!c->tls) {
+        http_shut(c);
+        ts_http_drop(c);
+        continue;
+      }
+    }
     ts_http_dup(s);
     c->server = s;
     c->conn_next = s->conns;
@@ -2360,16 +2456,34 @@ void tsi_http_listening(void *server, int fd, const char *address, int32_t port,
   tsi_promise_settle_ptr(opened, s);
 }
 
-TsPromise *ts_serve(TsString *host, double port, void *handler) {
+static TsPromise *serve_with(TsString *host, double port, void *handler,
+                             void *context) {
   TsHttp *s = http_new(-1, ROLE_LISTEN);
   if (handler) {
     ts_obj_dup(handler);
     s->handler = handler;
   }
+  if (context) {
+    ts_tlsctx_dup(context);
+    s->tls = context;
+  }
   s->done = ts_promise_new_of(NULL);
   // `tsi_http_listening` takes the reference this holds, whichever way the bind
   // turns out.
   return tsi_http_bind(host, port, s);
+}
+
+TsPromise *ts_serve(TsString *host, double port, void *handler) {
+  return serve_with(host, port, handler, NULL);
+}
+
+// The same server with a record layer under it, which is the whole of what
+// `node:https` is: the certificate is the listener's, every connection it
+// accepts negotiates before its first request is read, and nothing above that
+// line knows the difference.
+TsPromise *ts_serve_tls(TsString *host, double port, void *handler,
+                        void *context) {
+  return serve_with(host, port, handler, context);
 }
 
 double ts_http_port(TsHttp *h) { return (double)h->local_port; }

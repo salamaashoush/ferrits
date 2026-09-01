@@ -317,12 +317,11 @@ static int tls_result(TsTls *t, int r, const char **msg) {
   return TS_TLS_FAILED;
 }
 
-static int tls_io(void *p, int write, void *buf, int64_t len, int64_t *n,
-                  const char **msg) {
+static int tls_read(void *p, void *buf, int64_t len, int64_t *n,
+                    const char **msg) {
   TsTls *t = p;
   ERR_clear_error();
-  int r = write ? SSL_write(t->ssl, buf, (int)len)
-                : SSL_read(t->ssl, buf, (int)len);
+  int r = SSL_read(t->ssl, buf, (int)len);
   if (r > 0) {
     *n = r;
     return TS_TLS_DONE;
@@ -331,6 +330,25 @@ static int tls_io(void *p, int write, void *buf, int64_t len, int64_t *n,
   // A clean shutdown from the peer is the end of the stream, which a read
   // answers as zero exactly as `recv` does.
   if (what == TS_TLS_DONE) *n = 0;
+  return what;
+}
+
+static int tls_write(void *p, const void *buf, int64_t len, int64_t *n,
+                     const char **msg) {
+  TsTls *t = p;
+  ERR_clear_error();
+  int r = SSL_write(t->ssl, buf, (int)len);
+  if (r > 0) {
+    *n = r;
+    return TS_TLS_DONE;
+  }
+  int what = tls_result(t, r, msg);
+  // `SSL_write` never means the end of a stream: a peer that sent a
+  // `close_notify` is one this side can no longer write to.
+  if (what == TS_TLS_DONE) {
+    *msg = "the peer closed the connection";
+    return TS_TLS_FAILED;
+  }
   return what;
 }
 
@@ -370,7 +388,8 @@ static int tls_handshake(void *p, const char **msg) {
   return what;
 }
 
-static const TsTlsOps TLS_OPS = {tls_io, tls_handshake, tls_shutdown, tls_release};
+static const TsTlsOps TLS_OPS = {tls_read, tls_write, tls_handshake, tls_shutdown,
+                                 tls_release};
 
 // Puts a socket under a context and hands the pair back as the handshake's
 // promise. `servername` is what SNI carries and what the certificate is
@@ -406,6 +425,29 @@ static TsPromise *wrap(TsWatch *w, TsTlsContext *c, TsString *servername,
   }
   tsi_watch_set_tls(w, t, &TLS_OPS);
   return tsi_watch_handshake(w);
+}
+
+// The same record layer, for a server whose connections `runtime/http.c`
+// accepts itself.
+//
+// The HTTP server owns its descriptors and its own readiness rather than going
+// through a `TsWatch`, so what it needs is the state and the table and none of
+// the socket layer around them. Two callers, one implementation.
+void *tsi_tls_new(void *context, int fd, const TsTlsOps **ops) {
+  TsTlsContext *c = context;
+  TsTls *t = calloc(1, sizeof *t);
+  if (!t) trap("out of memory starting a TLS connection");
+  t->ssl = SSL_new(c->ctx);
+  if (!t->ssl || !SSL_set_fd(t->ssl, fd)) {
+    tls_release(t);
+    ERR_clear_error();
+    return NULL;
+  }
+  SSL_set_accept_state(t->ssl);
+  ts_tlsctx_dup(c);
+  t->ctx = c;
+  *ops = &TLS_OPS;
+  return t;
 }
 
 // ------------------------------------------------------------- the entries

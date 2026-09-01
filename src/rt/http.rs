@@ -7,6 +7,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // is where an exception from one would surface; everything else here is a
     // read or a settle and none of it throws.
     rt("ts_serve", "ptr", &["ptr", "double", "ptr"], Flag::LOOP),
+    // The same server with a record layer under it, which is `node:https`. The
+    // context is the listener's and every connection it accepts negotiates
+    // before its first request is read.
+    rt("ts_serve_tls", "ptr", &["ptr", "double", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_http_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_http_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_http_port", "double", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

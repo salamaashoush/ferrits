@@ -30,13 +30,15 @@ enum {
 // would link 1.2 MB of it. A socket with no TLS holds a null here and the
 // branch is a load and a test.
 //
-// `io` transfers up to `len` bytes in one direction and reports how it went;
-// `n` is the count on `TS_TLS_DONE`, where zero is the peer's `close_notify`.
-// `handshake` drives the negotiation to its next stopping point. Both name the
-// failure in `msg` rather than through `errno`, an alert not being one.
+// `read` and `write` each transfer up to `len` bytes and report how it went;
+// `n` is the count on `TS_TLS_DONE`, where zero from a read is the peer's
+// `close_notify`. `handshake` drives the negotiation to its next stopping
+// point. All three name the failure in `msg` rather than through `errno`, an
+// alert not being one.
 typedef struct TsTlsOps {
-  int (*io)(void *tls, int write, void *buf, int64_t len, int64_t *n,
-            const char **msg);
+  int (*read)(void *tls, void *buf, int64_t len, int64_t *n, const char **msg);
+  int (*write)(void *tls, const void *buf, int64_t len, int64_t *n,
+               const char **msg);
   int (*handshake)(void *tls, const char **msg);
   // The `close_notify` this side owes, sent if it can go without blocking.
   void (*shutdown)(void *tls);
@@ -57,6 +59,15 @@ TsPromise *tsi_watch_handshake(TsWatch *w);
 // the plain socket the handshake then runs over.
 TsPromise *ts_connect_async(TsString *host, double port);
 TsPromise *ts_accept_async(TsWatch *w);
+
+// The record layer for a descriptor whose readiness somebody else owns, which
+// is what `runtime/http.c` needs: it accepts its own connections and keeps its
+// own registration. Answers null where the connection could not be started.
+void *tsi_tls_new(void *context, int fd, const TsTlsOps **ops);
+// The context's counting pair, for a server that holds one for the life of
+// its listener.
+void ts_tlsctx_dup(void *p);
+void ts_tlsctx_drop(void *p);
 
 // The counting pair, which is also what `rc.rs` names for a `Socket` and a
 // `Listener`. Two types over one object, exactly as `AbortController` and

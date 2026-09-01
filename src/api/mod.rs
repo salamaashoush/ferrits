@@ -583,6 +583,7 @@ mod fs_promises;
 mod globals;
 mod globalthis;
 mod http;
+mod https;
 mod intl;
 mod iterator;
 mod json;
@@ -641,6 +642,7 @@ static TABLES: &[&[Member]] = &[
     globals::MEMBERS,
     globalthis::MEMBERS,
     http::MEMBERS,
+    https::MEMBERS,
     intl::MEMBERS,
     iterator::MEMBERS,
     json::MEMBERS,
@@ -695,6 +697,7 @@ pub static MODULES: &[&str] = &[
     "fs",
     "fs/promises",
     "http",
+    "https",
     "module",
     "net",
     "net/promises",

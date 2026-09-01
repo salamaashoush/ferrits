@@ -476,7 +476,9 @@ static int tls_step(TsWatch *w, WatchOp *op, int write, void *buf, int64_t len) 
   int64_t n = 0;
   const char *msg = NULL;
   int natural = write ? TS_POLL_WRITE : TS_POLL_READ;
-  switch (w->tls_ops->io(w->tls, write, buf, len, &n, &msg)) {
+  int r = write ? w->tls_ops->write(w->tls, buf, len, &n, &msg)
+                : w->tls_ops->read(w->tls, buf, len, &n, &msg);
+  switch (r) {
     case TS_TLS_DONE:
       op->off = n;
       return 1;
