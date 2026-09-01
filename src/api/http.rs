@@ -371,12 +371,12 @@ members! {
         // because a tuple is a layout the compiler owns and the runtime has
         // never seen one, and `for (const [k, v] of h.entries())` destructures
         // either the same way.
-        // Declared and not built. It is `entries()` with the pair the other
-        // way round and a call per row, and what it would need is a lifted
-        // callback the runtime calls; nothing else here hands a closure to a
-        // helper that walks a header set, and `for ... of` over `entries()` is
-        // what a program writes instead.
-        fn forEach(Str) -> Void = Lower::Todo;
+        // `entries()` with the pair the other way round and a call per row.
+        // The value comes first and the name second, which reads backwards and
+        // is what the standard says; node hands the `Headers` itself as a
+        // third argument and a callback here declares the two it uses.
+        fn forEach((Fn(Str, Str) -> Void)) -> Void =
+            Lower::Rt("ts_headers_for_each", &[Recv, At(0)]);
         fn keys() -> ([Str]) = Lower::Rt("ts_headers_keys", &[Recv]);
         fn values() -> ([Str]) = Lower::Rt("ts_headers_values", &[Recv]);
         fn entries() -> ([[Str]]) = Lower::Rt("ts_headers_entries", &[Recv]);

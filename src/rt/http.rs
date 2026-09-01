@@ -73,6 +73,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_headers_keys", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_headers_values", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_headers_entries", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The one helper here that calls back into the program, so it is the one
+    // that can unwind.
+    rt("ts_headers_for_each", "void", &["ptr", "ptr"], Flag::LOOP),
     rt("ts_msg_body_stream", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_headers", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_response_new", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

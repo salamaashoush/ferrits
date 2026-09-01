@@ -109,3 +109,25 @@ pub fn iterate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         let rv = b.rt_call("ts_iter_new", vec![arr], ty.clone(), repr);
         Ok((rv, ty, repr))
 }
+
+/// `fileURLToPath`, whose argument is a string or a `URL`.
+///
+/// A `URL` is turned into its `href` here rather than in the runtime, because
+/// the helper reads one string and the two spellings are the same URL: what
+/// crosses is the serialisation either way.
+pub fn file_url_to_path<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`fileURLToPath` needs a URL");
+    };
+    let (rv, ty, repr) = b.expr(e)?;
+    let o = b.materialise(rv, ty.clone(), repr);
+    let text = match ty.inner() {
+        Ty::Url => {
+            let rv = b.rt_call("ts_url_href", vec![o], Ty::Str, Repr::F64);
+            b.into_temp(rv, Ty::Str, Repr::F64)
+        }
+        _ => o,
+    };
+    let rv = b.rt_call("ts_file_url_to_path", vec![text], Ty::Str, cx.repr);
+    Ok((rv, Ty::Str, cx.repr))
+}

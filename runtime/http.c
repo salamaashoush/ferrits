@@ -515,6 +515,31 @@ TsArray *ts_headers_entries(TsHeaders *h) {
   return out;
 }
 
+// `forEach`, which is `entries()` with the pair the other way round and a call
+// per row instead of an array of them.
+//
+// The snapshot is taken first, because a listener may add or remove a field
+// while it runs and node's own walk is over the set as it was: the entries are
+// built and then walked, which is the same order `entries()` produces and the
+// same rule `runtime/emitter.c` follows for a listener list.
+void ts_headers_for_each(TsHeaders *h, void *closure) {
+  TsArray *rows = ts_headers_entries(h);
+  TsClosureRef *c = closure;
+  void (*f)(void *, void *, void *) = (void (*)(void *, void *, void *))c->code;
+  for (int64_t i = 0; i < rows->len; i++) {
+    TsArray *pair;
+    memcpy(&pair, rows->data + i * 8, 8);
+    void *name;
+    void *value;
+    memcpy(&name, pair->data, 8);
+    memcpy(&value, pair->data + 8, 8);
+    // Node hands the value first and the name second, which reads backwards
+    // and is what the standard says.
+    f(c->env, value, name);
+  }
+  ts_array_drop(rows);
+}
+
 // `getSetCookie`, which is the one field a program has to read row by row.
 TsArray *ts_headers_set_cookie(TsHeaders *h) {
   TsArray *out = ts_array_new(8, 0, &ts_elem_str);

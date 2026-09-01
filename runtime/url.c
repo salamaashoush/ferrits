@@ -17,6 +17,10 @@
 #include "rt.h"
 #include "text.h"
 
+// `pathToFileURL` makes its path absolute first, which is `node:path`'s job
+// and not this file's.
+TsString *ts_path_resolve1(TsString *a);
+
 #include "ada_c.h"
 
 #include <stdlib.h>
@@ -119,6 +123,131 @@ static ada_url url_parse(TsString *input, TsString *base) {
 // ada's: a URL that will not parse is a `TypeError` reading `Invalid URL`.
 TsUrl *ts_url_new(TsString *input, TsString *base) {
   ada_url raw = url_parse(input, base);
+  if (!ada_is_valid(raw)) {
+    ada_free(raw);
+    tsi_throw_message("Invalid URL");
+  }
+  return url_wrap(raw);
+}
+
+// ------------------------------------------- `fileURLToPath` and its inverse
+//
+// Node's own two, and they are string work rather than parsing: what makes
+// them worth having is that `fileURLToPath(import.meta.url)` is how every ESM
+// program finds a file beside itself.
+//
+// The rules are node's and were read off it rather than assumed. A scheme
+// other than `file:` is refused, and so is a host that is neither empty nor
+// `localhost`, because on this platform a path has no host to put it on. An
+// encoded `/` is refused too: decoding it would make one path component into
+// two and answer a file the URL did not name.
+
+static int url_hexval(unsigned char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  return -1;
+}
+
+TsString *ts_file_url_to_path(TsString *input) {
+  ada_url raw = url_parse(input, NULL);
+  if (!ada_is_valid(raw)) {
+    ada_free(raw);
+    tsi_throw_message("Invalid URL");
+  }
+  ada_string proto = ada_get_protocol(raw);
+  if (proto.length != 5 || memcmp(proto.data, "file:", 5) != 0) {
+    ada_free(raw);
+    tsi_throw_named("TypeError", "The URL must be of scheme file");
+  }
+  ada_string host = ada_get_hostname(raw);
+  if (host.length != 0
+      && !(host.length == 9 && memcmp(host.data, "localhost", 9) == 0)) {
+    ada_free(raw);
+    tsi_throw_named("TypeError",
+                    "File URL host must be \"localhost\" or empty on linux");
+  }
+  ada_string path = ada_get_pathname(raw);
+  // Counted first, so the answer is allocated at exactly its size and the
+  // refusal happens before anything is built.
+  size_t need = 0;
+  for (size_t i = 0; i < path.length;) {
+    if (path.data[i] == '%' && i + 2 < path.length) {
+      int hi = url_hexval((unsigned char)path.data[i + 1]);
+      int lo = url_hexval((unsigned char)path.data[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        int b = hi << 4 | lo;
+        if (b == '/') {
+          ada_free(raw);
+          tsi_throw_named(
+              "TypeError",
+              "File URL path must not include encoded / characters");
+        }
+        need++;
+        i += 3;
+        continue;
+      }
+    }
+    need++;
+    i++;
+  }
+  char *out = tsi_bump_k(need + 1, TS_K_STR_DATA);
+  size_t at = 0;
+  for (size_t i = 0; i < path.length;) {
+    if (path.data[i] == '%' && i + 2 < path.length) {
+      int hi = url_hexval((unsigned char)path.data[i + 1]);
+      int lo = url_hexval((unsigned char)path.data[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out[at++] = (char)(hi << 4 | lo);
+        i += 3;
+        continue;
+      }
+    }
+    out[at++] = path.data[i++];
+  }
+  out[at] = '\0';
+  ada_free(raw);
+  // The bytes came out of a URL's percent-encoding, which carries UTF-8, so a
+  // decoded path may be any of it and the length has to be measured.
+  return tsi_str_alloc(out, (int64_t)at);
+}
+
+// The inverse. The path is made absolute first, which is what node does, and
+// the six characters a pathname would otherwise read as structure are escaped
+// before the parser sees them; everything else the parser escapes itself,
+// which is what keeps one set of rules rather than two.
+TsUrl *ts_path_to_file_url(TsString *path) {
+  TsString *abs = ts_path_resolve1(path);
+  const char *d = tsi_bytes(abs);
+  size_t n = (size_t)abs->len;
+  static const char HEX[] = "0123456789ABCDEF";
+  size_t need = 7;  // "file://"
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)d[i];
+    int escape = c == '%' || c == '#' || c == '?' || c == '\n' || c == '\r'
+                 || c == '\t' || c == '\\';
+    need += escape ? 3u : 1u;
+  }
+  char *buf = malloc(need + 1);
+  if (!buf) trap("out of memory building a file URL");
+  memcpy(buf, "file://", 7);
+  size_t at = 7;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)d[i];
+    int escape = c == '%' || c == '#' || c == '?' || c == '\n' || c == '\r'
+                 || c == '\t' || c == '\\';
+    if (!escape) {
+      buf[at++] = (char)c;
+      continue;
+    }
+    buf[at++] = '%';
+    buf[at++] = HEX[c >> 4];
+    buf[at++] = HEX[c & 15];
+  }
+  buf[at] = '\0';
+  ts_str_drop(abs);
+  ada_url raw = ada_parse(buf, at);
+  free(buf);
   if (!ada_is_valid(raw)) {
     ada_free(raw);
     tsi_throw_message("Invalid URL");

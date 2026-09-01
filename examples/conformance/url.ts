@@ -152,4 +152,38 @@ console.log(route("/items?page=3"));
 console.log(route("/items"));
 console.log(route("/a/../b?page=2&page=4"));
 
+// `node:url`'s two file helpers, which are string work rather than a protocol
+// and are how an ESM program finds a file beside itself.
+//
+// The three refusals are node's own and each is a different mistake: a scheme
+// that is not `file:`, a host this platform has nowhere to put, and an encoded
+// `/` that would make one path component into two.
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+console.log(JSON.stringify(fileURLToPath("file:///a/b/c.txt")));
+console.log(JSON.stringify(fileURLToPath("file:///a/b%20c.txt")));
+console.log(JSON.stringify(fileURLToPath("file://localhost/a/b")));
+console.log(JSON.stringify(fileURLToPath("file:///a/%C3%A9")));
+console.log(JSON.stringify(fileURLToPath(new URL("file:///x/y"))));
+console.log(JSON.stringify(fileURLToPath("file:///")));
+
+for (const bad of ["http://a/b", "file://host/a", "file:///a%2Fb"]) {
+  try {
+    fileURLToPath(bad);
+  } catch (e) {
+    console.log((e as Error).message);
+  }
+}
+
+// The inverse, which escapes the six characters a pathname would otherwise
+// read as structure and leaves the rest to the parser.
+console.log(String(pathToFileURL("/a/b c.txt")));
+console.log(String(pathToFileURL("/a/#b?c")));
+console.log(String(pathToFileURL("/a/%25")));
+console.log(String(pathToFileURL("/")));
+console.log(pathToFileURL("/a/b").pathname, pathToFileURL("/a/b").protocol);
+
+// And the round trip, which is the only thing a program actually asks of them.
+console.log(JSON.stringify(fileURLToPath(pathToFileURL("/a/b c.txt"))));
+
 export {};

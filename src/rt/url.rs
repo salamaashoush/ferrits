@@ -8,6 +8,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_url_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_url_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_url_new", "ptr", &["ptr", "ptr"], Flag::NONE),
+    // Node's own two. Both can throw: a scheme that is not `file:`, a host
+    // this platform has nowhere to put, and an encoded `/` are each a
+    // `TypeError` with node's own words.
+    rt("ts_file_url_to_path", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_path_to_file_url", "ptr", &["ptr"], Flag::NONE),
     rt("ts_url_can_parse", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_url_parse", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_url_href", "ptr", &["ptr"], Flag::NOUNWIND),

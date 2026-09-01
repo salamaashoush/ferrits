@@ -22,10 +22,33 @@
 
 use super::*;
 
+/// `fileURLToPath` takes a string or a `URL`, which is a union the table
+/// cannot spell. Both answer the same thing and the lowering is what turns a
+/// `URL` into the string the helper reads.
+fn file_url_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    match r.args().first().map(Ty::inner) {
+        Some(Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Url) => Ok(Ty::Str),
+        Some(other) => Err(format!(
+            "`fileURLToPath` takes a `file:` URL, as a string or a `URL`, and this \
+             is a `{other}`"
+        )),
+        None => Err("`fileURLToPath` needs a URL".into()),
+    }
+}
+
 members! {
     "url" {
-        fn fileURLToPath(Str) -> Str = Lower::Todo;
-        fn pathToFileURL(Str) -> Str = Lower::Todo;
+        // `fileURLToPath(import.meta.url)` is how an ESM program finds a
+        // file beside itself, which is what makes these two worth having:
+        // they are string work rather than a protocol.
+        //
+        // Node takes a string or a `URL` for the first, which is a union the
+        // table cannot spell, so the parameter is `_` and the rule says which
+        // two it means. The scheme, the host and an encoded `/` are all
+        // refused with node's own messages.
+        fn fileURLToPath(_) -> Str from file_url_ty =
+            Lower::Custom(crate::build::lower::url::file_url_to_path);
+        fn pathToFileURL(Str) -> Url = Lower::Rt("ts_path_to_file_url", &[At(0)]);
     }
 
     "URL.prototype" {

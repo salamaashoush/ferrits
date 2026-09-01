@@ -413,6 +413,9 @@ impl<'a> Builder<'a> {
             // the inspector part company: `String(10n)` is `"10"` and
             // `console.log(10n)` is `10n`.
             (Ty::BigInt, _) => "ts_bigint_to_str",
+            // A URL's string form is its `href`, which is what node answers
+            // and what `pathToFileURL` is usually printed through.
+            (Ty::Url, _) => "ts_url_href",
             // An error's string form is its name and its message, the way
             // `Error.prototype.toString` builds it. Nothing else has a
             // `toString` here, so nothing else converts.

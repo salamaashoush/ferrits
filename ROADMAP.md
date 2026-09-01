@@ -876,9 +876,18 @@ What is not built is what needs a type: `blob()` and `formData()` are declared
 and refused by name, a `Blob` being bytes plus a media type and a slice that
 shares them and `FormData` a multipart encoder over a multi-map. `redirect:
 "error"` is refused for a different reason, that it would need a rejection this
-cannot tell from a failure, and `Headers.forEach` for a third, that it is
-`entries()` with the pair the other way round and would be the only helper here
-that walks a header set through a callback.
+cannot tell from a failure. `Headers.forEach` is built: it is `entries()` with
+the pair the other way round, the value first and the name second, over a
+snapshot taken before the first call so a listener that changes the set walks
+the set as it was.
+
+`node:url`'s `fileURLToPath` and `pathToFileURL` are built too, and are string
+work rather than a protocol: `fileURLToPath(import.meta.url)` is how an ESM
+program finds a file beside itself. The three refusals are node's own and each
+is a different mistake, a scheme that is not `file:`, a host this platform has
+nowhere to put, and an encoded `/` that would make one path component into two.
+`String(url)` answers its `href`, which is what node does and what these are
+usually printed through.
 
 **3. `subarray`, and the aliasing decision behind it.** Independent of every
 one of those. Two views over one buffer is the first aliasing this runtime has,

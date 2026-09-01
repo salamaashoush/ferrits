@@ -1,3 +1,6 @@
+// bun-diverges: bun's `Headers.forEach` walks its fields in the order they
+// were set where node walks them sorted, which every other member of this
+// surface agrees on. node is the contract.
 // `Headers`, from the Fetch standard, and the one field it treats differently
 // from every other.
 //
@@ -50,3 +53,19 @@ console.log("delete missing is fine:", h.has("x-nothing"));
 const g = new Headers();
 g.append("x-first", "1");
 console.log("append first:", g.get("x-first"));
+
+// `forEach`, which is `entries()` with the pair the other way round: the value
+// comes first and the name second, which reads backwards and is what the
+// standard says. The order is the sorted one every other walk uses, and a
+// `set-cookie` written twice is two rows here where `get` joins them.
+const walk = new Headers({ "content-type": "text/plain", "x-a": "1" });
+walk.append("set-cookie", "a=1");
+walk.append("set-cookie", "b=2");
+walk.forEach((value, name) => {
+  console.log("forEach:", name, "=", value);
+});
+let rows = 0;
+walk.forEach(() => {
+  rows++;
+});
+console.log("rows:", rows);
