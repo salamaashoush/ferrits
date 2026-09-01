@@ -435,6 +435,34 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       checker nor the builder, so the shape every polyfill bundle ships in
       reported errors where the `if` spelling compiled
 
+- [x] BA. The class surface, filled in and pinned. Five members answered
+      something other than node's and every one was silent. None is reachable
+      from a program that does not use that exact member, which is what let
+      them sit. A static method returning a number handed back an integer's
+      bits read as a double. A `#private` field's initialiser never ran. An
+      overridden getter or setter was reached through the base's. And a class
+      with an `abstract` member emitted a module that would not assemble. What was missing rather
+      than wrong: `abstract` at every level including accessors, `this` inside
+      an arrow written in a class body, parameter properties, a field's type
+      read from its initialiser, `super.v` for an accessor, `#private` methods,
+      static blocks and static `#private` fields. A getter and a setter are
+      vtable slots now, `VSlot` being what the table holds; a private member
+      never is, a subclass being unable to reach it. `examples/conformance/class_surface.ts`
+      is one line of output per thing that can be got wrong
+
+- [x] BB. Only a class something constructs can be a receiver. Dispatch asked
+      which classes declare a body and not which ones exist, so eight levels of
+      overrides whose leaf is the only thing anyone builds was eight
+      implementations rather than one. `benchmarks/objects/run.sh` has that at
+      29 ms against node's 52 and bun's 88, from 79. Size classes are eight
+      bytes apart rather than sixteen with it, because an object is a payload
+      behind an eight-byte header and every common size rounded up: five
+      million of them walk in 17 ms against bun's 20 and node's 56. Finer
+      classes stopped two wrong sizes rounding together, so under `--rc-check`
+      a block now carries the size it was asked for and the line that asked,
+      and `rc-test.sh` checks the pair. That found six more decoders that
+      allocate a worst case and free by what they used
+
 ## Not implemented
 
 These are compile errors with a specific message, never silent divergence:
@@ -504,6 +532,12 @@ These are compile errors with a specific message, never silent divergence:
 ## Next, in order
 
 Written here rather than in a file of its own. One tracker.
+
+`NEXT-GENERICS.md` is the current brief: generic classes and the one design
+question under them, a type parameter that can be a number, a method as a
+value, and the array-of-values layout a program walking a million entities a
+frame needs. It carries what was measured rather than assumed, including that
+this compiler's reference semantics already match node's.
 
 Async generators, cancellation and structured concurrency were the first three
 here and are done; `NEXT-CONCURRENCY.md` is what they left behind. Sockets, HTTP

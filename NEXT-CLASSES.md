@@ -7,8 +7,11 @@ stops being fixed. There is no third answer, and most of this file is about how
 expensive the second one is.
 
 It was written as a prompt and is now a record: the dispatch work it asked for
-is done, four divergences it found are fixed, and `benchmarks/dispatch/run.sh`
-is the number it was blocked on. What is left is at the end.
+is done, and so is the class surface behind it. Nine divergences and one module
+that would not assemble came out of the two, all of them fixed and pinned by
+`examples/conformance/class_surface.ts`. `NEXT-GENERICS.md` is what comes next,
+which is generics, functions that are values, and the layout a game loop
+needs.
 
 ## Where this stands
 
