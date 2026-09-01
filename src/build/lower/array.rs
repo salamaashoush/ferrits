@@ -15,6 +15,41 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
         let elem_repr = self.elem_r(elem);
+        // `flatMap` is `map` and then one level of `flat`, and which of the two
+        // it needs is what the callback's return type says: a callback
+        // answering `U` has nothing to flatten and one answering `U[]` has
+        // exactly one level. The checker settled that, so there is no test at
+        // run time.
+        if prop == "flatMap" {
+            let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(self.file, span, "`flatMap` needs a callback");
+            };
+            let inner = match self.node_ty(cb.node_id()).inner().clone() {
+                Ty::Fn(f) => f.ret.inner().clone(),
+                _ => return err(self.file, span, "`flatMap` needs a function"),
+            };
+            let Ty::Array(_) = inner.inner() else {
+                return self.array_iter("map", recv, elem, c, ty, repr, span);
+            };
+            let mapped_ty = Ty::Array(Box::new(inner));
+            let (mrv, _, _) = self.array_iter("map", recv, elem, c, mapped_ty.clone(), repr, span)?;
+            let mapped = self.materialise(mrv, mapped_ty, repr);
+            let out_elem = ty.inner().clone().into_elem().unwrap_or(Ty::Num);
+            let out_repr = self.elem_r(&out_elem);
+            let (size, _) = out_elem.layout(out_repr);
+            let rv = self.rt_call(
+                "ts_array_flat",
+                vec![
+                    mapped,
+                    Operand::Const(Const::F64(1f64.to_bits())),
+                    Operand::Const(Const::Int(size as i64)),
+                    elem_ops_operand(&out_elem),
+                ],
+                ty.clone(),
+                repr,
+            );
+            return Ok((rv, ty, repr));
+        }
         if matches!(
             prop,
             "map"
@@ -122,6 +157,364 @@ impl<'a> Builder<'a> {
 
                 self.start(join);
                 Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+            }
+            // `at(i)`, whose whole reason to exist beside `a[i]` is that a
+            // negative index counts from the end, and whose answer is
+            // `T | undefined` because it checks the bounds rather than leaving
+            // a read past them to the payload.
+            "at" => {
+                let Some(base) = recv.local() else {
+                    return err(self.file, span, "`at` on this expression is not supported yet in the MIR builder");
+                };
+                let want = match c.arguments.first().and_then(|a| a.as_expression()) {
+                    Some(e) => {
+                        let (rv, t, r) = self.expr_as(e, &Ty::Num, Repr::Int)?;
+                        self.materialise(rv, t, r)
+                    }
+                    None => Operand::Const(Const::Int(0)),
+                };
+                let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+                let wrapped = self.into_temp(
+                    RValue::Binary(BinOp::Add, want.clone(), len.clone()),
+                    Ty::Num,
+                    Repr::Int,
+                );
+                let below = self.into_temp(
+                    RValue::Binary(BinOp::Lt, want.clone(), Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let idx = self.temp(Ty::Num, Repr::Int);
+                let from_end = self.fresh();
+                let from_start = self.fresh();
+                let checked = self.fresh();
+                self.terminate(Term::If { cond: below, then: from_end, else_: from_start });
+
+                self.start(from_end);
+                self.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(wrapped)));
+                self.terminate(Term::Goto(checked));
+
+                self.start(from_start);
+                self.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(want)));
+                self.terminate(Term::Goto(checked));
+
+                self.start(checked);
+                // Both ends in one test: an index that wrapped past the front
+                // is still negative, and one past the back was never wrapped.
+                let at = Operand::Copy(Place::Local(idx));
+                let low = self.into_temp(
+                    RValue::Binary(BinOp::Ge, at.clone(), Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let out = self.temp(ty.clone(), repr);
+                let upper = self.fresh();
+                let hit = self.fresh();
+                let miss = self.fresh();
+                let join = self.fresh();
+                // Two tests rather than one conjunction, so that an index below
+                // the front never reaches the load at all.
+                self.terminate(Term::If { cond: low, then: upper, else_: miss });
+
+                self.start(upper);
+                let high = self.into_temp(
+                    RValue::Binary(BinOp::Lt, at.clone(), len),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                self.terminate(Term::If { cond: high, then: hit, else_: miss });
+
+                self.start(hit);
+                let got = RValue::Load(Place::Index { base, index: Box::new(at) });
+                let (conv, _, _) = self.convert(got, elem.clone(), elem_repr, &ty, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), conv));
+                self.terminate(Term::Goto(join));
+
+                self.start(miss);
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(Operand::Const(Const::Undef)),
+                ));
+                self.terminate(Term::Goto(join));
+
+                self.start(join);
+                Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+            }
+            // Every level down, from one helper: only the innermost array
+            // holds the values, so the size and counting of the answer are its
+            // and not the receiver's, and an empty receiver has no inner array
+            // to read them off.
+            "flat" => {
+                // The same reading the checker did, off the syntax: a depth
+                // that is not written out was refused there.
+                let depth: f64 = match c.arguments.first().and_then(|a| a.as_expression()) {
+                    None => 1.0,
+                    Some(Expression::NumericLiteral(n)) => n.value,
+                    Some(_) => f64::from(i32::MAX),
+                };
+                let out_elem = ty.inner().clone().into_elem().unwrap_or(Ty::Num);
+                let out_repr = self.elem_r(&out_elem);
+                let (size, _) = out_elem.layout(out_repr);
+                let rv = self.rt_call(
+                    "ts_array_flat",
+                    vec![
+                        recv,
+                        Operand::Const(Const::F64(depth.to_bits())),
+                        Operand::Const(Const::Int(size as i64)),
+                        elem_ops_operand(&out_elem),
+                    ],
+                    ty.clone(),
+                    repr,
+                );
+                Ok((rv, ty, repr))
+            }
+            // The change-by-copy three: the copy, then the member they are
+            // named after. Written this way rather than as three more loops so
+            // that `sort` and `toSorted` cannot come to order differently.
+            "toReversed" | "toSorted" => {
+                let copy = self.array_copy(&recv, &ty, repr);
+                let base = if prop == "toReversed" { "reverse" } else { "sort" };
+                self.array_method(base, copy, elem, c, ty, repr, span)
+            }
+            "with" => {
+                let args = self.args_as(c, &[Ty::Num], &[Repr::F64])?;
+                let Some(at) = args.first().cloned() else {
+                    return err(self.file, span, "`with` needs an index");
+                };
+                // Resolved and checked before the copy, because node raises
+                // here and a `RangeError` must not leave an array behind that
+                // the program cannot see and did not ask for.
+                let idx = self.rt_call("ts_array_check_index", vec![recv.clone(), at], Ty::Num, Repr::Int);
+                let idx = self.into_temp(idx, Ty::Num, Repr::Int);
+                let vals = self.elem_args_from(c, 1, elem, elem_repr)?;
+                let Some(v) = vals.first().cloned() else {
+                    return err(self.file, span, "`with` needs a value");
+                };
+                let copy = self.array_copy(&recv, &ty, repr);
+                let Some(base) = copy.local() else {
+                    return err(self.file, span, "`with` on this expression is not supported yet in the MIR builder");
+                };
+                self.emit(StmtKind::Assign(
+                    Place::Index { base, index: Box::new(idx) },
+                    RValue::Use(v),
+                ));
+                Ok((RValue::Use(copy), ty, repr))
+            }
+            "copyWithin" => {
+                let got = c.arguments.len();
+                let params = vec![Ty::Num; got];
+                let args = self.args_as(c, &params, &vec![Repr::F64; got])?;
+                let zero = Operand::Const(Const::F64(0f64.to_bits()));
+                let target = args.first().cloned().unwrap_or(zero.clone());
+                let from = args.get(1).cloned().unwrap_or(zero.clone());
+                let to = args.get(2).cloned().unwrap_or(zero);
+                let rv = self.rt_call(
+                    "ts_array_copy_within",
+                    vec![recv.clone(), target, from, to, Operand::Const(Const::Bool(got > 2))],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(rv));
+                Ok((RValue::Use(recv), ty, repr))
+            }
+            // `splice` answers what it took out and changes the receiver;
+            // `toSpliced` answers the copy it changed instead. One shape, so
+            // the inserts are written once.
+            "splice" | "toSpliced" => {
+                let copying = prop == "toSpliced";
+                let self_ty = self.body.locals[recv.local().unwrap_or(0) as usize].ty.clone();
+                let subject = if copying {
+                    self.array_copy(&recv, &self_ty, repr)
+                } else {
+                    recv
+                };
+                let got = c.arguments.len().min(2);
+                let params = vec![Ty::Num; got];
+                let args = self.args_as(c, &params, &vec![Repr::F64; got])?;
+                let zero = Operand::Const(Const::F64(0f64.to_bits()));
+                let start = args.first().cloned().unwrap_or(zero.clone());
+                let count = args.get(1).cloned().unwrap_or(zero);
+                let removed_ty = Ty::Array(Box::new(elem.clone()));
+                let removed = self.rt_call(
+                    "ts_array_splice",
+                    vec![
+                        subject.clone(),
+                        start.clone(),
+                        count,
+                        Operand::Const(Const::Bool(c.arguments.len() > 1)),
+                    ],
+                    removed_ty.clone(),
+                    Repr::F64,
+                );
+                let removed = self.into_temp(removed, removed_ty, Repr::F64);
+                // The inserts, front to back, each opening one slot. `start`
+                // is re-resolved per insert against the length as it grows,
+                // which is why the offset is added here rather than in C.
+                let inserts = self.elem_args_from(c, 2, elem, elem_repr)?;
+                for (i, v) in inserts.into_iter().enumerate() {
+                    let at = self.into_temp(
+                        RValue::Binary(
+                            BinOp::Add,
+                            start.clone(),
+                            Operand::Const(Const::F64((i as f64).to_bits())),
+                        ),
+                        Ty::Num,
+                        Repr::F64,
+                    );
+                    let slot = self.slot_temp(elem.clone(), elem_repr, &subject);
+                    let call = self.rt_call(
+                        "ts_array_insert_slot",
+                        vec![subject.clone(), at],
+                        elem.clone(),
+                        elem_repr,
+                    );
+                    self.emit(StmtKind::Assign(Place::Local(slot), call));
+                    self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
+                }
+                if copying {
+                    Ok((RValue::Use(subject), ty, repr))
+                } else {
+                    Ok((RValue::Use(removed), ty, repr))
+                }
+            }
+            // The payload itself rather than a copy of it, which is both what
+            // node does and one allocation fewer: the iterator takes a
+            // reference and yields whatever the array holds when it is asked.
+            "values" => {
+                let rv = self.rt_call("ts_iter_new", vec![recv], ty.clone(), repr);
+                Ok((rv, ty, repr))
+            }
+            "keys" => {
+                let idx_ty = Ty::Array(Box::new(Ty::Num));
+                let num_repr = self.elem_r(&Ty::Num);
+                let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+                let (size, _) = Ty::Num.layout(num_repr);
+                let seed = self.rt_call(
+                    "ts_array_new",
+                    vec![
+                        Operand::Const(Const::Int(size as i64)),
+                        len.clone(),
+                        elem_ops_operand(&Ty::Num),
+                    ],
+                    idx_ty.clone(),
+                    Repr::F64,
+                );
+                let out = self.into_temp(seed, idx_ty, Repr::F64);
+                let Some(obase) = out.local() else {
+                    return err(self.file, span, "`keys` on this expression is not supported yet in the MIR builder");
+                };
+                let i = self.body.new_temp(Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(
+                    Place::Local(i),
+                    RValue::Use(Operand::Const(Const::Int(0))),
+                ));
+                let head = self.fresh();
+                let body_b = self.fresh();
+                let exit = self.fresh();
+                self.terminate(Term::Goto(head));
+                self.start(head);
+                let more = self.into_temp(
+                    RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), len),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+                self.start(body_b);
+                let at = Operand::Copy(Place::Local(i));
+                let (v, _, _) = self.convert(
+                    RValue::Use(at.clone()),
+                    Ty::Num,
+                    Repr::Int,
+                    &Ty::Num,
+                    num_repr,
+                );
+                self.emit(StmtKind::Assign(
+                    Place::Index { base: obase, index: Box::new(at.clone()) },
+                    v,
+                ));
+                self.emit(StmtKind::Assign(
+                    Place::Local(i),
+                    RValue::Binary(BinOp::Add, at, Operand::Const(Const::Int(1))),
+                ));
+                self.terminate(Term::Goto(head));
+                self.start(exit);
+                let rv = self.rt_call("ts_iter_new", vec![out], ty.clone(), repr);
+                Ok((rv, ty, repr))
+            }
+            "entries" => {
+                let pair = Ty::Tuple(vec![Ty::Num, elem.clone()]);
+                let Some(&shape) = self.a.tuple_shape.get(&vec![Ty::Num, elem.clone()]) else {
+                    return err(self.file, span, "`entries` here has no tuple layout");
+                };
+                let arr_ty = Ty::Array(Box::new(pair.clone()));
+                let num_repr = self.elem_r(&Ty::Num);
+                let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+                let seed = self.rt_call(
+                    "ts_array_new",
+                    vec![
+                        Operand::Const(Const::Int(8)),
+                        len.clone(),
+                        elem_ops_operand(&pair),
+                    ],
+                    arr_ty.clone(),
+                    Repr::F64,
+                );
+                let out = self.into_temp(seed, arr_ty, Repr::F64);
+                let (Some(obase), Some(rbase)) = (out.local(), recv.local()) else {
+                    return err(self.file, span, "`entries` on this expression is not supported yet in the MIR builder");
+                };
+                let i = self.body.new_temp(Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(
+                    Place::Local(i),
+                    RValue::Use(Operand::Const(Const::Int(0))),
+                ));
+                let head = self.fresh();
+                let body_b = self.fresh();
+                let exit = self.fresh();
+                self.terminate(Term::Goto(head));
+                self.start(head);
+                let more = self.into_temp(
+                    RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), len),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+                self.start(body_b);
+                let at = || Box::new(Operand::Copy(Place::Local(i)));
+                let (n, _, _) = self.convert(
+                    RValue::Use(Operand::Copy(Place::Local(i))),
+                    Ty::Num,
+                    Repr::Int,
+                    &Ty::Num,
+                    num_repr,
+                );
+                let n = self.into_temp(n, Ty::Num, num_repr);
+                let v = self.into_temp(
+                    RValue::Load(Place::Index { base: rbase, index: at() }),
+                    elem.clone(),
+                    elem_repr,
+                );
+                let tup = self.into_temp(
+                    RValue::Tuple { shape, items: vec![n, v] },
+                    pair,
+                    Repr::F64,
+                );
+                self.emit(StmtKind::Assign(
+                    Place::Index { base: obase, index: at() },
+                    RValue::Use(tup),
+                ));
+                self.emit(StmtKind::Assign(
+                    Place::Local(i),
+                    RValue::Binary(
+                        BinOp::Add,
+                        Operand::Copy(Place::Local(i)),
+                        Operand::Const(Const::Int(1)),
+                    ),
+                ));
+                self.terminate(Term::Goto(head));
+                self.start(exit);
+                let rv = self.rt_call("ts_iter_new", vec![out], ty.clone(), repr);
+                Ok((rv, ty, repr))
             }
             "join" => {
                 let sep = match c.arguments.first().and_then(|a| a.as_expression()) {
@@ -374,6 +767,19 @@ impl<'a> Builder<'a> {
     /// calls. The callback is still an indirect call, but the traversal, the
     /// element load and the accumulation are ordinary blocks, which is what
     /// lets the optimiser see through the whole thing.
+    /// The whole payload, as a new array. What every change-by-copy member
+    /// starts with, so there is one spelling of "a copy" rather than four.
+    fn array_copy(&mut self, recv: &Operand, ty: &Ty, repr: Repr) -> Operand {
+        let zero = Operand::Const(Const::F64(0f64.to_bits()));
+        let rv = self.rt_call(
+            "ts_array_slice",
+            vec![recv.clone(), zero.clone(), zero, Operand::Const(Const::Bool(false))],
+            ty.clone(),
+            repr,
+        );
+        self.into_temp(rv, ty.clone(), repr)
+    }
+
     fn array_iter(
         &mut self,
         prop: &str,

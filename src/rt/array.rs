@@ -18,4 +18,13 @@ pub(super) static MEMBERS: &[Rt] = &[
     // pad, and the throw walked out of the process instead.
     rt("ts_array_sort", "void", &["ptr", "ptr", "i32", "i32"], Flag::NONE),
     rt("ts_array_adopt", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    // The removed elements move into the array this answers rather than being
+    // retained into it, so neither of these touches a count.
+    rt("ts_array_splice", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
+    rt("ts_array_insert_slot", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_array_copy_within", "void", &["ptr", "double", "double", "double", "i32"], Flag::NOUNWIND),
+    rt("ts_array_flat", "ptr", &["ptr", "double", "i64", "ptr"], Flag::NOUNWIND),
+    // The one index in the surface that raises rather than clamping, which is
+    // what `with` does and why this is not `tsi_clamp_index`.
+    rt("ts_array_check_index", "i64", &["ptr", "double"], Flag::NONE),
 ];

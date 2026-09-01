@@ -11,7 +11,30 @@ members! {
         fn values(_) -> _ from values_ty = Lower::Custom(crate::build::lower::object::statik);
         fn entries(_) -> _ from entries_ty = Lower::Custom(crate::build::lower::object::statik);
 
+        // Every own property of an object here is enumerable, there being no
+        // way in this subset to define one that is not, so this and `keys`
+        // answer the same list.
+        fn getOwnPropertyNames(_) -> _ from keys_ty =
+            Lower::Custom(crate::build::lower::object::statik);
+
         fn assign(Str, Str) -> Str = Lower::Todo;
+        // Declared and not built, each for the same reason: a layout here is
+        // fixed at compile time and carries no per-object flag, so `seal` has
+        // nothing to record and `isSealed` would have to answer `true` for an
+        // object nobody sealed. Node answers `false` there, and a wrong answer
+        // is worse than a refusal naming the member.
+        fn seal(Str) -> Str = Lower::Todo;
+        fn isSealed(Str) -> Bool = Lower::Todo;
+        fn preventExtensions(Str) -> Str = Lower::Todo;
+        fn isExtensible(Str) -> Bool = Lower::Todo;
+        // An object has no prototype to set or to describe.
+        fn setPrototypeOf(Str, Str) -> Str = Lower::Todo;
+        fn getOwnPropertyDescriptor(Str, Str) -> Str = Lower::Todo;
+        fn defineProperties(Str, Str) -> Str = Lower::Todo;
+        // Node's answer is an object with a null prototype, which `console.log`
+        // prints as `[Object: null prototype] { ... }`. Nothing here has a
+        // prototype to leave off, so the printing would differ.
+        fn groupBy(Str, Str) -> Str = Lower::Todo;
         fn freeze(Str) -> Str = Lower::Todo;
         fn isFrozen(Str) -> Bool = Lower::Todo;
         fn fromEntries([(Tuple<Str, Str>)]) -> Str = Lower::Todo;

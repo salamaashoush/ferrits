@@ -1,4 +1,5 @@
 // Arrays, Map, Set and the iterators the three of them hand back.
+#include "except.h"
 #include "rt.h"
 
 #include <unistd.h>
@@ -361,6 +362,103 @@ void *ts_array_unshift_slot(TsArray *a) {
   ts_array_push_slot(a);  // grow by one
   memmove(a->data + a->elem_size, a->data, (size_t)((a->len - 1) * a->elem_size));
   return a->data;
+}
+
+// `splice(start, count)`: the elements taken out, as an array.
+//
+// Nothing is retained and nothing released, which is what makes this a
+// `memmove` rather than a walk: the reference each removed slot held moves to
+// the array that is handed back, so the count of every element is unchanged and
+// exactly one array holds it either side.
+TsArray *ts_array_splice(TsArray *a, double start, double count,
+                         int32_t has_count) {
+  int64_t es = a->elem_size;
+  int64_t f = tsi_clamp_index(start, a->len);
+  int64_t n = has_count ? (int64_t)trunc(count) : a->len - f;
+  if (n < 0) n = 0;
+  if (n > a->len - f) n = a->len - f;
+  TsArray *r = ts_array_new(es, n, a->eops);
+  memcpy(r->data, a->data + f * es, (size_t)(n * es));
+  memmove(a->data + f * es, a->data + (f + n) * es,
+          (size_t)((a->len - f - n) * es));
+  a->len -= n;
+  return r;
+}
+
+// One slot opened at `at`, for a value a `splice` inserts. The same shape as
+// `ts_array_unshift_slot` at an index rather than at the front.
+void *ts_array_insert_slot(TsArray *a, double at) {
+  int64_t es = a->elem_size;
+  int64_t i = tsi_clamp_index(at, a->len);
+  ts_array_push_slot(a);  // grow by one
+  memmove(a->data + (i + 1) * es, a->data + i * es,
+          (size_t)((a->len - 1 - i) * es));
+  return a->data + i * es;
+}
+
+// `copyWithin(target, start, end)`: a block of the payload over another.
+//
+// `memmove` is what the overlap needs; the counting is what it does not
+// provide. Every element copied gains a reference and every one overwritten
+// loses its own, and the retains happen first: a block copied over itself would
+// otherwise release a value it is about to read.
+void ts_array_copy_within(TsArray *a, double target, double start, double end,
+                          int32_t has_end) {
+  int64_t es = a->elem_size;
+  int64_t t = tsi_clamp_index(target, a->len);
+  int64_t f = tsi_clamp_index(start, a->len);
+  int64_t e = has_end ? tsi_clamp_index(end, a->len) : a->len;
+  int64_t n = e - f;
+  if (n > a->len - t) n = a->len - t;
+  if (n <= 0) return;
+  if (a->eops && a->eops->dup) {
+    for (int64_t i = 0; i < n; i++) a->eops->dup(ts_load_ptr(a->data + (f + i) * es));
+    for (int64_t i = 0; i < n; i++) a->eops->drop(ts_load_ptr(a->data + (t + i) * es));
+  }
+  memmove(a->data + t * es, a->data + f * es, (size_t)(n * es));
+}
+
+// The elements of the arrays an array holds, and of theirs, `depth` levels
+// down.
+//
+// The element size changes with the level: every level above the last holds
+// pointers to arrays, and only the innermost holds the values. So the recursion
+// stops at zero and copies raw slots there, and the size and counting of the
+// answer are the innermost array's, which the compiler passes because an empty
+// receiver has no inner array to read them off.
+static void flat_into(TsArray *out, TsArray *a, int64_t depth) {
+  int64_t es = a->elem_size;
+  for (int64_t i = 0; i < a->len; i++) {
+    if (depth > 0) {
+      TsArray *inner = (TsArray *)ts_load_ptr(a->data + i * es);
+      if (inner) flat_into(out, inner, depth - 1);
+      continue;
+    }
+    void *slot = ts_array_push_slot(out);
+    memcpy(slot, a->data + i * es, (size_t)es);
+    if (out->eops && out->eops->dup) out->eops->dup(ts_load_ptr(slot));
+  }
+}
+
+TsArray *ts_array_flat(TsArray *a, double depth, int64_t elem_size,
+                       const TsElemOps *eops) {
+  TsArray *out = ts_array_new(elem_size, 0, eops);
+  flat_into(out, a, (int64_t)trunc(depth));
+  return out;
+}
+
+// The index `with` writes at, counted from the end where it is negative.
+//
+// Node raises rather than clamping here, which is the whole difference between
+// this and every other index in the surface: `[1, 2, 3].with(5, 9)` is a
+// `RangeError` and not a no-op, and a program that catches one is relying on it.
+int64_t ts_array_check_index(TsArray *a, double i) {
+  double at = trunc(i);
+  if (at < 0) at += (double)a->len;
+  if (isnan(at) || at < 0 || at >= (double)a->len) {
+    tsi_throw_named("RangeError", "Invalid index");
+  }
+  return (int64_t)at;
 }
 
 static int32_t sort_kind;

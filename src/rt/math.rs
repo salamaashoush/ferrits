@@ -3,6 +3,9 @@
 use super::{Flag, Rt, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
+    // `Object.is` over numbers. `===` answers differently for NaN and for the
+    // two zeroes, and neither difference is a comparison the emitter can write.
+    rt("ts_num_same_value", "i32", &["double", "double"], Flag::NOUNWIND),
     // `Math`, from the fdlibm V8 ships rather than from the machine's `libm`,
     // which disagrees with node on a quarter of the values tried. See
     // `runtime/math.cpp` and `runtime/vendor/NOTICE`.

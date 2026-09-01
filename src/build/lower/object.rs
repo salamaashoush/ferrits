@@ -15,6 +15,8 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
     ) -> R<(RValue, Ty, Repr)> {
+        // The same list under the other name; see the note in `src/api/object.rs`.
+        let prop = if prop == "getOwnPropertyNames" { "keys" } else { prop };
         let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) else {
             return err(self.file, c.span, format!("`Object.{prop}` takes one argument"));
         };

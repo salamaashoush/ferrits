@@ -955,6 +955,36 @@ impl<'a> Builder<'a> {
             );
             return Ok((rv, ty, Repr::F64));
         }
+        // `new Array<T>(n)`: one call, and the payload arrives zeroed because
+        // `ts_array_new` has to zero it anyway for the counted element types.
+        if cname == "Array" {
+            let ty = self.node_ty(n.node_id());
+            let Ty::Array(elem) = ty.inner().clone() else {
+                return err(self.file, n.span, "`new Array` of this type is not supported yet in the MIR builder");
+            };
+            let elem_repr = self.elem_r(&elem);
+            // No `runtime_array` check: nothing is being handed back from C
+            // in a representation of C's choosing. What `ts_array_new` does
+            // here is allocate `len` zeroed slots, and zero is the same eight
+            // bytes whether the program holds its numbers as doubles or as
+            // integers.
+            let (size, _) = elem.layout(elem_repr);
+            let len = match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let (lrv, lty, lrepr) = self.expr(e)?;
+                    let o = self.materialise(lrv, lty, lrepr);
+                    self.to_int(o)
+                }
+                None => Operand::Const(Const::Int(0)),
+            };
+            let rv = self.rt_call(
+                "ts_array_new",
+                vec![Operand::Const(Const::Int(size as i64)), len, elem_ops_operand(&elem)],
+                ty.clone(),
+                Repr::F64,
+            );
+            return Ok((rv, ty, Repr::F64));
+        }
         if cname == "Promise" {
             let node = n.node_id();
             let ty = self.node_ty(node);

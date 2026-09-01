@@ -246,3 +246,14 @@ double ts_math_random(void) {
   memcpy(&d, &bits, sizeof d);
   return d - 1.0;
 }
+
+// `Object.is` over two numbers, which is `===` everywhere but the two places
+// the specification calls SameValue and StrictEquals apart: NaN is the same
+// value as itself and +0 is not the same value as -0. Both are one bit pattern
+// test, and neither is expressible as a comparison.
+int32_t ts_num_same_value(double a, double b) {
+  uint64_t x, y;
+  memcpy(&x, &a, sizeof x);
+  memcpy(&y, &b, sizeof y);
+  return x == y || (a != a && b != b);
+}

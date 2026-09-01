@@ -334,8 +334,20 @@ impl<'a> Builder<'a> {
         elem: &Ty,
         elem_repr: Repr,
     ) -> R<Vec<Operand>> {
+        self.elem_args_from(c, 0, elem, elem_repr)
+    }
+
+    /// The same, past the leading arguments that are not elements: `splice`
+    /// takes two numbers and then the values it inserts.
+    pub(in crate::build) fn elem_args_from(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        skip: usize,
+        elem: &Ty,
+        elem_repr: Repr,
+    ) -> R<Vec<Operand>> {
         let mut out = Vec::new();
-        for arg in &c.arguments {
+        for arg in c.arguments.iter().skip(skip) {
             let Some(e) = arg.as_expression() else {
                 return err(self.file, c.span, "spread arguments are not supported yet in the MIR builder");
             };
@@ -480,6 +492,48 @@ impl<'a> Builder<'a> {
                         // is one compare. Anything else settles it at compile
                         // time, and the argument is still evaluated because
                         // `Array.isArray(f())` calls `f`.
+                        // `===` everywhere but the two places the
+                        // specification calls SameValue and StrictEquals
+                        // apart, and both of them are about numbers: NaN is
+                        // the same value as itself and +0 is not the same
+                        // value as -0. Every other type answers the comparison
+                        // it already had.
+                        "Object" if prop == "is" => {
+                            let Some(a) = c.arguments.first().and_then(|x| x.as_expression())
+                            else {
+                                return err(self.file, m.span, "`Object.is` takes two arguments");
+                            };
+                            let Some(b) = c.arguments.get(1).and_then(|x| x.as_expression())
+                            else {
+                                return err(self.file, m.span, "`Object.is` takes two arguments");
+                            };
+                            let want = self.node_ty(a.node_id()).inner().clone();
+                            // Both sides as doubles where either is a number,
+                            // and not through whatever representation the
+                            // operands happened to have: the integer form has
+                            // no negative zero, so `Object.is(0, -0)` would
+                            // have compared 0 against 0 and answered `true`.
+                            let (arv, at, ar) = if want.is_num() {
+                                self.expr_as(a, &Ty::Num, Repr::F64)?
+                            } else {
+                                self.expr(a)?
+                            };
+                            let ao = self.materialise(arv, at, ar);
+                            let (brv, bt, br) = if want.is_num() {
+                                self.expr_as(b, &Ty::Num, Repr::F64)?
+                            } else {
+                                self.expr_as(b, &want, ar)?
+                            };
+                            let bo = self.materialise(brv, bt, br);
+                            let rv = if want.is_num() {
+                                self.rt_call("ts_num_same_value", vec![ao, bo], Ty::Bool, Repr::Int)
+                            } else if want == Ty::Str {
+                                self.rt_call("ts_str_eq", vec![ao, bo], Ty::Bool, Repr::Int)
+                            } else {
+                                RValue::Binary(BinOp::Eq, ao, bo)
+                            };
+                            return Ok((rv, Ty::Bool, Repr::Int));
+                        }
                         "Array" if prop == "isArray" => {
                             let Some(e) = c.arguments.first().and_then(|a| a.as_expression())
                             else {
@@ -518,6 +572,34 @@ impl<'a> Builder<'a> {
                                 RValue::Use(Operand::Const(Const::Bool(yes))),
                                 Ty::Bool,
                                 Repr::Int,
+                            ));
+                        }
+                        "Array" if prop == "of" => {
+                            let Some(elem) = ty.inner().clone().into_elem() else {
+                                return err(self.file, m.span, "`Array.of` here has no element type");
+                            };
+                            let elem_repr = self.elem_r(&elem);
+                            let mut items = Vec::new();
+                            for a in &c.arguments {
+                                let Some(e) = a.as_expression() else {
+                                    return err(self.file, m.span, "spreading into `Array.of` is not supported");
+                                };
+                                let (rv, t, r) = self.elem_as(e, &elem, elem_repr)?;
+                                let o = self.materialise(rv, t.clone(), r);
+                                // The same snapshot an array literal takes: an
+                                // element whose source a later argument could
+                                // change is copied here rather than read again
+                                // once the array holds it.
+                                let seen = items.len();
+                                let later = self.rest_impure(
+                                    c.arguments[seen + 1..].iter().map(|x| x.as_expression()),
+                                );
+                                items.push(self.snapshot(o, &t, r, later));
+                            }
+                            return Ok((
+                                RValue::Array { elem, elem_repr, items },
+                                ty,
+                                Repr::F64,
                             ));
                         }
                         "Array" if prop == "from" => {

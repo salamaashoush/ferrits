@@ -885,6 +885,53 @@ impl<'a> Infer<'a> {
             }
             return Ty::ArrayBuffer;
         }
+        // `new Array<T>(n)`, which is how a program asks for a payload of a
+        // length instead of growing one a push at a time. `Canvas` in
+        // `lib/tui/` is what wanted it: a braille grid is one allocation whose
+        // size the constructor already knows, and reaching it through `push`
+        // meant a dozen reallocations per chart.
+        //
+        // The slots hold the element type's zero rather than holes. That is not
+        // a new divergence: this payload is dense, so `a[2] = 9` on an empty
+        // array already answers 0 for `a[0]`, and
+        // `examples/divergent/array_holes.ts` says why a number has no bit
+        // pattern left to mean "no value".
+        if cname == "Array" {
+            let elem = match &n.type_arguments {
+                Some(a) if !a.params.is_empty() => self.resolve(&a.params[0]),
+                _ => match hint.map(Ty::inner) {
+                    Some(Ty::Array(t)) => (**t).clone(),
+                    _ => {
+                        self.err(
+                            n.span,
+                            "`new Array` here cannot tell what it holds: write \
+                             `new Array<number>(n)`, or annotate what it is assigned to",
+                        );
+                        Ty::Num
+                    }
+                },
+            };
+            if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
+                let got = self.tc_expr(e, Some(&Ty::Num));
+                if got.inner() != &Ty::Num {
+                    self.err(
+                        e.span(),
+                        format!("`new Array` takes a length; this is a {}", self.a.show(&got)),
+                    );
+                }
+            }
+            // `new Array(1, 2, 3)` is JavaScript's other meaning for the same
+            // syntax, and one an array literal already spells without the
+            // ambiguity that made it a footgute.
+            if n.arguments.len() > 1 {
+                self.err(
+                    n.span,
+                    "`new Array` here takes a length and nothing else; \
+                     `[a, b, c]` is how an array of those elements is written",
+                );
+            }
+            return Ty::Array(Box::new(elem));
+        }
         if cname == "DataView" {
             match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
@@ -2364,6 +2411,24 @@ impl<'a> Infer<'a> {
                     // declares what its parameter is, and this one accepts
                     // every type there is. What it buys is the narrowing, and
                     // that is where the answer is actually used.
+                    // Like `Array.isArray`, this is here rather than in the
+                    // table because it accepts every type there is, and a
+                    // table member declares what its parameters are.
+                    "Object" if prop == "is" => {
+                        if c.arguments.len() != 2 {
+                            self.err(c.span, "`Object.is` takes two arguments");
+                        }
+                        let mut seen: Option<Ty> = None;
+                        for a in &c.arguments {
+                            let Some(e) = a.as_expression() else { continue };
+                            let t = self.tc_expr(e, seen.as_ref());
+                            match &seen {
+                                Some(w) => self.check(e.span(), &t, w),
+                                None => seen = Some(t),
+                            }
+                        }
+                        return Ty::Bool;
+                    }
                     "Array" if prop == "isArray" => {
                         let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                             self.err(c.span, "`Array.isArray` needs an argument");
@@ -2371,6 +2436,33 @@ impl<'a> Infer<'a> {
                         };
                         self.tc_expr(e, None);
                         return Ty::Bool;
+                    }
+                    // `[a, b]` written the other way round. It exists in
+                    // JavaScript because `new Array(3)` means a length rather
+                    // than an element, and here the two are already spelled
+                    // apart; what it buys is that a program ported from
+                    // somewhere that used it still compiles.
+                    "Array" if prop == "of" => {
+                        let mut inferred = match hint.map(Ty::inner) {
+                            Some(Ty::Array(e)) => Some((**e).clone()),
+                            _ => None,
+                        };
+                        for a in &c.arguments {
+                            let Some(e) = a.as_expression() else {
+                                self.err(c.span, "spreading into `Array.of` is not supported");
+                                continue;
+                            };
+                            let t = self.tc_expr(e, inferred.as_ref());
+                            match &inferred {
+                                Some(w) => self.check(e.span(), &t, w),
+                                None => inferred = Some(t),
+                            }
+                        }
+                        let Some(t) = inferred else {
+                            self.err(c.span, "`Array.of` with no arguments needs a type annotation");
+                            return Ty::Array(Box::new(Ty::Num));
+                        };
+                        return Ty::Array(Box::new(t));
                     }
                     "Array" if prop == "from" => {
                         let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
@@ -2557,7 +2649,23 @@ impl<'a> Infer<'a> {
                         }
                         return acc;
                     }
-                    "find" => {
+                    "reduceRight" => {
+                        let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
+                            self.err(c.span, "`reduceRight` needs an initial value here");
+                            return Ty::Num;
+                        };
+                        let acc = self.tc_expr(init, None);
+                        let hint = Ty::Fn(Box::new(crate::ty::FnTy {
+                            params: vec![acc.clone(), e, Ty::Num],
+                            ret: acc.clone(),
+                        }));
+                        if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
+                            let got = self.tc_expr(cb, Some(&hint));
+                            self.check_assign(cb.span(), &got, &hint);
+                        }
+                        return acc;
+                    }
+                    "find" | "findLast" => {
                         let hint = Ty::Fn(Box::new(crate::ty::FnTy {
                             params: vec![e.clone(), Ty::Num],
                             ret: Ty::Bool,
@@ -2567,6 +2675,89 @@ impl<'a> Infer<'a> {
                             self.check_assign(cb.span(), &got, &hint);
                         }
                         return e.opt();
+                    }
+                    // The callback decides what comes out, and `flatMap`
+                    // flattens one level of it. TypeScript's own signature
+                    // takes `U | U[]`, and both are answered here: which of
+                    // them was written is what the callback's return type
+                    // says, so the flatten is decided at compile time and
+                    // there is no test at run time.
+                    "flatMap" => {
+                        let want = hint
+                            .and_then(|h| h.inner().clone().into_elem())
+                            .unwrap_or(Ty::Never);
+                        let cbh = Ty::Fn(Box::new(crate::ty::FnTy {
+                            params: vec![e, Ty::Num],
+                            ret: want,
+                        }));
+                        let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                            self.err(c.span, "`flatMap` needs a callback");
+                            return Ty::Num;
+                        };
+                        let got = self.tc_expr(cb, Some(&cbh));
+                        let Ty::Fn(f) = got.inner() else {
+                            self.err(cb.span(), "`flatMap` needs a function");
+                            return Ty::Num;
+                        };
+                        return match f.ret.inner() {
+                            Ty::Array(inner) => Ty::Array(inner.clone()),
+                            other => Ty::Array(Box::new(other.clone())),
+                        };
+                    }
+                    // The depth has to be written out, because it is what the
+                    // result type is: `flat()` of a `T[][]` is a `T[]` and
+                    // `flat(2)` of a `T[][][]` is the same `T[]`, and a depth
+                    // computed at run time would leave the answer unspellable.
+                    "flat" => {
+                        // Read off the syntax rather than off the type,
+                        // because the depth *is* the result type here: a
+                        // number arrived at by arithmetic would leave the
+                        // answer unspellable, so it has to be written out.
+                        let depth = match c.arguments.first().and_then(|a| a.as_expression()) {
+                            None => 1i64,
+                            Some(Expression::NumericLiteral(n)) => n.value as i64,
+                            Some(Expression::Identifier(id)) if id.name == "Infinity" => i64::MAX,
+                            Some(d) => {
+                                self.tc_expr(d, None);
+                                self.err(
+                                    d.span(),
+                                    "`flat` here needs its depth written out as a number \
+                                     or `Infinity`: what it flattens to is what the depth says",
+                                );
+                                1
+                            }
+                        };
+                        let mut out = Ty::Array(Box::new(e));
+                        for _ in 0..depth {
+                            match out.inner().clone().into_elem() {
+                                Some(inner @ Ty::Array(_)) => out = inner,
+                                Some(_) | None => break,
+                            }
+                        }
+                        return out;
+                    }
+                    // Two numbers and then elements, which is not a shape one
+                    // line of the table can spell.
+                    "splice" | "toSpliced" => {
+                        for i in 0..2 {
+                            let Some(a) = c.arguments.get(i).and_then(|a| a.as_expression())
+                            else {
+                                continue;
+                            };
+                            let t = self.tc_expr(a, Some(&Ty::Num));
+                            self.check_assign(a.span(), &t, &Ty::Num);
+                        }
+                        if c.arguments.is_empty() {
+                            self.err(c.span, format!("`{prop}` needs a start index"));
+                        }
+                        for a in c.arguments.iter().skip(2) {
+                            let Some(a) = a.as_expression() else { continue };
+                            let t = self.tc_expr(a, Some(&e));
+                            self.check_assign(a.span(), &t, &e);
+                        }
+                        // `splice` answers what it took out and `toSpliced`
+                        // answers the array it did not change.
+                        return Ty::Array(Box::new(e));
                     }
                     _ => {}
                 }
