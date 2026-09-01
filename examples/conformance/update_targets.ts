@@ -1,3 +1,11 @@
+// tsc-diverges: TS2532 -- `xs[0]++` under `--noUncheckedIndexedAccess`. tsc
+// types every element read as `T | undefined` and so calls incrementing one an
+// operation on a possibly-undefined value; this compiler proves the index
+// inside the array and keeps the plain element type, which is the same
+// disagreement `examples/conformance/array_growth.ts` documents for a store.
+// Writing `xs[0]!++` is not the answer: a non-null assertion is not an
+// assignment target in either language.
+//
 // `++` and `--` on everything they can be written on, and the representation a
 // getter reads its field at.
 //
