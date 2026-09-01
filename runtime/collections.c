@@ -63,6 +63,27 @@ void ts_array_drop(TsArray *a) {
   array_free(a);
 }
 
+// The blocks an array is made of, without touching the elements.
+//
+// Only the cycle collector calls it: the elements of an array it is freeing
+// have already been accounted for by the trial decrement, and the ones that
+// were not are released by the caller before it gets here.
+void tsi_array_free_blocks(TsArray *a) {
+  if (a->owner) {
+    tsi_view_release(a->owner, a);
+    a->owner = NULL;
+    a->data = NULL;
+    tsi_stat_release(sizeof(TsArray));
+    free(a);
+    return;
+  }
+  tsi_stat_release((size_t)(a->cap * a->elem_size));
+  free(a->data);
+  a->data = NULL;
+  tsi_stat_release(sizeof(TsArray));
+  free(a);
+}
+
 __attribute__((noinline)) static void array_free(TsArray *a) {
   if (a->eops && a->eops->drop) {
     for (int64_t i = 0; i < a->len; i++)
@@ -121,7 +142,11 @@ int32_t ts_str_array_has(TsArray *a, TsString *s) {
   }
   return 0;
 }
-TS_ELEM_OPS_ANY(ts_elem_array, TsArray, ts_array_dup, ts_array_drop, TSI_ANY_ARR);
+// An array of arrays is one the collector can walk: the element is a value the
+// runtime laid out, so its count is the first field rather than the eight
+// bytes in front of it.
+TS_ELEM_OPS_CHILD(ts_elem_array, TsArray, ts_array_dup, ts_array_drop, TSI_ANY_ARR,
+                  TS_CHILD_HEAD);
 void ts_iter_dup(TsIter *it);
 void ts_iter_drop(TsIter *it);
 TS_ELEM_OPS(ts_elem_iter, TsIter, ts_iter_dup, ts_iter_drop);
@@ -795,9 +820,9 @@ TS_ELEM_OPS_ANY(ts_elem_rec, TsMap, ts_map_dup, ts_map_drop, TSI_ANY_REC);
 // of them had to be able to say what its slots mean. `dup` and `drop` are
 // still absent, so nothing walks the payload; what the table carries is the
 // one word that makes a read through an `unknown` possible.
-const TsElemOps ts_elem_f64 = { NULL, NULL, TSI_ANY_F64 };
-const TsElemOps ts_elem_int = { NULL, NULL, TSI_ANY_INT };
-const TsElemOps ts_elem_bool = { NULL, NULL, TSI_ANY_BOOL };
+const TsElemOps ts_elem_f64 = { NULL, NULL, TSI_ANY_F64, TS_CHILD_NONE };
+const TsElemOps ts_elem_int = { NULL, NULL, TSI_ANY_INT, TS_CHILD_NONE };
+const TsElemOps ts_elem_bool = { NULL, NULL, TSI_ANY_BOOL, TS_CHILD_NONE };
 
 /// Dense snapshot of the live entries, so iteration is a plain array walk.
 ///

@@ -36,7 +36,28 @@
 // is one load rather than a field with no shared offset. Every test of `kind`
 // on such an object therefore masks first.
 #define TS_KIND_MASK 0xFF
-#define TS_KIND_TAG(k) ((int32_t)(((uint32_t)(k)) >> 8))
+// The layout number lives in bits 8 to 27, which leaves the top four for the
+// cycle collector's own marks. Every read of the number masks them off, and the
+// emitter's union tag does the same, so the two uses of one word cannot see
+// each other.
+#define TS_ID_SHIFT 8
+#define TS_ID_MASK 0xFFFFF
+#define TS_KIND_TAG(k) ((int32_t)((((uint32_t)(k)) >> TS_ID_SHIFT) & TS_ID_MASK))
+
+// A layout number is only meaningful where this says one was written. Shape
+// zero is a real layout, so the absence of a number cannot be told from the
+// number itself.
+#define TS_TRACED (1u << 30)
+// Where the collector has got to with this object, in Bacon and Rajan's
+// colours: black is in use, gray is being trial-decremented, white is provably
+// garbage, and purple is a candidate waiting in the buffer.
+#define TS_COLOUR_SHIFT 28
+#define TS_COLOUR_MASK (3u << TS_COLOUR_SHIFT)
+#define TS_BLACK (0u << TS_COLOUR_SHIFT)
+#define TS_GRAY (1u << TS_COLOUR_SHIFT)
+#define TS_WHITE (2u << TS_COLOUR_SHIFT)
+#define TS_PURPLE (3u << TS_COLOUR_SHIFT)
+#define TS_BUFFERED (1u << 31)
 
 enum {
   TS_OBJ_ARRAY = 0x41,
@@ -395,7 +416,54 @@ typedef struct TsElemOps {
   // are the same in every program and a switch here folds where a call could
   // not.
   int32_t any;
+  // Where an element's count lives, for the cycle collector: `TS_CHILD_NONE`
+  // where the walk cannot follow one at all, `TS_CHILD_OBJECT` where the
+  // element is a value the compiler laid out and its count sits in the eight
+  // bytes before the pointer, and `TS_CHILD_HEAD` where the element is one the
+  // runtime laid out and its count is the first field.
+  int32_t child;
 } TsElemOps;
+
+#define TS_CHILD_NONE 0
+#define TS_CHILD_OBJECT 1
+#define TS_CHILD_HEAD 2
+
+// What the collector hands each traced child to.
+typedef void (*TsVisit)(TsCounted *child);
+
+// One layout the cycle collector can walk, written by the emitter.
+//
+// `trace` hands every traced child to the visitor. `release` lets go of the
+// children `trace` did *not* hand over and gives the block back, which is the
+// ordinary finaliser minus the part the trial decrement already accounted for.
+typedef struct TsTraceEntry {
+  void (*trace)(TsCounted *h, TsVisit visit);
+  void (*release)(TsCounted *h);
+  // The block, for the one case that has to give it back without running
+  // `release`: a value whose own count reached zero while it was waiting in
+  // the buffer has had its children released already.
+  int64_t size;
+} TsTraceEntry;
+
+// The count of a child, or null where the walk cannot follow it.
+static inline TsCounted *tsi_child_of(void *p, int32_t child) {
+  if (!p || child == TS_CHILD_NONE) return NULL;
+  // Assumed aligned for the reason `ts_header` assumes it: a payload is eight
+  // bytes past a block the allocator aligned, so the pair in front of it is
+  // aligned too, and the cast is what the warning cannot see that about.
+  return child == TS_CHILD_OBJECT
+             ? (TsCounted *)__builtin_assume_aligned((char *)p - TS_HDR, TS_HDR)
+             : (TsCounted *)p;
+}
+
+void tsi_cycle_candidate(TsCounted *h);
+void tsi_cycle_free(TsCounted *h);
+void tsi_collect_cycles(void);
+void tsi_cycle_finish(void);
+void tsi_mark_gray_child(TsCounted *c);
+void tsi_scan_black_child(TsCounted *c);
+void tsi_scan_child(TsCounted *c);
+void tsi_collect_child(TsCounted *c);
 
 // A typed array's element width, as the compiler's `ty::Prim` numbers it.
 //
@@ -617,11 +685,14 @@ void ts_box_drop(void *p);
 // pointer type. Casting between the two is undefined even where every ABI
 // passes pointers the same way, and it is what control-flow integrity checks
 // for, so each entry gets a shim the optimiser inlines rather than a cast.
-#define TS_ELEM_OPS_ANY(table, type, dup, drop, any)     \
-  static void table##_dup(void *p) { dup((type *)p); }   \
-  static void table##_drop(void *p) { drop((type *)p); } \
-  extern const TsElemOps table;                          \
-  const TsElemOps table = { table##_dup, table##_drop, any }
+#define TS_ELEM_OPS_CHILD(table, type, dup, drop, any, child) \
+  static void table##_dup(void *p) { dup((type *)p); }        \
+  static void table##_drop(void *p) { drop((type *)p); }      \
+  extern const TsElemOps table;                               \
+  const TsElemOps table = { table##_dup, table##_drop, any, child }
+
+#define TS_ELEM_OPS_ANY(table, type, dup, drop, any) \
+  TS_ELEM_OPS_CHILD(table, type, dup, drop, any, TS_CHILD_NONE)
 
 #define TS_ELEM_OPS(table, type, dup, drop) \
   TS_ELEM_OPS_ANY(table, type, dup, drop, TSI_ANY_NONE)

@@ -95,6 +95,9 @@ pub struct Emitter<'a> {
     /// Top-level functions used as values. Each gets a thunk with the closure
     /// ABI that forwards to the real one.
     pub fn_thunks: BTreeSet<String>,
+    /// The layouts a cycle can pass through, and the identifier each carries.
+    /// Empty for a program whose data cannot be cyclic, which is most of them.
+    pub cyclic: crate::cycle::Cyclic,
     /// The witness tables the program needs. See `Builder::witness`.
     pub witnesses: std::collections::BTreeMap<String, (Ty, u32)>,
     /// The types a described `unknown` box holds anywhere in this program, in
@@ -210,6 +213,7 @@ impl<'a> Emitter<'a> {
             envs: Vec::new(),
             frames: Vec::new(),
             fn_thunks: BTreeSet::new(),
+            cyclic: crate::cycle::Cyclic::default(),
             witnesses: std::collections::BTreeMap::new(),
             desc_types: Vec::new(),
             desc_tests: BTreeSet::new(),
@@ -461,6 +465,12 @@ impl<'a> Emitter<'a> {
             m.push_str(&self.witness_table(&sym, &recv, shape));
         }
 
+        // After the thunks and the witness tables, because writing a traversal
+        // asks for the releases of whatever the layout holds and those are
+        // collected the same way the rest are.
+        let traces = self.trace_table();
+        m.push_str(&traces);
+
         // `Error` is synthesised when the program uses it without declaring
         // one, and its constructor is small enough to write out directly.
         if self.a.builtin_error {
@@ -567,9 +577,14 @@ impl<'a> Emitter<'a> {
                 }
             };
             let any = crate::rt::any_kind(&ty, false);
+            // Where an element keeps its count, for the cycle collector. An
+            // array of a layout the walk can follow is itself something the
+            // walk can follow, and this is what says so.
+            let child = self.cyclic.traced_child(&ty).unwrap_or(0);
             let _ = writeln!(
                 m,
-                "@{sym} = internal unnamed_addr constant %TsElemOps {{ ptr @{dup}, ptr @{drop}, i32 {any} }}"
+                "@{sym} = internal unnamed_addr constant %TsElemOps \
+                 {{ ptr @{dup}, ptr @{drop}, i32 {any}, i32 {child} }}"
             );
         }
 
@@ -665,6 +680,11 @@ impl<'a> Emitter<'a> {
         }
         if self.personality_used {
             m.push_str("\ndeclare i32 @tsi_personality(...)\n");
+        }
+        if !self.cyclic.is_empty() {
+            m.push_str("\ndeclare void @tsi_cycle_candidate(ptr)\n");
+            m.push_str("declare void @tsi_cycle_finish()\n");
+            m.push_str("declare void @tsi_cycle_free(ptr)\n");
         }
         m.push_str("\nattributes #0 = { nounwind mustprogress }\n");
         // The two a wasm function takes. Neither claims `mustprogress`: a
@@ -1710,7 +1730,23 @@ impl<'a> Emitter<'a> {
         self.line(format!("{dead} = call i32 @ts_obj_release(ptr %p)"));
         let last = self.t();
         self.line(format!("{last} = icmp ne i32 {dead}, 0"));
-        self.line("br i1 {last}, label %free, label %done".replace("{last}", &last));
+        // A release that did not reach zero is the only way a value whose
+        // layout can reach itself becomes garbage, so that is where the
+        // collector is offered one. Only the layouts `src/cycle.rs` named as
+        // candidates have this arm at all; every other release is what it was.
+        let keep = if self.cyclic.is_candidate(owner) { "keep" } else { "done" };
+        self.line(format!("br i1 {last}, label %free, label %{keep}"));
+        if keep == "keep" {
+            self.body.push_str("keep:\n");
+            let null = self.t();
+            self.line(format!("{null} = icmp eq ptr %p, null"));
+            self.line("br i1 {n}, label %done, label %live".replace("{n}", &null));
+            self.body.push_str("live:\n");
+            let h = self.t();
+            self.line(format!("{h} = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}"));
+            self.line(format!("call void @tsi_cycle_candidate(ptr {h})"));
+            self.line("br label %done");
+        }
         self.body.push_str("free:\n");
         for (i, ty, cell) in fields {
             let fp = self.field_ptr("%p", i, owner);
@@ -1722,7 +1758,14 @@ impl<'a> Emitter<'a> {
                 self.emit_release(&v, &ty);
             }
         }
-        self.line(format!("call void @ts_free(ptr %p, i64 {size})"));
+        if keep == "keep" {
+            // The block only goes back where the collector is not holding it.
+            let h = self.t();
+            self.line(format!("{h} = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}"));
+            self.line(format!("call void @tsi_cycle_free(ptr {h})"));
+        } else {
+            self.line(format!("call void @ts_free(ptr %p, i64 {size})"));
+        }
         self.line("br label %done");
         self.body.push_str("done:\n");
         self.line("ret void");
@@ -1730,6 +1773,158 @@ impl<'a> Emitter<'a> {
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
         format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{body}}}\n")
+    }
+
+    /// The `kind` word a value of this layout is allocated with.
+    ///
+    /// `ts_alloc` writes `TS_OBJ_PLAIN` already, so this is only stored where
+    /// it differs: a member of a discriminated union carries which one it is,
+    /// and a layout the cycle collector can walk carries its number and the bit
+    /// that says the number is there. Nothing else pays for either.
+    fn kind_word(&self, owner: &FieldOwner) -> Option<u32> {
+        let union_member = match owner {
+            FieldOwner::Shape(sh) => {
+                self.a.unions.iter().any(|u| u.members.iter().any(|(_, m)| m == sh))
+            }
+            _ => false,
+        };
+        let traced = self.cyclic.of(owner);
+        if !union_member && traced.is_none() {
+            return None;
+        }
+        let id = traced.unwrap_or(match owner {
+            FieldOwner::Shape(sh) => *sh,
+            _ => 0,
+        });
+        // 1 << 30 is `TS_TRACED` in `runtime/rt.h`.
+        let flag = if traced.is_some() { 1u32 << 30 } else { 0 };
+        Some(TS_OBJ_PLAIN | (id << 8) | flag)
+    }
+
+    /// One layout's traversal: every child the collector can follow, handed to
+    /// the visitor it was given.
+    ///
+    /// The value arrives as its count rather than as itself, because that is
+    /// what the collector holds and what a child's own traversal will be handed
+    /// in turn. Which of the two shapes a child is, the compiler knows from the
+    /// field's type: a value it laid out keeps its count in the eight bytes in
+    /// front, and an array keeps it in its first field.
+    fn layout_trace_body(&mut self, owner: &FieldOwner) -> String {
+        let sym = trace_symbol(owner);
+        let (fields, _) = self.layout_fields(owner);
+        let saved = std::mem::take(&mut self.body);
+        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+
+        let obj = self.t();
+        self.line(format!("{obj} = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}"));
+        for (i, ty, cell) in fields {
+            // A cell is an allocation of its own that the walk cannot name, so
+            // what it holds is out of reach the same way a map's contents are.
+            if cell {
+                continue;
+            }
+            let Some(child) = self.cyclic.traced_child(&ty) else { continue };
+            let fp = self.field_ptr(&obj, i, owner);
+            let v = self.t();
+            self.line(format!("{v} = load ptr, ptr {fp}"));
+            let null = self.t();
+            self.line(format!("{null} = icmp eq ptr {v}, null"));
+            let skip = format!("tn{}", self.tmp);
+            let go = format!("tg{}", self.tmp);
+            self.line(format!("br i1 {null}, label %{skip}, label %{go}"));
+            let _ = writeln!(self.body, "{go}:");
+            let hdr = if child == crate::cycle::CHILD_OBJECT {
+                let h = self.t();
+                self.line(format!("{h} = getelementptr inbounds i8, ptr {v}, i64 -{TS_HDR}"));
+                h
+            } else {
+                v
+            };
+            self.line(format!("call void %visit(ptr {hdr})"));
+            self.line(format!("br label %{skip}"));
+            let _ = writeln!(self.body, "{skip}:");
+        }
+        self.line("ret void");
+
+        let body = std::mem::replace(&mut self.body, saved);
+        self.tmp = saved_tmp;
+        format!("\ndefine internal void @{sym}(ptr %h, ptr %visit) #0 {{\nentry:\n{body}}}\n")
+    }
+
+    /// What a value the collector proved unreachable still has to let go of.
+    ///
+    /// The children the traversal followed are already accounted for: the trial
+    /// decrement took the reference this value held to each of them, and every
+    /// one is on the same list. What is left is everything else it holds, which
+    /// is why a cycle of objects holding strings does not take the strings with
+    /// it.
+    ///
+    /// The block is not freed here. Every doomed value lets go first and the
+    /// blocks go back afterwards, because deciding what an array still holds
+    /// means reading its elements, and a value freed earlier in the same sweep
+    /// is one of the things it would be reading.
+    fn layout_cyclic_release_body(&mut self, owner: &FieldOwner) -> String {
+        let sym = crelease_symbol(owner);
+        let (fields, size) = self.layout_fields(owner);
+        let saved = std::mem::take(&mut self.body);
+        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+
+        self.rt_used("ts_free");
+        let obj = self.t();
+        self.line(format!("{obj} = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}"));
+        for (i, ty, cell) in fields {
+            if !cell && self.cyclic.traced_child(&ty).is_some() {
+                continue;
+            }
+            let fp = self.field_ptr(&obj, i, owner);
+            let v = self.t();
+            self.line(format!("{v} = load ptr, ptr {fp}"));
+            if cell {
+                self.emit_cell_release(&v, &ty);
+            } else {
+                self.emit_release(&v, &ty);
+            }
+        }
+        let _ = size;
+        self.line("ret void");
+
+        let body = std::mem::replace(&mut self.body, saved);
+        self.tmp = saved_tmp;
+        format!("\ndefine internal void @{sym}(ptr %h) #0 {{\nentry:\n{body}}}\n")
+    }
+
+    /// The table the collector indexes by the number in a value's `kind` word.
+    ///
+    /// Empty for a program with no cyclic layout, which is nearly all of them,
+    /// and then the collector's own symbols are weak and resolve to nothing.
+    fn trace_table(&mut self) -> String {
+        if self.cyclic.is_empty() {
+            return String::new();
+        }
+        let table = self.cyclic.table.clone();
+        let mut bodies = String::new();
+        let mut rows: Vec<String> = Vec::new();
+        for slot in &table {
+            match slot {
+                Some(owner) => {
+                    bodies.push_str(&self.layout_trace_body(owner));
+                    bodies.push_str(&self.layout_cyclic_release_body(owner));
+                    let (_, size) = self.layout_fields(owner);
+                    rows.push(format!(
+                        "{{ ptr, ptr, i64 }} {{ ptr @{}, ptr @{}, i64 {size} }}",
+                        trace_symbol(owner),
+                        crelease_symbol(owner)
+                    ));
+                }
+                None => rows.push("{ ptr, ptr, i64 } zeroinitializer".to_string()),
+            }
+        }
+        format!(
+            "{bodies}\n@tsi_trace_table = constant [{n} x {{ ptr, ptr, i64 }}] [{rows}]\n\
+             @tsi_trace_count = constant i32 {n}\n",
+            n = rows.len(),
+            rows = rows.join(", ")
+        )
     }
 
     /// Releasing a union means releasing whichever member it holds, and which
@@ -2257,8 +2452,12 @@ impl<'a> Emitter<'a> {
         // takes the ordinary direct release and the count folds with whatever
         // took it.
         if let FieldOwner::Class(c) = &owner {
+            // A class the cycle collector watches goes through its own release
+            // whatever its hierarchy, that being the one place the buffering
+            // is written. There is one of those per program that has any.
             if self.a.classes.get(c).is_some_and(|i| i.polymorphic)
                 && crate::infer::Infer::has_descendant(self.a, c)
+                && !self.cyclic.is_candidate(&owner)
             {
                 // The decrement first, and inline. It is the same instruction
                 // for every class in the hierarchy, so putting it behind the
@@ -2618,8 +2817,12 @@ impl<'a> Emitter<'a> {
                 self.line(format!("{hdr} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
                 let kind = self.t();
                 self.line(format!("{kind} = load i32, ptr {hdr}"));
+                let shifted = self.t();
+                self.line(format!("{shifted} = lshr i32 {kind}, 8"));
+                // The top four bits of the word are the collector's, so the
+                // layout number is masked out of it rather than shifted out.
                 let idx = self.t();
-                self.line(format!("{idx} = lshr i32 {kind}, 8"));
+                self.line(format!("{idx} = and i32 {shifted}, 1048575"));
                 let wide = self.t();
                 self.line(format!("{wide} = zext i32 {idx} to i64"));
                 let slot = self.t();
@@ -2780,6 +2983,11 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_alloc");
                 let obj = self.t();
                 self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
+                if let Some(k) = self.kind_word(&FieldOwner::Tuple(*shape)) {
+                    let kp = self.t();
+                    self.line(format!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+                    self.line(format!("store i32 {k}, ptr {kp}"));
+                }
                 for (i, f) in items.iter().enumerate() {
                     let (v, ll) = self.operand(b, f);
                     let p = self.t();
@@ -2795,14 +3003,10 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_alloc");
                 let obj = self.t();
                 self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
-                // A layout that is a member of some union carries which one it
-                // is, in the `kind` word `ts_alloc` has just written. Nothing
-                // else pays for it: an ordinary object is allocated exactly as
-                // it was, which is what keeps `07_object_create` where it is.
-                if self.a.unions.iter().any(|u| u.members.iter().any(|(_, m)| m == shape)) {
+                if let Some(k) = self.kind_word(&FieldOwner::Shape(*shape)) {
                     let kp = self.t();
                     self.line(format!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
-                    self.line(format!("store i32 {}, ptr {kp}", TS_OBJ_PLAIN | (*shape << 8)));
+                    self.line(format!("store i32 {k}, ptr {kp}"));
                 }
                 for (i, f) in fields.iter().enumerate() {
                     let (v, ll) = self.operand(b, f);
@@ -3461,6 +3665,11 @@ impl<'a> Emitter<'a> {
         } else {
             self.rt_used("ts_alloc");
             self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
+            if let Some(k) = self.kind_word(&FieldOwner::Class(class.to_string())) {
+                let kp = self.t();
+                self.line(format!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+                self.line(format!("store i32 {k}, ptr {kp}"));
+            }
         }
         if info.as_ref().is_some_and(|i| i.polymorphic) {
             let vp = self.t();
@@ -3982,6 +4191,14 @@ fn counted_ty(b: &Body, o: &Operand) -> Ty {
 }
 
 /// The release function emitted for a layout.
+fn trace_symbol(owner: &FieldOwner) -> String {
+    format!("ts.trace.{}", drop_symbol(owner).trim_start_matches("ts.drop."))
+}
+
+fn crelease_symbol(owner: &FieldOwner) -> String {
+    format!("ts.crel.{}", drop_symbol(owner).trim_start_matches("ts.drop."))
+}
+
 fn drop_symbol(owner: &FieldOwner) -> String {
     match owner {
         FieldOwner::Class(c) => format!("ts.drop.C.{c}"),
@@ -4260,7 +4477,7 @@ pub const PRELUDE: &str = r#"
 ; Each one is declared where it is used rather than listed here, because a
 ; list here drifted from the uses and produced IR naming a symbol the module
 ; had never heard of.
-%TsElemOps = type { ptr, ptr, i32 }
+%TsElemOps = type { ptr, ptr, i32, i32 }
 %TsIface = type { ptr, ptr }
 
 ; The bytes an `ArrayBuffer` owns, and the wasm memory that is one under a

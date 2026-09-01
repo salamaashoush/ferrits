@@ -11,6 +11,7 @@ TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops);
 void ts_array_dup(TsArray *a);
 void ts_array_drop(TsArray *a);
 void *ts_array_push_slot(TsArray *a);
+void tsi_array_free_blocks(TsArray *a);
 
 // Room for `want` elements, grown the way the allocator counts.
 //

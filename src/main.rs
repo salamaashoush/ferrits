@@ -1,5 +1,6 @@
 mod build;
 mod coro;
+mod cycle;
 mod devirt;
 mod loader;
 mod mir;
@@ -1164,8 +1165,8 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 47] = [
-    "core.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
+const RUNTIME_UNITS: [&str; 48] = [
+    "core.c", "cycle.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c", "httpc.c", "ws.c",
     "url.c", "querystring.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
@@ -1916,6 +1917,20 @@ fn build_via_mir(
     e.used_str_index = b.str_index_used;
     e.fast_math = fast_math;
     e.rc_check = rc_check;
+    e.cyclic = cycle::analyse(analysis, &e.envs, &e.frames);
+    if std::env::var_os("TSLLVM_CYCLES").is_some() {
+        eprintln!(
+            "cyclic: {} candidate, {} traced",
+            e.cyclic.candidate.len(),
+            e.cyclic.id.len()
+        );
+        let mut names: Vec<String> =
+            e.cyclic.candidate.iter().map(|o| format!("{o:?}")).collect();
+        names.sort();
+        for n in names {
+            eprintln!("  candidate {n}");
+        }
+    }
     e.globals_of(&b.global_defs());
     let ir = e.module(&bodies, module_name);
     if phase {

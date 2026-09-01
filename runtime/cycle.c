@@ -1,0 +1,368 @@
+// Collecting the one thing counting cannot: a group of objects that keep each
+// other alive and nothing else can reach.
+//
+// The algorithm is Bacon and Rajan's synchronous cycle collection, which asks
+// the question counting already almost answers. A release that reaches zero
+// frees; a release that does not reach zero is the only way a cycle can become
+// garbage, so those objects go in a buffer. When enough have gathered, each is
+// trial-decremented through its children: an object whose count reaches zero
+// under that is reachable only from inside the group, and a group where every
+// count reached zero is garbage however many references its members hold.
+//
+// Three things keep it cheap here, and all three come from the compiler knowing
+// the whole program.
+//
+// **Nearly nothing is a candidate.** `src/cycle.rs` works out which layouts can
+// reach themselves at all. A `Particle { x: number; y: number }` cannot, so its
+// release is exactly what it was and it never comes here. Of the two hundred
+// and ten programs in `examples/` and `benchmarks/`, four have a layout that
+// can.
+//
+// **The traversal is emitted, not discovered.** Each layout the walk can reach
+// carries a number in its `kind` word, and the compiler writes a `trace` for it
+// beside the `drop` it already writes. There is no header to grow: the number
+// goes in bits the word already had spare.
+//
+// **What cannot be walked is not walked through.** A cycle running through a
+// `Map`, a promise or a closure is not collected. That is a leak and not a
+// mistake: the reference such a value holds is never trial-decremented, so
+// everything behind it looks externally referenced and survives, which is the
+// direction a conservative collector has to err in.
+//
+// **The invariant the whole file rests on: a traceable value is never
+// persistent.** It cannot be tested for, because the trial decrement takes a
+// garbage object's count to zero and zero is what persistent means. So it is
+// arranged instead. A value the compiler laid out carries `TS_TRACED` only when
+// `ts_alloc` made it, and an array is only walkable when its elements are
+// traced, which the persistent arrays the runtime keeps are not.
+// `--rc-check` asserts it rather than trusting it.
+
+#include "rt.h"
+
+#include "collections.h"
+
+// One entry per layout the walk can reach, written by the emitter.
+//
+// Weak, so a program with no cyclic layout links without them and every
+// function here folds away to nothing.
+extern const TsTraceEntry tsi_trace_table[] __attribute__((weak));
+extern const int32_t tsi_trace_count __attribute__((weak));
+
+// The candidate roots, and how many may gather before a collection runs.
+//
+// Growable rather than fixed, because a program that makes many cycles at once
+// should collect once rather than many times, and because a root dropped for
+// lack of room is a leak.
+static TsCounted **roots;
+static size_t roots_len, roots_cap;
+static size_t roots_limit = 8192;
+// Set while a collection is running, so a release from inside one buffers
+// nothing.
+static int collecting;
+
+static inline uint32_t colour_of(const TsCounted *h) {
+  return (uint32_t)h->kind & TS_COLOUR_MASK;
+}
+
+static inline void set_colour(TsCounted *h, uint32_t c) {
+  h->kind = (int32_t)(((uint32_t)h->kind & ~TS_COLOUR_MASK) | c);
+}
+
+static inline int buffered(const TsCounted *h) {
+  return ((uint32_t)h->kind & TS_BUFFERED) != 0;
+}
+
+static inline void set_buffered(TsCounted *h, int on) {
+  h->kind = (int32_t)(on ? ((uint32_t)h->kind | TS_BUFFERED)
+                         : ((uint32_t)h->kind & ~TS_BUFFERED));
+}
+
+// The entry for a value the compiler laid out, or null.
+static const TsTraceEntry *entry_of(const TsCounted *h) {
+  if (((uint32_t)h->kind & TS_TRACED) == 0) return NULL;
+  int32_t id = TS_KIND_TAG(h->kind);
+  if (!tsi_trace_table || id < 0 || id >= tsi_trace_count) return NULL;
+  const TsTraceEntry *e = &tsi_trace_table[id];
+  return e->trace ? e : NULL;
+}
+
+static inline int is_array(const TsCounted *h) {
+  return (h->kind & TS_KIND_MASK) == TS_OBJ_ARRAY;
+}
+
+// An array, as its count. The two share their first two fields by
+// construction, which is what the alignment warning cannot see.
+static inline TsArray *as_array(const TsCounted *h) {
+  return (TsArray *)__builtin_assume_aligned((void *)(uintptr_t)h, alignof(TsArray));
+}
+
+// Whether the walk can follow this value.
+//
+// Structural, and deliberately says nothing about the count: see the invariant
+// at the top. An array carries no layout number, its traversal being the same
+// whatever its elements are; what says its elements are references the walk can
+// follow is the element operations, which is the same thing its release reads.
+static int traceable(const TsCounted *h) {
+  if (!h) return 0;
+  if (is_array(h)) {
+    const TsArray *a = as_array(h);
+    return a->eops && a->eops->child != TS_CHILD_NONE && !a->owner;
+  }
+  return entry_of(h) != NULL;
+}
+
+// Only a value the collector offered itself should ever be a root, which is
+// what says the layout analysis and the emitted release agree.
+#ifdef TS_RC_CHECK
+static void check_traceable(const TsCounted *h) {
+  if (!traceable(h)) {
+    fprintf(stderr,
+            "tsllvm: an untraceable value was buffered: kind=%08x rc=%d\n",
+            (unsigned)h->kind, h->rc);
+    abort();
+  }
+}
+#else
+static inline void check_traceable(const TsCounted *h) { (void)h; }
+#endif
+
+// Hands every child of a value to `visit`, traceable or not.
+//
+// The filter is the visitor's, in one place, because the emitted traversal
+// knows a field's type and not what the value in it turned out to be: a class
+// the escape analysis put in a frame has a zeroed header and no layout number,
+// and it arrives here through a field of exactly the type that does.
+static void children(TsCounted *h, TsVisit visit) {
+  if (is_array(h)) {
+    TsArray *a = as_array(h);
+    for (int64_t i = 0; i < a->len; i++) {
+      TsCounted *c =
+          tsi_child_of(ts_load_ptr(a->data + i * a->elem_size), a->eops->child);
+      if (c) visit(c);
+    }
+    return;
+  }
+  const TsTraceEntry *e = entry_of(h);
+  if (e) e->trace(h, visit);
+}
+
+// ------------------------------------------------------------ the buffer
+
+static void roots_push(TsCounted *h) {
+  if (roots_len == roots_cap) {
+    size_t want = roots_cap ? roots_cap * 2 : 1024;
+    TsCounted **grown = realloc(roots, want * sizeof *grown);
+    // No room for one more root is a cycle that stays. It is not a reason to
+    // stop the program.
+    if (!grown) return;
+    roots = grown;
+    roots_cap = want;
+  }
+  roots[roots_len++] = h;
+}
+
+// A release that did not reach zero, on a value whose layout can reach itself.
+// This is the whole of what the hot path pays, and only the layouts
+// `src/cycle.rs` named ever reach it.
+// Registered the first time anything is buffered rather than at start-up, so a
+// program with no cyclic layout has no handler at all. It runs before the leak
+// checker's, `atexit` being last in first out and this one registered from
+// inside `main`.
+static int finish_registered;
+
+void tsi_cycle_candidate(TsCounted *h) {
+  if (collecting || !h || h->rc <= 0 || buffered(h)) return;
+  check_traceable(h);
+  if (!finish_registered) {
+    finish_registered = 1;
+    atexit(tsi_cycle_finish);
+  }
+  set_colour(h, TS_PURPLE);
+  set_buffered(h, 1);
+  roots_push(h);
+  if (roots_len >= roots_limit) tsi_collect_cycles();
+}
+
+// The block of a value whose children have already been released.
+static void free_block(TsCounted *h) {
+  const TsTraceEntry *e = entry_of(h);
+  if (e) ts_free((char *)h + TS_HDR, e->size);
+}
+
+// A release that reached zero, on a value the collector may be holding.
+//
+// Bacon and Rajan's rule, and the one `--rc-check` found missing: a value
+// waiting in the buffer is not freed by its own release. The buffer still
+// names it, and the pass that reads it next would be reading a block that had
+// gone back to the allocator and been handed out again. Its children are
+// released either way; only the block waits.
+void tsi_cycle_free(TsCounted *h) {
+  set_colour(h, TS_BLACK);
+  if (buffered(h)) return;
+  free_block(h);
+}
+
+// ------------------------------------------------------- the four passes
+
+static void mark_gray(TsCounted *h) {
+  if (colour_of(h) == TS_GRAY) return;
+  set_colour(h, TS_GRAY);
+  children(h, tsi_mark_gray_child);
+}
+
+void tsi_mark_gray_child(TsCounted *c) {
+  if (!traceable(c)) return;
+  c->rc--;
+  mark_gray(c);
+}
+
+static void scan_black(TsCounted *h);
+
+void tsi_scan_black_child(TsCounted *c) {
+  if (!traceable(c)) return;
+  c->rc++;
+  if (colour_of(c) != TS_BLACK) scan_black(c);
+}
+
+static void scan_black(TsCounted *h) {
+  set_colour(h, TS_BLACK);
+  children(h, tsi_scan_black_child);
+}
+
+static void scan(TsCounted *h) {
+  if (colour_of(h) != TS_GRAY) return;
+  if (h->rc > 0) {
+    scan_black(h);
+    return;
+  }
+  set_colour(h, TS_WHITE);
+  children(h, tsi_scan_child);
+}
+
+void tsi_scan_child(TsCounted *c) {
+  if (traceable(c)) scan(c);
+}
+
+// The white values, gathered rather than freed as they are found.
+//
+// Freeing during the walk would read the colour of a block that had already
+// gone back: two paths into one value is ordinary, and the second reads what
+// the first freed. Gathering costs one pointer a value and leaves the walk
+// reading only live memory.
+static TsCounted **doomed;
+static size_t doomed_len, doomed_cap;
+
+static void doom(TsCounted *h) {
+  if (doomed_len == doomed_cap) {
+    size_t want = doomed_cap ? doomed_cap * 2 : 256;
+    TsCounted **grown = realloc(doomed, want * sizeof *grown);
+    if (!grown) return;
+    doomed = grown;
+    doomed_cap = want;
+  }
+  doomed[doomed_len++] = h;
+}
+
+static void collect_white(TsCounted *h) {
+  if (colour_of(h) != TS_WHITE || buffered(h)) return;
+  set_colour(h, TS_BLACK);
+  doom(h);
+  children(h, tsi_collect_child);
+}
+
+void tsi_collect_child(TsCounted *c) {
+  if (traceable(c)) collect_white(c);
+}
+
+// What a white value still holds, let go of.
+//
+// Its traced children are not released: the trial decrement already took the
+// reference it held to each of them, and they are on the same list. Everything
+// else is released here, which is what stops a cycle of objects holding
+// strings from taking the strings with it.
+static void release_white(TsCounted *h) {
+  if (is_array(h)) {
+    TsArray *a = as_array(h);
+    for (int64_t i = 0; i < a->len; i++) {
+      void *e = ts_load_ptr(a->data + i * a->elem_size);
+      TsCounted *c = tsi_child_of(e, a->eops->child);
+      // Exactly the elements the walk did not follow, which are exactly the
+      // ones whose count it never took.
+      if (!c || !traceable(c)) a->eops->drop(e);
+    }
+    return;
+  }
+  const TsTraceEntry *e = entry_of(h);
+  if (e && e->release) e->release(h);
+}
+
+// The blocks, once every doomed value has let go.
+//
+// Separate from the pass above for one reason: deciding what an array still
+// holds means reading its elements and asking each what it is, and a value
+// freed earlier in the same sweep is exactly one of the things it would be
+// asking. Two passes cost one more walk of a list that is already in hand.
+static void free_white(TsCounted *h) {
+  if (is_array(h)) {
+    tsi_array_free_blocks(as_array(h));
+    return;
+  }
+  free_block(h);
+}
+
+void tsi_collect_cycles(void) {
+  if (collecting || roots_len == 0) return;
+  collecting = 1;
+
+  // Mark. A root that reached zero on its way here was freed by its own
+  // release and is only still in the buffer because it was purple when it went
+  // in; the colour is what tells one from the other.
+  size_t kept = 0;
+  for (size_t i = 0; i < roots_len; i++) {
+    TsCounted *h = roots[i];
+    if (colour_of(h) == TS_PURPLE && h->rc > 0) {
+      mark_gray(h);
+      roots[kept++] = h;
+    } else {
+      // Black and at zero is a value whose own release reached zero while it
+      // waited here: its children are already released and the block is what
+      // is left of it. Gray is something else entirely, a root another root's
+      // walk has already reached and trial-decremented, and freeing one of
+      // those takes a value out from under the walk still holding it.
+      set_buffered(h, 0);
+      if (colour_of(h) == TS_BLACK && h->rc == 0) free_block(h);
+    }
+  }
+  roots_len = kept;
+
+  for (size_t i = 0; i < roots_len; i++) scan(roots[i]);
+
+  // Collect. The buffered flag comes off first, because `collect_white`
+  // refuses a buffered value: one still in the list is a root of this pass and
+  // its own turn has not come.
+  for (size_t i = 0; i < roots_len; i++) set_buffered(roots[i], 0);
+  doomed_len = 0;
+  for (size_t i = 0; i < roots_len; i++) collect_white(roots[i]);
+  roots_len = 0;
+  for (size_t i = 0; i < doomed_len; i++) release_white(doomed[i]);
+  for (size_t i = 0; i < doomed_len; i++) free_white(doomed[i]);
+  doomed_len = 0;
+
+  collecting = 0;
+}
+
+// Everything still buffered, at the end of the program.
+//
+// Nothing observable depends on it: a cycle freed here has no finaliser to run
+// and the process is about to hand its pages back. What it is for is the leak
+// checker, which cannot tell a cycle the collector would have taken from one it
+// never could, and would report both.
+void tsi_cycle_finish(void) {
+  tsi_collect_cycles();
+  free(roots);
+  roots = NULL;
+  roots_len = roots_cap = 0;
+  free(doomed);
+  doomed = NULL;
+  doomed_len = doomed_cap = 0;
+}
