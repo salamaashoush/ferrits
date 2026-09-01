@@ -428,23 +428,26 @@ fn main() {
         .arg(&ll)
         .args(&runtime)
         .arg("-lm")
-        // `__gxx_personality_v0` is the personality the landing pads name, and
-        // it is not in libc. It used to be the only thing of C++'s that was
-        // linked in, which `runtime/probes/foreign_unwind.sh` proves is enough
-        // for a foreign exception: no LSDA read and no type matched.
+        // `ada` is the only thing left asking for this, and it asks for the
+        // whole standard library rather than a corner of it: it is C++ and it
+        // builds `std::string`. A program that never mentions a URL reaches no
+        // member of it and links none, which is what the archive granularity
+        // below is for.
         //
-        // `ada` is why that is no longer the whole story. It is C++ and it uses
-        // the standard library, so the whole of it is linked now rather than
-        // the personality alone. Which library that is still differs: macOS has
-        // libc++ beside libSystem, and on Linux libstdc++ is what clang already
-        // depends on and libc++abi is a package a user would have to install
-        // for no other reason.
+        // The personality used to be the other half of this, and is not any
+        // more. `runtime/personality.c` is the routine the landing pads name,
+        // so a program with a `try` in it no longer reaches libstdc++ for one
+        // function and carries its terminate handler behind it: a hello world
+        // is 42,616 bytes with the C++ one and 17,824 with ours.
+        //
+        // Which library it is still differs: macOS has libc++ beside
+        // libSystem, and on Linux libstdc++ is what clang already depends on
+        // while libc++abi is a package a user would have to install for no
+        // other reason.
         //
         // Linked statically on Linux, because loading it is 285 microseconds
         // of dynamic relocation before `main` and a command-line program's
-        // whole run is under a millisecond. What a program does not reach is
-        // not pulled in, so the binary grows only by the personality and
-        // whatever `ada` needs where a program uses a URL.
+        // whole run is under a millisecond.
         .args(if cfg!(target_os = "macos") {
             vec!["-lc++".to_string()]
         } else {
@@ -641,14 +644,28 @@ fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
         cflags.iter().filter(|f| !C_WARNINGS.contains(&f.as_str())).cloned().collect();
     // The C++ ones take the same set again with the standard swapped and the
     // feature macros dropped. Those narrow what libc's headers declare, which
-    // is what the C half wants and what libc++'s own headers are not written
-    // against; `ada` asks nothing of POSIX either way.
+    // is what the C half wants and what the C++ standard library's own headers
+    // are not written against; `ada` asks nothing of POSIX either way.
     let cxx_flags: Vec<String> = vendor_flags
         .iter()
         .filter(|f| f.as_str() != "-std=c23" && !C_FEATURE_MACROS.contains(&f.as_str()))
         .cloned()
         .chain(["-std=c++20".to_string()])
         .collect();
+    // The same again for the units that cannot throw, which is every C++ one
+    // except `ada`.
+    //
+    // This is worth a flag of its own because of what one reference costs.
+    // Compiled as C++, `dtoa.cpp` names a personality routine even though
+    // Dragonbox neither allocates nor throws, and `text.c` calls it for every
+    // number a program prints. That reference reaches libstdc++'s
+    // `eh_personality.o`, which reaches `terminate`, `__cxa_throw` and
+    // `eh_alloc.o` behind it: 24,792 bytes and 21.6 microseconds of startup in
+    // a hello world, for a handler nothing can reach. Measured with
+    // `-Wl,-y,__gxx_personality_v0`, which names `dtoa.cpp.o` as the only
+    // thing asking.
+    let cxx_nothrow_flags: Vec<String> =
+        cxx_flags.iter().cloned().chain(["-fno-exceptions".to_string()]).collect();
 
     // Every unit, with the flags it takes and the name its object gets.
     let mut units: Vec<Unit> = Vec::new();
@@ -659,7 +676,9 @@ fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
         units.push(Unit::new(p, VENDOR_UNITS[i], &vendor_flags));
     }
     for (i, p) in vendored_cxx.iter().enumerate() {
-        units.push(Unit::new(p, VENDOR_CXX_UNITS[i], &cxx_flags));
+        let name = VENDOR_CXX_UNITS[i];
+        let flags = if CXX_THROWS.contains(&name) { &cxx_flags } else { &cxx_nothrow_flags };
+        units.push(Unit::new(p, name, flags));
     }
 
     // Two caches, split by whether anyone here edits the source.
@@ -857,9 +876,9 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 36] = [
+const RUNTIME_UNITS: [&str; 37] = [
     "core.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
-    "bigint.c", "buffer.c", "except.c",
+    "bigint.c", "buffer.c", "except.c", "personality.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c",
     "url.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
     "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c",
@@ -891,6 +910,15 @@ const VENDOR_UNITS: [&str; 1] = ["vendor/picohttpparser/picohttpparser.c"];
 /// off, because the set is C's.
 const VENDOR_CXX_UNITS: [&str; 4] =
     ["vendor/ada/ada.cpp", "vendor/fdlibm/ieee754.cc", "dtoa.cpp", "math.cpp"];
+
+/// The C++ units that can raise, which is the one that allocates.
+///
+/// `ada` builds `std::string`, so a failed allocation there throws and the
+/// frames it passes have to be able to carry it. The other three are
+/// arithmetic over doubles: Dragonbox and fdlibm allocate nothing, hold no
+/// state and have no I/O, so `-fno-exceptions` says what is already true of
+/// them rather than taking anything away.
+const CXX_THROWS: &[&str] = &["vendor/ada/ada.cpp"];
 
 fn runtime_dir() -> PathBuf {
     let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime");

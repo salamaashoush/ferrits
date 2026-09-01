@@ -527,8 +527,12 @@ those 76 MB still held. No benchmark got slower.
 
 A `throw` releases what the frames it passes through were holding. Unwinding is
 table driven, the way clang, gcc, rustc and swiftc all do it: `invoke` and
-landing pads, `__gxx_personality_v0`, and DWARF call frame information, so a
+landing pads, a personality routine, and DWARF call frame information, so a
 `try` that does not throw costs nothing and no flag is written before a call.
+The personality is `runtime/personality.c` rather than C++'s, because the only
+handler this language has takes everything: there is no type to match, and a
+hello world that reached libstdc++ for that one function is 42,616 bytes with
+it and 17,824 without. `NEXT-LIBCXX.md` has the measurements.
 Twenty thousand throws past a frame holding a string and an array end with 240
 bytes live, where the `longjmp` this replaced ended with 3.8 MB.
 

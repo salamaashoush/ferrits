@@ -618,7 +618,7 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(m, "{d}");
         }
         if self.personality_used {
-            m.push_str("\ndeclare i32 @__gxx_personality_v0(...)\n");
+            m.push_str("\ndeclare i32 @tsi_personality(...)\n");
         }
         m.push_str("\nattributes #0 = { nounwind mustprogress }\n");
         // The two a wasm function takes. Neither claims `mustprogress`: a
@@ -847,7 +847,7 @@ impl<'a> Emitter<'a> {
         let (attrs, eh) = match (unwinds, self.has_pads) {
             (false, _) => ("#0", ""),
             (true, false) => ("#1", ""),
-            (true, true) => ("#1", " personality ptr @__gxx_personality_v0"),
+            (true, true) => ("#1", " personality ptr @tsi_personality"),
         };
         if self.has_pads {
             self.personality_used = true;

@@ -150,7 +150,10 @@ argued:
   The runtime frees the exception header itself instead, and libc++abi's
   handler stack stays out of it. `runtime/probes/nested_foreign_catch.sh`.
 - **The link line does change**: `__gxx_personality_v0` is in libc++abi here,
-  not libSystem, so `-lc++abi` is on it.
+  not libSystem, so `-lc++abi` is on it. Superseded by `NEXT-LIBCXX.md`, which
+  replaced that function with `runtime/personality.c`: the C++ standard library
+  is now on the line for `ada` alone, and a program that mentions no URL links
+  none of it.
 - **A runtime helper that calls the program's own code can throw**, and the
   table has to say so. `ts_array_sort` calls the comparator through `qsort` and
   was marked `nounwind`, so a `try` around a `sort` got no landing pad and the

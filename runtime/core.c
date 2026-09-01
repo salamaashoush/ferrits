@@ -403,13 +403,17 @@ TsMap *ts_unknown_record(void *u) {
   return m;
 }
 
-// The C++ personality is the only thing this links libstdc++ for, and its
-// terminate path demangles the type name of an uncaught exception. That drags
-// the whole demangler in behind it: ninety kilobytes and fifty page faults for
-// a name no program here has. Nothing this compiler throws is a C++ exception,
-// and a foreign one is caught by the catch-all `emit.rs` writes, so the
-// handler that would print such a name is not reachable. Defining the entry
-// point here resolves the reference without pulling the archive member in.
+// `ada` is what links libstdc++ now, and a program that uses a URL gets the
+// C++ personality with it, whose terminate path demangles the type name of an
+// uncaught exception. That drags the whole demangler in behind it: ninety
+// kilobytes and fifty page faults for a name no program here has. Nothing this
+// compiler throws is a C++ exception, and a foreign one is caught by the
+// catch-all `emit.rs` writes, so the handler that would print such a name is
+// not reachable. Defining the entry point here resolves the reference without
+// pulling the archive member in.
+//
+// A program that mentions no URL reaches none of this: its landing pads name
+// `tsi_personality` and it links no C++ at all.
 char *__cxa_demangle(const char *name, char *buf, size_t *len, int *status);
 char *__cxa_demangle(const char *name, char *buf, size_t *len, int *status) {
   (void)name;

@@ -86,7 +86,9 @@ hides `clock_gettime`, so three units did not compile. `usleep` left POSIX in
 unopened-poller fallback had been added to the kqueue half twice and the epoll
 half not at all, which would have spun a core on every timer. And
 `__gxx_personality_v0` is in libc++abi on macOS and libstdc++ on Linux, so a
-compiled program did not link at all.
+compiled program did not link at all. That last one is gone rather than fixed:
+`runtime/personality.c` is the routine the pads name now, and neither library
+is asked for it. See `NEXT-LIBCXX.md`.
 
 Alpine was the first attempt and was the wrong choice: musl hid the missing
 libc++abi behind a stack-protector relocation error that sent me after `-fPIC`

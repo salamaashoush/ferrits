@@ -851,7 +851,7 @@ impl Gen<'_> {
         let attrs = if unwinds { "#3" } else { "#2" };
         // A frame with a landing pad in it needs the personality routine that
         // selects one, which is the same one every TypeScript body uses.
-        let eh = if self.has_pads { " personality ptr @__gxx_personality_v0" } else { "" };
+        let eh = if self.has_pads { " personality ptr @tsi_personality" } else { "" };
         e.personality |= self.has_pads;
         let mut out = String::new();
         let _ = writeln!(out, "\ndefine internal {rt} @{sym}({}) {attrs}{eh} {{", params.join(", "));
@@ -3037,7 +3037,7 @@ fn wrapper(inst: &Instance, k: usize, e: &mut Emitted) -> WResult<String> {
             // caller's `try` can take, so the wrapper says it unwinds.
             e.unwinding.push(sym.clone());
             e.unwinds = true;
-            let eh = if pad.is_empty() { "" } else { " personality ptr @__gxx_personality_v0" };
+            let eh = if pad.is_empty() { "" } else { " personality ptr @tsi_personality" };
             Ok(format!("\ndefine internal {out} @{sym}({}) #3{eh} {{\nentry:\n{b}}}\n", params.join(", ")))
         }
         ExternKind::Memory => {
