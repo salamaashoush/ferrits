@@ -154,7 +154,11 @@ static void claim_pages(char *p, size_t n) {
 // The memset looks like waste for a push, which overwrites its slot straight
 // away, but taking it out measured slower: it faults the new pages in one
 // sequential sweep instead of one at a time under the fill loop.
-static void grow_to(TsArray *a, int64_t cap) {
+// `noinline` and `cold` for the reason `bump_chunk` is: `ts_array_push_slot`
+// is a compare and a bump, and it is inlined into every push by the link-time
+// pass only while it stays that size. With this body in line it was a call per
+// element, and building an array of five million objects paid one.
+__attribute__((noinline, cold)) static void grow_to(TsArray *a, int64_t cap) {
   int64_t n = a->cap ? a->cap : 8;
   while (n < cap) n *= 2;
   size_t carried = (size_t)(a->cap * a->elem_size);

@@ -687,9 +687,10 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     // written into another block until all of them are done. Placing a release
     // into a successor as it is decided would let the next block's rewrite read
     // that release as if the program had asked for it, and release again.
+    let given = mark_store_moves(body, &live_out);
     let mut pending: Vec<(BlockId, Vec<LocalId>)> = Vec::new();
     for b in 0..body.blocks.len() as BlockId {
-        if let Some(after) = rewrite_block(body, b, &live_out, slots, &mut report) {
+        if let Some(after) = rewrite_block(body, b, &live_out, slots, &given, &mut report) {
             pending.push((b, after));
         }
     }
@@ -1489,14 +1490,145 @@ fn mark_frame_locals(body: &mut Body) {
 
 /// Returns the locals whose release has to land where this block's call
 /// returns, rather than anywhere inside it.
+/// Stores that hand the local's own reference to the container rather than
+/// taking a second one.
+///
+/// `c[i] = p` retains `p` because the container is about to hold it, and `p`
+/// dying at the end of the block releases it. Where the only reads of `p`
+/// between the two are fields of it, those two are the same reference going in
+/// and coming out: the container keeps the object alive across every one of
+/// them, so the pair can be neither written nor paid for. What is left is a
+/// store, which is what a C programmer would have written.
+///
+/// The conditions are narrow on purpose, and each one is a way the pair stops
+/// being a pair:
+///
+/// - `p` has to own what it hands over. A borrow does not, and a store of one
+///   into a container is what `mark_element_borrows` refuses for that reason:
+///   with no reference of its own, `a[i] = a[i]` would leave the slot holding
+///   what the old value's release had just freed.
+/// - Every later read has to be a field of `p` landing in something uncounted.
+///   Anything else is a use that outlives the container's hold on it.
+/// - Nothing between may call, store through a place, or touch the container.
+///   A call is also an unwind edge, and on that edge the frame releases what it
+///   is holding: `p` is live there and no longer owns, so it would be released
+///   twice.
+///
+/// The old occupant is still released after the store, which is what makes
+/// `c[i] = p` safe where `p` is already what `c[i]` holds: the count is two on
+/// the way in, the store leaves the container holding one of them, and the
+/// release takes the other.
+fn mark_store_moves(
+    body: &Body,
+    live_out: &HashMap<BlockId, HashSet<LocalId>>,
+) -> HashMap<(BlockId, usize), LocalId> {
+    let mut out = HashMap::default();
+    for b in 0..body.blocks.len() as BlockId {
+        let stmts = &body.blocks[b as usize].stmts;
+        let out_live = live_out.get(&b);
+        for (i, st) in stmts.iter().enumerate() {
+            let StmtKind::Assign(place, RValue::Use(Operand::Copy(Place::Local(l)))) = &st.kind
+            else {
+                continue;
+            };
+            let (base, indexed) = match place {
+                Place::Index { base, .. } => (*base, true),
+                Place::Field { base, .. } => (*base, false),
+                _ => continue,
+            };
+            let l = *l;
+            if base == l || !counted(body, l) {
+                continue;
+            }
+            let d = &body.locals[l as usize];
+            if d.boxed || d.cell || d.borrowed {
+                continue;
+            }
+            // A typed array's payload is raw bits and holds no reference, so
+            // there is nothing to hand over: the store would leak the value.
+            if indexed && matches!(body.ty_of(base).inner(), Ty::TypedArray(_)) {
+                continue;
+            }
+            if out_live.is_some_and(|s| s.contains(&l)) {
+                continue;
+            }
+            if !borrowed_to_the_end(body, b, i, l, base) {
+                continue;
+            }
+            out.insert((b, i), l);
+        }
+    }
+    out
+}
+
+/// Whether every use of `l` after statement `i` of block `b` is a field of it,
+/// with nothing in between that could let go of what the container holds.
+fn borrowed_to_the_end(
+    body: &Body,
+    b: BlockId,
+    i: usize,
+    l: LocalId,
+    container: LocalId,
+) -> bool {
+    let block = &body.blocks[b as usize];
+    for st in block.stmts.iter().skip(i + 1) {
+        match &st.kind {
+            // A field of the borrowed value, into something that needs no
+            // reference of its own.
+            StmtKind::Assign(Place::Local(dst), RValue::Load(Place::Field { base, .. }))
+                if *base == l =>
+            {
+                if counted(body, *dst) {
+                    return false;
+                }
+            }
+            // Anything else may not name either the value or the container,
+            // and may not be a call or a store: the first opens an unwind edge
+            // and the second may replace what the container holds.
+            other => {
+                if statement_calls(other)
+                    || matches!(other, StmtKind::Assign(p, _) if !matches!(p, Place::Local(_)))
+                    || matches!(other, StmtKind::Dup(_) | StmtKind::Drop(_))
+                    || reads_any(other, &[l, container])
+                {
+                    return false;
+                }
+                if let (_, Some(w)) = statement_effects(other) {
+                    if w == l || w == container {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    // The terminator runs after every statement. A call there is the same
+    // unwind edge, and a read of either is the same use.
+    let term = &block.term;
+    if matches!(term, Term::Call { .. }) {
+        return false;
+    }
+    let reads = terminator_reads(term);
+    !reads.contains(&l) && !reads.contains(&container)
+}
+
 fn rewrite_block(
     body: &mut Body,
     b: BlockId,
     live_out: &HashMap<BlockId, HashSet<LocalId>>,
     slots: &Slots,
+    given: &HashMap<(BlockId, usize), LocalId>,
     report: &mut Report,
 ) -> Option<Vec<LocalId>> {
     let mut live: HashSet<LocalId> = live_out[&b].clone();
+    // The locals a store in this block hands to a container. Their release at
+    // the end of their life is the reference the container took, so neither is
+    // written. Collected before the walk because the walk runs backwards and
+    // meets the release first.
+    let donated: HashSet<LocalId> = given
+        .iter()
+        .filter(|((bb, _), _)| *bb == b)
+        .map(|(_, l)| *l)
+        .collect();
 
     // The terminator runs after every statement, so its reads are considered
     // first when walking backwards.
@@ -1531,7 +1663,10 @@ fn rewrite_block(
     let mut out: Vec<Stmt> = Vec::new();
     let stmts = std::mem::take(&mut body.blocks[b as usize].stmts);
 
-    for st in stmts.into_iter().rev() {
+    let n = stmts.len();
+    for (rev, st) in stmts.into_iter().rev().enumerate() {
+        let at = n - 1 - rev;
+        let hands_over = given.get(&(b, at)).copied();
         let span = st.span;
         let mut st = st;
         // Rule 0: hand the value over where this is its last read, so the pair
@@ -1559,6 +1694,7 @@ fn rewrite_block(
                 && !live.contains(&l)
                 && Some(l) != writes
                 && Some(l) != moved
+                && !donated.contains(&l)
                 && released.insert(l)
             {
                 after.push(Stmt::new(StmtKind::Drop(Operand::Copy(Place::Local(l))), span));
@@ -1629,7 +1765,7 @@ fn rewrite_block(
                         | Place::Global(_) => true,
                         Place::Local(_) => false,
                     };
-                    if container && !produces_owned(rv) {
+                    if container && !produces_owned(rv) && hands_over.is_none() {
                         if let Some(o) = stored_operand(rv) {
                             if counted_operand(body, &o) {
                                 retained.push(Stmt::new(StmtKind::Dup(o), span));

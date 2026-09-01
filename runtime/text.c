@@ -307,7 +307,28 @@ int64_t tsi_str_u16_at(TsString *s, int64_t byte) {
 // rope whose depth is the iteration count and split() chains views, so
 // recursing on those would overflow the stack on exactly the inputs this is
 // meant to handle. Right children of a rope are shallow, so they recurse.
+//
+// Split in two so the count that does not reach zero can be inlined into the
+// caller. Every release of a string that something else is still holding is
+// then a load, a decrement and a store where it used to be a call into a
+// switch, and the switch is where all the size of this lives.
+__attribute__((noinline)) static void str_free(TsString *s);
+
 void ts_str_drop(TsString *s) {
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("drop of a string whose count is already negative", s);
+  if (s->kind < TS_STR_FLAT || s->kind > TS_STR_BUILD)
+    rc_fail("drop of a string with a corrupt kind, probably already freed", s);
+#endif
+  if (--s->rc > 0) return;
+  // Handed back at one, because `str_free` takes it from one to zero the way
+  // every other entry into the walk does.
+  s->rc = 1;
+  str_free(s);
+}
+
+__attribute__((noinline)) static void str_free(TsString *s) {
   while (s) {
     if (s->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
@@ -331,8 +352,8 @@ void ts_str_drop(TsString *s) {
         // concatenation benchmark and most of it was that.
         TsString *r = s->right;
         if (r->rc != TS_RC_PERSISTENT && --r->rc <= 0) {
-          r->rc = 1;  // the recursive drop takes it from one to zero
-          ts_str_drop(r);
+          r->rc = 1;  // the recursive walk takes it from one to zero
+          str_free(r);
         }
         next = s->left;
         break;
