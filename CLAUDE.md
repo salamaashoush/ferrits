@@ -3,8 +3,9 @@
 `README.md` has the pipeline and `ROADMAP.md` what is done. The `NEXT-*.md`
 files are per-area prompts carrying decisions already made and traps already
 paid for: read the one covering what you are changing before designing against
-it. `NEXT-HTTP.md` is the current one: `JSON.parse`, a request body, and what
-an API server still needs.
+it. `NEXT-CRYPTO.md` is the current one: the rest of `node:crypto`, `crypto.subtle`,
+`node:tls`, `node:https`, `node:http2` and `node:zlib`, over the BoringSSL that
+is already vendored and measured.
 
 ## The compatibility contract
 
