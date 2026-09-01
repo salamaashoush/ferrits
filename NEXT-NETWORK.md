@@ -1,10 +1,25 @@
-# Finish the network stack: WebSockets, HTTP/3, and three frameworks running
+# Finish the network stack: HTTP/3, node's streams, and the last of three frameworks
 
-`main` is at `2e093cf` and everything below is measured against it. The HTTP
-client, `fetch`, `node:http`'s own client, `node:tls`, `node:https`,
-`node:http2`, `node:zlib`, `node:crypto` and `crypto.subtle` are built and
-gated. What is left is WebSockets, HTTP/3, the modules three frameworks import,
-and the typing gap that stops one of them dead.
+Items 1, 2, 4 and most of 5 below are done and the measurements are redone.
+What is left is HTTP/3, `node:stream`'s own classes with the general
+`EventEmitter` under them, and the type-system frontier that Hono's source now
+reaches. The rest of this file is the original brief with what changed marked,
+because the decisions and the traps in it are still the ones this work hits.
+
+**Where the three frameworks stop now**, at hono 4.13.5, express 5.2.1 and
+fastify 5.12.1, one four-line program each:
+
+- **Express**: one error, a computed `require` in `lib/view.js`, which is what
+  CommonJS conditional loading looks like and is refused by name.
+- **Fastify**: one error, a genuine import cycle between
+  `@fastify/ajv-compiler`'s `index.js` and `standalone.js`. Node runs that with
+  partial exports; there is no order here that runs each module once.
+- **Hono**: still its shipped `dist/*.js`, which is unannotated JavaScript. Its
+  *source* now compiles as far as the type system's own frontier: twenty errors
+  of eight kinds, all of them already in `ROADMAP.md`'s "Not implemented" list.
+
+So the two that were three modules and four modules away are each one
+structural refusal away, and neither of those two is a network problem.
 
 ## Where to read first, in this order
 
@@ -29,7 +44,14 @@ and the typing gap that stops one of them dead.
 
 ## The work, numbered, in value order
 
-### 1. The four modules Express and Fastify stop on
+### 1. The four modules Express and Fastify stop on -- **built**
+
+All six are built: `node:querystring`, `node:string_decoder`, `node:perf_hooks`
+with its `performance` global, `node:tty`, `node:async_hooks` and
+`node:diagnostics_channel`. `ROADMAP.md` carries what each came to and what is
+refused by name in it. What the measurement below said would happen did: every
+module that resolved uncovered the next thing, and what it uncovered in the end
+was not a module at all.
 
 The largest return for the least work, because it is the only item between here
 and two of the three frameworks loading at all. Measured by compiling a
@@ -65,7 +87,20 @@ listener list is the whole of it.
 module that resolves uncovers the next thing, so recompile the four-line
 program after each and let it name what is next rather than guessing.
 
-### 2. WebSockets
+### 2. WebSockets -- **built**
+
+Both ends, RFC 6455, in `runtime/ws.c`, with the upgrade path in
+`runtime/http.c` and `tsi_watch_adopt` in `runtime/net.c`. `wss` works because
+a socket under TLS reads and writes through the table it already holds;
+`https.createServer` is what makes a `wss` *server* reachable and is item 5's
+first entry.
+
+Two things it turned up that the section below did not predict. The end that
+*started* the close handshake is the end that closes the connection while the
+other waits, which is what puts the two `close` events in node's order.
+And `ts_promise_take_value` hands over a reference already taken, so the
+connect took one too many and leaked a watcher per connection: nothing could
+see it except `live=` at two sizes.
 
 `node:http`'s `upgrade` event, `ws`-shaped `WebSocket`, and the Web-standard
 `WebSocket` global that node 22+ has. Nothing needs vendoring: the handshake is
@@ -93,7 +128,7 @@ server that accepts an unmasked frame is a protocol violation rather than a
 leniency. Continuation frames and a control frame interleaved with a fragmented
 message are the two the naive implementation gets wrong.
 
-### 3. HTTP/3
+### 3. HTTP/3 -- **not started, and it is the whole of what is left of this file**
 
 The largest single item and the one to do last of the three. It is QUIC, which
 is its own transport rather than a framing over a socket that is already there.
@@ -114,7 +149,22 @@ exactly is not worth it: build the transport, expose what `node:http3` and
 `node:quic` name today, and write down in `ROADMAP.md` which parts of node's
 flagged API are refused.
 
-### 4. The typing gap that stops Hono
+### 4. The typing gap that stops Hono -- **measured, and it was neither**
+
+Option 1 was the right first move and the answer is in. Hono's source compiled
+down to one kind of error, twenty times: a union of numeric literal types, all
+in `src/utils/http-status.ts`. Those are built now, and what the library moves
+on to is the type system's own frontier: `any`, `keyof` over something that is
+not a union, a mapped type whose keys are not strings, and an interface named
+across a file boundary.
+
+So it is not a resolution rule and it is not inference over unannotated
+JavaScript. Two other things had to be fixed on the way and both were wrong
+refusals rather than missing features: a cycle that closes through `import
+type` has no order to violate, and a type that resolves into itself overflowed
+the stack instead of being refused by name.
+
+The original three ways out follow, for the record.
 
 Hono stops on its own shipped JavaScript, not on any member. Its npm package is
 `dist/*.js` with declarations in a **parallel tree** at `dist/types/*.d.ts`.
@@ -149,7 +199,11 @@ Express's shape is different again: plain JS with declarations in a separate
 `@types/express` package. Fastify's is the good case, `.d.ts` co-located beside
 each `.js`, which is why its list is only three modules.
 
-### 5. The remaining declared-and-not-built members
+### 5. The remaining declared-and-not-built members -- **partly built**
+
+Built since: `https.createServer`, `url.fileURLToPath`, `url.pathToFileURL`,
+`Headers.forEach`, and `String(url)` beside them. The rest of the list below is
+unchanged and the reasons written beside each are still true.
 
 Countable, and each names itself when a program reaches it. `grep -rn
 'Lower::Todo' src/api/` is the list; these are the network ones:
@@ -175,6 +229,17 @@ comment before deciding a member is merely missing.
 that are plain work rather than a type problem.
 
 ### 6. `node:stream`'s own classes, and the general `EventEmitter`
+
+**Read this before starting it.** A general emitter over a *user* class brings
+back the cycle problem with no answer. `socket.on("data", c => socket.write(c))`
+is a reference from the object to itself, and what handles it for the four
+builtin emitters is the terminal state: `runtime/emitter.c`'s lists are
+released when the socket closes rather than when its count falls. A user class
+has no terminal state, so the same shape is a cycle nothing breaks, and cycle
+detection is a compile error this compiler does not have yet.
+
+That is a design question rather than an effort one and it is the first thing
+to settle. The typing half below is the easy half.
 
 Still the two that `NEXT-HTTP.md` section 3 says Express needs after its
 imports resolve. `http.ClientRequest` at `2e093cf` showed that a *closed* event
@@ -249,7 +314,13 @@ RUNS=7 ./benchmarks/run.sh      # the timing table, on a quiet machine
 ```
 
 **The bar.** `just ready` green, byte-identical to node on every example, and
-no benchmark row worse than it is at `2e093cf`. Every new surface carries the
+no benchmark row worse than it is at `2e093cf`.
+
+The HTTP/2 table is sensitive to what else the machine is doing. Read it across
+the engines rather than down one column. A run where tsllvm, node and bun are
+each four to ten per cent below their recorded figure is a run on a busy
+machine rather than a regression, and what holds between runs is the shape: bun
+leads at depth 1 and tsllvm leads once anything is multiplexed. Every new surface carries the
 three cases the repo asks of one:
 
 - one under `examples/conformance/` where all three engines can run it,
