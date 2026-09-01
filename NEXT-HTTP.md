@@ -245,6 +245,8 @@ redirects and timeouts. `Response` already exists and is what `fetch` answers.
 dragonbox, fdlibm and picohttpparser and nothing else, so `https` and any
 honest `fetch` mean vendoring a TLS stack, which is its own project and larger
 than the client. Say so out loud rather than discovering it at the end.
+`NEXT-TLS.md` is that project: it settles the provider on mbedTLS 3.6 under
+Apache-2.0, and records why wolfSSL cannot be used at all.
 
 ## The first thing to build, concretely
 
