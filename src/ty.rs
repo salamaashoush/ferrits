@@ -414,6 +414,23 @@ pub enum Ty {
     /// time, so `src/api/event.rs` resolves a closed set of three and the name
     /// travels as an argument rather than as a listener to look up.
     EventSource,
+    /// What a listener registered with `addEventListener` is handed: the
+    /// event, carrying the name it fired under and nothing else.
+    ///
+    /// One `TsEvent` under all four surfaces, because what differs between
+    /// them is which fields are filled rather than what a value is: the same
+    /// argument that gives `Hash` and `Hmac` one `TsHash`.
+    Event,
+    /// `MessageEvent`, whose `data` is `string | ArrayBuffer | Blob`. Which of
+    /// the three it is, is `binaryType`'s answer and the socket's rather than
+    /// the message's, so it is settled where the value is read and not where
+    /// the type is written.
+    MessageEvent,
+    /// `CloseEvent`: the code both ends settled on, the reason with it, and
+    /// whether the handshake finished rather than the connection dropping.
+    CloseEvent,
+    /// `ErrorEvent`, which carries a message and the `Error` behind it.
+    ErrorEvent,
     /// `new WebSocketServer({ port })`, which is the `ws` package's shape and
     /// the one a WebSocket program in node is written against. It is an
     /// `http.Server` with a hook on its upgrade rather than a second server,
@@ -1034,6 +1051,10 @@ impl std::fmt::Display for Ty {
             Ty::AsyncResource => f.write_str("AsyncResource"),
             Ty::WebSocket => f.write_str("WebSocket"),
             Ty::WsServer => f.write_str("WebSocketServer"),
+            Ty::Event => f.write_str("Event"),
+            Ty::MessageEvent => f.write_str("MessageEvent"),
+            Ty::CloseEvent => f.write_str("CloseEvent"),
+            Ty::ErrorEvent => f.write_str("ErrorEvent"),
             Ty::ServerSentEvents => f.write_str("ServerSentEvents"),
             Ty::EventSource => f.write_str("EventSource"),
             Ty::Blob => f.write_str("Blob"),
@@ -1174,6 +1195,10 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::WsServer, Some("WebSocketServer.prototype"), ("ts_ws_server_dup", "ts_ws_server_drop"), "@ts_elem_wssrv"),
     b(Ty::ServerSentEvents, Some("ServerSentEvents.prototype"), ("ts_sse_dup", "ts_sse_drop"), "@ts_elem_sse"),
     b(Ty::EventSource, Some("EventSource.prototype"), ("ts_eventsource_dup", "ts_eventsource_drop"), "@ts_elem_eventsource"),
+    b(Ty::Event, Some("Event.prototype"), ("ts_event_dup", "ts_event_drop"), "@ts_elem_event"),
+    b(Ty::MessageEvent, Some("MessageEvent.prototype"), ("ts_event_dup", "ts_event_drop"), "@ts_elem_event"),
+    b(Ty::CloseEvent, Some("CloseEvent.prototype"), ("ts_event_dup", "ts_event_drop"), "@ts_elem_event"),
+    b(Ty::ErrorEvent, Some("ErrorEvent.prototype"), ("ts_event_dup", "ts_event_drop"), "@ts_elem_event"),
     b(Ty::Blob, Some("Blob.prototype"), ("ts_blob_dup", "ts_blob_drop"), "@ts_elem_blob"),
     b(Ty::Timeout, Some("Timeout.prototype"), ("ts_timeout_dup", "ts_timeout_drop"), "@ts_elem_timeout"),
     b(Ty::WritableController, Some("WritableStreamDefaultController.prototype"), ("ts_writable_dup", "ts_writable_drop"), "@ts_elem_writable"),

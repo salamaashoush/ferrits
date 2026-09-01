@@ -1899,6 +1899,11 @@ impl<'a> Infer<'a> {
                     format!("`{}.{}` is declared but not implemented yet", m.surface, m.name),
                 );
             }
+            // A property whose result the receiver cannot describe, which is
+            // the same `from` rule a member has and for the same reason.
+            if let Some(t) = self.prop_rule(m) {
+                return t;
+            }
             return (m.ret)(obj.inner());
         }
         match (obj.inner(), prop) {

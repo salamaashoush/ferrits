@@ -11,6 +11,14 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_ws_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_ws_ready_state", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_ws_url", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The standard's registrations, one per event as the positional ones are:
+    // what differs is the shape the listener is stored under.
+    rt("ts_ws_add_open", "void", &["ptr", "ptr", "double", "ptr"], Flag::NOUNWIND),
+    rt("ts_ws_add_message", "void", &["ptr", "ptr", "double", "ptr"], Flag::NOUNWIND),
+    rt("ts_ws_add_close", "void", &["ptr", "ptr", "double", "ptr"], Flag::NOUNWIND),
+    rt("ts_ws_add_error", "void", &["ptr", "ptr", "double", "ptr"], Flag::NOUNWIND),
+    rt("ts_ws_binary_type", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_ws_set_binary_type", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_ws_protocol", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_ws_extensions", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_ws_buffered", "double", &["ptr"], Flag::NOUNWIND),

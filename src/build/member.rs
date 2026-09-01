@@ -337,6 +337,13 @@ impl<'a> Builder<'a> {
                     let rv = self.rt_call(rt.name, args, out.clone(), out_repr);
                     return Ok(self.convert(rv, out, out_repr, &ty, repr));
                 }
+                // A property the compiler builds rather than reads, which
+                // `MessageEvent.data` is: the value comes out from under one
+                // of three tags and choosing between them is control flow.
+                crate::api::Lower::CustomProp(f) => {
+                    let (rv, got, gr) = f(self, Some((o, base)), span)?;
+                    return Ok(self.convert(rv, got, gr, &ty, repr));
+                }
                 crate::api::Lower::Todo => {
                     return err(
                         self.file,

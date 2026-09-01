@@ -979,6 +979,10 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::AsyncResource
         | Ty::WebSocket
         | Ty::WsServer
+        | Ty::Event
+        | Ty::MessageEvent
+        | Ty::CloseEvent
+        | Ty::ErrorEvent
         | Ty::ServerSentEvents
         | Ty::EventSource
         | Ty::Blob

@@ -28,6 +28,15 @@ pub struct Event {
     /// The surface, spelled as in `members!`.
     pub surface: &'static str,
     pub name: &'static str,
+    /// Whether this is the standard's spelling, whose listener takes one event
+    /// object, rather than `ws`'s and node's, whose listener takes the same
+    /// information positionally.
+    ///
+    /// One surface may have both, and `WebSocket` does. They are separate rows
+    /// because the listener types differ and the same name decides each;
+    /// `runtime/emitter.c` keeps them on one list so that registration order
+    /// survives a program mixing the two.
+    pub dom: bool,
     /// What the listener is handed.
     ///
     /// A rule rather than a list because one of them is a record, and a record
@@ -51,13 +60,20 @@ macro_rules! ev_ty {
     ($r:expr, $t:tt) => { t!(&Ty::Void, $t) };
 }
 
+/// `args` is the positional spelling and `dom` the standard's. Written out per
+/// block rather than inferred from the surface, because one surface has both.
+const fn is_dom(kind: &str) -> bool {
+    matches!(kind.as_bytes(), b"dom")
+}
+
 macro_rules! events {
-    ($($surface:literal { $($name:ident ($($p:tt),*) = $set:literal;)* })*) => {
+    ($($kind:ident $surface:literal { $($name:ident ($($p:tt),*) = $set:literal;)* })*) => {
         pub static EVENTS: &[Event] = &[
             $($(
                 Event {
                     surface: $surface,
                     name: stringify!($name),
+                    dom: is_dom(stringify!($kind)),
                     params: |__r: &mut dyn Ret| vec![$(ev_ty!(__r, $p)),*],
                     set: $set,
                 },
@@ -70,7 +86,7 @@ events! {
     // A readline interface, which node makes an `EventEmitter`. `line` is the
     // one that carries a value; `close` fires when the input ends or the
     // program closes the interface, whichever comes first.
-    "Interface.prototype" {
+    args "Interface.prototype" {
         line(Str) = "ts_readline_on_line";
         close() = "ts_readline_on_close";
     }
@@ -79,7 +95,7 @@ events! {
     // surface node gives it. They are separate types because what may be asked
     // of them does not overlap, which is the same split `Listener` and
     // `Socket` already are.
-    "net.Server.prototype" {
+    args "net.Server.prototype" {
         listening() = "ts_server_on_listening";
         connection(NetSocket) = "ts_server_on_connection";
         close() = "ts_server_on_close";
@@ -96,7 +112,7 @@ events! {
     // standard's `MessageEvent.data` is `string | ArrayBuffer | Blob` and is
     // refused by name in `src/api/ws.rs`: there is no union here that holds a
     // string beside a typed array.
-    "WebSocket.prototype" {
+    args "WebSocket.prototype" {
         open() = "ts_ws_on_open";
         message(Bytes, Bool) = "ts_ws_on_message";
         close(Num, Str) = "ts_ws_on_close";
@@ -108,6 +124,21 @@ events! {
         pong(Bytes) = "ts_ws_on_pong";
     }
 
+    // The same four under the standard's spelling, which is what node's own
+    // `WebSocket` global has: one event object rather than the arguments, and
+    // `data` the union that made this surface possible. The names are the same
+    // four because the set is the socket's rather than the API's.
+    //
+    // `ping` and `pong` have no standard spelling. They are `ws`'s, the Web
+    // standard having no way to be told a control frame arrived, so a program
+    // that wants them writes `on`.
+    dom "WebSocket.prototype" {
+        open(Event) = "ts_ws_add_open";
+        message(MessageEvent) = "ts_ws_add_message";
+        close(CloseEvent) = "ts_ws_add_close";
+        error(ErrorEvent) = "ts_ws_add_error";
+    }
+
     // A `WebSocketServer`, whose set is `ws`'s and is closed for the reason a
     // socket's is: what a server has is these four and nothing a program can
     // add to.
@@ -117,7 +148,7 @@ events! {
     // smoothing over: a program that only wants the socket writes one
     // parameter, and the request is what a program routing on the target or
     // reading a cookie off the handshake asks for.
-    "WebSocketServer.prototype" {
+    args "WebSocketServer.prototype" {
         connection(WebSocket, IncomingMessage) = "ts_ws_server_on_connection";
         listening() = "ts_ws_server_on_listening";
         close() = "ts_ws_server_on_close";
@@ -134,7 +165,7 @@ events! {
     // name, and the id the event carried. The standard's `MessageEvent` holds
     // the three together, and a record parameter would have to be interned per
     // program; `tsi_emit` grew a three-argument shape for this.
-    "EventSource.prototype" {
+    args "EventSource.prototype" {
         open() = "ts_eventsource_on_open";
         message(Str, Str, Str) = "ts_eventsource_on_message";
         error(Error) = "ts_eventsource_on_error";
@@ -144,7 +175,7 @@ events! {
     // what `createServer` registers: the listener is handed a message to read
     // and a response to fill in, and the promise that finishing the second
     // settles is what `serve`'s own machinery parks on.
-    "http.Server.prototype" {
+    args "http.Server.prototype" {
         request(IncomingMessage, ServerResponse) = "ts_http_on_request";
         listening() = "ts_http_on_listening";
         close() = "ts_http_on_close";
@@ -158,7 +189,7 @@ events! {
 
     // `dgram.Socket`. `message` is the one event here handed two arguments,
     // which is why `tsi_emit` takes a count rather than a flag.
-    "dgram.Socket.prototype" {
+    args "dgram.Socket.prototype" {
         message(Bytes, (Rec<RemoteInfo>)) = "ts_udp_on_message";
         listening() = "ts_udp_on_listening";
         close() = "ts_udp_on_close";
@@ -173,7 +204,7 @@ events! {
     // goes over is the same bytes and the same methods under the name they
     // actually have. `setEncoding` would make it a string, and that is
     // declared and not built rather than answered wrongly.
-    "http.IncomingMessage.prototype" {
+    args "http.IncomingMessage.prototype" {
         data(Bytes) = "ts_msg_on_data";
         end() = "ts_msg_on_end";
     }
@@ -182,7 +213,7 @@ events! {
     // rather than a value. `response` is handed the message to read, exactly
     // as a server's `request` listener is, and `error` is where a connection
     // that never answered is reported.
-    "http.ClientRequest.prototype" {
+    args "http.ClientRequest.prototype" {
         response(IncomingMessage) = "ts_creq_on_response";
         error(Error) = "ts_creq_on_error";
     }
@@ -190,7 +221,7 @@ events! {
     // `net.Socket`. Node hands `data` a `Buffer`, which is a `Uint8Array`
     // subclass and is not built, so this hands over the `Uint8Array` itself:
     // the same bytes and the same methods, and it prints as what it is.
-    "net.Socket.prototype" {
+    args "net.Socket.prototype" {
         data(Bytes) = "ts_socket_on_data";
         end() = "ts_socket_on_end";
         close() = "ts_socket_on_close";
@@ -203,14 +234,25 @@ events! {
     }
 }
 
-/// The event, given the receiver's surface and the literal at the call.
-pub fn find(surface: &str, name: &str) -> Option<&'static Event> {
-    EVENTS.iter().find(|e| e.surface == surface && e.name == name)
+/// The event, given the receiver's surface, the literal at the call and which
+/// of the two spellings the method was.
+pub fn find(surface: &str, name: &str, dom: bool) -> Option<&'static Event> {
+    EVENTS.iter().find(|e| e.surface == surface && e.name == name && e.dom == dom)
 }
 
-/// Every event a surface has, for the message when a name is not one of them.
-pub fn names_on(surface: &str) -> Vec<&'static str> {
-    EVENTS.iter().filter(|e| e.surface == surface).map(|e| e.name).collect()
+/// Every event a surface has under one spelling, for the message when a name
+/// is not one of them.
+pub fn names_on(surface: &str, dom: bool) -> Vec<&'static str> {
+    EVENTS
+        .iter()
+        .filter(|e| e.surface == surface && e.dom == dom)
+        .map(|e| e.name)
+        .collect()
+}
+
+/// Whether a method name is the standard's spelling rather than node's.
+pub fn is_dom_method(name: &str) -> bool {
+    matches!(name, "addEventListener" | "removeEventListener")
 }
 
 /// The listener type for an event, which is what a lambda at the call is
@@ -221,8 +263,8 @@ pub fn listener_ty(r: &mut dyn Ret, e: &Event) -> Ty {
 
 /// The same, for the builder, which cannot intern: the checker has already
 /// run and the shapes it made are the ones these parameters are.
-pub fn listener_ty_built(shapes: &[crate::infer::Shape], e: &Event) -> Ty {
-    struct Built<'a>(&'a [crate::infer::Shape]);
+pub fn listener_ty_built(a: &crate::infer::Analysis, e: &Event) -> Ty {
+    struct Built<'a>(&'a crate::infer::Analysis);
     impl Ret for Built<'_> {
         fn args(&self) -> &[Ty] { &[] }
         fn type_args(&self) -> &[Ty] { &[] }
@@ -235,6 +277,7 @@ pub fn listener_ty_built(shapes: &[crate::infer::Shape], e: &Event) -> Ty {
             let mut want = fields;
             want.sort_by(|a, b| a.name.cmp(&b.name));
             self.0
+                .shapes
                 .iter()
                 .position(|sh| {
                     sh.fields.len() == want.len()
@@ -242,9 +285,14 @@ pub fn listener_ty_built(shapes: &[crate::infer::Shape], e: &Event) -> Ty {
                 })
                 .unwrap_or(0) as u32
         }
+        fn intern_sum(&mut self, members: Vec<Ty>) -> Ty {
+            // Not an interning either: the checker made this sum and the index
+            // it gave it is the one the value carries.
+            self.0.sum_of(&members).map_or(Ty::Void, Ty::Sum)
+        }
         fn settled_union(&mut self, v: Ty) -> Ty { v }
     }
-    let mut r = Built(shapes);
+    let mut r = Built(a);
     Ty::Fn(Box::new(crate::ty::FnTy { params: (e.params)(&mut r), ret: Ty::Void }))
 }
 

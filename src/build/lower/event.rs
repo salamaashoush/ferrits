@@ -16,12 +16,16 @@ use super::Cx;
 pub fn on<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;
     // Which of the three this is. `addListener` and `removeListener` are
-    // node's own aliases for the first and the third.
+    // node's own aliases for the first and the third, and
+    // `removeEventListener` is the standard's.
     let mode = match cx.name() {
         "once" => 1i64,
-        "off" | "removeListener" => 2,
+        "off" | "removeListener" | "removeEventListener" => 2,
         _ => 0,
     };
+    // Which spelling, which decides the row and so the listener's parameter:
+    // the arguments positionally, or one event object.
+    let dom = crate::api::event::is_dom_method(cx.name());
     let Some(surface) = crate::api::surface_of(&cx.recv_ty) else {
         return err(b.file, cx.span, format!("`{}` has no events", cx.recv_ty));
     };
@@ -34,13 +38,13 @@ pub fn on<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             return err(b.file, cx.span, "an event name has to be written out".to_string())
         }
     };
-    let Some(ev) = crate::api::event::find(surface, &name) else {
+    let Some(ev) = crate::api::event::find(surface, &name, dom) else {
         return err(b.file, cx.span, format!("`{surface}` has no `{name}` event"));
     };
     // The checker interned whatever records this listener takes, so the same
     // rule run here finds them rather than making a second shape with a
     // different id.
-    let want = crate::api::event::listener_ty_built(&b.a.shapes, ev);
+    let want = crate::api::event::listener_ty_built(b.a, ev);
     let Some(cbe) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`on` needs a listener".to_string());
     };

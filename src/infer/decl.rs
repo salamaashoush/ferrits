@@ -2113,6 +2113,13 @@ impl<'a> Infer<'a> {
                     // value a program cannot pass to a function of its own,
                     // which is what these lines are for.
                     "WebSocket" => return Ty::WebSocket,
+                    // The Web platform's event objects, which a listener
+                    // written as a named function has to be able to declare
+                    // its parameter as.
+                    "Event" => return Ty::Event,
+                    "MessageEvent" => return Ty::MessageEvent,
+                    "CloseEvent" => return Ty::CloseEvent,
+                    "ErrorEvent" => return Ty::ErrorEvent,
                     "WebSocketServer" => return Ty::WsServer,
                     "ServerSentEvents" => return Ty::ServerSentEvents,
                     "EventSource" => return Ty::EventSource,

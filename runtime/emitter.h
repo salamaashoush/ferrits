@@ -29,12 +29,35 @@
 
 typedef struct TsListener TsListener;
 
-// Which of the three a registration is. The compiler passes it, so `on`,
-// `once` and `off` are one helper per event rather than three.
-enum { TS_LISTEN_ON = 0, TS_LISTEN_ONCE = 1, TS_LISTEN_OFF = 2 };
+// Which of the four a registration is. The compiler passes it, so `on`,
+// `once`, `off` and the `on*` setter are one helper per event rather than
+// four.
+//
+// `TS_LISTEN_SET` is the standard's event handler attribute: `ws.onmessage =
+// f` replaces whatever the last assignment put there and keeps its place in
+// the list, which is what the specification says and is why it is a mode
+// rather than a slot beside the list. Assigning twice does not register
+// twice, and it does not disturb an `addEventListener` either side of it.
+enum {
+  TS_LISTEN_ON = 0,
+  TS_LISTEN_ONCE = 1,
+  TS_LISTEN_OFF = 2,
+  TS_LISTEN_SET = 3
+};
 
-// `on`, `once` or `off` against one event's list.
+// Which shape a listener was registered under, because one event has both.
+//
+// `sock.on("message", (bytes, binary) => ...)` is `ws`'s and takes the event's
+// arguments positionally; `sock.addEventListener("message", ev => ...)` is the
+// standard's and takes one event object. They share a list so that the order
+// they run in is the order they were registered in, which is what the
+// specification requires of a program that mixes the two spellings.
+enum { TS_SHAPE_ARGS = 0, TS_SHAPE_EVENT = 1 };
+
+// `on`, `once`, `off` or the setter against one event's list, positionally.
 void tsi_listen(TsListener **head, void *cb, int32_t mode);
+// The same, for a listener that takes an event object.
+void tsi_listen_as(TsListener **head, void *cb, int32_t mode, int32_t shape);
 
 // Every listener on the list, in order.
 //
@@ -68,6 +91,36 @@ void tsi_emit_close(TsListener **head, double code, void *reason);
 // Whether anything is listening, which is what an emitter asks before it
 // builds the value it would otherwise hand over.
 int tsi_listening(const TsListener *head);
+
+// Which shapes are registered, as a bit per `TS_SHAPE_*`, so that zero is
+// nothing listening at all.
+//
+// One walk answering both questions an emitter has: whether to build the
+// value, and whether any of it has to become an event object. An emitter with
+// no standard listener then takes the same direct call it always did.
+int32_t tsi_listen_shapes(const TsListener *head);
+
+// The same four emits, for a list some of whose listeners were registered with
+// `addEventListener` and take an event object rather than the arguments.
+//
+// `event_of` is asked for that object at most once per emit and only where a
+// listener wants one, so an event nothing standard is listening for allocates
+// nothing; `event_drop` gives it back afterwards. Building it is the caller's
+// because what the object is differs per event, and the walk is this file's
+// because its rules do not.
+//
+// `TS_EMIT_HOOKS` is that triple, spelled once.
+#define TS_EMIT_HOOKS \
+  void *(*event_of)(void *ctx), void (*event_drop)(void *event), void *ctx
+
+void tsi_emit_at(TsListener **head, void *const *args, int32_t n,
+                 TS_EMIT_HOOKS);
+void tsi_emit0_at(TsListener **head, TS_EMIT_HOOKS);
+void tsi_emit1_at(TsListener **head, void *arg, TS_EMIT_HOOKS);
+void tsi_emit_data_at(TsListener **head, void *bytes, bool binary,
+                      TS_EMIT_HOOKS);
+void tsi_emit_close_at(TsListener **head, double code, void *reason,
+                       TS_EMIT_HOOKS);
 
 // Releases the list and everything on it. This is what breaks the cycle a
 // listener that captured its own emitter makes: an emitter calls it when it

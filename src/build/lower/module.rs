@@ -38,7 +38,11 @@ pub fn is_builtin<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> 
 }
 
 /// `module.builtinModules`, which is a property and so has no call to read.
-pub fn builtin_modules<'a>(b: &mut Builder<'a>, _span: Span) -> R<(RValue, Ty, Repr)> {
+pub fn builtin_modules<'a>(
+    b: &mut Builder<'a>,
+    _recv: Option<(Operand, Ty)>,
+    _span: Span,
+) -> R<(RValue, Ty, Repr)> {
     let list = list_of(b, &crate::api::node_modules());
     Ok((RValue::Use(list), Ty::Array(Box::new(Ty::Str)), Repr::F64))
 }

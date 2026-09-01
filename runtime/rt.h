@@ -113,6 +113,7 @@ enum {
   TS_OBJ_EVENTSOURCE = 0x75,
   TS_OBJ_BLOB = 0x71,
   TS_OBJ_TIMEOUT = 0x72,
+  TS_OBJ_EVENT = 0x76,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

@@ -390,11 +390,26 @@ impl<'a> Builder<'a> {
                     let recv = self.materialise(orv, ot, or_);
                     let (vrv, vt, vr) = self.expr_as(&a.right, &want, Repr::F64)?;
                     let v = self.materialise(vrv, vt, vr);
-                    let crate::api::Lower::Rt(name, _) = st.lower else {
+                    let crate::api::Lower::Rt(name, spec) = st.lower else {
                         return err(self.file, a.span,
                             format!("`{prop}` is declared but not implemented yet"));
                     };
-                    let rv = self.rt_call(name, vec![recv, v.clone()], Ty::Void, Repr::Int);
+                    // Through the spec rather than as `(receiver, value)`. A
+                    // setter may pass a constant the source never wrote,
+                    // which `ws.onmessage = f` does: it is the same
+                    // registration `addEventListener` is, in the mode that
+                    // replaces the last assignment rather than adding to it.
+                    let args = self.table_args(
+                        spec,
+                        &[v.clone()],
+                        1,
+                        Some(&recv),
+                        Some(t.inner()),
+                        a.span,
+                        (st.surface, st.name),
+                        &Ty::Void,
+                    )?;
+                    let rv = self.rt_call(name, args, Ty::Void, Repr::Int);
                     self.emit(StmtKind::Eval(rv));
                     return Ok((RValue::Use(v), want, Repr::F64));
                 }

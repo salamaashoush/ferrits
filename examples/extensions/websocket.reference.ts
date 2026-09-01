@@ -24,6 +24,9 @@ function say(s: string): void {
 let serverCode = -1;
 let clientCode = -1;
 let clientReason = "";
+// The port the second client connects to, recorded where the first one read
+// it: nothing prints it, a bound port being different every run.
+let listeningPort = 0;
 
 
 function checksum(b: Uint8Array): number {
@@ -195,18 +198,83 @@ const server = net.createServer((sock) => {
   });
 });
 
+let firstConversationDone = false;
 function bothClosed(): void {
-  if (serverCode < 0 || clientCode < 0) {
+  if (serverCode < 0 || clientCode < 0 || firstConversationDone) {
     return;
   }
+  firstConversationDone = true;
   say("server close " + String(serverCode));
   say("client close " + String(clientCode) + " " + clientReason);
-  server.close();
+  standardClient(listeningPort);
+}
+
+// The standard spelling of the same socket, which is what node's own
+// `WebSocket` global has and `ws`'s does not: `addEventListener`, the `on*`
+// setters, and a `MessageEvent` whose `data` is `string | ArrayBuffer | Blob`.
+// The client above is the `ws` spelling of the same four events. Both reach
+// one listener list per event, so a program may write either and a program
+// that writes both runs them in the order it registered them.
+//
+// It runs after the first conversation rather than beside it, because which
+// of two sockets reads a frame first is the engine's business and a
+// transcript across both would be a race.
+function standardClient(port: number): void {
+  const ws = new WebSocket("ws://127.0.0.1:" + String(port) + "/std");
+  say("std binaryType " + ws.binaryType);
+  ws.binaryType = "arraybuffer";
+  say("std binaryType " + ws.binaryType);
+
+  ws.addEventListener("open", (ev: Event) => {
+    say("std " + ev.type + " bubbles=" + String(ev.bubbles)
+      + " cancelable=" + String(ev.cancelable));
+    ws.send("hello");
+  });
+  // Registered and taken off again: `removeEventListener` matches by function
+  // identity, so this one never runs and the one above still does.
+  const ignored = (ev: Event): void => {
+    say("std this listener was removed " + ev.type);
+  };
+  ws.addEventListener("open", ignored);
+  ws.removeEventListener("open", ignored);
+
+  // Assigned twice, which the standard makes one slot rather than two
+  // registrations: the second assignment replaces the first, so a message is
+  // delivered once.
+  ws.onmessage = (): void => {
+    say("std this handler was replaced");
+  };
+  ws.onmessage = (ev: MessageEvent): void => {
+    const d = ev.data;
+    if (typeof d === "string") {
+      say("std text " + d
+        + " origin=" + String(ev.origin.startsWith("ws://127.0.0.1:"))
+        + " id=" + JSON.stringify(ev.lastEventId));
+      ws.send(new Uint8Array([1, 2, 3, 4]));
+      return;
+    }
+    if (d instanceof ArrayBuffer) {
+      say("std arraybuffer " + String(d.byteLength));
+      // The other binary shape, which is the socket's property rather than
+      // the message's: the same bytes arrive as a `Blob` from here on.
+      ws.binaryType = "blob";
+      ws.send(new Uint8Array([5, 6, 7, 8, 9]));
+      return;
+    }
+    say("std blob " + String(d.size));
+    ws.send("goodbye");
+  };
+  ws.onclose = (ev: CloseEvent): void => {
+    say("std " + ev.type + " " + String(ev.code) + " " + ev.reason
+      + " clean=" + String(ev.wasClean));
+    server.close();
+  };
 }
 
 server.on("listening", () => {
   const addr = server.address();
   const port = addr === null || typeof addr === "string" ? 0 : addr.port;
+  listeningPort = port;
   const ws = new WebSocket("ws://127.0.0.1:" + String(port) + "/chat", "greeting");
   ws.binaryType = "arraybuffer";
   say("client state " + String(ws.readyState));

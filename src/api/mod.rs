@@ -174,6 +174,11 @@ pub trait Ret {
     /// one: `Promise.any` needs an `AggregateError` to exist.
     fn has_class(&self, name: &str) -> bool;
     fn intern_shape(&mut self, fields: Vec<crate::infer::Field>) -> u32;
+    /// The general union, for a member whose result is one: `MessageEvent`'s
+    /// `data` is `string | ArrayBuffer | Blob` and the tags a sum hands its
+    /// members are the checker's, so the type cannot be written in the table
+    /// any more than a shape can.
+    fn intern_sum(&mut self, members: Vec<Ty>) -> Ty;
     /// The union `allSettled` answers an array of.
     fn settled_union(&mut self, value: Ty) -> Ty;
 }
@@ -429,6 +434,12 @@ macro_rules! t {
     ($r:expr, TlsServer) => { Ty::TlsServer };
     ($r:expr, SecureContext) => { Ty::SecureContext };
     ($r:expr, MatchResult) => { Ty::MatchResult };
+    // The Web platform's event objects, which is what `addEventListener` and
+    // the `on*` setters hand a listener.
+    ($r:expr, Event) => { Ty::Event };
+    ($r:expr, MessageEvent) => { Ty::MessageEvent };
+    ($r:expr, CloseEvent) => { Ty::CloseEvent };
+    ($r:expr, ErrorEvent) => { Ty::ErrorEvent };
     // What a listener taking a failure is handed. The program's own `Error`,
     // which is the one the runtime lays out from `ts_set_error_layout`.
     ($r:expr, Error) => { Ty::Class("Error".into()) };
@@ -548,7 +559,7 @@ macro_rules! members {
                 $(#[$meta])*
                 Member {
                     surface: $module,
-                    name: stringify!($name),
+                    name: bare(stringify!($name)),
                     params: |__r: &Ty| vec![$(t!(__r, $ptype)),*],
                     ret: |__r: &Ty| t!(__r, $ret),
                     min: min_of(stringify!($kind), &[$(stringify!($ptype)),*]),
@@ -563,6 +574,19 @@ macro_rules! members {
 
         pub static SURFACES: &[&str] = &[$($module),*];
     };
+}
+
+/// The name as the program spells it. A member whose name is a Rust keyword is
+/// written `r#type` in the table, and `stringify!` keeps the prefix.
+const fn bare(name: &'static str) -> &'static str {
+    let b = name.as_bytes();
+    if b.len() > 2 && b[0] == b'r' && b[1] == b'#' {
+        match name.split_at(2) {
+            (_, rest) => rest,
+        }
+    } else {
+        name
+    }
 }
 
 /// `fn` takes every parameter, `opt1`/`opt2` make that many required, and
@@ -623,6 +647,7 @@ mod diagnostics_channel;
 mod dns;
 mod error;
 pub mod event;
+mod webevent;
 mod events;
 mod filehandle;
 mod fs;
@@ -739,6 +764,7 @@ static TABLES: &[&[Member]] = &[
     util::MEMBERS,
     weak::MEMBERS,
     sse::MEMBERS,
+    webevent::MEMBERS,
     ws::MEMBERS,
     worker_threads::MEMBERS,
     zlib::MEMBERS,
@@ -1075,6 +1101,12 @@ fn own_surfaces_of(t: &Ty) -> &'static [&'static str] {
         // the runtime a double where the value is a counted pointer, which is
         // IR that verifies and then reads the wrong eight bytes.
         Ty::TypedArray(p) if p.is_big() => &["BigIntArray.prototype"],
+        // The three event subclasses, each of which is an `Event` as well:
+        // `type` is declared once and `code` is a `CloseEvent`'s alone, which
+        // is the same structure the typed array widths have.
+        Ty::MessageEvent => &["MessageEvent.prototype", "Event.prototype"],
+        Ty::CloseEvent => &["CloseEvent.prototype", "Event.prototype"],
+        Ty::ErrorEvent => &["ErrorEvent.prototype", "Event.prototype"],
         _ => &[],
     }
 }

@@ -49,8 +49,17 @@ impl<'a> Cx<'a> {
 pub type Lowering = for<'a> fn(&mut Builder<'a>, Cx<'a>) -> R<(RValue, Ty, Repr)>;
 
 /// A property whose value the compiler builds. There is no call to read one
-/// from, so it takes the span and nothing else.
-pub type PropLowering = for<'a> fn(&mut Builder<'a>, Span) -> R<(RValue, Ty, Repr)>;
+/// from, so it takes the receiver rather than a `Cx`.
+///
+/// `None` for a module's property, which has none: `module.builtinModules` is
+/// a list the compiler holds. A receiver is what `MessageEvent.data` needs,
+/// its value being read out of the event under whichever of three tags the
+/// box says.
+pub type PropLowering = for<'a> fn(
+    &mut Builder<'a>,
+    Option<(Operand, Ty)>,
+    Span,
+) -> R<(RValue, Ty, Repr)>;
 
 pub mod array;
 pub mod async_hooks;
@@ -83,6 +92,7 @@ pub mod querystring;
 pub mod readline;
 pub mod stdio;
 pub mod stream;
+pub mod webevent;
 pub mod string;
 pub mod subtle;
 pub mod text;

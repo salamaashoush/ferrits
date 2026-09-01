@@ -59,6 +59,9 @@ impl crate::api::Ret for RetCtx<'_, '_> {
     fn intern_shape(&mut self, fields: Vec<Field>) -> u32 {
         self.inf.intern_shape(fields)
     }
+    fn intern_sum(&mut self, members: Vec<Ty>) -> Ty {
+        Ty::Sum(self.inf.intern_sum(members))
+    }
     fn settled_union(&mut self, value: Ty) -> Ty {
         self.inf.settled_union(value)
     }
@@ -646,7 +649,11 @@ impl<'a> Infer<'a> {
         what: &str,
         span: Span,
     ) -> Ty {
-        let known = crate::api::event::names_on(surface).join("`, `");
+        // Which spelling, which decides the row: `on("message", ...)` takes
+        // the arguments and `addEventListener("message", ...)` takes one
+        // event object, and the same name names both.
+        let dom = crate::api::event::is_dom_method(what);
+        let known = crate::api::event::names_on(surface, dom).join("`, `");
         if c.arguments.len() != 2 {
             self.err(span, format!("`{what}` takes an event name and a listener"));
             return recv.clone();
@@ -676,7 +683,7 @@ impl<'a> Infer<'a> {
             );
             return recv.clone();
         };
-        let Some(ev) = crate::api::event::find(surface, &name) else {
+        let Some(ev) = crate::api::event::find(surface, &name, dom) else {
             self.err(
                 name_expr.span(),
                 format!("`{}` has no `{name}` event. One of `{known}`", self.a.show(recv)),
@@ -2208,6 +2215,26 @@ impl<'a> Infer<'a> {
         })
     }
 
+    /// The same for a property, which has no call to read arguments from.
+    ///
+    /// `MessageEvent.data` is the one: its result is a union, and a union is
+    /// interned per program, so the table can no more write it than it can
+    /// write a shape. Without this the declared `_` was the answer, and `_` is
+    /// `void`.
+    pub(super) fn prop_rule(&mut self, m: &'static crate::api::Member) -> Option<Ty> {
+        let rule = m.ret_from?;
+        let answer = {
+            let mut cx = RetCtx {
+                inf: self,
+                args: Vec::new(),
+                type_args: Vec::new(),
+                names: Vec::new(),
+            };
+            rule(&mut cx)
+        };
+        Some(answer.unwrap_or(Ty::Num))
+    }
+
     /// `hint` is what the position the call sits in expects, where it says
     /// anything. Only one member reads it: `Array.from({ length: n })` has
     /// nothing in its argument to say what the array holds, and TypeScript
@@ -3096,9 +3123,18 @@ impl<'a> Infer<'a> {
             // Node's five spellings of two operations: `addListener` is `on`
             // and `removeListener` is `off`, which node documents as aliases
             // and programs use interchangeably.
-            if matches!(prop.as_str(), "on" | "once" | "off" | "addListener" | "removeListener") {
+            if matches!(
+                prop.as_str(),
+                "on" | "once"
+                    | "off"
+                    | "addListener"
+                    | "removeListener"
+                    | "addEventListener"
+                    | "removeEventListener"
+            ) {
                 if let Some(surface) = crate::api::surface_of(&recv) {
-                    if !crate::api::event::names_on(surface).is_empty() {
+                    let dom = crate::api::event::is_dom_method(&prop);
+                    if !crate::api::event::names_on(surface, dom).is_empty() {
                         return self.tc_listener(surface, &recv, c, &prop, m.span);
                     }
                 }

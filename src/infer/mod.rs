@@ -261,6 +261,17 @@ impl Analysis {
         }
     }
 
+    /// The sum a set of members makes, where the checker already interned one.
+    ///
+    /// The builder's side of `intern_sum`: a member whose result is a union
+    /// answers one the checker made when it typed the read, and making a
+    /// second here would hand the value tags nothing else uses.
+    pub fn sum_of(&self, members: &[Ty]) -> Option<u32> {
+        let mut want = members.to_vec();
+        want.sort();
+        self.sums.iter().position(|s| s.members == want).map(|i| i as u32)
+    }
+
     /// Whether this layout is a set of methods and nothing else, which is
     /// what a type a value satisfies by having them looks like.
     ///

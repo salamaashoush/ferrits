@@ -1908,7 +1908,7 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call(helper, args, ret.clone(), Repr::F64);
                 Ok((rv, ret, Repr::F64))
             }
-            crate::api::Lower::CustomProp(f) => f(self, span),
+            crate::api::Lower::CustomProp(f) => f(self, None, span),
             // Settled by the platform this is being compiled for, so the
             // read is the value. An integer literal keeps the integer
             // representation it was written with; everything else is what a

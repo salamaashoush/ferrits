@@ -9,14 +9,12 @@
 //! `close` and `error`, and nothing a program can add to. That was checked
 //! rather than assumed, exactly as it was for `http.ClientRequest`.
 //!
-//! **A message is bytes and a flag.** That is the shape `ws` has had since
-//! version 8 and it is the one that can be typed here: the Web standard's
-//! `MessageEvent.data` is `string | ArrayBuffer | Blob`, which is a union this
-//! compiler does not have, so `onmessage`, `addEventListener` and the event
-//! object are refused by name rather than answered as one of the three. What
-//! node's own `WebSocket` global shares with this one -- the constructor,
-//! `send`, `close`, `readyState`, `url`, `protocol`, `bufferedAmount` and the
-//! four ready-state constants -- behaves the way node's does.
+//! **Both spellings are built.** `ws`'s hands a `message` listener the bytes
+//! and a flag; the standard's hands it a `MessageEvent` whose `data` is
+//! `string | ArrayBuffer | Blob`, which `Ty::Sum` is and which is why this
+//! surface waited. They share one listener list per event, so a program that
+//! mixes them runs its listeners in the order it registered them, and the
+//! event object is built inside the walk only where something wants one.
 
 use super::*;
 
@@ -98,18 +96,52 @@ members! {
         opt0 pong(Bytes) -> Void =
             Lower::Rt("ts_ws_pong", &[Recv, AtOr(0, Lit::Undef)]);
 
-        // Declared and refused by name. `MessageEvent` carries a `data` that
-        // is `string | ArrayBuffer | Blob`, and there is no union here that
-        // holds a string beside a typed array; `binaryType` is the property
-        // that would decide between the last two and it decides it for the
-        // socket rather than for a message, so it cannot make one decidable
-        // either. The `message` event above is the same information with the
-        // choice made at compile time.
-        fn addEventListener(Str, _) -> Void = Lower::Todo;
-        fn removeEventListener(Str, _) -> Void = Lower::Todo;
-        prop binaryType() -> Str = Lower::Todo;
-        set binaryType(Str) -> Void = Lower::Todo;
+        // The standard's spelling of the same four events, which is what
+        // node's own `WebSocket` global has and `ws`'s does not. A listener
+        // registered here takes an event object rather than the arguments,
+        // and both spellings share one list so that they run in the order
+        // they were registered in.
+        //
+        // The name decides the listener's parameter exactly as it does for
+        // `on`, and `src/api/event.rs` is the same table with the standard's
+        // half of it marked: `open` is handed an `Event`, `message` a
+        // `MessageEvent`, `close` a `CloseEvent` and `error` an `ErrorEvent`.
+        fn addEventListener(Str, _) -> Void =
+            Lower::Custom(crate::build::lower::event::on);
+        fn removeEventListener(Str, _) -> Void =
+            Lower::Custom(crate::build::lower::event::on);
 
+        // Which of `MessageEvent.data`'s two binary shapes a binary frame
+        // arrives as. Node defaults to `"blob"` and so does this, and a value
+        // that is neither name is ignored rather than refused, which is what
+        // node does: both read off node 26 rather than out of the standard.
+        prop binaryType() -> Str = Lower::Rt("ts_ws_binary_type", &[Recv]);
+        set binaryType(Str) -> Void =
+            Lower::Rt("ts_ws_set_binary_type", &[Recv, At(0)]);
+
+        // The event handler attributes. Assigning one replaces the last
+        // assignment in place rather than registering a second listener,
+        // which is what the standard says and is the `TS_LISTEN_SET` mode the
+        // constant below passes; a listener added with `addEventListener`
+        // either side of it keeps its position.
+        set onopen((Fn(Event) -> Void)) -> Void =
+            Lower::Rt("ts_ws_add_open", &[Recv, At(0), Const(F(3.0)), Ops]);
+        set onmessage((Fn(MessageEvent) -> Void)) -> Void =
+            Lower::Rt("ts_ws_add_message", &[Recv, At(0), Const(F(3.0)), Ops]);
+        set onclose((Fn(CloseEvent) -> Void)) -> Void =
+            Lower::Rt("ts_ws_add_close", &[Recv, At(0), Const(F(3.0)), Ops]);
+        set onerror((Fn(ErrorEvent) -> Void)) -> Void =
+            Lower::Rt("ts_ws_add_error", &[Recv, At(0), Const(F(3.0)), Ops]);
+
+        // Reading one back, which node answers the function or null for. A
+        // listener list holds closures the runtime cannot hand back as
+        // values: what it has is the code pointer and the environment, and
+        // the type they were compiled at is the listener's rather than
+        // anything a program could name.
+        prop onopen() -> Void = Lower::Todo;
+        prop onmessage() -> Void = Lower::Todo;
+        prop onclose() -> Void = Lower::Todo;
+        prop onerror() -> Void = Lower::Todo;
     }
 
     // `new WebSocketServer({ port })`, which is the `ws` package's shape.

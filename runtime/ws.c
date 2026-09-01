@@ -26,7 +26,10 @@
 // three and calling it the other.
 #include "async.h"
 #include "collections.h"
+#include "arraybuffer.h"
+#include "blob.h"
 #include "emitter.h"
+#include "event.h"
 #include "except.h"
 #include "http.h"
 #include "net.h"
@@ -41,6 +44,9 @@
 #include <string.h>
 
 enum { WS_CONNECTING = 0, WS_OPEN = 1, WS_CLOSING = 2, WS_CLOSED = 3 };
+
+// What `binaryType` names. Zero is node's default.
+enum { WS_BINARY_BLOB = 0, WS_BINARY_ARRAYBUFFER = 1 };
 
 enum {
   WS_CONT = 0x0,
@@ -213,6 +219,12 @@ struct TsWs {
   // for the server to close the connection". The answer is queued rather than
   // written, so this is what carries the decision to `ws_write_settled`.
   int32_t close_after_write;
+
+  // Which of `MessageEvent.data`'s two binary shapes this socket hands over,
+  // which the standard makes a property of the socket rather than of the
+  // message. Node defaults to "blob", read off `new WebSocket(url)` rather
+  // than assumed, and zero is that.
+  int32_t binary_type;
 
   TsListener *on_open;
   TsListener *on_message;
@@ -566,12 +578,103 @@ static TsString *ws_str_utf8(const char *p, size_t n) {
   return tsi_str_known(out, (int64_t)n, u16);
 }
 
+// --------------------------------------------- the standard event spelling
+//
+// A listener registered with `addEventListener` or through an `on*` setter
+// takes an event object where a `ws`-shaped one takes the same information
+// positionally. Both are on the one list, so which of the two a listener is
+// travels with it and they run in the order they were registered in;
+// `runtime/emitter.c` walks that list and asks here for the object, at most
+// once per emit and only where a listener wants one.
+//
+// So an `on("message")` socket allocates nothing extra, which is what the
+// broadcast benchmark measures, and an `onmessage` one allocates one event.
+typedef struct WsEvent {
+  TsWs *w;
+  TsArray *bytes;
+  int bin;
+  // Held by the emit that is running, which handed the same object to the
+  // positional listeners.
+  void *error;
+} WsEvent;
+
+// The scheme, host and port this socket connected to, which is what node
+// fills `MessageEvent.origin` with: everything before the path. A socket a
+// server accepted has no URL of its own and answers the empty string, node
+// having no server for that to disagree with.
+static TsString *ws_origin(TsWs *w) {
+  if (!w->url || w->url->len == 0) return ts_str_new_lit("");
+  const char *d = tsi_bytes(w->url);
+  size_t n = (size_t)w->url->len;
+  size_t i = 0;
+  for (int slashes = 0; i < n; i++) {
+    if (d[i] == '/' && ++slashes == 3) break;
+  }
+  TsString *out = ws_str_utf8(d, i);
+  return out ? out : ts_str_new_lit("");
+}
+
+static void *ws_open_event(void *ctx) {
+  (void)ctx;
+  return tsi_event_new("open");
+}
+
+// Which of `data`'s three a message is: text is a string, and binary is
+// whichever of the other two `binaryType` names.
+static void *ws_message_event(void *ctx) {
+  WsEvent *e = ctx;
+  const char *p = e->bytes->data;
+  int64_t n = e->bytes->len;
+  TsString *origin = ws_origin(e->w);
+  int32_t kind = TS_EVDATA_STRING;
+  void *data;
+  if (!e->bin) {
+    TsString *text = ws_str_utf8(p, (size_t)n);
+    data = text ? text : ts_str_new_lit("");
+  } else if (e->w->binary_type == WS_BINARY_ARRAYBUFFER) {
+    kind = TS_EVDATA_BUFFER;
+    data = tsi_buffer_of(p, n);
+  } else {
+    kind = TS_EVDATA_BLOB;
+    data = tsi_blob_of(p, n, NULL);
+  }
+  TsEvent *ev = tsi_message_event(kind, data, origin, NULL);
+  // The event took a reference of its own to both, so these are this
+  // function's to give back.
+  switch (kind) {
+    case TS_EVDATA_STRING: ts_str_drop(data); break;
+    case TS_EVDATA_BUFFER: ts_buffer_drop(data); break;
+    default: ts_blob_drop(data); break;
+  }
+  ts_str_drop(origin);
+  return ev;
+}
+
+static void *ws_close_event(void *ctx) {
+  WsEvent *e = ctx;
+  return tsi_close_event(e->w->close_code, e->w->close_reason, e->w->clean);
+}
+
+// `message` is empty, which is node's: undici fills neither it nor the
+// `Error` it hands over, and `new WebSocket("ws://127.0.0.1:9/")` answers
+// `""` for both against node 26. What this end knows about the failure is in
+// the `Error`, which is the same object the `ws` spelling's `error` listener
+// is handed and is where a program that wants the reason reads it.
+static void *ws_error_event(void *ctx) {
+  WsEvent *e = ctx;
+  return tsi_error_event(NULL, e->error);
+}
+
+static void ws_event_drop(void *ev) { ts_event_drop(ev); }
+
 static void ws_emit_error(TsWs *w, const char *msg) {
   if (!tsi_listening(w->on_error)) return;
   // The error is handed over rather than lent: a listener that keeps it holds
   // the only reference, and dropping it here would be a use after free the
   // moment one did.
-  tsi_emit1(&w->on_error, tsi_error_new(msg));
+  void *err = tsi_error_new(msg);
+  WsEvent e = {.w = w, .bytes = NULL, .bin = 0, .error = err};
+  tsi_emit1_at(&w->on_error, err, ws_error_event, ws_event_drop, &e);
 }
 
 // The terminal state, which is where the listener lists go back.
@@ -607,7 +710,9 @@ static void ws_finish(TsWs *w) {
   if (tsi_listening(w->on_close)) {
     TsString *reason = w->close_reason ? w->close_reason : ts_str_new_lit("");
     ts_str_dup(reason);
-    tsi_emit_close(&w->on_close, (double)w->close_code, reason);
+    WsEvent e = {.w = w, .bytes = NULL, .bin = 0, .error = NULL};
+    tsi_emit_close_at(&w->on_close, (double)w->close_code, reason,
+                      ws_close_event, ws_event_drop, &e);
     ts_str_drop(reason);
     if (!w->close_reason) ts_str_drop(reason);
   }
@@ -742,6 +847,7 @@ static void ws_fail(TsWs *w, uint16_t code, const char *why) {
 // what `ws` hands a listener beside the payload.
 static void ws_parse(TsWs *w);
 static void ws_pump(TsWs *w);
+static void ws_emit_message(TsWs *w, TsArray *bytes, int bin);
 
 // An event held for a turn of its own, which is what `ws`'s
 // `allowSynchronousEvents` turned off asks for. `kind` is which of the three
@@ -769,7 +875,7 @@ static void ws_late_run(void *p) {
   w->deferring = 0;
   if (w->state == WS_CLOSED) return;
   if (l->kind == WS_LATE_MESSAGE) {
-    tsi_emit_data(&w->on_message, l->bytes, l->bin != 0);
+    ws_emit_message(w, l->bytes, l->bin);
   } else {
     tsi_emit1(l->kind == WS_LATE_PING ? &w->on_ping : &w->on_pong, l->bytes);
   }
@@ -797,11 +903,20 @@ static void ws_later(TsWs *w, TsArray *bytes, int32_t kind, int32_t bin) {
   tsi_defer(ws_late_run, l, ws_late_drop);
 }
 
+// One message to both shapes of listener. The event is built inside the walk
+// and only where something is registered for one, so the `ws` spelling costs
+// exactly what it did.
+static void ws_emit_message(TsWs *w, TsArray *bytes, int bin) {
+  WsEvent e = {.w = w, .bytes = bytes, .bin = bin, .error = NULL};
+  tsi_emit_data_at(&w->on_message, bytes, bin != 0, ws_message_event,
+                   ws_event_drop, &e);
+}
+
 static void ws_deliver(TsWs *w, const unsigned char *p, size_t n, int bin) {
   if (!tsi_listening(w->on_message)) return;
   TsArray *bytes = ts_array_new(1, (int64_t)n, NULL);
   if (n) memcpy(bytes->data, p, n);
-  if (w->sync_events) tsi_emit_data(&w->on_message, bytes, bin != 0);
+  if (w->sync_events) ws_emit_message(w, bytes, bin);
   else ws_later(w, bytes, WS_LATE_MESSAGE, bin);
   ts_array_drop(bytes);
 }
@@ -1474,7 +1589,8 @@ static int ws_check_response(TsWs *w, size_t *used) {
     return -1;
   }
   w->state = WS_OPEN;
-  tsi_emit0(&w->on_open);
+  WsEvent open = {.w = w, .bytes = NULL, .bin = 0, .error = NULL};
+  tsi_emit0_at(&w->on_open, ws_open_event, ws_event_drop, &open);
   return 1;
 }
 
@@ -1691,7 +1807,8 @@ void *tsi_ws_adopt(int fd, void *tls, const TsTlsOps *ops, const char *key,
 void tsi_ws_start(void *p) {
   TsWs *w = p;
   if (w->state == WS_CLOSED) return;
-  tsi_emit0(&w->on_open);
+  WsEvent open = {.w = w, .bytes = NULL, .bin = 0, .error = NULL};
+  tsi_emit0_at(&w->on_open, ws_open_event, ws_event_drop, &open);
   if (w->acc_len) ws_parse(w);
   ws_pump(w);
 }
@@ -1955,6 +2072,45 @@ void ts_ws_on_error(void *w, void *cb, double mode, const TsElemOps *ops) {
   (void)ops;
   tsi_listen(&((TsWs *)w)->on_error, cb, (int32_t)mode);
 }
+// The standard's spelling of the same four. One helper per event as the
+// positional ones are, differing only in the shape the listener is registered
+// under; `TS_LISTEN_SET` is what an `on*` setter passes, which replaces the
+// last assignment in place rather than adding a second listener.
+void ts_ws_add_open(void *w, void *cb, double mode, const TsElemOps *ops) {
+  (void)ops;
+  tsi_listen_as(&((TsWs *)w)->on_open, cb, (int32_t)mode, TS_SHAPE_EVENT);
+}
+void ts_ws_add_message(void *w, void *cb, double mode, const TsElemOps *ops) {
+  (void)ops;
+  tsi_listen_as(&((TsWs *)w)->on_message, cb, (int32_t)mode, TS_SHAPE_EVENT);
+}
+void ts_ws_add_close(void *w, void *cb, double mode, const TsElemOps *ops) {
+  (void)ops;
+  tsi_listen_as(&((TsWs *)w)->on_close, cb, (int32_t)mode, TS_SHAPE_EVENT);
+}
+void ts_ws_add_error(void *w, void *cb, double mode, const TsElemOps *ops) {
+  (void)ops;
+  tsi_listen_as(&((TsWs *)w)->on_error, cb, (int32_t)mode, TS_SHAPE_EVENT);
+}
+
+// `binaryType`, which decides which of `MessageEvent.data`'s two binary
+// shapes this socket hands over. A value that is neither name is ignored,
+// which is what node does rather than throwing: measured, not read.
+TsString *ts_ws_binary_type(TsWs *w) {
+  return ts_str_new_lit(w->binary_type == WS_BINARY_ARRAYBUFFER ? "arraybuffer"
+                                                                : "blob");
+}
+
+void ts_ws_set_binary_type(TsWs *w, TsString *v) {
+  if (!v) return;
+  const char *d = tsi_bytes(v);
+  if (v->len == 11 && memcmp(d, "arraybuffer", 11) == 0) {
+    w->binary_type = WS_BINARY_ARRAYBUFFER;
+  } else if (v->len == 4 && memcmp(d, "blob", 4) == 0) {
+    w->binary_type = WS_BINARY_BLOB;
+  }
+}
+
 void ts_ws_on_ping(void *w, void *cb, double mode, const TsElemOps *ops) {
   (void)ops;
   tsi_listen(&((TsWs *)w)->on_ping, cb, (int32_t)mode);
