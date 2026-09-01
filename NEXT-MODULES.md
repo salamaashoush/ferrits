@@ -584,32 +584,46 @@ in another. It settles in the same rounds as a parameter and drives them
 jointly: a write's argument cannot be typed until the names around it have
 types.
 
-**Where that stops, and it is worth writing down.** A container reached only
-through a different binding is out of reach. `clap-ts`'s parser threads one
-`state` object through every helper:
+**A value is followed into the calls it is handed to.** `clap-ts`'s parser
+threads one `state` through every helper, so `state.warnings.push(msg)` is
+written inside `applyFlagOnly(spec, negated, state)` where `state` is a
+parameter and therefore a different symbol. `carried_to` follows the value one
+call at a time, which is exact rather than an alias analysis: the call says
+which parameter the value became, and this compiler has every call. A value
+that reaches a field, a container or a closure on the way is not followed.
 
-```
-const state = { errors: [], warnings: [], explicitlySet: new Set(), ... };
-...
-function applyFlagOnly(spec, negated, state) { state.warnings.push(msg); }
-```
+### What actually caps this, which is not missing information
 
-`state.errors.push` is written in the function that built the literal and
-settles; `state.warnings.push` is written inside `applyFlagOnly`, where `state`
-is a parameter and therefore a different symbol, and nothing attributes it
-back. Following it would mean an alias analysis over every value a field can be
-reached through, which is a different pass from this one and a much larger
-one. `tsc` itself only knows the answer because the source said
-`const state: ParseState = {...}`, and `ParseState` is internal so the `.d.ts`
-does not carry it.
-
-**So `clap-ts@0.3.0` stops at eleven diagnostics over seven helpers**,
+`clap-ts@0.3.0` stops at **eight** diagnostics over six helpers:
 `applyFlagOnly`, `byDisplayOrder`, `fail`, `formatFlagForError`,
-`handleHelpRequest`, `renderAlignedEntries` and `wrapText`, every one of them
-downstream of a field of that `state`. That is the honest end of what a
-published `dist` can be read from, and it is the argument for the section
-below: a package that ships what it was built from has none of this, and
-`clap-ts@0.4.0` compiles and runs.
+`handleHelpRequest` and `renderAlignedEntries`. Every one is the same thing,
+and it is not that the `dist` fails to say:
+
+**Nothing here revises.** A parameter settles once and is frozen; an
+unannotated return is read once and never read again. That is what makes the
+loop terminate and what makes the whole mechanism additive, and it is also the
+ceiling. `resolveHelpTarget`'s parameters settle in one round, so its body is
+walked in the next, so `return { command, parentNames }` was read a round
+before those two names had types, and the shape of numbers it answered is the
+one it keeps. Downstream, `handleHelpRequest(target.command, ...)` reports
+being passed a number.
+
+Two ways out were tried and measured, and both are recorded here because they
+look obviously right and are not:
+
+- **Hold `infer_returns` until the body has been walked once.** Eight
+  diagnostics became twenty. Delaying it leaves every caller reading `void`
+  for a round, and the cascade stalls before it starts.
+- **Let an unsettled container answer `never` rather than the `number[]` its
+  refusal falls back to.** Also twenty. Fewer wrong answers means fewer
+  answers, and a function settles only when every one of its parameters has
+  one, so a single placeholder holds up the whole signature and everything
+  under it.
+
+Getting the last six wants a fixpoint that may *revise* an answer when
+something it rested on improves, which is a different thing to build and a
+different thing to argue terminates. It is not a small change to this one and
+it should not be made to look like one.
 
 ### The source a package can ship instead
 
