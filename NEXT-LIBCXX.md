@@ -238,6 +238,23 @@ What does change is narrower and worth naming:
   two sets it to 1 or 0 rather than to a filter index. Nothing does, and
   `emit.rs` is where that would change.
 
+## What has not been run, and on what
+
+Linux x86-64 only. This project is developed on macOS, and `justfile`'s `linux`
+recipe exists because the platform nobody is sitting on is the one that rots.
+Here it is the other way round, so what wants a run on a Mac before it is
+believed:
+
+- `personality.c` on arm64, where `__builtin_eh_return_data_regno(0)` and `(1)`
+  are `x0` and `x1` rather than `rax` and `rdx`, and where `_Unwind_SetIP`
+  meets pointer authentication. The LSDA format itself is the same.
+- `nested_foreign_catch.sh`, which now selects `-lc++abi` on Darwin and
+  `-lstdc++` elsewhere. The Darwin half of that selection is the half that has
+  not run since it was written, which is exactly the failure this commit found
+  in the other direction.
+- `-lc++` rather than `-lstdc++`: macOS ships libc++ either way, so the link
+  line is unchanged there and only `ada` should still reach it.
+
 ## What is left, and it is not the unwinder
 
 `ada` is the whole of the remaining C++, and it is a different size of problem:
