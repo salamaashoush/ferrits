@@ -62,8 +62,8 @@ UNITS=$(sed -n '/^const RUNTIME_UNITS/,/^];/p' src/main.rs \
 [ -n "$UNITS" ] || { echo "cannot read RUNTIME_UNITS from src/main.rs" >&2; exit 1; }
 # The vendored ones, read from the same file and compiled without this
 # project's warnings, exactly as `src/main.rs` compiles them.
-VENDOR=$(sed -n '/^const VENDOR_UNITS/,/;$/p' src/main.rs \
-         | grep -o '"[a-z_/.]*\.c"' | tr -d '"' | tr '\n' ' ')
+VENDOR=$(sed -n '/^const VENDOR_UNITS/,/^];/p' src/main.rs \
+         | grep -oE '"[A-Za-z0-9_/.-]*\.c"' | tr -d '"' | tr '\n' ' ')
 [ -n "$VENDOR" ] || { echo "cannot read VENDOR_UNITS from src/main.rs" >&2; exit 1; }
 # The C++ ones, read the same way. They are why the link line here asks for
 # the C++ standard library. Both extensions, because the vendored fdlibm is a
@@ -121,7 +121,7 @@ fail=0
 # Somebody else's code first, with the warnings off. `-Werror` over a generated
 # parser reports things nobody here can act on.
 # The same set `vendor_include` passes; see the note in ../run.sh.
-INC="-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada -Iruntime/vendor/boringssl/include -Iruntime/vendor/boringssl"
+INC="-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada -Iruntime/vendor/boringssl/include -Iruntime/vendor/boringssl -Iruntime/vendor/zlib-ng"
 VOBJ=""
 for f in $vendor; do
   o="/tmp/$(basename "$f").o"

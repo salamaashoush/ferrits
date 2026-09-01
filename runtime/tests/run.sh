@@ -20,7 +20,14 @@ mapfile -t UNITS < <(sed -n '/^const RUNTIME_UNITS/,/^];/p' src/main.rs \
 # `src/main.rs` compiles it. Turning `-Werror` on a vendored parser reports
 # things nobody here can act on, and it did: every test above failed to build
 # over a signedness conversion in a file this repository does not edit.
-VENDOR=(runtime/vendor/picohttpparser/picohttpparser.c)
+# The vendored C, read from `src/main.rs` rather than listed here. It was one
+# name for a long time and is twenty-eight since zlib-ng arrived; a second copy
+# of the list is what stopped every one of these tests linking, because the
+# archive's own copies are bitcode and this link has no LTO plugin.
+mapfile -t VENDOR < <(sed -n '/^const VENDOR_UNITS/,/^];/p' src/main.rs \
+                      | grep -oE '"[A-Za-z0-9_/.-]*\.c"' | tr -d '"' \
+                      | sed 's|^|runtime/|')
+[ ${#VENDOR[@]} -gt 0 ] || { echo "cannot read VENDOR_UNITS from src/main.rs" >&2; exit 1; }
 # The C++ half, read from `src/main.rs` for the reason the C list is. It takes
 # the C++ standard and none of the feature macros: those narrow what libc
 # declares, which is the C half's business and not libc++'s.
@@ -54,7 +61,8 @@ FEATURES+=("-DTSLLVM_NODE_VERSION=\"$NODE_VERSION\"")
 # which is why adding BoringSSL there and not here stopped every one of these
 # tests compiling: `crypto.c` includes <openssl/digest.h> like any other unit.
 INC=(-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada
-     -Iruntime/vendor/boringssl/include -Iruntime/vendor/boringssl)
+     -Iruntime/vendor/boringssl/include -Iruntime/vendor/boringssl
+     -Iruntime/vendor/zlib-ng)
 # `crypto.c` calls into BoringSSL, so these have to link it. Rather than
 # compile 405 more translation units here, ask the compiler for the archive it
 # already built: every `ts_` symbol is defined by the objects above, so the
@@ -64,10 +72,16 @@ BSSL=$(cargo run --release --quiet -- warm 2>/dev/null | tail -1)
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 fail=0
 
-if ! $CC -O2 -std=c23 "${FEATURES[@]}" \
-     -c "${VENDOR[@]}" -o "$out/vendor.o" 2>"$out/verr"; then
-  echo "FAIL  the vendored parser"; sed -n 1,3p "$out/verr"; exit 1
-fi
+# One object each rather than one for all of them: `-o` takes a single output,
+# and this was one source file until zlib-ng arrived.
+VOBJ=()
+for f in "${VENDOR[@]}"; do
+  o="$out/$(echo "$f" | tr / _).o"
+  if ! $CC -O2 -std=c23 "${FEATURES[@]}" "${INC[@]}" -c "$f" -o "$o" 2>"$out/verr"; then
+    echo "FAIL  $f"; sed -n 1,3p "$out/verr"; exit 1
+  fi
+  VOBJ+=("$o")
+done
 CXXOBJ=()
 for f in "${VENDOR_CXX[@]}"; do
   o="$out/$(basename "$f").o"
@@ -88,7 +102,7 @@ for t in runtime/tests/*_test.c; do
         -Wcast-function-type-strict -Wmissing-variable-declarations \
         -Wmissing-noreturn -Werror \
         "${INC[@]}" \
-        "$t" "${UNITS[@]}" "$out/vendor.o" "${CXXOBJ[@]}" "$BSSL" -lm $CXXLIB \
+        "$t" "${UNITS[@]}" "${VOBJ[@]}" "${CXXOBJ[@]}" "$BSSL" -lm $CXXLIB \
         -o "$out/$n" 2>"$out/err"; then
     echo "FAIL  $n (compile)"; sed -n 1,3p "$out/err"; fail=1; continue
   fi

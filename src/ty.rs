@@ -214,6 +214,14 @@ pub enum Ty {
     /// The certificate, the key and the roots a connection is made from, which
     /// a server holds once for every connection it accepts.
     SecureContext,
+    /// A compression stream fed a chunk at a time, which is what an HTTP body
+    /// wants: the answer is produced as the input arrives rather than after
+    /// all of it has.
+    ///
+    /// One type over both directions, unlike `Hash` and `Hmac`: what may be
+    /// asked of a deflater and an inflater is the same list, and which one it
+    /// is, is settled by the call that made it.
+    Zlib,
     /// A Web Crypto key: the bytes of a secret one or the `EVP_PKEY` of an
     /// asymmetric one, plus what it is for.
     ///
@@ -931,6 +939,7 @@ impl std::fmt::Display for Ty {
             Ty::Hash => f.write_str("Hash"),
             Ty::Hmac => f.write_str("Hmac"),
             Ty::CryptoKey => f.write_str("CryptoKey"),
+            Ty::Zlib => f.write_str("Zlib"),
             Ty::TlsSocket => f.write_str("TLSSocket"),
             Ty::TlsServer => f.write_str("tls.Server"),
             Ty::SecureContext => f.write_str("SecureContext"),
@@ -1053,6 +1062,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::TlsSocket, Some("TLSSocket.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
     b(Ty::TlsServer, Some("tls.Server.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
     b(Ty::SecureContext, Some("SecureContext.prototype"), ("ts_tlsctx_dup", "ts_tlsctx_drop"), "@ts_elem_tlsctx"),
+    b(Ty::Zlib, Some("Zlib.prototype"), ("ts_zlib_dup", "ts_zlib_drop"), "@ts_elem_zlib"),
 ];
 
 /// The row for a type, where it is one of these.

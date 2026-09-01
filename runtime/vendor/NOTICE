@@ -99,9 +99,50 @@ object.
 
 It is C++, and it does not put the C++ standard library back. Built
 `-fno-exceptions -fno-rtti` it reaches for nothing there by name; what is left
-is two symbols the compiler emits calls to on its own, which `runtime/cxxshim.cc`
-answers. A program that hashes or opens a connection carries no `__cxa_*`
+is three symbols the compiler emits calls to on its own, which
+`runtime/cxxshim.cc` answers. A program that hashes or opens a connection carries no `__cxa_*`
 symbol and no libstdc++, exactly as one that does neither.
 
 `NEXT-TLS.md` carries the size ladder, from the 2,608,784 bytes a stock cmake
 build produces to the 1,408,104 this one does, and what each flag was worth.
+
+
+zlib-ng/ is copied from zlib-ng/zlib-ng at 8558c81 (31 August 2026), under the
+zlib licence, which is beside the sources. It is `node:zlib` and it is what
+HTTP content encoding will want.
+
+zlib-ng rather than zlib, which was a measurement rather than a preference.
+Both built `-O2` by clang and run over the same 4 MB of HTTP-shaped text on
+this machine, best of five:
+
+                          level 1                    level 6
+                   deflate    inflate   ratio  deflate    inflate  ratio
+    zlib           322.9      738.8     0.164   64.2      1155.1   0.109
+    zlib-ng, this 1037.7     1541.5     0.220   84.4      2537.0   0.108
+    zlib-ng, SIMD  752.3     2838.1     0.220   78.4      4645.5   0.108
+
+The middle row is what is vendored: zlib-ng's portable C, with no runtime CPU
+dispatch and no per-file vector flags. It is 3.2x zlib compressing at level 1,
+1.3x at level 6, and 2.2x inflating, at the same ratio at the level anything
+uses. The bottom row is zlib-ng's own vector build, which is another 1.8x
+inflating and would cost twenty more translation units, a CPU feature table and
+a flag set per file; it is also *slower* compressing at level 1 on this data,
+which is what its SSE2 `compare256` does against the C one here.
+
+What it does not match is zlib's ratio at level 1. zlib-ng's level 1 is a
+different algorithm, `deflate_quick`, aimed at throughput; on 190 KB of this
+project's own prose it writes 0.5607 of the input where zlib writes 0.4191,
+which is 34% more bytes for 3.2x the speed. At the default level the two agree:
+0.3718 against 0.3679, about 1%. A program that writes `level: 1` and cares
+about the size should write a higher one, and that is a difference from node
+rather than a bug in either.
+
+What that costs to vendor is a directory of C and three generated headers.
+`zconf-ng.h` is its `.in` file unchanged, `zlib-ng.h` is its `.in` file with the
+one empty symbol prefix substituted, and `zlib_name_mangling-ng.h` is empty
+because no prefix is set. So no cmake, and `VENDOR_UNITS` is the file list.
+
+The `arch/x86`, `arch/arm` and `arch/power` directories hold one header each
+and no code: `inftrees.c` includes the platform's intrinsics header whenever
+the compiler targets that platform, which is not the same question as whether
+the vector kernels are built.

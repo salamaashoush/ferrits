@@ -170,6 +170,7 @@ mod text;
 mod tls;
 mod url;
 mod wasm;
+mod zlib;
 
 /// One table per surface, so a helper's signature sits beside the members
 /// that call it rather than in a list of four hundred.
@@ -205,6 +206,7 @@ static TABLES: &[&[Rt]] = &[
     tls::MEMBERS,
     url::MEMBERS,
     wasm::MEMBERS,
+    zlib::MEMBERS,
 ];
 
 pub fn all() -> impl Iterator<Item = &'static Rt> {
@@ -295,7 +297,7 @@ pub fn check_abi(ir: &str) -> Vec<String> {
 /// rest are blocking syscalls that return before they answer, which is a
 /// different thing from work the loop has to come back to.
 const LOOP_UNITS: &[&str] =
-    &["async.c", "dgram.c", "dns.c", "fs.c", "http.c", "net.c", "stream.c", "subtle.c", "tls.c"];
+    &["async.c", "dgram.c", "dns.c", "fs.c", "http.c", "net.c", "stream.c", "subtle.c", "tls.c", "zlib.c"];
 
 /// Whether every helper's `LOOP` flag agrees with the unit that defines it.
 ///

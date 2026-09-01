@@ -1159,9 +1159,9 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 40] = [
+const RUNTIME_UNITS: [&str; 41] = [
     "core.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
-    "bigint.c", "buffer.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c",
+    "bigint.c", "buffer.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c",
     "url.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
     "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c",
@@ -1174,7 +1174,29 @@ const RUNTIME_UNITS: [&str; 40] = [
 /// turning a single warning off for everyone to accommodate it would be worse.
 /// The standard, the optimisation level and `-flto` are still the same, so the
 /// object is the same kind of object every other unit produces.
-const VENDOR_UNITS: [&str; 1] = ["vendor/picohttpparser/picohttpparser.c"];
+const VENDOR_UNITS: [&str; 28] = [
+    "vendor/picohttpparser/picohttpparser.c",
+    // zlib-ng, which is `node:zlib` and HTTP content encoding.
+    //
+    // The portable half of it: no runtime dispatch, no per-file vector flags
+    // and so no `cpu_features` table to keep, which is what made it vendorable
+    // the way BoringSSL was. `runtime/vendor/NOTICE` carries the measurement
+    // against zlib and against zlib-ng's own vector build.
+    "vendor/zlib-ng/adler32.c", "vendor/zlib-ng/arch/generic/adler32_c.c",
+    "vendor/zlib-ng/arch/generic/chunkset_c.c",
+    "vendor/zlib-ng/arch/generic/compare256_c.c",
+    "vendor/zlib-ng/arch/generic/crc32_braid_c.c",
+    "vendor/zlib-ng/arch/generic/crc32_chorba_c.c",
+    "vendor/zlib-ng/arch/generic/slide_hash_c.c", "vendor/zlib-ng/compress.c",
+    "vendor/zlib-ng/cpu_features.c", "vendor/zlib-ng/crc32_braid_comb.c",
+    "vendor/zlib-ng/crc32.c", "vendor/zlib-ng/deflate.c", "vendor/zlib-ng/deflate_fast.c",
+    "vendor/zlib-ng/deflate_huff.c", "vendor/zlib-ng/deflate_medium.c",
+    "vendor/zlib-ng/deflate_quick.c", "vendor/zlib-ng/deflate_rle.c",
+    "vendor/zlib-ng/deflate_slow.c", "vendor/zlib-ng/deflate_stored.c",
+    "vendor/zlib-ng/functable.c", "vendor/zlib-ng/infback.c", "vendor/zlib-ng/inflate.c",
+    "vendor/zlib-ng/inftrees.c", "vendor/zlib-ng/insert_string.c", "vendor/zlib-ng/trees.c",
+    "vendor/zlib-ng/uncompr.c", "vendor/zlib-ng/zutil.c",
+];
 
 /// BoringSSL, which is `node:crypto`, `crypto.subtle`, `node:tls` and
 /// `node:https`.
@@ -1688,6 +1710,7 @@ fn vendor_include() -> Vec<String> {
         format!("-I{}", dir.join("vendor/ada").display()),
         format!("-I{}", dir.join("vendor/boringssl/include").display()),
         format!("-I{}", dir.join("vendor/boringssl").display()),
+        format!("-I{}", dir.join("vendor/zlib-ng").display()),
     ]
 }
 

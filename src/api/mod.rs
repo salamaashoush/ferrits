@@ -381,6 +381,7 @@ macro_rules! t {
     ($r:expr, Hash) => { Ty::Hash };
     ($r:expr, Hmac) => { Ty::Hmac };
     ($r:expr, CryptoKey) => { Ty::CryptoKey };
+    ($r:expr, Zlib) => { Ty::Zlib };
     ($r:expr, TlsSocket) => { Ty::TlsSocket };
     ($r:expr, TlsServer) => { Ty::TlsServer };
     ($r:expr, SecureContext) => { Ty::SecureContext };
@@ -615,6 +616,7 @@ mod url;
 mod util;
 mod weak;
 mod worker_threads;
+mod zlib;
 
 /// One table per surface, so a new one is a new file rather than a longer
 /// match. Nothing here depends on the order.
@@ -673,6 +675,7 @@ static TABLES: &[&[Member]] = &[
     util::MEMBERS,
     weak::MEMBERS,
     worker_threads::MEMBERS,
+    zlib::MEMBERS,
 ];
 
 /// The surfaces that can be imported. A type's methods and a global object's
@@ -711,6 +714,7 @@ pub static MODULES: &[&str] = &[
     "url",
     "util",
     "worker_threads",
+    "zlib",
 ];
 
 fn all() -> impl Iterator<Item = &'static Member> {
