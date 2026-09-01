@@ -1729,7 +1729,36 @@ impl<'a> Builder<'a> {
                     &fty,
                     frepr,
                 );
+                let cleared = place.clone();
                 self.emit(StmtKind::Assign(place, undef.0));
+                // Storing `undefined` is what makes a property one, so the
+                // store above just claimed this is a property the object has.
+                // Removing it is the whole point of `delete`, and clearing the
+                // bit is what makes `Object.keys` and the printer agree with
+                // node about a property that is gone rather than empty.
+                if let Place::Field { base, index, owner } = &cleared {
+                    if let Some(at) = self.presence_of(owner) {
+                        let bits = self.into_temp(
+                            RValue::Load(Place::Field {
+                                base: *base,
+                                index: at,
+                                owner: owner.clone(),
+                            }),
+                            Ty::Num,
+                            Repr::Int,
+                        );
+                        let mask = !(1i64 << index);
+                        let gone = self.into_temp(
+                            RValue::Binary(BinOp::BitAnd, bits, Operand::Const(Const::Int(mask))),
+                            Ty::Num,
+                            Repr::Int,
+                        );
+                        self.emit(StmtKind::Assign(
+                            Place::Field { base: *base, index: at, owner: owner.clone() },
+                            RValue::Use(gone),
+                        ));
+                    }
+                }
                 return Ok(self.convert(
                     RValue::Use(Operand::Const(Const::Bool(true))),
                     Ty::Bool,

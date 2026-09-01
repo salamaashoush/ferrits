@@ -66,3 +66,25 @@ interface Q {
 const q: Q = { a: undefined, b: 1 };
 console.log(Object.keys(q).join(","), JSON.stringify(q));
 console.log(q);
+
+// `Object.values` and `Object.entries` answer over the same set as the keys.
+// They need every property to have one type, so this is a second interface
+// rather than a second reading of `P`.
+interface R {
+  a?: number;
+  b?: number;
+}
+const half: R = { b: 2 };
+const full: R = { a: 1, b: 2 };
+console.log(Object.values(half).length, Object.entries(half).length);
+console.log(JSON.stringify(Object.values(half)), JSON.stringify(Object.entries(half)));
+console.log(JSON.stringify(Object.entries(full)));
+
+// `delete` removes it, which is what the bit is for: storing `undefined` is
+// what makes a property one, so the store `delete` lowers to would otherwise
+// have put it back.
+const dropped: R = { a: 1, b: 2 };
+delete dropped.a;
+console.log(Object.keys(dropped).join(","), JSON.stringify(Object.values(dropped)));
+console.log(dropped);
+console.log(JSON.stringify(dropped));

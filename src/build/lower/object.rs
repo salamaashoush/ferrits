@@ -120,11 +120,7 @@ impl<'a> Builder<'a> {
                     let join = self.fresh();
                     self.terminate(Term::If { cond, then: then_b, else_: join });
                     self.start(then_b);
-                    let slot = self.slot_temp(Ty::Str, Repr::F64, &arr);
-                    let call =
-                        self.rt_call("ts_array_push_slot", vec![arr.clone()], Ty::Str, Repr::F64);
-                    self.emit(StmtKind::Assign(Place::Local(slot), call));
-                    self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(name)));
+                    self.push_onto(&arr, name, &Ty::Str);
                     self.terminate(Term::Goto(join));
                     self.start(join);
                 }
@@ -150,6 +146,36 @@ impl<'a> Builder<'a> {
         let elem = (*elem).clone();
         match prop {
             "values" => {
+                // A property the object never had contributes no value, the
+                // same way it contributes no key.
+                let owner = FieldOwner::Shape(idx);
+                if self.presence_of(&owner).is_some() {
+                    let arr = self.into_temp(
+                        RValue::Array { elem: elem.clone(), elem_repr: Repr::F64, items: vec![] },
+                        ty.clone(),
+                        Repr::F64,
+                    );
+                    for &i in &order {
+                        let f = shape.fields[i].clone();
+                        let Some(cond) = self.is_present(base, &owner, i as u32) else { continue };
+                        let then_b = self.fresh();
+                        let join = self.fresh();
+                        self.terminate(Term::If { cond, then: then_b, else_: join });
+                        self.start(then_b);
+                        let load = RValue::Load(Place::Field {
+                            base,
+                            index: i as u32,
+                            owner: owner.clone(),
+                        });
+                        let (conv, _, _) =
+                            self.convert(load, f.ty.clone(), f.repr, &elem, Repr::F64);
+                        let v = self.materialise(conv, elem.clone(), Repr::F64);
+                        self.push_onto(&arr, v, &elem);
+                        self.terminate(Term::Goto(join));
+                        self.start(join);
+                    }
+                    return Ok((RValue::Use(arr), ty, Repr::F64));
+                }
                 let mut items = Vec::new();
                 for &i in &order {
                     let f = &shape.fields[i].clone();
@@ -172,6 +198,45 @@ impl<'a> Builder<'a> {
                     return err(self.file, c.span, "this tuple type has no layout");
                 };
                 let vty = parts.get(1).cloned().unwrap_or(Ty::Num);
+                // Absent is absent here too, and a pair is built only for a
+                // property the object has.
+                let owner = FieldOwner::Shape(idx);
+                if self.presence_of(&owner).is_some() {
+                    let arr = self.into_temp(
+                        RValue::Array { elem: elem.clone(), elem_repr: Repr::F64, items: vec![] },
+                        ty.clone(),
+                        Repr::F64,
+                    );
+                    for &i in &order {
+                        let f = shape.fields[i].clone();
+                        let Some(cond) = self.is_present(base, &owner, i as u32) else { continue };
+                        let then_b = self.fresh();
+                        let join = self.fresh();
+                        self.terminate(Term::If { cond, then: then_b, else_: join });
+                        self.start(then_b);
+                        let name = self.intern(&f.name);
+                        let load = RValue::Load(Place::Field {
+                            base,
+                            index: i as u32,
+                            owner: owner.clone(),
+                        });
+                        let (conv, _, _) =
+                            self.convert(load, f.ty.clone(), f.repr, &vty, Repr::F64);
+                        let v = self.materialise(conv, vty.clone(), Repr::F64);
+                        let pair = self.into_temp(
+                            RValue::Tuple {
+                                shape: tshape,
+                                items: vec![Operand::Const(Const::Str(name)), v],
+                            },
+                            elem.clone(),
+                            Repr::F64,
+                        );
+                        self.push_onto(&arr, pair, &elem);
+                        self.terminate(Term::Goto(join));
+                        self.start(join);
+                    }
+                    return Ok((RValue::Use(arr), ty, Repr::F64));
+                }
                 let mut items = Vec::new();
                 for &i in &order {
                     let f = &shape.fields[i].clone();

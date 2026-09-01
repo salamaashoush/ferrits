@@ -2531,7 +2531,7 @@ impl<'a> Emitter<'a> {
     fn presence_slot(&self, owner: &FieldOwner) -> Option<u32> {
         let FieldOwner::Shape(i) = owner else { return None };
         let fields = &self.a.shapes.get(*i as usize)?.fields;
-        crate::infer::tracks_presence(fields).then(|| fields.len() as u32)
+        crate::infer::tracks_presence(fields).then_some(fields.len() as u32)
     }
 
     /// Set the presence bit for a field that was just written.
