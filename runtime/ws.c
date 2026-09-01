@@ -30,6 +30,7 @@
 #include "except.h"
 #include "http.h"
 #include "net.h"
+#include "zlib.h"
 #include "rt.h"
 #include "text.h"
 
@@ -132,6 +133,26 @@ struct TsWs {
   size_t frag_len, frag_cap;
   int32_t frag_op;
 
+  // permessage-deflate, RFC 7692, where the handshake agreed on it.
+  //
+  // One raw deflate stream per direction, held open across messages and
+  // flushed at the end of each: that is what the extension is, and the four
+  // bytes taken off the end of a flush are the empty stored block zlib writes
+  // there, which the peer puts back before it inflates. Resetting a stream
+  // between messages is what "no context takeover" asks for, and it costs the
+  // ratio a long conversation would otherwise gain.
+  TsZRaw *deflate;
+  TsZRaw *inflate;
+  int32_t pmd;
+  int32_t pmd_reset_out;
+  int32_t pmd_reset_in;
+  int32_t pmd_bits_out;
+  int32_t pmd_bits_in;
+  int64_t pmd_threshold;
+  // Whether the message being assembled arrived compressed, which only its
+  // first frame says.
+  int32_t frag_deflated;
+
   // The bounds this socket holds its peer to, and the four flags a
   // `WebSocketServer` may set. Every one of them is `ws`'s, and a client
   // socket gets the defaults: `new WebSocket` has no options bag of its own
@@ -166,6 +187,9 @@ struct TsWs {
 
   TsString *url;
   TsString *protocol;
+  // What the handshake agreed to speak on top of the framing, as the header
+  // value both ends settled on, or the empty string where they agreed nothing.
+  TsString *extensions;
   // The close handshake: what was sent, what arrived, and whether both ends
   // have said it. A close that this end started still waits for the peer's
   // answer, which is what `WS_CLOSING` is.
@@ -223,10 +247,13 @@ void ts_ws_drop(void *p) {
   free(w->spare_step);
   if (w->url) ts_str_drop(w->url);
   if (w->protocol) ts_str_drop(w->protocol);
+  if (w->extensions) ts_str_drop(w->extensions);
   if (w->close_reason) ts_str_drop(w->close_reason);
   free(w->acc);
   free(w->frag);
   free(w->pre);
+  tsi_zraw_free(w->deflate);
+  tsi_zraw_free(w->inflate);
   tsi_listeners_free(&w->on_open);
   tsi_listeners_free(&w->on_message);
   tsi_listeners_free(&w->on_close);
@@ -294,6 +321,174 @@ static void ws_put(unsigned char **p, size_t *len, size_t *cap,
   memcpy(*p + *len, src, n);
   *len += n;
 }
+
+// ------------------------------------------------ permessage-deflate (RFC 7692)
+//
+// The extension is one raw deflate stream per direction held open across
+// messages. A message is deflated, flushed, and the four bytes of empty stored
+// block a flush ends with are dropped; the peer appends them back before it
+// inflates. The first frame of a compressed message carries RSV1 and its
+// continuations do not, which is why only the first is asked.
+//
+// What the two ends negotiate is four parameters, and the ones that matter are
+// the two "no context takeover" flags. Keeping the window between messages is
+// what makes a chat room compress well, a second "Hello World!" costing a few
+// bits rather than a few dozen bytes; turning it off costs that and buys a
+// server thirty-two kilobytes fewer per connection.
+
+// What a server decided for a handshake, filled by the hook and read by
+// `tsi_ws_adopt` on the next line.
+typedef struct WsPmd {
+  int32_t on;
+  int32_t reset_out;
+  int32_t reset_in;
+  int32_t bits_out;
+  int32_t bits_in;
+  int64_t threshold;
+} WsPmd;
+
+// One parameter out of an offer, as the name and the value it was given.
+// Answers zero at the end of the element.
+static int pmd_param(const char **at, const char *end, const char **name,
+                     size_t *nlen, const char **val, size_t *vlen) {
+  const char *p = *at;
+  while (p < end && (*p == ' ' || *p == '\t' || *p == ';')) p++;
+  if (p >= end) return 0;
+  const char *ns = p;
+  while (p < end && *p != '=' && *p != ';' && *p != ' ' && *p != '\t') p++;
+  *name = ns;
+  *nlen = (size_t)(p - ns);
+  *val = NULL;
+  *vlen = 0;
+  while (p < end && (*p == ' ' || *p == '\t')) p++;
+  if (p < end && *p == '=') {
+    p++;
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    int quoted = p < end && *p == '"';
+    if (quoted) p++;
+    const char *vs = p;
+    while (p < end && *p != ';' && (quoted ? *p != '"' : (*p != ' ' && *p != '\t'))) p++;
+    *val = vs;
+    *vlen = (size_t)(p - vs);
+    if (quoted && p < end) p++;
+  }
+  while (p < end && *p != ';') p++;
+  *at = p;
+  return 1;
+}
+
+static int pmd_is(const char *p, size_t n, const char *want) {
+  size_t w = strlen(want);
+  return n == w && memcmp(p, want, n) == 0;
+}
+
+static int pmd_num(const char *p, size_t n, int fallback) {
+  if (!p || !n) return fallback;
+  int v = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (p[i] < '0' || p[i] > '9') return fallback;
+    v = v * 10 + (p[i] - '0');
+  }
+  return v;
+}
+
+// The server's half of the negotiation: the first offer of `permessage-deflate`
+// this end can accept, and the parameters it answers with.
+//
+// `ws` walks every element and takes the first it can live with, which is what
+// the field's grammar means by a list of alternatives. What decides is the two
+// window sizes: a client that asked for a server window smaller than this end
+// will use is refused rather than lied to.
+static int ws_pmd_negotiate(const char *offer, size_t n, int want_reset_out,
+                            int want_reset_in, int bits_out, int bits_in,
+                            int64_t threshold, WsPmd *out, char *resp,
+                            size_t cap, size_t *resp_len) {
+  memset(out, 0, sizeof *out);
+  *resp_len = 0;
+  const char *p = offer;
+  const char *end = offer + n;
+  while (p < end) {
+    // One element of the list, which is a name and its parameters.
+    const char *elem = p;
+    while (p < end && *p != ',') p++;
+    const char *elem_end = p;
+    if (p < end) p++;
+    const char *q = elem;
+    while (q < elem_end && (*q == ' ' || *q == '\t')) q++;
+    const char *ns = q;
+    while (q < elem_end && *q != ';' && *q != ' ' && *q != '\t') q++;
+    if (!pmd_is(ns, (size_t)(q - ns), "permessage-deflate")) continue;
+
+    int their_reset_out = 0;
+    int their_reset_in = 0;
+    int their_bits_out = 15;
+    int their_bits_in = 0;
+    int asked_bits_in = 0;
+    int ok = 1;
+    const char *at = q;
+    const char *name;
+    const char *val;
+    size_t nlen;
+    size_t vlen;
+    while (at < elem_end && pmd_param(&at, elem_end, &name, &nlen, &val, &vlen)) {
+      if (pmd_is(name, nlen, "server_no_context_takeover")) their_reset_out = 1;
+      else if (pmd_is(name, nlen, "client_no_context_takeover")) their_reset_in = 1;
+      else if (pmd_is(name, nlen, "server_max_window_bits")) {
+        their_bits_out = pmd_num(val, vlen, 15);
+      } else if (pmd_is(name, nlen, "client_max_window_bits")) {
+        asked_bits_in = 1;
+        their_bits_in = pmd_num(val, vlen, 15);
+      } else {
+        // A parameter this end does not know makes the offer unacceptable,
+        // which is what the specification says and what stops a peer thinking
+        // something was agreed that was not.
+        ok = 0;
+      }
+      if (at < elem_end && *at == ';') at++;
+    }
+    if (!ok) continue;
+    // A client that bounded the server's window below what this end wants is
+    // not answerable: this offer is skipped and the next one tried.
+    if (their_bits_out < bits_out) continue;
+
+    out->on = 1;
+    out->reset_out = want_reset_out || their_reset_out;
+    // The client's window may only be bounded where the client said it
+    // understands the parameter at all.
+    out->reset_in = want_reset_in || their_reset_in;
+    out->bits_out = bits_out < their_bits_out ? bits_out : their_bits_out;
+    out->bits_in = asked_bits_in && bits_in && bits_in < their_bits_in
+                       ? bits_in
+                       : (asked_bits_in ? their_bits_in : 15);
+    out->threshold = threshold;
+
+    // The answer, which is the name and only the parameters that were agreed.
+    int len = snprintf(resp, cap, "permessage-deflate%s%s",
+                       out->reset_out ? "; server_no_context_takeover" : "",
+                       out->reset_in ? "; client_no_context_takeover" : "");
+    if (len < 0 || (size_t)len >= cap) return 0;
+    size_t used = (size_t)len;
+    if (out->bits_out < 15) {
+      int k = snprintf(resp + used, cap - used, "; server_max_window_bits=%d",
+                       out->bits_out);
+      if (k < 0 || used + (size_t)k >= cap) return 0;
+      used += (size_t)k;
+    }
+    if (asked_bits_in && out->bits_in < 15) {
+      int k = snprintf(resp + used, cap - used, "; client_max_window_bits=%d",
+                       out->bits_in);
+      if (k < 0 || used + (size_t)k >= cap) return 0;
+      used += (size_t)k;
+    }
+    *resp_len = used;
+    return 1;
+  }
+  return 0;
+}
+
+// The four bytes a `Z_SYNC_FLUSH` ends with, which the wire does not carry and
+// which a reader puts back before it inflates.
+static const unsigned char WS_PMD_TAIL[4] = {0x00, 0x00, 0xFF, 0xFF};
 
 // ------------------------------------------------------------ the handshake
 
@@ -413,11 +608,12 @@ static void ws_finish(TsWs *w) {
 // A client masks and a server does not, which is not a preference: RFC 6455
 // requires the first and forbids the second, and each end refuses what the
 // other must not send.
-static void ws_frame(TsWs *w, int op, const unsigned char *payload, size_t n,
-                     int fin) {
+static void ws_frame_rsv(TsWs *w, int op, const unsigned char *payload,
+                         size_t n, int fin, int rsv1) {
   unsigned char head[14];
   size_t hn = 0;
-  head[hn++] = (unsigned char)((fin ? 0x80 : 0) | (op & 0x0F));
+  head[hn++] =
+      (unsigned char)((fin ? 0x80 : 0) | (rsv1 ? 0x40 : 0) | (op & 0x0F));
   unsigned char maskbit = w->is_client ? 0x80 : 0;
   if (n < 126) {
     head[hn++] = (unsigned char)(maskbit | n);
@@ -452,6 +648,13 @@ static void ws_frame(TsWs *w, int op, const unsigned char *payload, size_t n,
   } else {
     tsi_copy_small((char *)dst, (const char *)payload, n);
   }
+}
+
+// Everything that is not a compressed message, which is every control frame
+// and every continuation.
+static void ws_frame(TsWs *w, int op, const unsigned char *payload, size_t n,
+                     int fin) {
+  ws_frame_rsv(w, op, payload, n, fin, 0);
 }
 
 // The close frame, which carries a code and an optional reason. A code below
@@ -571,10 +774,16 @@ static int ws_one_frame(TsWs *w, size_t off, size_t *used) {
   int masked = (p[1] & 0x80) != 0;
   uint64_t len = p[1] & 0x7F;
   size_t at = 2;
-  // No extension was negotiated, so a reserved bit set is a peer speaking
-  // something this end never agreed to.
-  if (rsv) {
+  // RSV1 is permessage-deflate's, and only where the handshake agreed on it
+  // and only on the first frame of a message. Everything else is a peer
+  // speaking something this end never agreed to.
+  int deflated = (rsv & 0x40) != 0;
+  if ((rsv & 0x30) || (deflated && !w->pmd)) {
     ws_fail(w, 1002, "a reserved bit was set and no extension was negotiated");
+    return -1;
+  }
+  if (deflated && (op == WS_CONT || (op & 0x08))) {
+    ws_fail(w, 1002, "a continuation or control frame was marked compressed");
     return -1;
   }
   if (len == 126) {
@@ -713,9 +922,10 @@ static int ws_one_frame(TsWs *w, size_t off, size_t *used) {
   } else if (w->frag_op) {
     ws_fail(w, 1002, "a data frame arrived while a message was still open");
     return -1;
-  } else if (fin) {
-    // A whole message in one frame, which is what every message under the
-    // fragmenting threshold is and so is nearly all of them. It is delivered
+  } else if (fin && !deflated) {
+    // A whole message in one frame and not compressed, which is what every
+    // message under the fragmenting threshold is where the handshake agreed
+    // no extension, and so is nearly all of them. It is delivered
     // where it lies rather than copied into the assembly buffer first: that
     // copy bought nothing, the reader below allocates its own array anyway.
     // The check is a pass over the bytes and nothing else. Asking
@@ -732,6 +942,7 @@ static int ws_one_frame(TsWs *w, size_t off, size_t *used) {
   } else {
     w->frag_op = op;
     w->frag_len = 0;
+    w->frag_deflated = deflated;
   }
   if (w->max_payload && w->frag_len + (size_t)len > (size_t)w->max_payload) {
     ws_fail(w, 1009, "the message is larger than this socket will assemble");
@@ -748,21 +959,46 @@ static int ws_one_frame(TsWs *w, size_t off, size_t *used) {
   if (!fin) return 1;
 
   int bin = w->frag_op == WS_BINARY;
+  const unsigned char *msg = w->frag;
+  size_t mlen = w->frag_len;
+
+  // permessage-deflate on the way in. The four bytes of empty stored block the
+  // sender took off the end go back on, and the bound is what a peer can make
+  // this process allocate: a kilobyte of zeroes is a few dozen bytes on the
+  // wire and whatever the sender chose once inflated.
+  if (w->frag_deflated) {
+    if (!w->inflate) {
+      w->inflate = tsi_zraw_new(0, w->pmd_bits_in);
+      if (!w->inflate) trap("out of memory inflating a WebSocket message");
+    }
+    ws_put(&w->frag, &w->frag_len, &w->frag_cap, WS_PMD_TAIL, 4);
+    const unsigned char *out = NULL;
+    size_t out_len = 0;
+    char err[160];
+    if (!tsi_zraw_run(w->inflate, w->frag, w->frag_len,
+                      (size_t)w->max_payload, &out, &out_len, err, sizeof err)) {
+      ws_fail(w, 1009, err);
+      return -1;
+    }
+    if (w->pmd_reset_in) tsi_zraw_reset(w->inflate);
+    msg = out;
+    mlen = out_len;
+  }
+
   // A text message has to be valid UTF-8, and the standard says a connection
   // carrying one that is not is failed rather than substituted. `ws`'s
   // `skipUTF8Validation` is what turns that off, and its own documentation
   // says to set it only where the peer is trusted: what it buys is a pass over
   // every text message that is not made.
-  if (!bin && !w->skip_utf8
-      && tsi_utf8_measure((const char *)w->frag, w->frag_len) < 0) {
+  if (!bin && !w->skip_utf8 && tsi_utf8_measure((const char *)msg, mlen) < 0) {
     ws_fail(w, 1007, "a text message was not valid UTF-8");
     return -1;
   }
-  size_t mlen = w->frag_len;
   w->frag_op = 0;
   w->frag_len = 0;
   w->fragments = 0;
-  ws_deliver(w, w->frag, mlen, bin);
+  w->frag_deflated = 0;
+  ws_deliver(w, msg, mlen, bin);
   return 1;
 }
 
@@ -1029,6 +1265,14 @@ static void ws_write_handshake(TsWs *w, const WsUrl *u, TsString *protocols) {
            (size_t)protocols->len);
     ws_out_put(w, "\r\n", 2);
   }
+  // permessage-deflate, where the program asked for it. `client_max_window_bits`
+  // with no value is how a client says it understands the parameter at all,
+  // which is what lets a server bound the window it has to keep: `ws` offers
+  // exactly this and a server that answers without it has declined to.
+  if (w->pmd) {
+    ws_out_put(w, "Sec-WebSocket-Extensions: permessage-deflate; "
+                  "client_max_window_bits\r\n", 70);
+  }
   ws_out_put(w, "\r\n", 2);
 }
 
@@ -1112,6 +1356,57 @@ static int ws_check_response(TsWs *w, size_t *used) {
     if (w->protocol) ts_str_drop(w->protocol);
     w->protocol = ws_str_utf8(proto, vn);
     if (!w->protocol) w->protocol = ts_str_new_lit("");
+  }
+  // What the server agreed to, which is what decides whether this end
+  // compresses at all. A server that answered nothing has declined the offer,
+  // and a client that kept compressing after that would be sending frames the
+  // peer must fail the connection over.
+  const char *ext = ws_header(d, head_len, "sec-websocket-extensions", &vn);
+  if (w->pmd) {
+    w->pmd = 0;
+    if (ext && vn) {
+      // The two directions are named from the server's side, so what this end
+      // resets is the *client* half of the pair.
+      const char *at = ext;
+      const char *ee = ext + vn;
+      const char *name;
+      const char *val;
+      size_t nlen;
+      size_t vlen;
+      const char *q = at;
+      while (q < ee && *q != ';' && *q != ' ' && *q != '\t') q++;
+      if (pmd_is(at, (size_t)(q - at), "permessage-deflate")) {
+        w->pmd = 1;
+        w->pmd_bits_out = 15;
+        w->pmd_bits_in = 15;
+        at = q;
+        while (at < ee && pmd_param(&at, ee, &name, &nlen, &val, &vlen)) {
+          if (pmd_is(name, nlen, "server_no_context_takeover")) w->pmd_reset_in = 1;
+          else if (pmd_is(name, nlen, "client_no_context_takeover")) w->pmd_reset_out = 1;
+          else if (pmd_is(name, nlen, "server_max_window_bits")) {
+            w->pmd_bits_in = pmd_num(val, vlen, 15);
+          } else if (pmd_is(name, nlen, "client_max_window_bits")) {
+            w->pmd_bits_out = pmd_num(val, vlen, 15);
+          } else {
+            // A parameter this end did not offer is a server answering
+            // something that was never on the table.
+            w->pmd = 0;
+            break;
+          }
+          if (at < ee && *at == ';') at++;
+        }
+      }
+      if (w->pmd) {
+        if (w->extensions) ts_str_drop(w->extensions);
+        w->extensions = ws_str_utf8(ext, vn);
+      }
+    }
+  } else if (ext && vn) {
+    ws_emit_error(w, "the server answered an extension that was never offered");
+    w->close_code = 1006;
+    w->clean = 0;
+    ws_finish(w);
+    return -1;
   }
   w->state = WS_OPEN;
   tsi_emit0(&w->on_open);
@@ -1249,7 +1544,7 @@ static TsPromise *ws_open_tls(const char *host, int port, void *ctx,
 }
 
 void *ts_ws_connect(TsString *url, TsString *protocols, void *ctx,
-                    TsString *servername) {
+                    TsString *servername, int32_t deflate) {
   WsUrl u;
   memset(&u, 0, sizeof u);
   if (!ws_split(url, &u)) {
@@ -1260,6 +1555,11 @@ void *ts_ws_connect(TsString *url, TsString *protocols, void *ctx,
   TsWs *w = ws_new(1);
   ts_str_dup(url);
   w->url = url;
+  // `ws`'s `perMessageDeflate` on a client, which is what decides whether the
+  // handshake offers the extension at all. The parameters the server answers
+  // with are what settles the rest.
+  w->pmd = deflate != 0;
+  w->pmd_threshold = 1024;
   ws_write_handshake(w, &u, protocols);
   TsPromise *p = u.secure ? ws_open_tls(u.host, u.port, ctx, servername)
                           : ws_open_plain(u.host, u.port, url);
@@ -1285,7 +1585,8 @@ void *ts_ws_connect(TsString *url, TsString *protocols, void *ctx,
 // connection nobody owns.
 void *tsi_ws_adopt(int fd, void *tls, const TsTlsOps *ops, const char *key,
                    size_t key_len, const char *protocol, size_t protocol_len,
-                   const char *rest, size_t rest_len) {
+                   const char *ext, size_t ext_len, const char *rest,
+                   size_t rest_len) {
   TsWs *w = ws_new(0);
   w->watch = tsi_watch_adopt(fd);
   if (tls && ops) tsi_watch_set_tls(w->watch, tls, ops);
@@ -1305,6 +1606,12 @@ void *tsi_ws_adopt(int fd, void *tls, const TsTlsOps *ops, const char *key,
     ws_out_put(w, protocol, protocol_len);
     ws_out_put(w, "\r\n", 2);
     w->protocol = ws_str_utf8(protocol, protocol_len);
+  }
+  if (ext && ext_len) {
+    ws_out_put(w, "Sec-WebSocket-Extensions: ", 26);
+    ws_out_put(w, ext, ext_len);
+    ws_out_put(w, "\r\n", 2);
+    w->extensions = ws_str_utf8(ext, ext_len);
   }
   ws_out_put(w, "\r\n", 2);
   if (rest_len) ws_put(&w->acc, &w->acc_len, &w->acc_cap, rest, rest_len);
@@ -1340,6 +1647,16 @@ TsString *ts_ws_protocol(TsWs *w) {
   return s;
 }
 
+// What the handshake agreed to speak on top of the framing, which is the
+// `Sec-WebSocket-Extensions` value both ends settled on and is the empty
+// string where they settled nothing. Today that is `permessage-deflate` with
+// its parameters, or nothing.
+TsString *ts_ws_extensions(TsWs *w) {
+  TsString *s = w->extensions ? w->extensions : ts_str_new_lit("");
+  ts_str_dup(s);
+  return s;
+}
+
 // What is queued here and has not been handed to the socket, which is what
 // node calls `bufferedAmount`. The one in flight counts too: a program asking
 // whether it is behind means both.
@@ -1361,6 +1678,38 @@ static void ws_send_guard(TsWs *w) {
 // opcode is on the first only and the FIN bit on the last only, which is the
 // whole of what fragmenting is.
 static void ws_send_message(TsWs *w, int op, const unsigned char *p, size_t n) {
+  // permessage-deflate, where the handshake agreed on it and the message is
+  // worth compressing. `ws`'s `threshold` is what decides the second, and it
+  // only applies where the window is being reset: a stream that keeps its
+  // context compresses a short message to a few bits and the test would be
+  // refusing the case the extension is best at.
+  if (w->pmd && (!w->pmd_reset_out || (int64_t)n >= w->pmd_threshold)) {
+    if (!w->deflate) {
+      w->deflate = tsi_zraw_new(1, w->pmd_bits_out);
+      if (!w->deflate) trap("out of memory compressing a WebSocket message");
+    }
+    const unsigned char *out = NULL;
+    size_t out_len = 0;
+    char err[160];
+    if (tsi_zraw_run(w->deflate, p, n, 0, &out, &out_len, err, sizeof err)) {
+      // The empty stored block a flush ends with, which the wire does not
+      // carry. A message that deflated to nothing but that block is the empty
+      // one, and its payload is the single zero byte the specification says.
+      if (out_len >= 4 && !memcmp(out + out_len - 4, WS_PMD_TAIL, 4)) out_len -= 4;
+      static const unsigned char empty = 0x00;
+      if (!out_len) {
+        out = &empty;
+        out_len = 1;
+      }
+      // One frame. Fragmenting a compressed message means a flush per
+      // fragment, which is most of what the extension saves.
+      ws_frame_rsv(w, op, out, out_len, 1, 1);
+      if (w->pmd_reset_out) tsi_zraw_reset(w->deflate);
+      return;
+    }
+    // A compressor that failed is not a reason to lose the message: it goes
+    // out uncompressed, which every peer can read.
+  }
   if (n <= WS_FRAGMENT_ABOVE) {
     ws_frame(w, op, p, n, 1);
     return;
@@ -1589,6 +1938,17 @@ struct TsWsServer {
   // whether `wss.clients` is a set a program can see.
   double backlog;
   int32_t tracking;
+  // `ws`'s `perMessageDeflate`, as the parameters a handshake is answered
+  // with. `pmd_on` off refuses the extension outright, which is `ws`'s default
+  // and is why a program has to ask for it.
+  int32_t pmd_on;
+  int32_t pmd_reset_out;
+  int32_t pmd_reset_in;
+  int32_t pmd_bits_out;
+  int32_t pmd_bits_in;
+  int64_t pmd_threshold;
+  // What the last handshake agreed, read by `upgraded` on the next line.
+  WsPmd pmd_taken;
   // Which of the subprotocols a client offered this server takes, which is
   // `ws`'s `handleProtocols`. Answering the empty string sends no
   // `Sec-WebSocket-Protocol` at all, which is what returning `false` does
@@ -1641,6 +2001,14 @@ static void ws_server_track(TsWsServer *s, TsWs *w) {
   w->skip_utf8 = s->skip_utf8;
   w->sync_events = s->sync_events;
   w->close_timeout = s->close_timeout;
+  if (s->pmd_taken.on) {
+    w->pmd = 1;
+    w->pmd_reset_out = s->pmd_taken.reset_out;
+    w->pmd_reset_in = s->pmd_taken.reset_in;
+    w->pmd_bits_out = s->pmd_taken.bits_out;
+    w->pmd_bits_in = s->pmd_taken.bits_in;
+    w->pmd_threshold = s->pmd_taken.threshold;
+  }
   w->srv_next = s->conns;
   if (s->conns) s->conns->srv_at = &w->srv_next;
   s->conns = w;
@@ -1847,9 +2215,23 @@ static void ws_server_listening(void *owner) {
   tsi_emit0(&((TsWsServer *)owner)->on_listening);
 }
 
+// What this server agrees to speak on top of the framing, which today is
+// `permessage-deflate` or nothing.
+static void ws_server_extensions(void *owner, const char *offer, size_t n,
+                                 char *out, size_t cap, size_t *len) {
+  TsWsServer *head = owner;
+  TsWsServer *s = head->taking ? head->taking : head;
+  *len = 0;
+  memset(&s->pmd_taken, 0, sizeof s->pmd_taken);
+  if (!s->pmd_on) return;
+  ws_pmd_negotiate(offer, n, s->pmd_reset_out, s->pmd_reset_in, s->pmd_bits_out,
+                   s->pmd_bits_in, s->pmd_threshold, &s->pmd_taken, out, cap,
+                   len);
+}
+
 static const TsUpgradeHooks ws_server_hooks = {
     ws_server_accepts, ws_server_upgraded, ws_server_listening,
-    ws_server_protocol};
+    ws_server_protocol, ws_server_extensions};
 
 typedef struct WsSrvStep {
   TsWsServer *s;
@@ -1920,10 +2302,16 @@ typedef struct WsServerOpts {
   double max_buffered;
   double close_timeout;
   double backlog;
+  double pmd_threshold;
   int32_t tracking;
   int32_t auto_pong;
   int32_t skip_utf8;
   int32_t sync_events;
+  int32_t pmd_on;
+  int32_t pmd_reset_out;
+  int32_t pmd_reset_in;
+  int32_t pmd_bits_out;
+  int32_t pmd_bits_in;
 } WsServerOpts;
 
 static TsWsServer *ws_server_alloc(const WsServerOpts *o) {
@@ -1940,6 +2328,12 @@ static TsWsServer *ws_server_alloc(const WsServerOpts *o) {
   s->auto_pong = o->auto_pong;
   s->skip_utf8 = o->skip_utf8;
   s->sync_events = o->sync_events;
+  s->pmd_on = o->pmd_on;
+  s->pmd_reset_out = o->pmd_reset_out;
+  s->pmd_reset_in = o->pmd_reset_in;
+  s->pmd_bits_out = o->pmd_bits_out;
+  s->pmd_bits_in = o->pmd_bits_in;
+  s->pmd_threshold = (int64_t)o->pmd_threshold;
   if (o->path) {
     s->path_len = (size_t)o->path->len;
     s->path = malloc(s->path_len ? s->path_len : 1);
@@ -1961,11 +2355,16 @@ TsWsServer *ts_ws_server_new(TsString *host, double port, TsString *path,
                              void *verify, void *protocols, double max_payload,
                              double max_fragments, double max_buffered,
                              double close_timeout, double backlog,
-                             int32_t tracking, int32_t auto_pong,
-                             int32_t skip_utf8, int32_t sync_events) {
-  WsServerOpts o = {path,          verify,        protocols,  max_payload,
+                             double pmd_threshold, int32_t tracking,
+                             int32_t auto_pong, int32_t skip_utf8,
+                             int32_t sync_events, int32_t pmd_on,
+                             int32_t pmd_reset_out, int32_t pmd_reset_in,
+                             int32_t pmd_bits_out, int32_t pmd_bits_in) {
+  WsServerOpts o = {path,          verify,        protocols,     max_payload,
                     max_fragments, max_buffered,  close_timeout, backlog,
-                    tracking,      auto_pong,     skip_utf8,  sync_events};
+                    pmd_threshold, tracking,      auto_pong,     skip_utf8,
+                    sync_events,   pmd_on,        pmd_reset_out, pmd_reset_in,
+                    pmd_bits_out,  pmd_bits_in};
   TsWsServer *s = ws_server_alloc(&o);
   s->http = ts_http_create_server();
   s->owns_http = 1;
@@ -2007,12 +2406,17 @@ TsWsServer *ts_ws_server_new(TsString *host, double port, TsString *path,
 TsWsServer *ts_ws_server_attach(TsHttp *http, TsString *path, void *verify,
                                 void *protocols, double max_payload,
                                 double max_fragments, double max_buffered,
-                                double close_timeout, int32_t tracking,
-                                int32_t auto_pong, int32_t skip_utf8,
-                                int32_t sync_events) {
-  WsServerOpts o = {path,          verify,       protocols, max_payload,
-                    max_fragments, max_buffered, close_timeout, 0,
-                    tracking,      auto_pong,    skip_utf8, sync_events};
+                                double close_timeout, double pmd_threshold,
+                                int32_t tracking, int32_t auto_pong,
+                                int32_t skip_utf8, int32_t sync_events,
+                                int32_t pmd_on, int32_t pmd_reset_out,
+                                int32_t pmd_reset_in, int32_t pmd_bits_out,
+                                int32_t pmd_bits_in) {
+  WsServerOpts o = {path,          verify,        protocols,     max_payload,
+                    max_fragments, max_buffered,  close_timeout, 0,
+                    pmd_threshold, tracking,      auto_pong,     skip_utf8,
+                    sync_events,   pmd_on,        pmd_reset_out, pmd_reset_in,
+                    pmd_bits_out,  pmd_bits_in};
   TsWsServer *s = ws_server_alloc(&o);
   ts_http_dup(http);
   s->http = http;

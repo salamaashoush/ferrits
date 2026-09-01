@@ -50,6 +50,23 @@ impl<'a> Builder<'a> {
         })
     }
 
+    /// The names an options object written at the call carries, so a lowering
+    /// can refuse one it does not implement rather than dropping it.
+    fn option_names(&self, e: &'a Expression<'a>) -> Vec<String> {
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
+            return Vec::new();
+        };
+        o.properties
+            .iter()
+            .filter_map(|p| match p {
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    p.key.static_name().map(|n| n.to_string())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// One numeric option off a constructor's options object, or the default
     /// where it was not written.
     ///
@@ -142,12 +159,15 @@ impl<'a> Builder<'a> {
             let Some(name) = p.key.static_name() else {
                 return err(self.file, span, "a WebSocket option's name has to be written out");
             };
-            if !matches!(name.as_ref(), "ca" | "servername" | "rejectUnauthorized") {
+            if !matches!(
+                name.as_ref(),
+                "ca" | "servername" | "rejectUnauthorized" | "perMessageDeflate"
+            ) {
                 return err(
                     self.file,
                     span,
                     format!(
-                        "`new WebSocket` reads `ca`, `servername` and                          `rejectUnauthorized`, and this object has a `{name}`"
+                        "`new WebSocket` reads `ca`, `servername`,                          `rejectUnauthorized` and `perMessageDeflate`, and this                          object has a `{name}`"
                     ),
                 );
             }
@@ -357,9 +377,16 @@ impl<'a> Builder<'a> {
                 Some(e) => self.ws_option(e, "servername")?,
                 None => Operand::Const(Const::Undef),
             };
+            // `ws`'s `perMessageDeflate`, which on a client is only whether
+            // the handshake offers the extension: what its parameters would
+            // be is the server's answer.
+            let deflate = match n.arguments.get(2).and_then(|a| a.as_expression()) {
+                Some(e) => self.flag_option(Some(e), "perMessageDeflate", false)?,
+                None => Operand::Const(Const::Bool(false)),
+            };
             let rv = self.rt_call(
                 "ts_ws_connect",
-                vec![url, proto, ctx, servername],
+                vec![url, proto, ctx, servername, deflate],
                 Ty::WebSocket,
                 Repr::F64,
             );
@@ -440,6 +467,48 @@ impl<'a> Builder<'a> {
             let max_fragments = self.num_option(opts, "maxFragments", 16_384.0)?;
             let max_buffered = self.num_option(opts, "maxBufferedChunks", 262_144.0)?;
             let close_timeout = self.num_option(opts, "closeTimeout", 30_000.0)?;
+            // `ws`'s `perMessageDeflate`, which is `false`, `true`, or the
+            // parameters written out. The five it takes are read where they
+            // are written, so a name this does not implement is an error
+            // rather than one quietly dropped.
+            let pmd = opts.and_then(|e| self.named_option(e, "perMessageDeflate"));
+            let pmd_on = match pmd {
+                None => false,
+                Some(Expression::BooleanLiteral(b)) => b.value,
+                Some(_) => true,
+            };
+            let pmd_obj = match pmd {
+                Some(e @ Expression::ObjectExpression(_)) => {
+                    for name in self.option_names(e) {
+                        if !matches!(
+                            name.as_str(),
+                            "threshold"
+                                | "serverNoContextTakeover"
+                                | "clientNoContextTakeover"
+                                | "serverMaxWindowBits"
+                                | "clientMaxWindowBits"
+                        ) {
+                            return err(
+                                self.file,
+                                n.span,
+                                format!(
+                                    "`perMessageDeflate` takes `threshold`,                                      `serverNoContextTakeover`, `clientNoContextTakeover`,                                      `serverMaxWindowBits` and `clientMaxWindowBits`, and                                      this object has a `{name}`"
+                                ),
+                            );
+                        }
+                    }
+                    Some(e)
+                }
+                _ => None,
+            };
+            let pmd_threshold = self.num_option(pmd_obj, "threshold", 1024.0)?;
+            let pmd_reset_out =
+                self.flag_option(pmd_obj, "serverNoContextTakeover", false)?;
+            let pmd_reset_in =
+                self.flag_option(pmd_obj, "clientNoContextTakeover", false)?;
+            let pmd_bits_out = self.num_option(pmd_obj, "serverMaxWindowBits", 15.0)?;
+            let pmd_bits_in = self.num_option(pmd_obj, "clientMaxWindowBits", 0.0)?;
+            let pmd_on = Operand::Const(Const::Bool(pmd_on));
             let tracking = self.flag_option(opts, "clientTracking", true)?;
             let auto_pong = self.flag_option(opts, "autoPong", true)?;
             let skip_utf8 = self.flag_option(opts, "skipUTF8Validation", false)?;
@@ -458,8 +527,9 @@ impl<'a> Builder<'a> {
                     "ts_ws_server_attach",
                     vec![
                         http, path, verify, protocols, max_payload, max_fragments,
-                        max_buffered, close_timeout, tracking, auto_pong, skip_utf8,
-                        sync_events,
+                        max_buffered, close_timeout, pmd_threshold, tracking,
+                        auto_pong, skip_utf8, sync_events, pmd_on, pmd_reset_out,
+                        pmd_reset_in, pmd_bits_out, pmd_bits_in,
                     ],
                     Ty::WsServer,
                     Repr::F64,
@@ -473,8 +543,9 @@ impl<'a> Builder<'a> {
                 "ts_ws_server_new",
                 vec![
                     host, port, path, verify, protocols, max_payload, max_fragments,
-                    max_buffered, close_timeout, backlog, tracking, auto_pong,
-                    skip_utf8, sync_events,
+                    max_buffered, close_timeout, backlog, pmd_threshold, tracking,
+                    auto_pong, skip_utf8, sync_events, pmd_on, pmd_reset_out,
+                    pmd_reset_in, pmd_bits_out, pmd_bits_in,
                 ],
                 Ty::WsServer,
                 Repr::F64,

@@ -1181,6 +1181,7 @@ impl<'a> Infer<'a> {
             // carry the reason rather than being dropped.
             const BUILT: &[&str] = &[
                 "allowSynchronousEvents",
+                "perMessageDeflate",
                 "autoPong",
                 "backlog",
                 "clientTracking",
@@ -1203,9 +1204,6 @@ impl<'a> Infer<'a> {
                   there is no socket of that shape to pass it. Several \
                   `{ server, path }` servers on one `http.Server` are what \
                   `noServer` routes between, and they are built"),
-                ("perMessageDeflate", "the compression extension is not \
-                  negotiated here at all, so accepting the option would be \
-                  answering a program that asked for it"),
                 ("WebSocket", "the socket a connection answers is a builtin \
                   type rather than a class, so there is nothing to extend and \
                   nothing to name here"),
@@ -1233,6 +1231,31 @@ impl<'a> Infer<'a> {
                             | "maxFragments" | "maxPayload" | "port" => Ty::Num,
                             "allowSynchronousEvents" | "autoPong"
                             | "clientTracking" | "skipUTF8Validation" => Ty::Bool,
+                            // `ws` takes `true` or an object of parameters.
+                            // The object is read where it is written, exactly
+                            // as `new WebSocket`'s options are, so the
+                            // lowering is what refuses a name it does not
+                            // know rather than a type here.
+                            "perMessageDeflate" => {
+                                match &p.value {
+                                    Expression::ObjectExpression(_)
+                                    | Expression::BooleanLiteral(_) => {
+                                        self.tc_expr(&p.value, None);
+                                    }
+                                    other => {
+                                        self.tc_expr(other, None);
+                                        self.err(
+                                            other.span(),
+                                            "`perMessageDeflate` is `true` or its parameters \
+                                             written out at the call, as \
+                                             `{ threshold, serverNoContextTakeover, \
+                                             clientNoContextTakeover, serverMaxWindowBits, \
+                                             clientMaxWindowBits }`",
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
                             "host" | "path" => Ty::Str,
                             // Either shape of server this compiler has, which
                             // are one `TsHttp` under two types: node's own,

@@ -5,12 +5,14 @@ use super::{Flag, Rt, f, rt};
 pub(super) static MEMBERS: &[Rt] = &[
     // The connect, which leaves a socket on the loop: the handshake and every
     // frame after it are chained continuations.
-    rt("ts_ws_connect", "ptr", &["ptr", "ptr", "ptr", "ptr"], f(Flag::NONE, Flag::LOOP)),
+    rt("ts_ws_connect", "ptr", &["ptr", "ptr", "ptr", "ptr", "i32"],
+       f(Flag::NONE, Flag::LOOP)),
     rt("ts_ws_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_ws_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_ws_ready_state", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_ws_url", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_ws_protocol", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_ws_extensions", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_ws_buffered", "double", &["ptr"], Flag::NOUNWIND),
     // Sending before the handshake has finished is an `InvalidStateError`,
     // which is node's own, so these two can throw.
@@ -40,14 +42,16 @@ pub(super) static MEMBERS: &[Rt] = &[
     // agree on by hand.
     rt("ts_ws_server_new", "ptr",
        &["ptr", "double", "ptr", "ptr", "ptr", "double", "double", "double",
-         "double", "double", "i32", "i32", "i32", "i32"],
+         "double", "double", "double", "i32", "i32", "i32", "i32", "i32",
+         "i32", "i32", "i32", "i32"],
        f(Flag::NOUNWIND, Flag::LOOP)),
     // The same server over one the program already has, which is `{ server }`
     // and is how an HTTP application and a WebSocket route share a port. It
     // binds nothing, so there is no backlog to choose.
     rt("ts_ws_server_attach", "ptr",
        &["ptr", "ptr", "ptr", "ptr", "double", "double", "double", "double",
-         "i32", "i32", "i32", "i32"],
+         "double", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32",
+         "i32"],
        f(Flag::NOUNWIND, Flag::LOOP)),
     // The path compare on its own, for a program routing upgrades by hand.
     rt("ts_ws_server_should_handle", "i32", &["ptr", "ptr"],

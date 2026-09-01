@@ -75,6 +75,11 @@ typedef struct TsUpgradeHooks {
   // all; without a hook the first offered is chosen.
   void (*protocol)(void *owner, TsArray *offered, TsMessage *req, char *out,
                    size_t cap, size_t *len);
+  // What the owner agrees of the extensions the client offered, written into
+  // `out` as the `Sec-WebSocket-Extensions` value the 101 carries. Zero sends
+  // no field, which is what agreeing to none means.
+  void (*extensions)(void *owner, const char *offer, size_t n, char *out,
+                     size_t cap, size_t *len);
 } TsUpgradeHooks;
 
 void tsi_http_set_upgrade(TsHttp *h, void *owner, const TsUpgradeHooks *hooks);

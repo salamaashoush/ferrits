@@ -56,6 +56,10 @@ members! {
         prop url() -> Str = Lower::Rt("ts_ws_url", &[Recv]);
         // The subprotocol both ends agreed on, or the empty string.
         prop protocol() -> Str = Lower::Rt("ts_ws_protocol", &[Recv]);
+        // What they agreed to speak on top of the framing, as the header value
+        // they settled on: `permessage-deflate` with its parameters, or the
+        // empty string where they settled nothing.
+        prop extensions() -> Str = Lower::Rt("ts_ws_extensions", &[Recv]);
         // What is queued here and has not reached the socket, which includes
         // the write in flight: a program asking whether it is behind means
         // both.
@@ -95,7 +99,7 @@ members! {
         fn removeEventListener(Str, _) -> Void = Lower::Todo;
         prop binaryType() -> Str = Lower::Todo;
         set binaryType(Str) -> Void = Lower::Todo;
-        prop extensions() -> Str = Lower::Todo;
+
     }
 
     // `new WebSocketServer({ port })`, which is the `ws` package's shape.

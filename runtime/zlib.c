@@ -24,7 +24,9 @@
 #include "text.h"
 
 #include "zlib-ng.h"
+#include "zlib.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 // Which framing the stream carries, which is the whole difference between
@@ -416,6 +418,88 @@ int32_t ts_zlib_ended(TsZlib *z) { return z->ended; }
 // a ratio asks for. Node keeps the same two on its stream.
 double ts_zlib_bytes_written(TsZlib *z) { return (double)z->s.total_in; }
 double ts_zlib_bytes_read(TsZlib *z) { return (double)z->s.total_out; }
+
+// --------------------------------------------------- the raw streams for ws
+//
+// `runtime/ws.c`'s permessage-deflate. See `zlib.h` for why this is not the
+// object above: what a message needs is the bytes where it can frame them,
+// and the object answers a counted array per step.
+
+struct TsZRaw {
+  zng_stream s;
+  int deflating;
+  unsigned char *out;
+  size_t out_cap;
+};
+
+TsZRaw *tsi_zraw_new(int deflating, int bits) {
+  if (bits < 8 || bits > 15) bits = 15;
+  // Eight is not a window a raw deflate stream can be opened at: zlib maps it
+  // onto nine and then writes a stream a peer reading at eight cannot follow,
+  // which is why RFC 7692 implementations use nine as the floor.
+  if (bits == 8) bits = 9;
+  TsZRaw *z = calloc(1, sizeof *z);
+  if (!z) return NULL;
+  z->deflating = deflating;
+  int rc = deflating ? zng_deflateInit2(&z->s, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
+                                        -bits, 8, Z_DEFAULT_STRATEGY)
+                     : zng_inflateInit2(&z->s, -bits);
+  if (rc != Z_OK) {
+    free(z);
+    return NULL;
+  }
+  return z;
+}
+
+void tsi_zraw_free(TsZRaw *z) {
+  if (!z) return;
+  if (z->deflating) zng_deflateEnd(&z->s);
+  else zng_inflateEnd(&z->s);
+  free(z->out);
+  free(z);
+}
+
+void tsi_zraw_reset(TsZRaw *z) {
+  if (!z) return;
+  if (z->deflating) zng_deflateReset(&z->s);
+  else zng_inflateReset(&z->s);
+}
+
+int tsi_zraw_run(TsZRaw *z, const unsigned char *in, size_t n, size_t cap,
+                 const unsigned char **out, size_t *out_len, char *err,
+                 size_t err_cap) {
+  size_t len = 0;
+  z->s.next_in = (const uint8_t *)in;
+  z->s.avail_in = (uint32_t)n;
+  for (;;) {
+    if (!z_grow((uint8_t **)&z->out, &z->out_cap, len + Z_CHUNK)) {
+      snprintf(err, err_cap, "out of memory");
+      return 0;
+    }
+    z->s.next_out = z->out + len;
+    z->s.avail_out = (uint32_t)(z->out_cap - len);
+    int rc = z->deflating ? zng_deflate(&z->s, Z_SYNC_FLUSH)
+                          : zng_inflate(&z->s, Z_SYNC_FLUSH);
+    len = z->out_cap - z->s.avail_out;
+    // What a peer can make this process allocate, which is the whole reason a
+    // bound is passed in: a kilobyte of zeroes deflates to a few dozen bytes
+    // and a message nobody bounded inflates to whatever the sender chose.
+    if (cap && len > cap) {
+      snprintf(err, err_cap, "the message inflated past what this socket will assemble");
+      return 0;
+    }
+    if (rc == Z_STREAM_END) break;
+    if (rc == Z_BUF_ERROR && z->s.avail_out > 0) break;
+    if (rc != Z_OK) {
+      snprintf(err, err_cap, "%s", zerror(rc, z->s.msg));
+      return 0;
+    }
+    if (z->s.avail_out > 0 && z->s.avail_in == 0) break;
+  }
+  *out = z->out;
+  *out_len = len;
+  return 1;
+}
 
 // ------------------------------------------------------------- the checksums
 

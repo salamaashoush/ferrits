@@ -752,7 +752,8 @@ static void http_events_free(TsHttp *h);
 // WebSocket again.
 void *tsi_ws_adopt(int fd, void *tls, const TsTlsOps *ops, const char *key,
                    size_t key_len, const char *protocol, size_t protocol_len,
-                   const char *rest, size_t rest_len);
+                   const char *ext, size_t ext_len, const char *rest,
+                   size_t rest_len);
 void tsi_ws_start(void *ws);
 void ts_ws_drop(void *ws);
 static SrvRes *srv_of(TsMessage *m);
@@ -2886,6 +2887,25 @@ static int try_upgrade(TsHttp *c, TsMessage *req, char *buf, size_t len,
     }
   }
 
+  // What the two ends agree to speak on top of the framing, which today is
+  // `permessage-deflate` or nothing. The offer is borrowed out of the read
+  // buffer, so this happens before `msg_detach` hands that buffer over.
+  char ebuf[256];
+  const char *ename = NULL;
+  size_t en = 0;
+  int32_t ext = headers_find(req->headers, "sec-websocket-extensions", 24);
+  if (ext >= 0 && c->server->up_hooks && c->server->up_hooks->extensions) {
+    const HeaderRow *r = &req->headers->rows[ext];
+    size_t chosen = 0;
+    c->server->up_hooks->extensions(c->server->up_owner, r->value,
+                                    (size_t)r->value_len, ebuf, sizeof ebuf,
+                                    &chosen);
+    if (chosen) {
+      ename = ebuf;
+      en = chosen;
+    }
+  }
+
   // The headers and the target are borrowed out of the read buffer, which is
   // about to belong to somebody else.
   msg_detach(req);
@@ -2893,7 +2913,7 @@ static int try_upgrade(TsHttp *c, TsMessage *req, char *buf, size_t len,
   void *ws = tsi_ws_adopt(c->fd, c->tls, c->tls_ops,
                           req->headers->rows[key].value,
                           (size_t)req->headers->rows[key].value_len, pname, pn,
-                          buf + used, len - used);
+                          ename, en, buf + used, len - used);
 
   // The connection is finished with and must not close what it handed over.
   // Deregistering first is what keeps the poller from holding a tag whose

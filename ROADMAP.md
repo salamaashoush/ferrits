@@ -913,12 +913,32 @@ that turns it off, and the two are not the same answer; the runtime cannot tell
 a zero a program wrote from one nobody did, so `src/build/new.rs` supplies
 `ws`'s number where nothing was written and passes a written zero through.
 
-Three options stay refused with the reason rather than being ignored.
-`noServer` needs `handleUpgrade`'s `Duplex`, which is the paragraph above.
-`WebSocket` names a class to instantiate, and the socket here is a builtin type
-rather than a class, so there is nothing to extend. `perMessageDeflate` is the
-compression extension and is not negotiated at all yet, so taking the option
-would be answering a program that asked for it.
+`perMessageDeflate` is the one that changes what goes on the wire, and it is
+built over the zlib-ng that was already vendored for `node:zlib`. RFC 7692 is a
+raw deflate stream per direction held open across messages: a message is
+deflated, flushed, and the four bytes of empty stored block a flush ends with
+are dropped, which the reader appends back before it inflates; the first frame
+of a compressed message carries RSV1 and its continuations do not. What the two
+ends settle is four parameters, and the pair that matters is the two "no
+context takeover" flags, because keeping the window is what makes a chat room
+compress well and giving it up is thirty-two kilobytes a connection back.
+
+Measured against the real `ws` client, on a 2,600-byte message: 2,733 bytes on
+the socket without it, 223 with, and 306 with both windows reset and the
+server's bounded to twelve bits, which is the trade those parameters are.
+`ws` negotiated, inflated and compressed against this server in both directions
+without a change, and `WebSocket.extensions` answers what the two ends settled
+rather than being declared and refused.
+
+The bound on what a peer can make this process allocate travels with it.
+`maxPayload` is checked on the inflated length rather than the frame, because a
+kilobyte of zeroes is a few dozen bytes on the wire and whatever the sender
+chose once it is inflated.
+
+Two options stay refused with the reason rather than being ignored. `noServer`
+needs `handleUpgrade`'s `Duplex`, which is the paragraph above. `WebSocket`
+names a class to instantiate, and the socket here is a builtin type rather than
+a class, so there is nothing to extend.
 
 One divergence follows from a decision this runtime made before any of this. A
 message past 128 KiB goes out as continuation frames here and as one frame in
