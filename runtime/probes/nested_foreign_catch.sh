@@ -46,8 +46,8 @@ C
 # %ehslot holds the landing pad's { ptr, i32 } so a `resume` in another block
 # can read it without threading an SSA value through the graph, which is what
 # the emitter does with an alloca in the entry block.
-gen() { # <variant>
-  local enter="" leave=""
+gen() { # <variant> <personality symbol>
+  local enter="" leave="" pers="${2:-__gxx_personality_v0}"
   case "$1" in
     paired)    # `__cxa_begin_catch` held across the handler body, as C++ does it
       enter='  %exc = extractvalue { ptr, i32 } %lp, 0
@@ -57,7 +57,7 @@ gen() { # <variant>
       enter='  %exc = extractvalue { ptr, i32 } %lp, 0
   %adj = call ptr @__cxa_begin_catch(ptr %exc)
   call void @__cxa_end_catch()' ;;
-    own)       # the header freed by the runtime, no libc++abi bookkeeping
+    own)       # the header freed by the runtime, no C++ ABI bookkeeping
       enter='  %exc = extractvalue { ptr, i32 } %lp, 0
   call void @ts_exc_release(ptr %exc)' ;;
   esac
@@ -67,7 +67,7 @@ declare i32 @ts_caught()
 declare void @ts_note(ptr)
 declare void @ts_exc_release(ptr)
 declare void @ts_report_live()
-declare i32 @__gxx_personality_v0(...)
+declare i32 @${pers}(...)
 declare ptr @__cxa_begin_catch(ptr)
 declare void @__cxa_end_catch()
 declare i32 @printf(ptr, ...)
@@ -77,7 +77,7 @@ declare i32 @printf(ptr, ...)
 
 ; A frame with something to release: the cleanup pad is the only place the
 ; release can run, and it must not stop the exception.
-define void @middle(i32 %v) personality ptr @__gxx_personality_v0 {
+define void @middle(i32 %v) personality ptr @${pers} {
 entry:
   %ehslot = alloca { ptr, i32 }
   invoke void @ts_raise(i32 %v) to label %ok unwind label %pad
@@ -93,7 +93,7 @@ pad:
 
 ; try { middle(1) } catch (e) { throw 2 }  -- the second raise happens while
 ; this handler is still running, which is the shape being tested.
-define void @inner() personality ptr @__gxx_personality_v0 {
+define void @inner() personality ptr @${pers} {
 entry:
   invoke void @middle(i32 1) to label %ok unwind label %pad
 ok:
@@ -108,7 +108,7 @@ $enter
   unreachable
 }
 
-define i32 @main() personality ptr @__gxx_personality_v0 {
+define i32 @main() personality ptr @${pers} {
 entry:
   invoke void @inner() to label %ok unwind label %pad
 ok:
@@ -127,13 +127,24 @@ LL
 }
 
 "$cc" -c "$work/rt.c" -o "$work/rt.o"
+# The project's own personality, which is what `emit.rs` names now. Built from
+# the runtime rather than copied, so a change there is measured here.
+"$cc" -std=c23 -c "$(dirname "$0")/../personality.c" -o "$work/pers.o"
+# Which library `__gxx_personality_v0` lives in differs by platform: libc++abi
+# beside libSystem on macOS, libstdc++ on Linux, where libc++abi is a package
+# nobody has a reason to install. Hardcoding the macOS answer is why this probe
+# could not run on Linux at all.
+case "$(uname -s)" in Darwin) CXXABI=-lc++abi ;; *) CXXABI=-lstdc++ ;; esac
 status=0
 ok_variants=""
-for v in paired adjacent own; do
-  gen "$v" > "$work/$v.ll"
-  # `__gxx_personality_v0` lives in libc++abi here, not libSystem, so the link
-  # line does grow by one library.
-  if ! "$cc" "$work/$v.ll" "$work/rt.o" -lc++abi -o "$work/$v" 2>"$work/err"; then
+for v in paired adjacent own ours; do
+  # `ours` is the `own` pad again under `tsi_personality`, which is the pair
+  # the compiler actually emits. The three before it are what C++ would do.
+  case "$v" in
+    ours) gen own tsi_personality > "$work/$v.ll"; libs="$work/pers.o" ;;
+    *)    gen "$v" > "$work/$v.ll";               libs="$CXXABI" ;;
+  esac
+  if ! "$cc" "$work/$v.ll" "$work/rt.o" $libs -o "$work/$v" 2>"$work/err"; then
     echo "$v: did not build"; head -5 "$work/err"; status=1; continue
   fi
   out=$("$work/$v" 2>&1) && rc=0 || rc=$?
@@ -149,7 +160,8 @@ done
 echo
 echo "usable variants:$ok_variants"
 case "$ok_variants" in
-  *own*) echo "OK: the runtime can free the header itself; libc++abi's handler stack stays out of it" ;;
+  *ours*) echo "OK: the runtime frees the header itself, under its own personality" ;;
+  *own*) echo "NOT OK: the C++ personality takes this pad and tsi_personality does not" >&2; status=1 ;;
   *) echo "NOT OK: this platform needs one of the __cxa_* variants" >&2; status=1 ;;
 esac
 exit $status

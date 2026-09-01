@@ -10,6 +10,13 @@
 # ever needed.
 #
 # Run it on any platform before trusting the answer there.
+#
+# The answer was yes, and this compiler writes a personality routine anyway:
+# `runtime/personality.c`, for size rather than necessity, because reaching
+# libstdc++ for that one function drags its terminate handler in behind it.
+# What this probe still settles is the part that made either choice safe, that
+# a catch-all needs no LSDA type match and no personality of C++'s to take a
+# foreign exception. `nested_foreign_catch.sh` measures the shipped pair.
 set -eu
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 

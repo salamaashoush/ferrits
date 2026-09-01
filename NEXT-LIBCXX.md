@@ -11,7 +11,7 @@ the file the compiler wrote, and every time is a median.
 
 ## What it was for, read out of a binary rather than out of the source
 
-The guess going in was that libc++ is the exception unwinder. Read with `nm`
+Going in, the guess was that libc++ is the exception unwinder. Read with `nm`
 and `ldd`, that is wrong twice over.
 
 **The unwinder is not C++.** `_Unwind_RaiseException` and its ten siblings are
@@ -89,7 +89,7 @@ rows are reproduced at the end.
 A personality routine of this project's own, in `runtime/personality.c`, 216
 lines including the comments.
 
-The reason it is small is the contract rather than cleverness. `__gxx_personality_v0`
+Its size comes from the contract rather than from cleverness. `__gxx_personality_v0`
 carries a type match: a `catch (Foo &)` compares the thrown type against a
 table, walks base classes, adjusts the pointer for a virtual base and answers
 an exception specification. JavaScript's `catch` takes everything, so
@@ -103,7 +103,7 @@ back. Nothing anywhere looks at the `i32`. So the filter value only has to say
 *whether* this frame handles, never which clause did, which is why phase two
 does not recover it.
 
-### What it costs
+### The cost
 
 Every example the repository has, compiled twice and run against node: 147
 programs, byte-identical output and exit status both ways.
@@ -129,7 +129,7 @@ The two that are not in that set are `examples/conformance/url.ts` and
 | throw, 200,000 across four frames | 67 ms | 63 ms |
 | rethrow, two deep | 198 ms | 173 ms |
 
-It is faster, which was not the point and is worth one sentence of
+Being faster was not the point, and it is worth one sentence of
 explanation: the C++ personality checks the exception class and prepares to
 match a type on every frame it is asked about, and this one does not.
 
@@ -137,7 +137,7 @@ match a type on every frame it is asked about, and this one does not.
 
 **Keeping libc++ and linking it statically.** This was the state of the world,
 and it is not nothing: `bdbe4c4` measured the dynamic load at 285 microseconds
-before `main` and static linking removed it. What it leaves is 24,792 bytes
+before `main` and static linking removed it. Left over are 24,792 bytes
 and 21.6 microseconds in every binary, for one function. That is what the
 change above collects.
 
@@ -153,7 +153,7 @@ machine at all, which is the reason `main.rs` reaches for libstdc++ on Linux.
 would also remove `libgcc_s`, and it is the one with a real argument behind it,
 so it gets real numbers.
 
-The upside is smaller than it looks. What unwinding costs in a binary today is
+Its upside is smaller than it looks. What unwinding costs in a binary today is
 the tables, and in `examples/exceptions.ts` those are 1,304 bytes of
 `.eh_frame`, 212 of `.eh_frame_hdr` and **56 bytes of `.gcc_except_table`** out
 of 43,968. A plain C program that cannot unwind at all still carries 100 bytes
@@ -200,9 +200,27 @@ this compiler did not write.
 
 Nothing breaks, and the reason is the contract rather than luck. A catch-all
 never matches a type, so a foreign exception is taken exactly as one of ours
-is. `runtime/probes/foreign_unwind.sh` and `runtime/probes/nested_foreign_catch.sh`
-both still pass against the new personality, and `personality.c` does not read
-the exception class at all, on purpose.
+is, and `personality.c` does not read the exception class at all, on purpose.
+
+`runtime/probes/nested_foreign_catch.sh` is where that is now measured, and
+fixing it to say so found it broken. It hardcoded `-lc++abi`, which is where
+`__gxx_personality_v0` lives on macOS and which nobody installs on Linux, so
+the probe that decided the catch pad had not run since the Linux port and
+exited 1 every time. It now picks the library the way `runtime/tests/run.sh`
+does, and carries a fourth variant, `ours`, which is the same pad under
+`tsi_personality`. All four run:
+
+```
+paired     exit 134   terminate called without an active exception   NOT OK
+adjacent   exit 0     cleanup ran, caught 1, caught 2, 0 headers live
+own        exit 0     the same
+ours       exit 0     the same, under this project's personality
+```
+
+`paired` failing on Linux is the original finding reproducing on a second
+platform: `__cxa_begin_catch` held across a handler body calls
+`std::terminate` as soon as that body raises again, which
+`catch (e) { throw e }` does constantly.
 
 What does change is narrower and worth naming:
 
@@ -229,8 +247,8 @@ examples/conformance/url.ts   1,049,456 bytes
 hello world                      42,616 bytes
 ```
 
-A program that uses `URL` pays about 1.0 MB, and with the personality replaced
-it still pays it: linking the same program with our own personality and
+Using `URL` costs about 1.0 MB, and with the personality replaced a program
+still pays it: linking the same program with our own personality and
 libstdc++ still on the line for `ada` saves 2,488 bytes, which is 0.24%. Once
 `ada` is in, the personality was free.
 
