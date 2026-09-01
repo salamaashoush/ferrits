@@ -1031,7 +1031,8 @@ fn object_cache(units: &[&Unit], tag: &str) -> PathBuf {
         return cache;
     }
 
-    // One builder at a time, across processes.
+    // One builder at a time, across processes. See `Heartbeat` for why the
+    // holder says so while it works.
     //
     // The bound below is per process, and the gates run many of these at
     // once: `test.sh`, `conformance.sh` and the `sanitize` recipe each compile
@@ -1040,16 +1041,15 @@ fn object_cache(units: &[&Unit], tag: &str) -> PathBuf {
     // runtime, and bounding each at the core count still asks for the core
     // count squared. Whoever creates this directory does the work and the rest
     // wait for what it produces, which also removes the duplicated work.
-    //
-    // `create_dir` is the primitive because it either creates or fails with no
-    // window between the two, and it needs nothing this project forbids.
     let lock = cache.with_extension("lock");
-    if std::fs::create_dir(&lock).is_err() {
+    let mut held = std::fs::create_dir(&lock).ok().map(|()| Heartbeat::start(&lock));
+    if held.is_none() {
         // Someone else holds the same key. Wait for their answer rather than
-        // racing them for the memory. Past the cap, assume the holder died and
-        // build anyway: that is the slow path rather than a wrong one.
-        let start = std::time::Instant::now();
-        while start.elapsed() < std::time::Duration::from_secs(600) {
+        // racing them for the memory, for as long as they keep saying they are
+        // there: a holder that has gone quiet is one that has gone, and taking
+        // the lock over is what stops a cancelled run in one worktree from
+        // stalling every build in the next.
+        loop {
             if units.iter().all(|u| cache.join(&u.obj).is_file()) {
                 return cache;
             }
@@ -1064,12 +1064,16 @@ fn object_cache(units: &[&Unit], tag: &str) -> PathBuf {
                 }
                 break;
             }
+            if let Some(h) = lock_steal(&lock) {
+                held = Some(h);
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
     let staging = cache.with_extension(format!("{}", std::process::id()));
     if let Err(e) = std::fs::create_dir_all(&staging) {
-        let _ = std::fs::remove_dir(&lock);
+        let _ = std::fs::remove_dir_all(&lock);
         fail(&format!("creating {}: {e}", staging.display()));
     }
 
@@ -1098,11 +1102,11 @@ fn object_cache(units: &[&Unit], tag: &str) -> PathBuf {
         match child.wait() {
             Ok(s) if s.success() => {}
             Ok(_) => {
-                let _ = std::fs::remove_dir(&lock);
+                let _ = std::fs::remove_dir_all(&lock);
                 fail(&format!("clang failed to compile {}", units[i].src.display()))
             }
             Err(e) => {
-                let _ = std::fs::remove_dir(&lock);
+                let _ = std::fs::remove_dir_all(&lock);
                 fail(&format!("could not wait for clang: {e}"))
             }
         }
@@ -1125,7 +1129,7 @@ fn object_cache(units: &[&Unit], tag: &str) -> PathBuf {
         {
             Ok(child) => running.push((i, child)),
             Err(e) => {
-                let _ = std::fs::remove_dir(&lock);
+                let _ = std::fs::remove_dir_all(&lock);
                 fail(&format!("could not run clang: {e}"))
             }
         }
@@ -1137,7 +1141,8 @@ fn object_cache(units: &[&Unit], tag: &str) -> PathBuf {
     let renamed = std::fs::rename(&staging, &cache).is_ok();
     // Released after the rename, so a waiter sees a finished cache rather than
     // a half-populated staging directory.
-    let _ = std::fs::remove_dir(&lock);
+    drop(held);
+    let _ = std::fs::remove_dir_all(&lock);
     if !renamed && !cache.is_dir() {
         return staging;
     }
@@ -1581,6 +1586,93 @@ fn drop_scratch(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+// ---------------------------------------------------------------- the locks
+//
+// One builder at a time across processes, for the object cache and for the
+// unpacked runtime. `create_dir` is the primitive because it either creates or
+// fails with no window between the two, and it needs nothing this project
+// forbids.
+//
+// What it cannot say on its own is whether the holder is still there. A run
+// that is interrupted -- a Ctrl-C in a gate, a worktree cancelled, an OOM kill
+// -- leaves the directory behind with nobody coming back for it, and every
+// later build in every worktree then waited out the whole cap for a process
+// that had already gone. Two worktrees share these keys by design: the
+// vendored tree is the same 449 objects either side, and sharing the work is
+// the point.
+//
+// So the holder says so, once a second, from a thread of its own. A waiter
+// that sees nothing for `LOCK_STALE` takes the lock over. A process that is
+// killed stops saying it in the same instant, whatever signal took it, because
+// the thread goes with the process.
+
+/// How long a lock may go unmentioned before a waiter treats it as abandoned.
+///
+/// Comfortably longer than the gap between two heartbeats and shorter than
+/// anything a person will sit through. It is not a bound on the work: a holder
+/// that is alive keeps saying so however long it takes.
+const LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The heartbeat a lock's holder keeps. Dropping it stops the thread; the
+/// process ending stops it too, which is the case this exists for.
+struct Heartbeat {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Heartbeat {
+    fn start(lock: &Path) -> Heartbeat {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let beat = lock.join("beat");
+        let flag = std::sync::Arc::clone(&stop);
+        // Written once here as well, so a waiter that looks between the
+        // `create_dir` and the first tick sees a fresh lock rather than a
+        // missing heartbeat.
+        let _ = std::fs::write(&beat, b"");
+        std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if std::fs::write(&beat, b"").is_err() {
+                    return;
+                }
+            }
+        });
+        Heartbeat { stop }
+    }
+}
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether this lock's holder has said anything recently.
+///
+/// A lock with no heartbeat in it yet is one created microseconds ago, so the
+/// directory's own age answers for it until the first tick lands.
+fn lock_fresh(lock: &Path) -> bool {
+    let age = |p: PathBuf| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+    };
+    match age(lock.join("beat")) {
+        Some(d) => d < LOCK_STALE,
+        None => age(lock.to_path_buf()).is_none_or(|d| d < LOCK_STALE),
+    }
+}
+
+/// Take a lock whose holder has gone, so that the caller does the work rather
+/// than waiting for a process that will never finish.
+fn lock_steal(lock: &Path) -> Option<Heartbeat> {
+    if lock_fresh(lock) {
+        return None;
+    }
+    let _ = std::fs::remove_dir_all(lock);
+    std::fs::create_dir(lock).ok().map(|()| Heartbeat::start(lock))
+}
+
 /// Anything under `dir` older than `age`, removed.
 ///
 /// This is what collects a staging directory whose build lost the rename race
@@ -1628,27 +1720,35 @@ fn unpack_runtime(dir: &Path, done: &Path) -> PathBuf {
     // have all of them writing the same 764 files over each other.
     let lock = dir.with_extension("lock");
     let _ = std::fs::create_dir_all(dir.parent().unwrap_or(dir));
-    if std::fs::create_dir(&lock).is_err() {
-        let start = std::time::Instant::now();
-        while start.elapsed() < std::time::Duration::from_secs(300) {
+    let mut held = std::fs::create_dir(&lock).ok().map(|()| Heartbeat::start(&lock));
+    if held.is_none() {
+        // For as long as the holder keeps saying it is there. One that has
+        // gone quiet has gone, and its lock is taken over rather than waited
+        // out; see `Heartbeat`.
+        loop {
             if done.is_file() {
                 return dir.to_path_buf();
             }
             if !lock.is_dir() {
                 break;
             }
+            if let Some(h) = lock_steal(&lock) {
+                held = Some(h);
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
     if done.is_file() {
-        let _ = std::fs::remove_dir(&lock);
+        drop(held);
+        let _ = std::fs::remove_dir_all(&lock);
         return dir.to_path_buf();
     }
 
     let raw_len: usize = env!("TSLLVM_PACK_RAW_LEN").parse().unwrap_or(0);
     let Ok(raw) = miniz_oxide::inflate::decompress_to_vec_with_limit(RUNTIME_PACK, raw_len.max(1))
     else {
-        let _ = std::fs::remove_dir(&lock);
+        let _ = std::fs::remove_dir_all(&lock);
         fail("the runtime packed into this binary did not decompress");
     };
 
@@ -1674,12 +1774,12 @@ fn unpack_runtime(dir: &Path, done: &Path) -> PathBuf {
         let path = staging.join(&name);
         if let Some(parent) = path.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
-                let _ = std::fs::remove_dir(&lock);
+                let _ = std::fs::remove_dir_all(&lock);
                 fail(&format!("creating {}: {e}", parent.display()));
             }
         }
         if let Err(e) = std::fs::write(&path, &raw[at..at + len]) {
-            let _ = std::fs::remove_dir(&lock);
+            let _ = std::fs::remove_dir_all(&lock);
             fail(&format!("writing {}: {e}", path.display()));
         }
         at += len;
@@ -1689,11 +1789,12 @@ fn unpack_runtime(dir: &Path, done: &Path) -> PathBuf {
     // content.
     if std::fs::rename(&staging, dir).is_err() && !done.is_file() {
         let _ = std::fs::remove_dir_all(&staging);
-        let _ = std::fs::remove_dir(&lock);
+        let _ = std::fs::remove_dir_all(&lock);
         fail("could not put the unpacked runtime in place");
     }
     let _ = std::fs::remove_dir_all(&staging);
-    let _ = std::fs::remove_dir(&lock);
+    drop(held);
+    let _ = std::fs::remove_dir_all(&lock);
     dir.to_path_buf()
 }
 
