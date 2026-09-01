@@ -310,6 +310,15 @@ that table and `benchmarks/tui/golden.sh` is the gate: node has no
 themselves, recorded on a pty. A one-row change is 119 bytes, one cursor move
 and three SGR runs.
 
+Interaction is keyboard, mouse (press, drag, release, wheel and hover), resize
+and focus. The controls are `Input`, `TextArea`, `Checkbox`, `RadioGroup`,
+`Select` and `Menu`, and **none of them reads an event**: `onKey(e)` and
+`onMouse(e, area)` are methods a program calls, they answer whether they used
+it, and every branch inside them is a public method beside them. A program that
+wants different keys calls those and never calls `onKey`. `Focus` is the same
+shape: `focus.handle(e)` moves focus on tab and is one optional line, because
+`focus.next()` and `focus.set(id)` are public.
+
 The vendored copy carries two patches, both marked in the source and both worth
 sending upstream. `tb_init` answered `TB_ERR_UNSUPPORTED_TERM` for any `TERM`
 its six built-in tables and the system terminfo could not resolve, so

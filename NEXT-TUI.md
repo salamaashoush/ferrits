@@ -91,6 +91,32 @@ termbox2's built-in xterm table, so a recording does not depend on which
 terminfo the machine ships, and the fallback path gets exercised at the same
 time.
 
+## Who owns a keystroke
+
+This is the question a TUI library gets wrong most often, so it is settled here
+rather than left to whoever adds the next control.
+
+**Nothing in `lib/tui/` reads an event.** There is no dispatcher, no widget tree
+to bubble through, and no key that means something before the program says so.
+What a control has instead is `onKey(e)` and `onMouse(e, area)`: methods a
+program calls, that answer whether they used the event, and whose every branch
+is a public method beside them. `Input.onKey` binds ctrl-w to delete a word; a
+program that wants ctrl-w for something else does not call `onKey` and calls
+`deleteWordLeft()` from its own keys. `Focus.handle(e)` moves focus on tab; a
+program that wants ctrl-n does not call it and calls `focus.next()`.
+
+That is ratatui's side of the trade -- you own the loop -- with the tedious part
+written down rather than left out. The defaults exist so that a form is not two
+hundred lines of key comparison before it does anything; they are defaults and
+not rules because a terminal program's key map is the one thing its author
+always has an opinion about.
+
+**Navigation matches `e.name` and reads the modifiers beside it; a chord matches
+`e.binding`.** They are not the same question and conflating them is a bug that
+looks like a missing feature: a shift-arrow's binding is `"shift-left"`, so a
+handler testing `binding === "left"` silently loses every selection made with
+the keyboard. `binding` is for `ctrl-c`; `name` plus `e.shift` is for an arrow.
+
 ## What the ceiling is
 
 Uncapped at 200x50 on a pty: 37,800 frames a second when one row changes, 4,600
@@ -132,8 +158,24 @@ are 24-bit. A terminal in one of the narrower modes gets the low bits of an RGB
 value rather than the nearest colour it has, which is wrong and is a table.
 
 **Widgets that were not built.** ratatui has `Canvas` shapes (lines, rectangles,
-maps), `Calendar`, `LineGauge` and a `Clear` that punches a hole for a popup.
-Each is TypeScript in `lib/tui/` and none needs anything from the C.
+maps), `Calendar` and `LineGauge`. Each is TypeScript in `lib/tui/` and none
+needs anything from the C.
+
+**The controls that are built** are `Input`, `TextArea`, `Checkbox`,
+`RadioGroup`, `Select` and `Menu`, in `lib/tui/input.ts` and `lib/tui/menu.ts`.
+Text is held as grapheme clusters from `tsllvm:tui`'s own walk, which is the
+same one that draws: a backspace by codepoint takes one person off a family
+emoji and leaves a bare accent behind an `é`, and a selection by character cuts
+a skin tone off a thumb.
+
+**What a terminal will not tell you, and so neither will this.** There is no
+system clipboard: `cut` and `copy` answer the text and what happens to it is the
+program's. There is no bracketed paste (`?2004h`), so a paste arrives as the
+keystrokes it is made of; termbox's parser would have to learn `\x1b[200~`
+first. There are no terminal focus events (`?1004h`) for the same reason. And
+there is no kitty keyboard protocol, so a key *release* is not reported at all
+and ctrl-arrow arrives without its modifier, which is why word motion is bound
+to alt-arrow as well.
 
 **`tsllvm:` has one entry.** The namespace is the mechanism and `tui` is its
 first user. `src/api/mod.rs`'s `LIBRARIES` is where a second TypeScript one goes
