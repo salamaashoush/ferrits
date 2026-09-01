@@ -366,6 +366,26 @@ pub enum Ty {
     /// One runtime object under all three, so the counting pair is the
     /// coder's.
     StringDecoder,
+    /// `AsyncLocalStorage<T>`, whose store is what it carries. A type that
+    /// holds another type, so it is not in `BUILTINS` and costs an arm in each
+    /// of the five exhaustive matches instead.
+    ///
+    /// The store is a counted pointer, which is why a `number` one is refused
+    /// by name where the constructor is written: a frame holds the value
+    /// through the counting operations for its type, and a bare double has
+    /// none.
+    AsyncLocalStorage(Box<Ty>),
+    /// `AsyncResource`, which is the same context chain under node's other
+    /// name: what it holds is the context in force where it was made.
+    AsyncResource,
+    /// A `node:diagnostics_channel` channel, carrying the type of the message
+    /// it publishes: node's own declarations are generic in exactly that, and
+    /// a subscriber that is handed an `unknown` would have to narrow a value
+    /// the publisher wrote out three lines earlier.
+    Channel(Box<Ty>),
+    /// The five channels a `tracingChannel` is, carrying the same message type
+    /// so that `channels.start` answers a `Channel` of it.
+    TracingChannel(Box<Ty>),
     /// A `ReadableStream<T>`, which WinterTC requires and which four surfaces
     /// are defined in terms of: `Request.body` and `Response.body`, the
     /// encoding streams, `fetch`, and TC55's `Socket`.
@@ -955,6 +975,10 @@ impl std::fmt::Display for Ty {
             Ty::Headers => f.write_str("Headers"),
             Ty::TextDecoder => f.write_str("TextDecoder"),
             Ty::StringDecoder => f.write_str("StringDecoder"),
+            Ty::AsyncLocalStorage(v) => write!(f, "AsyncLocalStorage<{v}>"),
+            Ty::AsyncResource => f.write_str("AsyncResource"),
+            Ty::Channel(v) => write!(f, "Channel<{v}>"),
+            Ty::TracingChannel(v) => write!(f, "TracingChannel<{v}>"),
             Ty::TextEncoder => f.write_str("TextEncoder"),
             Ty::Awaitable(t) => write!(f, "{t} | Promise<{t}>"),
             Ty::Group(t) => write!(f, "TaskGroup<{t}>"),
@@ -1073,6 +1097,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::TextDecoder, Some("TextDecoder.prototype"), ("ts_coder_dup", "ts_coder_drop"), "@ts_elem_coder"),
     b(Ty::TextEncoder, Some("TextEncoder.prototype"), ("ts_coder_dup", "ts_coder_drop"), "@ts_elem_coder"),
     b(Ty::StringDecoder, Some("StringDecoder.prototype"), ("ts_coder_dup", "ts_coder_drop"), "@ts_elem_coder"),
+    b(Ty::AsyncResource, Some("AsyncResource.prototype"), ("ts_async_resource_dup", "ts_async_resource_drop"), "@ts_elem_alsframe"),
     b(Ty::WritableController, Some("WritableStreamDefaultController.prototype"), ("ts_writable_dup", "ts_writable_drop"), "@ts_elem_writable"),
     b(Ty::TextDecoderStream, Some("TextDecoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),
     b(Ty::TextEncoderStream, Some("TextEncoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),

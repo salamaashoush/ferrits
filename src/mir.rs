@@ -971,6 +971,10 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::TextDecoder
         | Ty::TextEncoder
         | Ty::StringDecoder
+        | Ty::AsyncLocalStorage(_)
+        | Ty::AsyncResource
+        | Ty::Channel(_)
+        | Ty::TracingChannel(_)
         | Ty::ReadableStream(_)
         | Ty::StreamReader(_)
         | Ty::StreamController(_)

@@ -32,6 +32,16 @@
 
 typedef struct TsTask TsTask;
 typedef struct TsAsyncGen TsAsyncGen;
+typedef struct TsAlsFrame TsAlsFrame;
+
+// The async context, which every task, timer and microtask captures where it
+// is made and installs where it runs. Defined further down, beside
+// `AsyncLocalStorage` itself; declared here because the scheduler above that
+// point is what does the capturing.
+TsAlsFrame *tsi_als_capture(void);
+void tsi_als_release(TsAlsFrame *f);
+TsAlsFrame *tsi_als_install(TsAlsFrame *f);
+void tsi_als_restore(TsAlsFrame *was);
 
 // Counted, and laid out by the runtime, so the count and kind are its first
 // two fields the way a string's and an array's are. Nothing freed a promise
@@ -110,6 +120,11 @@ struct TsTask {
   // which of that task's children are the group's rather than its own.
   struct TsGroup *group;
   TsTask *next;
+  // The async context this task was started in, which is what makes a store
+  // survive an `await`: the body is entered again later, with nothing of the
+  // original call left on the stack, and this is where the context it should
+  // see comes from. Owned.
+  TsAlsFrame *als_ctx;
   // The promise this task was parked on before its body ever ran, which is
   // what `then` does: the turn a reaction owes is spent at registration, so
   // the `await` its body starts with has already been paid for and takes the
@@ -167,6 +182,10 @@ typedef struct Timer {
   // the same clock twice. Node fires those in creation order, and the list
   // used to be a stack, so it fired them backwards.
   uint64_t seq;
+  // The async context this timer was armed in, which is what a callback sees
+  // when it runs. Node's rule is where it was scheduled and not where it fires,
+  // and a timer is the one thing here that is not a task.
+  TsAlsFrame *ctx;
   // A timer that will not fire. Nothing used to remove one except firing it,
   // which is why this exists: a five second DNS timeout armed beside a query
   // that answers in two milliseconds would hold the loop open for the other
@@ -185,6 +204,34 @@ typedef struct Timer {
 // rather than of one loop stays outside it, which is why the CancellationError
 // layout below is not a field.
 typedef struct TsGen TsGen;
+
+// One binding of one `AsyncLocalStorage` to one value, and the context it was
+// entered from.
+//
+// A context is a linked list of these rather than a map, because it is copied
+// far more often than it is read: every task, timer and microtask captures the
+// one in force, and a capture has to be O(1). A read walks the list, which is
+// as deep as the program's `run` calls are nested, and that is one or two.
+//
+// Immutable once built, so a capture is a reference and nothing is ever
+// written through two owners.
+struct TsAlsFrame {
+  int32_t rc;
+  int32_t kind;
+  struct TsAlsFrame *prev;
+  // Which storage this binds. Identity only, never dereferenced and never
+  // counted: a frame that kept its storage alive would make an
+  // `AsyncLocalStorage` outlive the program's last reference to it, and what
+  // decides whether a binding is still readable is whether the program can
+  // still name the storage at all.
+  const void *als;
+  // The storage's generation when this frame was made. A `disable()` moves the
+  // storage on and leaves every frame behind it unreadable.
+  int32_t generation;
+  void *value;
+  const TsElemOps *ops;
+};
+
 typedef struct TsLoop {
   // Set for the duration of one `group.spawn(f)`, so the task `f` starts is
   // adopted by the group instead of by whoever called `spawn`. Only the first
@@ -256,6 +303,13 @@ typedef struct TsLoop {
   // `await` may skip its turn: a caller waiting below is something that would
   // have run in that turn, and the ready queue does not know about it.
   int32_t from_scheduler;
+  // The async context in force right now, which is what `AsyncLocalStorage`
+  // reads. Owned: a frame is counted and this is one of the references.
+  //
+  // It belongs to the loop rather than being a file-scope pointer for the same
+  // reason `cur_task` does: two loops on two threads have two of everything a
+  // running body can see, and a context is exactly that.
+  TsAlsFrame *als_cur;
 } TsLoop;
 
 static TsLoop the_loop;
@@ -596,10 +650,191 @@ static void finish_task(TsTask *t) {
   ts_promise_drop(t->promise);
   t->promise = NULL;
   t->done = 1;
+  tsi_als_release(t->als_ctx);
+  t->als_ctx = NULL;
   task_unregister(t);
   cur_loop()->live_tasks--;
   tsi_bump_free(t, sizeof(TsTask));
 }
+
+// --------------------------------------------------- the async context
+//
+// `AsyncLocalStorage`, which is a value that follows a task across an `await`.
+//
+// The rule node states is that a callback sees the context that was in force
+// where it was *scheduled*, not where it runs. So every task captures the
+// current context when it is made and installs it when it is entered, and a
+// timer and a microtask do the same. That is the whole mechanism: there is no
+// hook list, no async id and no resource tree, and the three of those are
+// refused by name in `src/api/async_hooks.rs` rather than approximated.
+
+// The storage object itself. It holds nothing: a store lives in the context
+// frames, not here, and what this is for is identity. Two `AsyncLocalStorage`
+// values are different stores because they are different pointers.
+typedef struct TsAls {
+  int32_t rc;
+  int32_t kind;
+  // What `disable()` moves, and what a frame has to match to be read.
+  //
+  // Node describes `disable()` as removing this storage from every ongoing
+  // execution, and a later `run` as bringing it back. A flag cannot say both:
+  // it would make the frames a still-open `run` left behind readable again.
+  // A counter does, and it costs a compare on a walk that is one or two deep.
+  int32_t generation;
+} TsAls;
+
+void *ts_als_new(void) {
+  TsAls *a = ts_alloc((int64_t)sizeof(TsAls));
+  a->rc = 1;
+  a->kind = TS_OBJ_ALS;
+  a->generation = 0;
+  return a;
+}
+
+void ts_als_dup(void *p) {
+  TsAls *a = p;
+  if (!a || a->rc == TS_RC_PERSISTENT) return;
+  a->rc++;
+}
+
+void ts_als_drop(void *p) {
+  TsAls *a = p;
+  if (!a || a->rc == TS_RC_PERSISTENT) return;
+  if (--a->rc > 0) return;
+  ts_free(a, (int64_t)sizeof(TsAls));
+}
+
+TS_ELEM_OPS(ts_elem_als, void, ts_als_dup, ts_als_drop);
+
+static void als_frame_dup(TsAlsFrame *f) {
+  if (!f) return;
+  f->rc++;
+}
+
+static void als_frame_drop(TsAlsFrame *f) {
+  while (f && --f->rc == 0) {
+    if (f->ops && f->ops->drop) f->ops->drop(f->value);
+    TsAlsFrame *prev = f->prev;
+    ts_free(f, (int64_t)sizeof(TsAlsFrame));
+    f = prev;
+  }
+}
+
+// The context a task, a timer or a microtask should run in, taken where it is
+// scheduled. Answers a reference the caller owns.
+TsAlsFrame *tsi_als_capture(void) {
+  TsAlsFrame *f = cur_loop()->als_cur;
+  als_frame_dup(f);
+  return f;
+}
+
+void tsi_als_release(TsAlsFrame *f) { als_frame_drop(f); }
+
+// Installs a captured context for the duration of one entry, answering what
+// was there so the caller can put it back. The reference stays the caller's:
+// what is installed is borrowed for the length of the call.
+TsAlsFrame *tsi_als_install(TsAlsFrame *f) {
+  TsLoop *lp = cur_loop();
+  TsAlsFrame *was = lp->als_cur;
+  lp->als_cur = f;
+  return was;
+}
+
+void tsi_als_restore(TsAlsFrame *was) { cur_loop()->als_cur = was; }
+
+// `als.run(store, fn)`: the binding is pushed, the body runs, and the binding
+// is popped whether the body returned or threw. The compiler emits the pop
+// twice for that reason, on the ordinary edge and on the landing pad, which is
+// what `src/build/lower/async_hooks.rs` is.
+//
+// The frame takes its own reference to the store rather than the caller's,
+// which is what `ts_map_insert` does with a key and for the same reason: the
+// argument at the call is a value the program still holds, and the release
+// pass has already placed a drop for it.
+void *ts_als_enter(void *als, void *value, const TsElemOps *ops) {
+  TsLoop *lp = cur_loop();
+  if (ops && ops->dup) ops->dup(value);
+  TsAlsFrame *f = ts_alloc((int64_t)sizeof(TsAlsFrame));
+  f->rc = 1;
+  f->kind = TS_OBJ_ALSFRAME;
+  f->prev = lp->als_cur;
+  f->als = als;
+  // A `run` after a `disable` brings the storage back, which is node's own
+  // wording, so the frame is made at the generation the storage is on now.
+  f->generation = als ? ((const TsAls *)als)->generation : 0;
+  f->value = value;
+  f->ops = ops;
+  // The frame owns its tail, so a context captured while this one is current
+  // keeps the whole chain alive.
+  als_frame_dup(f->prev);
+  void *was = lp->als_cur;
+  lp->als_cur = f;
+  return was;
+}
+
+// The other half, given what `ts_als_enter` answered. What it drops is the
+// frame `enter` made, which is the one currently installed.
+//
+// `ts_als_exit` pushes nothing, so what is installed then is the null frame
+// and the drop is a no-op, which is why one leave serves both.
+void ts_als_leave(void *was) {
+  TsLoop *lp = cur_loop();
+  TsAlsFrame *f = lp->als_cur;
+  lp->als_cur = was;
+  als_frame_drop(f);
+}
+
+// `als.getStore()`, which is the walk. A reference is taken for the caller,
+// because what comes back is a value the program then holds.
+void *ts_als_get(void *als) {
+  const TsAls *a = als;
+  for (TsAlsFrame *f = cur_loop()->als_cur; f; f = f->prev) {
+    if (f->als != als) continue;
+    if (a && f->generation != a->generation) continue;
+    if (f->ops && f->ops->dup) f->ops->dup(f->value);
+    return f->value;
+  }
+  return NULL;
+}
+
+// `als.enterWith(store)`, which node describes as entering a context for the
+// rest of the current synchronous execution and everything it schedules. There
+// is nothing to give back: the frame stays current until whatever entered the
+// task that called this leaves.
+void ts_als_enter_with(void *als, void *value, const TsElemOps *ops) {
+  (void)ts_als_enter(als, value, ops);
+}
+
+// `als.exit(fn)`, which node describes as running the body outside every
+// context. The empty one is the null frame, so this is `enter` with nothing to
+// push: what comes back is what to put back.
+void *ts_als_exit(void *unused) {
+  (void)unused;
+  TsLoop *lp = cur_loop();
+  TsAlsFrame *was = lp->als_cur;
+  lp->als_cur = NULL;
+  return was;
+}
+
+void ts_als_disable(void *als) {
+  TsAls *a = als;
+  if (a) a->generation++;
+}
+
+// What an `AsyncResource` holds: the context in force where it was made. The
+// same frame chain, under a name of its own so the surface reads as node's.
+void *ts_async_resource_new(void) { return tsi_als_capture(); }
+
+void ts_async_resource_dup(void *p) { als_frame_dup(p); }
+void ts_async_resource_drop(void *p) { als_frame_drop(p); }
+
+TS_ELEM_OPS(ts_elem_alsframe, void, ts_async_resource_dup, ts_async_resource_drop);
+
+// `resource.runInAsyncScope(fn)`, and the restore that goes with it. The same
+// two-call shape `run` has and for the same reason.
+void *ts_async_resource_enter(void *ctx) { return tsi_als_install(ctx); }
+
+void ts_async_resource_leave(void *was) { tsi_als_restore(was); }
 
 static void agen_after_step(TsAsyncGen *g);
 
@@ -618,12 +853,18 @@ static void enter_as(TsTask *t, int scheduled) {
   TsLoop *lp = cur_loop();
   TsTask *prev = lp->cur_task;
   int32_t was = lp->from_scheduler;
+  // The context a body sees is the one that was in force where the task was
+  // made, not where it happens to be resumed. That is the whole of what makes
+  // an `AsyncLocalStorage` store survive an `await`.
+  TsAlsFrame *was_ctx = lp->als_cur;
+  lp->als_cur = t->als_ctx;
   lp->from_scheduler = scheduled;
   lp->cur_task = t;
   t->parked = 0;
   if (t->agen) t->agen->yielded = 0;
   t->resume(t->frame);
   lp->cur_task = prev;
+  lp->als_cur = was_ctx;
   lp->from_scheduler = was;
   if (t->agen) {
     agen_after_step(t->agen);
@@ -641,6 +882,9 @@ TsPromise *ts_spawn(void (*entry)(void *), void *frame, void (*drop_frame)(void 
                     const TsElemOps *value_ops) {
   TsTask *t = tsi_bump_k(sizeof(TsTask), TS_K_TASK);
   memset(t, 0, sizeof(TsTask));
+  // Taken where the task is made rather than where it runs, which is node's
+  // rule for what a callback sees.
+  t->als_ctx = tsi_als_capture();
   t->resume = entry;
   t->frame = frame;
   t->drop_frame = drop_frame;
@@ -671,6 +915,9 @@ void tsi_promise_continue(TsPromise *p, void (*resume)(void *), void *ctx,
                           void (*drop)(void *)) {
   TsTask *t = tsi_bump_k(sizeof(TsTask), TS_K_TASK);
   memset(t, 0, sizeof(TsTask));
+  // Taken where the task is made rather than where it runs, which is node's
+  // rule for what a callback sees.
+  t->als_ctx = tsi_als_capture();
   t->resume = resume;
   t->frame = ctx;
   t->drop_frame = drop;
@@ -707,6 +954,9 @@ TsPromise *ts_spawn_reaction(void (*entry)(void *), void *frame,
                              const TsElemOps *value_ops, TsPromise *src) {
   TsTask *t = tsi_bump_k(sizeof(TsTask), TS_K_TASK);
   memset(t, 0, sizeof(TsTask));
+  // Taken where the task is made rather than where it runs, which is node's
+  // rule for what a callback sees.
+  t->als_ctx = tsi_als_capture();
   t->resume = entry;
   t->frame = frame;
   t->drop_frame = drop_frame;
@@ -990,6 +1240,7 @@ static void timer_prune(TsLoop *lp) {
     Timer *t = timer_pop(lp);
     lp->ncancelled--;
     if (t->cb) ts_closure_drop(t->cb);
+    tsi_als_release(t->ctx);
     ts_promise_drop(t->promise);
     tsi_bump_free(t, sizeof(Timer));
   }
@@ -1039,6 +1290,8 @@ static int fire_one_timer(void) {
   // Taken off the heap before the callback runs: a callback that makes another
   // timer must not have it fired by this same pass.
   Timer *t = timer_pop(lp);
+  TsAlsFrame *was_ctx = lp->als_cur;
+  lp->als_cur = t->ctx;
   ts_promise_resolve(t->promise, 0);
   if (t->cb) {
     TsClosureRef *c = t->cb;
@@ -1046,6 +1299,8 @@ static int fire_one_timer(void) {
     f(c->env);
     ts_closure_drop(t->cb);
   }
+  lp->als_cur = was_ctx;
+  tsi_als_release(t->ctx);
   ts_promise_drop(t->promise);
   tsi_bump_free(t, sizeof(Timer));
   return 1;
@@ -1252,6 +1507,7 @@ static Timer *timer_new(double ms) {
   if (!(ms >= 1.0) || ms > 2147483647.0) ms = 1.0;
   t->due_ms = now_ms_f() + ms;
   t->seq = lp->timer_seq++;
+  t->ctx = tsi_als_capture();
   t->promise = ts_promise_new();
   timer_push(lp, t);
   return t;
@@ -1449,6 +1705,9 @@ static TsTask *callback_task(void *closure) {
   ts_obj_dup(closure);
   TsTask *t = tsi_bump_k(sizeof(TsTask), TS_K_TASK);
   memset(t, 0, sizeof(TsTask));
+  // Taken where the task is made rather than where it runs, which is node's
+  // rule for what a callback sees.
+  t->als_ctx = tsi_als_capture();
   t->resume = closure_task;
   t->frame = closure;
   t->drop_frame = ts_closure_drop;
@@ -1469,6 +1728,9 @@ static TsTask *callback_task(void *closure) {
 void tsi_defer(void (*run)(void *), void *ctx, void (*drop)(void *)) {
   TsTask *t = tsi_bump_k(sizeof(TsTask), TS_K_TASK);
   memset(t, 0, sizeof(TsTask));
+  // Taken where the task is made rather than where it runs, which is node's
+  // rule for what a callback sees.
+  t->als_ctx = tsi_als_capture();
   t->resume = run;
   t->frame = ctx;
   t->drop_frame = drop;

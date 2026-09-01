@@ -664,12 +664,33 @@ general `EventEmitter` over a declared event list and node's own stream
 classes.
 
 What the three frameworks actually stop on was measured rather than predicted,
-and none of them stops on a member: Fastify wants three modules,
+and none of them stops on a member: Fastify wanted three modules,
 `node:async_hooks`, `node:diagnostics_channel` and `node:perf_hooks`; Express
-wants four and a computed `require`; and Hono stops on its own shipped
+wanted four and a computed `require`; and Hono stops on its own shipped
 JavaScript, whose declarations are a parallel tree that TypeScript's per-file
-resolution cannot reach. `NEXT-HTTP.md` section 3a has the numbers and what
-each would take.
+resolution cannot reach. `NEXT-HTTP.md` section 3a has the original numbers.
+
+All six of those modules are built now, and the same measurement re-run at
+fastify 5.12.1 and express 5.2.1 answers **one error each**, both structural:
+
+- **Express** stops on a computed `require` in `lib/view.js`, which is what
+  CommonJS conditional loading looks like and is refused by name.
+- **Fastify** stops on a genuine import cycle, `@fastify/ajv-compiler`'s
+  `index.js` and `standalone.js` each requiring the other. Node runs that with
+  partial exports; there is no order here that runs each module once, so it is
+  the refusal it always was.
+
+Two loader rules fell out of getting there and both are corrections rather than
+features. A declaration file importing another package's declarations is not a
+node resolution at all: `@types/express` writes
+`import * as core from "express-serve-static-core"` and means
+`node_modules/@types/express-serve-static-core`, so a specifier that node
+resolution answers nothing for is asked of TypeScript's algorithm instead, and
+only from a `.d.ts`. And a cycle that passes through a declaration file closes
+through *types* rather than through code: a `.d.ts` has no statements to run,
+and the edge from a `.js` to the declaration that types it is not an import at
+all. `ajv/dist/types` and `ajv/dist/compile` each name the other, which is what
+stopped Fastify before the real cycle did.
 
 `node:querystring` is the first of those four and is built: `parse`,
 `stringify`, `escape`, `unescape` and node's older `decode` and `encode` names
@@ -693,6 +714,38 @@ where the answer is half a surrogate pair, which is
 `examples/divergent/surrogates.ts` seen from a decoder rather than from an
 index: a UTF-16 stream may end on a lead surrogate whose trail never arrives,
 node hands that half back, and there is no such string here.
+
+`node:async_hooks` is the fifth, and only `AsyncLocalStorage` and
+`AsyncResource` are built. A store is a slot on the task: every task, timer and
+microtask captures the context in force where it was *made* and installs it
+where it runs, which is node's own rule for what a callback sees, and
+`runtime/async.c` is where the capture and the install are. `run` restores the
+store when its body throws, which is what makes it control flow rather than a
+call: the pop is emitted twice, once on each edge out of the body. `disable()`
+moves a generation counter rather than setting a flag, because node's own
+wording is that a later `run` brings the storage back while the frames a
+still-open one left behind stay unreadable.
+
+The hook surface is declared and refused by name. `createHook`,
+`executionAsyncId` and the two id members need a registry of live resources
+that nothing else here would read, and an id that is always zero would be worse
+than saying so. `AsyncResource.bind` is refused for a different reason: it
+answers a *function* carrying a captured context, and a function here is a code
+pointer and an environment the compiler laid out, so making one at run time
+means a thunk per signature that this compiler would have to synthesise.
+`runInAsyncScope` is the same context with the call written where the signature
+is known, which is why that one is built.
+
+`node:diagnostics_channel` is the sixth. A channel is a listener list under a
+name and the lists are `runtime/emitter.c`'s, so registration order, `off` by
+function identity and a subscriber that removes another mid-walk are rules that
+already exist rather than a second copy of them. A channel carries the type of
+the message it publishes, which is what node's own declarations are generic in;
+`@types/node` types a subscriber's message `unknown` regardless, so the
+conformance case declares `tsc-diverges` for it. `traceSync`, `tracePromise`,
+`traceCallback`, `bindStore` and `runStores` are refused by name: each calls a
+function with a `this` and a variadic argument list, or binds a storage a
+channel has no way to name.
 
 `node:perf_hooks` and `node:tty` are the third and fourth, and both are small.
 `performance.now()` and `performance.timeOrigin` are two readings of two

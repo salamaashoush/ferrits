@@ -150,6 +150,7 @@ mod core;
 mod crypto;
 mod date;
 mod dgram;
+mod diagnostics;
 mod dns;
 mod fs;
 mod http;
@@ -189,6 +190,7 @@ static TABLES: &[&[Rt]] = &[
     crypto::MEMBERS,
     date::MEMBERS,
     dgram::MEMBERS,
+    diagnostics::MEMBERS,
     dns::MEMBERS,
     fs::MEMBERS,
     http::MEMBERS,

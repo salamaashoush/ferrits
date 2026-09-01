@@ -150,11 +150,19 @@ impl<'a> Graph<'a> {
 /// Node's own modules, so that `import "crypto"` says what is missing rather
 /// than that a package could not be found.
 const NODE_BUILTINS: &[&str] = &[
-    "assert", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram",
-    "dns", "domain", "events", "fs", "http", "http2", "https", "module", "net", "os", "path",
-    "perf_hooks", "process", "punycode", "querystring", "readline", "repl", "stream",
-    "string_decoder", "timers", "tls", "tty", "url", "util", "v8", "vm", "worker_threads", "zlib",
+    "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants",
+    "crypto", "dgram", "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2",
+    "https", "inspector", "module", "net", "os", "path", "perf_hooks", "process", "punycode",
+    "querystring", "readline", "repl", "sqlite", "stream", "string_decoder", "test", "timers",
+    "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib",
 ];
+
+/// Whether a path is a declaration file, which decides whether TypeScript's
+/// own resolution is the right question to ask from it.
+fn declaration_file(p: &Path) -> bool {
+    let name = p.file_name().unwrap_or_default().to_string_lossy();
+    name.ends_with(".d.ts") || name.ends_with(".d.mts") || name.ends_with(".d.cts")
+}
 
 /// Extensions this compiler will read as source.
 const SOURCE_EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
@@ -336,7 +344,19 @@ impl<'a> Loader<'a> {
             return None;
         }
         let t = Instant::now();
-        let resolved = self.resolver.resolve_file(file, spec);
+        let mut resolved = self.resolver.resolve_file(file, spec);
+        // A declaration file importing another package's declarations is not a
+        // node resolution at all: `@types/express` writes
+        // `import * as core from "express-serve-static-core"` and means
+        // `node_modules/@types/express-serve-static-core`, which node's
+        // algorithm answers nothing for. TypeScript's does, and a `.d.ts` is
+        // the one place it is the right question, so it is asked only there
+        // and only after the ordinary one has failed.
+        if resolved.is_err() && declaration_file(file) {
+            if let Ok(r) = self.resolver.resolve_dts(file, spec) {
+                resolved = Ok(r);
+            }
+        }
         self.timing.resolve += t.elapsed();
         self.timing.resolved += 1;
         let path = match resolved {
@@ -1133,6 +1153,27 @@ fn order(units: &[Unit<'_>]) -> Result<Vec<FileId>, Error> {
                     Mark::Done => {}
                     Mark::Open => {
                         let start = path.iter().position(|f| *f == k).unwrap_or(0);
+                        // A cycle that passes through a declaration file
+                        // closes through types rather than through code. A
+                        // `.d.ts` carries no statements, so there is no body
+                        // to run before the module it reads from, and the edge
+                        // from a `.js` to the declaration that types it is not
+                        // an import at all: `deps_of` adds it so a signature
+                        // resolves in the declaration's scope.
+                        //
+                        // TypeScript allows these and published packages have
+                        // them. `ajv/dist/types/index.d.ts` and
+                        // `ajv/dist/compile/index.d.ts` each name the other,
+                        // which is what stopped Fastify. A cycle among files
+                        // that actually run has no declaration on it and is
+                        // still the error it was.
+                        let through_types = path[start..]
+                            .iter()
+                            .chain(std::iter::once(&k))
+                            .any(|f| units[*f as usize].declaration);
+                        if through_types {
+                            continue;
+                        }
                         let names: Vec<String> = path[start..]
                             .iter()
                             .chain(std::iter::once(&k))

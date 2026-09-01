@@ -123,6 +123,27 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call("ts_strdec_new", vec![enc], Ty::StringDecoder, Repr::F64);
             return Ok((rv, Ty::StringDecoder, Repr::F64));
         }
+        // `new AsyncLocalStorage<T>()`. The object holds no store: what it is,
+        // is identity, and the stores live in the context frames.
+        if cname == "AsyncLocalStorage" {
+            let ty = self.node_ty(n.node_id());
+            let rv = self.rt_call_pure("ts_als_new");
+            self.used_rt.insert("ts_als_new");
+            return Ok((rv, ty, Repr::F64));
+        }
+        // `new AsyncResource(name)`. The name is node's label for its hooks
+        // and there are none here, so it is evaluated for its effects and
+        // dropped; what the resource is, is the context in force right now.
+        if cname == "AsyncResource" {
+            if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
+                let (rv, ty, repr) = self.expr(e)?;
+                let o = self.materialise(rv, ty, repr);
+                let _ = o;
+            }
+            let rv = self.rt_call_pure("ts_async_resource_new");
+            self.used_rt.insert("ts_async_resource_new");
+            return Ok((rv, Ty::AsyncResource, Repr::F64));
+        }
         // No arguments reads the clock; one is an instant in milliseconds;
         // more is a local civil time, which the runtime turns into an instant
         // by taking the zone off after the fact.

@@ -57,6 +57,9 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::TransformController(_)
             | Ty::Group(_)
             | Ty::Map(..)
+            | Ty::AsyncLocalStorage(_)
+            | Ty::Channel(_)
+            | Ty::TracingChannel(_)
             | Ty::Dict(_)
             | Ty::Set(_)
             | Ty::Class(_)
@@ -136,6 +139,14 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         // between them is counted in one direction: the params holds the URL.
         Ty::Group(_) => Some(("ts_group_dup", "ts_group_drop")),
         Ty::Map(..) | Ty::Dict(_) | Ty::Set(_) => Some(("ts_map_dup", "ts_map_drop")),
+        // A storage holds no store: what it is, is identity, and the pair is
+        // the one that keeps that identity alive.
+        Ty::AsyncLocalStorage(_) => Some(("ts_als_dup", "ts_als_drop")),
+        // Both are interned and persistent, so the pair moves a count that
+        // never reaches zero. It is still a pair rather than nothing, because
+        // `--rc-check` reads what the type says a value costs.
+        Ty::Channel(_) => Some(("ts_channel_dup", "ts_channel_drop")),
+        Ty::TracingChannel(_) => Some(("ts_tracing_dup", "ts_tracing_drop")),
         Ty::Fn(_) => Some(("ts_obj_dup", "ts_closure_drop")),
         Ty::Promise(_) => Some(("ts_promise_dup", "ts_promise_drop")),
         _ => None,

@@ -103,7 +103,25 @@ impl<'a> Infer<'a> {
         out
     }
 
+    /// What a body answers, where it did not say.
+    ///
+    /// Quiet throughout, and the statements before the `return` are typed
+    /// rather than skipped. Both halves are the same bug: this used to walk
+    /// straight to the first `return` and type its expression against a scope
+    /// where nothing declared above it existed, so
+    /// `const x = m.get(k); return x ? x.id : -1` read `x` as a symbol with no
+    /// type, answered `number` for it, and reported that a `number` has no
+    /// property `id` from a pass that is not the one that checks the body.
+    /// The real check runs afterwards and reports what is actually wrong,
+    /// which is why nothing here should speak.
     pub(super) fn first_return_ty(&mut self, stmts: &'a [Statement<'a>]) -> Option<Ty> {
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let found = self.return_ty_scan(stmts);
+        self.quiet = quiet;
+        found
+    }
+
+    fn return_ty_scan(&mut self, stmts: &'a [Statement<'a>]) -> Option<Ty> {
         for s in stmts {
             match s {
                 Statement::ReturnStatement(r) => {
@@ -112,43 +130,46 @@ impl<'a> Infer<'a> {
                         None => Ty::Void,
                     })
                 }
+                // A binding the `return` below may name. Typing it is what
+                // puts it in scope for the expression that reads it.
+                Statement::VariableDeclaration(_) => self.tc_stmt(s),
                 Statement::BlockStatement(b) => {
-                    if let Some(t) = self.first_return_ty(&b.body) {
+                    if let Some(t) = self.return_ty_scan(&b.body) {
                         return Some(t);
                     }
                 }
                 Statement::IfStatement(i) => {
-                    if let Some(t) = self.first_return_ty(std::slice::from_ref(&i.consequent)) {
+                    if let Some(t) = self.return_ty_scan(std::slice::from_ref(&i.consequent)) {
                         return Some(t);
                     }
                     if let Some(a) = &i.alternate {
-                        if let Some(t) = self.first_return_ty(std::slice::from_ref(a)) {
+                        if let Some(t) = self.return_ty_scan(std::slice::from_ref(a)) {
                             return Some(t);
                         }
                     }
                 }
                 Statement::ForStatement(f) => {
-                    if let Some(t) = self.first_return_ty(std::slice::from_ref(&f.body)) {
+                    if let Some(t) = self.return_ty_scan(std::slice::from_ref(&f.body)) {
                         return Some(t);
                     }
                 }
                 Statement::ForOfStatement(f) => {
-                    if let Some(t) = self.first_return_ty(std::slice::from_ref(&f.body)) {
+                    if let Some(t) = self.return_ty_scan(std::slice::from_ref(&f.body)) {
                         return Some(t);
                     }
                 }
                 Statement::ForInStatement(f) => {
-                    if let Some(t) = self.first_return_ty(std::slice::from_ref(&f.body)) {
+                    if let Some(t) = self.return_ty_scan(std::slice::from_ref(&f.body)) {
                         return Some(t);
                     }
                 }
                 Statement::WhileStatement(w) => {
-                    if let Some(t) = self.first_return_ty(std::slice::from_ref(&w.body)) {
+                    if let Some(t) = self.return_ty_scan(std::slice::from_ref(&w.body)) {
                         return Some(t);
                     }
                 }
                 Statement::TryStatement(t) => {
-                    if let Some(x) = self.first_return_ty(&t.block.body) {
+                    if let Some(x) = self.return_ty_scan(&t.block.body) {
                         return Some(x);
                     }
                 }

@@ -943,6 +943,67 @@ impl<'a> Infer<'a> {
             }
             return Ty::StringDecoder;
         }
+        // `new AsyncLocalStorage<T>()`, whose store type is what it carries.
+        // Written as a type argument or read off the annotation on the
+        // binding; there is nothing else it could come from, an empty
+        // constructor having no value to infer one from.
+        if cname == "AsyncLocalStorage" {
+            if !n.arguments.is_empty() {
+                self.err(n.span, "`new AsyncLocalStorage` takes no arguments");
+            }
+            let store = match &n.type_arguments {
+                Some(a) => self.resolve(&a.params[0]),
+                None => match hint.map(Ty::inner) {
+                    Some(Ty::AsyncLocalStorage(v)) => (**v).clone(),
+                    _ => {
+                        self.err(
+                            n.span,
+                            "`new AsyncLocalStorage` needs the type of its store, either as                              `new AsyncLocalStorage<T>()` or from the annotation on what it                              is assigned to",
+                        );
+                        Ty::Void
+                    }
+                },
+            };
+            // A context frame holds its value through the counting operations
+            // for its type, and a bare number has none: it is eight bytes of
+            // double rather than a pointer. Saying so is the honest answer;
+            // storing one as a boxed double would answer a different value
+            // from the one that went in.
+            if !store.is_ptr() && store != Ty::Void {
+                self.err(
+                    n.span,
+                    format!(
+                        "an `AsyncLocalStorage` here stores a value held as a pointer, and                          `{}` is not one; wrap it in an object",
+                        self.a.show(&store)
+                    ),
+                );
+            }
+            return Ty::AsyncLocalStorage(Box::new(store));
+        }
+        // `new AsyncResource(name)`, whose name is a label node reports to its
+        // hooks. There are no hooks here, so it is checked and dropped: what
+        // the resource carries is the context it was made in.
+        if cname == "AsyncResource" {
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, Some(&Ty::Str));
+                    if !matches!(got.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                        self.err(
+                            e.span(),
+                            format!(
+                                "an `AsyncResource` name is a string; this is a {}",
+                                self.a.show(&got)
+                            ),
+                        );
+                    }
+                }
+                None => self.err(n.span, "`new AsyncResource` needs a name"),
+            }
+            if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                self.check_flag_options(e, &["requireManualDestroy"], "AsyncResource");
+            }
+            return Ty::AsyncResource;
+        }
         // `new Date()` is the clock, `new Date(ms)` an instant, and
         // `new Date(y, mo, ...)` a local civil time. The string form is absent
         // for the reason `Date.parse` is: matching node means V8's own parser,

@@ -1379,6 +1379,9 @@ impl<'a> Emitter<'a> {
             // the word beside it is not.
             Ty::Dict(_) => self.rt_eops("@ts_elem_rec"),
             Ty::Map(..) | Ty::Set(_) => self.rt_eops("@ts_elem_map"),
+            Ty::AsyncLocalStorage(_) => self.rt_eops("@ts_elem_als"),
+            Ty::Channel(_) => self.rt_eops("@ts_elem_channel"),
+            Ty::TracingChannel(_) => self.rt_eops("@ts_elem_tracing"),
             Ty::Fn(_) => self.rt_eops("@ts_elem_closure"),
             // A union in a container is counted like any other object the
             // compiler laid out. Without this the element operations were

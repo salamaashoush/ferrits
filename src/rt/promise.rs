@@ -75,4 +75,22 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_resolve_ptr", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_reject_error", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_resolve_void", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // `AsyncLocalStorage` and `AsyncResource`, which are the async context.
+    // `enter` and `leave` are a pair the compiler emits twice, once on each
+    // edge out of the body, so a store is put back whether the body returned
+    // or threw.
+    rt("ts_als_new", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_als_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_als_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_als_enter", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_als_exit", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_als_leave", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_als_get", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_als_enter_with", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_als_disable", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_async_resource_new", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_async_resource_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_async_resource_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_async_resource_enter", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_async_resource_leave", "void", &["ptr"], Flag::NOUNWIND),
 ];

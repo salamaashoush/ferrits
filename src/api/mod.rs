@@ -294,6 +294,11 @@ pub fn key_of(t: &Ty) -> Ty {
 pub fn val_of(t: &Ty) -> Ty {
     match t.inner() {
         Ty::Map(_, v) => (**v).clone(),
+        // What an `AsyncLocalStorage` stores, which is the whole of what a
+        // `run` takes and a `getStore` answers.
+        Ty::AsyncLocalStorage(v) => (**v).clone(),
+        // What a channel publishes, which is what a subscriber is handed.
+        Ty::Channel(v) | Ty::TracingChannel(v) => (**v).clone(),
         other => elem_of(other),
     }
 }
@@ -374,6 +379,11 @@ macro_rules! t {
     ($r:expr, Headers) => { Ty::Headers };
     ($r:expr, TextDecoder) => { Ty::TextDecoder };
     ($r:expr, StringDecoder) => { Ty::StringDecoder };
+    ($r:expr, AsyncResource) => { Ty::AsyncResource };
+    // A `node:diagnostics_channel` channel of whatever the receiver carries,
+    // which is what the five a tracing channel holds are: one line each rather
+    // than a rule, the receiver being enough to say it.
+    ($r:expr, Channel<$inner:tt>) => { Ty::Channel(Box::new(t!($r, $inner))) };
     ($r:expr, TextEncoder) => { Ty::TextEncoder };
     ($r:expr, Url) => { Ty::Url };
     ($r:expr, SearchParams) => { Ty::SearchParams };
@@ -571,6 +581,7 @@ mod arraybuffer;
 mod wasi;
 mod wasm;
 mod assert;
+mod async_hooks;
 mod bigint;
 mod buffer;
 mod bytes;
@@ -580,6 +591,7 @@ mod crypto;
 mod dataview;
 mod date;
 mod dgram;
+mod diagnostics_channel;
 mod dns;
 mod error;
 pub mod event;
@@ -637,6 +649,7 @@ static TABLES: &[&[Member]] = &[
     wasi::MEMBERS,
     wasm::MEMBERS,
     assert::MEMBERS,
+    async_hooks::MEMBERS,
     bigint::MEMBERS,
     buffer::MEMBERS,
     bytes::MEMBERS,
@@ -646,6 +659,7 @@ static TABLES: &[&[Member]] = &[
     dataview::MEMBERS,
     date::MEMBERS,
     dgram::MEMBERS,
+    diagnostics_channel::MEMBERS,
     dns::MEMBERS,
     error::MEMBERS,
     events::MEMBERS,
@@ -698,6 +712,7 @@ static TABLES: &[&[Member]] = &[
 /// statics live in the same table and are not among them.
 pub static MODULES: &[&str] = &[
     "assert",
+    "async_hooks",
     // The WASI host, which is a class rather than a set of functions: what a
     // module needs is the arguments, the environment and the preopens, and
     // those are settled once by a constructor.
@@ -710,6 +725,7 @@ pub static MODULES: &[&str] = &[
     "crypto",
     "dgram",
     "dgram/promises",
+    "diagnostics_channel",
     "dns",
     "dns/promises",
     "events",
@@ -905,6 +921,9 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         Ty::Num => Some("Number.prototype"),
         Ty::Array(_) => Some("Array.prototype"),
         Ty::Map(..) => Some("Map.prototype"),
+        Ty::AsyncLocalStorage(_) => Some("AsyncLocalStorage.prototype"),
+        Ty::Channel(_) => Some("Channel.prototype"),
+        Ty::TracingChannel(_) => Some("TracingChannel.prototype"),
         Ty::Set(_) => Some("Set.prototype"),
         // `then`, `catch` and `finally`, which the table names now: they used
         // to be an arm of the receiver match in `build/call.rs` and the doc

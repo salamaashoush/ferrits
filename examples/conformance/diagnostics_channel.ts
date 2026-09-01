@@ -1,0 +1,85 @@
+// bun-diverges: bun's `TracingChannel` has no `hasSubscribers`, so it answers
+// `undefined` where node answers a boolean. Every other line here agrees.
+// tsc-diverges: TS18046 -- `@types/node` types a subscriber's message
+// `unknown` even though `Channel` is generic in it, so a program that reads
+// the message it published back has to narrow a value it wrote three lines
+// earlier. The types here carry it, which is what node's runtime does.
+// tsc-diverges: TS2345 -- the same thing seen from the other side: a listener
+// that names the message type is not assignable to `ChannelListener`.
+// `node:diagnostics_channel`, which is a named publish/subscribe that costs a
+// null check when nobody is listening.
+//
+// The lines worth pinning are the ones a tracing library depends on: a channel
+// is interned by name so two lookups are one object, a message published with
+// nobody listening goes nowhere, a subscriber is handed the message and the
+// channel's name in that order, and a tracing channel is five channels named
+// `tracing:<name>:<phase>` with a `hasSubscribers` that answers for all five
+// at once.
+//
+// The message type is written at the `channel` call. Node's own declarations
+// are generic in exactly that, so a subscriber is handed the type the
+// publisher wrote rather than something to narrow.
+import dc from "node:diagnostics_channel";
+
+interface Msg {
+  id: number;
+  what: string;
+}
+
+const ch = dc.channel<Msg>("example.request");
+console.log(ch.name, ch.hasSubscribers);
+
+// Nobody listening, so this goes nowhere. A publisher asks first for exactly
+// this reason: the message it would have built costs nothing.
+ch.publish({ id: 1, what: "dropped" });
+
+ch.subscribe((message, name) => {
+  console.log("first", name, message.id, message.what);
+});
+console.log(ch.hasSubscribers);
+ch.publish({ id: 2, what: "seen" });
+
+// Two subscribers run in the order they were registered.
+const second = (message: Msg, name: string): void => {
+  console.log("second", name, message.id);
+};
+ch.subscribe(second);
+ch.publish({ id: 3, what: "both" });
+
+// `unsubscribe` matches by function identity, so it takes the same value that
+// was passed in and a lambda written at the call removes nothing.
+ch.unsubscribe(second);
+ch.publish({ id: 4, what: "one again" });
+
+// Interned by name: two lookups are one channel, which is what lets a library
+// publish on a name a program elsewhere subscribed to.
+const same = dc.channel<Msg>("example.request");
+console.log(same === ch, same.hasSubscribers);
+
+// And the same operations reached by name, which is what a subscriber that
+// does not hold the channel has.
+console.log(dc.hasSubscribers("example.other"));
+dc.subscribe("example.other", (message, name) => {
+  console.log("by name", name, typeof message);
+});
+console.log(dc.hasSubscribers("example.other"));
+dc.channel<Msg>("example.other").publish({ id: 5, what: "reached" });
+
+// A tracing channel is five channels under one object. The names are node's,
+// and the object is made fresh each time while the five it holds are not.
+const trace = dc.tracingChannel<Msg>("example.handler");
+console.log(trace.start.name, trace.end.name);
+console.log(trace.asyncStart.name, trace.asyncEnd.name, trace.error.name);
+const again = dc.tracingChannel<Msg>("example.handler");
+console.log(again === trace, again.start === trace.start);
+
+// `hasSubscribers` on a tracing channel answers for all five at once, which is
+// what a caller asks before it builds a store it would otherwise throw away.
+console.log(trace.hasSubscribers);
+trace.error.subscribe((message, name) => {
+  console.log("error phase", name, message.id);
+});
+console.log(trace.hasSubscribers, trace.start.hasSubscribers);
+trace.start.publish({ id: 6, what: "no listener" });
+trace.error.publish({ id: 7, what: "listener" });
+export {};

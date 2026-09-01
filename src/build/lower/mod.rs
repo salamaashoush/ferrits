@@ -53,6 +53,7 @@ pub type Lowering = for<'a> fn(&mut Builder<'a>, Cx<'a>) -> R<(RValue, Ty, Repr)
 pub type PropLowering = for<'a> fn(&mut Builder<'a>, Span) -> R<(RValue, Ty, Repr)>;
 
 pub mod array;
+pub mod async_hooks;
 pub mod buffer;
 pub mod bytes;
 pub mod collection;
