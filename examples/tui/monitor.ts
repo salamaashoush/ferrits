@@ -22,7 +22,7 @@ const INTERVAL = 700;
 /// At 17 microseconds a frame this is a thousandth of a core.
 const FRAME = 33;
 
-const term = new Terminal().open(true);
+const term = new Terminal().open("click");
 const sampler = new Sampler(HISTORY);
 const ui = new Ui();
 

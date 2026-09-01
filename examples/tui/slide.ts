@@ -40,7 +40,7 @@ if (text.trim() === "") {
   ].join("\n");
 }
 
-const t = new Terminal().open(false);
+const t = new Terminal().open("off");
 const lines = text.split("\n");
 const H = Math.min(lines.length, t.area.h);
 const W = t.area.w;
