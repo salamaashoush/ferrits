@@ -436,8 +436,17 @@ static void rope_copy(TsString *s, char **out) {
   if (stack != small) free(stack);
 }
 
+// Split so the answer a flat string already has can be inlined into the
+// caller. Nearly every call is that: a rope is flattened once and every read
+// after it is a load of the pointer that was written then.
+__attribute__((noinline)) static const char *rope_flatten(TsString *s);
+
 const char *ts_str_flatten(TsString *s) {
   if (s->data) return s->data;
+  return rope_flatten(s);
+}
+
+__attribute__((noinline)) static const char *rope_flatten(TsString *s) {
   char *buf = tsi_bump_k((size_t)s->len + 1, TS_K_STR_DATA);
   char *out = buf;
   rope_copy(s, &out);

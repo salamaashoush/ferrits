@@ -494,6 +494,27 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       `Awaited` or `ReturnType` written by hand resolve instead of being
       refused
 
+- [x] BE. What a data-oriented walk was paying that the machine was not.
+      Measured against the same programs written in C and compiled with the
+      same clang, because beating the engines says nothing about how much is
+      left: an entity update loop over two million objects is 57 ms either way
+      and one array per field is 8 against 7, so the loops themselves are at
+      the ceiling. What was not: `a[i] = v` written as a statement read the
+      place back to answer with, which is a load on the store it had just made
+      and, for a counted element, a retain and a release with nothing between
+      them. A store into a container took a second reference where the one the
+      local held was about to be released, which is the same reference going in
+      and coming out. And the bump allocator handed out one-megabyte chunks,
+      which is a size no kernel can back with a huge page: five million
+      particles walked out of allocation order spent 30.5 million of their
+      twenty million reads in the page walker, and 1.02 million with the chunks
+      aligned. The last one is the fragile one: adding four lines to the chunk
+      path took the whole allocator out of line at link time and cost 36% of an
+      allocation loop, so every slow path that shares a function with a hot one
+      is `noinline` and `cold` now. `alloc` 50 ms against 78, `field_mono` 42
+      against 73, `poly` 58 against 84, `push` 25 against 39, `strbuild` 14
+      against 22, and building five million objects 12 ms against 26
+
 **1d. The timers, and the handle that makes one cancellable.** `setTimeout`
 answered nothing, so a timer could be armed and never cleared and
 `setInterval` could not exist at all. It answers a `Timeout` now, which is

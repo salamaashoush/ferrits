@@ -47,6 +47,11 @@ void ts_array_dup(TsArray *a) {
   a->rc++;
 }
 
+// Split so the count that does not reach zero can be inlined into the caller,
+// which is the whole of most releases: the walk over the elements and the two
+// ways of giving the block back are what make this too big to inline whole.
+__attribute__((noinline)) static void array_free(TsArray *a);
+
 void ts_array_drop(TsArray *a) {
   if (!a || a->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
@@ -55,6 +60,10 @@ void ts_array_drop(TsArray *a) {
     rc_fail("drop of an array with a corrupt kind, probably already freed", a);
 #endif
   if (--a->rc > 0) return;
+  array_free(a);
+}
+
+__attribute__((noinline)) static void array_free(TsArray *a) {
   if (a->eops && a->eops->drop) {
     for (int64_t i = 0; i < a->len; i++)
       a->eops->drop(ts_load_ptr(a->data + i * a->elem_size));
