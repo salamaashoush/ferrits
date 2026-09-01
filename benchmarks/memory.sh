@@ -18,6 +18,7 @@
 #           at exit to approximately zero without moving `rss` up.
 #
 #   RUNS=3 ./benchmarks/memory.sh
+# Every number here is a `--release` build; `benchmarks/run.sh` says why.
 set -u
 cd "$(dirname "$0")/.."
 # The node the benchmarks compare against is pinned in `mise.toml`, and a shell
@@ -35,7 +36,7 @@ node_bin() {
 }
 NODE=$(node_bin) || NODE=node
 cargo build --release --quiet || exit 1
-T=./target/release/tsllvm
+T="./target/release/tsllvm --release"
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
 # macOS reports max RSS in bytes, GNU time in kilobytes.

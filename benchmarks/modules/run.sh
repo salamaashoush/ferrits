@@ -15,6 +15,8 @@
 # `TSLLVM_PHASES` and needs no subtraction.
 #
 #   RUNS=7 ./benchmarks/modules/run.sh
+# Every number here is front-end time, which `check` measures and no build flag
+# changes: this one is the bare binary rather than a `--release` build.
 set -u
 cd "$(dirname "$0")/../.."
 

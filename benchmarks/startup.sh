@@ -13,6 +13,7 @@
 # thing on the list and why it has no event loop to leave out. This one links a
 # runtime, and what it does about that is leave out the half a program cannot
 # reach: see `emit.rs::drains_loop`.
+# Every number here is a `--release` build; `benchmarks/run.sh` says why.
 set -u
 cd "$(dirname "$0")/.."
 node_bin() {
@@ -33,7 +34,7 @@ cd "$work"
 
 ./../../"$OLDPWD"/target/release/tsllvm >/dev/null 2>&1 || true
 BIN="$OLDPWD/target/release/tsllvm"
-"$BIN" build hello.ts -o t_tsllvm >/dev/null 2>&1 || { echo "tsllvm build failed" >&2; exit 1; }
+"$BIN" build --release hello.ts -o t_tsllvm >/dev/null 2>&1 || { echo "tsllvm build failed" >&2; exit 1; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
 cmds=("/usr/bin/true" "./t_tsllvm")

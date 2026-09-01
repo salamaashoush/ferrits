@@ -6,12 +6,17 @@
 # The two must agree and neither may trap. Emitting dup and drop from the
 # compiler is the part most likely to be wrong, and without this a mistake is a
 # plausible answer several seconds later rather than an abort at the mistake.
+# Every program here is built `--release`, which is `-O3` with cross-module
+# inlining and is what ships. The default is `-O1` without either, because a
+# development loop wants the build to be five times faster; a gate that ran
+# there would leave the configuration users get unexercised, and the refcount
+# dup and drop that LTO inlines is exactly the code `rc-test.sh` is about.
 set -u
 cd "$(dirname "$0")"
 # `stdin_of`, which every gate that runs a program shares.
 . ./stdin.sh
 cargo build --release --quiet || exit 1
-T=./target/release/tsllvm
+T="./target/release/tsllvm --release"
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/res"
 

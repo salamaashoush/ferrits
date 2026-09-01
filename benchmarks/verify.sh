@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Every benchmark must produce byte-identical output under tsllvm and node.
+# Every number here is a `--release` build; `benchmarks/run.sh` says why.
 set -u
 cd "$(dirname "$0")/.."
 # The node the benchmarks compare against is pinned in `mise.toml`, and a shell
@@ -50,7 +51,7 @@ fi
 
 for f in benchmarks/suite/*.ts; do
   b=$(basename "$f" .ts)
-  if ! ./target/release/tsllvm --unchecked-index "$f" -o "$work/exe" >/dev/null 2>"$work/err"; then
+  if ! ./target/release/tsllvm --release --unchecked-index "$f" -o "$work/exe" >/dev/null 2>"$work/err"; then
     echo "FAIL  $b (compile): $(sed -n 1p "$work/err")"; fail=1; continue
   fi
   # Drop the first line: it is the timing, which differs by construction.

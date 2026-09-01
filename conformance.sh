@@ -3,12 +3,17 @@
 # under *both* JavaScript engines. This is the contract: same program, same
 # behaviour. Programs that are expected to differ live in examples/divergent
 # and are checked separately by test.sh.
+# Every program here is built `--release`, which is `-O3` with cross-module
+# inlining and is what ships. The default is `-O1` without either, because a
+# development loop wants the build to be five times faster; a gate that ran
+# there would leave the configuration users get unexercised, and the refcount
+# dup and drop that LTO inlines is exactly the code `rc-test.sh` is about.
 set -u
 cd "$(dirname "$0")"
 # `stdin_of`, which every gate that runs a program shares.
 . ./stdin.sh
 cargo build --release --quiet || exit 1
-BIN=./target/release/tsllvm
+BIN="./target/release/tsllvm --release"
 
 # Runs a command with a wall-clock limit; a hang is a failure, not a hang.
 TIMEOUT_S=${TIMEOUT_S:-60}

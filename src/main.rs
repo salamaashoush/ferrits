@@ -181,13 +181,17 @@ fn main() {
     let mut emit_ir = cmd == Cmd::Emit;
     let mut run = cmd == Cmd::Run;
     let mut trailing: Vec<String> = Vec::new();
-    let mut opt = "-O3".to_string();
+    // What the backend is asked for, and whether the runtime is linked as
+    // bitcode. Both are `None` until something says, because `--release` sets
+    // each and an explicit flag has to be able to override it either way.
+    let mut opt: Option<String> = None;
+    let mut lto: Option<bool> = None;
+    let mut release = false;
     let mut fast_math = false;
     let mut strict_f64 = false;
     let mut unchecked_index = false;
     let mut show_repr = false;
     let mut stats = false;
-    let mut lto = true;
     let mut emit_mir = false;
     let mut rc_check = false;
     let mut sanitize = false;
@@ -210,9 +214,10 @@ fn main() {
             "--rc-check" => rc_check = true,
             "--sanitize" => sanitize = true,
             "--fips-module" => fips_module = true,
-            "--no-lto" => lto = false,
+            "--no-lto" => lto = Some(false),
+            "--release" => release = true,
             "--emit-mir" => emit_mir = true,
-            "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = a.clone(),
+            "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = Some(a.clone()),
             "-o" => output = it.next().map(PathBuf::from),
             "-h" | "--help" => return usage(),
             // The first non-flag is the source; anything after it in `run`
@@ -222,6 +227,26 @@ fn main() {
         }
     }
     let program_args = if program_args.is_empty() { trailing } else { program_args };
+
+    // The default is a development build, and `--release` is the shipping one.
+    //
+    // Measured on the largest module graph here and on `bench.ts`, which is
+    // call-heavy and so is the case LTO exists for, since it is what inlines
+    // the refcount dup and drop:
+    //
+    //     flags                build     run     2M runtime calls
+    //     -O0 --no-lto          62 ms   450 ms          -
+    //     -O1 --no-lto         118 ms    77 ms       155 ms
+    //     -O3 + LTO            915 ms    77 ms       152 ms
+    //
+    // So `-O1` without LTO builds 7.8x faster than `-O3` with it and runs the
+    // same, within noise, on the workload LTO is for. `-O0` is the one to
+    // avoid: 5.8x slower at run time, which is a debug build nobody would run.
+    //
+    // An explicit `-O` or `--no-lto` still wins, whichever side of `--release`
+    // it is written on, which is what makes `--release -O2` mean what it says.
+    let opt = opt.unwrap_or_else(|| if release { "-O3" } else { "-O1" }.to_string());
+    let lto = lto.unwrap_or(release);
 
     let Some(input) = input else { return usage() };
 
@@ -552,6 +577,18 @@ fn base_cflags(opt: &str) -> Vec<String> {
     // This says what is true, that an exception passes through the runtime.
     cflags.push("-fexceptions".into());
     cflags.push("-fno-math-errno".into());
+    // A section per function and per object, so `--gc-sections` can strip what
+    // a program does not reach.
+    //
+    // Under LTO this changes nothing: the whole runtime is one module by then
+    // and the optimiser has already dropped it. Without LTO it is the whole
+    // difference, because the linker takes an archive member whole: a hello
+    // world was 1,885,672 bytes in a default build and 17,824 in a release
+    // one, and every byte of the gap was BoringSSL arriving behind one symbol
+    // in `crypto.c`. BoringSSL has carried these flags since it was vendored,
+    // for the same reason and with the same number beside it.
+    cflags.push("-ffunction-sections".into());
+    cflags.push("-fdata-sections".into());
     cflags
 }
 
@@ -559,6 +596,12 @@ fn warm_cache() {
     let started = std::time::Instant::now();
     let dir = runtime_dir();
     let unpacked = started.elapsed();
+    // Both sets, because both are what a session compiles against: the
+    // default build wants `-O1` objects and `--release` wants `-O3` bitcode,
+    // and paying for one of them on the first real build is exactly what this
+    // command exists to avoid.
+    let dev = base_cflags("-O1");
+    let _ = runtime_objects(&dev, "-O1", false, &[], false);
     let mut cflags = base_cflags("-O3");
     cflags.push("-flto".into());
     let objects = runtime_objects(&cflags, "-O3", false, &[], false);
@@ -1687,7 +1730,11 @@ USAGE
 
 OPTIONS
     -o <path>     output path for `build`
-    -O0..-O3      optimisation level passed to the backend (default -O3)
+    --release     build for shipping: -O3 and cross-module inlining. The
+                  default is -O1 without either, which builds 7.8x faster and
+                  measures the same at run time
+    -O0..-O3      optimisation level passed to the backend, whichever side of
+                  --release it is written on (default -O1, or -O3 with it)
     --fast-math   allow reassociation and FMA contraction on f64 chains
     --strict-f64  disable integer representation selection (every number is f64)
     --unchecked-index

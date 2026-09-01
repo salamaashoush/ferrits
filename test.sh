@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
 # Differential test. Every example and benchmark must produce byte-identical
 # stdout under tsllvm and under a real JS engine, in both representation modes.
+# Every program here is built `--release`, which is `-O3` with cross-module
+# inlining and is what ships. The default is `-O1` without either, because a
+# development loop wants the build to be five times faster; a gate that ran
+# there would leave the configuration users get unexercised, and the refcount
+# dup and drop that LTO inlines is exactly the code `rc-test.sh` is about.
 set -u
 cd "$(dirname "$0")"
 # `stdin_of`, which every gate that runs a program shares.
 . ./stdin.sh
 cargo build --release --quiet || exit 1
-BIN=./target/release/tsllvm
+BIN="./target/release/tsllvm --release"
+# The subcommands take no build flags and are matched at the first argument, so
+# they are the bare binary.
+TSLLVM=./target/release/tsllvm
 # The node the gate compares against is pinned in `mise.toml`. A shell without
 # mise activated would use whatever is on PATH instead, so which node this is
 # would depend on where it was run from, and the gate would pass or fail by
@@ -96,7 +104,7 @@ fail=0
 # The runtime's C surface and the table the emitter writes `declare` lines from
 # describe the same ABI, and neither reads the other. So do the struct layouts.
 # A disagreement is IR that verifies and then miscompiles, so this runs first.
-if ! $BIN abi-check; then fail=1; fi
+if ! $TSLLVM abi-check; then fail=1; fi
 
 # Every comparison is independent of every other, so they run at once rather
 # than in turn. Each writes its own line to a file under `$tmp/res` and the

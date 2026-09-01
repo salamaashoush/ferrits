@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Wall-clock for the same CLI program compiled, vs run under bun and node.
 # Subtract the /usr/bin/true row: that is this shell's fork+exec overhead.
+# Every number here is a `--release` build; `benchmarks/run.sh` says why.
 set -u
 cd "$(dirname "$0")/.."
 # The node the benchmarks compare against is pinned in `mise.toml`, and a shell
@@ -20,7 +21,7 @@ NODE=$(node_bin) || NODE=node
 cargo build --release --quiet || exit 1
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 APP=${APP:-examples/cli/wc.ts}
-./target/release/tsllvm build "$APP" -o "$work/app" >/dev/null || exit 1
+./target/release/tsllvm build --release "$APP" -o "$work/app" >/dev/null || exit 1
 npx --no-install tsc --target es2022 --module esnext --outDir "$work/js" "$APP" 2>/dev/null
 JS="$work/js/$(basename "$APP" .ts).js"
 

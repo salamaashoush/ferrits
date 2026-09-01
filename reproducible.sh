@@ -6,9 +6,14 @@
 # here notices. What it costs is the ability to compare two builds at all: a
 # refactor cannot be checked against the compiler it replaced, and a change
 # meant to be free cannot be shown to be free. Both are worth a gate.
+# Every program here is built `--release`, which is `-O3` with cross-module
+# inlining and is what ships. The default is `-O1` without either, because a
+# development loop wants the build to be five times faster; a gate that ran
+# there would leave the configuration users get unexercised, and the refcount
+# dup and drop that LTO inlines is exactly the code `rc-test.sh` is about.
 set -uo pipefail
 
-BIN=${BIN:-./target/release/tsllvm}
+BIN=${BIN:-"./target/release/tsllvm --release"}
 RUNS=${RUNS:-3}
 # Every compilation is independent of every other, the same way `test.sh`'s
 # are, so they run at once and the lines are printed in name order at the end.

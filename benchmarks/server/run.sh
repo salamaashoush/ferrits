@@ -19,6 +19,7 @@
 # The response body has to be identical across all of them, which is what makes
 # the numbers about the server rather than about what it answered. That is this
 # file's version of the checksum every micro benchmark prints.
+# Every number here is a `--release` build; `benchmarks/run.sh` says why.
 set -u
 cd "$(dirname "$0")/../.."
 
@@ -50,7 +51,7 @@ node_bin() {
 NODE=$(node_bin) || NODE=node
 
 cargo build --release --quiet || exit 1
-T=./target/release/tsllvm
+T="./target/release/tsllvm --release"
 CONNS=${CONNS:-32}
 SECS=${SECS:-5}
 # Sixteen is TechEmpower's plaintext depth and is what makes the server rather

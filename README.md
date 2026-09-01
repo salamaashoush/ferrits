@@ -24,7 +24,8 @@ No VM, no JIT, no bytecode: the output is an ordinary Mach-O/ELF binary.
  MIR + dup/drop
    |  emit.rs                       LLVM IR
    v
- LLVM IR  ->  clang -O3  ->  object + runtime/*.c  ->  binary
+ LLVM IR  ->  clang -O1, or -O3 and LTO under --release  ->  object
+              + runtime/*.c  ->  binary
 ```
 
 That is the same shape as rustc (`Rust -> HIR -> MIR -> LLVM IR -> object`).
@@ -77,8 +78,16 @@ tsllvm app.ts                  # same as `build`
 tsllvm run wc.ts -- -o out.txt # `--` separates the program's own flags
 ```
 
-Options: `--fast-math`, `--strict-f64`, `--unchecked-index`, `--show-repr`,
-`-O0..-O3`.
+Options: `--release`, `--fast-math`, `--strict-f64`, `--unchecked-index`,
+`--show-repr`, `-O0..-O3`.
+
+The default is a development build: `-O1`, and the runtime linked as objects
+rather than bitcode. `--release` is `-O3` with cross-module inlining and is
+what ships. On the largest example here that is 60 ms against 349, and the
+suite in `benchmarks/` measures within a few percent either way, `-O3` and LTO
+being what buys the last of it; the gates and every benchmark script pass
+`--release`, because a published number taken any other way would be a debug
+number wearing a release label.
 
 Reference counting is always on. `--rc-check` poisons a freed block and traps on
 a count that has gone wrong, `--stats` reports bytes allocated and bytes still

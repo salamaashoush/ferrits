@@ -6,6 +6,13 @@
 #
 #   npm i scriptc @perryts/perry     # optional, for the compiler columns
 #   RUNS=7 ./benchmarks/run.sh
+#
+# Every timing and every size here is a `--release` build.
+#
+# The default became `-O1` without cross-module inlining, which builds about
+# five times faster and is what a development loop wants; a published number
+# taken that way would be a debug number wearing a release label. `--release`
+# is the shipping configuration and is what these compare against node and bun.
 set -u
 cd "$(dirname "$0")/.."
 # The node the benchmarks compare against is pinned in `mise.toml`, and a shell
@@ -23,7 +30,7 @@ node_bin() {
 }
 NODE=$(node_bin) || NODE=node
 RUNS=${RUNS:-7}
-T=./target/release/tsllvm
+T="./target/release/tsllvm --release"
 IDX=--unchecked-index
 cargo build --release --quiet || exit 1
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT

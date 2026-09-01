@@ -7,6 +7,7 @@
 # chain fusion entirely: none of its loops has the shape that exercises them.
 #
 #   RUNS=5 ./benchmarks/micro/run.sh
+# Every number here is a `--release` build; `benchmarks/run.sh` says why.
 set -u
 cd "$(dirname "$0")/../.."
 # The node the benchmarks compare against is pinned in `mise.toml`, and a shell
@@ -24,7 +25,7 @@ node_bin() {
 }
 NODE=$(node_bin) || NODE=node
 cargo build --release --quiet || exit 1
-T=./target/release/tsllvm
+T="./target/release/tsllvm --release"
 RUNS=${RUNS:-5}
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 

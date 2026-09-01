@@ -22,6 +22,7 @@
 # using more, the number is about the client.
 #
 #   MINUTES=5 CONNS=64 ./benchmarks/todo/soak.sh
+# Every number here is a `--release` build; `benchmarks/run.sh` says why.
 set -u
 cd "$(dirname "$0")/../.."
 
@@ -55,7 +56,7 @@ SLICE=${SLICE:-30}
 LOAD="$work/load"
 cc -O2 -std=c11 benchmarks/server/load.c -o "$LOAD" 2>"$work/lerr" \
   || { echo "could not build benchmarks/server/load.c" >&2; sed -n 1,3p "$work/lerr"; exit 1; }
-./target/release/tsllvm --unchecked-index benchmarks/todo/server.ts -o "$work/todo" \
+./target/release/tsllvm --release --unchecked-index benchmarks/todo/server.ts -o "$work/todo" \
   > "$work/err" 2>&1 || { echo "compile failed"; sed -n 1p "$work/err"; exit 1; }
 
 AXUM=""
