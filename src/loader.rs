@@ -15,6 +15,7 @@
 //! table cannot be renumbered.
 
 use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::FxHashSet as HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -102,6 +103,14 @@ pub struct Unit<'a> {
     /// module's dependencies are evaluated in and a side effect in one of them
     /// is observable.
     pub deps: Vec<(String, Dep)>,
+    /// Which of those this file reaches for a *value*.
+    ///
+    /// `import type { T } from "./t"` reaches for a type: nothing runs on the
+    /// way and there is no body that has to have finished first. So it is not
+    /// an ordering constraint, and a cycle every edge of which is one of these
+    /// has no order to violate. Hono's `context.ts`, `request.ts` and
+    /// `types.ts` each name the next and it is what stopped them.
+    pub value_deps: HashSet<String>,
 }
 
 impl Unit<'_> {
@@ -279,10 +288,11 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         let id = next as FileId;
         next += 1;
         let t = Instant::now();
-        let specs = {
+        let (specs, values) = {
             let u = &l.units[id as usize];
             specifiers(u.program, &u.semantic, id, &mut l.errors)
         };
+        l.units[id as usize].value_deps = values;
         l.timing.scan += t.elapsed();
         l.timing.specifiers += specs.len();
         let file = l.units[id as usize].path.clone();
@@ -549,6 +559,7 @@ impl<'a> Loader<'a> {
             semantic,
             sym_base,
             deps: Vec::new(),
+            value_deps: HashSet::default(),
         });
         Some(id)
     }
@@ -636,6 +647,7 @@ impl<'a> Loader<'a> {
             semantic,
             sym_base,
             deps: Vec::new(),
+            value_deps: HashSet::default(),
         });
         Some(id)
     }
@@ -803,17 +815,37 @@ fn specifiers<'a>(
     sem: &'a Semantic<'a>,
     file: FileId,
     errors: &mut Vec<Error>,
-) -> Vec<(String, Span)> {
-    let mut v = Specs { out: Vec::new(), sem, file, errors };
+) -> (Vec<(String, Span)>, HashSet<String>) {
+    let mut v = Specs { out: Vec::new(), values: HashSet::default(), sem, file, errors };
     v.visit_program(program);
-    v.out
+    (v.out, v.values)
 }
 
 struct Specs<'a, 'e> {
     out: Vec<(String, Span)>,
+    /// The specifiers this file reaches for a *value*, which is what decides
+    /// evaluation order. `import type { T } from "./t"` reaches for a type and
+    /// nothing runs on the way, so an edge that is only ever that one is not
+    /// an ordering constraint and a cycle made of them is not one either.
+    values: HashSet<String>,
     sem: &'a Semantic<'a>,
     file: FileId,
     errors: &'e mut Vec<Error>,
+}
+
+/// Whether an `import` reaches only for types: the declaration says so, or
+/// every specifier on it does. A bare `import "./x"` is a side effect and is
+/// never one of these.
+fn import_is_type_only(it: &ImportDeclaration<'_>) -> bool {
+    if it.import_kind.is_type() {
+        return true;
+    }
+    let Some(specs) = &it.specifiers else { return false };
+    !specs.is_empty()
+        && specs.iter().all(|s| match s {
+            ImportDeclarationSpecifier::ImportSpecifier(s) => s.import_kind.is_type(),
+            _ => false,
+        })
 }
 
 impl<'a> Visit<'a> for Specs<'a, '_> {
@@ -857,20 +889,38 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
     }
 
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
-        self.out.push((it.source.value.to_string(), it.source.span));
+        let spec = it.source.value.to_string();
+        if !import_is_type_only(it) {
+            self.values.insert(spec.clone());
+        }
+        self.out.push((spec, it.source.span));
     }
 
     fn visit_export_from_declaration(&mut self, it: &ExportFromDeclaration<'a>) {
-        self.out.push((it.source.value.to_string(), it.source.span));
+        let spec = it.source.value.to_string();
+        let type_only = it.export_kind.is_type()
+            || (!it.specifiers.is_empty()
+                && it.specifiers.iter().all(|s| s.export_kind.is_type()));
+        if !type_only {
+            self.values.insert(spec.clone());
+        }
+        self.out.push((spec, it.source.span));
     }
 
     fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
-        self.out.push((it.source.value.to_string(), it.source.span));
+        let spec = it.source.value.to_string();
+        if !it.export_kind.is_type() {
+            self.values.insert(spec.clone());
+        }
+        self.out.push((spec, it.source.span));
     }
 
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
         match &it.source {
-            Expression::StringLiteral(s) => self.out.push((s.value.to_string(), s.span)),
+            Expression::StringLiteral(s) => {
+                self.values.insert(s.value.to_string());
+                self.out.push((s.value.to_string(), s.span));
+            }
             other => self.errors.push(Error {
                 file: self.file,
                 span: other.span(),
@@ -892,6 +942,7 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
             if id.name == "require" && !shadowed && it.arguments.len() == 1 {
                 match it.arguments.first() {
                     Some(Argument::StringLiteral(s)) => {
+                        self.values.insert(s.value.to_string());
                         self.out.push((s.value.to_string(), s.span));
                     }
                     Some(other) => self.errors.push(Error {
@@ -1153,24 +1204,24 @@ fn order(units: &[Unit<'_>]) -> Result<Vec<FileId>, Error> {
                     Mark::Done => {}
                     Mark::Open => {
                         let start = path.iter().position(|f| *f == k).unwrap_or(0);
-                        // A cycle that passes through a declaration file
-                        // closes through types rather than through code. A
-                        // `.d.ts` carries no statements, so there is no body
-                        // to run before the module it reads from, and the edge
-                        // from a `.js` to the declaration that types it is not
-                        // an import at all: `deps_of` adds it so a signature
-                        // resolves in the declaration's scope.
+                        // A cycle closes through types rather than through
+                        // code when any edge on it is one a module body does
+                        // not wait for: a declaration file, a type-only
+                        // import, or the pairing that gives a `.js` its
+                        // signatures. None of those runs anything, so there is
+                        // no order for the loop to violate.
                         //
-                        // TypeScript allows these and published packages have
-                        // them. `ajv/dist/types/index.d.ts` and
-                        // `ajv/dist/compile/index.d.ts` each name the other,
-                        // which is what stopped Fastify. A cycle among files
-                        // that actually run has no declaration on it and is
-                        // still the error it was.
-                        let through_types = path[start..]
-                            .iter()
-                            .chain(std::iter::once(&k))
-                            .any(|f| units[*f as usize].declaration);
+                        // Published packages have them and TypeScript allows
+                        // them. `ajv/dist/types` and `ajv/dist/compile` each
+                        // name the other, which is what stopped Fastify, and
+                        // Hono's `context.ts`, `request.ts` and `types.ts`
+                        // close the same way through `import type`. A cycle
+                        // among files that actually run has no such edge on it
+                        // and is still the error it was.
+                        let mut ring: Vec<FileId> = path[start..].to_vec();
+                        ring.push(k);
+                        let through_types =
+                            ring.windows(2).any(|e| !runs_before(units, e[0], e[1]));
                         if through_types {
                             continue;
                         }
@@ -1238,6 +1289,36 @@ fn deps_of(units: &[Unit<'_>], id: FileId) -> Vec<FileId> {
         }
     }
     v
+}
+
+/// Whether an edge is something a module body has to wait for.
+///
+/// Three kinds are not. A declaration file has no statements, so nothing runs
+/// in it and nothing can run before it. A type-only import reaches for a type
+/// and evaluates nothing on the way. And the edge from a `.js` to the
+/// declaration that types it is not an import at all: `deps_of` adds it so a
+/// signature resolves in the declaration's scope.
+///
+/// It matters only for cycles. The order these edges impose is still the order
+/// types are collected in, which is why `deps_of` keeps them; what they are
+/// not is a reason to refuse a program.
+fn runs_before(units: &[Unit<'_>], from: FileId, to: FileId) -> bool {
+    let f = &units[from as usize];
+    if units[to as usize].declaration {
+        return false;
+    }
+    if f.types == Some(to) {
+        return false;
+    }
+    let named = f
+        .deps
+        .iter()
+        .filter(|(_, d)| matches!(d, Dep::File(x) if *x == to))
+        .any(|(spec, _)| f.value_deps.contains(spec));
+    // An edge with no specifier of its own is the pairing of a *dependency's*
+    // declaration, which `deps_of` adds beside the dependency itself. It is
+    // the same kind of thing and is not an ordering constraint either.
+    named
 }
 
 fn absolute(p: &Path) -> PathBuf {

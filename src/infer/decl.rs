@@ -4,6 +4,7 @@
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use super::*;
+use super::ALIAS_DEPTH;
 
 impl<'a> Infer<'a> {
     /// What a specifier in the file being walked names. The loader already
@@ -1237,6 +1238,24 @@ impl<'a> Infer<'a> {
             else {
                 return Ty::Num;
             };
+            // An alias is a rewrite and has no layout to reserve, so one that
+            // rewrites into itself has no fixed point to stop at. Bounding it
+            // is what turns a stack overflow into a refusal naming the alias,
+            // which is what TypeScript's own TS2589 is; the depth is its.
+            // Named here rather than only at the general bound in `resolve`,
+            // because this is the shape that reaches it: an alias is a rewrite
+            // and has no layout to reserve, so one that rewrites into itself
+            // has no fixed point. A generic *interface* does have one, which
+            // is what `instantiations` below reserves.
+            if self.alias_depth + 1 >= ALIAS_DEPTH {
+                self.err(
+                    r.span,
+                    format!(
+                        "`{name}` expands into itself: a generic alias is a rewrite                          rather than a layout, so one that names itself has no                          answer to settle on"
+                    ),
+                );
+                return Ty::Void;
+            }
             let save = self.file;
             self.file = g.file;
             self.type_params.push(args);
@@ -1765,6 +1784,27 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn resolve(&mut self, t: &'a TSType<'a>) -> Ty {
+        // A type that resolves into itself has no answer to settle on, and
+        // there is more than one way to write one: a generic alias that names
+        // itself, a plain alias that does, an indexed access into either. They
+        // all end here, so this is where the bound is rather than at each of
+        // them. TypeScript reports TS2589 for the same thing and the depth is
+        // its; anything written on purpose is nowhere near it.
+        if self.alias_depth >= ALIAS_DEPTH {
+            self.err(
+                t.span(),
+                "this type expands into itself: resolving it does not reach an \
+                 answer, so there is nothing here for a value to be",
+            );
+            return Ty::Void;
+        }
+        self.alias_depth += 1;
+        let answer = self.resolve_inner(t);
+        self.alias_depth -= 1;
+        answer
+    }
+
+    fn resolve_inner(&mut self, t: &'a TSType<'a>) -> Ty {
         match t {
             TSType::TSNumberKeyword(_) => Ty::Num,
             TSType::TSBigIntKeyword(_) => Ty::BigInt,

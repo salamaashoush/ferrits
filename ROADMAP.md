@@ -803,6 +803,31 @@ that *started* the close handshake is the end that closes the connection while
 the other waits. That last one is what puts the two `close` events in node's
 order rather than the reverse.
 
+**1c. Hono's own source, and what is actually left of it.** Measured rather
+than predicted, and the answer is much smaller than the one `dist` gave.
+
+Hono's npm package is `dist/*.js` with declarations in a parallel tree that
+TypeScript's per-file resolution cannot reach, so against it every field and
+parameter is unannotated: eight of each, a private `#` field, an empty array
+literal and three computed method names. Its *source* is `.ts` with real
+annotations, which is what the front end is for, and compiling that from the
+GitHub repo at v4.13.5 answers **one kind of error, twenty times**: a union of
+numeric literal types, `type InfoStatusCode = 100 | 101 | 102 | 103`, all of
+them in `src/utils/http-status.ts`. Nothing else in the library stops it.
+
+Two things had to be fixed to get that far and both are corrections. A cycle
+that closes through *types* is not an ordering error: `import type` evaluates
+nothing on the way, so it is not a constraint, and Hono's `context.ts`,
+`request.ts` and `types.ts` each name the next that way. And a type that
+resolves into itself used to overflow the stack rather than be refused; it is
+bounded now and says so, which is what TypeScript's TS2589 is.
+
+The bound is 64 rather than TypeScript's 100, and the reason is written down
+beside it: TypeScript caches an instantiation and this does not, so the work is
+exponential in the bound. Hono's types measure 0.02 seconds at 32, 0.59 at 64
+and past two minutes at 100, and the answer is the same at every bound that
+finishes. Raising it waits on the cache rather than on the number.
+
 **1a. Reading an array out of an `unknown` without asking it first.** The one
 divergence the top type left, and the design is written rather than open. A
 container already carries the word that says what its slots hold, which is what

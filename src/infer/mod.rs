@@ -942,6 +942,21 @@ pub(super) const PENDING: Ty = Ty::Never;
 /// diagnostic the parameter had anyway.
 const PARAM_DEPTH: usize = 16;
 
+/// How deep a type may expand before it is refused by name.
+///
+/// A type that resolves into itself has no answer to settle on and there is
+/// nothing to stop at but a number. TypeScript bounds the same thing and
+/// reports TS2589 for it.
+///
+/// TypeScript's number is a hundred and this one is not, because TypeScript
+/// caches an instantiation and this does not: without the cache the work is
+/// exponential in the bound, and Hono's own types measure 0.02 seconds at 32,
+/// 0.59 at 64 and past two minutes at 100. The answer is the same at every
+/// bound that finishes, which is what says 64 is far enough: it is well past
+/// anything written on purpose, and raising it waits on the cache rather than
+/// on the number.
+pub(super) const ALIAS_DEPTH: usize = 64;
+
 /// A function whose parameters were written without types, and what the calls
 /// that reach it have said about them so far.
 ///
@@ -1040,6 +1055,15 @@ pub struct Infer<'a> {
     instantiations: HashMap<(FileId, String, Vec<Ty>), u32>,
     /// The type each parameter in scope stands for, innermost last.
     type_params: Vec<HashMap<String, Ty>>,
+    /// How many generic *aliases* are being expanded right now.
+    ///
+    /// A generic interface reserves its layout before it resolves its fields,
+    /// which is what makes `CommandDef<T>` holding a
+    /// `Record<string, CommandDef<unknown>>` terminate. An alias has no layout
+    /// to reserve: `type A<T> = ... A<F<T>> ...` is a rewrite, and one that
+    /// rewrites into itself has no fixed point. TypeScript bounds the same
+    /// thing and reports TS2589 for it; this bounds it and names the alias.
+    alias_depth: usize,
     shape_by_name: Vec<HashMap<String, u32>>,
     exports: Vec<HashMap<String, Export<'a>>>,
     /// Every global key handed out, so a second `Point` gets a second key
@@ -1229,6 +1253,7 @@ fn analyze_once<'a>(
         pending_instances: Vec::new(),
         instantiations: HashMap::default(),
         type_params: Vec::new(),
+        alias_depth: 0,
         shape_by_name: vec![HashMap::default(); n],
         exports: vec![HashMap::default(); n],
         taken: HashSet::default(),
