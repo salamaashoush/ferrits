@@ -218,6 +218,31 @@ the pieces a first example needed:
 - **`node:module`**'s two answerable members. The rest load code by a name
   computed at run time, which a compiler that resolves every import ahead of
   time does not do, and each says so.
+- **`node:crypto` and `crypto.subtle`**, over BoringSSL. One-shot and streaming
+  digests, HMAC, and Web Crypto's thirteen algorithms: AES-GCM, AES-CBC,
+  AES-CTR, HMAC, HKDF, PBKDF2, RSA-OAEP, RSASSA-PKCS1-v1_5, RSA-PSS, ECDSA,
+  ECDH, Ed25519 and X25519, with raw, spki and pkcs8 keys.
+  `createHash(a).update(b).digest()` written as one expression never builds the
+  object: it is the `EVP_Digest` one-shot, which is two million 64-byte digests
+  in 153 ms against node's 713. Every `subtle` operation runs on the
+  threadpool, because node settles one after the microtask queue has drained
+  and a program that interleaves the two can see it.
+- **`node:tls` and `node:https`**. TLS is a transform on a socket's byte
+  stream rather than a second kind of socket: the socket layer keeps the
+  descriptor, the poller registration and the one-operation-per-direction rule,
+  and gains a table of three functions it calls instead of `recv` and `send`.
+  So `https.serve` is `http.serve` with a certificate, a handler written for
+  one runs unchanged under the other, and a program that opens a plain socket
+  links none of the SSL layer. Trust anchors are the platform's, which is a
+  named divergence in `ROADMAP.md`.
+- **`node:zlib`**, over zlib-ng, which a measurement chose: at level 6 it
+  deflates at 84.4 MB/s against zlib's 64.2 and inflates at 2,537 against
+  1,155, at the same ratio. Eighteen names are three operations and two
+  constants, both of which the member's own name carries.
+- **`node:http2`**, over nghttp2, both halves. The client answers a `Response`
+  and multiplexes several requests down one socket; the server takes
+  `http.serve`'s handler unchanged. Neither goes near the HTTP/1.1 connection
+  code, there being nothing to share but the request and the response.
 
 ## WebAssembly
 

@@ -1,141 +1,115 @@
-# Prompt: the rest of crypto, and the protocols over it
+# The rest of crypto, and the protocols over it: what got built
 
-Paste this as the next task. BoringSSL is vendored, building and measured; what
-is missing is surface, not a decision about a library. `NEXT-TLS.md` carries why
-it rather than the other three, and `runtime/vendor/NOTICE` the numbers.
+The prompt this file used to carry is done. What follows is what is here now,
+what is still `Lower::Todo`, and the decisions that were made along the way, so
+that the next change starts from them rather than repeating the measurements.
 
-## Where this stands
+## What is built
 
-`src/api/crypto.rs` has five members built and the rest declared and refused by
-name. Built: `hash`, `randomBytes`, `randomUUID`, `timingSafeEqual`, and Web
-Crypto's `getRandomValues`. `examples/conformance/crypto.ts` pins them against
-node and passes byte for byte.
+**`node:crypto`.** The one-shot `hash`, `randomBytes`, `randomUUID`,
+`timingSafeEqual` and `getRandomValues` were already here. Added: `createHash`
+and `createHmac`, which are one `TsHash` under two types, with `update`,
+`digest` in hex, base64 and base64url, and `copy` on the digest half.
 
-Everything else in that file, and all of `crypto.subtle`, is `Lower::Todo`.
-There is no `node:tls`, no `node:https`, no `node:http2` and no `node:zlib`.
+`createHash(a).update(b).digest()` written as one expression never builds the
+object. `Builder::one_shot_digest` reads the chain before the receiver is
+lowered, which is what allocates the context, and emits the `EVP_Digest`
+one-shot instead: two million 64-byte digests are 153 ms against node's 713.
 
-## The measurement that decides what "fast" means here
+**`crypto.subtle`.** Thirteen algorithms, which is WebCrypto's whole list:
+AES-GCM, AES-CBC, AES-CTR, HMAC, HKDF, PBKDF2, RSA-OAEP, RSASSA-PKCS1-v1_5,
+RSA-PSS, ECDSA, ECDH, Ed25519 and X25519, with raw, spki and pkcs8 import and
+export, and `CryptoKey` as a builtin type.
 
-Every engine runs the same instructions. Measured in C on one harness:
+Two things settle its shape. The algorithm is written out at the call, so
+`src/build/lower/subtle.rs` reads it there and what crosses is the parameters
+that name uses; an option the algorithm has no use for is an error naming it.
+And every operation goes to the threadpool, because node settles a digest after
+the microtask queue has drained and a program that interleaves the two can see
+the difference.
 
-```
-                  SHA-256 2M x 64B   SHA-256 bulk   AES-256-GCM
-BoringSSL                   105 ms     2573 MB/s     27115 MB/s
-OpenSSL 3.6.3               347 ms     2591 MB/s     26799 MB/s
-libsodium 1.0.22            451 ms      579 MB/s      2833 MB/s
-mbedTLS 3.6.7               427 ms      596 MB/s       586 MB/s
-a hand-written SHA-NI kernel     -     2591 MB/s             -
-```
+**`node:tls` and `node:https`.** TLS is a transform on a socket's byte stream
+rather than a second kind of socket. `runtime/net.c` keeps the descriptor, the
+poller registration and the one-operation-per-direction rule; a watcher gains
+one pointer and a table of three functions it calls instead of `recv` and
+`send`. `node:https` is `http.serve` with that table under it, so a handler
+written for one runs unchanged under the other.
 
-BoringSSL, OpenSSL and eighty lines of SHA-NI land within 0.2% of each other on
-bulk hashing, because `sha256rnds2` sets the number and SHA-256 on one stream is
-serial. **Nobody beats node and bun by a large factor on a bulk primitive.**
+**`node:zlib`.** zlib-ng's portable half. Eighteen names are three operations
+and two constants, both carried by the member's own name.
 
-Where the room is, measured against the engines' own best APIs:
+**`node:http2`.** nghttp2, both halves. The client answers a `Response` and
+multiplexes; the server takes `http.serve`'s handler unchanged.
 
-```
-2M x 64-byte digests    node 1176 ms    bun 345 ms    BoringSSL from C 105 ms
-AES-256-GCM, 1 MB       node 8255 MB/s  bun 11015     BoringSSL from C 27115
-```
+**The build split.** The default is `-O1` without cross-module inlining and
+`--release` is `-O3` with it. Every gate and every benchmark script passes
+`--release`.
 
-bun ships BoringSSL and still loses 3.3x on small digests and 2.5x on GCM to its
-own library. That gap is the JavaScript boundary: an object per operation, a
-Buffer around the answer, a dispatch through a table. It is the whole of what
-there is to win, and `crypto.hash` already collects some of it: 155 ms against
-node's 329 and bun's 366 on two million digests.
+## What is still declared and not built
 
-**So the rule for everything below: no context allocated per call, no Buffer
-built that nobody reads, and the one-shot BoringSSL entry point wherever one
-exists.** `runtime/crypto.c` shows the shape.
+- `crypto.createCipheriv` and `createDecipheriv`, `pbkdf2Sync`, `randomInt`,
+  `generateKeyPairSync`. Each is node's own shape over what `crypto.subtle`
+  already does; `KeyObject` is the type they hang off and it does not exist.
+- `subtle.wrapKey` and `unwrapKey`, which are `encrypt` and `decrypt` over an
+  exported key, and AES-KW, which is the wrapping algorithm neither reaches.
+- `CryptoKey.algorithm` and `usages`: an object whose fields are a different
+  set per algorithm, and an array of the strings the call was given. The parts
+  of the first that are the same question everywhere are named one at a time
+  instead, which is surface node does not have.
+- `zlib`'s brotli and zstd families, each a second library with a second
+  format, and the `unzip` family, which sniffs the framing.
+- `http2`'s cleartext server and node's event-shaped one. An HTTP/2 response
+  whose body is a stream is a 501 rather than a body cut off partway: it needs
+  nghttp2's deferred data provider, which is not written.
+- `node:http`'s client. `request` and `get` are still `Todo` there, and
+  `https`' are for the same reason: it is a request writer, a response parser
+  and a connection pool, and it is a piece of work rather than a transport
+  swap. `http2`'s client is the only HTTP client here.
 
-## What to build, in the order the dependencies fall
+## The decisions, with their reasons
 
-### 1. `Hash`, `Hmac` and the streaming half of `node:crypto`
+**Trust anchors are the platform's.** Node bundles Mozilla's list at 69,632
+bytes in every binary and a list that goes stale between releases;
+`runtime/tls.c` reads the store the platform keeps up to date, in the order
+every other native toolchain looks. It is a divergence and `ROADMAP.md` names
+it; `ca` overrides it and then the two engines agree by construction.
 
-`createHash(alg).update(x).digest()` is what most code writes, and it needs a
-builtin type this compiler does not have. That is the `ty::BUILTINS` row plus
-five arms described in `CLAUDE.md`, and it is the piece everything else waits
-on, because `Cipher`, `Decipher`, `Sign`, `Verify` and `CryptoKey` are all the
-same shape.
+**One entry point per algorithm family, not one dispatcher.** A switch on which
+algorithm it is, is a branch the linker cannot resolve, and one arm of it
+reached `EVP_parse_public_key`, which walks every key method BoringSSL has: an
+AES-GCM program linked ML-KEM and ML-DSA at 929,512 bytes and links 229,448
+now. The algorithm is written out at every call, so the choice belongs where
+the rest of the compile-time decisions are.
 
-Watch the one-shot path: `createHash("sha256").update(b).digest()` with no
-other reference to the object is `EVP_Digest`, and the MIR knows it is dead
-after the `digest`. That reduction is worth the 3.4x between node and C.
+**zlib-ng over zlib, and its portable half over its vector one.** The numbers
+and the one place the two libraries disagree are in `runtime/vendor/NOTICE`.
 
-### 2. `crypto.subtle`
+**nghttp2 over writing HTTP/2.** MIT with no linking condition, twenty-six
+plain C files, and 151,976 bytes linked. `runtime/vendor/NOTICE` again.
 
-Promise-returning by specification, which this compiler is well placed for:
-`Promise` and `ArrayBuffer` are built and `Await<T>` is a type, so
-`subtle.digest` is an ordinary member answering a promise.
+## The traps, which are still traps
 
-The algorithm set is the work. Required: `AES-GCM`, `AES-CBC`, `AES-CTR`,
-`RSA-OAEP`, `RSASSA-PKCS1-v1_5`, `RSA-PSS`, `ECDSA`, `ECDH`, `Ed25519`,
-`X25519`, `HKDF`, `PBKDF2`. BoringSSL has all of them. `CryptoKey` is the
-builtin type from item 1 again.
-
-### 3. `node:tls`, then `node:https`
-
-`tls.connect` and `tls.createServer` over the sockets that already exist.
-`NEXT-IO.md` has the socket layer and `NEXT-HTTP.md` the server; `https` is
-their composition and should add no protocol code of its own.
-
-Two things to settle rather than discover. **Trust anchors:** BoringSSL ships no
-default store, and node bundles Mozilla's. Reading the system bundle is one
-line and diverges from node on which roots exist; bundling is 69,632 bytes and
-does not. Decide it, write it down, and put the choice in `SEMANTICS` terms.
-**Nonblocking:** `SSL_ERROR_WANT_READ` and `WANT_WRITE` map onto the readiness
-loop, and `runtime/poll.c` is the half to read first.
-
-The size to hold to: a working TLS client links at 1,408,104 bytes, and a
-program touching none of it is still 17,824.
-
-### 4. `node:http2` and `node:zlib`
-
-HTTP/2 is HPACK, framing and flow control, and it is a protocol implementation
-rather than a binding: BoringSSL gives ALPN and nothing above it. `nghttp2` is
-the obvious vendoring, and the licence and size want the same treatment
-`NEXT-TLS.md` gave the TLS candidates before anything is written.
-
-zlib is smaller and comes first: `node:zlib` is `deflate`, `inflate`, `gzip`,
-`brotli` and the streams over them, and HTTP content encoding wants it anyway.
-`zlib-ng` against `zlib` is a measurement, not a preference.
-
-## What is already paid for
-
-- **The build.** BoringSSL is 405 translation units compiled by plain clang, no
-  cmake and no Go, from `gen/sources.json`'s own manifest. Adding a unit is a
-  line in `BORINGSSL_UNITS`.
-- **The size.** `-ffunction-sections`, `-DOPENSSL_SMALL`, hidden visibility and
-  `cxxshim.cc` took a TLS client from 2,608,784 bytes to 1,408,104, and a
-  program that hashes from 1,551,120 to 30,944. Do not undo these; each has its
-  number in `src/main.rs`.
-- **No C++ standard library.** BoringSSL is C++ and costs none, because
-  `cxxshim.cc` answers the two symbols it needs. If a new dependency drags
-  libstdc++ back in, that is 24,792 bytes and 21.6 microseconds on every binary
-  and the reason `runtime/personality.c` exists.
-
-## Traps
-
-**A helper answering its receiver must take a reference.** `ts_crypto_random_fill`
-returns the array it filled, and without `ts_array_dup` the caller's release
-frees what the caller still holds: a corrupted length, then a heap abort.
-
-**BoringSSL is not instrumented under `--sanitize`, and neither is `cxxshim.cc`.**
-An instrumented object that is not bitcode collides with the LTO object over
-ASan's module-constructor comdat, and every program reaching C++ fails to link
-with "defined in discarded section". If a new C++ unit appears, it goes on the
-same footing.
-
-**A digest name this runtime does not implement throws.** BoringSSL has no
-SHA-3 and no BLAKE2, and node does. `examples/conformance/crypto.ts` tests a
-name neither engine knows, on purpose; adding one node has and this does not is
-a divergence rather than a gap.
-
-**`--fips-module` keeps BoringSSL's module contiguous** and costs about 1.5 MB.
-It is not a validated build and does not claim to be; it is the shape a build
-that goes on to BoringSSL's own delocate step needs.
-
-**The compiler carries its runtime inside it.** `build.rs` packs what a compile
-reaches for and `runtime_dir()` unpacks it into the cache. A new file under
-`runtime/` is picked up automatically; a new *kind* of file needs its extension
-in `build.rs`'s filter, or it will be missing on every machine but this one.
+- **A helper answering its receiver must take a reference.** `ts_hash_update`
+  and `ts_crypto_random_fill` both answer what they were given, and without the
+  dup the caller's release frees what the caller still holds.
+- **BoringSSL and `cxxshim.cc` are not instrumented under `--sanitize`.** A new
+  C++ unit goes on the same footing.
+- **A weak definition in an archive member does not pull that member in.**
+  `cxxshim.cc`'s third symbol had to be strong, and the comment there says why.
+- **`http.c` and `net.c` must not name anything in `tls.c`.** Both are on every
+  program's path and `tls.c` reaches 1.2 MB of SSL layer. `http_shut` named
+  `ts_tlsctx_drop` for one commit, and a `node:zlib` program was 1,377,784
+  bytes rather than 242,808. The tables of function pointers in `net.h` and on
+  `TsHttp` are what keep the two apart.
+- **`SSL_set1_host` on an address literal matches nothing.** RFC 6066 says SNI
+  carries a name and never an address, and the certificate check is against the
+  `iPAddress` entries: `X509_VERIFY_PARAM_set1_ip_asc` is the other call.
+- **A digest name BoringSSL lacks must not be approximated.** No SHA-3, no
+  BLAKE2. Node has them; adding one is a divergence rather than a gap.
+- **The compiler carries its runtime inside it.** A new file under `runtime/`
+  is picked up by `build.rs`; a new *kind* of file needs its extension in the
+  filter. And a stale packed runtime is what a mysterious hang usually is:
+  `cargo build` is what repacks it.
+- **The C test scripts read the unit lists from `src/main.rs`.** Both of them
+  do now, and the include list and the vendored defines with them; the one that
+  kept its own copy stopped every runtime test linking the day zlib-ng arrived.

@@ -591,10 +591,16 @@ that before writing it, not during. `ArrayBuffer` and `DataView` wait on the
 same answer, and so do the ES2026 base64 and hex pairs and the other typed
 array widths.
 
-**4. HTTP/2.** `nghttp2` is a pure byte-in, byte-out state machine with no I/O
-and no event loop of its own, which is exactly the shape this loop can take. It
-is MIT and it is what node uses. HTTP/3 is the same argument with quicly or
-ngtcp2 and picotls, plus a UDP path in the poller.
+**4. HTTP/3.** HTTP/2 is built, over nghttp2, which turned out to be exactly
+the shape this loop can take: a byte-in, byte-out state machine with no I/O and
+no event loop of its own. HTTP/3 is the same argument with quicly or ngtcp2 and
+picotls, plus a UDP path in the poller, and it is a larger one: QUIC is its own
+transport rather than a framing over the socket that is already here.
+
+What is left of HTTP/2 itself is the cleartext server, node's event-shaped one,
+and a response whose body is a stream, which is a 501 today rather than a body
+cut off partway: it needs nghttp2's deferred data provider.
+`NEXT-CRYPTO.md` carries the list.
 
 **5. Parallelism.** The decision was yes, so this is the one that needs the rc
 encoding's negative half. Shared values get atomic counts and the positive path
