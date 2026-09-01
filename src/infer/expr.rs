@@ -901,10 +901,24 @@ impl<'a> Infer<'a> {
                             continue;
                         };
                         let Some(src) = self.a.shapes.get(*i as usize).cloned() else { continue };
-                        for f in src.fields {
+                        // In the source's enumeration order, not its layout
+                        // order. A spread keeps the order the properties came
+                        // in, and layout order is alphabetical: `{ ...p }` for
+                        // a `{ x, y, tag }` claimed `tag, x, y`, which
+                        // conflicted with every literal that wrote the same
+                        // shape out and cost `Object.keys` an answer.
+                        let order: Vec<&Field> = if src.keys.is_empty() {
+                            src.fields.iter().collect()
+                        } else {
+                            src.keys
+                                .iter()
+                                .filter_map(|k| src.fields.iter().find(|f| &f.name == k))
+                                .collect()
+                        };
+                        for f in order {
                             match fields.iter_mut().find(|g| g.name == f.name) {
-                                Some(g) => g.ty = f.ty,
-                                None => fields.push(f),
+                                Some(g) => g.ty = f.ty.clone(),
+                                None => fields.push(f.clone()),
                             }
                         }
                         continue;

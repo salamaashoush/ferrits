@@ -553,9 +553,25 @@ impl<'a> Builder<'a> {
                 } else {
                     shape.keys.clone()
                 };
+                let owner = FieldOwner::Shape(sh);
                 for name in order {
                     let Some((i, f)) = shape.field(&name) else { continue };
                     let (fty, frepr) = (f.ty.clone(), f.repr);
+                    // A property the object never had is not printed, which is
+                    // node's answer and was the visible half of this: an
+                    // optional property has a slot either way, so a layout
+                    // that records nothing printed `x: undefined` for one that
+                    // was never written.
+                    let join = match self.is_present(base, &owner, i as u32) {
+                        Some(cond) => {
+                            let then_b = self.fresh();
+                            let after = self.fresh();
+                            self.terminate(Term::If { cond, then: then_b, else_: after });
+                            self.start(then_b);
+                            Some(after)
+                        }
+                        None => None,
+                    };
                     let key = self.intern(&name);
                     let rv = self.rt_call(
                         "ts_ins_key",
@@ -574,6 +590,10 @@ impl<'a> Builder<'a> {
                         frepr,
                     );
                     self.ins_one(fv, &fty, frepr, depth + 1)?;
+                    if let Some(after) = join {
+                        self.terminate(Term::Goto(after));
+                        self.start(after);
+                    }
                 }
                 call0(self, "ts_ins_end");
             }

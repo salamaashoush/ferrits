@@ -22,6 +22,12 @@ impl<'a> Builder<'a> {
         // Fields are written in layout order, not source order, so a literal
         // that lists them the other way round still lands in the right slots.
         let mut values: Vec<Option<Operand>> = vec![None; shape.fields.len()];
+        // Which properties this literal actually puts there. A layout has a
+        // slot for an optional property whether or not one was written, and
+        // JavaScript lists only the ones that were, so the literal is the only
+        // place that knows.
+        let mut written: u32 = 0;
+        let mut spread: Vec<(Operand, Vec<(u32, u32)>)> = Vec::new();
         for prop in &o.properties {
             // A spread is the source's fields read out one by one, because
             // both layouts are known here. Nothing enumerates at run time and
@@ -41,10 +47,12 @@ impl<'a> Builder<'a> {
                 let Some(base) = src.local() else {
                     return err(self.file, sp.span, "a spread source has to be in a local");
                 };
+                let mut carried: Vec<(u32, u32)> = Vec::new();
                 for (j, f) in sshape.fields.iter().enumerate() {
                     let Some(at) = shape.fields.iter().position(|g| g.name == f.name) else {
                         continue;
                     };
+                    carried.push((j as u32, at as u32));
                     let load = RValue::Load(Place::Field {
                         base,
                         index: j as u32,
@@ -53,6 +61,25 @@ impl<'a> Builder<'a> {
                     let want = shape.fields[at].clone();
                     let (rv, t, r) = self.convert(load, f.ty.clone(), f.repr, &want.ty, want.repr);
                     values[at] = Some(self.materialise(rv, t, r));
+                }
+                // A field carried over by a spread is present here exactly
+                // where it was present there. A source that records nothing
+                // has no absent field to carry, so every one of them counts.
+                if let Some(at) = self.presence_of(&FieldOwner::Shape(si)) {
+                    let bits = self.into_temp(
+                        RValue::Load(Place::Field {
+                            base,
+                            index: at,
+                            owner: FieldOwner::Shape(si),
+                        }),
+                        Ty::Num,
+                        Repr::Int,
+                    );
+                    spread.push((bits, carried));
+                } else {
+                    for (_, at) in carried {
+                        written |= 1u32 << at;
+                    }
                 }
                 continue;
             };
@@ -65,6 +92,10 @@ impl<'a> Builder<'a> {
             let f = shape.fields[at].clone();
             let (rv, t, r) = self.expr_as(&p.value, &f.ty, f.repr)?;
             values[at] = Some(self.materialise(rv, t, r));
+            // Written is written, `x: undefined` included: node answers `["x"]`
+            // to `Object.keys({ x: undefined })` and `{}` to `JSON.stringify`
+            // of it, which are two different questions about the same slot.
+            written |= 1u32 << at;
         }
 
         let mut fields = Vec::new();
@@ -74,7 +105,7 @@ impl<'a> Builder<'a> {
                 None => zero_of(&shape.fields[i].ty, shape.fields[i].repr),
             });
         }
-        Ok((RValue::Object { shape: idx, fields }, ty, Repr::F64))
+        Ok((RValue::Object { shape: idx, fields, present: written, spread }, ty, Repr::F64))
     }
 
     pub(in crate::build) fn array_lit(&mut self, a: &'a ArrayExpression<'a>) -> R<(RValue, Ty, Repr)> {

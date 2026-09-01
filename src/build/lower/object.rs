@@ -98,6 +98,38 @@ impl<'a> Builder<'a> {
             .filter_map(|k| shape.fields.iter().position(|f| &f.name == k))
             .collect();
         if prop == "keys" {
+            // Where the layout records which properties were written, the
+            // answer is not a constant: `Object.keys({ y: 2 } as { x?: number;
+            // y: number })` is `["y"]`, and only the object knows. Everything
+            // else keeps the constant array, which is most objects.
+            let owner = FieldOwner::Shape(idx);
+            if self.presence_of(&owner).is_some() {
+                let Some(base) = o.local() else {
+                    return err(self.file, c.span, "this object is not supported yet in the MIR builder");
+                };
+                let arr = self.into_temp(
+                    RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: vec![] },
+                    ty.clone(),
+                    Repr::F64,
+                );
+                for &i in &order {
+                    let name = self.intern(&shape.fields[i].name);
+                    let name = Operand::Const(Const::Str(name));
+                    let Some(cond) = self.is_present(base, &owner, i as u32) else { continue };
+                    let then_b = self.fresh();
+                    let join = self.fresh();
+                    self.terminate(Term::If { cond, then: then_b, else_: join });
+                    self.start(then_b);
+                    let slot = self.slot_temp(Ty::Str, Repr::F64, &arr);
+                    let call =
+                        self.rt_call("ts_array_push_slot", vec![arr.clone()], Ty::Str, Repr::F64);
+                    self.emit(StmtKind::Assign(Place::Local(slot), call));
+                    self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(name)));
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                }
+                return Ok((RValue::Use(arr), ty, Repr::F64));
+            }
             let mut items = Vec::new();
             for &i in &order {
                 let s = self.intern(&shape.fields[i].name);

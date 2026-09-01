@@ -1,0 +1,68 @@
+// bun-diverges: bun has its own `util.inspect` and breaks every object over
+// several lines, which `examples/conformance/console_util.ts` already covers.
+// The keys and the JSON agree; only the formatting of the printed objects does
+// not.
+// An optional property is a property only once something writes one.
+//
+// The layout has a slot for `x?: number` whether or not any literal put a
+// value in it, and JavaScript lists only the ones that were put there. The
+// slot cannot answer that, so a layout with an optional property carries a
+// word of presence bits after its fields and the walks that enumerate read it.
+// A layout with no optional property has nothing that can be absent and
+// carries no word.
+//
+// The two cases that look the same and are not: a property left out of the
+// literal is absent, and one written as `undefined` is present holding
+// `undefined`. `Object.keys` tells them apart and `JSON.stringify` does not,
+// which is why both are here.
+interface P {
+  x?: number;
+  y: number;
+  tag?: string;
+}
+
+const never: P = { y: 2 };
+const some: P = { x: 1, y: 2 };
+const all: P = { x: 1, y: 2, tag: "t" };
+const explicit: P = { x: undefined, y: 2 };
+
+console.log(Object.keys(never).join(","));
+console.log(Object.keys(some).join(","));
+console.log(Object.keys(all).join(","));
+console.log(Object.keys(explicit).join(","));
+
+// The printer is the visible half: this used to say `{ x: undefined, y: 2 }`
+// for an object that never had an `x`.
+console.log(never);
+console.log(some);
+console.log(all);
+console.log(explicit);
+console.log([never, all]);
+
+// `JSON.stringify` skips `undefined` whichever way it got there, so all four
+// of these agree with node for a different reason than the keys do.
+console.log(JSON.stringify([never, some, all, explicit]));
+
+// A spread carries the source's presence, not the source's slots: `{ ...never }`
+// has no `x` either. Adding a key beside the spread is a different question and
+// is refused: `{ ...never, x: 5 }` enumerates `y` before `x` where every other
+// literal here enumerates `x` first, and one layout has one property order.
+const copied: P = { ...never };
+console.log(Object.keys(copied).join(","));
+console.log(copied);
+
+// A property written later is present from then on.
+const grown: P = { y: 2 };
+console.log(Object.keys(grown).length);
+grown.tag = "late";
+console.log(Object.keys(grown).join(","), grown.tag);
+
+// A required property that admits `undefined` is a different thing: it has to
+// be written, so it is always there.
+interface Q {
+  a: number | undefined;
+  b: number;
+}
+const q: Q = { a: undefined, b: 1 };
+console.log(Object.keys(q).join(","), JSON.stringify(q));
+console.log(q);

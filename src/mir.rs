@@ -635,7 +635,23 @@ pub enum RValue {
     New { class: String, args: Vec<Operand>, on_stack: bool, ctor: bool },
     /// An array literal or a `new Array`-shaped construction.
     Array { elem: Ty, elem_repr: Repr, items: Vec<Operand> },
-    Object { shape: u32, fields: Vec<Operand> },
+    Object {
+        shape: u32,
+        fields: Vec<Operand>,
+        /// Which fields this literal wrote, one bit each, for a layout that
+        /// records that. `infer::tracks_presence` says which layouts do and
+        /// why; one that does not never reads this.
+        present: u32,
+        /// Spread sources whose own presence decides some of these bits, as
+        /// that source's presence word and the (its field, our field) pairs it
+        /// carried over. `{ ...opts, y: 2 }` is present in `y` outright and in
+        /// whatever `opts` was present in.
+        ///
+        /// The word rather than the object, because the object's last read is
+        /// the spread and the release pass puts its drop between there and
+        /// here: reading it at construction time read freed memory.
+        spread: Vec<(Operand, Vec<(u32, u32)>)>,
+    },
     Tuple { shape: u32, items: Vec<Operand> },
     /// Reading a field, an index, or a length.
     Load(Place),
@@ -1085,7 +1101,9 @@ impl std::fmt::Display for RValue {
                 write!(f, "{where_}new {class}({})", join(args))
             }
             RValue::Array { items, .. } => write!(f, "[{}]", join(items)),
-            RValue::Object { shape, fields } => write!(f, "shape#{shape} {{{}}}", join(fields)),
+            RValue::Object { shape, fields, present, .. } => {
+                write!(f, "shape#{shape} {{{}}} present {present:#x}", join(fields))
+            }
             RValue::UnionTag { value, union } => write!(f, "tag#{union}({value})"),
             RValue::SumNew { tag, value, desc: Some(d), .. } => {
                 write!(f, "sum {tag} <- {value} : {d}")

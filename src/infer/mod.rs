@@ -83,6 +83,26 @@ pub struct Field {
     pub repr: Repr,
 }
 
+/// Whether a layout has to record which of its properties were written.
+///
+/// A property whose type admits `undefined` may be left out of the literal
+/// that builds the object, and JavaScript lists only the ones that were put
+/// there: `Object.keys({ y: 2 } as { x?: number; y: number })` is `["y"]` and
+/// not `["x", "y"]`. The slot exists either way, so the slot cannot answer it.
+///
+/// A layout with one of those carries a word of presence bits after its
+/// fields, one bit per field, and the walks that enumerate read it. A layout
+/// with no such property has nothing that can be absent and pays nothing,
+/// which is most of them.
+///
+/// Only a structural layout. A class declares its fields, and a declared field
+/// is an own property in JavaScript whether or not the constructor assigned
+/// it: `class C { x?: number }` answers `["x"]` to `Object.keys`. So a class
+/// has nothing to record and carries no word.
+pub fn tracks_presence(fields: &[Field]) -> bool {
+    fields.len() <= 32 && fields.iter().any(|f| f.ty.nullish().is_some_and(|n| n.undef))
+}
+
 #[derive(Clone)]
 pub struct ClassInfo {
     pub name: String,

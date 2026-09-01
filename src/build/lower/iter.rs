@@ -65,7 +65,7 @@ impl<'a> Builder<'a> {
                 }
             })
             .collect();
-        Ok((RValue::Object { shape: idx, fields }, ty, Repr::F64))
+        Ok((RValue::Object { shape: idx, fields, present: u32::MAX, spread: Vec::new() }, ty, Repr::F64))
     }
 
     /// `it.next()` on an async generator: `Promise<{ value, done }>`.
@@ -231,7 +231,7 @@ impl<'a> Builder<'a> {
                 }
             })
             .collect();
-        let obj = self.into_temp(RValue::Object { shape: shape_idx, fields }, result.clone(), Repr::F64);
+        let obj = self.into_temp(RValue::Object { shape: shape_idx, fields, present: u32::MAX, spread: Vec::new() }, result.clone(), Repr::F64);
         self.terminate(Term::Return(Some(obj)));
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
@@ -290,6 +290,6 @@ impl<'a> Builder<'a> {
                 }
             })
             .collect();
-        Ok((RValue::Object { shape: idx, fields }, ty, Repr::F64))
+        Ok((RValue::Object { shape: idx, fields, present: u32::MAX, spread: Vec::new() }, ty, Repr::F64))
     }
 }

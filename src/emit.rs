@@ -344,7 +344,12 @@ impl<'a> Emitter<'a> {
         // vtable pointer in field zero, which is why every field index the MIR
         // names is shifted by one for those classes and not for the rest.
         for (i, sh) in self.a.shapes.iter().enumerate() {
-            let fields: Vec<&str> = sh.fields.iter().map(|f| f.ty.ll_repr(f.repr)).collect();
+            let mut fields: Vec<&str> = sh.fields.iter().map(|f| f.ty.ll_repr(f.repr)).collect();
+            // The presence word, after the fields so no index the MIR names
+            // moves. `tracks_presence` says which layouts have one and why.
+            if crate::infer::tracks_presence(&sh.fields) {
+                fields.push("i32");
+            }
             let _ = writeln!(m, "%S.{i} = type {{ {} }}", fields.join(", "));
         }
         for (layout, tys) in tuple_layouts(self.a) {
@@ -2398,6 +2403,12 @@ impl<'a> Emitter<'a> {
                 let p = self.field_ptr(&obj, *index, owner);
                 let tag = self.field_tbaa(owner, *index);
                 self.line(format!("store {ll} {v}, ptr {p}{tag}"));
+                // Writing a property is what makes it one. Doing it here
+                // rather than at each of the places that store a field is what
+                // makes a constructor, a destructuring assignment and an
+                // ordinary `o.x = v` agree without any of them knowing about
+                // it. `delete` clears the same bit through `store_presence`.
+                self.mark_present(&obj, *index, owner);
             }
             Place::Index { base, index } => {
                 let arr = self.load_base(b, *base);
@@ -2512,6 +2523,55 @@ impl<'a> Emitter<'a> {
             }
             _ => 0,
         }
+    }
+
+    /// The struct index of a layout's presence word, or `None` where it has
+    /// none. It sits after the declared fields, so no index the MIR names
+    /// moves when one appears.
+    fn presence_slot(&self, owner: &FieldOwner) -> Option<u32> {
+        let FieldOwner::Shape(i) = owner else { return None };
+        let fields = &self.a.shapes.get(*i as usize)?.fields;
+        crate::infer::tracks_presence(fields).then(|| fields.len() as u32)
+    }
+
+    /// Set the presence bit for a field that was just written.
+    ///
+    /// A no-op for a layout that records nothing, which is most of them, and
+    /// for a field whose type cannot be `undefined`, which cannot be absent.
+    fn mark_present(&mut self, obj: &str, index: u32, owner: &FieldOwner) {
+        let Some(slot) = self.presence_slot(owner) else { return };
+        if !self.optional_field(owner, index) {
+            return;
+        }
+        let name = self.layout_name(owner);
+        let pp = self.t();
+        self.line(format!(
+            "{pp} = getelementptr inbounds {name}, ptr {obj}, i32 0, i32 {slot}"
+        ));
+        let cur = self.t();
+        self.line(format!("{cur} = load i32, ptr {pp}"));
+        let set = self.t();
+        self.line(format!("{set} = or i32 {cur}, {}", 1u32 << index));
+        self.line(format!("store i32 {set}, ptr {pp}"));
+    }
+
+    /// Whether the field at this index can be absent, which is what having a
+    /// bit is for. The index is the one the MIR names, before any vtable bias.
+    fn optional_field(&self, owner: &FieldOwner, index: u32) -> bool {
+        let fields = match owner {
+            FieldOwner::Shape(i) => match self.a.shapes.get(*i as usize) {
+                Some(sh) => &sh.fields,
+                None => return false,
+            },
+            FieldOwner::Class(c) => match self.a.classes.get(c) {
+                Some(ci) => &ci.fields,
+                None => return false,
+            },
+            _ => return false,
+        };
+        fields
+            .get(index as usize)
+            .is_some_and(|f| f.ty.nullish().is_some_and(|n| n.undef))
     }
 
     fn layout_name(&mut self, owner: &FieldOwner) -> String {
@@ -2720,7 +2780,7 @@ impl<'a> Emitter<'a> {
                 }
                 (obj, "ptr".into())
             }
-            RValue::Object { shape, fields } => {
+            RValue::Object { shape, fields, present, spread } => {
                 let size = self.a.shapes.get(*shape as usize).map(|s| s.size).unwrap_or(8);
                 self.rt_used("ts_alloc");
                 let obj = self.t();
@@ -2743,6 +2803,33 @@ impl<'a> Emitter<'a> {
                         "{p} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {i}"
                     ));
                     self.line(format!("store {want} {v}, ptr {p}"));
+                }
+                // The presence word, after the fields. What the literal wrote
+                // outright is a constant; what a spread carried over is the
+                // source's own word, one bit at a time because the two layouts
+                // order their fields independently.
+                if let Some(slot) = self.presence_slot(&FieldOwner::Shape(*shape)) {
+                    let mut bits = format!("{present}");
+                    for (word, carried) in spread {
+                        let (wv, wll) = self.operand(b, word);
+                        let sw = self.coerce(&wv, &wll, "i32");
+                        for (from, to) in carried {
+                            let one = self.t();
+                            self.line(format!("{one} = lshr i32 {sw}, {from}"));
+                            let bit = self.t();
+                            self.line(format!("{bit} = and i32 {one}, 1"));
+                            let at = self.t();
+                            self.line(format!("{at} = shl i32 {bit}, {to}"));
+                            let acc = self.t();
+                            self.line(format!("{acc} = or i32 {bits}, {at}"));
+                            bits = acc;
+                        }
+                    }
+                    let pp = self.t();
+                    self.line(format!(
+                        "{pp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"
+                    ));
+                    self.line(format!("store i32 {bits}, ptr {pp}"));
                 }
                 (obj, "ptr".into())
             }
@@ -3060,7 +3147,11 @@ impl<'a> Emitter<'a> {
             FieldOwner::Shape(i) => match self.a.shapes.get(*i as usize) {
                 Some(sh) => match sh.fields.get(index as usize) {
                     Some(f) => f.ty.ll_repr(f.repr).to_string(),
-                    None => "ptr".into(),
+                    // The presence word, which the walks that enumerate read
+                    // as an ordinary field so they need no machinery of their
+                    // own. It sits past the declared fields, which is the only
+                    // index that reaches here.
+                    None => "i32".into(),
                 },
                 None => "ptr".into(),
             },

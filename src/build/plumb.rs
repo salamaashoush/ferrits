@@ -321,6 +321,51 @@ impl<'a> Builder<'a> {
         self.into_temp(rv, member.clone(), repr)
     }
 
+    /// Whether a layout records which of its properties were written, and the
+    /// index of the word it records them in.
+    ///
+    /// `infer::tracks_presence` says which layouts have one. The index is past
+    /// the declared fields, so the emitter's own bias for a vtable pointer
+    /// still applies and no index the MIR already names moves.
+    pub(in crate::build) fn presence_of(&self, owner: &FieldOwner) -> Option<u32> {
+        let FieldOwner::Shape(i) = owner else { return None };
+        let fields = &self.a.shapes.get(*i as usize)?.fields;
+        crate::infer::tracks_presence(fields).then(|| fields.len() as u32)
+    }
+
+    /// Whether the property at `index` is present, as a boolean.
+    ///
+    /// The word is read as an ordinary field, so this is three arithmetic
+    /// operations and no machinery of its own.
+    pub(in crate::build) fn is_present(
+        &mut self,
+        base: LocalId,
+        owner: &FieldOwner,
+        index: u32,
+    ) -> Option<Operand> {
+        let at = self.presence_of(owner)?;
+        let bits = self.into_temp(
+            RValue::Load(Place::Field { base, index: at, owner: owner.clone() }),
+            Ty::Num,
+            Repr::Int,
+        );
+        let shifted = self.into_temp(
+            RValue::Binary(BinOp::Shr, bits, Operand::Const(Const::Int(i64::from(index)))),
+            Ty::Num,
+            Repr::Int,
+        );
+        let masked = self.into_temp(
+            RValue::Binary(BinOp::BitAnd, shifted, Operand::Const(Const::Int(1))),
+            Ty::Num,
+            Repr::Int,
+        );
+        Some(self.into_temp(
+            RValue::Binary(BinOp::Ne, masked, Operand::Const(Const::Int(0))),
+            Ty::Bool,
+            Repr::Int,
+        ))
+    }
+
     pub(in crate::build) fn into_temp(&mut self, rv: RValue, ty: Ty, repr: Repr) -> Operand {
         let t = self.temp(ty, repr);
         self.emit(StmtKind::Assign(Place::Local(t), rv));

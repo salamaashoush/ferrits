@@ -650,6 +650,8 @@ impl<'a> Builder<'a> {
         let built = RValue::Object {
             shape: ok_shape,
             fields: ok_fields.into_iter().map(|(_, o)| o).collect(),
+            present: u32::MAX,
+            spread: Vec::new(),
         };
         let made = self.into_temp(built, Ty::Shape(ok_shape), Repr::F64);
         self.emit(StmtKind::Assign(
@@ -675,6 +677,8 @@ impl<'a> Builder<'a> {
         let built = RValue::Object {
             shape: bad_shape,
             fields: bad_fields.into_iter().map(|(_, o)| o).collect(),
+            present: u32::MAX,
+            spread: Vec::new(),
         };
         let made = self.into_temp(built, Ty::Shape(bad_shape), Repr::F64);
         self.emit(StmtKind::Assign(
@@ -782,6 +786,8 @@ impl<'a> Builder<'a> {
                     RValue::Object {
                         shape,
                         fields: fields.into_iter().map(|(_, o)| o).collect(),
+                        present: u32::MAX,
+                        spread: Vec::new(),
                     }
                 }
                 "any" => {

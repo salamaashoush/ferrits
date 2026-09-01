@@ -2999,6 +2999,10 @@ impl<'a> Infer<'a> {
                 size = size.div_ceil(fa) * fa + fs;
                 al = al.max(fa);
             }
+            if crate::infer::tracks_presence(&sh.fields) {
+                size = size.div_ceil(4) * 4 + 4;
+                al = al.max(4);
+            }
             sh.size = (size.div_ceil(al) * al).max(1);
         }
         for name in a.class_order.clone() {
