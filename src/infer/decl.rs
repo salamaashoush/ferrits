@@ -1918,6 +1918,8 @@ impl<'a> Infer<'a> {
                     "ArrayBuffer" => return Ty::ArrayBuffer,
                     "DataView" => return Ty::DataView,
                     "CryptoKey" => return Ty::CryptoKey,
+                    "TLSSocket" => return Ty::TlsSocket,
+                    "SecureContext" => return Ty::SecureContext,
                     "Hash" => return Ty::Hash,
                     "Hmac" => return Ty::Hmac,
                     "TaskGroup" => return Ty::Group(Box::new(arg(self, 0))),

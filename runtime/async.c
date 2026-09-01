@@ -444,6 +444,21 @@ static void settle(TsPromise *p, int32_t state, uint64_t v, void *err,
 }
 
 void ts_promise_resolve(TsPromise *p, uint64_t v) { settle(p, 1, v, NULL, NULL); }
+
+// A rejection carrying an error the caller already holds a reference to, which
+// is what `ts_promise_take_error` hands over.
+//
+// Forwarding one promise's failure to another is what wanted it: rejecting
+// with `tsi_promise_settle_error` would build a second `Error` from the first
+// one's text and lose everything else about it, and `ts_reject_error` takes a
+// reference of its own, which leaves the caller's.
+void tsi_promise_reject_owned(TsPromise *p, void *err) {
+  if (p->state) {
+    if (tsi_error_ops && err) tsi_error_ops->drop(err);
+    return;
+  }
+  settle(p, 2, 0, err, tsi_error_ops);
+}
 static void ts_promise_reject(TsPromise *p, void *err, const TsElemOps *ops) {
   settle(p, 2, 0, err, ops);
 }
@@ -722,6 +737,12 @@ void ts_task_resolve(uint64_t v) {
 }
 
 int32_t ts_promise_settled(TsPromise *p) { return p->state != 0; }
+
+// Which way it settled, for a completion written in C that has to forward one
+// promise's outcome to another. `ts_promise_settled` answers whether, not
+// which, and reading it as the state is what made a rejected handshake resolve
+// its caller with a null socket.
+int32_t tsi_promise_state(const TsPromise *p) { return p->state; }
 
 // The slow half of `await`: the promise is still pending, so this task goes on
 // its waiter list and the body returns. Everything live across the `await` is

@@ -76,6 +76,7 @@ enum {
   TS_OBJ_READLINE = 0x63,
   TS_OBJ_HASH = 0x64,
   TS_OBJ_CRYPTOKEY = 0x65,
+  TS_OBJ_TLSCTX = 0x66,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

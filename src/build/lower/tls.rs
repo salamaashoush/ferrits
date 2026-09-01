@@ -1,0 +1,206 @@
+//! `node:tls`, whose options are read at the call.
+//!
+//! The certificate, the key, the roots and the protocol list are four strings
+//! and a flag by the time they reach the runtime, and a key this does not
+//! implement is an error naming it rather than one accepted and dropped. That
+//! is the same rule `readline.createInterface` follows and for the same
+//! reason: a shape is interned per program and the table has no way to spell
+//! one.
+
+use super::super::*;
+use super::Cx;
+
+/// What every one of these reads out of its options object.
+struct Options {
+    cert: Operand,
+    key: Operand,
+    ca: Operand,
+    alpn: Operand,
+    reject: Operand,
+    servername: Operand,
+}
+
+/// The options a TLS call takes, and nothing else.
+///
+/// `ALPNProtocols` is a string here rather than the array node takes: what the
+/// wire carries is a length-prefixed list, and one comma-separated string is
+/// that list without an array for the runtime to walk. Both spellings are
+/// accepted, because writing the array is what a program ported from node has.
+fn read_options<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, at: usize) -> R<Options> {
+    let mut cert = None;
+    let mut key = None;
+    let mut ca = None;
+    let mut alpn = None;
+    let mut reject = None;
+    let mut servername = None;
+    if let Some(e) = cx.call.arguments.get(at).and_then(|a| a.as_expression()) {
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
+            return err(
+                b.file,
+                cx.span,
+                format!(
+                    "`{}` takes its options written out at the call, as \
+                     `{{ cert, key }}`",
+                    cx.name()
+                ),
+            );
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                return err(b.file, cx.span, "TLS options are named, not spread");
+            };
+            let Some(name) = p.key.static_name() else {
+                return err(b.file, cx.span, "a TLS option's name has to be written out");
+            };
+            match name.as_ref() {
+                "cert" => cert = Some(&p.value),
+                "key" => key = Some(&p.value),
+                "ca" => ca = Some(&p.value),
+                "ALPNProtocols" => alpn = Some(&p.value),
+                "rejectUnauthorized" => reject = Some(&p.value),
+                "servername" => servername = Some(&p.value),
+                other => {
+                    return err(
+                        b.file,
+                        cx.span,
+                        format!(
+                            "`{}` here reads `cert`, `key`, `ca`, `ALPNProtocols`, \
+                             `rejectUnauthorized` and `servername`, and this object \
+                             has a `{other}`",
+                            cx.name()
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    let str_or_none = |b: &mut Builder<'a>, e: Option<&'a Expression<'a>>| -> R<Operand> {
+        match e {
+            None => Ok(Operand::Const(Const::Undef)),
+            Some(e) => {
+                let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
+                Ok(b.materialise(rv, t, r))
+            }
+        }
+    };
+    let alpn = match alpn {
+        // The array node's own option is, joined here rather than in the
+        // runtime: the wire format is one string and the join is a compile-time
+        // operation wherever the list is written out.
+        Some(e) if matches!(b.node_ty(e.node_id()).inner(), Ty::Array(_)) => {
+            let (rv, t, r) = b.expr_as(e, &Ty::Array(Box::new(Ty::Str)), Repr::F64)?;
+            let list = b.materialise(rv, t, r);
+            let sep = b.intern(",");
+            let rv = b.rt_call(
+                "ts_array_join",
+                vec![
+                    list,
+                    Operand::Const(Const::Str(sep)),
+                    Operand::Const(Const::Int(
+                        crate::rt::elem_kind(&Ty::Str, false) as i64,
+                    )),
+                ],
+                Ty::Str,
+                Repr::F64,
+            );
+            b.into_temp(rv, Ty::Str, Repr::F64)
+        }
+        other => str_or_none(b, other)?,
+    };
+    // Node's default is to verify, and turning it off is a decision a program
+    // has to write down rather than one it can reach by leaving a key out.
+    let reject = match reject {
+        None => Operand::Const(Const::Bool(true)),
+        Some(e) => {
+            let (rv, t, r) = b.expr_as(e, &Ty::Bool, Repr::Int)?;
+            b.materialise(rv, t, r)
+        }
+    };
+    Ok(Options {
+        cert: str_or_none(b, cert)?,
+        key: str_or_none(b, key)?,
+        ca: str_or_none(b, ca)?,
+        alpn,
+        reject,
+        servername: str_or_none(b, servername)?,
+    })
+}
+
+/// The context a `connect` makes for itself, which is a client's: a program
+/// that wants one it can hold names `createSecureContext`.
+fn context<'a>(b: &mut Builder<'a>, o: Options) -> Operand {
+    let rv = b.rt_call(
+        "ts_tlsctx_new",
+        vec![o.cert, o.key, o.ca, o.alpn, o.reject, Operand::Const(Const::Bool(false))],
+        Ty::SecureContext,
+        Repr::F64,
+    );
+    b.into_temp(rv, Ty::SecureContext, Repr::F64)
+}
+
+pub fn secure_context<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let o = read_options(b, &cx, 0)?;
+    // A context carrying a certificate is a server's and one without is a
+    // client's, which is the only thing the two differ in here: a server
+    // presents and a client verifies.
+    let server = !matches!(o.cert, Operand::Const(Const::Undef));
+    let rv = b.rt_call(
+        "ts_tlsctx_new",
+        vec![o.cert, o.key, o.ca, o.alpn, o.reject, Operand::Const(Const::Bool(server))],
+        Ty::SecureContext,
+        Repr::F64,
+    );
+    Ok((rv, Ty::SecureContext, Repr::F64))
+}
+
+fn port_host<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, default_host: &str) -> R<(Operand, Operand)> {
+    let Some(pe) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, format!("`{}` needs a port", cx.name()));
+    };
+    let (rv, t, r) = b.expr_as(pe, &Ty::Num, Repr::F64)?;
+    let port = b.materialise(rv, t, r);
+    let host = match cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
+        Some(e) => {
+            let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
+            b.materialise(rv, t, r)
+        }
+        None => {
+            let i = b.intern(default_host);
+            Operand::Const(Const::Str(i))
+        }
+    };
+    Ok((port, host))
+}
+
+pub fn connect<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let (port, host) = port_host(b, &cx, "127.0.0.1")?;
+    let o = read_options(b, &cx, 2)?;
+    if !matches!(o.cert, Operand::Const(Const::Undef)) {
+        // A client certificate is a different negotiation and this does not
+        // build one, so writing `cert` on a connect is an error rather than an
+        // option that is quietly ignored.
+        return err(
+            b.file,
+            cx.span,
+            "`tls.connect` here does not present a client certificate: `cert` and \
+             `key` are a server's options",
+        );
+    }
+    let servername = o.servername.clone();
+    let ctx = context(b, o);
+    let out = Ty::Promise(Box::new(Ty::TlsSocket));
+    let rv = b.rt_call(
+        "ts_tls_connect",
+        vec![host, port, ctx, servername],
+        out.clone(),
+        Repr::F64,
+    );
+    Ok((rv, out, Repr::F64))
+}
+
+pub fn listen<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let (port, host) = port_host(b, &cx, "127.0.0.1")?;
+    let out = Ty::Promise(Box::new(Ty::TlsServer));
+    let rv = b.rt_call("ts_listen_async", vec![host, port], out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}

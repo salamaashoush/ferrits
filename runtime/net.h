@@ -12,6 +12,51 @@
 #include "rt.h"
 
 typedef struct TsPromise TsPromise;
+typedef struct TsWatch TsWatch;
+
+// What one attempt at a record-layer operation answered.
+enum {
+  TS_TLS_DONE = 0,
+  TS_TLS_WANT_READ = 1,
+  TS_TLS_WANT_WRITE = 2,
+  TS_TLS_FAILED = 3,
+};
+
+// How a socket carrying TLS reads and writes, as a table the socket holds
+// rather than as calls by name.
+//
+// By pointer because a name would be a reference from `net.c`, and `tls.c`
+// reaches BoringSSL's SSL layer: every program that opened a plain socket
+// would link 1.2 MB of it. A socket with no TLS holds a null here and the
+// branch is a load and a test.
+//
+// `io` transfers up to `len` bytes in one direction and reports how it went;
+// `n` is the count on `TS_TLS_DONE`, where zero is the peer's `close_notify`.
+// `handshake` drives the negotiation to its next stopping point. Both name the
+// failure in `msg` rather than through `errno`, an alert not being one.
+typedef struct TsTlsOps {
+  int (*io)(void *tls, int write, void *buf, int64_t len, int64_t *n,
+            const char **msg);
+  int (*handshake)(void *tls, const char **msg);
+  // The `close_notify` this side owes, sent if it can go without blocking.
+  void (*shutdown)(void *tls);
+  void (*release)(void *tls);
+} TsTlsOps;
+
+// Puts a socket under TLS. `runtime/tls.c` is the only caller, and the watcher
+// takes ownership of `tls`: `close` and the last release both free it through
+// the table.
+void tsi_watch_set_tls(TsWatch *w, void *tls, const TsTlsOps *ops);
+void *tsi_watch_tls(const TsWatch *w);
+int tsi_watch_fd(const TsWatch *w);
+// The handshake, as an operation the poller drives. Answers the promise it
+// will settle with the socket itself.
+TsPromise *tsi_watch_handshake(TsWatch *w);
+
+// The two the TLS layer chains onto: a connect and an accept, each answering
+// the plain socket the handshake then runs over.
+TsPromise *ts_connect_async(TsString *host, double port);
+TsPromise *ts_accept_async(TsWatch *w);
 
 // The counting pair, which is also what `rc.rs` names for a `Socket` and a
 // `Listener`. Two types over one object, exactly as `AbortController` and

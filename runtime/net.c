@@ -62,7 +62,7 @@
 // readable ones and `connect` and `write` the writable ones, which is why
 // there are two slots rather than a queue: the two directions are independent
 // and neither has more than one answer outstanding.
-enum { OP_IDLE = 0, OP_CONNECT, OP_ACCEPT, OP_READ, OP_WRITE };
+enum { OP_IDLE = 0, OP_CONNECT, OP_ACCEPT, OP_READ, OP_WRITE, OP_HANDSHAKE };
 
 typedef struct WatchOp {
   int32_t kind;
@@ -75,6 +75,15 @@ typedef struct WatchOp {
   // How much of a write has gone. A stream socket takes what it can and says
   // so, so a write that is asked for is not a write that happened.
   int64_t off;
+  // Which readiness this operation is waiting for, where it is not the one its
+  // direction implies. Zero is the direction's own.
+  //
+  // Only TLS sets it, and it is why it exists: a record is a unit, so a read
+  // that arrives mid-record has to write the rest of a handshake flight before
+  // it can answer, and `SSL_read` says so with `SSL_ERROR_WANT_WRITE`. A read
+  // registered for readability alone would then wait for bytes the peer is
+  // waiting for this side to ask for.
+  int32_t want;
 } WatchOp;
 
 // The listeners a watcher carries when a program drives it with events rather
@@ -136,6 +145,10 @@ typedef struct TsWatch {
   // for reading even with no `data` listener, because the FIN is what it is
   // waiting for.
   int32_t ending;
+  // The record layer, where there is one. Null for a plain socket, and this
+  // file never names anything inside it: `net.h` carries why.
+  void *tls;
+  const TsTlsOps *tls_ops;
 } TsWatch;
 
 void ts_watch_dup(void *p) {
@@ -191,8 +204,8 @@ static TsWatch *watch_new(int fd) {
 // socket registered because it always has somewhere to deliver the bytes.
 static int watch_want(const TsWatch *w) {
   int mask = 0;
-  if (w->rd.kind) mask |= TS_POLL_READ;
-  if (w->wr.kind) mask |= TS_POLL_WRITE;
+  if (w->rd.kind) mask |= w->rd.want ? w->rd.want : TS_POLL_READ;
+  if (w->wr.kind) mask |= w->wr.want ? w->wr.want : TS_POLL_WRITE;
   return mask;
 }
 
@@ -221,6 +234,15 @@ static int watch_sync(TsWatch *w) {
 // this file's own `interest` describing a descriptor that no longer exists.
 static void watch_shut(TsWatch *w) {
   if (w->fd < 0) return;
+  // The `close_notify` this side owes goes first, while the descriptor is
+  // still open: a peer that never gets one cannot tell an orderly close from a
+  // truncation, which is what the alert is for.
+  if (w->tls) {
+    w->tls_ops->shutdown(w->tls);
+    w->tls_ops->release(w->tls);
+    w->tls = NULL;
+    w->tls_ops = NULL;
+  }
   int had = w->interest;
   if (had) {
     tsi_loop_watch(w->fd, had, 0, w);
@@ -324,6 +346,7 @@ static const char *op_name(int32_t kind) {
     case OP_CONNECT: return "connect";
     case OP_ACCEPT: return "accept";
     case OP_READ: return "read";
+    case OP_HANDSHAKE: return "handshake";
     default: return "write";
   }
 }
@@ -340,6 +363,7 @@ static void op_finish(TsWatch *w, WatchOp *op) {
   op->buf = NULL;
   op->kind = OP_IDLE;
   op->off = 0;
+  op->want = 0;
   watch_sync(w);
 }
 
@@ -425,9 +449,98 @@ TsPromise *ts_accept_async(TsWatch *w) {
 
 // -------------------------------------------------------------------- read
 
+// The failure a record layer reported, which is an alert or a verification
+// result rather than an errno.
+static void op_fail_msg(TsWatch *w, WatchOp *op, const char *msg) {
+  char text[256];
+  snprintf(text, sizeof text, "%s %s", op_name(op->kind), msg ? msg : "failed");
+  tsi_promise_settle_error(op->promise, text);
+  op_finish(w, op);
+}
+
+// Waits for `dir`, which is `want` where that is not the direction the
+// operation already sits in and zero where it is.
+//
+// Zero rather than the direction itself is what `tsi_watch_event` reads: a
+// read waiting on readability is an ordinary read, and only one waiting on
+// writability needs the event routed against its own side.
+static void tls_wait(TsWatch *w, WatchOp *op, int dir, int natural) {
+  op->want = dir == natural ? 0 : dir;
+  op_wait(w, op);
+}
+
+// One attempt at a record-layer transfer, and what it means for the operation.
+// Answers zero where the caller has nothing more to do, which is every outcome
+// but "the plaintext is ready".
+static int tls_step(TsWatch *w, WatchOp *op, int write, void *buf, int64_t len) {
+  int64_t n = 0;
+  const char *msg = NULL;
+  int natural = write ? TS_POLL_WRITE : TS_POLL_READ;
+  switch (w->tls_ops->io(w->tls, write, buf, len, &n, &msg)) {
+    case TS_TLS_DONE:
+      op->off = n;
+      return 1;
+    case TS_TLS_WANT_READ:
+      tls_wait(w, op, TS_POLL_READ, natural);
+      return 0;
+    case TS_TLS_WANT_WRITE:
+      tls_wait(w, op, TS_POLL_WRITE, natural);
+      return 0;
+    default:
+      op_fail_msg(w, op, msg);
+      return 0;
+  }
+}
+
+// The negotiation, driven by the poller like any other operation. It claims
+// the read direction because it is exclusive either way, and `want` is what
+// steers the registration through the flights that have to be written.
+static void handshake_try(TsWatch *w) {
+  WatchOp *op = &w->rd;
+  const char *msg = NULL;
+  switch (w->tls_ops->handshake(w->tls, &msg)) {
+    case TS_TLS_DONE:
+      // The promise settles with this socket and takes over a reference, as a
+      // finished `connect` does.
+      ts_watch_dup(w);
+      tsi_promise_settle_ptr(op->promise, w);
+      op_finish(w, op);
+      return;
+    case TS_TLS_WANT_READ:
+      tls_wait(w, op, TS_POLL_READ, TS_POLL_READ);
+      return;
+    case TS_TLS_WANT_WRITE:
+      tls_wait(w, op, TS_POLL_WRITE, TS_POLL_READ);
+      return;
+    default:
+      op_fail_msg(w, op, msg);
+      return;
+  }
+}
+
+TsPromise *tsi_watch_handshake(TsWatch *w) {
+  TsPromise *p = tsi_promise_for(&ts_elem_watch);
+  if (op_claim(w, &w->rd, OP_HANDSHAKE, p)) handshake_try(w);
+  return p;
+}
+
+void tsi_watch_set_tls(TsWatch *w, void *tls, const TsTlsOps *ops) {
+  w->tls = tls;
+  w->tls_ops = ops;
+}
+
+void *tsi_watch_tls(const TsWatch *w) { return w->tls; }
+int tsi_watch_fd(const TsWatch *w) { return w->fd; }
+
 static void read_try(TsWatch *w) {
   WatchOp *op = &w->rd;
   TsArray *b = op->buf;
+  if (w->tls) {
+    if (!tls_step(w, op, 0, b->data, b->len)) return;
+    tsi_promise_settle_num(op->promise, (double)op->off);
+    op_finish(w, op);
+    return;
+  }
   ssize_t n;
   do {
     n = recv(w->fd, b->data, (size_t)b->len, 0);
@@ -470,6 +583,15 @@ TsPromise *ts_socket_read(TsWatch *w, TsArray *into) {
 static void write_try(TsWatch *w) {
   WatchOp *op = &w->wr;
   TsArray *b = op->buf;
+  if (w->tls) {
+    // `SSL_write` is all-or-nothing on the bytes it was given, so there is no
+    // partial write to carry: the record layer buffers what the socket would
+    // not take and asks again.
+    if (!tls_step(w, op, 1, b->data, b->len)) return;
+    tsi_promise_settle_num(op->promise, (double)b->len);
+    op_finish(w, op);
+    return;
+  }
   while (op->off < b->len) {
     ssize_t n = send(w->fd, b->data + op->off, (size_t)(b->len - op->off),
                      TS_SEND_FLAGS);
@@ -565,7 +687,24 @@ void tsi_watch_event(void *tag, int32_t what, int32_t err) {
   // about. A refused connection is reported by kqueue as writable with EV_EOF
   // set and by epoll as EPOLLERR alone, with no writable event at all, so a
   // connect that waited only for writable would hang on Linux for ever.
-  if (w->wr.kind && (what & (TS_EV_WRITE | TS_EV_ERROR | TS_EV_EOF))) {
+  // An operation waiting on the direction it does not belong to, which is the
+  // record layer needing to write before it can read or the other way round.
+  // Handled first, and by the operation's own retry: the direction a `WatchOp`
+  // sits in says which of the two it is, not which event wakes it.
+  if (w->rd.kind && w->rd.want == TS_POLL_WRITE
+      && (what & (TS_EV_WRITE | TS_EV_ERROR | TS_EV_EOF))) {
+    w->rd.want = 0;
+    if (w->rd.kind == OP_HANDSHAKE) handshake_try(w);
+    else read_try(w);
+    if (w->fd < 0) return;
+  }
+  if (w->wr.kind && w->wr.want == TS_POLL_READ
+      && (what & (TS_EV_READ | TS_EV_ERROR | TS_EV_EOF))) {
+    w->wr.want = 0;
+    write_try(w);
+    if (w->fd < 0) return;
+  }
+  if (w->wr.kind && !w->wr.want && (what & (TS_EV_WRITE | TS_EV_ERROR | TS_EV_EOF))) {
     if (w->wr.kind == OP_CONNECT) {
       int soerr = 0;
       socklen_t len = sizeof soerr;
@@ -591,9 +730,10 @@ void tsi_watch_event(void *tag, int32_t what, int32_t err) {
   // `w` is still here whatever the write side did with it: `deliver` holds a
   // reference on every tag in the batch for exactly this. A close on the write
   // side is what `fd < 0` catches.
-  if (w->fd < 0 || !w->rd.kind) return;
+  if (w->fd < 0 || !w->rd.kind || w->rd.want) return;
   if (!(what & (TS_EV_READ | TS_EV_EOF | TS_EV_ERROR))) return;
   if (w->rd.kind == OP_ACCEPT) accept_try(w);
+  else if (w->rd.kind == OP_HANDSHAKE) handshake_try(w);
   else read_try(w);
 }
 

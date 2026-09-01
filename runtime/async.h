@@ -32,6 +32,12 @@ TsPromise *ts_timer(double ms);
 TsPromise *tsi_promise_for_str(void);
 void tsi_promise_settle_str(TsPromise *p, TsString *s);
 void tsi_promise_settle_error(TsPromise *p, const char *message);
+// A rejection carrying an error the caller already holds, which is what
+// forwarding one promise's failure to another needs.
+void tsi_promise_reject_owned(TsPromise *p, void *err);
+// Which way a promise settled: 0 pending, 1 fulfilled, 2 rejected.
+// `ts_promise_settled` answers whether rather than which.
+int32_t tsi_promise_state(const TsPromise *p);
 
 // The same pair for the other two things a completion settles with. A
 // `Promise<void>` carries no value and so needs no counting operations; an

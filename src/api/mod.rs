@@ -381,6 +381,9 @@ macro_rules! t {
     ($r:expr, Hash) => { Ty::Hash };
     ($r:expr, Hmac) => { Ty::Hmac };
     ($r:expr, CryptoKey) => { Ty::CryptoKey };
+    ($r:expr, TlsSocket) => { Ty::TlsSocket };
+    ($r:expr, TlsServer) => { Ty::TlsServer };
+    ($r:expr, SecureContext) => { Ty::SecureContext };
     ($r:expr, MatchResult) => { Ty::MatchResult };
     // What a listener taking a failure is handed. The program's own `Error`,
     // which is the one the runtime lays out from `ts_set_error_layout`.
@@ -606,6 +609,7 @@ mod string;
 mod symbol;
 mod temporal;
 mod text;
+mod tls;
 mod url;
 mod util;
 mod weak;
@@ -662,6 +666,7 @@ static TABLES: &[&[Member]] = &[
     symbol::MEMBERS,
     temporal::MEMBERS,
     text::MEMBERS,
+    tls::MEMBERS,
     url::MEMBERS,
     util::MEMBERS,
     weak::MEMBERS,
@@ -699,6 +704,7 @@ pub static MODULES: &[&str] = &[
     "readline",
     "readline/promises",
     "stream",
+    "tls",
     "url",
     "util",
     "worker_threads",

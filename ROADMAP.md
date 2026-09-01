@@ -613,6 +613,16 @@ Every one of these is a place where the observable result is not node's. They
 are here rather than in a comment because the contract says an approximation
 that nobody wrote down is the failure mode, not the approximation.
 
+- **TLS trust anchors are the platform's, where node bundles Mozilla's.**
+  Node ships the root list inside its binary, which is 69,632 bytes in every
+  program and a list that goes stale between releases; `runtime/tls.c` reads
+  the store the platform keeps up to date, in the order every other native
+  toolchain looks for it. So a certificate can verify here and not under node,
+  or the other way round, wherever the two lists differ, and a machine with no
+  store at all is an error naming that rather than a connection that trusts
+  nothing. A program that wants an exact set passes `ca`, and then neither list
+  is consulted and the two engines agree by construction, which is what
+  `examples/extensions/tls.ts` does.
 - **The slots of an array or a record inside an `unknown` are read only if it
   went in as one of `unknown`s.** The tag says which of the two shapes it is
   and nothing about what the slots hold, which is what lets a `string[]` cross

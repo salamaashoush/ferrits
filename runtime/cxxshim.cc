@@ -1,5 +1,5 @@
 // The whole of what BoringSSL wants from the C++ standard library, which is
-// two symbols.
+// three symbols.
 //
 // `runtime/personality.c` took libstdc++ off the link line, and vendoring a
 // TLS stack written in C++ is the obvious way to put it back. It does not have
@@ -9,7 +9,12 @@
 //
 //   - the sized `operator delete`, which every C++ destructor path calls;
 //   - `std::__throw_out_of_range_fmt`, which is what libstdc++'s headers
-//     compile a bounds-checked container access into.
+//     compile a bounds-checked container access into;
+//   - `std::__throw_bad_optional_access`, which is the same thing one header
+//     along: the SSL layer reads a `std::optional` the handshake filled, and
+//     an unoptimised build keeps the check the optimiser would have folded.
+//     It appeared when `node:tls` made that layer reachable, and only under
+//     `--sanitize`, which is the build with no optimiser to fold it.
 //
 // Defining them here resolves both without `-lstdc++`, so a program that
 // hashes or opens a TLS connection still links no C++ standard library at all.
@@ -35,6 +40,27 @@ __attribute__((weak, noreturn)) void __throw_out_of_range_fmt(const char *fmt, .
 __attribute__((weak, noreturn)) void __throw_out_of_range_fmt(const char *fmt, ...) {
   (void)fmt;
   fputs("tsllvm: out of range inside the crypto library\n", stderr);
+  abort();
+}
+// Strong, where the one above is weak, and the difference is the whole reason
+// this comment exists.
+//
+// A weak definition in an archive member does not cause that member to be
+// linked: the linker resolves against it if the member is already in, and
+// leaves the reference undefined otherwise. `cxxshim.cc.o` is in this
+// runtime's archive, so a weak definition here is only found by a program that
+// pulled the object in for something else, which under `--sanitize` is no
+// program at all.
+//
+// Strong is safe here because nothing else defines it: `libstdc++.a` on this
+// platform has no `__throw_bad_optional_access` at all, which is why the
+// reference was undefined rather than resolved. `__throw_out_of_range_fmt`
+// above is the opposite case and stays weak.
+[[noreturn]] void __throw_bad_optional_access();
+// Not reachable: every `std::optional` the SSL layer reads is one the
+// handshake filled on the path that reads it.
+[[noreturn]] void __throw_bad_optional_access() {
+  fputs("tsllvm: an empty optional inside the TLS library\n", stderr);
   abort();
 }
 }  // namespace std

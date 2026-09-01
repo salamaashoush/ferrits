@@ -201,6 +201,19 @@ pub enum Ty {
     /// split buys is that `createHmac("sha256", k).copy()` does not compile.
     Hash,
     Hmac,
+    /// A TLS connection and the listener that accepts them, which are the same
+    /// `TsWatch` a `Socket` and a `Listener` are, with a record layer over the
+    /// byte stream.
+    ///
+    /// Separate types for the reason those two are: what may be asked of them
+    /// does not overlap. A `TlsSocket` answers `alpnProtocol` and `authorized`
+    /// and a plain one does not, and reading either off a socket that never
+    /// negotiated is a compile error rather than an empty string.
+    TlsSocket,
+    TlsServer,
+    /// The certificate, the key and the roots a connection is made from, which
+    /// a server holds once for every connection it accepts.
+    SecureContext,
     /// A Web Crypto key: the bytes of a secret one or the `EVP_PKEY` of an
     /// asymmetric one, plus what it is for.
     ///
@@ -918,6 +931,9 @@ impl std::fmt::Display for Ty {
             Ty::Hash => f.write_str("Hash"),
             Ty::Hmac => f.write_str("Hmac"),
             Ty::CryptoKey => f.write_str("CryptoKey"),
+            Ty::TlsSocket => f.write_str("TLSSocket"),
+            Ty::TlsServer => f.write_str("tls.Server"),
+            Ty::SecureContext => f.write_str("SecureContext"),
             Ty::MatchResult => f.write_str("RegExpMatchArray"),
             Ty::StrLit(v) => write!(f, "\"{v}\""),
             Ty::BoolLit(v) => write!(f, "{v}"),
@@ -1033,6 +1049,10 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Hash, Some("Hash.prototype"), ("ts_hash_dup", "ts_hash_drop"), "@ts_elem_hash"),
     b(Ty::Hmac, Some("Hmac.prototype"), ("ts_hash_dup", "ts_hash_drop"), "@ts_elem_hash"),
     b(Ty::CryptoKey, Some("CryptoKey.prototype"), ("ts_cryptokey_dup", "ts_cryptokey_drop"), "@ts_elem_cryptokey"),
+    // The same `TsWatch` a socket and a listener are, so the same pair.
+    b(Ty::TlsSocket, Some("TLSSocket.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
+    b(Ty::TlsServer, Some("tls.Server.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
+    b(Ty::SecureContext, Some("SecureContext.prototype"), ("ts_tlsctx_dup", "ts_tlsctx_drop"), "@ts_elem_tlsctx"),
 ];
 
 /// The row for a type, where it is one of these.

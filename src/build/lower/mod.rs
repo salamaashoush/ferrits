@@ -81,6 +81,7 @@ pub mod stream;
 pub mod string;
 pub mod subtle;
 pub mod text;
+pub mod tls;
 pub mod url;
 pub mod util;
 pub mod wasm;

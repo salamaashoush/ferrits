@@ -922,6 +922,9 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Hash
         | Ty::Hmac
         | Ty::CryptoKey
+        | Ty::TlsSocket
+        | Ty::TlsServer
+        | Ty::SecureContext
         | Ty::MatchResult
         | Ty::TextDecoder
         | Ty::TextEncoder
