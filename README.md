@@ -245,6 +245,56 @@ the pieces a first example needed:
   `http.serve`'s handler unchanged. Neither goes near the HTTP/1.1 connection
   code, there being nothing to share but the request and the response.
 
+## The terminal
+
+`import { Terminal, Block, List } from "tsllvm:tui/widgets"` is a TUI with
+ratatui's widgets: `Rect`, `Constraint`, `Layout`, `Style`, `Span`, `Line`,
+`Surface`, `Terminal`, `Block`, `Paragraph`, `List`, `Table`, `Gauge`, `Chart`,
+`Canvas`, `BarChart`, `Sparkline`, `Scrollbar` and `Tabs`.
+
+The `tsllvm:` prefix is required and there is no bare spelling. node resolves
+`fs` as well as `node:fs` because node does, and that is an obligation node's
+own history created; nothing obliges the same of a namespace this project
+invented, and claiming the bare `tui` would shadow whatever a program had at
+`./tui.ts` or in `node_modules`.
+
+Three layers, and the boundary between them is the design. termbox2, vendored,
+owns the cell buffer, the diff against what is on the screen and the escape
+encoder; it was measured against termpaint and beat it 11x to 34x on time and
+by six on the bytes a frame emits, which is the number that decides it because
+it is what a session over a network pays. `runtime/tui.c` is seventeen helpers
+and nothing above them. Everything else (the layout solver, the text wrapping,
+every widget) is TypeScript in `lib/tui/`, compiled with the
+program that imports it, which is what makes a widget tree monomorphic classes
+with vtables over reference counting and no collector to pause a frame.
+
+What that costs, at 120x40, as the marginal cost of one frame measured by the
+difference between a 200-frame run and a 2200-frame one:
+
+```
+partial, ascii              17.3 us/frame     112.6 bytes/frame
+full,    ascii              26.7               2057.4
+partial, wide+emoji         18.4                131.9
+full,    wide+emoji         27.3               2048.4
+```
+
+The bare C loop underneath is 9.7 us and 107 bytes for a partial update, so a
+layout solve, three widgets and a paragraph wrap cost eight microseconds and
+six bytes a frame between them. `benchmarks/tui/bench.sh` is
+that table and `benchmarks/tui/golden.sh` is the gate: node has no
+`tsllvm:tui`, so what stands in for `conformance.sh` is the escape bytes
+themselves, recorded on a pty. A one-row change is 119 bytes, one cursor move
+and three SGR runs.
+
+The vendored copy carries two patches, both marked in the source and both worth
+sending upstream. `tb_init` answered `TB_ERR_UNSUPPORTED_TERM` for any `TERM`
+its six built-in tables and the system terminfo could not resolve, so
+`foot-extra`, `ancient-vt52` and an unset `TERM` each stopped a program before
+it drew anything. And `tb_print_ex` walked codepoints rather than grapheme
+clusters, which drew `U+26A0 U+FE0F` at width 1, a ZWJ family at 6 and a skin
+tone at 4 against the 2 that kitty, foot, wezterm and ghostty all render;
+termpaint gets the same three wrong, so there was no library to copy from.
+
 ## WebAssembly
 
 `import * as m from "./add.wasm"` reads the module and compiles it. The bytes
@@ -663,4 +713,6 @@ is left after them; `NEXT-PERF.md` the optimiser and its numbers;
 needs. `NEXT-WASM.md` covers the module format, the translation and
 `node:wasi`. `NEXT-MODULES.md` covers what a module graph costs, the
 declaration a `.js` is typed by, `.json` as a constant, and folding a computed
-`import()`.
+`import()`. `NEXT-TUI.md` covers the terminal: the three layers, why the widgets
+are TypeScript, and the options that must not be set anywhere but the vendored
+header.

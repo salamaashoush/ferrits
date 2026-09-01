@@ -515,6 +515,49 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       against 73, `poly` 58 against 84, `push` 25 against 39, `strbuild` 14
       against 22, and building five million objects 12 ms against 26
 
+- [x] BF. A terminal, under a namespace this compiler owns. `tsllvm:tui` is
+      seventeen helpers over a vendored termbox2, which beat termpaint by 11x
+      to 34x on time and by six on the bytes a frame emits; the bytes are the
+      number that decides it, being what a session over a network pays. The
+      widget layer above it is TypeScript in `lib/tui/`, compiled with the
+      program that imports it: `Rect`, `Constraint`, `Layout`, `Style`,
+      `Span`, `Line`, `Surface`, `Terminal`, `Block`, `Paragraph`, `List`,
+      `Table`, `Gauge`, `Chart`, `Canvas`, `BarChart`, `Sparkline`,
+      `Scrollbar` and `Tabs`. A widget tree is monomorphic classes with
+      vtables over reference counting with no collector to pause a frame, and
+      the alternative was a line of `src/api/tui.rs` per widget method with a
+      call boundary in the middle of the render pass. The layout solver is one
+      pass rather than cassowary, which is what a terminal layout actually
+      asks. A frame through the whole stack is 17.3 us and 113 bytes at
+      120x40, against 9.7 us and 107 for the bare C loop underneath it. The
+      vendored copy carries two patches: `tb_init` answered
+      `TB_ERR_UNSUPPORTED_TERM` for any `TERM` the six built-in tables and the
+      system terminfo could not resolve, and `tb_print_ex` walked codepoints
+      rather than grapheme clusters, which drew `U+26A0 U+FE0F` at width 1, a
+      ZWJ family at 6 and a skin tone at 4. node has no `tsllvm:tui`, so the
+      gate had to be built: golden escape streams recorded on a pty, and the
+      two scenes that share a first frame checked against each other so that
+      what is left between them is one `present` and nothing else
+
+- [x] BG. The rest of `Array.prototype`, and `node:tty` in full. Sixteen array
+      members were a compile error naming them: `findLast`, `findLastIndex`,
+      `reduceRight`, `flat`, `flatMap`, `toReversed`, `toSorted`, `toSpliced`,
+      `with`, `splice`, `copyWithin`, `keys`, `values`, `entries`, `at` and
+      `Array.of`, plus `new Array<T>(n)`. Three are places where an
+      approximation is easy and wrong, so each has its own mechanism: `splice`
+      moves the removed references into the array it answers rather than
+      copying them, `with` raises where every other index in the surface
+      clamps, and `copyWithin` retains the source before it overwrites so that
+      a block copied over itself cannot free what it is reading. `flat` takes
+      a literal depth because the depth is the result type. `node:tty`'s two
+      classes are one type, both being a descriptor that is a terminal, and
+      which descriptors are accepted is libuv's rule rather than `isatty`: a
+      regular file and a character device that is not a terminal are refused,
+      a pipe is taken and the stream then reports `isTTY: true` however untrue
+      that is. `getWindowSize`, `cursorTo`, `moveCursor`, `clearLine` and
+      `clearScreenDown` call the same helpers `node:readline` does, so the two
+      spellings cannot come to write different escape sequences
+
 **1d. The timers, and the handle that makes one cancellable.** `setTimeout`
 answered nothing, so a timer could be armed and never cleared and
 `setInterval` could not exist at all. It answers a `Timeout` now, which is

@@ -5,7 +5,8 @@ files are per-area prompts carrying decisions already made and traps already
 paid for: read the one covering what you are changing before designing against
 it. `NEXT-CRYPTO.md` is the current one: the rest of `node:crypto`, `crypto.subtle`,
 `node:tls`, `node:https`, `node:http2` and `node:zlib`, over the BoringSSL that
-is already vendored and measured.
+is already vendored and measured. `NEXT-TUI.md` is the newest area and the one
+that introduced the `tsllvm:` namespace below.
 
 ## The compatibility contract
 
@@ -106,6 +107,24 @@ registering each:
 A surface a program can `import` is also a line in `MODULES`. A new
 `runtime/<x>.c` is a line in `RUNTIME_UNITS` in `src/main.rs`, whose length is
 written out beside it.
+
+**A surface of this project's own** goes under the `tsllvm:` prefix, and the
+prefix is part of its name in `MODULES`: `normalise` answers `tsllvm:tui` for
+`tsllvm:tui` and nothing at all for `tui`. That asymmetry with `node:` is
+deliberate. node resolves `fs` as well as `node:fs`, so this compiler must too;
+nothing obliges the same of a namespace this project invented, and claiming the
+bare name would shadow whatever a program had at `./tui.ts` or in
+`node_modules`. `module.builtinModules` and `module.isBuiltin` read
+`node_modules()` rather than `MODULES`, because node has never heard of one of
+these and neither may claim it has.
+
+**A surface that is TypeScript rather than a table** is a file under `lib/` and
+a line in `LIBRARIES` in `src/api/mod.rs`. `build.rs` packs `lib/` into the
+binary beside `runtime/`, the loader resolves the specifier to the unpacked
+copy, and what a program imports is compiled with it. That is the right shape
+wherever the surface is a data structure and not a syscall: `lib/tui/` is a
+widget tree, which as a table would have been a line per method and a call
+boundary in the middle of every render pass.
 
 **A new builtin type** that carries no type of its own, which is most of them,
 is one row in `ty::BUILTINS` holding its surface, its `dup`/`drop` pair and its
