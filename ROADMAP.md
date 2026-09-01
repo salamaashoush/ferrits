@@ -679,6 +679,21 @@ array rather than the last value, the separator and the equals sign are
 arguments, a malformed escape travels unchanged where `decodeURIComponent`
 throws, and a thousand names is a limit rather than an error.
 
+`node:string_decoder` is the second, and it is not `TextDecoder` under another
+name either. Node's label set is its own and matched without case, its `latin1`
+is ISO-8859-1 rather than the windows-1252 the Encoding Standard's table sends
+that label to, `hex` and `base64` are encodings there where the standard has
+none, and `end` drops a trailing half code unit where the standard replaces it.
+So the decoders are shared, in `runtime/encoding.c`, and the surface is not:
+one runtime object under three types, which is why the counting pair in
+`ty::BUILTINS` is the coder's.
+
+Five hundred random chunkings across all seven encodings agree with node except
+where the answer is half a surrogate pair, which is
+`examples/divergent/surrogates.ts` seen from a decoder rather than from an
+index: a UTF-16 stream may end on a lead surrogate whose trail never arrives,
+node hands that half back, and there is no such string here.
+
 `parse` answers a `Record<unknown>`, which is the honest reading of node's
 `Dict<string | string[]>`: a program has to ask which of the two it got either
 way. And what it answers is an object made without a prototype, which node

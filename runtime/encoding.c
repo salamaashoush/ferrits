@@ -33,6 +33,22 @@
 
 enum { ENC_UTF8 = 0, ENC_UTF16LE = 1, ENC_UTF16BE = 2, ENC_WIN1252 = 3 };
 
+// The encodings node's `StringDecoder` has and the Encoding Standard does not,
+// numbered past the four above so one field says which decoder a coder is.
+//
+// `latin1` is the one that is not a rename. The Encoding Standard sends that
+// label to windows-1252, whose 0x80 to 0x9F are typographic characters; node's
+// is ISO-8859-1, where a byte is the code point it numbers. A `StringDecoder`
+// answering the standard's reading of those thirty-two bytes would be wrong
+// about a program that asked for node's.
+enum {
+  ENC_LATIN1 = 4,
+  ENC_ASCII = 5,
+  ENC_HEX = 6,
+  ENC_BASE64 = 7,
+  ENC_BASE64URL = 8
+};
+
 typedef struct TsCoder {
   int32_t rc;
   int32_t kind;
@@ -43,6 +59,11 @@ typedef struct TsCoder {
   // decode only gets one chance at it, on the first chunk that has the bytes.
   int32_t bom_done;
   int32_t carry_len;
+  // Whether this is node's `StringDecoder` rather than the standard's
+  // `TextDecoder`. The two share the decoders and differ in three places: the
+  // label set, the name `encoding` answers, and what the end of a stream does
+  // with what is held back.
+  int32_t node_style;
   // What a streaming decode held back: at most three bytes of an incomplete
   // UTF-8 sequence, one byte of a UTF-16 code unit, or two of a lead surrogate
   // whose trail has not arrived. Four covers all of them and the byte-order
@@ -939,4 +960,237 @@ TsString *ts_base64_decode(TsString *s) {
   *o = 0;
   // One UTF-16 code unit per octet, whatever it took to spell.
   return tsi_str_known(out, len, nbytes);
+}
+
+// ------------------------------------------------- node's `StringDecoder`
+//
+// The same decoders as above, driven from the other end. A `TextDecoder`
+// answers what the Encoding Standard says; node's `StringDecoder` is older
+// than that standard, has a label set of its own, and holds back a partial
+// sequence with rules of its own at the end of a stream. Sharing the decoders
+// rather than writing a second set is what keeps `%ED%A0%80` answering the
+// same three replacement characters through either surface.
+//
+// What is genuinely node's and not the standard's: `latin1` is ISO-8859-1
+// rather than windows-1252, `ascii` masks the high bit off rather than
+// refusing the byte, `hex` and `base64` are encodings here where the standard
+// has no such thing, and `end` drops a trailing half code unit where the
+// standard replaces it.
+
+typedef struct {
+  const char *label;
+  int32_t encoding;
+} NodeLabel;
+
+// Node's `normalizeEncoding`, which is case-insensitive and has no other
+// normalisation: `utf_8` is not a name there.
+static const NodeLabel node_labels[] = {
+    {"utf8", ENC_UTF8},        {"utf-8", ENC_UTF8},
+    {"utf16le", ENC_UTF16LE},  {"utf-16le", ENC_UTF16LE},
+    {"ucs2", ENC_UTF16LE},     {"ucs-2", ENC_UTF16LE},
+    {"latin1", ENC_LATIN1},    {"binary", ENC_LATIN1},
+    {"ascii", ENC_ASCII},      {"hex", ENC_HEX},
+    {"base64", ENC_BASE64},    {"base64url", ENC_BASE64URL},
+};
+
+// The name node answers, which is one per encoding rather than the label that
+// was written: `new StringDecoder("UCS2").encoding` is `utf16le`.
+static const char *node_encoding_name(int32_t enc) {
+  switch (enc) {
+    case ENC_UTF16LE: return "utf16le";
+    case ENC_LATIN1: return "latin1";
+    case ENC_ASCII: return "ascii";
+    case ENC_HEX: return "hex";
+    case ENC_BASE64: return "base64";
+    case ENC_BASE64URL: return "base64url";
+    default: return "utf8";
+  }
+}
+
+void *ts_strdec_new(TsString *encoding) {
+  char name[64];
+  const char *in = encoding ? tsi_cstr(encoding) : "utf8";
+  size_t n = strlen(in);
+  if (n >= sizeof name) n = sizeof name - 1;
+  for (size_t i = 0; i < n; i++) {
+    char c = in[i];
+    name[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+  }
+  name[n] = '\0';
+  if (!name[0]) memcpy(name, "utf8", 5);
+  int32_t enc = -1;
+  for (size_t i = 0; i < sizeof node_labels / sizeof *node_labels; i++) {
+    if (strcmp(node_labels[i].label, name) == 0) {
+      enc = node_labels[i].encoding;
+      break;
+    }
+  }
+  if (enc < 0) {
+    char msg[128];
+    // Node's own wording, and it names what was written rather than the
+    // lower-cased form, which is what node reports too.
+    snprintf(msg, sizeof msg, "Unknown encoding: %s",
+             encoding ? tsi_cstr(encoding) : "");
+    tsi_throw_message(msg);
+  }
+  TsCoder *c = ts_alloc((int64_t)sizeof(TsCoder));
+  memset(c, 0, sizeof *c);
+  c->rc = 1;
+  c->kind = TS_OBJ_CODER;
+  c->encoding = enc;
+  c->node_style = 1;
+  return c;
+}
+
+TsString *ts_strdec_encoding(TsCoder *c) {
+  return ts_str_new_lit(node_encoding_name(c->encoding));
+}
+
+// ISO-8859-1, where a byte is the code point it numbers. Everything at or
+// above 0x80 is two bytes of UTF-8 and nothing is invalid, so the size is
+// arithmetic over one pass.
+static TsString *decode_latin1(const unsigned char *d, size_t n, int mask) {
+  size_t high = 0;
+  if (!mask) {
+    for (size_t i = 0; i < n; i++) high += d[i] >> 7;
+  }
+  char *out = tsi_bump_k(n + high + 1, TS_K_STR_DATA);
+  size_t at = 0;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char b = mask ? (unsigned char)(d[i] & 0x7F) : d[i];
+    at += put_utf8((unsigned char *)out + at, b);
+  }
+  out[at] = '\0';
+  // Every code point here is below U+0100, so one each.
+  return tsi_str_known(out, (int64_t)at, (int64_t)n);
+}
+
+static TsString *decode_hex(const unsigned char *d, size_t n) {
+  static const char HEX[] = "0123456789abcdef";
+  char *out = tsi_bump_k(n * 2 + 1, TS_K_STR_DATA);
+  for (size_t i = 0; i < n; i++) {
+    out[i * 2] = HEX[d[i] >> 4];
+    out[i * 2 + 1] = HEX[d[i] & 15];
+  }
+  out[n * 2] = '\0';
+  return tsi_str_known(out, (int64_t)n * 2, (int64_t)n * 2);
+}
+
+// `pad` is what tells the two base64 alphabets apart at the end of a stream:
+// node pads `base64` and does not pad `base64url`.
+static TsString *encode_base64(const unsigned char *d, size_t n, int url,
+                               int pad) {
+  static const char URL[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const char *alpha = url ? URL : B64;
+  size_t whole = n / 3, rest = n % 3;
+  size_t len = whole * 4 + (rest ? (pad ? 4 : rest + 1) : 0);
+  char *out = tsi_bump_k(len + 1, TS_K_STR_DATA);
+  char *o = out;
+  size_t i = 0;
+  for (; i + 3 <= n; i += 3) {
+    uint32_t v = (uint32_t)d[i] << 16 | (uint32_t)d[i + 1] << 8 | d[i + 2];
+    *o++ = alpha[v >> 18 & 63];
+    *o++ = alpha[v >> 12 & 63];
+    *o++ = alpha[v >> 6 & 63];
+    *o++ = alpha[v & 63];
+  }
+  if (rest) {
+    uint32_t v = (uint32_t)d[i] << 16;
+    if (rest == 2) v |= (uint32_t)d[i + 1] << 8;
+    *o++ = alpha[v >> 18 & 63];
+    *o++ = alpha[v >> 12 & 63];
+    if (rest == 2) *o++ = alpha[v >> 6 & 63];
+    else if (pad) *o++ = '=';
+    if (pad) *o++ = '=';
+  }
+  *o = '\0';
+  return tsi_str_known(out, (int64_t)len, (int64_t)len);
+}
+
+// How many bytes at the end of a chunk cannot be decoded yet.
+//
+// UTF-8 holds an incomplete sequence; UTF-16 holds a half code unit and also a
+// lead surrogate whose trail has not arrived, because decoding that one now
+// would answer a replacement character where the next chunk completes a whole
+// code point; base64 holds what is left of a group of three. Everything else
+// is one byte at a time and holds nothing.
+static size_t node_held(int32_t enc, const unsigned char *d, size_t n) {
+  switch (enc) {
+    case ENC_UTF8:
+      return utf8_incomplete_tail(d, n);
+    case ENC_UTF16LE: {
+      size_t odd = n & 1;
+      size_t units = (n - odd) / 2;
+      if (units) {
+        uint32_t w = (uint32_t)((d[(units - 1) * 2 + 1] << 8) | d[(units - 1) * 2]);
+        if (w >= 0xD800 && w <= 0xDBFF) return odd + 2;
+      }
+      return odd;
+    }
+    case ENC_BASE64:
+    case ENC_BASE64URL:
+      return n % 3;
+    default:
+      return 0;
+  }
+}
+
+static TsString *node_decode(int32_t enc, const unsigned char *d, size_t n,
+                             int final) {
+  switch (enc) {
+    case ENC_UTF16LE: return decode_utf16(d, n, 0, 0);
+    case ENC_LATIN1: return decode_latin1(d, n, 0);
+    case ENC_ASCII: return decode_latin1(d, n, 1);
+    case ENC_HEX: return decode_hex(d, n);
+    case ENC_BASE64: return encode_base64(d, n, 0, final);
+    case ENC_BASE64URL: return encode_base64(d, n, 1, 0);
+    default: return decode_utf8(d, n, 0);
+  }
+}
+
+// One chunk, with whatever the last one held back in front of it.
+//
+// `final` is `end`, which differs from `write` in what it does with the bytes
+// that are still held: UTF-8 turns them into the replacement characters the
+// maximal-subpart rule gives them, base64 pads, and UTF-16 drops a half code
+// unit and hands back a lead surrogate that never got its trail. That last one
+// is the one place this cannot answer what node answers: a string here is
+// UTF-8 and has no spelling for half a pair, so it is the replacement
+// character instead. `examples/divergent/surrogates.ts` is the same trade seen
+// from the other side.
+static TsString *strdec_feed(TsCoder *c, TsArray *bytes, int final) {
+  const unsigned char *in =
+      bytes ? (const unsigned char *)bytes->data : (const unsigned char *)"";
+  size_t n = bytes ? (size_t)bytes->len : 0;
+  unsigned char *joined = NULL;
+  if (c->carry_len) {
+    joined = malloc((size_t)c->carry_len + n);
+    if (!joined) trap("out of memory decoding text");
+    memcpy(joined, c->carry, (size_t)c->carry_len);
+    if (n) memcpy(joined + c->carry_len, in, n);
+    in = joined;
+    n += (size_t)c->carry_len;
+    c->carry_len = 0;
+  }
+  size_t held = final ? 0 : node_held(c->encoding, in, n);
+  // A half code unit at the end of a UTF-16 stream is dropped rather than
+  // replaced, which is what node's `end` does and what the standard's
+  // `TextDecoder` does not.
+  if (final && c->encoding == ENC_UTF16LE) n -= n & 1;
+  TsString *out = node_decode(c->encoding, in, n - held, final);
+  if (held) {
+    memcpy(c->carry, in + (n - held), held);
+    c->carry_len = (int32_t)held;
+  }
+  free(joined);
+  return out;
+}
+
+TsString *ts_strdec_write(TsCoder *c, TsArray *bytes) {
+  return strdec_feed(c, bytes, 0);
+}
+
+TsString *ts_strdec_end(TsCoder *c, TsArray *bytes) {
+  return strdec_feed(c, bytes, 1);
 }

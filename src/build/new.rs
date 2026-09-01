@@ -109,6 +109,20 @@ impl<'a> Builder<'a> {
             );
             return Ok((rv, Ty::TextDecoder, Repr::F64));
         }
+        // `new StringDecoder(encoding)`. The default is node's `utf8` and is
+        // the null pointer here, the runtime reading one as that, so a program
+        // that writes nothing pays for nothing.
+        if cname == "StringDecoder" {
+            let enc = match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let (rv, ty, repr) = self.expr(e)?;
+                    self.materialise(rv, ty, repr)
+                }
+                None => Operand::Const(Const::Undef),
+            };
+            let rv = self.rt_call("ts_strdec_new", vec![enc], Ty::StringDecoder, Repr::F64);
+            return Ok((rv, Ty::StringDecoder, Repr::F64));
+        }
         // No arguments reads the clock; one is an instant in milliseconds;
         // more is a local civil time, which the runtime turns into an instant
         // by taking the zone off after the fact.

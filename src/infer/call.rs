@@ -921,6 +921,28 @@ impl<'a> Infer<'a> {
             }
             return Ty::TextDecoder;
         }
+        // `new StringDecoder(encoding)`, whose one argument is node's own
+        // label set. Which of them it is decides nothing here; the constructor
+        // is what refuses a name node does not have, because node refuses it
+        // at run time too and with a message this repeats.
+        if cname == "StringDecoder" {
+            if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
+                let got = self.tc_expr(e, Some(&Ty::Str));
+                if got.inner() != &Ty::Str {
+                    self.err(
+                        e.span(),
+                        format!(
+                            "a `StringDecoder` encoding is a string; this is a {}",
+                            self.a.show(&got)
+                        ),
+                    );
+                }
+            }
+            if n.arguments.len() > 1 {
+                self.err(n.span, "`new StringDecoder` takes an encoding and nothing else");
+            }
+            return Ty::StringDecoder;
+        }
         // `new Date()` is the clock, `new Date(ms)` an instant, and
         // `new Date(y, mo, ...)` a local civil time. The string form is absent
         // for the reason `Date.parse` is: matching node means V8's own parser,

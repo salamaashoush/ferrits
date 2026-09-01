@@ -16,6 +16,13 @@ pub(super) static MEMBERS: &[Rt] = &[
     // nounwind either.
     rt("ts_decoder_decode", "ptr", &["ptr", "ptr", "i32"], Flag::NONE),
     rt("ts_encode_utf8", "ptr", &["ptr"], Flag::NOUNWIND),
+    // Node's `StringDecoder`, which is the same object and the same decoders
+    // under a label set of its own. Only the constructor throws, and only for
+    // a name node does not have either.
+    rt("ts_strdec_new", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_strdec_encoding", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_strdec_write", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_strdec_end", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     // The URI escapes and the two base64 functions. The `i32` on each pair is
     // which of the two members it is: `encodeURIComponent` escapes the
     // reserved characters and `encodeURI` does not, and `decodeURI` refuses to

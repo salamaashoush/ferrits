@@ -373,6 +373,7 @@ macro_rules! t {
     ($r:expr, Response) => { Ty::Response };
     ($r:expr, Headers) => { Ty::Headers };
     ($r:expr, TextDecoder) => { Ty::TextDecoder };
+    ($r:expr, StringDecoder) => { Ty::StringDecoder };
     ($r:expr, TextEncoder) => { Ty::TextEncoder };
     ($r:expr, Url) => { Ty::Url };
     ($r:expr, SearchParams) => { Ty::SearchParams };
@@ -615,6 +616,7 @@ mod stats;
 mod stdio;
 mod stream;
 mod string;
+mod string_decoder;
 mod symbol;
 mod temporal;
 mod text;
@@ -676,6 +678,7 @@ static TABLES: &[&[Member]] = &[
     stdio::MEMBERS,
     stream::MEMBERS,
     string::MEMBERS,
+    string_decoder::MEMBERS,
     symbol::MEMBERS,
     temporal::MEMBERS,
     text::MEMBERS,
@@ -721,6 +724,7 @@ pub static MODULES: &[&str] = &[
     "readline",
     "readline/promises",
     "stream",
+    "string_decoder",
     "tls",
     "url",
     "util",

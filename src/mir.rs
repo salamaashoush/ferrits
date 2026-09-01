@@ -970,6 +970,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::MatchResult
         | Ty::TextDecoder
         | Ty::TextEncoder
+        | Ty::StringDecoder
         | Ty::ReadableStream(_)
         | Ty::StreamReader(_)
         | Ty::StreamController(_)

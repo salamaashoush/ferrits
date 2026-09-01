@@ -28,3 +28,17 @@ console.log("charCodeAt1 :", emoji.charCodeAt(1));
 // Whole code points are exact, which is the case a program actually writes.
 const mixed = "aé中😀z";
 console.log("whole       :", mixed.length, mixed.toUpperCase(), mixed.indexOf("中"));
+
+// The same trade seen from a decoder rather than from an index. A UTF-16
+// stream may end on a lead surrogate whose trail never arrives, and node hands
+// that half back as a string of length one; there is no such string here, so
+// what comes out is the replacement character. Everything before the split is
+// exact, which is the line above it.
+import { StringDecoder } from "string_decoder";
+const half = new StringDecoder("utf16le");
+let bytes = "";
+for (const b of [0x41, 0x00, 0x3d, 0xd8]) {
+  bytes += String.fromCharCode(b);
+}
+const decoded = half.write(Buffer.from(bytes, "latin1")) + half.end();
+console.log("utf16 end   :", decoded.length, decoded.charCodeAt(decoded.length - 1));

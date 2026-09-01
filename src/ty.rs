@@ -360,6 +360,12 @@ pub enum Ty {
     /// `encoder.decode(b)` does not compile.
     TextDecoder,
     TextEncoder,
+    /// Node's own, which is older than that standard and is not it: its label
+    /// set is node's, `latin1` is ISO-8859-1 rather than windows-1252, and
+    /// `hex` and `base64` are encodings where the standard has no such thing.
+    /// One runtime object under all three, so the counting pair is the
+    /// coder's.
+    StringDecoder,
     /// A `ReadableStream<T>`, which WinterTC requires and which four surfaces
     /// are defined in terms of: `Request.body` and `Response.body`, the
     /// encoding streams, `fetch`, and TC55's `Socket`.
@@ -948,6 +954,7 @@ impl std::fmt::Display for Ty {
             Ty::SearchParams => f.write_str("URLSearchParams"),
             Ty::Headers => f.write_str("Headers"),
             Ty::TextDecoder => f.write_str("TextDecoder"),
+            Ty::StringDecoder => f.write_str("StringDecoder"),
             Ty::TextEncoder => f.write_str("TextEncoder"),
             Ty::Awaitable(t) => write!(f, "{t} | Promise<{t}>"),
             Ty::Group(t) => write!(f, "TaskGroup<{t}>"),
@@ -1065,6 +1072,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Headers, Some("Headers.prototype"), ("ts_headers_dup", "ts_headers_drop"), "@ts_elem_headers"),
     b(Ty::TextDecoder, Some("TextDecoder.prototype"), ("ts_coder_dup", "ts_coder_drop"), "@ts_elem_coder"),
     b(Ty::TextEncoder, Some("TextEncoder.prototype"), ("ts_coder_dup", "ts_coder_drop"), "@ts_elem_coder"),
+    b(Ty::StringDecoder, Some("StringDecoder.prototype"), ("ts_coder_dup", "ts_coder_drop"), "@ts_elem_coder"),
     b(Ty::WritableController, Some("WritableStreamDefaultController.prototype"), ("ts_writable_dup", "ts_writable_drop"), "@ts_elem_writable"),
     b(Ty::TextDecoderStream, Some("TextDecoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),
     b(Ty::TextEncoderStream, Some("TextEncoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),
