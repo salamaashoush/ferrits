@@ -157,6 +157,17 @@ pub trait Ret {
     /// The types written at the call, as in `withResolvers<number>()`, for a
     /// member with no argument to infer from.
     fn type_args(&self) -> &[Ty];
+    /// The name written at argument `n`: the string itself where the argument
+    /// is one, or its `name` property where the argument is an object literal
+    /// carrying one.
+    ///
+    /// Not the same question as its type. A string literal is typed `string`
+    /// unless something asked for the narrower type, so a rule that has to
+    /// know which of a set of names was written cannot ask the type for it.
+    /// Web Crypto is what wanted this: every member of `crypto.subtle` is a
+    /// different operation depending on the algorithm written at the call, and
+    /// `generateKey` answers one key for `AES-GCM` and two for `ECDSA`.
+    fn written_name(&self, n: usize) -> Option<String>;
     /// The fields of a structural layout. `Object.entries` is why this exists.
     fn fields_of(&self, shape: u32) -> Vec<crate::infer::Field>;
     /// Whether the program declares a class, for a member that rejects with
@@ -333,6 +344,12 @@ macro_rules! t {
     ($r:expr, DigestEnc) => {
         Ty::StrSet(vec!["base64".into(), "base64url".into(), "hex".into()])
     };
+    // The three key formats this imports and exports. `jwk` is node's fourth
+    // and is JSON rather than bytes, so it is refused by name here rather than
+    // accepted and answered with something that is not a key.
+    ($r:expr, KeyFormat) => {
+        Ty::StrSet(vec!["pkcs8".into(), "raw".into(), "spki".into()])
+    };
     ($r:expr, Num) => { Ty::Num };
     ($r:expr, Bool) => { Ty::Bool };
     ($r:expr, Void) => { Ty::Void };
@@ -363,6 +380,7 @@ macro_rules! t {
     ($r:expr, Readline) => { Ty::Readline };
     ($r:expr, Hash) => { Ty::Hash };
     ($r:expr, Hmac) => { Ty::Hmac };
+    ($r:expr, CryptoKey) => { Ty::CryptoKey };
     ($r:expr, MatchResult) => { Ty::MatchResult };
     // What a listener taking a failure is handed. The program's own `Error`,
     // which is the one the runtime lays out from `ts_set_error_layout`.

@@ -1,0 +1,1473 @@
+// `crypto.subtle`, the Web Crypto API, over BoringSSL.
+//
+// Two things shape this file and neither is the cryptography.
+//
+// **Every operation answers a promise that settles in a later turn.** Node and
+// bun both run these on a threadpool, so a `.then` on a digest lands after the
+// microtask queue has drained, and a program that interleaves the two can see
+// it. Settling here and now would print in the wrong order, so each call is a
+// `TsWork` submitted through `tsi_loop_submit` exactly as `node:fs/promises`
+// is. That also happens to be right for the operations that are genuinely
+// slow: an RSA-2048 key pair is about a hundred milliseconds, and it is the
+// loop thread that would have been holding still for it.
+//
+// **The algorithm is read at the call and arrives as its name.** WebCrypto
+// spells an algorithm as a string or an object whose shape depends on which
+// algorithm it is, and `src/build/lower/subtle.rs` is what reads one: a name
+// this file does not implement is refused where it is written rather than
+// here. What crosses is the name and the parameters that name needs, so
+// nothing in this file parses an options bag.
+//
+// The pool's rule is the constraint on the layout below: `run` executes off
+// the loop thread and may not touch a counted value, so every input is copied
+// into plain bytes before submission and every counted answer is built in
+// `done`.
+#include "rt.h"
+#include "async.h"
+#include "collections.h"
+#include "arraybuffer.h"
+#include "except.h"
+#include "pool.h"
+#include "text.h"
+
+#include <openssl/aead.h>
+#include <openssl/bn.h>
+#include <openssl/bytestring.h>
+#include <openssl/cipher.h>
+#include <openssl/curve25519.h>
+#include <openssl/digest.h>
+#include <openssl/ec.h>
+#include <openssl/ec_key.h>
+#include <openssl/ecdh.h>
+#include <openssl/ecdsa.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/hkdf.h>
+#include <openssl/hmac.h>
+#include <openssl/mem.h>
+#include <openssl/nid.h>
+#include <openssl/rand.h>
+#include <openssl/rsa.h>
+
+// ---------------------------------------------------------------- the names
+
+// The algorithms this implements, and nothing else. A name outside this list
+// never reaches the runtime: the lowering refuses it where it is written.
+enum {
+  ALG_NONE = 0,
+  ALG_AES_GCM,
+  ALG_AES_CBC,
+  ALG_AES_CTR,
+  ALG_AES_KW,
+  ALG_HMAC,
+  ALG_HKDF,
+  ALG_PBKDF2,
+  ALG_RSA_OAEP,
+  ALG_RSA_PKCS1,
+  ALG_RSA_PSS,
+  ALG_ECDSA,
+  ALG_ECDH,
+  ALG_ED25519,
+  ALG_X25519,
+};
+
+static int alg_of(TsString *s) {
+  if (!s) return ALG_NONE;
+  const char *n = ts_str_flatten(s);
+  int64_t len = s->len;
+#define A(lit, id)                                                  \
+  if (len == (int64_t)(sizeof(lit) - 1) && memcmp(n, lit, sizeof(lit) - 1) == 0) return id
+  A("AES-GCM", ALG_AES_GCM);
+  A("AES-CBC", ALG_AES_CBC);
+  A("AES-CTR", ALG_AES_CTR);
+  A("AES-KW", ALG_AES_KW);
+  A("HMAC", ALG_HMAC);
+  A("HKDF", ALG_HKDF);
+  A("PBKDF2", ALG_PBKDF2);
+  A("RSA-OAEP", ALG_RSA_OAEP);
+  A("RSASSA-PKCS1-v1_5", ALG_RSA_PKCS1);
+  A("RSA-PSS", ALG_RSA_PSS);
+  A("ECDSA", ALG_ECDSA);
+  A("ECDH", ALG_ECDH);
+  A("Ed25519", ALG_ED25519);
+  A("X25519", ALG_X25519);
+#undef A
+  return ALG_NONE;
+}
+
+// The name back again, for `key.algorithm.name` and for an error that has to
+// say which algorithm it was.
+static const char *alg_name(int a) {
+  switch (a) {
+    case ALG_AES_GCM: return "AES-GCM";
+    case ALG_AES_CBC: return "AES-CBC";
+    case ALG_AES_CTR: return "AES-CTR";
+    case ALG_AES_KW: return "AES-KW";
+    case ALG_HMAC: return "HMAC";
+    case ALG_HKDF: return "HKDF";
+    case ALG_PBKDF2: return "PBKDF2";
+    case ALG_RSA_OAEP: return "RSA-OAEP";
+    case ALG_RSA_PKCS1: return "RSASSA-PKCS1-v1_5";
+    case ALG_RSA_PSS: return "RSA-PSS";
+    case ALG_ECDSA: return "ECDSA";
+    case ALG_ECDH: return "ECDH";
+    case ALG_ED25519: return "Ed25519";
+    case ALG_X25519: return "X25519";
+    default: return "";
+  }
+}
+
+// WebCrypto spells the digests with the hyphen node's `createHash` leaves out,
+// and only these four are in the specification: no MD5 and no SHA-224.
+static const EVP_MD *md_of(TsString *s) {
+  if (!s) return NULL;
+  const char *n = ts_str_flatten(s);
+  int64_t len = s->len;
+#define H(lit, md)                                                  \
+  if (len == (int64_t)(sizeof(lit) - 1) && memcmp(n, lit, sizeof(lit) - 1) == 0) return md
+  H("SHA-256", EVP_sha256());
+  H("SHA-384", EVP_sha384());
+  H("SHA-512", EVP_sha512());
+  H("SHA-1", EVP_sha1());
+#undef H
+  return NULL;
+}
+
+static const char *md_name(const EVP_MD *md) {
+  if (md == EVP_sha256()) return "SHA-256";
+  if (md == EVP_sha384()) return "SHA-384";
+  if (md == EVP_sha512()) return "SHA-512";
+  if (md == EVP_sha1()) return "SHA-1";
+  return "SHA-256";
+}
+
+static int curve_of(TsString *s) {
+  if (!s) return NID_undef;
+  const char *n = ts_str_flatten(s);
+  int64_t len = s->len;
+#define C(lit, nid)                                                 \
+  if (len == (int64_t)(sizeof(lit) - 1) && memcmp(n, lit, sizeof(lit) - 1) == 0) return nid
+  C("P-256", NID_X9_62_prime256v1);
+  C("P-384", NID_secp384r1);
+  C("P-521", NID_secp521r1);
+#undef C
+  return NID_undef;
+}
+
+static const char *curve_name(int nid) {
+  switch (nid) {
+    case NID_secp384r1: return "P-384";
+    case NID_secp521r1: return "P-521";
+    default: return "P-256";
+  }
+}
+
+// The signature half of an EC curve, which is the field size rounded up to a
+// byte and doubled. WebCrypto's ECDSA signature is the raw pair, where
+// BoringSSL's is DER, so the conversion needs the width.
+static size_t ec_field_bytes(int nid) {
+  switch (nid) {
+    case NID_secp384r1: return 48;
+    case NID_secp521r1: return 66;
+    default: return 32;
+  }
+}
+
+// ----------------------------------------------------------------- the key
+
+enum { KEY_SECRET = 0, KEY_PUBLIC = 1, KEY_PRIVATE = 2 };
+
+typedef struct TsCryptoKey {
+  int32_t rc;
+  int32_t kind;
+  int32_t type;
+  int32_t extractable;
+  int32_t alg;
+  int32_t curve;
+  const EVP_MD *md;
+  // A secret key is its bytes; an asymmetric one is the `EVP_PKEY`. Exactly
+  // one of the two is set.
+  uint8_t *raw;
+  size_t raw_len;
+  EVP_PKEY *pkey;
+} TsCryptoKey;
+
+void ts_cryptokey_dup(void *p) {
+  TsCryptoKey *k = p;
+  if (!k || k->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (k->rc < 0) rc_fail("dup of a key whose count is already negative", k);
+  if (k->kind != TS_OBJ_CRYPTOKEY)
+    rc_fail("dup of a key with a corrupt kind, probably already freed", k);
+#endif
+  k->rc++;
+}
+
+void ts_cryptokey_drop(void *p) {
+  TsCryptoKey *k = p;
+  if (!k || k->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (k->rc < 0) rc_fail("drop of a key whose count is already negative", k);
+  if (k->kind != TS_OBJ_CRYPTOKEY)
+    rc_fail("drop of a key with a corrupt kind, probably already freed", k);
+#endif
+  if (--k->rc > 0) return;
+  if (k->raw) {
+    // Wiped rather than freed as it stands. A released key's bytes staying in
+    // the heap is what a core dump or a reused block would hand to whoever
+    // looks, and `OPENSSL_cleanse` is what BoringSSL uses for the same reason.
+    OPENSSL_cleanse(k->raw, k->raw_len);
+    free(k->raw);
+  }
+  if (k->pkey) EVP_PKEY_free(k->pkey);
+  ts_free(k, (int64_t)sizeof(TsCryptoKey));
+}
+
+TS_ELEM_OPS(ts_elem_cryptokey, void, ts_cryptokey_dup, ts_cryptokey_drop);
+
+static TsCryptoKey *key_alloc(int type, int alg) {
+  TsCryptoKey *k = ts_alloc((int64_t)sizeof(TsCryptoKey));
+  memset(k, 0, sizeof *k);
+  k->rc = 1;
+  k->kind = TS_OBJ_CRYPTOKEY;
+  k->type = type;
+  k->alg = alg;
+  return k;
+}
+
+TsString *ts_cryptokey_type(TsCryptoKey *k) {
+  return ts_str_new_lit(k->type == KEY_SECRET ? "secret"
+                        : k->type == KEY_PUBLIC ? "public"
+                                                : "private");
+}
+
+int32_t ts_cryptokey_extractable(TsCryptoKey *k) { return k->extractable; }
+
+TsString *ts_cryptokey_algorithm(TsCryptoKey *k) {
+  return ts_str_new_lit(alg_name(k->alg));
+}
+
+// The digest a key was made for, which HMAC and the RSA families carry and
+// the rest do not: an empty string is what a key with no hash answers.
+TsString *ts_cryptokey_hash(TsCryptoKey *k) {
+  return ts_str_new_lit(k->md ? md_name(k->md) : "");
+}
+
+TsString *ts_cryptokey_curve(TsCryptoKey *k) {
+  return ts_str_new_lit(k->curve == NID_undef ? "" : curve_name(k->curve));
+}
+
+// The key's length in bits, which is what `key.algorithm.length` answers for
+// a secret key and `modulusLength` for RSA.
+int64_t ts_cryptokey_length(TsCryptoKey *k) {
+  if (k->raw) return (int64_t)k->raw_len * 8;
+  if (k->pkey) return (int64_t)EVP_PKEY_bits(k->pkey);
+  return 0;
+}
+
+// ---------------------------------------------------------------- the work
+
+enum {
+  OP_DIGEST = 0,
+  OP_ENCRYPT,
+  OP_DECRYPT,
+  OP_SIGN,
+  OP_VERIFY,
+  OP_DERIVE,
+  OP_GENERATE,
+  OP_IMPORT,
+  OP_EXPORT,
+};
+
+// One work item for every operation.
+//
+// The alternative was nine of them and nine copies of the submit, the failure
+// and the completion, which is three lines of difference and thirty of the
+// same. What varies is inside `run`.
+typedef struct SubtleWork {
+  TsWork w;
+  TsPromise *promise;
+  int op;
+  int alg;
+  int curve;
+  int format;
+  int extractable;
+  const EVP_MD *md;
+  // Plain bytes, owned here, copied before submission. `data` is the message,
+  // `aux` the iv, counter, salt, label or signature, and `info` the additional
+  // data or the HKDF info.
+  uint8_t *data; size_t data_len;
+  uint8_t *aux; size_t aux_len;
+  uint8_t *info; size_t info_len;
+  // The key, which is a counted object and so is dup'd on the loop thread and
+  // dropped in the completion. `run` reads its bytes and never counts it.
+  TsCryptoKey *key;
+  // The second key an ECDH derivation needs.
+  TsCryptoKey *peer;
+  double n0, n1;
+  // What `run` produced: bytes for most and a boolean for `verify`.
+  uint8_t *out; size_t out_len;
+  int flag;
+  // And, for `generateKey` and `importKey`, the plain material a key is made
+  // of. The completion is what turns these into `TsCryptoKey`s: the bump
+  // allocator is one global with no lock, so nothing counted may be built on a
+  // pool thread. `pkey[0]` is the public half or the only key, `pkey[1]` the
+  // private half of a pair.
+  EVP_PKEY *pkey[2];
+  int pkey_type[2];
+  uint8_t *secret; size_t secret_len;
+  // `deriveKey`, which is `deriveBits` and then `importKey` over what came
+  // out. One work item rather than two so the bits never become a value the
+  // program could have held: they are the key and nothing else.
+  int to_alg;
+  const EVP_MD *to_md;
+  // The failure, as the message the promise rejects with. Node's own wording
+  // where it is short enough to be worth matching, and this file's otherwise.
+  char err[192];
+} SubtleWork;
+
+static void fail(SubtleWork *s, const char *msg) {
+  // The first failure wins: a run that has already given up does not overwrite
+  // the reason with whatever the cleanup path said next.
+  if (!s->err[0]) snprintf(s->err, sizeof s->err, "%s", msg);
+}
+
+static void work_free(SubtleWork *s) {
+  free(s->data);
+  free(s->aux);
+  free(s->info);
+  if (s->out) {
+    OPENSSL_cleanse(s->out, s->out_len);
+    free(s->out);
+  }
+  if (s->secret) {
+    OPENSSL_cleanse(s->secret, s->secret_len);
+    free(s->secret);
+  }
+  EVP_PKEY_free(s->pkey[0]);
+  EVP_PKEY_free(s->pkey[1]);
+  free(s);
+}
+
+// The bytes of an array, copied so the pool thread has something that is not a
+// counted object. A null or empty array answers a null pointer and zero, which
+// is what every caller here checks for.
+static uint8_t *copy_bytes(TsArray *a, size_t *len) {
+  if (!a || a->len <= 0) {
+    *len = 0;
+    return NULL;
+  }
+  uint8_t *p = malloc((size_t)a->len);
+  if (!p) trap("out of memory starting a crypto operation");
+  memcpy(p, a->data, (size_t)a->len);
+  *len = (size_t)a->len;
+  return p;
+}
+
+static SubtleWork *work_new(int op) {
+  SubtleWork *s = calloc(1, sizeof *s);
+  if (!s) trap("out of memory starting a crypto operation");
+  s->op = op;
+  return s;
+}
+
+// The bytes as an `ArrayBuffer`, which is what every one of these answers.
+static TsBuffer *buffer_of(const uint8_t *p, size_t n) {
+  TsBuffer *b = ts_buffer_new((double)n, (double)n, 0);
+  if (n) memcpy(b->data, p, n);
+  return b;
+}
+
+// Common tail: settle the promise with whatever `run` left, and let go of
+// everything the work held.
+static void bytes_done(TsWork *w) {
+  SubtleWork *s = (SubtleWork *)w;
+  if (s->err[0]) {
+    tsi_promise_settle_error(s->promise, s->err);
+  } else {
+    tsi_promise_settle_ptr(s->promise, buffer_of(s->out, s->out_len));
+  }
+  ts_promise_drop(s->promise);
+  if (s->key) ts_cryptokey_drop(s->key);
+  if (s->peer) ts_cryptokey_drop(s->peer);
+  work_free(s);
+}
+
+static void flag_done(TsWork *w) {
+  SubtleWork *s = (SubtleWork *)w;
+  if (s->err[0]) {
+    tsi_promise_settle_error(s->promise, s->err);
+  } else {
+    tsi_promise_settle_num(s->promise, s->flag ? 1.0 : 0.0);
+  }
+  ts_promise_drop(s->promise);
+  if (s->key) ts_cryptokey_drop(s->key);
+  if (s->peer) ts_cryptokey_drop(s->peer);
+  work_free(s);
+}
+
+// The key a completion builds out of what `run` left, taking the material
+// with it: the work's own `EVP_PKEY` and secret are cleared so `work_free`
+// does not free what the key now owns.
+static TsCryptoKey *take_key(SubtleWork *s, int which) {
+  TsCryptoKey *k = key_alloc(s->pkey_type[which], s->alg);
+  k->extractable = which == 0 && s->pkey[1] ? 1 : s->extractable;
+  k->md = s->md;
+  k->curve = s->curve;
+  if (s->pkey[which]) {
+    k->pkey = s->pkey[which];
+    s->pkey[which] = NULL;
+    if (s->alg == ALG_ECDSA || s->alg == ALG_ECDH) {
+      const EC_KEY *ec = EVP_PKEY_get0_EC_KEY(k->pkey);
+      if (ec) k->curve = EC_GROUP_get_curve_name(EC_KEY_get0_group(ec));
+    }
+  } else {
+    k->raw = s->secret;
+    k->raw_len = s->secret_len;
+    s->secret = NULL;
+    s->secret_len = 0;
+  }
+  return k;
+}
+
+static void key_done(TsWork *w) {
+  SubtleWork *s = (SubtleWork *)w;
+  if (s->err[0]) {
+    tsi_promise_settle_error(s->promise, s->err);
+  } else {
+    tsi_promise_settle_ptr(s->promise, take_key(s, 0));
+  }
+  ts_promise_drop(s->promise);
+  if (s->key) ts_cryptokey_drop(s->key);
+  work_free(s);
+}
+
+// The fields in layout order, which is alphabetical and is not the order node
+// enumerates them in. `abi-check` holds both halves to `src/api/record.rs`.
+typedef struct {
+  TsCryptoKey *privateKey;
+  TsCryptoKey *publicKey;
+} TsRecCryptoKeyPair;
+
+static void pair_done(TsWork *w) {
+  SubtleWork *s = (SubtleWork *)w;
+  if (s->err[0]) {
+    tsi_promise_settle_error(s->promise, s->err);
+  } else {
+    TsRecCryptoKeyPair *r = ts_alloc((int64_t)sizeof *r);
+    r->publicKey = take_key(s, 0);
+    r->privateKey = take_key(s, 1);
+    tsi_promise_settle_ptr(s->promise, r);
+  }
+  ts_promise_drop(s->promise);
+  if (s->key) ts_cryptokey_drop(s->key);
+  work_free(s);
+}
+
+static TsPromise *start(SubtleWork *s, const TsElemOps *ops, void (*run)(TsWork *),
+                        void (*done)(TsWork *)) {
+  TsPromise *p = ops ? tsi_promise_for(ops) : tsi_promise_for_num();
+  s->promise = p;
+  ts_promise_dup(p);
+  s->w.run = run;
+  s->w.done = done;
+  if (!tsi_loop_submit(&s->w)) {
+    tsi_promise_settle_error(p, "could not start a crypto operation");
+    ts_promise_drop(p);
+    if (s->key) ts_cryptokey_drop(s->key);
+    if (s->peer) ts_cryptokey_drop(s->peer);
+    work_free(s);
+  }
+  return p;
+}
+
+static TsPromise *start_bytes(SubtleWork *s, void (*run)(TsWork *)) {
+  return start(s, &ts_elem_buffer, run, bytes_done);
+}
+
+// ------------------------------------------------------------- the digest
+
+static void run_digest(SubtleWork *s) {
+  unsigned char d[EVP_MAX_MD_SIZE];
+  unsigned int n = 0;
+  if (!EVP_Digest(s->data, s->data_len, d, &n, s->md, NULL)) {
+    fail(s, "digest failed");
+    return;
+  }
+  s->out = malloc(n ? n : 1);
+  if (!s->out) trap("out of memory hashing");
+  memcpy(s->out, d, n);
+  s->out_len = n;
+}
+
+// -------------------------------------------------------------- the ciphers
+
+// The AEAD for a key of this length. WebCrypto allows 128, 192 and 256 bits,
+// and BoringSSL has a dedicated implementation of each.
+static const EVP_AEAD *gcm_for(size_t key_len) {
+  switch (key_len) {
+    case 16: return EVP_aead_aes_128_gcm();
+    case 24: return EVP_aead_aes_192_gcm();
+    case 32: return EVP_aead_aes_256_gcm();
+    default: return NULL;
+  }
+}
+
+static const EVP_CIPHER *cbc_for(size_t key_len) {
+  switch (key_len) {
+    case 16: return EVP_aes_128_cbc();
+    case 24: return EVP_aes_192_cbc();
+    case 32: return EVP_aes_256_cbc();
+    default: return NULL;
+  }
+}
+
+static const EVP_CIPHER *ctr_for(size_t key_len) {
+  switch (key_len) {
+    case 16: return EVP_aes_128_ctr();
+    case 24: return EVP_aes_192_ctr();
+    case 32: return EVP_aes_256_ctr();
+    default: return NULL;
+  }
+}
+
+// AES-GCM. WebCrypto puts the tag on the end of the ciphertext, which is what
+// BoringSSL's AEAD does, so there is nothing to move here.
+static void run_gcm(SubtleWork *s, int decrypt) {
+  const EVP_AEAD *aead = gcm_for(s->key->raw_len);
+  if (!aead) {
+    fail(s, "an AES key is 128, 192 or 256 bits");
+    return;
+  }
+  // `tagLength` is in bits and defaults to 128. The specification allows 32,
+  // 64, 96, 104, 112, 120 and 128, and BoringSSL takes any of them.
+  size_t tag = s->n0 > 0 ? (size_t)s->n0 / 8 : 16;
+  EVP_AEAD_CTX ctx;
+  if (!EVP_AEAD_CTX_init(&ctx, aead, s->key->raw, s->key->raw_len, tag, NULL)) {
+    fail(s, "the tag length is not one AES-GCM allows");
+    return;
+  }
+  size_t max = decrypt ? s->data_len : s->data_len + tag;
+  uint8_t *out = malloc(max ? max : 1);
+  if (!out) trap("out of memory encrypting");
+  size_t n = 0;
+  int ok = decrypt
+      ? EVP_AEAD_CTX_open(&ctx, out, &n, max, s->aux, s->aux_len, s->data,
+                          s->data_len, s->info, s->info_len)
+      : EVP_AEAD_CTX_seal(&ctx, out, &n, max, s->aux, s->aux_len, s->data,
+                          s->data_len, s->info, s->info_len);
+  EVP_AEAD_CTX_cleanup(&ctx);
+  if (!ok) {
+    free(out);
+    // Node's wording for a tag that does not check out, which is the one
+    // failure here a program is expected to handle.
+    fail(s, decrypt ? "Cipher job failed" : "encryption failed");
+    return;
+  }
+  s->out = out;
+  s->out_len = n;
+}
+
+// AES-CBC and AES-CTR, which are the block modes with no tag.
+static void run_block(SubtleWork *s, int decrypt) {
+  const EVP_CIPHER *c = s->alg == ALG_AES_CBC ? cbc_for(s->key->raw_len)
+                                              : ctr_for(s->key->raw_len);
+  if (!c) {
+    fail(s, "an AES key is 128, 192 or 256 bits");
+    return;
+  }
+  if (s->aux_len != 16) {
+    fail(s, s->alg == ALG_AES_CBC ? "the AES-CBC iv is 16 bytes"
+                                  : "the AES-CTR counter is 16 bytes");
+    return;
+  }
+  // The counter block wraps within its low `length` bits, and BoringSSL's CTR
+  // counts the whole 128. Where the message is short enough that the counter
+  // cannot reach the wrap the two agree exactly; where it is not, this refuses
+  // rather than producing a keystream that diverges partway through.
+  if (s->alg == ALG_AES_CTR) {
+    double bits = s->n0 > 0 ? s->n0 : 128;
+    uint64_t blocks = (uint64_t)((s->data_len + 15) / 16);
+    if (bits < 64 && blocks > ((uint64_t)1 << (unsigned)bits)) {
+      fail(s, "this AES-CTR message wraps its counter, which is not built here");
+      return;
+    }
+  }
+  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+  if (!ctx) {
+    fail(s, "encryption failed");
+    return;
+  }
+  size_t max = s->data_len + 32;
+  uint8_t *out = malloc(max);
+  if (!out) trap("out of memory encrypting");
+  int n = 0, extra = 0, ok = 1;
+  ok = ok && EVP_CipherInit_ex(ctx, c, NULL, s->key->raw, s->aux, !decrypt);
+  // CTR has no padding to ask about and CBC always pads, which is what
+  // WebCrypto says: there is no unpadded CBC in the specification.
+  ok = ok && EVP_CipherUpdate(ctx, out, &n, s->data, (int)s->data_len);
+  ok = ok && EVP_CipherFinal_ex(ctx, out + n, &extra);
+  EVP_CIPHER_CTX_free(ctx);
+  if (!ok) {
+    free(out);
+    fail(s, decrypt ? "Cipher job failed" : "encryption failed");
+    return;
+  }
+  s->out = out;
+  s->out_len = (size_t)n + (size_t)extra;
+}
+
+// RSA-OAEP, which is the one public-key cipher WebCrypto has.
+static void run_oaep(SubtleWork *s, int decrypt) {
+  EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(s->key->pkey, NULL);
+  if (!ctx) {
+    fail(s, "encryption failed");
+    return;
+  }
+  const EVP_MD *md = s->key->md ? s->key->md : EVP_sha256();
+  int ok = decrypt ? EVP_PKEY_decrypt_init(ctx) : EVP_PKEY_encrypt_init(ctx);
+  ok = ok && EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_OAEP_PADDING);
+  ok = ok && EVP_PKEY_CTX_set_rsa_oaep_md(ctx, md);
+  ok = ok && EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, md);
+  if (ok && s->aux_len) {
+    // The label, which the context takes ownership of and frees itself.
+    uint8_t *label = OPENSSL_memdup(s->aux, s->aux_len);
+    if (!label || !EVP_PKEY_CTX_set0_rsa_oaep_label(ctx, label, s->aux_len)) {
+      OPENSSL_free(label);
+      ok = 0;
+    }
+  }
+  size_t n = 0;
+  ok = ok && (decrypt ? EVP_PKEY_decrypt(ctx, NULL, &n, s->data, s->data_len)
+                      : EVP_PKEY_encrypt(ctx, NULL, &n, s->data, s->data_len));
+  uint8_t *out = ok ? malloc(n ? n : 1) : NULL;
+  if (ok && !out) trap("out of memory encrypting");
+  ok = ok && (decrypt ? EVP_PKEY_decrypt(ctx, out, &n, s->data, s->data_len)
+                      : EVP_PKEY_encrypt(ctx, out, &n, s->data, s->data_len));
+  EVP_PKEY_CTX_free(ctx);
+  if (!ok) {
+    free(out);
+    fail(s, decrypt ? "Cipher job failed" : "encryption failed");
+    return;
+  }
+  s->out = out;
+  s->out_len = n;
+}
+
+// The three AES modes, which share a key shape and nothing else. RSA-OAEP is
+// not here: it is `run_oaep` on its own, so a program that only does symmetric
+// work never reaches an `EVP_PKEY`.
+static void run_block_or_gcm(SubtleWork *s, int decrypt) {
+  if (s->alg == ALG_AES_GCM) {
+    run_gcm(s, decrypt);
+  } else {
+    run_block(s, decrypt);
+  }
+}
+
+// ---------------------------------------------------------- sign and verify
+
+// An ECDSA signature is DER in BoringSSL and the raw `r || s` pair in
+// WebCrypto, each half padded to the field width. These two are the
+// conversion, and they are the only place this file rewrites what the library
+// produced.
+static uint8_t *ecdsa_der_to_raw(const uint8_t *der, size_t der_len, size_t half,
+                                 size_t *out_len) {
+  ECDSA_SIG *sig = ECDSA_SIG_from_bytes(der, der_len);
+  if (!sig) return NULL;
+  uint8_t *out = calloc(1, half * 2);
+  if (!out) trap("out of memory signing");
+  const BIGNUM *r = NULL, *ss = NULL;
+  ECDSA_SIG_get0(sig, &r, &ss);
+  if (!BN_bn2bin_padded(out, half, r) || !BN_bn2bin_padded(out + half, half, ss)) {
+    free(out);
+    ECDSA_SIG_free(sig);
+    return NULL;
+  }
+  ECDSA_SIG_free(sig);
+  *out_len = half * 2;
+  return out;
+}
+
+static uint8_t *ecdsa_raw_to_der(const uint8_t *raw, size_t raw_len, size_t half,
+                                 size_t *out_len) {
+  if (raw_len != half * 2) return NULL;
+  ECDSA_SIG *sig = ECDSA_SIG_new();
+  if (!sig) return NULL;
+  BIGNUM *r = BN_bin2bn(raw, half, NULL);
+  BIGNUM *ss = BN_bin2bn(raw + half, half, NULL);
+  if (!r || !ss || !ECDSA_SIG_set0(sig, r, ss)) {
+    BN_free(r);
+    BN_free(ss);
+    ECDSA_SIG_free(sig);
+    return NULL;
+  }
+  uint8_t *der = NULL;
+  size_t n = 0;
+  int ok = ECDSA_SIG_to_bytes(&der, &n, sig);
+  ECDSA_SIG_free(sig);
+  if (!ok) return NULL;
+  uint8_t *out = malloc(n);
+  if (!out) trap("out of memory verifying");
+  memcpy(out, der, n);
+  OPENSSL_free(der);
+  *out_len = n;
+  return out;
+}
+
+// The padding an RSA signature uses, and the salt where it is PSS.
+static int rsa_sign_ctx(SubtleWork *s, EVP_PKEY_CTX *pctx) {
+  if (s->alg == ALG_RSA_PKCS1) {
+    return EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PADDING);
+  }
+  const EVP_MD *md = s->key->md ? s->key->md : EVP_sha256();
+  // `saltLength` has no default in the specification: the caller always writes
+  // one, and the lowering refuses a `RSA-PSS` without it.
+  int salt = (int)s->n0;
+  return EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING)
+      && EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, salt)
+      && EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, md);
+}
+
+static void run_hmac_sign(SubtleWork *s) {
+  unsigned char out[EVP_MAX_MD_SIZE];
+  unsigned int n = 0;
+  const EVP_MD *md = s->key->md ? s->key->md : EVP_sha256();
+  if (!HMAC(md, s->key->raw, s->key->raw_len, s->data, s->data_len, out, &n)) {
+    fail(s, "signing failed");
+    return;
+  }
+  s->out = malloc(n);
+  if (!s->out) trap("out of memory signing");
+  memcpy(s->out, out, n);
+  s->out_len = n;
+}
+
+static void run_hmac_verify(SubtleWork *s) {
+  unsigned char out[EVP_MAX_MD_SIZE];
+  unsigned int n = 0;
+  const EVP_MD *md = s->key->md ? s->key->md : EVP_sha256();
+  if (!HMAC(md, s->key->raw, s->key->raw_len, s->data, s->data_len, out, &n)) {
+    fail(s, "verification failed");
+    return;
+  }
+  s->flag = s->aux_len == n && CRYPTO_memcmp(s->aux, out, n) == 0;
+}
+
+static void run_pkey_sign(SubtleWork *s) {
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  if (!ctx) {
+    fail(s, "signing failed");
+    return;
+  }
+  uint8_t *sig = NULL;
+  size_t n = 0;
+  int ok;
+  if (s->alg == ALG_ED25519) {
+    // Ed25519 hashes internally, so it is the one-shot rather than the
+    // streaming form and takes no digest.
+    ok = EVP_DigestSignInit(ctx, NULL, NULL, NULL, s->key->pkey)
+      && EVP_DigestSign(ctx, NULL, &n, s->data, s->data_len);
+    sig = ok ? malloc(n) : NULL;
+    if (ok && !sig) trap("out of memory signing");
+    ok = ok && EVP_DigestSign(ctx, sig, &n, s->data, s->data_len);
+  } else {
+    EVP_PKEY_CTX *pctx = NULL;
+    const EVP_MD *md = s->md ? s->md : (s->key->md ? s->key->md : EVP_sha256());
+    ok = EVP_DigestSignInit(ctx, &pctx, md, NULL, s->key->pkey);
+    if (ok && (s->alg == ALG_RSA_PKCS1 || s->alg == ALG_RSA_PSS)) {
+      ok = rsa_sign_ctx(s, pctx);
+    }
+    ok = ok && EVP_DigestSignUpdate(ctx, s->data, s->data_len)
+            && EVP_DigestSignFinal(ctx, NULL, &n);
+    sig = ok ? malloc(n) : NULL;
+    if (ok && !sig) trap("out of memory signing");
+    ok = ok && EVP_DigestSignFinal(ctx, sig, &n);
+  }
+  EVP_MD_CTX_free(ctx);
+  if (!ok) {
+    free(sig);
+    fail(s, "signing failed");
+    return;
+  }
+  if (s->alg == ALG_ECDSA) {
+    size_t raw_len = 0;
+    uint8_t *raw = ecdsa_der_to_raw(sig, n, ec_field_bytes(s->key->curve), &raw_len);
+    free(sig);
+    if (!raw) {
+      fail(s, "signing failed");
+      return;
+    }
+    s->out = raw;
+    s->out_len = raw_len;
+    return;
+  }
+  s->out = sig;
+  s->out_len = n;
+}
+
+static void run_pkey_verify(SubtleWork *s) {
+  // The signature, in whatever encoding the library expects. Only ECDSA
+  // differs from what the caller handed over.
+  uint8_t *sig = s->aux;
+  size_t sig_len = s->aux_len;
+  uint8_t *owned = NULL;
+  if (s->alg == ALG_ECDSA) {
+    owned = ecdsa_raw_to_der(s->aux, s->aux_len, ec_field_bytes(s->key->curve), &sig_len);
+    if (!owned) {
+      // A signature that is not the right width is not this key's, which is
+      // `false` rather than a failure: node answers the same.
+      s->flag = 0;
+      return;
+    }
+    sig = owned;
+  }
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  if (!ctx) {
+    free(owned);
+    fail(s, "verification failed");
+    return;
+  }
+  int ok;
+  if (s->alg == ALG_ED25519) {
+    ok = EVP_DigestVerifyInit(ctx, NULL, NULL, NULL, s->key->pkey)
+      && EVP_DigestVerify(ctx, sig, sig_len, s->data, s->data_len);
+  } else {
+    EVP_PKEY_CTX *pctx = NULL;
+    const EVP_MD *md = s->md ? s->md : (s->key->md ? s->key->md : EVP_sha256());
+    ok = EVP_DigestVerifyInit(ctx, &pctx, md, NULL, s->key->pkey);
+    if (ok && (s->alg == ALG_RSA_PKCS1 || s->alg == ALG_RSA_PSS)) {
+      ok = rsa_sign_ctx(s, pctx);
+    }
+    ok = ok && EVP_DigestVerifyUpdate(ctx, s->data, s->data_len)
+            && EVP_DigestVerifyFinal(ctx, sig, sig_len);
+  }
+  EVP_MD_CTX_free(ctx);
+  free(owned);
+  // A signature that does not check out is `false`, not a rejection, so the
+  // error queue is emptied rather than reported.
+  ERR_clear_error();
+  s->flag = ok ? 1 : 0;
+}
+
+// ------------------------------------------------------------ the derivations
+
+// HKDF and PBKDF2, which stretch a secret this runtime already holds as bytes.
+static void run_kdf(SubtleWork *s) {
+  size_t bits = (size_t)s->n1;
+  if (bits == 0 || bits % 8 != 0) {
+    fail(s, "a derived length is a whole number of bytes");
+    return;
+  }
+  size_t n = bits / 8;
+  uint8_t *out = malloc(n);
+  if (!out) trap("out of memory deriving");
+  const EVP_MD *md = s->md ? s->md : EVP_sha256();
+  int ok = s->alg == ALG_HKDF
+      ? HKDF(out, n, md, s->key->raw, s->key->raw_len, s->aux, s->aux_len,
+             s->info, s->info_len)
+      : PKCS5_PBKDF2_HMAC((const char *)s->key->raw, s->key->raw_len,
+                          s->aux, s->aux_len, (uint32_t)s->n0, md, n, out);
+  if (!ok) {
+    free(out);
+    fail(s, "derivation failed");
+    return;
+  }
+  s->out = out;
+  s->out_len = n;
+}
+
+// ECDH and X25519, whose derived material is the shared secret and whose
+// length is a cut of it rather than a parameter to the agreement.
+static void run_agree(SubtleWork *s) {
+  size_t bits = (size_t)s->n1;
+  uint8_t *secret = NULL;
+  size_t secret_len = 0;
+  if (s->alg == ALG_X25519) {
+    secret = malloc(32);
+    if (!secret) trap("out of memory deriving");
+    secret_len = 32;
+    size_t priv = 32, pub = 32;
+    uint8_t privk[32], pubk[32];
+    if (!EVP_PKEY_get_raw_private_key(s->key->pkey, privk, &priv)
+        || !EVP_PKEY_get_raw_public_key(s->peer->pkey, pubk, &pub)
+        || !X25519(secret, privk, pubk)) {
+      OPENSSL_cleanse(privk, sizeof privk);
+      free(secret);
+      fail(s, "derivation failed");
+      return;
+    }
+    OPENSSL_cleanse(privk, sizeof privk);
+  } else {
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(s->key->pkey, NULL);
+    int ok = ctx && EVP_PKEY_derive_init(ctx)
+             && EVP_PKEY_derive_set_peer(ctx, s->peer->pkey)
+             && EVP_PKEY_derive(ctx, NULL, &secret_len);
+    secret = ok ? malloc(secret_len) : NULL;
+    if (ok && !secret) trap("out of memory deriving");
+    ok = ok && EVP_PKEY_derive(ctx, secret, &secret_len);
+    EVP_PKEY_CTX_free(ctx);
+    if (!ok) {
+      free(secret);
+      fail(s, "derivation failed");
+      return;
+    }
+  }
+  // `deriveBits(alg, key, null)` takes the whole agreement, which is what the
+  // specification added for ECDH and X25519; a length asks for a prefix of it.
+  size_t want = bits == 0 ? secret_len : bits / 8;
+  if (bits % 8 != 0 || want > secret_len) {
+    OPENSSL_cleanse(secret, secret_len);
+    free(secret);
+    fail(s, "the derived length is longer than the agreement");
+    return;
+  }
+  s->out = secret;
+  s->out_len = want;
+}
+
+// ------------------------------------------------------------ key generation
+
+// The default HMAC key length is the digest's block size, which is what the
+// specification says and what node produces.
+static size_t hmac_default_len(const EVP_MD *md) {
+  return EVP_MD_block_size(md);
+}
+
+// The public half of a key pair, as a key of its own: marshalled out and
+// parsed back, which is the one operation BoringSSL offers for it and is what
+// keeps a `public` key unable to sign.
+static EVP_PKEY *pkey_public_half(EVP_PKEY *priv) {
+  CBB cbb;
+  uint8_t *der = NULL;
+  size_t der_len = 0;
+  if (!CBB_init(&cbb, 512) || !EVP_marshal_public_key(&cbb, priv)
+      || !CBB_finish(&cbb, &der, &der_len)) {
+    CBB_cleanup(&cbb);
+    return NULL;
+  }
+  CBS cbs;
+  CBS_init(&cbs, der, der_len);
+  EVP_PKEY *pub = EVP_parse_public_key(&cbs);
+  OPENSSL_free(der);
+  return pub;
+}
+
+// A secret key is random bytes and nothing else, so it reaches none of the
+// key machinery below.
+static void run_gen_secret(SubtleWork *s) {
+  size_t n = s->alg == ALG_HMAC
+      ? (s->n0 > 0 ? (size_t)s->n0 / 8 : hmac_default_len(s->md ? s->md : EVP_sha256()))
+      : (size_t)s->n0 / 8;
+  if (s->alg != ALG_HMAC && n != 16 && n != 24 && n != 32) {
+    fail(s, "an AES key is 128, 192 or 256 bits");
+    return;
+  }
+  s->secret = malloc(n ? n : 1);
+  if (!s->secret) trap("out of memory generating a key");
+  s->secret_len = n;
+  s->pkey_type[0] = KEY_SECRET;
+  if (n && !RAND_bytes(s->secret, n)) fail(s, "random bytes are not available");
+}
+
+static void run_gen_pair(SubtleWork *s) {
+  switch (s->alg) {
+    case ALG_AES_GCM:
+    case ALG_AES_CBC:
+    case ALG_AES_CTR:
+    case ALG_HMAC: fail(s, "this algorithm has one key, not a pair"); return;
+    case ALG_RSA_OAEP:
+    case ALG_RSA_PKCS1:
+    case ALG_RSA_PSS: {
+      RSA *rsa = RSA_new();
+      BIGNUM *e = BN_new();
+      // `publicExponent` arrives as the number the caller wrote, which is
+      // 65537 in every program anybody has written and 3 in the rest.
+      int ok = rsa && e && BN_set_word(e, (BN_ULONG)(s->n1 > 0 ? s->n1 : 65537))
+               && RSA_generate_key_ex(rsa, (int)s->n0, e, NULL);
+      BN_free(e);
+      if (!ok) {
+        RSA_free(rsa);
+        fail(s, "key generation failed");
+        return;
+      }
+      EVP_PKEY *priv = EVP_PKEY_new();
+      EVP_PKEY_assign_RSA(priv, rsa);
+      // The public half as a key of its own. Sharing one `EVP_PKEY` would let
+      // a `CryptoKey` of type `public` sign, which is the whole of what the
+      // split is for.
+      EVP_PKEY *pub = pkey_public_half(priv);
+      if (!pub) {
+        EVP_PKEY_free(priv);
+        fail(s, "key generation failed");
+        return;
+      }
+      s->pkey[0] = pub;
+      s->pkey_type[0] = KEY_PUBLIC;
+      s->pkey[1] = priv;
+      s->pkey_type[1] = KEY_PRIVATE;
+      return;
+    }
+    case ALG_ECDSA:
+    case ALG_ECDH: {
+      EC_KEY *ec = EC_KEY_new_by_curve_name(s->curve);
+      if (!ec || !EC_KEY_generate_key(ec)) {
+        EC_KEY_free(ec);
+        fail(s, "key generation failed");
+        return;
+      }
+      EVP_PKEY *priv = EVP_PKEY_new();
+      EVP_PKEY_assign_EC_KEY(priv, ec);
+      EC_KEY *pubec = EC_KEY_new_by_curve_name(s->curve);
+      EVP_PKEY *pub = EVP_PKEY_new();
+      if (!pubec || !pub || !EC_KEY_set_public_key(pubec, EC_KEY_get0_public_key(ec))) {
+        EC_KEY_free(pubec);
+        EVP_PKEY_free(pub);
+        EVP_PKEY_free(priv);
+        fail(s, "key generation failed");
+        return;
+      }
+      EVP_PKEY_assign_EC_KEY(pub, pubec);
+      s->pkey[0] = pub;
+      s->pkey_type[0] = KEY_PUBLIC;
+      s->pkey[1] = priv;
+      s->pkey_type[1] = KEY_PRIVATE;
+      return;
+    }
+    case ALG_ED25519:
+    case ALG_X25519: {
+      uint8_t pubk[32], privk[64];
+      int ed = s->alg == ALG_ED25519;
+      int type = ed ? EVP_PKEY_ED25519 : EVP_PKEY_X25519;
+      if (ed) {
+        ED25519_keypair(pubk, privk);
+      } else {
+        X25519_keypair(pubk, privk);
+      }
+      EVP_PKEY *priv = EVP_PKEY_new_raw_private_key(type, NULL, privk, 32);
+      EVP_PKEY *pub = EVP_PKEY_new_raw_public_key(type, NULL, pubk, 32);
+      OPENSSL_cleanse(privk, sizeof privk);
+      if (!priv || !pub) {
+        EVP_PKEY_free(priv);
+        EVP_PKEY_free(pub);
+        fail(s, "key generation failed");
+        return;
+      }
+      s->pkey[0] = pub;
+      s->pkey_type[0] = KEY_PUBLIC;
+      s->pkey[1] = priv;
+      s->pkey_type[1] = KEY_PRIVATE;
+      return;
+    }
+    default: fail(s, "this algorithm has no key to generate"); return;
+  }
+}
+
+// -------------------------------------------------------- import and export
+
+enum { FMT_RAW = 0, FMT_SPKI = 1, FMT_PKCS8 = 2 };
+
+// The `EVP_PKEY` type a name implies, for the raw formats that carry no
+// algorithm identifier of their own.
+static int raw_pkey_type(int alg) {
+  switch (alg) {
+    case ALG_ED25519: return EVP_PKEY_ED25519;
+    case ALG_X25519: return EVP_PKEY_X25519;
+    default: return 0;
+  }
+}
+
+// A secret key, which is its bytes and nothing else. Separate so that a
+// program importing one never reaches a key parser.
+static void run_import_secret(SubtleWork *s) {
+  s->secret = malloc(s->data_len ? s->data_len : 1);
+  if (!s->secret) trap("out of memory importing a key");
+  memcpy(s->secret, s->data, s->data_len);
+  s->secret_len = s->data_len;
+  s->pkey_type[0] = KEY_SECRET;
+}
+
+static void run_import_pkey(SubtleWork *s) {
+  if (s->format == FMT_RAW) {
+    int raw_type = raw_pkey_type(s->alg);
+    if (raw_type) {
+      // Ed25519 and X25519 raw: the 32-byte public key. The private half has
+      // no raw format in WebCrypto, which spells it as pkcs8.
+      EVP_PKEY *p = EVP_PKEY_new_raw_public_key(raw_type, NULL, s->data, s->data_len);
+      if (!p) {
+        ERR_clear_error();
+        fail(s, "this is not a valid key");
+        return;
+      }
+      s->pkey[0] = p;
+      s->pkey_type[0] = KEY_PUBLIC;
+      return;
+    }
+    // The uncompressed point, which is what WebCrypto's raw EC format is.
+    EC_KEY *ec = EC_KEY_new_by_curve_name(s->curve);
+    if (!ec || !EC_KEY_oct2key(ec, s->data, s->data_len, NULL)) {
+      EC_KEY_free(ec);
+      ERR_clear_error();
+      fail(s, "this is not a valid key");
+      return;
+    }
+    EVP_PKEY *p = EVP_PKEY_new();
+    EVP_PKEY_assign_EC_KEY(p, ec);
+    s->pkey[0] = p;
+    s->pkey_type[0] = KEY_PUBLIC;
+    return;
+  }
+  CBS cbs;
+  CBS_init(&cbs, s->data, s->data_len);
+  EVP_PKEY *p = s->format == FMT_SPKI ? EVP_parse_public_key(&cbs)
+                                      : EVP_parse_private_key(&cbs);
+  if (!p || CBS_len(&cbs) != 0) {
+    EVP_PKEY_free(p);
+    ERR_clear_error();
+    fail(s, "this is not a valid key");
+    return;
+  }
+  s->pkey[0] = p;
+  s->pkey_type[0] = s->format == FMT_SPKI ? KEY_PUBLIC : KEY_PRIVATE;
+}
+
+// The raw form: a secret key's bytes, an EC public point, or a 32-byte
+// Ed25519 or X25519 public key. Separate from the DER forms below so that a
+// program exporting a secret key never links a key marshaller.
+static void run_export_raw(SubtleWork *s) {
+  TsCryptoKey *k = s->key;
+  if (!k->extractable) {
+    fail(s, "key is not extractable");
+    return;
+  }
+  if (k->raw) {
+    s->out = malloc(k->raw_len ? k->raw_len : 1);
+    if (!s->out) trap("out of memory exporting a key");
+    memcpy(s->out, k->raw, k->raw_len);
+    s->out_len = k->raw_len;
+    return;
+  }
+  if (k->type != KEY_PUBLIC) {
+    fail(s, "a private key has no raw form; export it as pkcs8");
+    return;
+  }
+  if (k->alg == ALG_ED25519 || k->alg == ALG_X25519) {
+    uint8_t pub[32];
+    size_t n = sizeof pub;
+    if (!EVP_PKEY_get_raw_public_key(k->pkey, pub, &n)) {
+      fail(s, "export failed");
+      return;
+    }
+    s->out = malloc(n);
+    if (!s->out) trap("out of memory exporting a key");
+    memcpy(s->out, pub, n);
+    s->out_len = n;
+    return;
+  }
+  const EC_KEY *ec = EVP_PKEY_get0_EC_KEY(k->pkey);
+  if (!ec) {
+    fail(s, "this key has no raw form");
+    return;
+  }
+  size_t n = EC_POINT_point2oct(EC_KEY_get0_group(ec), EC_KEY_get0_public_key(ec),
+                                POINT_CONVERSION_UNCOMPRESSED, NULL, 0, NULL);
+  uint8_t *out = malloc(n ? n : 1);
+  if (!out) trap("out of memory exporting a key");
+  if (!EC_POINT_point2oct(EC_KEY_get0_group(ec), EC_KEY_get0_public_key(ec),
+                          POINT_CONVERSION_UNCOMPRESSED, out, n, NULL)) {
+    free(out);
+    fail(s, "export failed");
+    return;
+  }
+  s->out = out;
+  s->out_len = n;
+}
+
+// SubjectPublicKeyInfo and PrivateKeyInfo, which is where the key marshallers
+// are reached and nowhere else.
+static void run_export_der(SubtleWork *s) {
+  TsCryptoKey *k = s->key;
+  if (!k->extractable) {
+    fail(s, "key is not extractable");
+    return;
+  }
+  if (!k->pkey) {
+    fail(s, "a secret key has only a raw form");
+    return;
+  }
+  CBB cbb;
+  uint8_t *der = NULL;
+  size_t der_len = 0;
+  int ok = CBB_init(&cbb, 512)
+           && (s->format == FMT_SPKI ? EVP_marshal_public_key(&cbb, k->pkey)
+                                     : EVP_marshal_private_key(&cbb, k->pkey))
+           && CBB_finish(&cbb, &der, &der_len);
+  if (!ok) {
+    CBB_cleanup(&cbb);
+    fail(s, "export failed");
+    return;
+  }
+  s->out = malloc(der_len);
+  if (!s->out) trap("out of memory exporting a key");
+  memcpy(s->out, der, der_len);
+  s->out_len = der_len;
+  OPENSSL_free(der);
+}
+
+// The completion of a derivation whose bits become a key rather than an
+// answer. Shared by the two derive-to-key entries below.
+static void derived_to_key(SubtleWork *s) {
+  if (s->err[0]) return;
+  s->secret = s->out;
+  s->secret_len = s->out_len;
+  s->out = NULL;
+  s->out_len = 0;
+  s->alg = s->to_alg;
+  s->md = s->to_md;
+  s->pkey_type[0] = KEY_SECRET;
+}
+
+// One `run` per entry point rather than one switch over all of them, which is
+// the whole of what keeps a program's size to what it uses.
+//
+// A switch on a field is a branch the linker cannot resolve, so a single
+// dispatcher makes every algorithm reachable from every call: an AES-GCM
+// program linked ML-KEM and ML-DSA, because `EVP_parse_public_key` walks every
+// key method there is and one arm of that switch reached it. 929,512 bytes for
+// an encrypt and a raw import. The algorithm is written out at the call in
+// every case, so the choice belongs where the rest of the compile-time
+// decisions are, and each of these pulls in exactly its own.
+//
+// Each clears BoringSSL's error queue on the way out: the queue is per-thread,
+// and a pool thread that keeps one poisons the next operation that looks.
+#define TS_SUBTLE_RUN(name, body)                     \
+  static void name(TsWork *w) {                       \
+    SubtleWork *s = (SubtleWork *)w;                  \
+    body;                                             \
+    ERR_clear_error();                                \
+  }
+
+TS_SUBTLE_RUN(run_digest_w, run_digest(s))
+TS_SUBTLE_RUN(run_aes_w, run_block_or_gcm(s, s->op == OP_DECRYPT))
+TS_SUBTLE_RUN(run_oaep_w, run_oaep(s, s->op == OP_DECRYPT))
+TS_SUBTLE_RUN(run_hmac_sign_w, run_hmac_sign(s))
+TS_SUBTLE_RUN(run_hmac_verify_w, run_hmac_verify(s))
+TS_SUBTLE_RUN(run_pkey_sign_w, run_pkey_sign(s))
+TS_SUBTLE_RUN(run_pkey_verify_w, run_pkey_verify(s))
+TS_SUBTLE_RUN(run_kdf_w, run_kdf(s))
+TS_SUBTLE_RUN(run_kdf_key_w, (run_kdf(s), derived_to_key(s)))
+TS_SUBTLE_RUN(run_agree_w, run_agree(s))
+TS_SUBTLE_RUN(run_agree_key_w, (run_agree(s), derived_to_key(s)))
+TS_SUBTLE_RUN(run_gen_secret_w, run_gen_secret(s))
+TS_SUBTLE_RUN(run_gen_pair_w, run_gen_pair(s))
+TS_SUBTLE_RUN(run_import_secret_w, run_import_secret(s))
+TS_SUBTLE_RUN(run_import_pkey_w, run_import_pkey(s))
+TS_SUBTLE_RUN(run_export_raw_w, run_export_raw(s))
+TS_SUBTLE_RUN(run_export_der_w, run_export_der(s))
+
+// -------------------------------------------------------------- the entries
+//
+// One per member of `crypto.subtle`. Each takes the parameters that member's
+// algorithms need, in fixed positions, because `src/build/lower/subtle.rs` has
+// read the options object at the call and knows which of them the name it
+// found actually uses. A parameter an algorithm has no use for arrives as null
+// or zero.
+
+TsPromise *ts_subtle_digest(TsString *alg, TsArray *data) {
+  SubtleWork *s = work_new(OP_DIGEST);
+  s->md = md_of(alg);
+  s->data = copy_bytes(data, &s->data_len);
+  if (!s->md) fail(s, "Unrecognized algorithm name");
+  return start_bytes(s, run_digest_w);
+}
+
+// The one work item every cipher shares. `run` is what the caller picked, and
+// what it picked is what decides which of BoringSSL the program links.
+static SubtleWork *cipher_work(TsString *alg, TsCryptoKey *key, TsArray *data,
+                               TsArray *iv, TsArray *aad, double n0,
+                               int32_t decrypt) {
+  SubtleWork *s = work_new(decrypt ? OP_DECRYPT : OP_ENCRYPT);
+  s->alg = alg_of(alg);
+  s->n0 = n0;
+  s->data = copy_bytes(data, &s->data_len);
+  s->aux = copy_bytes(iv, &s->aux_len);
+  s->info = copy_bytes(aad, &s->info_len);
+  s->key = key;
+  ts_cryptokey_dup(key);
+  if (key->alg != s->alg) fail(s, "the key is for a different algorithm");
+  return s;
+}
+
+TsPromise *ts_subtle_aes(TsString *alg, TsCryptoKey *key, TsArray *data,
+                         TsArray *iv, TsArray *aad, double n0, int32_t decrypt) {
+  SubtleWork *s = cipher_work(alg, key, data, iv, aad, n0, decrypt);
+  return start_bytes(s, run_aes_w);
+}
+
+TsPromise *ts_subtle_rsa_cipher(TsString *alg, TsCryptoKey *key, TsArray *data,
+                                TsArray *label, int32_t decrypt) {
+  SubtleWork *s = cipher_work(alg, key, data, label, NULL, 0, decrypt);
+  return start_bytes(s, run_oaep_w);
+}
+
+static SubtleWork *sign_work(int op, TsString *alg, TsString *hash,
+                             TsCryptoKey *key, TsArray *sig, TsArray *data,
+                             double n0) {
+  SubtleWork *s = work_new(op);
+  s->alg = alg_of(alg);
+  s->md = md_of(hash);
+  s->n0 = n0;
+  s->aux = copy_bytes(sig, &s->aux_len);
+  s->data = copy_bytes(data, &s->data_len);
+  s->key = key;
+  ts_cryptokey_dup(key);
+  if (key->alg != s->alg) fail(s, "the key is for a different algorithm");
+  return s;
+}
+
+TsPromise *ts_subtle_hmac_sign(TsString *alg, TsCryptoKey *key, TsArray *data) {
+  SubtleWork *s = sign_work(OP_SIGN, alg, NULL, key, NULL, data, 0);
+  return start_bytes(s, run_hmac_sign_w);
+}
+
+TsPromise *ts_subtle_hmac_verify(TsString *alg, TsCryptoKey *key, TsArray *sig,
+                                 TsArray *data) {
+  SubtleWork *s = sign_work(OP_VERIFY, alg, NULL, key, sig, data, 0);
+  return start(s, NULL, run_hmac_verify_w, flag_done);
+}
+
+TsPromise *ts_subtle_pkey_sign(TsString *alg, TsString *hash, TsCryptoKey *key,
+                               TsArray *data, double n0) {
+  SubtleWork *s = sign_work(OP_SIGN, alg, hash, key, NULL, data, n0);
+  if (key->type == KEY_PUBLIC) fail(s, "a public key cannot sign");
+  return start_bytes(s, run_pkey_sign_w);
+}
+
+TsPromise *ts_subtle_pkey_verify(TsString *alg, TsString *hash, TsCryptoKey *key,
+                                 TsArray *sig, TsArray *data, double n0) {
+  SubtleWork *s = sign_work(OP_VERIFY, alg, hash, key, sig, data, n0);
+  return start(s, NULL, run_pkey_verify_w, flag_done);
+}
+
+static SubtleWork *derive_work(TsString *alg, TsString *hash, TsCryptoKey *key,
+                               TsCryptoKey *peer, TsArray *salt, TsArray *info,
+                               double n0, double bits, TsString *to_alg,
+                               TsString *to_hash, int32_t extractable) {
+  SubtleWork *s = work_new(OP_DERIVE);
+  s->alg = alg_of(alg);
+  s->md = md_of(hash);
+  s->n0 = n0;
+  s->n1 = bits;
+  s->aux = copy_bytes(salt, &s->aux_len);
+  s->info = copy_bytes(info, &s->info_len);
+  s->to_alg = alg_of(to_alg);
+  s->to_md = md_of(to_hash);
+  s->extractable = extractable;
+  s->key = key;
+  ts_cryptokey_dup(key);
+  if (peer) {
+    s->peer = peer;
+    ts_cryptokey_dup(peer);
+    if (peer->alg != s->alg) fail(s, "the peer key is for a different algorithm");
+  }
+  if (key->alg != s->alg) fail(s, "the key is for a different algorithm");
+  return s;
+}
+
+TsPromise *ts_subtle_kdf(TsString *alg, TsString *hash, TsCryptoKey *key,
+                         TsArray *salt, TsArray *info, double n0, double bits) {
+  SubtleWork *s =
+      derive_work(alg, hash, key, NULL, salt, info, n0, bits, NULL, NULL, 0);
+  return start_bytes(s, run_kdf_w);
+}
+
+TsPromise *ts_subtle_kdf_key(TsString *alg, TsString *hash, TsCryptoKey *key,
+                             TsArray *salt, TsArray *info, double n0, double bits,
+                             TsString *to_alg, TsString *to_hash,
+                             int32_t extractable) {
+  SubtleWork *s = derive_work(alg, hash, key, NULL, salt, info, n0, bits, to_alg,
+                              to_hash, extractable);
+  if (s->to_alg == ALG_NONE) fail(s, "Unrecognized algorithm name");
+  return start(s, &ts_elem_cryptokey, run_kdf_key_w, key_done);
+}
+
+TsPromise *ts_subtle_agree(TsString *alg, TsCryptoKey *key, TsCryptoKey *peer,
+                           double bits) {
+  SubtleWork *s =
+      derive_work(alg, NULL, key, peer, NULL, NULL, 0, bits, NULL, NULL, 0);
+  return start_bytes(s, run_agree_w);
+}
+
+TsPromise *ts_subtle_agree_key(TsString *alg, TsCryptoKey *key, TsCryptoKey *peer,
+                               double bits, TsString *to_alg, TsString *to_hash,
+                               int32_t extractable) {
+  SubtleWork *s = derive_work(alg, NULL, key, peer, NULL, NULL, 0, bits, to_alg,
+                              to_hash, extractable);
+  if (s->to_alg == ALG_NONE) fail(s, "Unrecognized algorithm name");
+  return start(s, &ts_elem_cryptokey, run_agree_key_w, key_done);
+}
+
+// The secret-key half of `generateKey`, which answers one key.
+TsPromise *ts_subtle_generate(TsString *alg, TsString *hash, double n0,
+                              int32_t extractable) {
+  SubtleWork *s = work_new(OP_GENERATE);
+  s->alg = alg_of(alg);
+  s->md = md_of(hash);
+  s->n0 = n0;
+  s->extractable = extractable;
+  return start(s, &ts_elem_cryptokey, run_gen_secret_w, key_done);
+}
+
+// And the asymmetric half, which answers the pair. Two entries rather than one
+// because the promise carries a different thing: a key, or the record holding
+// two of them.
+TsPromise *ts_subtle_generate_pair(TsString *alg, TsString *hash, TsString *curve,
+                                   double n0, double n1, int32_t extractable,
+                                   const TsElemOps *ops) {
+  SubtleWork *s = work_new(OP_GENERATE);
+  s->alg = alg_of(alg);
+  s->md = md_of(hash);
+  s->curve = curve_of(curve);
+  s->n0 = n0;
+  s->n1 = n1;
+  s->extractable = extractable;
+  if ((s->alg == ALG_ECDSA || s->alg == ALG_ECDH) && s->curve == NID_undef) {
+    fail(s, "Unrecognized algorithm name");
+  }
+  return start(s, ops, run_gen_pair_w, pair_done);
+}
+
+static SubtleWork *import_work(double format, TsArray *data, TsString *alg,
+                               TsString *hash, TsString *curve,
+                               int32_t extractable) {
+  SubtleWork *s = work_new(OP_IMPORT);
+  s->format = (int)format;
+  s->alg = alg_of(alg);
+  s->md = md_of(hash);
+  s->curve = curve_of(curve);
+  s->extractable = extractable;
+  s->data = copy_bytes(data, &s->data_len);
+  if (s->alg == ALG_NONE) fail(s, "Unrecognized algorithm name");
+  return s;
+}
+
+TsPromise *ts_subtle_import_secret(TsArray *data, TsString *alg, TsString *hash,
+                                   int32_t extractable) {
+  SubtleWork *s = import_work(0, data, alg, hash, NULL, extractable);
+  return start(s, &ts_elem_cryptokey, run_import_secret_w, key_done);
+}
+
+TsPromise *ts_subtle_import_pkey(double format, TsArray *data, TsString *alg,
+                                 TsString *hash, TsString *curve,
+                                 int32_t extractable) {
+  SubtleWork *s = import_work(format, data, alg, hash, curve, extractable);
+  return start(s, &ts_elem_cryptokey, run_import_pkey_w, key_done);
+}
+
+TsPromise *ts_subtle_export(double format, TsCryptoKey *key) {
+  SubtleWork *s = work_new(OP_EXPORT);
+  s->format = (int)format;
+  s->key = key;
+  ts_cryptokey_dup(key);
+  return start_bytes(s, s->format == FMT_RAW ? run_export_raw_w : run_export_der_w);
+}

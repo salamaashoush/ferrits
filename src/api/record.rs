@@ -112,6 +112,12 @@ records! {
     CpuTimes { user: Num, nice: Num, sys: Num, idle: Num, irq: Num }
     CpuInfo { model: Str, speed: Num, times: (Rec<CpuTimes>) }
 
+    // What `subtle.generateKey` answers for the algorithms that have two
+    // halves. Node enumerates `publicKey` first and bun the other way round,
+    // which is a divergence between the engines rather than one here; node's
+    // is the order kept.
+    CryptoKeyPair { publicKey: CryptoKey, privateKey: CryptoKey }
+
     // `process.memoryUsage()`. `heapTotal` and `heapUsed` are the allocator's
     // rather than an engine's, and `external` and `arrayBuffers` are zero
     // because there is nothing outside that heap to count: node reports what
@@ -278,6 +284,11 @@ pub fn layout(r: &Record) -> Result<String, String> {
             // has to be one the table holds, or the C struct this is checked
             // against describes something nothing can build.
             t if nested(t).is_some_and(|n| find(n).is_some()) => "ptr",
+            // A builtin object, which is a counted pointer like any other and
+            // whose release comes from the one row that also holds its
+            // surface. `CryptoKeyPair` is what wanted this: `generateKey`
+            // answers two keys and node's shape is the object holding them.
+            t if crate::ty::builtin(t).is_some() => "ptr",
             other => {
                 return Err(format!(
                     "`{}.{}` is a {other}, which a record may not hold: only \

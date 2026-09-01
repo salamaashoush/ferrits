@@ -187,11 +187,22 @@ impl<'a> Infer<'a> {
                 // constructor, and the table names it by its prototype
                 // surface rather than by an entry on the module.
                 let is_class = crate::api::has_surface(&format!("{name}.prototype"));
+                // A namespace inside the module, which `import { subtle } from
+                // "node:crypto"` binds: `crypto.subtle` is a surface and not a
+                // member, so neither of the two lookups below finds it.
+                let nested = crate::api::surface_name(&format!("{module}.{name}"));
                 if !is_class
+                    && nested.is_none()
                     && crate::api::callable(module, name).is_none()
                     && crate::api::property(module, name).is_none()
                 {
                     self.err(span, format!("`{module}.{name}` is not supported"));
+                }
+                if let Some(nested) = nested {
+                    if let Some(sym) = self.binding_sym(binding) {
+                        self.a.ns_imports.insert(sym, nested.to_string());
+                    }
+                    return;
                 }
                 if is_class {
                     // The binding shadows the global of the same name, and
@@ -606,8 +617,20 @@ impl<'a> Infer<'a> {
         let Expression::Identifier(id) = crate::loader::see_parens(e) else { return None };
         match self.sym_of(id) {
             Some(s) => self.a.namespaces.get(&s).copied(),
+            // The two module names that are also globals, which is not every
+            // module name: `fs.readFileSync` without an import is a
+            // `ReferenceError` in node, and answering it here would accept a
+            // program node refuses.
+            //
+            // `crypto` reaches the whole of `node:crypto` rather than the
+            // three members node's `Crypto` object has. The surface may exceed
+            // node's and every name it shares behaves the same way, which is
+            // the contract; keeping two lists of the same table so that
+            // `crypto.createHash` had to be imported would not buy anything a
+            // program can see.
             None => match id.name.as_str() {
                 "process" => Some(Dep::Builtin("process")),
+                "crypto" => Some(Dep::Builtin("crypto")),
                 _ => None,
             },
         }
@@ -1887,6 +1910,16 @@ impl<'a> Infer<'a> {
                     "Headers" => return Ty::Headers,
                     "TextDecoder" => return Ty::TextDecoder,
                     "TextEncoder" => return Ty::TextEncoder,
+                    // The bytes with nothing said about how to read them, and
+                    // the view that says so one access at a time. Both were
+                    // buildable and neither was spellable, which meant a
+                    // function taking what `subtle.digest` answers could not
+                    // declare its parameter.
+                    "ArrayBuffer" => return Ty::ArrayBuffer,
+                    "DataView" => return Ty::DataView,
+                    "CryptoKey" => return Ty::CryptoKey,
+                    "Hash" => return Ty::Hash,
+                    "Hmac" => return Ty::Hmac,
                     "TaskGroup" => return Ty::Group(Box::new(arg(self, 0))),
                     // A weak table is a strong one here; `src/api/weak.rs`
                     // carries why nothing a program can write tells them

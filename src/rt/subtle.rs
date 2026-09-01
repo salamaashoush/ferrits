@@ -1,0 +1,82 @@
+//! `crypto.subtle`, whose operations run on the threadpool.
+//!
+//! Every one of these answers a pending promise and settles it in a later
+//! turn, which is what node and bun both do: a `.then` on a digest lands after
+//! the microtask queue has drained, and a program that interleaves the two can
+//! see it. So they all carry `LOOP`, and `subtle.c` is a loop unit.
+//!
+//! None of them throws. WebCrypto reports every failure as a rejection,
+//! including an algorithm it does not know, so a `try` around one of these
+//! would never take anything and the unwind edge would be dead code.
+
+use super::{Flag, Rt, f, rt};
+
+pub(super) static MEMBERS: &[Rt] = &[
+    rt("ts_subtle_digest", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+
+    // One entry per algorithm family rather than one per member. A switch on
+    // which algorithm it is would be a branch the linker cannot resolve, so a
+    // single entry makes every algorithm reachable from every call: an
+    // AES-GCM program linked ML-KEM and ML-DSA at 929,512 bytes, because one
+    // arm of that switch reached `EVP_parse_public_key` and that walks every
+    // key method there is. The algorithm is written out at the call in every
+    // case, so the choice belongs here.
+    //
+    // Each cipher takes its mode's parameters in fixed positions: the iv or
+    // counter, the additional data, and the one number the mode needs.
+    rt("ts_subtle_aes", "ptr",
+       &["ptr", "ptr", "ptr", "ptr", "ptr", "double", "i32"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_subtle_rsa_cipher", "ptr", &["ptr", "ptr", "ptr", "ptr", "i32"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+
+    rt("ts_subtle_hmac_sign", "ptr", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_subtle_hmac_verify", "ptr", &["ptr", "ptr", "ptr", "ptr"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_subtle_pkey_sign", "ptr", &["ptr", "ptr", "ptr", "ptr", "double"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_subtle_pkey_verify", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr", "double"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+
+    // HKDF and PBKDF2 stretch bytes this runtime already holds; ECDH and
+    // X25519 agree with another key. Each has a second entry that keeps the
+    // answer as a key rather than handing it back, which is `deriveKey`.
+    rt("ts_subtle_kdf", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr", "double", "double"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_subtle_kdf_key", "ptr",
+       &["ptr", "ptr", "ptr", "ptr", "ptr", "double", "double", "ptr", "ptr", "i32"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_subtle_agree", "ptr", &["ptr", "ptr", "ptr", "double"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_subtle_agree_key", "ptr", &["ptr", "ptr", "ptr", "double", "ptr", "ptr", "i32"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+
+    // Two entries for one member again, because the promise carries a
+    // different thing: a secret key is one `CryptoKey` and the rest are the
+    // record holding two, whose counting pair travels as the last argument.
+    rt("ts_subtle_generate", "ptr", &["ptr", "ptr", "double", "i32"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_subtle_generate_pair", "ptr",
+       &["ptr", "ptr", "ptr", "double", "double", "i32", "ptr"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+
+    rt("ts_subtle_import_secret", "ptr", &["ptr", "ptr", "ptr", "i32"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_subtle_import_pkey", "ptr", &["double", "ptr", "ptr", "ptr", "ptr", "i32"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+    // The one that cannot be split at the call: `exportKey("raw", k)` is a
+    // secret key's bytes or a public point, and which of the two is the key's
+    // own business. The two DER forms are split from it, so a program that
+    // only exports raw links no key marshaller.
+    rt("ts_subtle_export", "ptr", &["double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+
+    // The key itself, which holds no work and so carries no flag.
+    rt("ts_cryptokey_type", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_cryptokey_extractable", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_cryptokey_algorithm", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_cryptokey_hash", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_cryptokey_curve", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_cryptokey_length", "i64", &["ptr"], Flag::NOUNWIND),
+    rt("ts_cryptokey_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_cryptokey_drop", "void", &["ptr"], Flag::NOUNWIND),
+];

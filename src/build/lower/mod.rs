@@ -79,6 +79,7 @@ pub mod promise;
 pub mod readline;
 pub mod stream;
 pub mod string;
+pub mod subtle;
 pub mod text;
 pub mod url;
 pub mod util;

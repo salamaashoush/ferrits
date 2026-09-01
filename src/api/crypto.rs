@@ -65,19 +65,172 @@ members! {
             Lower::Custom(crate::build::lower::crypto::digest);
     }
 
-    // `crypto.subtle`, which is promise-returning by specification. Only
-    // `digest` is built; the rest need a `CryptoKey`, which is a builtin type
-    // this compiler does not have.
+    // `crypto.subtle`, which is promise-returning by specification and runs on
+    // the threadpool for the reason node does: a `.then` on a digest lands
+    // after the microtask queue has drained, and settling here and now would
+    // print in the wrong order.
+    //
+    // Every member's algorithm is `Opts`: WebCrypto spells one as a string or
+    // as an object whose shape depends on which algorithm it is, and neither
+    // is a type this table can write. The rule beside each reads the name and
+    // says what the call answers; the lowering reads the same object from the
+    // source and passes the parameters that name uses.
     "crypto.subtle" {
-        fn digest(Str, Bytes) -> (Promise<Bytes>) = Lower::Todo;
-        fn importKey(Str, Bytes, Str, Bool, [Str]) -> Str = Lower::Todo;
-        fn encrypt(Str, Str, Bytes) -> Str = Lower::Todo;
-        fn decrypt(Str, Str, Bytes) -> Str = Lower::Todo;
-        fn sign(Str, Str, Bytes) -> Str = Lower::Todo;
-        fn verify(Str, Str, Bytes, Bytes) -> Str = Lower::Todo;
-        fn deriveBits(Str, Str, Num) -> Str = Lower::Todo;
-        fn generateKey(Str, Bool, [Str]) -> Str = Lower::Todo;
+        opt2 digest(Opts, Bytes) -> _ from bytes_ty =
+            Lower::Custom(crate::build::lower::subtle::digest);
+        fn encrypt(Opts, CryptoKey, Bytes) -> _ from cipher_ty =
+            Lower::Custom(crate::build::lower::subtle::cipher);
+        fn decrypt(Opts, CryptoKey, Bytes) -> _ from cipher_ty =
+            Lower::Custom(crate::build::lower::subtle::cipher);
+        fn sign(Opts, CryptoKey, Bytes) -> _ from sign_ty =
+            Lower::Custom(crate::build::lower::subtle::sign);
+        fn verify(Opts, CryptoKey, Bytes, Bytes) -> _ from verify_ty =
+            Lower::Custom(crate::build::lower::subtle::sign);
+        // `deriveBits(alg, key, null)` takes the whole agreement, which is
+        // what the specification added for ECDH and X25519, so the length is
+        // optional here as it is there.
+        opt2 deriveBits(Opts, CryptoKey, Num) -> _ from derive_ty =
+            Lower::Custom(crate::build::lower::subtle::derive);
+        fn deriveKey(Opts, CryptoKey, Opts, Bool, [Str]) -> _ from key_ty =
+            Lower::Custom(crate::build::lower::subtle::derive);
+        fn generateKey(Opts, Bool, [Str]) -> _ from generate_ty =
+            Lower::Custom(crate::build::lower::subtle::generate);
+        fn importKey(KeyFormat, Bytes, Opts, Bool, [Str]) -> _ from key_ty =
+            Lower::Custom(crate::build::lower::subtle::import_key);
+        fn exportKey(KeyFormat, CryptoKey) -> _ from bytes_ty =
+            Lower::Custom(crate::build::lower::subtle::export_key);
+
+        // Declared and not built. Both are `encrypt` and `decrypt` over a key
+        // that has been exported first, and AES-KW is the wrapping algorithm
+        // neither of those two reaches.
+        fn wrapKey(Str, CryptoKey, CryptoKey, Opts) -> _ = Lower::Todo;
+        fn unwrapKey(Str, Bytes, CryptoKey, Opts, Opts, Bool, [Str]) -> _ = Lower::Todo;
     }
+
+    // What a key answers about itself. `algorithm` and `usages` are objects in
+    // the specification, so the parts of them this can spell are named one at
+    // a time rather than a shape being invented for them.
+    "CryptoKey.prototype" {
+        prop type() -> Str = Lower::Rt("ts_cryptokey_type", &[Recv]);
+        prop extractable() -> Bool = Lower::Rt("ts_cryptokey_extractable", &[Recv]);
+        // `key.algorithm.name` as a member of its own, because `algorithm` is
+        // an object whose fields differ per algorithm and a record cannot say
+        // that. The three that are the same question everywhere are here.
+        prop algorithmName() -> Str = Lower::Rt("ts_cryptokey_algorithm", &[Recv]);
+        prop hashName() -> Str = Lower::Rt("ts_cryptokey_hash", &[Recv]);
+        prop namedCurve() -> Str = Lower::Rt("ts_cryptokey_curve", &[Recv]);
+        prop length() -> Num = Lower::Rt("ts_cryptokey_length", &[Recv]);
+
+        // Declared and not built: an object whose fields are a different set
+        // per algorithm, and an array of the strings the call was given.
+        prop algorithm() -> _ = Lower::Todo;
+        prop usages() -> [Str] = Lower::Todo;
+    }
+}
+
+/// The algorithms this implements, which is WebCrypto's own list.
+const ALGORITHMS: &[&str] = &[
+    "AES-CBC", "AES-CTR", "AES-GCM", "ECDH", "ECDSA", "Ed25519", "HKDF", "HMAC",
+    "PBKDF2", "RSA-OAEP", "RSA-PSS", "RSASSA-PKCS1-v1_5", "X25519",
+];
+
+/// The algorithm written at `at`, which every one of these members is a
+/// different operation for.
+fn named(r: &dyn Ret, at: usize, member: &str) -> Result<String, String> {
+    if r.args().len() <= at {
+        return Err(format!("`{member}` needs an algorithm"));
+    }
+    let Some(name) = r.written_name(at) else {
+        return Err(format!(
+            "`{member}`'s algorithm has to be written out at the call, as a \
+             name or as an object carrying one: what an algorithm needs \
+             beside its name is a different set per algorithm"
+        ));
+    };
+    if !ALGORITHMS.contains(&name.as_str()) && !DIGESTS.contains(&name.as_str()) {
+        return Err(format!(
+            "`{name}` is not one of the algorithms built here. One of {}",
+            ALGORITHMS.join(", ")
+        ));
+    }
+    Ok(name)
+}
+
+/// The four digests WebCrypto names, which are not the same spellings
+/// `createHash` takes: SHA-3 and MD5 are not in the specification at all, and
+/// the hyphen is.
+const DIGESTS: &[&str] = &["SHA-1", "SHA-256", "SHA-384", "SHA-512"];
+
+fn buffer() -> Ty {
+    Ty::Promise(Box::new(Ty::ArrayBuffer))
+}
+
+fn bytes_ty(_r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(buffer())
+}
+
+fn cipher_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let name = named(r, 0, "encrypt")?;
+    if !matches!(name.as_str(), "AES-GCM" | "AES-CBC" | "AES-CTR" | "RSA-OAEP") {
+        return Err(format!("`{name}` does not encrypt"));
+    }
+    Ok(buffer())
+}
+
+fn sign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    signs(r)?;
+    Ok(buffer())
+}
+
+fn verify_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    signs(r)?;
+    Ok(Ty::Promise(Box::new(Ty::Bool)))
+}
+
+fn signs(r: &mut dyn Ret) -> Result<(), String> {
+    let name = named(r, 0, "sign")?;
+    if !matches!(
+        name.as_str(),
+        "HMAC" | "ECDSA" | "Ed25519" | "RSA-PSS" | "RSASSA-PKCS1-v1_5"
+    ) {
+        return Err(format!("`{name}` does not sign"));
+    }
+    Ok(())
+}
+
+fn derive_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    derives(r)?;
+    Ok(buffer())
+}
+
+fn derives(r: &mut dyn Ret) -> Result<(), String> {
+    let name = named(r, 0, "deriveBits")?;
+    if !matches!(name.as_str(), "HKDF" | "PBKDF2" | "ECDH" | "X25519") {
+        return Err(format!("`{name}` does not derive bits"));
+    }
+    Ok(())
+}
+
+/// `deriveKey` and `importKey`, both of which answer one key.
+fn key_ty(_r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Promise(Box::new(Ty::CryptoKey)))
+}
+
+/// `generateKey` answers one key for the symmetric algorithms and the pair for
+/// the rest, which is the one place the result is a function of the name.
+fn generate_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let name = named(r, 0, "generateKey")?;
+    if matches!(name.as_str(), "AES-GCM" | "AES-CBC" | "AES-CTR" | "HMAC") {
+        return Ok(Ty::Promise(Box::new(Ty::CryptoKey)));
+    }
+    if matches!(name.as_str(), "HKDF" | "PBKDF2") {
+        return Err(format!(
+            "`{name}` has no key to generate: it derives from one that was \
+             imported as raw bytes"
+        ));
+    }
+    let pair = record::ty(r, "CryptoKeyPair")?;
+    Ok(Ty::Promise(Box::new(pair)))
 }
 
 /// What `update` takes: the bytes, or a string this hashes as UTF-8.

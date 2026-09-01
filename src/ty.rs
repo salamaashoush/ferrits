@@ -201,6 +201,14 @@ pub enum Ty {
     /// split buys is that `createHmac("sha256", k).copy()` does not compile.
     Hash,
     Hmac,
+    /// A Web Crypto key: the bytes of a secret one or the `EVP_PKEY` of an
+    /// asymmetric one, plus what it is for.
+    ///
+    /// One type over all of them rather than one per algorithm. What an
+    /// operation may be handed is checked at the call by the algorithm the
+    /// call names, and the key carries which algorithm it was made for, so a
+    /// key used with the wrong one is refused where it is used.
+    CryptoKey,
     /// A wasm module's linear memory, as the object node hands out for one.
     ///
     /// Not an `ArrayBuffer`, though that is what the bytes are. `memory.grow`
@@ -909,6 +917,7 @@ impl std::fmt::Display for Ty {
             Ty::Readline => f.write_str("Interface"),
             Ty::Hash => f.write_str("Hash"),
             Ty::Hmac => f.write_str("Hmac"),
+            Ty::CryptoKey => f.write_str("CryptoKey"),
             Ty::MatchResult => f.write_str("RegExpMatchArray"),
             Ty::StrLit(v) => write!(f, "\"{v}\""),
             Ty::BoolLit(v) => write!(f, "{v}"),
@@ -1023,6 +1032,7 @@ pub static BUILTINS: &[Builtin] = &[
     // the object's own business and not the type's.
     b(Ty::Hash, Some("Hash.prototype"), ("ts_hash_dup", "ts_hash_drop"), "@ts_elem_hash"),
     b(Ty::Hmac, Some("Hmac.prototype"), ("ts_hash_dup", "ts_hash_drop"), "@ts_elem_hash"),
+    b(Ty::CryptoKey, Some("CryptoKey.prototype"), ("ts_cryptokey_dup", "ts_cryptokey_drop"), "@ts_elem_cryptokey"),
 ];
 
 /// The row for a type, where it is one of these.

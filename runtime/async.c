@@ -1113,9 +1113,29 @@ static void pump_once(int block) {
     if (!lp->tick_head) lp->tick_tail = NULL;
     enter_as(t, 1);
   }
-  // Completions next, on this thread. A `done` settles a promise, which puts
-  // its waiters on the ready queue; like an event, it never resumes a task
-  // from here, which is what keeps one task per pump.
+  // The microtask queue next, and ahead of anything the loop delivers. Node
+  // drains it after every callback and before the next phase, so a promise
+  // that a pool thread will settle cannot overtake a `queueMicrotask` queued
+  // before it, however fast the pool was.
+  //
+  // This used to come after the completions, which made the order a race:
+  // `subtle.digest(...).then(f)` followed by two nested microtasks printed
+  // `f` first whenever the digest finished before the last statement did.
+  // It showed up once in a hundred runs, on a machine running the whole gate
+  // at once, and it was a divergence rather than a scheduling detail.
+  //
+  // One task rather than the whole queue, which is what puts the drain between
+  // two timer callbacks the way node does.
+  if (lp->ready_head) {
+    TsTask *t = lp->ready_head;
+    lp->ready_head = t->next;
+    if (!lp->ready_head) lp->ready_tail = NULL;
+    enter_as(t, 1);
+    return;
+  }
+  // Completions, on this thread. A `done` settles a promise, which puts its
+  // waiters on the ready queue; like an event, it never resumes a task from
+  // here, which is what keeps one task per pump.
   int ran = 0;
   for (TsWork *w = tsi_pool_take(&lp->pool); w; w = tsi_pool_take(&lp->pool)) {
     w->done(w);
@@ -1133,13 +1153,6 @@ static void pump_once(int block) {
   // `done` and returned before it could reach the wait, and it could not
   // happen at all while the only thing a completion did was settle.
   if (ran) return;
-  if (lp->ready_head) {
-    TsTask *t = lp->ready_head;
-    lp->ready_head = t->next;
-    if (!lp->ready_head) lp->ready_tail = NULL;
-    enter_as(t, 1);
-    return;
-  }
   if (!lp->tick_head && !timers_live(lp) && !lp->poll.watched
       && !tsi_pool_outstanding(&lp->pool))
     return;

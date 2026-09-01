@@ -51,6 +51,10 @@ struct TsView {
   int32_t tracking;
 };
 
+// The element operations for a buffer, which is what a promise carrying one
+// is given: `crypto.subtle` answers an `ArrayBuffer` from a completion.
+extern const TsElemOps ts_elem_buffer;
+
 TsBuffer *ts_buffer_new(double len, double max_len, int32_t resizable);
 void ts_buffer_dup(TsBuffer *b);
 void ts_buffer_drop(TsBuffer *b);

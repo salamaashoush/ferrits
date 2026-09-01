@@ -13,6 +13,31 @@ struct RetCtx<'x, 'a> {
     inf: &'x mut Infer<'a>,
     args: Vec<Ty>,
     type_args: Vec<Ty>,
+    /// The names written at the call, one per argument. Read from the source
+    /// rather than from the types, because a literal is typed `string` unless
+    /// something asked for the narrower type.
+    names: Vec<Option<String>>,
+}
+
+/// The name an expression writes: itself where it is a string, or its `name`
+/// property where it is an object literal carrying one.
+///
+/// Written out is the whole of it. A name that arrives as a value has nothing
+/// behind it for the lowering to read, and the lowering is what turns an
+/// algorithm's own options into the arguments its helper takes.
+fn written_name(e: &Expression<'_>) -> Option<String> {
+    match e.without_parentheses() {
+        Expression::StringLiteral(s) => Some(s.value.as_str().to_string()),
+        Expression::ObjectExpression(o) => o.properties.iter().find_map(|p| {
+            let ObjectPropertyKind::ObjectProperty(p) = p else { return None };
+            if p.key.static_name()? != "name" {
+                return None;
+            }
+            let Expression::StringLiteral(s) = p.value.without_parentheses() else { return None };
+            Some(s.value.as_str().to_string())
+        }),
+        _ => None,
+    }
 }
 
 impl crate::api::Ret for RetCtx<'_, '_> {
@@ -21,6 +46,9 @@ impl crate::api::Ret for RetCtx<'_, '_> {
     }
     fn type_args(&self) -> &[Ty] {
         &self.type_args
+    }
+    fn written_name(&self, n: usize) -> Option<String> {
+        self.names.get(n).cloned().flatten()
     }
     fn fields_of(&self, shape: u32) -> Vec<Field> {
         self.inf.a.shapes[shape as usize].fields.clone()
@@ -625,7 +653,8 @@ impl<'a> Infer<'a> {
         // The same context a member's `from` rule gets, because one of these
         // parameters is a record and a record is interned rather than named.
         let want = {
-            let mut cx = RetCtx { inf: self, args: Vec::new(), type_args: Vec::new() };
+            let mut cx =
+                RetCtx { inf: self, args: Vec::new(), type_args: Vec::new(), names: Vec::new() };
             crate::api::event::listener_ty(&mut cx, ev)
         };
         if let Some(e) = c.arguments[1].as_expression() {
@@ -1434,6 +1463,107 @@ impl<'a> Infer<'a> {
         Ty::Class(cname)
     }
 
+
+    /// A call on a surface the table names, whether it was reached through a
+    /// bare global, a namespace import, or a namespace inside a module.
+    ///
+    /// One place, because the three used to be three: the nested one answered
+    /// the declared result and never ran the member's `from` rule, so
+    /// `crypto.subtle.generateKey` was `void` where the same member reached
+    /// through `import { subtle }` was the key pair.
+    pub(super) fn tc_surface_call(
+        &mut self,
+        surface: &str,
+        prop: &str,
+        c: &'a CallExpression<'a>,
+        span: Span,
+    ) -> Ty {
+        let Some(member) = crate::api::find(surface, prop) else {
+            self.err(span, format!("`{surface}.{prop}` is not supported"));
+            return Ty::Num;
+        };
+        if matches!(member.lower, crate::api::Lower::Todo) {
+            self.err(
+                span,
+                format!("`{surface}.{prop}` is declared and not built yet"),
+            );
+        }
+        let sig = member.sig(&Ty::Void);
+        let n = c.arguments.len();
+        let ok = if member.is_variadic {
+            n >= sig.min
+        } else {
+            n >= sig.min && n <= sig.params.len()
+        };
+        if !ok {
+            let want = if member.is_variadic {
+                format!("at least {}", sig.min)
+            } else if sig.min == sig.params.len() {
+                format!("{}", sig.min)
+            } else {
+                format!("{} to {}", sig.min, sig.params.len())
+            };
+            self.err(
+                c.span,
+                format!("`{surface}.{prop}` takes {want} argument(s)"),
+            );
+        }
+        // A member whose result is a function of its
+        // arguments says so, and is the thing that knows what
+        // it accepts: the rule validates them, because the
+        // declared parameters cannot say "an array of promises
+        // of anything".
+        if let Some(t) = self.ret_rule(member, c) {
+            return t;
+        }
+        // A variadic member repeats its last parameter, which
+        // is what lets one line describe any number of them.
+        for (i, arg) in c.arguments.iter().enumerate() {
+            // A spread stands for however many arguments it
+            // holds, so only a variadic member can take one.
+            // Its expression is still typed either way, or the
+            // lambda inside it would never be recorded.
+            if let Argument::SpreadElement(sp) = arg {
+                let want = sig.params.last().cloned().unwrap_or(Ty::Num);
+                let t = self.tc_expr(&sp.argument, None);
+                if !member.is_variadic {
+                    self.err(
+                        sp.span,
+                        "a spread argument must either have a tuple type or be passed to a rest parameter",
+                    );
+                } else if let Some(e) = t.inner().clone().into_elem() {
+                    self.check_assign(sp.span, &e, &want);
+                } else {
+                    let shown = self.a.show(&t);
+                    self.err(
+                        sp.span,
+                        format!("a spread of `{shown}` is not an array or a tuple"),
+                    );
+                }
+                continue;
+            }
+            if let Some(e) = arg.as_expression() {
+                // A member that declares no parameters at all takes whatever
+                // it is given: `rest join()` is any number of segments and the
+                // constraint is the helper's rather than the table's. A `_`
+                // parameter says the same thing one argument at a time, which
+                // is what `util.types.isDate` takes.
+                let want = sig.params.get(i).or_else(|| sig.params.last()).cloned();
+                let Some(want) = want.filter(|w| *w != Ty::Void) else {
+                    self.tc_expr(e, None);
+                    continue;
+                };
+                let t = self.tc_expr(e, Some(&want));
+                // The same assignability the rest of the checker uses. This
+                // was `is_num()` when only `Math` and `String` reached here,
+                // which read "expected `string`, found `string`" the first
+                // time a surface with a string parameter did.
+                self.check_assign(e.span(), &t, &want);
+            }
+        }
+        sig.ret
+    }
+
     /// The result a member's rule computes, where it has one.
     ///
     /// Four call shapes reach the table -- a module function, a named import
@@ -1457,8 +1587,14 @@ impl<'a> Infer<'a> {
             Some(a) => a.params.iter().map(|t| self.resolve(t)).collect(),
             None => Vec::new(),
         };
+        let names: Vec<Option<String>> = c
+            .arguments
+            .iter()
+            .filter_map(|a| a.as_expression())
+            .map(written_name)
+            .collect();
         let answer = {
-            let mut cx = RetCtx { inf: self, args, type_args };
+            let mut cx = RetCtx { inf: self, args, type_args, names };
             rule(&mut cx)
         };
         Some(match answer {
@@ -1530,24 +1666,7 @@ impl<'a> Infer<'a> {
             // namespaces of its own.
             if matches!(&m.object, Expression::StaticMemberExpression(_)) {
                 if let Some(nested) = self.namespace_of(&m.object) {
-                    let Some(entry) = crate::api::find(nested, &prop) else {
-                        self.err(m.span, format!("`{nested}.{prop}` is not supported"));
-                        return Ty::Num;
-                    };
-                    if matches!(entry.lower, crate::api::Lower::Todo) {
-                        self.err(
-                            m.span,
-                            format!("`{nested}.{prop}` is declared but not implemented yet"),
-                        );
-                        return Ty::Num;
-                    }
-                    let sg = entry.sig(&Ty::Void);
-                    for arg in &c.arguments {
-                        if let Some(e) = arg.as_expression() {
-                            self.tc_expr(e, None);
-                        }
-                    }
-                    return sg.ret;
+                    return self.tc_surface_call(nested, &prop, c, m.span);
                 }
             }
             if let Some(dep) = self.module_of(&m.object) {
@@ -1758,89 +1877,14 @@ impl<'a> Infer<'a> {
                     // Anything else with a static half joins by being declared,
                     // rather than by growing an arm of its own here.
                     other if crate::api::has_surface(other) => {
-                        let surface = other;
-                        let Some(member) = crate::api::find(surface, &prop) else {
-                            self.err(m.span, format!("`{surface}.{prop}` is not supported"));
-                            return Ty::Num;
-                        };
-                        if matches!(member.lower, crate::api::Lower::Todo) {
-                            self.err(
-                                m.span,
-                                format!("`{surface}.{prop}` is declared and not built yet"),
-                            );
-                        }
-                        let sig = member.sig(&Ty::Void);
-                        let n = c.arguments.len();
-                        let ok = if member.is_variadic {
-                            n >= sig.min
-                        } else {
-                            n >= sig.min && n <= sig.params.len()
-                        };
-                        if !ok {
-                            let want = if member.is_variadic {
-                                format!("at least {}", sig.min)
-                            } else if sig.min == sig.params.len() {
-                                format!("{}", sig.min)
-                            } else {
-                                format!("{} to {}", sig.min, sig.params.len())
-                            };
-                            self.err(
-                                c.span,
-                                format!("`{surface}.{prop}` takes {want} argument(s)"),
-                            );
-                        }
-                        // A member whose result is a function of its
-                        // arguments says so, and is the thing that knows what
-                        // it accepts: the rule validates them, because the
-                        // declared parameters cannot say "an array of promises
-                        // of anything".
-                        if let Some(t) = self.ret_rule(member, c) {
-                            return t;
-                        }
-                        // A variadic member repeats its last parameter, which
-                        // is what lets one line describe any number of them.
-                        for (i, arg) in c.arguments.iter().enumerate() {
-                            // A spread stands for however many arguments it
-                            // holds, so only a variadic member can take one.
-                            // Its expression is still typed either way, or the
-                            // lambda inside it would never be recorded.
-                            if let Argument::SpreadElement(sp) = arg {
-                                let want = sig.params.last().cloned().unwrap_or(Ty::Num);
-                                let t = self.tc_expr(&sp.argument, None);
-                                if !member.is_variadic {
-                                    self.err(
-                                        sp.span,
-                                        "a spread argument must either have a tuple type or be passed to a rest parameter",
-                                    );
-                                } else if let Some(e) = t.inner().clone().into_elem() {
-                                    self.check_assign(sp.span, &e, &want);
-                                } else {
-                                    let shown = self.a.show(&t);
-                                    self.err(
-                                        sp.span,
-                                        format!("a spread of `{shown}` is not an array or a tuple"),
-                                    );
-                                }
-                                continue;
-                            }
-                            if let Some(e) = arg.as_expression() {
-                                let want = sig
-                                    .params
-                                    .get(i)
-                                    .or_else(|| sig.params.last())
-                                    .cloned()
-                                    .unwrap_or(Ty::Num);
-                                let t = self.tc_expr(e, Some(&want));
-                                // The same assignability the rest of the
-                                // checker uses. This was `is_num()` when only
-                                // `Math` and `String` reached here, which read
-                                // "expected `string`, found `string`" the
-                                // first time a surface with a string parameter
-                                // did.
-                                self.check_assign(e.span(), &t, &want);
-                            }
-                        }
-                        return sig.ret;
+                        // The table is the whole of what these are, arity and
+                        // lowering together. `Math` used to be two lists that
+                        // did not agree: `log10` was declared as an intrinsic
+                        // and refused here, because this one had never heard
+                        // of it. Anything else with a static half joins by
+                        // being declared, rather than by growing an arm of its
+                        // own here.
+                        return self.tc_surface_call(other, &prop, c, m.span);
                     }
                     _ => {}
                 }
