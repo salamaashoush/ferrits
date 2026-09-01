@@ -29,6 +29,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // handler runs, so both settle before they are handed over.
     rt("ts_msg_text", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_bytes", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_msg_blob", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_body_used", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // The other two ways a body leaves. `json` answers an `unknown`, which is
     // what a document read from outside the program is, so the module has to
@@ -81,6 +82,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_response_new", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_response_new_bytes", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_response_new_stream", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_response_new_blob", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // The one member of a `Response` init that is not a header. It throws,
     // because a status outside the range is a `RangeError` rather than a
     // response nobody can read.

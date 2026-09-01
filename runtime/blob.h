@@ -1,0 +1,28 @@
+// `Blob`, from the File API. What the rest of the runtime needs of one is the
+// bytes and the media type: a blob handed to `fetch` becomes a body, and a
+// body read back becomes a blob.
+#ifndef TS_BLOB_H
+#define TS_BLOB_H
+
+#include "rt.h"
+
+typedef struct TsBlob TsBlob;
+
+void ts_blob_dup(void *p);
+void ts_blob_drop(void *p);
+extern const TsElemOps ts_elem_blob;
+
+// One blob over bytes the caller already has, which is what a body read off a
+// wire is.
+TsBlob *tsi_blob_of(const char *p, int64_t n, TsString *type);
+
+// The parts, borrowed, in the order they were given. A blob keeps them rather
+// than one run because `stream()` yields one chunk per part and a program can
+// see that.
+int64_t tsi_blob_parts(const TsBlob *b);
+const char *tsi_blob_part(const TsBlob *b, int64_t i, int64_t *n);
+int64_t tsi_blob_size(const TsBlob *b);
+// Borrowed, and the caller takes a reference if it keeps it.
+TsString *tsi_blob_type(const TsBlob *b);
+
+#endif

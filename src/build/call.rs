@@ -1502,6 +1502,35 @@ impl<'a> Builder<'a> {
         Ok(None)
     }
 
+    /// A string option written out at the call, or the null pointer where it
+    /// was not written. The value may be any expression: what has to be
+    /// literal is the *name*, because a shape is interned per program and the
+    /// runtime has never seen one.
+    pub(in crate::build) fn literal_string(
+        &mut self,
+        arg: Option<&'a Expression<'a>>,
+        key: &str,
+        span: Span,
+    ) -> R<Operand> {
+        let Some(e) = arg else { return Ok(Operand::Const(Const::Undef)) };
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
+            return err(
+                self.file,
+                span,
+                format!("the options have to be written out at the call here, as `{{ {key}: \"x\" }}`"),
+            );
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+            if p.key.static_name().is_none_or(|n| n != key) {
+                continue;
+            }
+            let (rv, ty, repr) = self.expr(&p.value)?;
+            return Ok(self.materialise(rv, ty, repr));
+        }
+        Ok(Operand::Const(Const::Undef))
+    }
+
     pub(in crate::build) fn literal_flag(
         &mut self,
         arg: Option<&'a Expression<'a>>,

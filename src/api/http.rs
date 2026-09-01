@@ -271,7 +271,10 @@ members! {
         // have. A `Blob` is bytes plus a media type and a slice that shares
         // them; `FormData` is a multipart encoder over a multi-map whose
         // values are strings or blobs.
-        fn blob() -> _ = Lower::Todo;
+        // `blob()`, which is `bytes()` with the message's own `content-type`
+        // on it. The standard says exactly that, so there is no second rule
+        // here about which type a blob made out of a body has.
+        fn blob() -> (Promise<Blob>) = Lower::Rt("ts_msg_blob", &[Recv]);
         fn formData() -> _ = Lower::Todo;
     }
 
@@ -315,7 +318,10 @@ members! {
         fn json() -> (Promise<Unknown>) = Lower::Rt("ts_msg_json", &[Recv]);
         fn arrayBuffer() -> (Promise<ArrayBuffer>) =
             Lower::Rt("ts_msg_array_buffer", &[Recv]);
-        fn blob() -> _ = Lower::Todo;
+        // `blob()`, which is `bytes()` with the message's own `content-type`
+        // on it. The standard says exactly that, so there is no second rule
+        // here about which type a blob made out of a body has.
+        fn blob() -> (Promise<Blob>) = Lower::Rt("ts_msg_blob", &[Recv]);
         fn formData() -> _ = Lower::Todo;
     }
 

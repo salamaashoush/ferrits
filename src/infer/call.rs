@@ -568,6 +568,39 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// The same, for options whose values are strings.
+    fn check_str_options(&mut self, e: &'a Expression<'a>, allowed: &[&str], what: &str) {
+        let Expression::ObjectExpression(o) = e else {
+            self.err(
+                e.span(),
+                format!(
+                    "`{what}` options have to be written out here, as `{{ {}: \"x\" }}`",
+                    allowed[0]
+                ),
+            );
+            return;
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                self.err(e.span(), format!("`{what}` options take no spread"));
+                continue;
+            };
+            let Some(name) = p.key.static_name() else {
+                self.err(e.span(), format!("`{what}` options take a plain name"));
+                continue;
+            };
+            if !allowed.contains(&name.as_ref()) {
+                self.err(
+                    e.span(),
+                    format!("`{what}` has no `{name}` option; it takes {}", allowed.join(" and ")),
+                );
+                continue;
+            }
+            let got = self.tc_expr(&p.value, Some(&Ty::Str));
+            self.check_assign(p.value.span(), &got, &Ty::Str);
+        }
+    }
+
     fn check_flag_options(&mut self, e: &'a Expression<'a>, allowed: &[&str], what: &str) {
         let Expression::ObjectExpression(o) = e else {
             self.err(
@@ -1004,6 +1037,46 @@ impl<'a> Infer<'a> {
             }
             return Ty::AsyncResource;
         }
+        // `new Blob(parts, { type })`. The parts are an array whose elements
+        // are all strings, all bytes or all blobs; node's own type allows the
+        // three mixed in one array, and that is a union this compiler does not
+        // have, so a mixed literal is refused where it is written.
+        if cname == "Blob" {
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, None);
+                    let ok = match got.inner() {
+                        Ty::Array(el) => matches!(
+                            el.inner(),
+                            Ty::Str
+                                | Ty::StrLit(_)
+                                | Ty::StrSet(_)
+                                | Ty::TypedArray(_)
+                                | Ty::Blob
+                        ),
+                        _ => false,
+                    };
+                    if !ok {
+                        self.err(
+                            e.span(),
+                            format!(
+                                "`new Blob` takes an array of strings, of bytes or of \
+                                 blobs, and this is a `{}`",
+                                self.a.show(&got)
+                            ),
+                        );
+                    }
+                }
+                None => self.err(n.span, "`new Blob` needs its parts"),
+            }
+            if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                self.check_str_options(e, &["type"], "new Blob");
+            }
+            if n.arguments.len() > 2 {
+                self.err(n.span, "`new Blob` takes its parts and its options");
+            }
+            return Ty::Blob;
+        }
         // `new WebSocket(url)` and `new WebSocket(url, protocol)`. Node's
         // second argument is a string or a list of them; one is taken here and
         // a list is refused by name, because choosing between offered
@@ -1384,12 +1457,17 @@ impl<'a> Infer<'a> {
                 let got = self.tc_expr(e, None);
                 let ok = matches!(
                     got.inner(),
-                    Ty::Str | Ty::TypedArray(_) | Ty::ReadableStream(_)
+                    Ty::Str
+                        | Ty::StrLit(_)
+                        | Ty::StrSet(_)
+                        | Ty::TypedArray(_)
+                        | Ty::ReadableStream(_)
+                        | Ty::Blob
                 );
                 if !ok {
                     self.err(
                         e.span(),
-                        format!("`new Response` takes a string, a `Uint8Array` or a `ReadableStream` body here; this is a {}", self.a.show(&got)),
+                        format!("`new Response` takes a string, a `Uint8Array`, a `Blob` or a `ReadableStream` body here; this is a {}", self.a.show(&got)),
                     );
                 }
             }

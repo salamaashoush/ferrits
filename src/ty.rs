@@ -393,6 +393,10 @@ pub enum Ty {
     /// `AsyncResource`, which is the same context chain under node's other
     /// name: what it holds is the context in force where it was made.
     AsyncResource,
+    /// `Blob`, from the File API: immutable bytes and a media type. It keeps
+    /// the parts it was made from rather than one run of them, because
+    /// `stream()` yields one chunk per part and a program can see that.
+    Blob,
     /// A WebSocket, RFC 6455, on either side of the connection. One type for
     /// both because what may be asked of them does not differ: the direction
     /// decides which frames are masked and nothing above the wire can see it.
@@ -1011,6 +1015,7 @@ impl std::fmt::Display for Ty {
             Ty::AsyncLocalStorage(v) => write!(f, "AsyncLocalStorage<{v}>"),
             Ty::AsyncResource => f.write_str("AsyncResource"),
             Ty::WebSocket => f.write_str("WebSocket"),
+            Ty::Blob => f.write_str("Blob"),
             Ty::Channel(v) => write!(f, "Channel<{v}>"),
             Ty::TracingChannel(v) => write!(f, "TracingChannel<{v}>"),
             Ty::TextEncoder => f.write_str("TextEncoder"),
@@ -1144,6 +1149,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::StringDecoder, Some("StringDecoder.prototype"), ("ts_coder_dup", "ts_coder_drop"), "@ts_elem_coder"),
     b(Ty::AsyncResource, Some("AsyncResource.prototype"), ("ts_async_resource_dup", "ts_async_resource_drop"), "@ts_elem_alsframe"),
     b(Ty::WebSocket, Some("WebSocket.prototype"), ("ts_ws_dup", "ts_ws_drop"), "@ts_elem_ws"),
+    b(Ty::Blob, Some("Blob.prototype"), ("ts_blob_dup", "ts_blob_drop"), "@ts_elem_blob"),
     b(Ty::WritableController, Some("WritableStreamDefaultController.prototype"), ("ts_writable_dup", "ts_writable_drop"), "@ts_elem_writable"),
     b(Ty::TextDecoderStream, Some("TextDecoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),
     b(Ty::TextEncoderStream, Some("TextEncoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),

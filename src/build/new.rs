@@ -211,6 +211,42 @@ impl<'a> Builder<'a> {
             self.used_rt.insert("ts_async_resource_new");
             return Ok((rv, Ty::AsyncResource, Repr::F64));
         }
+        // `new Blob(parts, { type })`. Which of the three helpers this is comes
+        // from the array's element type, which the checker settled: a runtime
+        // that had to work it out would need the element's tag, and an array of
+        // strings does not carry one.
+        if cname == "Blob" {
+            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(self.file, n.span, "`new Blob` needs its parts");
+            };
+            let (rv, ty, repr) = self.expr(e)?;
+            let parts = self.materialise(rv, ty.clone(), repr);
+            let helper = match ty.inner() {
+                Ty::Array(el) => match el.inner() {
+                    Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => "ts_blob_from_strings",
+                    Ty::TypedArray(_) => "ts_blob_from_bytes",
+                    Ty::Blob => "ts_blob_from_blobs",
+                    other => {
+                        return err(
+                            self.file,
+                            n.span,
+                            format!("`new Blob` cannot take an array of `{other}`"),
+                        )
+                    }
+                },
+                other => {
+                    return err(
+                        self.file,
+                        n.span,
+                        format!("`new Blob` takes an array of parts and this is a `{other}`"),
+                    )
+                }
+            };
+            let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+            let ty_opt = self.literal_string(opts, "type", n.span)?;
+            let rv = self.rt_call(helper, vec![parts, ty_opt], Ty::Blob, Repr::F64);
+            return Ok((rv, Ty::Blob, Repr::F64));
+        }
         // `new WebSocket(url[, protocol])`. The connect is started here and
         // the socket comes back at once in its connecting state, which is what
         // makes `open` an event rather than a promise: node's is the same
@@ -493,6 +529,7 @@ impl<'a> Builder<'a> {
                         // chunked and a chunk at a time. That is what makes a
                         // large answer not a large allocation.
                         Ty::ReadableStream(_) => "ts_response_new_stream",
+                        Ty::Blob => "ts_response_new_blob",
                         _ => "ts_response_new",
                     };
                     self.materialise(rv, ty, repr)

@@ -33,6 +33,7 @@
 // is above one when the handler returns is detached: every slice is copied and
 // the object stops borrowing. That is a real copy, and it happens exactly when
 // a program asked for it.
+#include "blob.h"
 #include "http.h"
 
 #include "async.h"
@@ -1272,6 +1273,47 @@ void tsi_msg_set_status_text(TsMessage *m, const char *text, size_t len) {
 
 void tsi_msg_set_redirected(TsMessage *m) { m->redirected = 1; }
 
+// The `content-type` a body carries, which is what a blob made out of it takes
+// as its own type. Null where the message has none, which is what the standard
+// says a blob with no type is.
+//
+// The caller owns what comes back and lets go of it: the blob normalises the
+// text into a string of its own rather than keeping this one, so handing it
+// over would leak one per read.
+static TsString *msg_content_type(TsMessage *m) {
+  if (!m->headers) return NULL;
+  int32_t i = headers_find(m->headers, "content-type", 12);
+  if (i < 0) return NULL;
+  return str_of(m->headers->rows[i].value, (size_t)m->headers->rows[i].value_len);
+}
+
+// `blob()`, which is `bytes()` with the message's own `content-type` on it.
+// The standard says exactly that: the blob's type is the body's, lower-cased,
+// and empty where there is none.
+TsPromise *ts_msg_blob(TsMessage *m) {
+  TsPromise *p = tsi_promise_for(&ts_elem_blob);
+  const char *no = msg_unreadable(m);
+  if (no) {
+    tsi_promise_settle_error(p, no);
+    return p;
+  }
+  if (m->filler) {
+    m->fill_ops->await_body(m->filler, m, p, TS_BODY_AS_BLOB);
+    return p;
+  }
+  TsArray *a = msg_whole_bytes(m);
+  if (!a) {
+    tsi_promise_settle_error(p, "Body is unusable: Body has already been read");
+    return p;
+  }
+  TsString *type = msg_content_type(m);
+  TsBlob *b = tsi_blob_of(a->data, a->len, type);
+  if (type) ts_str_drop(type);
+  ts_array_drop(a);
+  tsi_promise_settle_ptr(p, b);
+  return p;
+}
+
 TsPromise *ts_msg_bytes(TsMessage *m) {
   TsPromise *p = tsi_promise_for_array();
   const char *no = msg_unreadable(m);
@@ -1340,6 +1382,31 @@ TsMessage *ts_response_new_bytes(TsArray *body) {
 // one body that goes out chunked, a chunk at a time as the stream produces
 // them. That is what makes a large answer not a large allocation: nothing here
 // ever holds more of it than one chunk.
+// `new Response(blob)`. The bytes are copied, exactly as a `BufferSource`
+// body is, and the `content-type` is the blob's own where it has one: the
+// standard says a blob body sets the type from the blob and leaves it unset
+// where the blob has none.
+TsMessage *ts_response_new_blob(TsBlob *body) {
+  TsMessage *m = msg_new();
+  if (!body) return m;
+  int64_t n = tsi_blob_size(body);
+  char *bytes = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
+  int64_t at = 0;
+  for (int64_t i = 0; i < tsi_blob_parts(body); i++) {
+    int64_t plen = 0;
+    const char *p = tsi_blob_part(body, i, &plen);
+    memcpy(bytes + at, p, (size_t)plen);
+    at += plen;
+  }
+  bytes[at] = '\0';
+  m->body = tsi_str_known(bytes, at, at);
+  TsString *type = tsi_blob_type(body);
+  if (type && type->len) {
+    tsi_msg_set_header(m, "content-type", 12, tsi_bytes(type), (size_t)type->len);
+  }
+  return m;
+}
+
 TsMessage *ts_response_new_stream(TsStream *body) {
   TsMessage *m = msg_new();
   if (body) {
@@ -1700,6 +1767,12 @@ void tsi_msg_body_settled(TsMessage *m) {
     case TS_BODY_AS_BUFFER:
       tsi_promise_settle_ptr(p, tsi_buffer_of(raw, n));
       break;
+    case TS_BODY_AS_BLOB: {
+      TsString *type = msg_content_type(m);
+      tsi_promise_settle_ptr(p, tsi_blob_of(raw, n, type));
+      if (type) ts_str_drop(type);
+      break;
+    }
     case TS_BODY_AS_JSON:
       msg_settle_json(p, raw ? str_utf8(raw, (size_t)n) : ts_str_new_lit(""));
       break;

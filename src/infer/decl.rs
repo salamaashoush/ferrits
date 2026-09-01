@@ -1965,6 +1965,21 @@ impl<'a> Infer<'a> {
                     "URL" => return Ty::Url,
                     "URLSearchParams" => return Ty::SearchParams,
                     "Headers" => return Ty::Headers,
+                    "Blob" => return Ty::Blob,
+                    // The types this compiler grew for the network surface.
+                    // A name that cannot be written in an annotation is a
+                    // value a program cannot pass to a function of its own,
+                    // which is what these lines are for.
+                    "WebSocket" => return Ty::WebSocket,
+                    "StringDecoder" => return Ty::StringDecoder,
+                    "AsyncResource" => return Ty::AsyncResource,
+                    "AsyncLocalStorage" => {
+                        return Ty::AsyncLocalStorage(Box::new(arg(self, 0)))
+                    }
+                    "Channel" => return Ty::Channel(Box::new(arg(self, 0))),
+                    "TracingChannel" => {
+                        return Ty::TracingChannel(Box::new(arg(self, 0)))
+                    }
                     "TextDecoder" => return Ty::TextDecoder,
                     "TextEncoder" => return Ty::TextEncoder,
                     // The bytes with nothing said about how to read them, and

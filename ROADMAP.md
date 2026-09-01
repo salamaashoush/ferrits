@@ -875,9 +875,18 @@ server and the client answer the same two questions about a body that is still
 arriving and neither names the other. `examples/extensions/fetch_stream.ts` is
 what says the chunks arrive as they land.
 
-What is not built is what needs a type: `blob()` and `formData()` are declared
-and refused by name, a `Blob` being bytes plus a media type and a slice that
-shares them and `FormData` a multipart encoder over a multi-map. `redirect:
+`Blob` is built, and with it `blob()` on both messages and a `Blob` as a
+`Response`'s body. It keeps the parts it was made from rather than one run of
+them, because that is observable: `stream()` yields one chunk per part and a
+slice keeps the parts it spans, so `blob.slice(0, 8)` over two parts streams as
+two chunks. The type is lower-cased where every byte is one the standard allows
+and empty where any is not, with no check that it is a media type at all, which
+is the standard's own rule. A slice copies rather than sharing, which nothing
+observable follows from, a blob being immutable, and which is what keeps
+`NEXT-IO.md` stage 11's aliasing decision out of it.
+
+What is not built is what still needs a type: `formData()` is declared and
+refused by name, being a multipart encoder over a multi-map. `redirect:
 "error"` is refused for a different reason, that it would need a rejection this
 cannot tell from a failure. `Headers.forEach` is built: it is `entries()` with
 the pair the other way round, the value first and the name second, over a

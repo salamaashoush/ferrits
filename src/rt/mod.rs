@@ -142,6 +142,7 @@ impl Rt {
 mod array;
 mod arraybuffer;
 mod bigint;
+mod blob;
 mod buffer;
 mod bytes;
 mod collection;
@@ -183,6 +184,7 @@ static TABLES: &[&[Rt]] = &[
     array::MEMBERS,
     arraybuffer::MEMBERS,
     bigint::MEMBERS,
+    blob::MEMBERS,
     buffer::MEMBERS,
     bytes::MEMBERS,
     collection::MEMBERS,

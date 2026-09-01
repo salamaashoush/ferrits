@@ -48,6 +48,7 @@ enum {
   TS_BODY_AS_BYTES = 1,
   TS_BODY_AS_JSON = 2,
   TS_BODY_AS_BUFFER = 3,
+  TS_BODY_AS_BLOB = 4,
 };
 
 // Who is still filling a body, as a table the message holds rather than as

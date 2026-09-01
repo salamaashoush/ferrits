@@ -381,6 +381,7 @@ macro_rules! t {
     ($r:expr, StringDecoder) => { Ty::StringDecoder };
     ($r:expr, AsyncResource) => { Ty::AsyncResource };
     ($r:expr, WebSocket) => { Ty::WebSocket };
+    ($r:expr, Blob) => { Ty::Blob };
     // A `node:diagnostics_channel` channel of whatever the receiver carries,
     // which is what the five a tracing channel holds are: one line each rather
     // than a rule, the receiver being enough to say it.
@@ -584,6 +585,7 @@ mod wasm;
 mod assert;
 mod async_hooks;
 mod bigint;
+mod blob;
 mod buffer;
 mod bytes;
 mod child_process;
@@ -653,6 +655,7 @@ static TABLES: &[&[Member]] = &[
     assert::MEMBERS,
     async_hooks::MEMBERS,
     bigint::MEMBERS,
+    blob::MEMBERS,
     buffer::MEMBERS,
     bytes::MEMBERS,
     child_process::MEMBERS,
