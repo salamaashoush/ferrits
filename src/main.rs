@@ -910,21 +910,88 @@ fn object_cache(units: &[&Unit], tag: &str) -> PathBuf {
         return cache;
     }
 
+    // One builder at a time, across processes.
+    //
+    // The bound below is per process, and the gates run many of these at
+    // once: `test.sh`, `conformance.sh` and the `sanitize` recipe each compile
+    // as many programs in parallel as the machine has cores. On a cold cache
+    // every one of them misses, so every one of them compiles the whole
+    // runtime, and bounding each at the core count still asks for the core
+    // count squared. Whoever creates this directory does the work and the rest
+    // wait for what it produces, which also removes the duplicated work.
+    //
+    // `create_dir` is the primitive because it either creates or fails with no
+    // window between the two, and it needs nothing this project forbids.
+    let lock = cache.with_extension("lock");
+    if std::fs::create_dir(&lock).is_err() {
+        // Someone else holds the same key. Wait for their answer rather than
+        // racing them for the memory. Past the cap, assume the holder died and
+        // build anyway: that is the slow path rather than a wrong one.
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(600) {
+            if units.iter().all(|u| cache.join(&u.obj).is_file()) {
+                return cache;
+            }
+            if !lock.is_dir() {
+                // The holder finished between the check above and this one, so
+                // look once more before deciding to do the work again. Without
+                // the second look fifteen waiters all lose that race at once,
+                // which is most of the duplicated compiling this exists to
+                // remove.
+                if units.iter().all(|u| cache.join(&u.obj).is_file()) {
+                    return cache;
+                }
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
     let staging = cache.with_extension(format!("{}", std::process::id()));
     if let Err(e) = std::fs::create_dir_all(&staging) {
+        let _ = std::fs::remove_dir(&lock);
         fail(&format!("creating {}: {e}", staging.display()));
     }
 
-    // Every unit at once, rather than one after another. These are independent
-    // translation units and nothing about one is needed to compile the next,
-    // so doing them in turn was one core's worth of work on a machine with
-    // many. The longest is started first so the short ones fill in behind it.
+    // Several at once rather than one after another, but never more than the
+    // machine has cores for. These are independent translation units and
+    // nothing about one is needed to compile the next, so doing them in turn
+    // was one core's worth of work on a machine with many; doing all of them
+    // at once is worse, and the bound is what this got wrong.
+    //
+    // It used to spawn every unit and then wait, which was fine at the 41
+    // units this had before a TLS stack was vendored. BoringSSL makes it 449,
+    // and the gates run 32 builds at a time, so a cold cache asked for about
+    // fourteen thousand concurrent clang processes. What that does on a
+    // 60 GB machine is exhaust memory, take the OOM killer through the
+    // session, and stop the machine: it did, three times.
+    //
+    // The longest unit is started first so the short ones fill in behind it.
     let mut order: Vec<usize> = (0..units.len()).collect();
     order.sort_by_key(|&i| {
         std::fs::metadata(&units[i].src).map(|m| std::cmp::Reverse(m.len())).ok()
     });
+    let jobs = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
     let mut running: Vec<(usize, std::process::Child)> = Vec::new();
+    let mut done = |slot: (usize, std::process::Child)| {
+        let (i, mut child) = slot;
+        match child.wait() {
+            Ok(s) if s.success() => {}
+            Ok(_) => {
+                let _ = std::fs::remove_dir(&lock);
+                fail(&format!("clang failed to compile {}", units[i].src.display()))
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir(&lock);
+                fail(&format!("could not wait for clang: {e}"))
+            }
+        }
+    };
     for &i in &order {
+        // Oldest first, which is the one most likely to have finished. Waiting
+        // on it rather than polling keeps this loop off the processor.
+        if running.len() >= jobs {
+            done(running.remove(0));
+        }
         let u = units[i];
         match Command::new(clang())
             .args(&u.flags)
@@ -936,18 +1003,21 @@ fn object_cache(units: &[&Unit], tag: &str) -> PathBuf {
             .spawn()
         {
             Ok(child) => running.push((i, child)),
-            Err(e) => fail(&format!("could not run clang: {e}")),
+            Err(e) => {
+                let _ = std::fs::remove_dir(&lock);
+                fail(&format!("could not run clang: {e}"))
+            }
         }
     }
-    for (i, mut child) in running {
-        match child.wait() {
-            Ok(s) if s.success() => {}
-            Ok(_) => fail(&format!("clang failed to compile {}", units[i].src.display())),
-            Err(e) => fail(&format!("could not wait for clang: {e}")),
-        }
+    for slot in running {
+        done(slot);
     }
     let _ = std::fs::create_dir_all(cache.parent().unwrap_or(&cache));
-    if std::fs::rename(&staging, &cache).is_err() && !cache.is_dir() {
+    let renamed = std::fs::rename(&staging, &cache).is_ok();
+    // Released after the rename, so a waiter sees a finished cache rather than
+    // a half-populated staging directory.
+    let _ = std::fs::remove_dir(&lock);
+    if !renamed && !cache.is_dir() {
         return staging;
     }
     cache
@@ -974,9 +1044,9 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 37] = [
+const RUNTIME_UNITS: [&str; 38] = [
     "core.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
-    "bigint.c", "buffer.c", "except.c", "personality.c",
+    "bigint.c", "buffer.c", "except.c", "personality.c", "crypto.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c",
     "url.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
     "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c",
