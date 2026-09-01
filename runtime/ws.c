@@ -207,6 +207,12 @@ struct TsWs {
   int32_t close_code;
   TsString *close_reason;
   int32_t clean;
+  // Set on the end that answered a close and must hang up once its answer is
+  // on the wire, which RFC 6455 5.5.1 makes the server's job: "the server MUST
+  // close the underlying TCP connection immediately; the client SHOULD wait
+  // for the server to close the connection". The answer is queued rather than
+  // written, so this is what carries the decision to `ws_write_settled`.
+  int32_t close_after_write;
 
   TsListener *on_open;
   TsListener *on_message;
@@ -236,6 +242,7 @@ struct TsWs {
 static void ws_pump(TsWs *w);
 static void ws_fail(TsWs *w, uint16_t code, const char *why);
 static void ws_finish(TsWs *w);
+static void ws_close_arm(TsWs *w);
 
 // ------------------------------------------------------------- the object
 
@@ -926,16 +933,22 @@ static int ws_one_frame(TsWs *w, size_t off, size_t *used) {
         return -1;
       }
     }
-    // Which end started the handshake decides what happens next, and it is
-    // the difference between a close that ends here and one that waits.
+    // Both directions have now said close, and which end hangs up is not
+    // which end asked. RFC 6455 5.5.1: "the server MUST close the underlying
+    // TCP connection immediately; the client SHOULD wait for the server to
+    // close the connection." So the direction decides it and nothing else
+    // does.
     //
-    // The end that sent the first close frame closes the connection once the
-    // peer's answer arrives; the end that is answering waits for that, because
-    // the `close` event is about the *connection* being closed and not about
-    // the frame. Node's client does exactly this: it answers, waits, and fires
-    // `close` when the socket ends. Firing it on the answer put the two events
-    // in the wrong order against every peer.
-    int initiated = w->close_sent;
+    // This used to turn on who started the handshake, which is the rule for a
+    // *client* applied to both ends. Against node's own `WebSocket`, which
+    // waits, that left the connection with nobody to hang it up: the client
+    // sat in `CLOSING` until `closeTimeout` expired thirty seconds later.
+    // Nothing in this repository could see it, both ends here being this
+    // implementation and one of them always giving up first.
+    //
+    // The `close` event is about the *connection* closing and not about the
+    // frame, which is why the waiting end fires it from the read that ends
+    // rather than from the answer that arrives.
     w->close_code = code;
     if (w->close_reason) ts_str_drop(w->close_reason);
     w->close_reason = reason ? reason : ts_str_new_lit("");
@@ -944,8 +957,16 @@ static int ws_one_frame(TsWs *w, size_t off, size_t *used) {
     // what the standard allows: a reason is the initiator's to give.
     ws_send_close(w, code == 1005 ? 1000 : code, NULL, 0);
     w->state = WS_CLOSING;
+    if (w->is_client) {
+      // The peer's hang-up is what ends this, and a peer that never sends one
+      // is what `closeTimeout` is for. Armed here as well as in `close`,
+      // because the end that answered never went through `close` at all.
+      ws_close_arm(w);
+    } else {
+      w->close_after_write = 1;
+    }
     ws_pump(w);
-    if (initiated) ws_finish(w);
+    if (w->close_after_write && !w->writing) ws_finish(w);
     return 1;
   }
 
@@ -1172,6 +1193,13 @@ static void ws_write_settled(void *p) {
   // sent: node's client reports the received pair and answers with a code and
   // no reason, so an end that reported its own would disagree with every peer
   // that echoes only the code. Finishing here was that bug.
+  //
+  // The one end that does finish here is a server whose answer has just gone
+  // out: both directions have said close, and the hang-up is its own.
+  if (w->close_after_write && !ws_out_len(w)) {
+    ws_finish(w);
+    return;
+  }
   ws_pump(w);
 }
 
