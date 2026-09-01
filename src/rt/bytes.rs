@@ -51,7 +51,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // the element size, which is what the allocation needs, and the `TsPrim`
     // tag, which is what the store needs: `Int8Array` and `Uint8Array` are one
     // byte each and do not convert alike.
-    rt("ts_bytes_from_array", "ptr", &["ptr", "i64", "i32"], Flag::NOUNWIND),
+    // The last argument is which representation the source payload is in.
+    // Assuming it was a double read an `i64` element as a denormal and stored
+    // a zero, which is what `new Uint8Array([1, 2, 255])` answered.
+    rt("ts_bytes_from_array", "ptr", &["ptr", "i64", "i32", "i32"], Flag::NOUNWIND),
     // `set` across widths, and from a `number[]`, which is eight-byte doubles
     // and so the `F64` width by another name. The same-width case is a
     // `memmove` and does not come here.

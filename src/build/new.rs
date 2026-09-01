@@ -477,12 +477,18 @@ impl<'a> Builder<'a> {
             {
                 let (arv, at, ar) = self.expr(e)?;
                 let src = self.materialise(arv, at, ar);
+                // Which representation the source payload is in, which the
+                // helper cannot work out: a `number` element is an `i64` where
+                // nothing needed the fraction, and reading one as a double
+                // stores a zero.
+                let src_int = self.a.elem_repr(&Ty::Num) == Repr::Int;
                 let rv = self.rt_call(
                     "ts_bytes_from_array",
                     vec![
                         src,
                         Operand::Const(Const::Int(p.size())),
                         Operand::Const(Const::Int(p.tag())),
+                        Operand::Const(Const::Bool(src_int)),
                     ],
                     ty.clone(),
                     Repr::F64,

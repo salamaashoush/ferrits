@@ -637,14 +637,29 @@ TsArray *ts_bytes_from_base64(TsString *s, int32_t url, int32_t chunk) {
 // this width converts. `new Int32Array([1, 2, 3])` and `Int32Array.from(xs)`
 // are the same operation; `of` is the same again with the values written out
 // at the call, which the compiler has already packed into an array.
-TsArray *ts_bytes_from_array(TsArray *src, int64_t elem_size, int32_t width) {
+// The values of a `number[]`, converted at this width.
+//
+// `src_int` is which representation the source payload is in, and it has to be
+// passed rather than assumed: representation selection stores a `number` as an
+// `i64` where nothing needs the fraction, and reading one of those as a double
+// gives a denormal that truncates to zero. `new Uint8Array([1, 2, 255])` was
+// three zeros for exactly that reason, which is a wrong answer with nothing to
+// say it was one, and `--strict-f64` was the only mode it worked in.
+TsArray *ts_bytes_from_array(TsArray *src, int64_t elem_size, int32_t width,
+                             int32_t src_int) {
   TsPrim p = (TsPrim)width;
   int64_t n = src ? src->len : 0;
   TsArray *out = ts_array_new(elem_size, n, NULL);
   const char *from = src ? src->data : NULL;
   for (int64_t i = 0; i < n; i++) {
     double v;
-    memcpy(&v, from + i * 8, sizeof v);
+    if (src_int) {
+      int64_t whole;
+      memcpy(&whole, from + i * 8, sizeof whole);
+      v = (double)whole;
+    } else {
+      memcpy(&v, from + i * 8, sizeof v);
+    }
     tsi_prim_store(out->data + i * out->elem_size, p, v);
   }
   return out;

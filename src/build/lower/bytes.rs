@@ -277,12 +277,14 @@ pub fn static_from<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)>
         b.materialise(rv, t, r)
     };
     let ty = Ty::TypedArray(p);
+    let src_int = b.a.elem_repr(&Ty::Num) == Repr::Int;
     let rv = b.rt_call(
         "ts_bytes_from_array",
         vec![
             src,
             Operand::Const(Const::Int(p.size())),
             Operand::Const(Const::Int(p.tag())),
+            Operand::Const(Const::Bool(src_int)),
         ],
         ty.clone(),
         Repr::F64,
