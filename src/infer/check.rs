@@ -1301,12 +1301,17 @@ impl<'a> Infer<'a> {
     fn predicted_ty(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
         let Expression::CallExpression(c) = e else { return None };
         let m = match &c.callee {
-            // `createServer(...)` imported by name.
-            Expression::Identifier(id) => {
-                let sym = self.sym_of(id)?;
-                let (module, member) = self.a.imports.get(&sym)?.clone();
-                crate::api::find(&module, &member)?
-            }
+            // `createServer(...)` imported by name, and `setInterval(...)`,
+            // which is a global and so has no symbol to look up at all: a name
+            // that binds to nothing is one of the free functions, and those are
+            // the surface with no name.
+            Expression::Identifier(id) => match self.sym_of(id) {
+                Some(sym) => {
+                    let (module, member) = self.a.imports.get(&sym)?.clone();
+                    crate::api::find(&module, &member)?
+                }
+                None => crate::api::find("", id.name.as_str())?,
+            },
             // `http.createServer(...)` through the module object.
             Expression::StaticMemberExpression(m) => {
                 let Some(Dep::Builtin(module)) = self.module_of(&m.object) else {

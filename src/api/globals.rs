@@ -51,7 +51,18 @@ members! {
         // The conversion, which refuses a number that is not an integer: there
         // is no rounding here and `BigInt(1.5)` is a `RangeError` in node.
         fn BigInt(Num) -> BigInt = Lower::Rt("ts_bigint_from_f64", &[At(0)]);
-        fn setTimeout((Fn() -> Void), Num) -> Void = Lower::Custom(crate::build::lower::globals::call);
+        // Node answers a `Timeout` rather than a number, and so does this: a
+        // number would have to be looked up in a table the loop does not keep,
+        // and `clearTimeout` is what the answer is for.
+        opt1 setTimeout((Fn() -> Void), Num) -> Timeout =
+            Lower::Custom(crate::build::lower::globals::call);
+        opt1 setInterval((Fn() -> Void), Num) -> Timeout =
+            Lower::Custom(crate::build::lower::globals::call);
+        // One operation under two names, which is what node's are: either
+        // name clears either kind, and clearing one that has already fired is
+        // a no-op rather than an error.
+        fn clearTimeout(Timeout) -> Void = Lower::Rt("ts_clear_timeout", &[At(0)]);
+        fn clearInterval(Timeout) -> Void = Lower::Rt("ts_clear_timeout", &[At(0)]);
         fn queueMicrotask((Fn() -> Void)) -> Void = Lower::Custom(crate::build::lower::globals::call);
 
         // The HTTP client, over the request writer, response parser and pool
@@ -65,9 +76,6 @@ members! {
         opt1 fetch(_, _) -> (Promise<Response>) from fetch_ty =
             Lower::Custom(crate::build::lower::httpc::fetch);
 
-        opt1 setInterval((Fn() -> Void), Num) -> Num = Lower::Todo;
-        fn clearTimeout(Num) -> Void = Lower::Todo;
-        fn clearInterval(Num) -> Void = Lower::Todo;
         fn structuredClone(Str) -> Str = Lower::Todo;
 
         // One helper per direction, and a flag for which of the two members it
@@ -89,3 +97,31 @@ members! {
         fn atob(Str) -> Str = Lower::Rt("ts_base64_decode", &[At(0)]);
     }
 }
+
+/// `Timeout`, which is what `setTimeout` and `setInterval` answer.
+///
+/// It is not printable here and that is deliberate rather than missing: node
+/// prints one as its internals, including `_idleStart`, which is a clock
+/// reading, so no two runs of node agree with each other about it and bun
+/// prints something else again. `console.log` says so by name rather than
+/// answering a third thing.
+mod timeout {
+    use super::super::*;
+
+    members! {
+        "Timeout.prototype" {
+            // A timer that is not referenced still fires if the loop is up for
+            // another reason; what it does not do is keep the loop up by
+            // itself, which is the whole of what node's `unref` means.
+            fn unref() -> Self = Lower::Custom(crate::build::lower::globals::timer);
+            fn ref() -> Self = Lower::Custom(crate::build::lower::globals::timer);
+            fn hasRef() -> Bool = Lower::Rt("ts_timeout_has_ref", &[Recv]);
+            // Restarts the timer from now with the delay it was made with. One
+            // that has already fired stays fired, which is node's answer too.
+            fn refresh() -> Self = Lower::Custom(crate::build::lower::globals::timer);
+        }
+    }
+}
+
+/// The two tables this file declares, so `TABLES` carries one entry per file.
+pub static ALL: &[&[Member]] = &[MEMBERS, timeout::MEMBERS];

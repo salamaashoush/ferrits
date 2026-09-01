@@ -975,6 +975,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::AsyncResource
         | Ty::WebSocket
         | Ty::Blob
+        | Ty::Timeout
         | Ty::Channel(_)
         | Ty::TracingChannel(_)
         | Ty::ReadableStream(_)

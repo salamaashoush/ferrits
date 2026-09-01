@@ -382,6 +382,7 @@ macro_rules! t {
     ($r:expr, AsyncResource) => { Ty::AsyncResource };
     ($r:expr, WebSocket) => { Ty::WebSocket };
     ($r:expr, Blob) => { Ty::Blob };
+    ($r:expr, Timeout) => { Ty::Timeout };
     // A `node:diagnostics_channel` channel of whatever the receiver carries,
     // which is what the five a tracing channel holds are: one line each rather
     // than a rule, the receiver being enough to say it.
@@ -672,6 +673,7 @@ static TABLES: &[&[Member]] = &[
     fs::MEMBERS,
     fs_promises::MEMBERS,
     globals::MEMBERS,
+    globals::ALL[1],
     globalthis::MEMBERS,
     http::MEMBERS,
     http2::MEMBERS,

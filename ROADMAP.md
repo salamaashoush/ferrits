@@ -463,6 +463,25 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       and `rc-test.sh` checks the pair. That found six more decoders that
       allocate a worst case and free by what they used
 
+**1d. The timers, and the handle that makes one cancellable.** `setTimeout`
+answered nothing, so a timer could be armed and never cleared and
+`setInterval` could not exist at all. It answers a `Timeout` now, which is
+node's own shape: a number would have to be looked up in a table the loop does
+not keep. `setInterval`, `clearTimeout`, `clearInterval`, `ref`, `unref`,
+`hasRef` and `refresh` are all built on it.
+
+A repeating timer is armed again after its callback returns rather than on a
+fixed grid, which is node's rule: one whose callback takes longer than the
+period does not queue its next call behind itself. An `unref`'d timer still
+fires if the loop is up for another reason and no longer keeps the loop up by
+itself, which is the whole of what `unref` means and is a question `timers_live`
+now asks per timer rather than counting them.
+
+Printing one is refused by name. Node prints a `Timeout` as its internals,
+including `_idleStart`, which is a clock reading, so no two runs of node agree
+with each other about it and bun prints something else again; `console.log` says
+so rather than answering a third thing.
+
 ## Not implemented
 
 These are compile errors with a specific message, never silent divergence:

@@ -393,6 +393,10 @@ pub enum Ty {
     /// `AsyncResource`, which is the same context chain under node's other
     /// name: what it holds is the context in force where it was made.
     AsyncResource,
+    /// What `setTimeout` and `setInterval` answer and what `clearTimeout`
+    /// takes. Node's is an object rather than a number, and so is this one:
+    /// a number would have to be looked up in a table the loop does not keep.
+    Timeout,
     /// `Blob`, from the File API: immutable bytes and a media type. It keeps
     /// the parts it was made from rather than one run of them, because
     /// `stream()` yields one chunk per part and a program can see that.
@@ -1016,6 +1020,7 @@ impl std::fmt::Display for Ty {
             Ty::AsyncResource => f.write_str("AsyncResource"),
             Ty::WebSocket => f.write_str("WebSocket"),
             Ty::Blob => f.write_str("Blob"),
+            Ty::Timeout => f.write_str("Timeout"),
             Ty::Channel(v) => write!(f, "Channel<{v}>"),
             Ty::TracingChannel(v) => write!(f, "TracingChannel<{v}>"),
             Ty::TextEncoder => f.write_str("TextEncoder"),
@@ -1150,6 +1155,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::AsyncResource, Some("AsyncResource.prototype"), ("ts_async_resource_dup", "ts_async_resource_drop"), "@ts_elem_alsframe"),
     b(Ty::WebSocket, Some("WebSocket.prototype"), ("ts_ws_dup", "ts_ws_drop"), "@ts_elem_ws"),
     b(Ty::Blob, Some("Blob.prototype"), ("ts_blob_dup", "ts_blob_drop"), "@ts_elem_blob"),
+    b(Ty::Timeout, Some("Timeout.prototype"), ("ts_timeout_dup", "ts_timeout_drop"), "@ts_elem_timeout"),
     b(Ty::WritableController, Some("WritableStreamDefaultController.prototype"), ("ts_writable_dup", "ts_writable_drop"), "@ts_elem_writable"),
     b(Ty::TextDecoderStream, Some("TextDecoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),
     b(Ty::TextEncoderStream, Some("TextEncoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),

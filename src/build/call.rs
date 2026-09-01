@@ -847,7 +847,7 @@ impl<'a> Builder<'a> {
                 );
                 Ok(Some((rv, ty, repr)))
             }
-            "setTimeout" | "queueMicrotask" => {
+            "setTimeout" | "setInterval" | "queueMicrotask" => {
                 let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                     return err(self.file, c.span, format!("`{name}` needs a callback"));
                 };
@@ -875,13 +875,13 @@ impl<'a> Builder<'a> {
                     }
                     None => Operand::Const(Const::F64(0f64.to_bits())),
                 };
-                let rv = self.rt_call("ts_set_timeout", vec![cb, ms], Ty::Void, Repr::Int);
-                self.emit(StmtKind::Eval(rv));
-                Ok(Some((
-                    RValue::Use(Operand::Const(Const::Undef)),
-                    Ty::Void,
-                    Repr::Int,
-                )))
+                let helper = if name == "setInterval" {
+                    "ts_set_interval"
+                } else {
+                    "ts_set_timeout"
+                };
+                let rv = self.rt_call(helper, vec![cb, ms], Ty::Timeout, Repr::F64);
+                Ok(Some((rv, Ty::Timeout, Repr::F64)))
             }
             "isNaN" | "isFinite" => {
                 let args = self.args_as(c, &sig.params, &[Repr::F64])?;

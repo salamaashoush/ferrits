@@ -11,3 +11,17 @@ pub fn call<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         None => err(b.file, cx.span, format!("`{}` is not supported", cx.name())),
     }
 }
+
+/// `unref`, `ref` and `refresh` on a `Timeout`, each of which answers the
+/// timer so a program can chain, which is what node's do.
+pub fn timer<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let helper = match cx.name() {
+        "unref" => "ts_timeout_unref",
+        "ref" => "ts_timeout_ref",
+        _ => "ts_timeout_refresh",
+    };
+    let call = b.rt_call(helper, vec![recv.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(recv), Ty::Timeout, cx.repr))
+}

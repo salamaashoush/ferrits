@@ -166,6 +166,21 @@ struct TsAsyncGen {
   AgenStep *qhead, *qtail;
 };
 
+// What `setTimeout` and `setInterval` answer and what `clearTimeout` takes.
+//
+// A counted object rather than a number, because that is what node's is and a
+// number would have to be looked up in a table this loop does not keep. It
+// holds the timer while the timer is armed and is told when it fires, so
+// clearing one that has already gone is the no-op node makes it rather than a
+// use after free.
+typedef struct TsTimeout {
+  int32_t rc;
+  int32_t kind;
+  // Null once the timer has fired or been cleared. Borrowed: the timer heap
+  // owns the timer and this only names it.
+  struct Timer *timer;
+} TsTimeout;
+
 typedef struct Timer {
   double due_ms;
   TsPromise *promise;
@@ -186,6 +201,22 @@ typedef struct Timer {
   // when it runs. Node's rule is where it was scheduled and not where it fires,
   // and a timer is the one thing here that is not a task.
   TsAlsFrame *ctx;
+  // When it was armed, so `refresh` can work out the delay it was made with
+  // without a field for it: the deadline minus this is what was asked for.
+  double armed_ms;
+  // A repeating timer's period, and zero for one that fires once. `setInterval`
+  // re-arms after the callback returns rather than on a fixed grid, which is
+  // node's rule: a callback that takes longer than the period does not queue
+  // its next call behind itself.
+  double repeat_ms;
+  // The handle a program holds, so `clearTimeout` can find this timer without
+  // a scan and a fired one can say it has already gone. Borrowed: the handle
+  // holds the timer, not the other way round, and the timer clears the back
+  // pointer before it is freed.
+  struct TsTimeout *handle;
+  // Whether the loop counts this one as work. `unref` is what a program uses
+  // to say a timer should not by itself keep the process up.
+  int32_t refed;
   // A timer that will not fire. Nothing used to remove one except firing it,
   // which is why this exists: a five second DNS timeout armed beside a query
   // that answers in two milliseconds would hold the loop open for the other
@@ -1235,14 +1266,25 @@ static Timer *timer_pop(TsLoop *lp) {
 // One buried under a live timer is left where it is and costs nothing: the
 // live one is the deadline the loop would wait for regardless, and this runs
 // again when that one fires.
+// A timer that is finished with, whichever way it ended. The handle is told
+// first, because a program holding one may outlive the timer by any amount and
+// a stale pointer there is what `clearTimeout` would follow.
+static void timer_free(Timer *t) {
+  if (t->handle) {
+    t->handle->timer = NULL;
+    t->handle = NULL;
+  }
+  if (t->cb) ts_closure_drop(t->cb);
+  tsi_als_release(t->ctx);
+  ts_promise_drop(t->promise);
+  tsi_bump_free(t, sizeof(Timer));
+}
+
 static void timer_prune(TsLoop *lp) {
   while (lp->ntimers && lp->timers[0]->cancelled) {
     Timer *t = timer_pop(lp);
     lp->ncancelled--;
-    if (t->cb) ts_closure_drop(t->cb);
-    tsi_als_release(t->ctx);
-    ts_promise_drop(t->promise);
-    tsi_bump_free(t, sizeof(Timer));
+    timer_free(t);
   }
 }
 
@@ -1250,7 +1292,13 @@ static void timer_prune(TsLoop *lp) {
 // question as whether it has a timer.
 static int64_t timers_live(TsLoop *lp) {
   timer_prune(lp);
-  return lp->ntimers;
+  // An `unref`'d timer still fires if the loop is up for another reason; what
+  // it does not do is keep the loop up by itself, which is the whole of what
+  // node's `unref` means.
+  for (int64_t i = 0; i < lp->ntimers; i++) {
+    if (!lp->timers[i]->cancelled && lp->timers[i]->refed) return 1;
+  }
+  return 0;
 }
 
 // A timer that will not fire, named by the promise it would have settled.
@@ -1297,12 +1345,23 @@ static int fire_one_timer(void) {
     TsClosureRef *c = t->cb;
     void (*f)(void *) = (void (*)(void *))c->code;
     f(c->env);
-    ts_closure_drop(t->cb);
   }
   lp->als_cur = was_ctx;
-  tsi_als_release(t->ctx);
-  ts_promise_drop(t->promise);
-  tsi_bump_free(t, sizeof(Timer));
+  // A repeating timer is armed again from here rather than on a fixed grid,
+  // which is node's rule: a callback that takes longer than the period does
+  // not queue its next call behind itself. A callback that cleared its own
+  // interval is what `cancelled` says, and that one stops.
+  if (t->repeat_ms > 0 && !t->cancelled) {
+    t->due_ms = now_ms_f() + t->repeat_ms;
+    t->seq = lp->timer_seq++;
+    tsi_als_release(t->ctx);
+    t->ctx = tsi_als_capture();
+    timer_push(lp, t);
+    return 1;
+  }
+  if (t->cb) ts_closure_drop(t->cb);
+  t->cb = NULL;
+  timer_free(t);
   return 1;
 }
 
@@ -1505,10 +1564,12 @@ static Timer *timer_new(double ms) {
   // and fired first here, because 0 sorted ahead of 1. The comparison is
   // written so that NaN takes the same path.
   if (!(ms >= 1.0) || ms > 2147483647.0) ms = 1.0;
-  t->due_ms = now_ms_f() + ms;
+  t->armed_ms = now_ms_f();
+  t->due_ms = t->armed_ms + ms;
   t->seq = lp->timer_seq++;
   t->ctx = tsi_als_capture();
   t->promise = ts_promise_new();
+  t->refed = 1;
   timer_push(lp, t);
   return t;
 }
@@ -1686,10 +1747,108 @@ void ts_reject_error(void *env, void *err) {
   settle(p, 2, 0, err, tsi_error_ops);
 }
 
-void ts_set_timeout(void *closure, double ms) {
+// The handle, which is what a program holds and what `clearTimeout` takes.
+void ts_timeout_dup(void *p) {
+  TsTimeout *h = p;
+  if (!h || h->rc == TS_RC_PERSISTENT) return;
+  h->rc++;
+}
+
+void ts_timeout_drop(void *p) {
+  TsTimeout *h = p;
+  if (!h || h->rc == TS_RC_PERSISTENT) return;
+  if (--h->rc > 0) return;
+  // The timer, if it is still armed, keeps running: node's does too. What goes
+  // away is the program's way of naming it, so the back pointer is cleared
+  // rather than the timer cancelled.
+  if (h->timer) h->timer->handle = NULL;
+  ts_free(h, (int64_t)sizeof(TsTimeout));
+}
+
+TS_ELEM_OPS(ts_elem_timeout, void, ts_timeout_dup, ts_timeout_drop);
+
+static void *timeout_handle(Timer *t) {
+  TsTimeout *h = ts_alloc((int64_t)sizeof(TsTimeout));
+  h->rc = 1;
+  h->kind = TS_OBJ_TIMEOUT;
+  h->timer = t;
+  t->handle = h;
+  return h;
+}
+
+void *ts_set_timeout(void *closure, double ms) {
   Timer *t = timer_new(ms);
   ts_obj_dup(closure);
   t->cb = closure;
+  return timeout_handle(t);
+}
+
+// The same, repeating. Node clamps the period the way it clamps a delay, and
+// the clamp is `timer_new`'s so there is one of it.
+void *ts_set_interval(void *closure, double ms) {
+  Timer *t = timer_new(ms);
+  ts_obj_dup(closure);
+  t->cb = closure;
+  t->repeat_ms = (!(ms >= 1.0) || ms > 2147483647.0) ? 1.0 : ms;
+  return timeout_handle(t);
+}
+
+// `clearTimeout` and `clearInterval`, which are one operation: node's are the
+// same function and either name clears either kind. Clearing one that has
+// already fired is a no-op, which is what the null back pointer says.
+void ts_clear_timeout(void *p) {
+  TsTimeout *h = p;
+  if (!h || !h->timer) return;
+  Timer *t = h->timer;
+  if (t->cancelled) return;
+  t->cancelled = 1;
+  t->repeat_ms = 0;
+  cur_loop()->ncancelled++;
+  ts_promise_resolve(t->promise, 0);
+}
+
+// `unref` and `ref`. A timer that is not referenced still fires if the loop is
+// up for another reason; what it does not do is keep the loop up by itself.
+void ts_timeout_unref(void *p) {
+  TsTimeout *h = p;
+  if (h && h->timer) h->timer->refed = 0;
+}
+
+void ts_timeout_ref(void *p) {
+  TsTimeout *h = p;
+  if (h && h->timer) h->timer->refed = 1;
+}
+
+int32_t ts_timeout_has_ref(void *p) {
+  TsTimeout *h = p;
+  return h && h->timer && h->timer->refed ? 1 : 0;
+}
+
+// `refresh`, which restarts the timer from now with the delay it was made
+// with. A timer that has already fired stays fired, which is node's answer.
+void ts_timeout_refresh(void *p) {
+  TsTimeout *h = p;
+  if (!h || !h->timer || h->timer->cancelled) return;
+  TsLoop *lp = cur_loop();
+  Timer *t = h->timer;
+  double ms = t->repeat_ms > 0 ? t->repeat_ms : t->due_ms - t->armed_ms;
+  if (!(ms >= 1.0)) ms = 1.0;
+  t->due_ms = now_ms_f() + ms;
+  t->armed_ms = now_ms_f();
+  t->seq = lp->timer_seq++;
+  // The heap orders on the deadline, so a timer whose deadline moved has to be
+  // put back rather than left where it sits.
+  for (int64_t i = 0; i < lp->ntimers; i++) {
+    if (lp->timers[i] != t) continue;
+    lp->timers[i] = lp->timers[lp->ntimers - 1];
+    lp->ntimers--;
+    if (i < lp->ntimers) {
+      timer_sift_up(lp, i);
+      timer_sift_down(lp, i);
+    }
+    timer_push(lp, t);
+    return;
+  }
 }
 
 // A callback the scheduler runs rather than a body the compiler split, which

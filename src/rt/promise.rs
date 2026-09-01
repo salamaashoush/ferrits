@@ -65,7 +65,15 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_task_resolve", "void", &["i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_run_loop", "void", &[], Flag::LOOP),
     rt("ts_timer", "ptr", &["double"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_set_timeout", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_set_timeout", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_set_interval", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_clear_timeout", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_timeout_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_timeout_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_timeout_unref", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_timeout_ref", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_timeout_has_ref", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_timeout_refresh", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // The two callback queues, which are one queue each side of the promise
     // reactions: `queueMicrotask` joins them and `process.nextTick` runs ahead
     // of them.
