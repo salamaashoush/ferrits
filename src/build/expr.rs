@@ -1190,6 +1190,9 @@ impl<'a> Builder<'a> {
         // value already typed as a `C` is one, and a value of an unrelated
         // class can never become one.
         if b.operator == BinaryOperator::Instanceof {
+            if let Some(named) = self.builtin_value(&b.right) {
+                return self.instance_tag_test(&b.left, &named);
+            }
             let Some(target) = self.class_value(&b.right) else {
                 return err(self.file, b.span, "`instanceof` needs a class name on the right");
             };
@@ -1872,6 +1875,125 @@ impl<'a> Builder<'a> {
     /// a compare per tag and an `or` between them, and usually there is one.
     /// `undefined` is the null pointer, which is why the null case is a branch
     /// rather than another tag: reading a tag out of it would fault.
+    /// `x instanceof ArrayBuffer`, where the right names a builtin type
+    /// rather than a class.
+    ///
+    /// The same shape `typeof_tag_test` has and for the same reason: which
+    /// member a tagged value holds is its tag, so the question is a comparison
+    /// against the tags whose member is the named type. What differs is the
+    /// predicate, `typeof` having answered "object" for every one of them.
+    fn instance_tag_test(
+        &mut self,
+        arg: &'a Expression<'a>,
+        named: &Ty,
+    ) -> R<(RValue, Ty, Repr)> {
+        // At the declared type, for the reason the class arm reads there: the
+        // narrowed name would have re-tagged the value into the member this
+        // test is about to decide.
+        let raw = matches!(arg, Expression::Identifier(_));
+        let (rv, t, r) = if raw {
+            let prev = std::mem::replace(&mut self.no_narrow, true);
+            let read = self.expr(arg);
+            self.no_narrow = prev;
+            read?
+        } else {
+            self.expr(arg)?
+        };
+        let of = t.inner().clone();
+        let members = self.a.tagged_members(&of);
+        let v = self.materialise(rv, t.clone(), r);
+        let Some(members) = members else {
+            // Nothing tagged, so the declared type settles it. The value is
+            // still read, because the left of an `instanceof` may be a call.
+            let yes = crate::ty::is_builtin_instance(&of, named);
+            if !yes || !t.is_opt() {
+                return Ok((
+                    RValue::Use(Operand::Const(Const::Bool(yes))),
+                    Ty::Bool,
+                    Repr::Int,
+                ));
+            }
+            // Null is not an instance of anything, so a type that admits it
+            // keeps a test where the rest of the answer is settled.
+            let nullish = self.is_nullish(v, &t);
+            return Ok((RValue::Unary(UnOp::Not, nullish), Ty::Bool, Repr::Int));
+        };
+        let tags: Vec<i64> = members
+            .iter()
+            .filter(|m| **m != Ty::Described && crate::ty::is_builtin_instance(m, named))
+            .filter_map(|m| self.a.slot_of(&of, m).map(|(_, t)| i64::from(t)))
+            .collect();
+        // One tag stands for every type outside the six, so whether it is this
+        // one is the box's own question rather than the tag's. `describes`
+        // checks the tag before it reads the id, so it is safe to ask of a
+        // value that turns out to be a string.
+        let described = members.contains(&Ty::Described);
+
+        let out = self.temp(Ty::Bool, Repr::Int);
+        let join = self.fresh();
+        // `undefined` is the null pointer here and is an instance of nothing,
+        // so the test only runs on the branch where there is a value.
+        let nullable = t.nullish().is_some_and(|n| n.undef) || of == Ty::Unknown;
+        if nullable {
+            let isnull = self.into_temp(
+                RValue::Binary(BinOp::Eq, v.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let yes = self.fresh();
+            let no = self.fresh();
+            self.terminate(Term::If { cond: isnull, then: yes, else_: no });
+            self.start(yes);
+            self.emit(StmtKind::Assign(
+                Place::Local(out),
+                RValue::Use(Operand::Const(Const::Bool(false))),
+            ));
+            self.terminate(Term::Goto(join));
+            self.start(no);
+        }
+
+        let mut acc: Option<Operand> = None;
+        if described {
+            acc = Some(self.into_temp(
+                RValue::DescIs {
+                    value: v.clone(),
+                    ask: crate::mir::DescAsk::Builtin(named.clone()),
+                },
+                Ty::Bool,
+                Repr::Int,
+            ));
+        }
+        if !tags.is_empty() {
+            let tag = self.into_temp(RValue::SumTag(v), Ty::Num, Repr::Int);
+            for t in tags {
+                let one = self.into_temp(
+                    RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(t))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                acc = Some(match acc {
+                    None => one,
+                    Some(prev) => self.into_temp(
+                        RValue::Binary(BinOp::BitOr, prev, one),
+                        Ty::Bool,
+                        Repr::Int,
+                    ),
+                });
+            }
+        }
+        // No member is that type, so nothing this value can hold answers the
+        // question whatever its tag turns out to be.
+        let hit = acc.unwrap_or(Operand::Const(Const::Bool(false)));
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(hit)));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok((
+            RValue::Use(Operand::Copy(Place::Local(out))),
+            Ty::Bool,
+            Repr::Int,
+        ))
+    }
+
     fn typeof_tag_test(
         &mut self,
         arg: &'a Expression<'a>,

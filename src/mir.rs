@@ -615,6 +615,10 @@ pub enum Const {
 pub enum DescAsk {
     /// `x instanceof C`, which a subclass of `C` also answers.
     Class(String),
+    /// `x instanceof ArrayBuffer`, where the name is a builtin type rather
+    /// than a class. There is no hierarchy under a builtin, so the arms are
+    /// the one boxed type that is it.
+    Builtin(crate::ty::Ty),
     /// The word `typeof` would give, for the fused comparison.
     Word(&'static str),
 }
@@ -1126,6 +1130,7 @@ impl std::fmt::Display for RValue {
             RValue::SumNew { tag, value, .. } => write!(f, "sum {tag} <- {value}"),
             RValue::DescIs { value, ask } => match ask {
                 DescAsk::Class(c) => write!(f, "{value} describes {c}"),
+                DescAsk::Builtin(t) => write!(f, "{value} describes a {t}"),
                 DescAsk::Word(w) => write!(f, "{value} describes a {w}"),
             },
             RValue::DescWord(value) => write!(f, "typeof {value}"),

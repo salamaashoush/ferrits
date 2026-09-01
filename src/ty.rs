@@ -1223,6 +1223,44 @@ pub fn builtin(t: &Ty) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|x| std::mem::discriminant(&x.ty) == d)
 }
 
+/// The builtin type a bare name denotes on the right of `instanceof`.
+///
+/// The surface is what names it, so this is the same row that holds the type's
+/// counting pair rather than a second list beside it: a builtin reachable as
+/// `Blob.prototype` is one a program may write `instanceof Blob` against, and
+/// one whose surface is qualified with the module that exports it, `net.Socket`,
+/// is not a bare name at all.
+///
+/// A typed array's name is its width rather than a surface, which is the same
+/// rule the type annotation resolver follows.
+pub fn builtin_named(name: &str) -> Option<Ty> {
+    // `BigInt` is the one row below whose values are primitives. `typeof 1n`
+    // is "bigint" and node answers `1n instanceof BigInt` false, the true case
+    // being a wrapper object that does not exist here, so the name is refused
+    // rather than answered wrongly.
+    if name == "BigInt" {
+        return None;
+    }
+    let want = format!("{name}.prototype");
+    BUILTINS
+        .iter()
+        .find(|b| b.surface == Some(want.as_str()))
+        .map(|b| b.ty.clone())
+        .or_else(|| Prim::from_name(name).map(Ty::TypedArray))
+}
+
+/// Whether a value of this type answers `instanceof` against that builtin.
+///
+/// Equality, with the one subtyping JavaScript has here: node's `Buffer` is a
+/// subclass of `Uint8Array`, so a `Buffer` is an instance of both and a
+/// `Uint8Array` is an instance of only the one it is.
+pub fn is_builtin_instance(m: &Ty, named: &Ty) -> bool {
+    if let (Ty::TypedArray(Prim::U8B), Ty::TypedArray(Prim::U8)) = (m, named) {
+        return true;
+    }
+    m == named
+}
+
 /// The word `typeof` answers for a value of this type.
 ///
 /// A literal string type and a set of them are `string`: they are held exactly

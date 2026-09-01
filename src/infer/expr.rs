@@ -1080,6 +1080,40 @@ impl<'a> Infer<'a> {
         // so it is read before either side is typed as one.
         if b.operator == B::Instanceof {
             let l = self.tc_expr(&b.left, None);
+            // The right may name a builtin type rather than a class, which is
+            // the only test that tells two object members of a sum apart:
+            // `typeof` answers "object" for both, so a `string | ArrayBuffer |
+            // Blob` was decidable in one direction and stuck in the other.
+            if let Some(named) = self.builtin_value(&b.right) {
+                let of = l.inner();
+                // A primitive is not an instance of anything and asking is the
+                // same mistake the class arm below refuses. Everything else is
+                // either tagged, and answered by the tag it carries, or
+                // settled here by the type it was declared with.
+                let never = matches!(
+                    of,
+                    Ty::Str
+                        | Ty::StrLit(_)
+                        | Ty::StrSet(_)
+                        | Ty::Num
+                        | Ty::NumSet(_)
+                        | Ty::Bool
+                        | Ty::BoolLit(_)
+                        | Ty::BigInt
+                        | Ty::Undef
+                        | Ty::Void
+                        | Ty::Never
+                );
+                if never {
+                    let shown = self.a.show(of);
+                    self.err(
+                        b.span,
+                        format!("`instanceof` needs an object on the left, found `{shown}`"),
+                    );
+                }
+                let _ = named;
+                return Ty::Bool;
+            }
             let Some(target) = self.class_value(&b.right) else {
                 // A generic class is as many classes as the program wrote
                 // arguments for, and `x instanceof Box` in JavaScript is true
@@ -1532,6 +1566,18 @@ impl<'a> Infer<'a> {
             return None;
         }
         self.class_key(id.name.as_str()).cloned()
+    }
+
+    /// The builtin type the right of an `instanceof` names, where it names one
+    /// rather than a class. A name the program bound to a variable of its own
+    /// is that variable and not the builtin, which is the rule `class_value`
+    /// follows for the same reason.
+    pub(super) fn builtin_value(&self, e: &'a Expression<'a>) -> Option<Ty> {
+        let Expression::Identifier(id) = e else { return None };
+        if self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) {
+            return None;
+        }
+        crate::ty::builtin_named(id.name.as_str())
     }
 
     pub(super) fn static_member_ty(&mut self, class: &str, prop: &str, span: Span) -> Ty {
@@ -2399,6 +2445,39 @@ impl<'a> Infer<'a> {
         // value.
         if let Expression::BinaryExpression(b) = test {
             if b.operator == B::Instanceof {
+                if let Some(named) = self.builtin_value(&b.right) {
+                    let Some(key) = self.path_key(&b.left) else { return Vec::new() };
+                    let cur = match self.narrowed.get(&key) {
+                        Some(t) => t.clone(),
+                        None => self.path_ty(&b.left),
+                    };
+                    let of = cur.inner().clone();
+                    // A described box holds its type rather than being one of
+                    // the tags, so the test proves it outright the way it does
+                    // for a class, and the branch that failed proves nothing:
+                    // the box can hold anything else the program boxes.
+                    let boxed = of == Ty::Unknown
+                        || self
+                            .a
+                            .tagged_members(&of)
+                            .is_some_and(|m| m.contains(&Ty::Described));
+                    if boxed && crate::ty::boxable(&named) {
+                        if !positive {
+                            return Vec::new();
+                        }
+                        let prev = self.narrowed.insert(key.clone(), named);
+                        return vec![(key, prev)];
+                    }
+                    // Otherwise the members are the set the sum was declared
+                    // with, so both branches narrow the way `typeof` does:
+                    // ruling one out leaves the rest rather than leaving
+                    // nothing said.
+                    return self
+                        .narrow_shape(&b.left, positive, |t| {
+                            crate::ty::is_builtin_instance(t, &named)
+                        })
+                        .unwrap_or_default();
+                }
                 if !positive {
                     return Vec::new();
                 }

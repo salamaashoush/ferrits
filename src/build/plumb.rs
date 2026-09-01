@@ -261,6 +261,16 @@ impl<'a> Builder<'a> {
         self.class_key(id.name.as_str()).cloned()
     }
 
+    /// The builtin type the right of an `instanceof` names, where it names one
+    /// rather than a class. The checker resolved the same name the same way.
+    pub(in crate::build) fn builtin_value(&self, e: &Expression<'_>) -> Option<crate::ty::Ty> {
+        let Expression::Identifier(id) = e else { return None };
+        if self.sym_of_ref(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) {
+            return None;
+        }
+        crate::ty::builtin_named(id.name.as_str())
+    }
+
     pub(in crate::build) fn module_binding(&self, d: &VariableDeclarator<'_>) -> bool {
         d.init
             .as_ref()

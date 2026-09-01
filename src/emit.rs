@@ -1563,6 +1563,7 @@ impl<'a> Emitter<'a> {
                     Ty::Class(c) => crate::infer::Infer::derives_from(self.a, c, class),
                     _ => false,
                 },
+                crate::mir::DescAsk::Builtin(want) => crate::ty::is_builtin_instance(t, want),
                 crate::mir::DescAsk::Word(w) => crate::ty::type_of_name(t) == *w,
             })
             .map(|(i, _)| format!("i64 {i}, label %yes"))
@@ -4348,6 +4349,7 @@ fn described_types(bodies: &[Body]) -> Vec<Ty> {
 fn desc_is_symbol(ask: &crate::mir::DescAsk) -> String {
     match ask {
         crate::mir::DescAsk::Class(c) => format!("ts.desc.is.{c}"),
+        crate::mir::DescAsk::Builtin(t) => format!("ts.desc.is.builtin.{t}"),
         crate::mir::DescAsk::Word(w) => format!("ts.desc.word.is.{w}"),
     }
 }
