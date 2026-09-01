@@ -15,6 +15,14 @@ use oxc_ast::AstKind;
 
 use super::*;
 
+/// How many calls deep a value is followed to find what is put into it.
+///
+/// `parseArgs` builds one `state` and hands it to a helper that hands it on
+/// again, so one step is not enough and an unbounded search is not wanted: a
+/// chain longer than this keeps the diagnostic it had, which costs nothing
+/// because it is the one that was going to be printed.
+const CARRY_DEPTH: usize = 8;
+
 /// The three shapes a container with nothing in it comes in. `WeakSet` and
 /// `WeakMap` are a `Set` and a `Map` here, as `src/api/weak.rs` explains.
 #[derive(Clone, Copy, PartialEq)]
@@ -45,7 +53,8 @@ impl<'a> Infer<'a> {
     /// stopping. Where this answers nothing the literal keeps the message it
     /// has today, which is what keeps the rule additive.
     fn filled_with(&mut self, kind: Empty) -> Option<Ty> {
-        let (target, field) = self.bound_to.clone()?;
+        let (root, field) = self.bound_to.clone()?;
+        let targets = self.carried_to(root);
         let method = kind.method();
         // Every node in the file rather than a walk from here: a write may be
         // anywhere a statement is not, `xs.forEach(x => out.push(x))` putting
@@ -62,11 +71,13 @@ impl<'a> Infer<'a> {
             // Matched by symbol and not by name, so a `lines` in one function
             // says nothing about a `lines` in another.
             let hit = match (&field, &m.object) {
-                (None, Expression::Identifier(id)) => self.sym_of(id) == Some(target),
+                (None, Expression::Identifier(id)) => {
+                    self.sym_of(id).is_some_and(|s| targets.contains(&s))
+                }
                 (Some(f), Expression::StaticMemberExpression(o)) => {
                     o.property.name.as_str() == f
                         && matches!(&o.object, Expression::Identifier(id)
-                            if self.sym_of(id) == Some(target))
+                            if self.sym_of(id).is_some_and(|s| targets.contains(&s)))
                 }
                 _ => false,
             };
@@ -86,6 +97,54 @@ impl<'a> Infer<'a> {
             Empty::Set => Ty::Set(Box::new(one)),
             Empty::Map => Ty::Map(Box::new(one), Box::new(self.agreed(&vals)?)),
         })
+    }
+
+    /// The binding, and every parameter the value is handed to.
+    ///
+    /// `const state = { warnings: [] }` is filled by `state.warnings.push(m)`
+    /// written inside `applyFlagOnly(spec, negated, state)`, where `state` is a
+    /// parameter and therefore a different symbol. Nothing attributes that
+    /// write back without following the value, and following it is exact
+    /// rather than a guess: the call says which parameter the value became,
+    /// and this compiler has every call.
+    ///
+    /// Not an alias analysis. A value that reaches a field, a container or a
+    /// closure on the way is not followed, and a write through one of those is
+    /// simply not seen, which is a refusal rather than a wrong answer.
+    fn carried_to(&self, root: SymbolId) -> HashSet<SymbolId> {
+        let mut targets: HashSet<SymbolId> = HashSet::default();
+        targets.insert(root);
+        for _ in 0..CARRY_DEPTH {
+            let mut added = false;
+            for node in self.sem().nodes().iter() {
+                let AstKind::CallExpression(c) = node.kind() else { continue };
+                let Expression::Identifier(callee) = &c.callee else { continue };
+                for (at, arg) in c.arguments.iter().enumerate() {
+                    let Some(Expression::Identifier(id)) = arg.as_expression() else { continue };
+                    if !self.sym_of(id).is_some_and(|s| targets.contains(&s)) {
+                        continue;
+                    }
+                    if let Some(p) = self.param_sym(callee.name.as_str(), at) {
+                        added |= targets.insert(p);
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        targets
+    }
+
+    /// The binding one plain function's parameter makes, where the name a call
+    /// wrote is one.
+    fn param_sym(&self, callee: &str, at: usize) -> Option<SymbolId> {
+        let key = self.fn_key(callee)?;
+        let (f, file) = self.plain_fns.get(key)?;
+        let p = f.params.items.get(at)?;
+        let BindingPattern::BindingIdentifier(id) = &p.pattern else { return None };
+        let s = id.symbol_id.get()?;
+        Some(SymbolId::from_usize(s.index() + self.graph.unit(*file).sym_base))
     }
 
     /// The one type every write passed, or nothing where two disagreed.
