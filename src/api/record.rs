@@ -148,6 +148,17 @@ records! {
     // platforms this compiles for it is always a string.
     UserInfo { uid: Num, gid: Num, username: Str, homedir: Str, shell: (Null<Str>) }
 
+    // What `tsllvm:tui`'s `pollEvent` answers. Not node's, so nothing pins the
+    // order but the printing this compiler does: `type` first is what a reader
+    // of `console.log(e)` wants to see.
+    //
+    // `mods` is a bitmask rather than three booleans because a record holds
+    // `Str`, `Num` and `Opt<Str>` and nothing else; `lib/tui/` is where it
+    // becomes `ctrl`, `alt` and `shift`. For a key event `x` and `y` are zero
+    // and for a resize so is everything but `type`: the new size is what
+    // `width()` and `height()` answer, which termbox has already updated.
+    TuiEvent { type: Str, name: Str, ch: Str, mods: Num, button: Str, x: Num, y: Num }
+
     // `resolveSoa`, which answers one record rather than an array of them.
     //
     // `type` is here and is always `undefined`, which is not a guess: node's

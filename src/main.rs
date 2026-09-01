@@ -1165,12 +1165,12 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 50] = [
+const RUNTIME_UNITS: [&str; 51] = [
     "core.c", "cycle.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c", "httpc.c", "ws.c", "sse.c", "eventsource.c",
     "url.c", "querystring.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
-    "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c",
+    "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c", "tui.c",
 ];
 
 /// The vendored ones, which are somebody else's code and are compiled without
@@ -1180,7 +1180,7 @@ const RUNTIME_UNITS: [&str; 50] = [
 /// turning a single warning off for everyone to accommodate it would be worse.
 /// The standard, the optimisation level and `-flto` are still the same, so the
 /// object is the same kind of object every other unit produces.
-const VENDOR_UNITS: [&str; 54] = [
+const VENDOR_UNITS: [&str; 55] = [
     "vendor/picohttpparser/picohttpparser.c",
     // zlib-ng, which is `node:zlib` and HTTP content encoding.
     //
@@ -1219,6 +1219,10 @@ const VENDOR_UNITS: [&str; 54] = [
     "vendor/nghttp2/nghttp2_session.c", "vendor/nghttp2/nghttp2_stream.c",
     "vendor/nghttp2/nghttp2_submit.c", "vendor/nghttp2/nghttp2_time.c",
     "vendor/nghttp2/nghttp2_version.c", "vendor/nghttp2/sfparse.c",
+    // termbox2, which is `tsllvm:tui`. The header is the library and this is
+    // the one unit that asks it for the implementation; see the NOTICE beside
+    // it for the two patches the vendored copy carries.
+    "vendor/termbox2/termbox2.c",
 ];
 
 /// BoringSSL, which is `node:crypto`, `crypto.subtle`, `node:tls` and
@@ -1736,6 +1740,7 @@ fn vendor_include() -> Vec<String> {
         format!("-I{}", dir.join("vendor/zlib-ng").display()),
         format!("-I{}", dir.join("vendor/nghttp2").display()),
         format!("-I{}", dir.join("vendor/nghttp2/includes").display()),
+        format!("-I{}", dir.join("vendor/termbox2").display()),
     ]
 }
 

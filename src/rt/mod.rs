@@ -173,6 +173,7 @@ mod string;
 mod subtle;
 mod text;
 mod tls;
+mod tui;
 mod url;
 mod wasm;
 mod sse;
@@ -216,6 +217,7 @@ static TABLES: &[&[Rt]] = &[
     subtle::MEMBERS,
     text::MEMBERS,
     tls::MEMBERS,
+    tui::MEMBERS,
     url::MEMBERS,
     wasm::MEMBERS,
     sse::MEMBERS,

@@ -355,6 +355,22 @@ macro_rules! t {
     ($r:expr, KeyFormat) => {
         Ty::StrSet(vec!["pkcs8".into(), "raw".into(), "spki".into()])
     };
+    // What `tsllvm:tui` renders colour as. `"truecolor"` is the default and
+    // the rest are what a terminal that cannot do it wants; naming the set is
+    // what turns a misspelling into an error at the call rather than a mode
+    // that was accepted and ignored. Sorted, because `StrSet` holds its
+    // members that way.
+    ($r:expr, OutputMode) => {
+        Ty::StrSet(vec![
+            "216".into(),
+            "256".into(),
+            "grayscale".into(),
+            "normal".into(),
+            "truecolor".into(),
+        ])
+    };
+    // Whether a lone escape is a key of its own or a modifier on the next one.
+    ($r:expr, InputMode) => { Ty::StrSet(vec!["alt".into(), "esc".into()]) };
     ($r:expr, Num) => { Ty::Num };
     ($r:expr, Bool) => { Ty::Bool };
     ($r:expr, Void) => { Ty::Void };
@@ -642,6 +658,7 @@ mod temporal;
 mod text;
 mod tls;
 mod tty;
+mod tui;
 mod url;
 mod util;
 mod weak;
@@ -712,6 +729,7 @@ static TABLES: &[&[Member]] = &[
     text::MEMBERS,
     tls::MEMBERS,
     tty::MEMBERS,
+    tui::MEMBERS,
     url::MEMBERS,
     util::MEMBERS,
     weak::MEMBERS,
@@ -772,6 +790,13 @@ pub static MODULES: &[&str] = &[
     // of it too, which is the same global the standard gives.
     "ws",
     "zlib",
+    // The `tsllvm:` namespace, which is this project's own rather than node's.
+    // The prefix is part of the name here and not stripped on the way in:
+    // `normalise` answers this for `tsllvm:tui` and nothing at all for `tui`,
+    // so adding one of these takes no name off a program that has a file or a
+    // package called that. node's half gets the bare spelling because node
+    // gives it one.
+    "tsllvm:tui",
 ];
 
 fn all() -> impl Iterator<Item = &'static Member> {
@@ -1155,9 +1180,39 @@ pub fn surface_has(surface: &str, name: &str) -> Option<bool> {
 }
 
 /// `node:fs` and `fs` name the same module; anything else is not one we have.
+///
+/// A `tsllvm:` name is the exception and is deliberately not symmetrical. node
+/// resolves `fs` as well as `node:fs`, so this compiler must too, and that is
+/// an obligation node's own history created. Nothing obliges the same of a
+/// namespace this project invented, and taking the bare `tui` would quietly
+/// shadow whatever a program had at `./tui.ts` or in `node_modules`. So the
+/// prefix is required, which is also what makes the namespace safe to grow.
 pub fn normalise(spec: &str) -> Option<&'static str> {
+    if let Some(name) = spec.strip_prefix(TSLLVM_NS) {
+        return MODULES
+            .iter()
+            .find(|m| m.strip_prefix(TSLLVM_NS) == Some(name))
+            .copied();
+    }
     let bare = spec.trim_start_matches("node:");
-    MODULES.iter().find(|m| **m == bare).copied()
+    MODULES.iter().find(|m| **m == bare && !m.starts_with(TSLLVM_NS)).copied()
+}
+
+/// The prefix a surface of this project's own carries, in the one place it is
+/// written. `src/loader.rs` reads it too, to tell a name in this namespace that
+/// does not exist from a specifier that was never meant to be one.
+pub const TSLLVM_NS: &str = "tsllvm:";
+
+/// Every name in this namespace, for the error that follows one that is not.
+pub fn tsllvm_modules() -> Vec<&'static str> {
+    MODULES.iter().filter(|m| m.starts_with(TSLLVM_NS)).copied().collect()
+}
+
+/// The half of `MODULES` node also has, which is what `module.builtinModules`
+/// and `module.isBuiltin` answer about. Node has never heard of `tsllvm:tui`
+/// and neither of them may claim it has.
+pub fn node_modules() -> Vec<&'static str> {
+    MODULES.iter().filter(|m| !m.starts_with(TSLLVM_NS)).copied().collect()
 }
 
 /// Every member a module exports, for `import * as fs`.

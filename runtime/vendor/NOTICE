@@ -188,3 +188,43 @@ generate are written down instead.
 Only the library is taken. `src/` is nghttp2's own client, server and proxy,
 which are C++ and want libev, libc-ares and a great deal else; none of it is
 reachable from the four entry points `runtime/http2.c` uses.
+
+termbox2/ is termbox2 at 5d60ed6 (30 August 2026), MIT licensed; the notice is
+beside the source. One header of 4321 lines holding both the declarations and,
+under `TB_IMPL`, the implementation, which is why there is a two-line
+`termbox2.c` beside it: the implementation wants this project's warning set off
+and `runtime/tui.c` wants it on.
+
+It is here rather than termpaint or notcurses, and the three were measured
+against each other on a 120x40 pty. The number that decides it is the second
+one, bytes per frame, because that is what a session over a network pays:
+
+                           termbox2            termpaint
+    partial, ascii          9.7 us /  107 B     143.9 us / 675 B
+    full,    ascii         31.8 us / 4055 B    1079   us / 4261 B
+    partial, wide+emoji    12.1 us /  115 B     132.6 us / 667 B
+    full,    wide+emoji    33.6 us / 4354 B     893.6 us / 3969 B
+
+107 bytes for a one-row change is one SGR, one cursor move and the text, which
+is optimal; `benchmarks/tui/golden.sh` pins it. Stripped, termbox2 adds 76 KB
+over an empty C program and termpaint 169 KB. notcurses is more capable and
+makes terminfo and libunistring unconditional `REQUIRED` dependencies, which is
+two system libraries back on a link line this project has spent work clearing.
+
+Two patches, both marked `tsllvm:` in the source and both worth sending
+upstream.
+
+`load_builtin_caps` answers xterm's table where it used to return
+`TB_ERR_UNSUPPORTED_TERM`. The six built-in tables are xterm, linux,
+screen/tmux, two rxvts and Eterm, so `TERM=foot-extra`, `TERM=ancient-vt52` and
+an unset `TERM` each stopped `tb_init` before the program drew anything on a
+machine whose terminfo database could not answer either. Every terminal that
+reaches that point speaks the sequences xterm's table holds.
+
+`tb_print_ex` walks grapheme clusters rather than codepoints. Upstream starts a
+cell per codepoint of non-zero width and attaches the zero-width ones to the
+cell before, which draws three of the fifteen cases in `benchmarks/tui/widths.h`
+at the wrong width: `U+26A0 U+FE0F` at 1, a ZWJ family at 6 and a skin tone at
+4, against the 2 that kitty, foot, wezterm and ghostty all render. termpaint
+gets the same three wrong, so there was nothing to copy. `TB_LIB_OPTS` is forced
+in the header for a third reason, which is written where it is forced.

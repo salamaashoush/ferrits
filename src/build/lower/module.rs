@@ -7,11 +7,13 @@ use super::Cx;
 /// `module.builtinModules` and `module.isBuiltin(name)`.
 ///
 /// One lowering because both read the same list: the array is built from
-/// `api::MODULES`, which is what `import` is resolved against, so a module
-/// added there appears in both without anything else being told. `isBuiltin`
-/// of a literal folds to a constant and there is no array left at run time.
+/// `api::node_modules`, which is what `import` is resolved against minus this
+/// project's own namespace, so a module added there appears in both without
+/// anything else being told. Node has never heard of a `tsllvm:` surface and
+/// neither of these may say it has. `isBuiltin` of a literal folds to a
+/// constant and there is no array left at run time.
 pub fn is_builtin<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let names = crate::api::MODULES;
+    let names = crate::api::node_modules();
     {
         let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
             return err(b.file, cx.span, "`isBuiltin` needs a name");
@@ -29,7 +31,7 @@ pub fn is_builtin<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> 
         }
         let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
         let needle = b.materialise(rv, t, r);
-        let list = list_of(b, names);
+        let list = list_of(b, &names);
         let rv = b.rt_call("ts_str_array_has", vec![list, needle], Ty::Bool, Repr::Int);
         Ok((rv, Ty::Bool, Repr::Int))
     }
@@ -37,7 +39,7 @@ pub fn is_builtin<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> 
 
 /// `module.builtinModules`, which is a property and so has no call to read.
 pub fn builtin_modules<'a>(b: &mut Builder<'a>, _span: Span) -> R<(RValue, Ty, Repr)> {
-    let list = list_of(b, crate::api::MODULES);
+    let list = list_of(b, &crate::api::node_modules());
     Ok((RValue::Use(list), Ty::Array(Box::new(Ty::Str)), Repr::F64))
 }
 

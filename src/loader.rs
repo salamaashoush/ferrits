@@ -348,6 +348,21 @@ impl<'a> Loader<'a> {
         if let Some(m) = builtin(spec) {
             return Some(Dep::Builtin(m));
         }
+        // A name in this project's own namespace that is not one of them.
+        //
+        // It cannot fall through to the resolver the way an unknown bare
+        // specifier does, because nothing on disk is ever called `tsllvm:tui`
+        // and the message that came back would be about a package. What is
+        // useful here is the list, which is short.
+        if spec.starts_with(crate::api::TSLLVM_NS) {
+            let have = crate::api::tsllvm_modules().join("`, `");
+            self.err(
+                from,
+                span,
+                format!("`{spec}` is not one of this compiler's own surfaces; there is `{have}`"),
+            );
+            return None;
+        }
         let bare = spec.trim_start_matches("node:");
         if spec.starts_with("node:") || (NODE_BUILTINS.contains(&bare) && !spec.starts_with('.')) {
             self.err(from, span, format!("`{spec}` is not one of the node modules this compiler implements"));
