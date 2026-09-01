@@ -233,10 +233,7 @@ impl<'a> Infer<'a> {
                     self.a.boolean_preds.insert(id.node_id());
                     hint.cloned().unwrap_or(Ty::Bool)
                 }
-                None => {
-                    self.err(id.span, format!("`{}` is not defined", id.name));
-                    Ty::Num
-                }
+                None => self.undefined(id.span, &id.name),
             },
             Expression::ThisExpression(t) => match self.this_sym.last() {
                 Some(t) => t.clone(),
@@ -1129,10 +1126,7 @@ impl<'a> Infer<'a> {
                     self.narrowed.remove(&format!("v{}", s.index()));
                     self.var_ty_of(s).cloned().unwrap_or(Ty::Num)
                 }
-                None => {
-                    self.err(id.span, format!("`{}` is not defined", id.name));
-                    Ty::Num
-                }
+                None => self.undefined(id.span, &id.name),
             },
             AssignmentTarget::StaticMemberExpression(m) => {
                 if let Some(k) = self.member_key(m) {
@@ -1229,10 +1223,7 @@ impl<'a> Infer<'a> {
                     }
                     self.var_ty_of(s).cloned().unwrap_or(Ty::Num)
                 }
-                None => {
-                    self.err(id.span, format!("`{}` is not defined", id.name));
-                    Ty::Num
-                }
+                None => self.undefined(id.span, &id.name),
             },
             SimpleAssignmentTarget::StaticMemberExpression(m) => self.tc_static_member(m),
             SimpleAssignmentTarget::ComputedMemberExpression(m) => {
@@ -1689,6 +1680,10 @@ impl<'a> Infer<'a> {
                     }
                 }
             }
+            // A receiver an error has already been reported for. Saying so
+            // again at every use is how one undefined name produced four
+            // errors, three of them about the recovery type.
+            (Ty::Never, _) => Ty::Never,
             (t, _) => {
                 self.err(m_span, format!("`{}` has no property `{prop}`", self.a.show(t)));
                 Ty::Num

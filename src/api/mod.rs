@@ -1092,6 +1092,77 @@ pub fn members_of(module: &str) -> Vec<&'static Member> {
     all().filter(|m| m.surface == module).collect()
 }
 
+/// Where an unresolved name lives, so the error can say what to import.
+///
+/// A name a program wrote and did not bind is nearly always one of three
+/// things: a member of a module nobody imported, a type this compiler has and
+/// the program did not name, or a misspelling. Answering the first two by
+/// looking them up here is the difference between an error a reader can act on
+/// and one that restates the source.
+///
+/// The module is the one that exports it, preferring the shortest name where
+/// several do: `createServer` is `http`'s and `net`'s, and naming one of them
+/// is more use than naming neither.
+pub fn exported_by(name: &str) -> Option<&'static str> {
+    let mut best: Option<&'static str> = None;
+    for m in all() {
+        if m.name != name {
+            continue;
+        }
+        if !MODULES.contains(&m.surface) {
+            continue;
+        }
+        if best.is_none_or(|b| m.surface.len() < b.len()) {
+            best = Some(m.surface);
+        }
+    }
+    best
+}
+
+/// Every name a program could have meant, for the "did you mean" that follows
+/// a name none of the above explains.
+///
+/// Module functions and the surfaces themselves, which is what a bare
+/// identifier can be: a method is reached through a receiver and is never
+/// what an unbound name was.
+pub fn global_names() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = all()
+        .filter(|m| m.surface.is_empty() || MODULES.contains(&m.surface))
+        .map(|m| m.name)
+        .collect();
+    // The surfaces themselves, which are what `new X()` and a static are
+    // written against: a bare `Headers` is one of these rather than a member.
+    out.extend(all().map(|m| m.surface).filter(|s| !s.contains('.') && !s.is_empty()));
+    out.extend(MODULES.iter().copied());
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// How far apart two names are, capped so that a long name cannot be near
+/// everything. Damerau-Levenshtein, which catches the transposition that a
+/// plain edit distance calls two mistakes.
+pub fn near(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for j in 0..=b.len() {
+        d[0][j] = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
+}
+
 /// The table against the runtime's, which nothing else compares.
 ///
 /// A member naming a helper the runtime does not have, or naming one with the

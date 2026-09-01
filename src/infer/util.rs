@@ -14,6 +14,53 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// What an unresolved name most likely was, reported where it was written.
+    ///
+    /// `\`x\` is not defined` is true and is not useful: the name is nearly
+    /// always a member of a module nobody imported, a surface this compiler
+    /// has under a name the program did not write, or a misspelling, and the
+    /// table knows all three. Saying which turns an error a reader has to
+    /// investigate into one they can act on.
+    ///
+    /// It answers `Ty::Never` rather than `Ty::Num` so that the name does not
+    /// then produce a second error at every use. A `number` that is not one is
+    /// how `serve` reported four errors of which three were about `number`,
+    /// and only the first was real.
+    pub(super) fn undefined(&mut self, span: Span, name: &str) -> Ty {
+        if let Some(module) = crate::api::exported_by(name) {
+            self.err(
+                span,
+                format!(
+                    "`{name}` is not defined. It is `node:{module}`'s: `import {{ {name} }} from \"node:{module}\"`"
+                ),
+            );
+            return Ty::Never;
+        }
+        if crate::api::has_surface(name) {
+            self.err(
+                span,
+                format!(
+                    "`{name}` is a type here rather than a value: there is no `{name}` to call or read, only values that are one"
+                ),
+            );
+            return Ty::Never;
+        }
+        // A misspelling, where something in the table is close enough that
+        // naming it is a help rather than a guess. One edit in three
+        // characters is the bar; past that the suggestion is noise.
+        let bar = 1 + name.len() / 4;
+        let near = crate::api::global_names()
+            .into_iter()
+            .map(|c| (crate::api::near(name, c), c))
+            .filter(|(d, _)| *d <= bar)
+            .min();
+        match near {
+            Some((_, c)) => self.err(span, format!("`{name}` is not defined. Did you mean `{c}`?")),
+            None => self.err(span, format!("`{name}` is not defined")),
+        }
+        Ty::Never
+    }
+
     /// Runs a pass over every file in dependency order. `file` is what the
     /// name-keyed scopes and the error reporting read, so it is set here once
     /// per file rather than threaded through the walk.

@@ -1897,6 +1897,18 @@ impl<'a> Infer<'a> {
             // `a?.m()` is `undefined` when `a` is nullish.
             let make_opt = opt_call && obj.is_opt();
             let recv = obj.widen_lits().inner().clone();
+            // A receiver an error has already been reported for. Saying so
+            // again at every use is how one undefined name produced four
+            // errors, three of them about the recovery type rather than about
+            // anything the program wrote.
+            if matches!(recv, Ty::Never) {
+                for a in &c.arguments {
+                    if let Some(e) = a.as_expression() {
+                        self.tc_expr(e, None);
+                    }
+                }
+                return Ty::Never;
+            }
 
             // Methods whose result type comes from a callback have to type the
             // callback first, so they are not in the signature table.
@@ -2488,12 +2500,31 @@ impl<'a> Infer<'a> {
                     }
                     for (arg, want) in c.arguments.iter().zip(&sg.params) {
                         if let Some(e) = arg.as_expression() {
+                            // A `_` parameter is the table saying it has
+                            // nothing true to write in that position, so what
+                            // checks the argument is the member's own rule.
+                            // The method path already read it this way and
+                            // this one did not, which made `_` mean `void`
+                            // here and refuse everything.
+                            if *want == Ty::Void {
+                                self.tc_expr(e, None);
+                                continue;
+                            }
                             // `String(x)` accepts anything printable.
                             let hint = if name == "String" { None } else { Some(want) };
                             let got = self.tc_expr(e, hint);
                             if name != "String" {
                                 self.check_assign(e.span(), &got, want);
                             }
+                        }
+                    }
+                    // A member whose result its receiver cannot describe, of
+                    // which `fetch` is the one here. The rule is what checks
+                    // the options object, so leaving it out was both a wrong
+                    // result type and a check that never ran.
+                    if let Some(entry) = crate::api::find("", &name) {
+                        if let Some(t) = self.ret_rule(entry, c) {
+                            return t;
                         }
                     }
                     return sg.ret;
@@ -2545,6 +2576,18 @@ impl<'a> Infer<'a> {
         }
         // Anything else must evaluate to a function value.
         let callee = self.tc_expr(&c.callee, None);
+        // A callee whose type is `never` is one an error has already been
+        // reported for. Reporting a second here is how one undefined name
+        // produced four errors, three of them about the recovery type rather
+        // than about anything the program wrote.
+        if matches!(callee.inner(), Ty::Never) {
+            for a in &c.arguments {
+                if let Some(e) = a.as_expression() {
+                    self.tc_expr(e, None);
+                }
+            }
+            return Ty::Never;
+        }
         let Ty::Fn(ft) = callee.inner().clone() else {
             self.err(c.span, format!("`{callee}` is not callable"));
             return Ty::Num;
