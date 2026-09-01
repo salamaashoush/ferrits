@@ -497,7 +497,11 @@ void *tsi_xalloc_k(size_t n, enum TsAllocKind k);
 // byte it will read, which a hash table's inline entries are.
 void *tsi_xalloc_uninit_k(size_t n, enum TsAllocKind k);
 #define xalloc(n) tsi_xalloc_k((n), TS_K_MISC)
-void *tsi_bump_k(size_t n, enum TsAllocKind k);
+void *tsi_bump_k_at(size_t n, enum TsAllocKind k, const char *file, int line);
+// The allocation site travels with the block under `--rc-check`, so a free by
+// the wrong measure names the line that decided the size rather than only the
+// line that got it wrong.
+#define tsi_bump_k(n, k) tsi_bump_k_at((n), (k), __FILE__, __LINE__)
 #define bump(n) tsi_bump_k((n), TS_K_MISC)
 void tsi_bump_free(void *p, size_t n);
 

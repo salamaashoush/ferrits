@@ -1316,7 +1316,11 @@ static TsString *map_case(TsString *s, int up) {
   // Counted while encoding, because a code point's width in UTF-16 is what
   // decides where it was written; scanning the result asks the same question
   // a second time.
-  return tsi_str_known(buf, n, u16);
+  //
+  // The buffer is the worst case, four bytes for one, and the answer is nearly
+  // always shorter, so it goes back as the block it was rather than as the
+  // string's length.
+  return tsi_str_from_buf(buf, (size_t)s->len * 4 + 8, n, u16);
 }
 
 TsString *ts_str_upper(TsString *s) { return map_case(s, 1); }
@@ -1645,7 +1649,7 @@ TsString *ts_str_from_char_code(TsArray *a) {
     u16++;
   }
   *o = 0;
-  return tsi_str_known(buf, o - buf, u16);
+  return tsi_str_from_buf(buf, (size_t)n * 4 + 1, o - buf, u16);
 }
 
 // `String.fromCodePoint`, which takes code points rather than code units, so
@@ -1668,7 +1672,7 @@ TsString *ts_str_from_code_point(TsArray *a) {
     o += tsi_utf8_encode(cp, o);
   }
   *o = 0;
-  return tsi_str_known(buf, o - buf, u16);
+  return tsi_str_from_buf(buf, (size_t)n * 4 + 1, o - buf, u16);
 }
 
 // `String.prototype.isWellFormed`, which asks whether the string holds a lone
@@ -2258,7 +2262,9 @@ TsString *ts_strip_vt(TsString *s) {
   int64_t len = o - out;
   int64_t u16 = tsi_utf8_measure(out, (size_t)len);
   if (u16 < 0) u16 = len;
-  return tsi_str_known(out, len, u16);
+  // The buffer is the input's length and the result is what is left after the
+  // escapes come out, so the block goes back as itself.
+  return tsi_str_from_buf(out, (size_t)n + 1, len, u16);
 }
 
 // `util.styleText(format, text[, options])`.

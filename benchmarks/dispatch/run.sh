@@ -15,6 +15,8 @@
 # checksum, so a row that got faster by doing less work is reported rather than
 # believed.
 #
+# Every number here is a `--release` build; `benchmarks/run.sh` says why.
+#
 #   RUNS=5 ./benchmarks/dispatch/run.sh
 #
 # Check `uptime` first. Above a load average of three this measures the
@@ -31,7 +33,7 @@ node_bin() {
 }
 NODE=$(node_bin) || NODE=node
 cargo build --release --quiet || exit 1
-T=./target/release/tsllvm
+T="./target/release/tsllvm --release"
 RUNS=${RUNS:-5}
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
@@ -60,7 +62,7 @@ done
 echo
 printf "%-12s %s\n" case "call sites"
 for b in mono poly mixed superchain isinstance; do
-  mir=$($T --emit-mir --unchecked-index "benchmarks/dispatch/$b.ts" 2>/dev/null)
+  mir=$(./target/release/tsllvm --emit-mir --unchecked-index "benchmarks/dispatch/$b.ts" 2>/dev/null)
   printf "%-12s virtual %d, direct to a method %d\n" "$b" \
     "$(printf '%s' "$mir" | grep -c 'call Virtual')" \
     "$(printf '%s' "$mir" | grep -cE 'call Static\("@ts\.[A-Z][A-Za-z0-9_]*\.')"

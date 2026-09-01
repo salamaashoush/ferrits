@@ -24,10 +24,14 @@
 //
 // Everything here is behind `-DTS_STATS`, which the driver passes only for
 // `--stats`, so an ordinary build allocates exactly as it did before.
-#ifdef TS_STATS
-static const char *const ts_kind_name[TS_K__N] = {
+// Named here rather than inside the stats guard because the allocation check
+// reports one too, and two copies of the list are two places for it to stop
+// matching `enum TsAllocKind`.
+[[maybe_unused]] static const char *const ts_kind_name[TS_K__N] = {
   "object", "str.hdr", "str.data", "arr.hdr", "arr.data", "map", "task", "misc"
 };
+
+#ifdef TS_STATS
 static struct {
   uint64_t allocs;
   uint64_t bytes;
@@ -130,6 +134,16 @@ static size_t bump_left = 0;
 // that can still hold the free list's own next pointer.
 #define TS_SMALL_MAX 1024
 #define TS_NCLASS    (TS_SMALL_MAX / TS_GRAIN + 1)
+// Under `--rc-check` every block carries the size it was asked for and the
+// kind that asked, in two words in front of the payload, so a free by a
+// different measure than the allocation is a report rather than a corrupt free
+// list later. In front rather than behind: a free with too large a size would
+// read off the end of the mapping looking for a tag placed after it.
+#ifdef TS_RC_CHECK
+#define TS_SIZE_TAG (4 * TS_GRAIN)
+#else
+#define TS_SIZE_TAG 0
+#endif
 static void *ts_free_list[TS_NCLASS];
 
 // The tail of a retired chunk would otherwise be stranded. Cutting it into
@@ -187,7 +201,9 @@ static void *raw_alloc(size_t n) {  // `n` is already a multiple of TS_GRAIN
 static void raw_free(void *p, size_t n) {
   n = (n + (TS_GRAIN - 1)) & ~(size_t)(TS_GRAIN - 1);
 #ifdef TS_RC_CHECK
-  memset(p, TS_POISON, n);
+  // Past the tag, so a block freed twice still says what it was: poisoning the
+  // tag would turn the second free into a rubbish size rather than a repeat.
+  if (n > TS_SIZE_TAG) memset((char *)p + TS_SIZE_TAG, TS_POISON, n - TS_SIZE_TAG);
 #endif
   size_t c = n / TS_GRAIN;
   if (c < TS_NCLASS) {
@@ -198,18 +214,70 @@ static void raw_free(void *p, size_t n) {
   free(p);
 }
 
-void *tsi_bump_k(size_t n, [[maybe_unused]] enum TsAllocKind k) {
+// A block freed by a different measure than it was allocated by goes back to
+// the wrong size class. That is not a crash where it happens: the block is
+// handed out again at the wrong size and the damage appears somewhere else, or
+// it is simply lost and reads as a leak. Two of them reached the tree, a tuple
+// whose layout gained a word its release did not know about and a decoder that
+// allocates a worst case and frees by what it used, and both were invisible
+// while the classes were coarse enough to round the two sizes together.
+//
+// Under `--rc-check` every block carries the size it was asked for, in the
+// eight bytes after the payload, so a mismatch traps at the free that is wrong
+// rather than at whatever runs into it later. The payload does not move, so
+// nothing else has to know. `rc-test.sh` runs every program this way.
+#ifdef TS_RC_CHECK
+#include <execinfo.h>
+static void tag_size(void *raw, size_t n, enum TsAllocKind k, const char *file, int line) {
+  ts_store_ptr((char *)raw, (void *)n);
+  ts_store_ptr((char *)raw + TS_GRAIN, (void *)(size_t)k);
+  ts_store_ptr((char *)raw + 2 * TS_GRAIN, (void *)(uintptr_t)file);
+  ts_store_ptr((char *)raw + 3 * TS_GRAIN, (void *)(uintptr_t)line);
+}
+static void check_size(void *raw, size_t n) {
+  size_t was = (size_t)ts_load_ptr((char *)raw);
+  if (was == n) return;
+  size_t k = (size_t)ts_load_ptr((char *)raw + TS_GRAIN);
+  const char *file = (const char *)ts_load_ptr((char *)raw + 2 * TS_GRAIN);
+  int line = (int)(uintptr_t)ts_load_ptr((char *)raw + 3 * TS_GRAIN);
+  fprintf(stderr,
+          "tsllvm: allocation bug: block %p was allocated as %zu bytes (%s) at %s:%d and is "
+          "being freed as %zu\n",
+          (void *)((char *)raw + TS_SIZE_TAG), was, k < TS_K__N ? ts_kind_name[k] : "?",
+          file ? file : "?", line, n);
+  void *fr[16];
+  int nf = backtrace(fr, 16);
+  backtrace_symbols_fd(fr, nf, 2);
+  fflush(stderr);
+  abort();
+}
+#endif
+
+void *tsi_bump_k_at(size_t n, [[maybe_unused]] enum TsAllocKind k,
+                    [[maybe_unused]] const char *file, [[maybe_unused]] int line) {
+  // A block has to hold the free list's own next pointer, so nothing smaller
+  // than one grain exists. Asking for zero, which an empty payload does, used
+  // to answer a block of no bytes that `raw_free` then wrote eight into.
+  if (n < TS_GRAIN) n = TS_GRAIN;
   n = (n + (TS_GRAIN - 1)) & ~(size_t)(TS_GRAIN - 1);
-  void *p = raw_alloc(n);
+  char *raw = raw_alloc(n + TS_SIZE_TAG);
+#ifdef TS_RC_CHECK
+  tag_size(raw, n, k, file, line);
+#endif
   tsi_stat_req_k(n, k);
-  return p;
+  return raw + TS_SIZE_TAG;
 }
 
 // Paired with tsi_bump_k: releases an allocation back to its size class.
 void tsi_bump_free(void *p, size_t n) {
+  if (n < TS_GRAIN) n = TS_GRAIN;
   n = (n + (TS_GRAIN - 1)) & ~(size_t)(TS_GRAIN - 1);
+  char *raw = (char *)p - TS_SIZE_TAG;
+#ifdef TS_RC_CHECK
+  check_size(raw, n);
+#endif
   tsi_stat_release(n);
-  raw_free(p, n);
+  raw_free(raw, n + TS_SIZE_TAG);
 }
 
 // ------------------------------------------------------- large buffers
