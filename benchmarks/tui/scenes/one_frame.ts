@@ -1,0 +1,28 @@
+// not-in-conformance: `tsllvm:tui` is this compiler's own surface and node has
+// no such module, so there is nothing to compare against. `golden.sh` is the
+// gate for this file instead.
+//
+// The frame the partial update is measured against. Everything here is fixed:
+// no clock, no environment, no terminal size read back, so the bytes are the
+// same on every machine and the golden file means something.
+import { Block, Constraint, Layout, List, ListState, Paragraph, Style, Color, Terminal }
+  from "tsllvm:tui/widgets";
+
+const t = new Terminal().open(false);
+const rows = ["alpha", "beta", "gamma", "delta"];
+const state = new ListState();
+state.select(1);
+
+t.draw((s) => {
+  const panes = Layout.horizontal([Constraint.percentage(50), Constraint.fill(1)]).split(s.area);
+  Paragraph.of("the quick brown fox\njumps over the lazy dog")
+    .withBlock(Block.bordered().withTitle("text"))
+    .render(s.sub(panes[0]!));
+  List.of(rows, state)
+    .withSymbol("> ")
+    .withHighlight(Style.fore(Color.yellow).bold())
+    .withBlock(Block.bordered().withTitle("list"))
+    .render(s.sub(panes[1]!));
+});
+
+t.close();

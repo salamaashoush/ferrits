@@ -71,6 +71,24 @@ linux:
 verify:
     ./benchmarks/verify.sh
 
+# node has no `tsllvm:tui`, so `conformance.sh` cannot see this surface at all
+# and the gate has to be built. What it holds is the bytes: a renderer that
+# draws the right thing while emitting six times as many of them is a
+# regression a screen cannot show you.
+#
+# The scenes are not under `examples/`, because a TUI needs a terminal and every
+# gate that walks that directory hands it a pipe. So the two it would have been
+# in run here instead, over the same frames.
+[doc("The terminal: golden escape streams, grapheme widths, every TERM")]
+tui: build
+    ./benchmarks/tui/golden.sh
+    ./benchmarks/tui/golden.sh --rc-check
+    ./benchmarks/tui/golden.sh --sanitize
+
+[doc("What one frame costs; needs a quiet machine to mean anything")]
+tui-bench:
+    ./benchmarks/tui/bench.sh
+
 # Slower than the rest put together, and the only thing here that sees
 # undefined behaviour, which is about values rather than the shapes a warning
 # can check.
@@ -160,7 +178,7 @@ soak minutes="2":
     MINUTES={{minutes}} ./benchmarks/todo/soak.sh
 
 [doc("The gate: everything that must pass before a commit")]
-ready: clippy abi test conformance reproducible rc runtime linux verify sanitize
+ready: clippy abi test conformance reproducible rc runtime linux verify sanitize tui
     @echo "ready"
 
 [doc("Delete build output")]
