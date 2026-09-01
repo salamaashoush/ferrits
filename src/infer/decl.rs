@@ -640,6 +640,10 @@ impl<'a> Infer<'a> {
             None => match id.name.as_str() {
                 "process" => Some(Dep::Builtin("process")),
                 "crypto" => Some(Dep::Builtin("crypto")),
+                // The Web timing global, which node has under this name as
+                // well as inside `node:perf_hooks`. Two clocks and no state,
+                // so there is nothing here that an import would set up.
+                "performance" => Some(Dep::Builtin("performance")),
                 _ => None,
             },
         }

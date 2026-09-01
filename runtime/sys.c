@@ -831,12 +831,45 @@ static double start_mono_s(void) {
   return t0;
 }
 
-void tsi_process_start(void) { (void)start_mono_s(); }
+// The wall clock at the same instant, which is what `performance.timeOrigin`
+// answers. Two clocks rather than one because they measure different things:
+// the monotonic one cannot be moved by setting the system time and has no
+// epoch, and the wall one has an epoch and can be moved. Node reads both once
+// at startup for exactly this pair.
+static double start_wall_ms(void) {
+  static double t0 = -1;
+  if (t0 < 0) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    t0 = (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+  }
+  return t0;
+}
 
+// The origin is taken before the reading and not after. Taken after, the first
+// call sets `t0` from a clock read that happened *later* than its own, so
+// `process.uptime()` answered a small negative number on the first call of a
+// program that never asked twice.
 double ts_process_uptime(void) {
+  double t0 = start_mono_s();
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9 - start_mono_s();
+  return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9 - t0;
+}
+
+// `performance.now()` and `performance.timeOrigin`, which are the same two
+// readings in the units the Web timing standard gives them: milliseconds since
+// the origin, and the origin itself as milliseconds since the epoch.
+double ts_perf_now(void) { return ts_process_uptime() * 1e3; }
+
+double ts_perf_time_origin(void) { return start_wall_ms(); }
+
+// `tty.isatty`, which is the one member of `node:tty` that is not a stream.
+// Node answers false for a descriptor that is not open at all rather than
+// raising, which is what `isatty` already does.
+int32_t ts_isatty(double fd) {
+  if (!(fd >= 0) || fd > 2147483647.0) return 0;
+  return isatty((int)fd) ? 1 : 0;
 }
 
 // The monotonic clock in nanoseconds, which `process.hrtime` splits into

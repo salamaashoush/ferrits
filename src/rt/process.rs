@@ -27,6 +27,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     // here without a member naming it.
     rt("ts_exit_status", "i32", &[], Flag::NOUNWIND),
     rt("ts_process_uptime", "double", &[], Flag::NOUNWIND),
+    // `node:perf_hooks`, which is the same two clocks in the units the Web
+    // timing standard gives them.
+    rt("ts_perf_now", "double", &[], Flag::NOUNWIND),
+    rt("ts_perf_time_origin", "double", &[], Flag::NOUNWIND),
+    // `node:tty`'s one member that is not a stream.
+    rt("ts_isatty", "i32", &["double"], Flag::NOUNWIND),
     rt("ts_hrtime_ns", "i64", &[], Flag::NOUNWIND),
     rt("ts_hrtime_bigint", "ptr", &[], Flag::NOUNWIND),
     rt("ts_getuid", "double", &[], Flag::NOUNWIND),

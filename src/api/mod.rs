@@ -603,6 +603,7 @@ mod number;
 mod object;
 mod os;
 mod path;
+mod perf_hooks;
 mod process;
 mod promise;
 mod querystring;
@@ -621,6 +622,7 @@ mod symbol;
 mod temporal;
 mod text;
 mod tls;
+mod tty;
 mod url;
 mod util;
 mod weak;
@@ -666,6 +668,7 @@ static TABLES: &[&[Member]] = &[
     object::MEMBERS,
     os::MEMBERS,
     path::MEMBERS,
+    perf_hooks::MEMBERS,
     process::MEMBERS,
     promise::MEMBERS,
     querystring::MEMBERS,
@@ -683,6 +686,7 @@ static TABLES: &[&[Member]] = &[
     temporal::MEMBERS,
     text::MEMBERS,
     tls::MEMBERS,
+    tty::MEMBERS,
     url::MEMBERS,
     util::MEMBERS,
     weak::MEMBERS,
@@ -719,6 +723,7 @@ pub static MODULES: &[&str] = &[
     "net/promises",
     "os",
     "path",
+    "perf_hooks",
     "process",
     "querystring",
     "readline",
@@ -726,6 +731,7 @@ pub static MODULES: &[&str] = &[
     "stream",
     "string_decoder",
     "tls",
+    "tty",
     "url",
     "util",
     "worker_threads",

@@ -694,6 +694,16 @@ where the answer is half a surrogate pair, which is
 index: a UTF-16 stream may end on a lead surrogate whose trail never arrives,
 node hands that half back, and there is no such string here.
 
+`node:perf_hooks` and `node:tty` are the third and fourth, and both are small.
+`performance.now()` and `performance.timeOrigin` are two readings of two
+clocks, monotonic and wall, taken at the same instant so that adding them is
+`Date.now()`; `performance` is a global as well as a member of the module,
+which is what node has. `tty.isatty` is the one member of that module which is
+not a stream, and `tty.WriteStream` is already here as `process.stdout`. What
+this turned up on the way is that `process.uptime()` answered a small negative
+number on the first call of a program that never asked twice, the origin
+having been read *after* the reading it was subtracted from.
+
 `parse` answers a `Record<unknown>`, which is the honest reading of node's
 `Dict<string | string[]>`: a program has to ask which of the two it got either
 way. And what it answers is an object made without a prototype, which node
