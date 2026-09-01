@@ -444,6 +444,8 @@ TsPromise *ts_stream_read(TsStream *s) {
 
 int32_t ts_stream_read_done(TsPromise *p) { return tsi_promise_ended(p); }
 
+int64_t tsi_stream_queued(const TsStream *s) { return s ? s->queued : 0; }
+
 // The consumer will not read the rest. Whatever is queued is dropped and the
 // source is told, which for an HTTP body is what stops the connection reading
 // one nobody wants.

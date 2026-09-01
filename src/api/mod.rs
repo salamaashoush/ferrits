@@ -382,6 +382,8 @@ macro_rules! t {
     ($r:expr, AsyncResource) => { Ty::AsyncResource };
     ($r:expr, WebSocket) => { Ty::WebSocket };
     ($r:expr, WsServer) => { Ty::WsServer };
+    ($r:expr, ServerSentEvents) => { Ty::ServerSentEvents };
+    ($r:expr, EventSource) => { Ty::EventSource };
     ($r:expr, Blob) => { Ty::Blob };
     ($r:expr, Timeout) => { Ty::Timeout };
     // A `node:diagnostics_channel` channel of whatever the receiver carries,
@@ -643,6 +645,7 @@ mod tty;
 mod url;
 mod util;
 mod weak;
+mod sse;
 mod ws;
 mod worker_threads;
 mod zlib;
@@ -712,6 +715,7 @@ static TABLES: &[&[Member]] = &[
     url::MEMBERS,
     util::MEMBERS,
     weak::MEMBERS,
+    sse::MEMBERS,
     ws::MEMBERS,
     worker_threads::MEMBERS,
     zlib::MEMBERS,

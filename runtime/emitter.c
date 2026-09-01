@@ -82,7 +82,15 @@ static void call_one(void *cb, void *const *args, int32_t n) {
       f(c->env, args[0], args[1]);
       break;
     }
-    // An event with more than two is not one anything declares. Guessing an
+    // `EventSource`'s `message`, which is the widest event there is: the
+    // data, the name the server chose for it, and the id it carried.
+    case 3: {
+      void (*f)(void *, void *, void *, void *) =
+          (void (*)(void *, void *, void *, void *))c->code;
+      f(c->env, args[0], args[1], args[2]);
+      break;
+    }
+    // An event with more than three is not one anything declares. Guessing an
     // arity and calling through a pointer of a different type is undefined
     // whatever the ABI happens to do, so this stops instead.
     default: trap("an event handed a listener more arguments than any takes");

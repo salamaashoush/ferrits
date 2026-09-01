@@ -100,11 +100,21 @@ int tsi_stream_disturbed(TsStream *s);
 // nothing to say yet.
 char *tsi_stream_take_all(TsStream *s, int64_t *n);
 
+// The consumer giving up, which is what tells whatever is filling the stream
+// to stop rather than leaving it feeding one nobody drains. Answers the
+// promise the cancel settles with.
+TsPromise *ts_stream_cancel(TsStream *s);
+
 // One step and the question about whether it ended, which compiled code
 // reaches through the table and the HTTP server reaches from here: a response
 // whose body is a stream is written by pulling it a chunk at a time.
 TsPromise *ts_stream_read(TsStream *s);
 int32_t ts_stream_read_done(TsPromise *p);
+
+// What is queued and not yet read, in whatever the mark counts: bytes for a
+// byte stream. `ServerSentEvents.bufferedAmount` is what asks, which is the
+// same question `WebSocket.bufferedAmount` answers one layer down.
+int64_t tsi_stream_queued(const TsStream *s);
 
 // Whether the consumer has room for more. The source asks before it reads
 // again, and `want` is how it is told the answer changed while it was not

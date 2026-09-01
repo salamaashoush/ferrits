@@ -870,6 +870,53 @@ and then read its `done` promise: a segfault under `--rc-check`. Every existing
 example kept a closure that captured the server, which is why nothing had seen
 it.
 
+**1b''. Server-sent events, both ends.** Built. `text/event-stream` is a
+stream of bytes with a framing on it, and both halves of that were already
+here: the stream is the one a `Response` body has been since the server was
+written, and the client's transport is `fetch`. What was missing was the
+framing, and it is in the runtime rather than in a helper each program writes,
+because there is one rule everybody gets wrong. A newline inside a `data` value
+starts a second `data:` line rather than travelling as a byte, so
+`"data: " + s + "\n\n"` over a message with a line break in it has written two
+events, one of them malformed.
+
+`new ServerSentEvents()` is the server half, with `send`, `retry`, `comment`,
+`close`, `bufferedAmount` and a `response()` that carries the two headers the
+format needs. `new EventSource(url)` is the client, and it is `fetch` with
+`Accept: text/event-stream`, that parser run backwards, and a reconnect
+carrying the `retry` the server sent and the `Last-Event-ID` it saw. Neither
+name is node's: node has no server side at all, its `EventSource` is behind
+`--experimental-eventsource` in node 26, and bun 1.4 has neither. So this was
+written against the format and against the answers node's flagged client gives,
+both read off a socket. Both directions were then crossed: node's own
+`EventSource` reads this server's framing, and this client reads node's server
+including the reconnect.
+
+Two files rather than one, and that is not filing. The client reaches
+`ts_fetch`, and `ts_fetch` is where the record layer is linked, so a program
+that only serves an event stream would otherwise carry BoringSSL's SSL layer
+for a client it never opens. That is 1.2 MB and it is the same argument that
+keeps `runtime/httpc.c` out of `runtime/http.c`.
+
+**The client's event set is open and the surface's is closed**, which is the
+one thing here that is not the standard's. A server chooses an `event:` name
+while it is running, and `src/api/event.rs` resolves a listener's parameter
+types from a name it can see, so there is no signature to resolve for one of
+those. Every event therefore reaches the `message` listener carrying the name
+the server gave it, where node sends a named event only to
+`addEventListener(name)` and an unnamed one only to `onmessage`. The
+standard's `MessageEvent` holds the data, the name and the id together, and a
+record parameter would have to be interned per program, so the three are three
+arguments and `tsi_emit` grew a three-argument shape for it.
+
+What this turned up is that `fetch` sent its five default headers whether or
+not the program had written them, so a request asking for
+`accept: text/event-stream` went out carrying that row and a second one saying
+`*/*`. Node sends the program's value for each of the four that have one and
+its own only where there is none, which was read off node 26 through a raw
+socket rather than out of its documentation; `sec-fetch-mode` is the one it
+sends either way.
+
 **1c. Hono's own source, and what is actually left of it.** Measured rather
 than predicted, and the answer is much smaller than the one `dist` gave.
 

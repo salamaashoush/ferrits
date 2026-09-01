@@ -608,6 +608,16 @@ static void hc_render(HcReq *r, const char *path, size_t path_len,
     hc_puts(a, "\r\n");
   }
 
+  // Which of the four defaults below the program has already written. Node
+  // sends the program's value for each and its own only where there is none,
+  // so a request that asked for `accept: text/event-stream` carries that row
+  // and not a second one saying `*/*`. Read off node 26 through a raw socket:
+  // an `EventSource` is what a server sees two `accept` rows from otherwise.
+  int wrote_accept = 0;
+  int wrote_language = 0;
+  int wrote_agent = 0;
+  int wrote_encoding = 0;
+
   int typed = 0;
   for (int32_t i = 0; i < n; i++) {
     const char *name;
@@ -616,6 +626,10 @@ static void hc_render(HcReq *r, const char *path, size_t path_len,
     tsi_headers_at(r->headers, i, &name, &nlen, &value, &vlen);
     if (hc_reserved(name, nlen)) continue;
     if (hc_fold_eq(name, nlen, "content-type")) typed = 1;
+    if (hc_fold_eq(name, nlen, "accept")) wrote_accept = 1;
+    else if (hc_fold_eq(name, nlen, "accept-language")) wrote_language = 1;
+    else if (hc_fold_eq(name, nlen, "user-agent")) wrote_agent = 1;
+    else if (hc_fold_eq(name, nlen, "accept-encoding")) wrote_encoding = 1;
     hc_put(a, name, nlen);
     hc_puts(a, ": ");
     hc_put(a, value, vlen);
@@ -637,12 +651,15 @@ static void hc_render(HcReq *r, const char *path, size_t path_len,
     } else if (!typed && r->body_str) {
       hc_puts(a, "content-type: text/plain;charset=UTF-8\r\n");
     }
-    hc_puts(a,
-            "accept: */*\r\n"
-            "accept-language: *\r\n"
-            "sec-fetch-mode: cors\r\n"
-            "user-agent: node\r\n"
-            "accept-encoding: gzip, deflate\r\n");
+    // Four defaults and one that is always sent. Each of the four is skipped
+    // where the program wrote its own, which is node's rule and not this
+    // file's guess; `sec-fetch-mode` goes out either way, exactly as node's
+    // does.
+    if (!wrote_accept) hc_puts(a, "accept: */*\r\n");
+    if (!wrote_language) hc_puts(a, "accept-language: *\r\n");
+    hc_puts(a, "sec-fetch-mode: cors\r\n");
+    if (!wrote_agent) hc_puts(a, "user-agent: node\r\n");
+    if (!wrote_encoding) hc_puts(a, "accept-encoding: gzip, deflate\r\n");
   } else {
     // Node's own client adds none of the five above and no media type: a
     // request carries what the program set and nothing else.

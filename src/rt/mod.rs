@@ -175,6 +175,7 @@ mod text;
 mod tls;
 mod url;
 mod wasm;
+mod sse;
 mod ws;
 mod zlib;
 
@@ -217,6 +218,7 @@ static TABLES: &[&[Rt]] = &[
     tls::MEMBERS,
     url::MEMBERS,
     wasm::MEMBERS,
+    sse::MEMBERS,
     ws::MEMBERS,
     zlib::MEMBERS,
 ];

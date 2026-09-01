@@ -1125,6 +1125,47 @@ impl<'a> Infer<'a> {
             }
             return Ty::WebSocket;
         }
+        // `new ServerSentEvents()`, which takes nothing: what it is, is a
+        // stream and the framing that goes into it.
+        if cname == "ServerSentEvents" {
+            if !n.arguments.is_empty() {
+                self.err(
+                    n.span,
+                    "`new ServerSentEvents()` takes nothing: the headers are \
+                     `response()`'s and everything else is a `send`",
+                );
+            }
+            return Ty::ServerSentEvents;
+        }
+        // `new EventSource(url)`. The standard's second argument is
+        // `{ withCredentials }`, which means nothing outside a browser: there
+        // are no ambient credentials here to send or withhold.
+        if cname == "EventSource" {
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, Some(&Ty::Str));
+                    if !matches!(got.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                        self.err(
+                            e.span(),
+                            format!(
+                                "an `EventSource` URL is a string; this is a {}",
+                                self.a.show(&got)
+                            ),
+                        );
+                    }
+                }
+                None => self.err(n.span, "`new EventSource` needs a URL"),
+            }
+            if n.arguments.len() > 1 {
+                self.err(
+                    n.span,
+                    "`new EventSource` takes a URL. The standard's second argument is \
+                     `{ withCredentials }`, which is a browser's ambient cookies and \
+                     has no meaning here",
+                );
+            }
+            return Ty::EventSource;
+        }
         // `new WebSocketServer({ port })`, which is the `ws` package's shape and
         // the one a WebSocket program in node is written against.
         //

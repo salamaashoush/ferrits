@@ -1972,6 +1972,8 @@ impl<'a> Infer<'a> {
                     // which is what these lines are for.
                     "WebSocket" => return Ty::WebSocket,
                     "WebSocketServer" => return Ty::WsServer,
+                    "ServerSentEvents" => return Ty::ServerSentEvents,
+                    "EventSource" => return Ty::EventSource,
                     "StringDecoder" => return Ty::StringDecoder,
                     "AsyncResource" => return Ty::AsyncResource,
                     "AsyncLocalStorage" => {

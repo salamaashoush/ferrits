@@ -405,6 +405,15 @@ pub enum Ty {
     /// both because what may be asked of them does not differ: the direction
     /// decides which frames are masked and nothing above the wire can see it.
     WebSocket,
+    /// The server half of server-sent events: a `ReadableStream<Uint8Array>`
+    /// with the `text/event-stream` framing written into it. `runtime/sse.c`
+    /// carries the one rule a program writing that framing by hand gets
+    /// wrong, which is what a newline inside a `data` value means.
+    ServerSentEvents,
+    /// The client half. Its event set is open, a server naming one at run
+    /// time, so `src/api/event.rs` resolves a closed set of three and the name
+    /// travels as an argument rather than as a listener to look up.
+    EventSource,
     /// `new WebSocketServer({ port })`, which is the `ws` package's shape and
     /// the one a WebSocket program in node is written against. It is an
     /// `http.Server` with a hook on its upgrade rather than a second server,
@@ -1025,6 +1034,8 @@ impl std::fmt::Display for Ty {
             Ty::AsyncResource => f.write_str("AsyncResource"),
             Ty::WebSocket => f.write_str("WebSocket"),
             Ty::WsServer => f.write_str("WebSocketServer"),
+            Ty::ServerSentEvents => f.write_str("ServerSentEvents"),
+            Ty::EventSource => f.write_str("EventSource"),
             Ty::Blob => f.write_str("Blob"),
             Ty::Timeout => f.write_str("Timeout"),
             Ty::Channel(v) => write!(f, "Channel<{v}>"),
@@ -1161,6 +1172,8 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::AsyncResource, Some("AsyncResource.prototype"), ("ts_async_resource_dup", "ts_async_resource_drop"), "@ts_elem_alsframe"),
     b(Ty::WebSocket, Some("WebSocket.prototype"), ("ts_ws_dup", "ts_ws_drop"), "@ts_elem_ws"),
     b(Ty::WsServer, Some("WebSocketServer.prototype"), ("ts_ws_server_dup", "ts_ws_server_drop"), "@ts_elem_wssrv"),
+    b(Ty::ServerSentEvents, Some("ServerSentEvents.prototype"), ("ts_sse_dup", "ts_sse_drop"), "@ts_elem_sse"),
+    b(Ty::EventSource, Some("EventSource.prototype"), ("ts_eventsource_dup", "ts_eventsource_drop"), "@ts_elem_eventsource"),
     b(Ty::Blob, Some("Blob.prototype"), ("ts_blob_dup", "ts_blob_drop"), "@ts_elem_blob"),
     b(Ty::Timeout, Some("Timeout.prototype"), ("ts_timeout_dup", "ts_timeout_drop"), "@ts_elem_timeout"),
     b(Ty::WritableController, Some("WritableStreamDefaultController.prototype"), ("ts_writable_dup", "ts_writable_drop"), "@ts_elem_writable"),

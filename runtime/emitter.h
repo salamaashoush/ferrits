@@ -39,8 +39,9 @@ void tsi_listen(TsListener **head, void *cb, int32_t mode);
 // Every listener on the list, in order.
 //
 // `n` is how many arguments the event hands over, which is a property of the
-// event and is fixed: `close` takes none, `data` takes a chunk, and `message`
-// takes a datagram and where it came from. A closure is called through a
+// event and is fixed: `close` takes none, `data` takes a chunk, a datagram's
+// `message` takes the bytes and where they came from, and an `EventSource`'s
+// takes the data, the name the server chose and the id it carried. A closure is called through a
 // pointer, so the count has to be the one the type declared and not the one
 // the source happened to write; `infer.rs` pads a lambda's parameters for
 // exactly that reason.

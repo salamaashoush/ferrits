@@ -190,6 +190,16 @@ void ts_headers_dup(void *h);
 // list from an init is.
 TsHeaders *ts_headers_copy(TsHeaders *from);
 void ts_headers_drop(void *h);
+// An empty header list and one row into it, for a caller building a request
+// the program did not write: `runtime/eventsource.c` sends `Accept` and
+// `Last-Event-ID` of its own.
+TsHeaders *ts_headers_new(void);
+void ts_headers_set(TsHeaders *h, TsString *name, TsString *value);
+// A body still arriving, as the stream that is filling. Null where the message
+// has no body at all.
+void *ts_msg_body_stream(TsMessage *m);
+// A `Response` over a stream, which is what an event stream is.
+TsMessage *ts_response_new_stream(TsStream *body);
 int32_t tsi_headers_count(const TsHeaders *h);
 void tsi_headers_at(const TsHeaders *h, int32_t i, const char **name,
                     size_t *nlen, const char **value, size_t *vlen);
