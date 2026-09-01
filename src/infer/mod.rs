@@ -133,6 +133,12 @@ pub struct ClassInfo {
     /// Virtual dispatch slot for each method reachable on this class,
     /// inherited slots keeping their base-class index.
     pub vslots: Vec<VSlot>,
+    /// Declared with no body, so there is a signature to call through and no
+    /// symbol to call. The vtable holds `null` for one and a class that still
+    /// has any cannot be instantiated.
+    pub abstract_members: Vec<VSlot>,
+    /// Written `abstract`, which is what makes leaving one unimplemented legal.
+    pub is_abstract: bool,
     /// True when the class takes part in a hierarchy, in which case objects
     /// carry a vtable pointer. A standalone class pays nothing.
     pub polymorphic: bool,

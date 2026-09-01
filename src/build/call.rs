@@ -87,6 +87,19 @@ impl<'a> Builder<'a> {
     /// time, which is only sound because nothing can add an implementation
     /// after the compile. That is the closed world, and
     /// `benchmarks/dispatch/run.sh` measures what it is worth.
+    /// The one implementation a call could reach, where there is exactly one.
+    ///
+    /// Not the same as the signature the receiver's class holds. Members are
+    /// flattened when a class merges with its base, so an inherited entry
+    /// names the class that declared it, and where that declaration has no
+    /// body the symbol does not exist: `abstract class A { abstract v(): number }`
+    /// with one subclass implementing it called `@ts.A.v`, which nothing
+    /// defines. Asking for the implementation answers the subclass's.
+    pub(in crate::build) fn exact_impl(&self, class: &str, member: &VSlot) -> Option<String> {
+        let names = crate::infer::Infer::method_impls(self.a, class, member);
+        (names.len() == 1).then(|| names[0].clone())
+    }
+
     pub(in crate::build) fn virtual_slot(&self, class: &str, member: &VSlot) -> Option<u32> {
         let ci = self.a.classes.get(class)?;
         if !ci.polymorphic {
@@ -1943,11 +1956,12 @@ impl<'a> Builder<'a> {
                 };
                 let mut args = vec![recv.clone()];
                 args.extend(self.args_for(c, &sig)?);
-                let func = match self.virtual_slot(name, &VSlot::Method(prop.clone())) {
-                    Some(slot) => {
-                        Callee::Virtual { recv, class: name.clone(), slot }
-                    }
-                    None => Callee::Static(sig.ll_name.clone()),
+                let member = VSlot::Method(prop.clone());
+                let func = match self.virtual_slot(name, &member) {
+                    Some(slot) => Callee::Virtual { recv, class: name.clone(), slot },
+                    None => Callee::Static(
+                        self.exact_impl(name, &member).unwrap_or_else(|| sig.ll_name.clone()),
+                    ),
                 };
                 let rv = self.call_with(func, args, ty.clone(), repr);
                 return Ok((rv, ty, repr));

@@ -401,6 +401,13 @@ impl<'a> Emitter<'a> {
                 format!("ptr @{}", self.layout_finalize(&owner)),
             ];
             entries.extend(c.vslots.iter().map(|slot| {
+                // A member declared with no body has a signature and no
+                // symbol. The class carrying one cannot be instantiated, so
+                // nothing ever loads this entry; naming the symbol anyway
+                // emitted a module that would not assemble.
+                if c.abstract_members.contains(slot) {
+                    return "ptr null".to_string();
+                }
                 match self.a.slot_sig(&c.name, slot) {
                     Some(sig) => format!("ptr {}", sig.ll_name),
                     None => "ptr null".to_string(),

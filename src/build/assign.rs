@@ -184,8 +184,10 @@ impl<'a> Builder<'a> {
                         self.emit(StmtKind::Eval(rv));
                         return Ok((RValue::Use(v), want, wr));
                     }
+                    let sym =
+                        self.exact_impl(&cname, &member).unwrap_or_else(|| st.ll_name.clone());
                     let rv = self.user_call(
-                        st.ll_name,
+                        sym,
                         vec![recv, v.clone()],
                         Ty::Void,
                         Repr::Int,

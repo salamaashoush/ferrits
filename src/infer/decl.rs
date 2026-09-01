@@ -2365,6 +2365,8 @@ impl<'a> Infer<'a> {
                 name: "Error".into(),
                 base: None,
                 vslots: vec![],
+                abstract_members: vec![],
+                is_abstract: false,
                 polymorphic: false,
                 getters: HashMap::default(),
                 setters: HashMap::default(),
@@ -2427,6 +2429,8 @@ impl<'a> Infer<'a> {
                 name: "AggregateError".into(),
                 base: Some("Error".into()),
                 vslots: vec![],
+                abstract_members: vec![],
+                is_abstract: false,
                 polymorphic: true,
                 getters: HashMap::default(),
                 setters: HashMap::default(),
@@ -2487,6 +2491,8 @@ impl<'a> Infer<'a> {
                 name: "CancellationError".into(),
                 base: Some("Error".into()),
                 vslots: vec![],
+                abstract_members: vec![],
+                is_abstract: false,
                 polymorphic: true,
                 getters: HashMap::default(),
                 setters: HashMap::default(),
@@ -2583,6 +2589,8 @@ impl<'a> Infer<'a> {
                     name,
                     base: None,
                     vslots: vec![],
+                    abstract_members: vec![],
+                    is_abstract: false,
                     polymorphic: false,
                     getters: HashMap::default(),
                     setters: HashMap::default(),
@@ -2642,6 +2650,11 @@ impl<'a> Infer<'a> {
             let mut ctor_min = 0usize;
             let mut statics: Vec<Field> = Vec::new();
             let mut static_methods: HashMap<String, String> = HashMap::default();
+            // A member with no body: `abstract m(): number;`. There is a
+            // signature to type a call against and no symbol to call, so the
+            // vtable holds null and only a subclass that writes one makes the
+            // class instantiable.
+            let mut abstract_members: Vec<VSlot> = Vec::new();
             for el in &class.body.body {
                 match el {
                     ClassElement::PropertyDefinition(p) => {
@@ -2755,6 +2768,9 @@ impl<'a> Infer<'a> {
                                     );
                                 }
                                 let n = params.len();
+                                if f.body.is_none() {
+                                    abstract_members.push(VSlot::Method(mname.clone()));
+                                }
                                 methods.insert(
                                     mname.clone(),
                                     FnSig {
@@ -2783,6 +2799,13 @@ impl<'a> Infer<'a> {
                                     None => Ty::Void,
                                 };
                                 let n = params.len();
+                                if f.body.is_none() {
+                                    abstract_members.push(if is_get {
+                                        VSlot::Get(pname.clone())
+                                    } else {
+                                        VSlot::Set(pname.clone())
+                                    });
+                                }
                                 let sig = FnSig {
                                     min_args: n,
                                     rest: false,
@@ -2837,6 +2860,8 @@ impl<'a> Infer<'a> {
             let c = self.a.classes.get_mut(&name).unwrap();
             c.statics = statics;
             c.static_methods = static_methods;
+            c.abstract_members = abstract_members;
+            c.is_abstract = class.r#abstract;
             c.fields = fields;
             c.methods = methods;
             c.getters = getters;
@@ -2916,6 +2941,30 @@ impl<'a> Infer<'a> {
             c.ctor_repr = b.ctor_repr.clone();
             c.ctor_min = b.ctor_min;
         }
+        // A base's unimplemented member stays unimplemented here unless this
+        // class wrote a body for it. The methods above are already merged, so
+        // asking whether the name is present answers yes either way; what says
+        // it was written here is the symbol still being the base's.
+        let sym = |ci: &ClassInfo, m: &VSlot| {
+            match m {
+                VSlot::Method(n) => ci.methods.get(n),
+                VSlot::Get(n) => ci.getters.get(n),
+                VSlot::Set(n) => ci.setters.get(n),
+            }
+            .map(|s| s.ll_name.clone())
+        };
+        let mut still: Vec<VSlot> = b
+            .abstract_members
+            .iter()
+            .filter(|m| sym(&c, m) == sym(&b, m) || c.abstract_members.contains(m))
+            .cloned()
+            .collect();
+        for m in &c.abstract_members {
+            if !still.contains(m) {
+                still.push(m.clone());
+            }
+        }
+        c.abstract_members = still;
         let mut slots = b.vslots;
         // A slot the base already has keeps the base's index, so a base-typed
         // pointer reads the same entry whatever the object turns out to be.
@@ -2966,6 +3015,12 @@ impl<'a> Infer<'a> {
         let mut out: Vec<String> = Vec::new();
         for name in &a.class_order {
             if !Self::derives_from(a, name, class) {
+                continue;
+            }
+            // A member with no body is not an implementation. It cannot be
+            // reached either, the class carrying one being impossible to
+            // construct, so leaving it out is what makes the set the real one.
+            if a.classes.get(name).is_some_and(|c| c.abstract_members.contains(slot)) {
                 continue;
             }
             let Some(sig) = a.slot_sig(name, slot) else { continue };

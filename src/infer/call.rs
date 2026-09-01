@@ -777,6 +777,26 @@ impl<'a> Infer<'a> {
 
     pub(super) fn tc_new(&mut self, n: &'a NewExpression<'a>, hint: Option<&Ty>) -> Ty {
         let Some(cname) = self.new_target(&n.callee, n.span) else { return Ty::Num };
+        // A class with a member nobody wrote a body for has nothing to put in
+        // that vtable slot, so it cannot be made. `abstract` is the usual way
+        // to arrive here and the message says which member is missing, because
+        // the other way is a subclass that forgot one.
+        if let Some(ci) = self.a.classes.get(&cname) {
+            if let Some(missing) = ci.abstract_members.first().map(|m| m.name().to_string()) {
+                let msg = if ci.is_abstract {
+                    format!(
+                        "`{cname}` is abstract and cannot be constructed; `{missing}` has no body"
+                    )
+                } else {
+                    format!(
+                        "`{cname}` cannot be constructed: it inherits `{missing}` with no body, \
+                         so write one or declare the class `abstract`"
+                    )
+                };
+                self.err(n.span, msg);
+                return Ty::Class(cname);
+            }
+        }
         // The synthesised `AggregateError` inherits `Error`'s constructor,
         // which takes a message and would leave `errors` empty. Rather than
         // build one that quietly answers wrongly, say so: `Promise.any` is the

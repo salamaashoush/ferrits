@@ -440,7 +440,11 @@ impl<'a> Builder<'a> {
                         g.ret.clone(),
                         g.ret_repr,
                     ),
-                    None => self.user_call(g.ll_name.clone(), vec![o], g.ret.clone(), g.ret_repr),
+                    None => {
+                        let sym =
+                            self.exact_impl(name, &member).unwrap_or_else(|| g.ll_name.clone());
+                        self.user_call(sym, vec![o], g.ret.clone(), g.ret_repr)
+                    }
                 };
                 return Ok(self.convert(rv, g.ret, g.ret_repr, &ty, repr));
             }
