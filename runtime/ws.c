@@ -85,7 +85,15 @@ enum {
 // before the digest.
 static const char WS_GUID[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-typedef struct TsWs {
+typedef struct TsWs TsWs;
+
+// One step of a socket's sequence, held on the socket: see `ws_chain_at`.
+typedef struct WsStep {
+  TsWs *w;
+  TsPromise *p;
+} WsStep;
+
+struct TsWs {
   int32_t rc;
   int32_t kind;
   int32_t state;
@@ -98,15 +106,25 @@ typedef struct TsWs {
   TsArray *inbuf;
   int32_t reading;
   int32_t writing;
+  // The last step object this socket used, kept for the next one.
+  WsStep *spare_step;
 
   // What has arrived and not yet been parsed into frames.
   unsigned char *acc;
   size_t acc_len, acc_cap;
   // What is queued to go out and has not been handed to the socket.
-  unsigned char *out;
-  size_t out_len, out_cap;
-  // The one write in flight, which the socket layer allows only one of.
+  //
+  // A `TsArray` rather than a byte run, so it goes to `ts_socket_write` as it
+  // stands rather than being copied into one first. That copy was a pass over
+  // every byte this end sends plus an allocation per write, and `perf` had
+  // `ws_pump` at an eighth of a broadcast because of it.
+  TsArray *out;
+  // The one write in flight, which the socket layer allows only one of, and
+  // the buffer it was using, kept for the next write rather than freed: a
+  // connection settles at the high-water mark of one batch and allocates
+  // nothing after that.
   TsArray *sending;
+  TsArray *spare;
 
   // A message being assembled out of a fragmented one. `frag_op` is zero when
   // there is none, which no data opcode is.
@@ -179,7 +197,7 @@ typedef struct TsWs {
   struct TsWsServer *owner;
   struct TsWs *srv_next;
   struct TsWs **srv_at;
-} TsWs;
+};
 
 static void ws_pump(TsWs *w);
 static void ws_fail(TsWs *w, uint16_t code, const char *why);
@@ -200,11 +218,13 @@ void ts_ws_drop(void *p) {
   if (w->watch) ts_watch_drop(w->watch);
   if (w->inbuf) ts_array_drop(w->inbuf);
   if (w->sending) ts_array_drop(w->sending);
+  if (w->out) ts_array_drop(w->out);
+  if (w->spare) ts_array_drop(w->spare);
+  free(w->spare_step);
   if (w->url) ts_str_drop(w->url);
   if (w->protocol) ts_str_drop(w->protocol);
   if (w->close_reason) ts_str_drop(w->close_reason);
   free(w->acc);
-  free(w->out);
   free(w->frag);
   free(w->pre);
   tsi_listeners_free(&w->on_open);
@@ -248,6 +268,24 @@ static void ws_reserve(unsigned char **p, size_t *cap, size_t want) {
   *p = fresh;
   *cap = n;
 }
+
+// Room for `n` more bytes in what is going out, answered as the pointer to
+// write through. The array is made on the first frame, so a socket nobody
+// sends on carries no buffer at all.
+static unsigned char *ws_out_tip(TsWs *w, size_t n) {
+  if (!w->out) w->out = ts_array_new(1, 0, NULL);
+  tsi_array_reserve(w->out, w->out->len + (int64_t)n);
+  return (unsigned char *)w->out->data + w->out->len;
+}
+
+static void ws_out_put(TsWs *w, const void *src, size_t n) {
+  if (!n) return;
+  unsigned char *dst = ws_out_tip(w, n);
+  tsi_copy_small((char *)dst, (const char *)src, n);
+  w->out->len += (int64_t)n;
+}
+
+static int64_t ws_out_len(const TsWs *w) { return w->out ? w->out->len : 0; }
 
 static void ws_put(unsigned char **p, size_t *len, size_t *cap,
                    const void *src, size_t n) {
@@ -399,16 +437,21 @@ static void ws_frame(TsWs *w, int op, const unsigned char *payload, size_t n,
     memcpy(head + hn, key, 4);
     hn += 4;
   }
-  ws_put(&w->out, &w->out_len, &w->out_cap, head, hn);
+  // One reservation and one copy for the whole frame. Two of each is what this
+  // was, and the header half is two to fourteen bytes: a `memcpy` of a length
+  // the compiler cannot see is a call into the C library that costs more than
+  // the bytes it moves, which is the argument `tsi_copy_small` already makes
+  // for strings and is what `perf` found at the top of a broadcast.
+  unsigned char *dst = ws_out_tip(w, hn + n);
+  tsi_copy_small((char *)dst, (const char *)head, hn);
+  dst += hn;
+  w->out->len += (int64_t)(hn + n);
   if (!n) return;
-  ws_reserve(&w->out, &w->out_cap, w->out_len + n);
-  unsigned char *dst = w->out + w->out_len;
   if (w->is_client) {
     for (size_t i = 0; i < n; i++) dst[i] = (unsigned char)(payload[i] ^ key[i & 3]);
   } else {
-    memcpy(dst, payload, n);
+    tsi_copy_small((char *)dst, (const char *)payload, n);
   }
-  w->out_len += n;
 }
 
 // The close frame, which carries a code and an optional reason. A code below
@@ -518,9 +561,9 @@ static void ws_deliver(TsWs *w, const unsigned char *p, size_t n, int bin) {
 
 // One frame out of what has arrived, or zero when there is not a whole one
 // yet. Answers -1 when the connection has been failed.
-static int ws_one_frame(TsWs *w, size_t *used) {
-  const unsigned char *p = w->acc;
-  size_t n = w->acc_len;
+static int ws_one_frame(TsWs *w, size_t off, size_t *used) {
+  const unsigned char *p = w->acc + off;
+  size_t n = w->acc_len - off;
   if (n < 2) return 0;
   int fin = (p[0] & 0x80) != 0;
   int rsv = p[0] & 0x70;
@@ -585,7 +628,7 @@ static int ws_one_frame(TsWs *w, size_t *used) {
     return -1;
   }
 
-  unsigned char *body = w->acc + at;
+  unsigned char *body = w->acc + off + at;
   if (masked) {
     for (uint64_t i = 0; i < len; i++) body[i] = (unsigned char)(body[i] ^ key[i & 3]);
   }
@@ -670,6 +713,22 @@ static int ws_one_frame(TsWs *w, size_t *used) {
   } else if (w->frag_op) {
     ws_fail(w, 1002, "a data frame arrived while a message was still open");
     return -1;
+  } else if (fin) {
+    // A whole message in one frame, which is what every message under the
+    // fragmenting threshold is and so is nearly all of them. It is delivered
+    // where it lies rather than copied into the assembly buffer first: that
+    // copy bought nothing, the reader below allocates its own array anyway.
+    // The check is a pass over the bytes and nothing else. Asking
+    // `ws_str_utf8` was allocating a string and copying the message into it
+    // purely to find out whether it decoded, and then dropping it: `perf` had
+    // that at an eighth of a broadcast between the measure and the allocator.
+    if (!w->skip_utf8 && op == WS_TEXT
+        && tsi_utf8_measure((const char *)body, (size_t)len) < 0) {
+      ws_fail(w, 1007, "a text message was not valid UTF-8");
+      return -1;
+    }
+    ws_deliver(w, body, (size_t)len, op == WS_BINARY);
+    return 1;
   } else {
     w->frag_op = op;
     w->frag_len = 0;
@@ -694,13 +753,10 @@ static int ws_one_frame(TsWs *w, size_t *used) {
   // `skipUTF8Validation` is what turns that off, and its own documentation
   // says to set it only where the peer is trusted: what it buys is a pass over
   // every text message that is not made.
-  if (!bin && !w->skip_utf8) {
-    TsString *check = ws_str_utf8((const char *)w->frag, w->frag_len);
-    if (!check) {
-      ws_fail(w, 1007, "a text message was not valid UTF-8");
-      return -1;
-    }
-    ts_str_drop(check);
+  if (!bin && !w->skip_utf8
+      && tsi_utf8_measure((const char *)w->frag, w->frag_len) < 0) {
+    ws_fail(w, 1007, "a text message was not valid UTF-8");
+    return -1;
   }
   size_t mlen = w->frag_len;
   w->frag_op = 0;
@@ -710,45 +766,64 @@ static int ws_one_frame(TsWs *w, size_t *used) {
   return 1;
 }
 
+// Every whole frame in what has arrived, and then one compaction.
+//
+// The compaction used to happen before each frame rather than after the loop,
+// which made a read carrying `k` frames do `k` moves of everything still
+// unparsed: quadratic in the frames per read, and a chat room broadcasting to
+// thirty-two clients puts thirty-two of them in one read. `perf` had 83% of
+// the server in `memcpy` and this was most of it. The reader takes an offset
+// instead, and what is left moves once.
+//
+// The invariant that comment was protecting still holds: whatever a frame's
+// handler did, including ending the connection, the bytes after it are still
+// here and are compacted to the front on the way out, so the next call to this
+// starts where this one stopped.
 static void ws_parse(TsWs *w) {
   size_t off = 0;
   while (w->state != WS_CLOSED && !w->deferring) {
     size_t used = 0;
-    // The parser reads from the front, so what has been consumed is dropped
-    // before each frame rather than after the loop: a close inside one of them
-    // ends the connection with the rest still here.
-    if (off) {
-      memmove(w->acc, w->acc + off, w->acc_len - off);
-      w->acc_len -= off;
-      off = 0;
-    }
-    int r = ws_one_frame(w, &used);
+    int r = ws_one_frame(w, off, &used);
     if (r <= 0) break;
-    off = used;
+    off += used;
   }
   if (off) {
-    memmove(w->acc, w->acc + off, w->acc_len - off);
     w->acc_len -= off;
+    if (w->acc_len) memmove(w->acc, w->acc + off, w->acc_len);
   }
 }
 
 // ------------------------------------------------------- driving the socket
 
-typedef struct WsStep {
-  TsWs *w;
-  TsPromise *p;
-} WsStep;
-
+// One step of the socket's own sequence, and where it comes from.
+//
+// The object itself is kept for the next one rather than freed. A socket has
+// at most a read and a write outstanding, so one spare covers the steady state
+// and the allocator is not on the path of a message at all; at twenty million
+// a second that `malloc` and `free` pair is measurable.
+//
+// The order at the end is load-bearing. The step goes back on the socket
+// *before* the socket's own reference is released, because that release may be
+// the last one and `ts_ws_drop` is what frees the spare.
 static void step_drop(void *p) {
   WsStep *s = p;
+  TsWs *w = s->w;
   ts_promise_drop(s->p);
-  ts_ws_drop(s->w);
-  free(s);
+  s->p = NULL;
+  s->w = NULL;
+  if (w->spare_step) free(s);
+  else w->spare_step = s;
+  ts_ws_drop(w);
 }
 
 static void ws_chain(TsWs *w, TsPromise *p, void (*resume)(void *)) {
-  WsStep *s = malloc(sizeof *s);
-  if (!s) trap("out of memory driving a WebSocket");
+  WsStep *s = w->spare_step;
+  if (s) {
+    w->spare_step = NULL;
+  } else {
+    s = malloc(sizeof *s);
+    if (!s) trap("out of memory driving a WebSocket");
+  }
   s->w = w;
   ts_ws_dup(w);
   s->p = p;
@@ -802,7 +877,14 @@ static void ws_write_settled(void *p) {
   TsWs *w = st->w;
   w->writing = 0;
   if (w->sending) {
-    ts_array_drop(w->sending);
+    // The socket has given its reference back, so this is the only one left
+    // and the buffer is kept for the next write rather than freed.
+    if (w->sending->rc == 1 && !w->spare) {
+      w->sending->len = 0;
+      w->spare = w->sending;
+    } else {
+      ts_array_drop(w->sending);
+    }
     w->sending = NULL;
   }
   if (tsi_promise_state(st->p) == 2) {
@@ -825,13 +907,16 @@ static void ws_write_settled(void *p) {
 // is what the two flags are.
 static void ws_pump(TsWs *w) {
   if (w->state == WS_CLOSED || !w->watch) return;
-  if (!w->writing && w->out_len) {
-    TsArray *a = ts_array_new(1, (int64_t)w->out_len, NULL);
-    memcpy(a->data, w->out, w->out_len);
-    w->out_len = 0;
-    w->sending = a;
+  if (!w->writing && ws_out_len(w)) {
+    // Handed over rather than copied. The buffer this was filling becomes the
+    // one in flight, and the next frame goes into the one the last write gave
+    // back.
+    w->sending = w->out;
+    w->out = w->spare;
+    w->spare = NULL;
+    if (w->out) w->out->len = 0;
     w->writing = 1;
-    TsPromise *p = ts_socket_write(w->watch, a);
+    TsPromise *p = ts_socket_write(w->watch, w->sending);
     ws_chain(w, p, ws_write_settled);
     ts_promise_drop(p);
   }
@@ -937,14 +1022,14 @@ static void ws_write_handshake(TsWs *w, const WsUrl *u, TsString *protocols) {
                    (u->secure ? u->port == 443 : u->port == 80) ? 0 : u->port,
                    key);
   if (n < 0 || (size_t)n >= sizeof head) trap("a WebSocket handshake is too long");
-  ws_put(&w->out, &w->out_len, &w->out_cap, head, (size_t)n);
+  ws_out_put(w, head, (size_t)n);
   if (protocols && protocols->len) {
-    ws_put(&w->out, &w->out_len, &w->out_cap, "Sec-WebSocket-Protocol: ", 24);
-    ws_put(&w->out, &w->out_len, &w->out_cap, tsi_bytes(protocols),
+    ws_out_put(w, "Sec-WebSocket-Protocol: ", 24);
+    ws_out_put(w, tsi_bytes(protocols),
            (size_t)protocols->len);
-    ws_put(&w->out, &w->out_len, &w->out_cap, "\r\n", 2);
+    ws_out_put(w, "\r\n", 2);
   }
-  ws_put(&w->out, &w->out_len, &w->out_cap, "\r\n", 2);
+  ws_out_put(w, "\r\n", 2);
 }
 
 // A header's value in a response, folded for the name and returned as a slice.
@@ -1106,13 +1191,13 @@ static void ws_connected(void *p) {
   if (!w->inbuf) w->inbuf = ts_array_new(1, WS_READ_CHUNK, NULL);
   // The request is already queued; this is the write that sends it and the
   // read that takes the answer.
-  if (w->out_len) {
-    TsArray *a = ts_array_new(1, (int64_t)w->out_len, NULL);
-    memcpy(a->data, w->out, w->out_len);
-    w->out_len = 0;
-    w->sending = a;
+  if (ws_out_len(w)) {
+    w->sending = w->out;
+    w->out = w->spare;
+    w->spare = NULL;
+    if (w->out) w->out->len = 0;
     w->writing = 1;
-    TsPromise *wp = ts_socket_write(w->watch, a);
+    TsPromise *wp = ts_socket_write(w->watch, w->sending);
     ws_chain(w, wp, ws_write_settled);
     ts_promise_drop(wp);
   }
@@ -1214,14 +1299,14 @@ void *tsi_ws_adopt(int fd, void *tls, const TsTlsOps *ops, const char *key,
                    "Sec-WebSocket-Accept: %s\r\n",
                    accept);
   if (n < 0 || (size_t)n >= sizeof head) trap("a WebSocket handshake is too long");
-  ws_put(&w->out, &w->out_len, &w->out_cap, head, (size_t)n);
+  ws_out_put(w, head, (size_t)n);
   if (protocol && protocol_len) {
-    ws_put(&w->out, &w->out_len, &w->out_cap, "Sec-WebSocket-Protocol: ", 24);
-    ws_put(&w->out, &w->out_len, &w->out_cap, protocol, protocol_len);
-    ws_put(&w->out, &w->out_len, &w->out_cap, "\r\n", 2);
+    ws_out_put(w, "Sec-WebSocket-Protocol: ", 24);
+    ws_out_put(w, protocol, protocol_len);
+    ws_out_put(w, "\r\n", 2);
     w->protocol = ws_str_utf8(protocol, protocol_len);
   }
-  ws_put(&w->out, &w->out_len, &w->out_cap, "\r\n", 2);
+  ws_out_put(w, "\r\n", 2);
   if (rest_len) ws_put(&w->acc, &w->acc_len, &w->acc_cap, rest, rest_len);
   w->state = WS_OPEN;
   w->url = ts_str_new_lit("");
@@ -1259,7 +1344,7 @@ TsString *ts_ws_protocol(TsWs *w) {
 // node calls `bufferedAmount`. The one in flight counts too: a program asking
 // whether it is behind means both.
 double ts_ws_buffered(TsWs *w) {
-  size_t n = w->out_len;
+  size_t n = (size_t)ws_out_len(w);
   if (w->sending) n += (size_t)w->sending->len;
   return (double)n;
 }
@@ -1634,15 +1719,13 @@ static void ws_server_stop(TsWsServer *s, int tell) {
     ts_map_drop(s->clients);
     s->clients = NULL;
   }
-  if (s->http) {
-    tsi_http_set_upgrade(s->http, NULL, NULL);
-    // Only one this made. A server handed over with `{ server }` is the
-    // program's, and an HTTP application serving pages on it has not asked to
-    // stop doing that.
-    if (s->owns_http) {
-      TsPromise *p = ts_http_close(s->http);
-      if (p) ts_promise_drop(p);
-    }
+  // Only a server this made is closed. One handed over with `{ server }` is
+  // the program's, and an HTTP application serving pages on it has not asked
+  // to stop doing that. The hook itself is cleared by `ts_ws_server_close`,
+  // which is the only caller that can give its reference back.
+  if (s->http && s->owns_http) {
+    TsPromise *p = ts_http_close(s->http);
+    if (p) ts_promise_drop(p);
   }
   if (tell) tsi_emit0(&s->on_close);
   tsi_listeners_free(&s->on_connection);
@@ -1886,6 +1969,20 @@ TsWsServer *ts_ws_server_new(TsString *host, double port, TsString *path,
   TsWsServer *s = ws_server_alloc(&o);
   s->http = ts_http_create_server();
   s->owns_http = 1;
+  // The reference the listening server holds back.
+  //
+  // A `WebSocketServer` is kept alive by the loop while it is taking upgrades,
+  // exactly as a listening `http.Server` is by the poller. Without this, a
+  // program whose listeners do not capture it lets go of the last reference at
+  // the end of its top-level scope and the port stops answering: every example
+  // written so far read `wss.address()` inside a listener, which captured it
+  // and hid this.
+  //
+  // It is a cycle, the server holding the listener and the listener holding
+  // the server, and `ts_ws_server_close` is the terminal state that breaks it.
+  // That is the same answer `ws_finish` is for a socket and what a program
+  // that never closes its server gets in node: a process that stays up.
+  ts_ws_server_dup(s);
   tsi_http_set_upgrade(s->http, s, &ws_server_hooks);
   tsi_http_upgrade_only(s->http);
   s->host = host ? host : ts_str_new_lit("127.0.0.1");
@@ -1922,11 +2019,13 @@ TsWsServer *ts_ws_server_attach(TsHttp *http, TsString *path, void *verify,
   TsWsServer *head = tsi_http_upgrade_owner(http);
   if (head) {
     // Onto the end of the chain, so the order a program attached in is the
-    // order a handshake is offered to them.
+    // order a handshake is offered to them. The chain is what keeps one alive
+    // that the program attached and then let go of.
     while (head->attach_next) head = head->attach_next;
     ts_ws_server_dup(s);
     head->attach_next = s;
   } else {
+    ts_ws_server_dup(s);
     tsi_http_set_upgrade(http, s, &ws_server_hooks);
   }
   return s;
@@ -1974,8 +2073,16 @@ void *ts_ws_server_address(TsWsServer *s, const TsElemOps *ops) {
 
 TsPromise *ts_ws_server_close(TsWsServer *s) {
   TsPromise *p = tsi_promise_for_void();
+  // The reference the listening server held back, given back here rather than
+  // when a count falls: the two hold each other and this is the terminal state
+  // that breaks it. A server further down an attachment chain is held by the
+  // one in front of it instead, and goes when that one does.
+  int hooked = s->http && tsi_http_upgrade_owner(s->http) == s;
+  if (hooked) tsi_http_set_upgrade(s->http, NULL, NULL);
   ws_server_stop(s, 1);
   tsi_promise_settle_void(p);
+  // Possibly the last one, so nothing below may read `s`.
+  if (hooked) ts_ws_server_drop(s);
   return p;
 }
 

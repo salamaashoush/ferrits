@@ -928,6 +928,53 @@ talks to this runtime's own client therefore trips a bound that `ws` talking to
 `ws` would not. The default of sixteen thousand fragments is four hundred times
 past what `maxPayload` allows, so nothing reaches it by accident.
 
+**What a broadcast costs, measured against bun's own benchmark.** `bun`'s
+`bench/websocket-server` is a chat room: thirty-two clients, every message
+echoed to all of them, delivery confirmed per message. Its published figures
+put `ws` on node at 123K messages a second and its own pub/sub `publish` at
+4.17M, which is the number to beat.
+
+On this machine, with the thirty-two clients spread over sixteen processes so
+the client is not what is being measured:
+
+| | msgs/s | server CPU | per CPU-second | peak RSS |
+| --- | --- | --- | --- | --- |
+| tsllvm, `for (c of clients) c.send(m)` | 22.4M | 64.7% | 34.6M | 41 MB |
+| bun 1.4, `ws.publishText("room", m)` | 10.5M | 64.3% | 16.3M | 52 MB |
+| `ws` 8.21.3 on node 26 | 0.48M | 66.7% | 0.72M | 120 MB |
+
+Twice bun's throughput and twice its work per unit of processor, against bun's
+*publish*, which frames a message once for the room, using the per-socket
+`send` that its own chart puts twenty-six times slower than that. None of the
+three saturates a core here; the client harness is the ceiling for all of them.
+
+`perf` is what got it there and the first reading was not subtle: **83% of the
+server was in `memcpy`**, and its own code was 14%. Three things, in the order
+they mattered.
+
+The parser compacted its buffer *before every frame* rather than once after the
+loop, which is a move of everything still unparsed per frame and quadratic in
+the frames a read carries. A room broadcasting to thirty-two clients puts
+thirty-two frames in one read. It takes an offset now.
+
+A frame was two reservations and two copies, the header half being two to
+fourteen bytes: a `memcpy` of a length the compiler cannot see is a call into
+the C library that costs more than the bytes it moves, which is the argument
+`tsi_copy_small` already made for strings. One reservation, one small copy.
+
+And what went out was copied into a fresh array for every write. The queue is a
+`TsArray` now and goes to `ts_socket_write` as it stands, with the buffer the
+last write finished with kept for the next one, so a connection settles at the
+high-water mark of a batch and allocates nothing after that.
+
+That put libc at 10% and left the reading legible, which turned up two more.
+Validating a text message was calling `ws_str_utf8`, which allocates a string
+and copies the message into it purely to find out whether it decodes, and then
+drops it; it is a pass over the bytes now. And the step object driving a
+socket's read and write was allocated and freed per operation, which is two a
+message; the socket keeps the last one. Together those took another seven per
+cent off the processor a message costs.
+
 **1b''. Server-sent events, both ends.** Built. `text/event-stream` is a
 stream of bytes with a framing on it, and both halves of that were already
 here: the stream is the one a `Response` body has been since the server was
