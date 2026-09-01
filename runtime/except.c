@@ -158,6 +158,19 @@ void *tsi_error_new(const char *message) {
   return e;
 }
 
+// The same, carrying the name node's own error would have had.
+//
+// A rejection is where this is needed rather than a throw: `fetch` rejects
+// with a `TypeError` and every other failure of it with an `Error`, and the
+// two are told apart by `e.name` alone, there being one `Error` class here.
+void *tsi_error_named(const char *name, const char *message) {
+  void *e = tsi_error_new(message);
+  if (!e || !tsi_error_name_off) return e;
+  TsString *own = ts_str_new_lit(name);
+  memcpy((char *)e + tsi_error_name_off, &own, sizeof own);
+  return e;
+}
+
 [[noreturn]] void ts_throw(void *exc, const TsElemOps *ops) {
   tsi_exc = exc;
   tsi_exc_ops = ops;

@@ -190,6 +190,24 @@ fail:
   return 0;
 }
 
+// The one-shot an HTTP client needs, over a body it already has whole.
+//
+// It is here rather than in the client because `z_run` is here, and it is
+// one-shot rather than streaming because a response body is complete before
+// anything decodes it: the framing said how long it was, or the connection
+// ended. `gzip` picks the framing, which is the whole of what
+// `content-encoding` decides between.
+int32_t tsi_inflate(const void *in, size_t in_len, int32_t gzip, void **out,
+                    size_t *out_len, char *err, size_t err_cap) {
+  uint8_t *buf = NULL;
+  if (!z_run(0, gzip ? WRAP_GZIP : WRAP_ZLIB, 0, (const uint8_t *)in, in_len,
+             &buf, out_len, err, err_cap)) {
+    return 0;
+  }
+  *out = buf;
+  return 1;
+}
+
 // The synchronous half, which is what node's `*Sync` names are. It is on the
 // calling thread because that is what synchronous means, and a program that
 // wants the pool writes the promise-returning name.

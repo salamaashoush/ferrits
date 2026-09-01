@@ -400,3 +400,68 @@ TsArray *ts_params_values(TsParams *p) {
   ada_free_search_params_values_iter(it);
   return out;
 }
+
+// ------------------------------------------------------- what a client asks
+
+// The origin and the target, as slices into a URL the caller then holds.
+//
+// It is here rather than in the client because the parse is ada's and this
+// file is where ada is reached from. What it saves the client is five string
+// allocations a request: the getters above each copy, for the reason at the
+// top of this file, and none of that is needed by a caller that reads the
+// components once and writes them onto a wire before it lets the URL go.
+int32_t tsi_url_parts(TsString *input, TsString *base, TsUrlParts *out,
+                      TsUrl **keep) {
+  *keep = NULL;
+  memset(out, 0, sizeof *out);
+  ada_url raw = url_parse(input, base);
+  if (!ada_is_valid(raw)) {
+    ada_free(raw);
+    return 0;
+  }
+  TsUrl *u = url_wrap(raw);
+  ada_string scheme = ada_get_protocol(raw);
+  // The serialisation carries the colon and the connection does not.
+  size_t slen = scheme.length;
+  while (slen > 0 && scheme.data[slen - 1] == ':') slen--;
+  int secure;
+  if (slen == 5 && memcmp(scheme.data, "https", 5) == 0) {
+    secure = 1;
+  } else if (slen == 4 && memcmp(scheme.data, "http", 4) == 0) {
+    secure = 0;
+  } else {
+    ts_url_drop(u);
+    return -1;
+  }
+  ada_string host = ada_get_hostname(raw);
+  ada_string port = ada_get_port(raw);
+  ada_string path = ada_get_pathname(raw);
+  ada_string query = ada_get_search(raw);
+  out->scheme = scheme.data;
+  out->scheme_len = slen;
+  out->host = host.data;
+  out->host_len = host.length;
+  out->secure = secure;
+  // A port the serialisation kept is one that is not the scheme's default,
+  // which is the whole of what ada drops: `http://a:80/` answers an empty
+  // port and connects to eighty either way.
+  out->port = secure ? 443 : 80;
+  if (port.length > 0) {
+    int32_t v = 0;
+    for (size_t i = 0; i < port.length; i++) v = v * 10 + (port.data[i] - '0');
+    out->port = v;
+  }
+  // A URL with no path serialises as one, so this is never empty for the two
+  // schemes above; the fallback is what a scheme with an opaque path would
+  // need and those were refused already.
+  out->path = path.length ? path.data : "/";
+  out->path_len = path.length ? path.length : 1;
+  out->query = query.data;
+  out->query_len = query.length;
+  *keep = u;
+  return 1;
+}
+
+void tsi_url_parts_free(TsUrl *keep) { ts_url_drop(keep); }
+
+TsString *tsi_url_parts_href(TsUrl *keep) { return ts_url_href(keep); }

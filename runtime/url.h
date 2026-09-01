@@ -28,4 +28,44 @@ void ts_params_dup(void *p);
 void ts_params_drop(void *p);
 extern const TsElemOps ts_elem_params;
 
+// What an HTTP client needs of a URL: the origin it opens a connection to and
+// the target it writes on the request line.
+//
+// The slices point into the parsed URL and are good until it is released,
+// which is what `keep` is for: the caller holds it for as long as it reads
+// them. Copying them into the struct instead would be five allocations a
+// request on the one path a client has no work to spare on.
+typedef struct TsUrlParts {
+  const char *scheme;
+  size_t scheme_len;
+  const char *host;
+  size_t host_len;
+  // The scheme's default where the URL wrote none, which is what the
+  // serialisation drops: `http://a/` has no port and connects to eighty.
+  int32_t port;
+  const char *path;
+  size_t path_len;
+  // With its `?`, or empty. Two slices rather than one because ada stores
+  // them apart and joining them here would be the allocation this avoids.
+  const char *query;
+  size_t query_len;
+  // Whether the scheme is `https:`, which is the only thing above the socket
+  // that has to know.
+  int32_t secure;
+} TsUrlParts;
+
+// Answers 1 for a URL this can be a request to, 0 for one that does not
+// parse, and -1 for a scheme that is neither `http:` nor `https:`. The three
+// are distinct because node's `fetch` rejects the second and the third with
+// different messages.
+// `base` is what a relative input is resolved against, which is what a
+// `Location` header needs, and NULL for one that has to be absolute.
+int32_t tsi_url_parts(TsString *input, TsString *base, TsUrlParts *out,
+                      TsUrl **keep);
+// The URL as it parsed, which is what the next redirect is resolved against
+// and is not the string the caller wrote: `http://a` and `http://a/` are one
+// URL and only the second is a base.
+TsString *tsi_url_parts_href(TsUrl *keep);
+void tsi_url_parts_free(TsUrl *keep);
+
 #endif

@@ -182,6 +182,10 @@ char *ts_array_ensure(TsArray *a, int64_t index) {
   return a->data;
 }
 
+void tsi_array_reserve(TsArray *a, int64_t want) {
+  if (want > a->cap) grow_to(a, want);
+}
+
 void *ts_array_push_slot(TsArray *a) {
   if (a->len == a->cap) grow_to(a, a->cap + 1);
   return a->data + a->len++ * a->elem_size;

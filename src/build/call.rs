@@ -750,6 +750,21 @@ impl<'a> Builder<'a> {
         // A local binding of the same name wins, and the caller already ruled
         // that out before reaching here.
         match name {
+            // The one global whose lowering is a whole file, because what it
+            // reads is an options object written at the call rather than a
+            // list of arguments.
+            "fetch" => {
+                let cx = crate::build::lower::Cx {
+                    member: entry,
+                    call: c,
+                    recv: None,
+                    recv_ty: Ty::Void,
+                    ty: ty.clone(),
+                    repr,
+                    span: c.span,
+                };
+                Ok(Some(crate::build::lower::httpc::fetch(self, cx)?))
+            }
             "String" => {
                 let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                     return err(self.file, c.span, "`String` takes one argument");

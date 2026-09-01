@@ -36,6 +36,13 @@ void tsi_print_error(const char *what, void *exc);
 // taking one either.
 void *tsi_error_new(const char *message);
 
+// The same with the `name` filled in, for a rejection that has to read as
+// node's: `fetch` rejects with a `TypeError` where the URL will not parse and
+// with an `Error` where the connection failed, and `e.name` is what tells the
+// two apart. A program whose `Error` has no `name` field gets the message
+// alone, exactly as `tsi_throw_named` does.
+void *tsi_error_named(const char *name, const char *message);
+
 // The value being handled, and letting go of it. `wasm.c` uses both: a
 // `try_table` asks what it caught before deciding whether the clause list
 // takes it, and a handler that takes it without binding a reference gives it

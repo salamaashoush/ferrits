@@ -12,6 +12,14 @@ void ts_array_dup(TsArray *a);
 void ts_array_drop(TsArray *a);
 void *ts_array_push_slot(TsArray *a);
 
+// Room for `want` elements, grown the way the allocator counts.
+//
+// A payload grown with a bare `realloc` is freed with a size the statistics
+// never saw, so `--stats` reports a live count that has underflowed and
+// `examples/leaks/` reads it as a leak of eighteen quintillion bytes. Anything
+// outside this file that fills an array by hand goes through here.
+void tsi_array_reserve(TsArray *a, int64_t want);
+
 TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops);
 void tsi_map_persist(TsMap *m);
 uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks);

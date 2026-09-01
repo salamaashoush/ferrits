@@ -369,11 +369,9 @@ static void headers_push(TsHeaders *h, const char *n, size_t nn, const char *v,
 }
 
 // `Headers.append`, which adds a value rather than replacing one.
-void ts_headers_append(TsHeaders *h, TsString *name, TsString *value) {
+static void headers_append_slice(TsHeaders *h, const char *n, size_t nn,
+                                 const char *v, size_t vn) {
   headers_detach(h);
-  const char *n = tsi_cstr(name);
-  const char *v = tsi_cstr(value);
-  size_t nn = strlen(n), vn = strlen(v);
   int32_t at = headers_find(h, n, nn);
   if (at < 0 || is_set_cookie(n, nn)) {
     headers_push(h, n, nn, v, vn);
@@ -392,6 +390,12 @@ void ts_headers_append(TsHeaders *h, TsString *name, TsString *value) {
   free((void *)(uintptr_t)h->rows[at].value);
   h->rows[at].value = both;
   h->rows[at].value_len = (int32_t)(old + 2 + vn);
+}
+
+void ts_headers_append(TsHeaders *h, TsString *name, TsString *value) {
+  const char *n = tsi_cstr(name);
+  const char *v = tsi_cstr(value);
+  headers_append_slice(h, n, strlen(n), v, strlen(v));
 }
 
 // `getSetCookie`, which is the one field a program has to read row by row.
@@ -2644,6 +2648,26 @@ void tsi_msg_set_header(TsMessage *m, const char *name, size_t nlen,
   h->rows[h->n].value = v;
   h->rows[h->n].value_len = (int32_t)vlen;
   h->n++;
+}
+
+int32_t tsi_headers_count(const TsHeaders *h) { return h ? h->n : 0; }
+
+void tsi_headers_at(const TsHeaders *h, int32_t i, const char **name,
+                    size_t *nlen, const char **value, size_t *vlen) {
+  *name = h->rows[i].name;
+  *nlen = (size_t)h->rows[i].name_len;
+  *value = h->rows[i].value;
+  *vlen = (size_t)h->rows[i].value_len;
+}
+
+// The same for a name and a value that arrived as bytes rather than as
+// strings, which is every header an HTTP client reads off a wire. Appending
+// rather than pushing is what makes a repeated field one row joined by a
+// comma, which is the difference `Headers.get` can see.
+void tsi_msg_append_header(TsMessage *m, const char *name, size_t nlen,
+                           const char *value, size_t vlen) {
+  if (!m->headers) m->headers = headers_new(1);
+  headers_append_slice(m->headers, name, nlen, value, vlen);
 }
 
 void tsi_msg_take_body(TsMessage *m, char *bytes, int64_t len) {

@@ -51,6 +51,11 @@ TsMessage *tsi_msg_new_response(int32_t status);
 void tsi_msg_set_header(TsMessage *m, const char *name, size_t nlen,
                         const char *value, size_t vlen);
 void tsi_msg_take_body(TsMessage *m, char *bytes, int64_t len);
+// The same as `set_header` where a repeated name has to join rather than
+// repeat, which is what a response read off a wire needs: `Headers.get` reads
+// one value per name and the field grammar says a repeat means a comma.
+void tsi_msg_append_header(TsMessage *m, const char *name, size_t nlen,
+                           const char *value, size_t vlen);
 extern const TsElemOps ts_elem_msg;
 void ts_msg_dup(void *p);
 void ts_msg_drop(void *p);
@@ -75,5 +80,15 @@ void tsi_msg_header_at(const TsMessage *m, int32_t i, const char **name,
                        size_t *nlen, const char **value, size_t *vlen);
 const char *tsi_msg_body(const TsMessage *m, size_t *len);
 int32_t tsi_msg_streamed(const TsMessage *m);
+
+// A `Headers` read row by row, which is what a client writing a request line
+// by line needs and what `get` cannot answer: a name may repeat, and the order
+// is the one the program appended in.
+typedef struct TsHeaders TsHeaders;
+void ts_headers_dup(void *h);
+void ts_headers_drop(void *h);
+int32_t tsi_headers_count(const TsHeaders *h);
+void tsi_headers_at(const TsHeaders *h, int32_t i, const char **name,
+                    size_t *nlen, const char **value, size_t *vlen);
 
 #endif
