@@ -81,6 +81,7 @@ pub mod process;
 pub mod promise;
 pub mod querystring;
 pub mod readline;
+pub mod stdio;
 pub mod stream;
 pub mod string;
 pub mod subtle;

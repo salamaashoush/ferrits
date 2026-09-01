@@ -1,0 +1,1 @@
+isTTY true fd undefined columns 80 rows 24\r\nwindow [80,24]\r\ndepth 24 colours true true\r\nstandard fd 1 isTTY true window [80,24]\r\nisatty true true false false\r\n\x1b[3;5H\x1b[1C\x1b[1B\x1b[2K\x1b[0Jmoves true true true true\r\nraw false true false\r\nrefused true\r\n

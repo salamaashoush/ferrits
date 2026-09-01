@@ -932,6 +932,35 @@ impl<'a> Infer<'a> {
             }
             return Ty::Array(Box::new(elem));
         }
+        // `new tty.WriteStream(fd)` and `new tty.ReadStream(fd)`.
+        //
+        // Both answer the one stream type, which is the same object node gives
+        // `process.stdout` and `process.stdin` when those are terminals. Node
+        // has two classes because its writable and readable halves are
+        // different machinery; here they are one descriptor with the whole
+        // surface on it, which is a surface excess the contract allows and a
+        // second builtin type it does not need.
+        if cname == "WriteStream" || cname == "ReadStream" {
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, Some(&Ty::Num));
+                    if got.inner() != &Ty::Num {
+                        self.err(
+                            e.span(),
+                            format!(
+                                "`new tty.{cname}` takes a descriptor; this is a {}",
+                                self.a.show(&got)
+                            ),
+                        );
+                    }
+                }
+                None => self.err(n.span, format!("`new tty.{cname}` needs a descriptor")),
+            }
+            if n.arguments.len() > 1 {
+                self.err(n.span, format!("`new tty.{cname}` takes a descriptor and nothing after it"));
+            }
+            return Ty::Stdio;
+        }
         if cname == "DataView" {
             match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {

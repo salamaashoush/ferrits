@@ -23,7 +23,11 @@ console.log(process.stdout.write("answered\n"));
 
 // The descriptor numbers, which are the one thing about these that does not
 // depend on what they are connected to.
-console.log(process.stdout.fd, process.stderr.fd, process.stdin.fd);
+//
+// `fd` is optional here and a number in `@types/node`, because node's own
+// `tty.WriteStream` carries no `fd` at all while `process.stdout` does; the
+// assertions say which of the two these are and cost nothing under `tsc`.
+console.log(process.stdout.fd!, process.stderr.fd!, process.stdin.fd!);
 
 // `isTTY`, `columns` and `rows` are absent rather than false when the
 // descriptor is not a terminal: node puts them on `tty.WriteStream`, and a

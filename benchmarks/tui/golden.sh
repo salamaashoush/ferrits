@@ -69,7 +69,24 @@ for f in benchmarks/tui/scenes/*.ts; do
     diff "$want" "$work/$b.txt" | head -4
     fail=1; continue
   fi
-  echo "ok    $b ($(wc -c < "$work/$b.raw") bytes)"
+  note=""
+  # A scene that imports nothing of this compiler's own is a program node can
+  # run too, and the golden file is only worth having if it is node's answer.
+  # Running both on the same pty is what keeps it one: `conformance.sh` cannot,
+  # because everything it runs is handed a pipe.
+  if grep -q '^// node-comparable:' "$f" && [ -n "${NODE:-$(command -v node || true)}" ]; then
+    n=${NODE:-node}
+    if python3 benchmarks/tui/onpty.py "$COLS" "$ROWS" "$TERM_NAME" \
+         "$n" "$f" > "$work/$b.node" 2>/dev/null &&
+       diff -q "$work/$b.raw" "$work/$b.node" >/dev/null; then
+      note=", identical to node"
+    else
+      echo "FAIL  $b differs from node on the same pty"
+      diff <(cat -v "$work/$b.raw") <(cat -v "$work/$b.node") | head -6
+      fail=1; continue
+    fi
+  fi
+  echo "ok    $b ($(wc -c < "$work/$b.raw") bytes$note)"
 done
 
 [ $update -eq 1 ] && exit 0

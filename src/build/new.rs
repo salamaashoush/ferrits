@@ -985,6 +985,19 @@ impl<'a> Builder<'a> {
             );
             return Ok((rv, ty, Repr::F64));
         }
+        // Both `tty` constructibles are the one stream over a descriptor the
+        // program opened. `ts_tty_open` refuses one that is not a terminal,
+        // which is what node does rather than answering a stream that reports
+        // `undefined` for everything it has.
+        if cname == "WriteStream" || cname == "ReadStream" {
+            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(self.file, n.span, format!("`new tty.{cname}` needs a descriptor"));
+            };
+            let (rv, t, r) = self.expr_as(e, &Ty::Num, Repr::F64)?;
+            let fd = self.materialise(rv, t, r);
+            let rv = self.rt_call("ts_tty_open", vec![fd], Ty::Stdio, Repr::F64);
+            return Ok((rv, Ty::Stdio, Repr::F64));
+        }
         if cname == "Promise" {
             let node = n.node_id();
             let ty = self.node_ty(node);

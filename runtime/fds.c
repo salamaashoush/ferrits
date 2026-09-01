@@ -24,13 +24,22 @@
 
 #include <errno.h>
 #include <string.h>
+#include "except.h"
+
+#include <stdlib.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <termios.h>
 #include <unistd.h>
 
 // One per descriptor, and never freed: they outlive every value that names
 // them, so a count on them would only ever go up.
 static TsStdio streams[3];
 static int ready;
+
+// Answered lazily and then remembered; the definition is further down, beside
+// the properties that ask it.
+static int is_tty(TsStdio *s);
 
 static void ensure(void) {
   if (ready) return;
@@ -43,8 +52,28 @@ static void ensure(void) {
   ready = 1;
 }
 
-void ts_stdio_dup(void *p) { (void)p; }
-void ts_stdio_drop(void *p) { (void)p; }
+// The three standard streams are persistent and cost nothing to count. A
+// stream a program opened over a descriptor of its own is not: it is allocated,
+// it holds a saved terminal state, and it has to be given back.
+void ts_stdio_dup(void *p) {
+  TsStdio *s = p;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+  s->rc++;
+}
+
+void ts_stdio_drop(void *p) {
+  TsStdio *s = p;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+  if (--s->rc > 0) return;
+  // Raw mode is the terminal's state and not this object's, so a stream that
+  // turned it on puts it back rather than leaving a shell nobody can type into.
+  if (s->raw) tsi_stdio_raw(s, 0);
+  tsi_stdio_flush(s);
+  // `TsBuf` is `malloc` memory holding bytes and nothing counted, so it goes
+  // back the way it came; the header is the runtime's.
+  free(s->buf.data);
+  ts_free(s, (int64_t)sizeof(TsStdio));
+}
 
 TS_ELEM_OPS(ts_elem_stdio, void, ts_stdio_dup, ts_stdio_drop);
 
@@ -53,6 +82,72 @@ TsStdio *ts_stdio(double fd) {
   int i = (int)fd;
   if (i < 0 || i > 2) trap("only the standard descriptors have a stream");
   return &streams[i];
+}
+
+// A stream over a descriptor the program opened itself, which is what
+// `new tty.WriteStream(fd)` and `new tty.ReadStream(fd)` are.
+//
+// Node refuses a descriptor that is not a terminal here rather than answering a
+// stream that reports `undefined` for everything, and so does this: the whole
+// point of asking for one is that it is a terminal.
+TsStdio *ts_tty_open(double fd) {
+  int i = (int)fd;
+  // Node's rule and not `isatty`, which is not the same test and answers
+  // differently for the two descriptors a program actually redirects to.
+  // libuv refuses a regular file and a character device that is not a
+  // terminal, and takes a pipe or a socket; a stream over one of those then
+  // reports `isTTY: true` and no size, which is what node answers and is why
+  // `tty` is set here rather than asked for later.
+  struct stat st;
+  int ok = i >= 0 && (isatty(i) || (fstat(i, &st) == 0 &&
+                                    (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))));
+  if (!ok) {
+    tsi_throw_named("Error", "the descriptor cannot be a terminal stream");
+  }
+  TsStdio *s = ts_alloc((int64_t)sizeof(TsStdio));
+  memset(s, 0, sizeof *s);
+  s->rc = 1;
+  s->kind = TS_OBJ_STDIO;
+  s->fd = i;
+  s->tty = 1;
+  return s;
+}
+
+// Raw mode: every key as it is typed, with no line editing, no echo and no
+// signal characters. What a terminal program that reads keys needs, and what
+// `tsllvm:tui` asks for through its own path.
+//
+// The first call saves what the terminal was, so that turning it off restores
+// exactly that rather than a guess at what it should be.
+void tsi_stdio_raw(TsStdio *s, int on) {
+  struct termios t;
+  if (on) {
+    if (s->raw) return;
+    if (tcgetattr(s->fd, &s->saved) < 0) return;
+    t = s->saved;
+    cfmakeraw(&t);
+    if (tcsetattr(s->fd, TCSAFLUSH, &t) < 0) return;
+    s->raw = 1;
+    return;
+  }
+  if (!s->raw) return;
+  tcsetattr(s->fd, TCSAFLUSH, &s->saved);
+  s->raw = 0;
+}
+
+void ts_stdio_set_raw(TsStdio *s, int32_t on) {
+  if (!is_tty(s)) return;
+  tsi_stdio_raw(s, on ? 1 : 0);
+}
+
+// `false` on a terminal that is not in raw mode and *absent* otherwise, which
+// is the same shape `isTTY` has and for the same reason: node puts the property
+// on `tty.ReadStream` and nowhere else.
+void *ts_stdio_is_raw(TsStdio *s) {
+  if (!is_tty(s)) return NULL;
+  int32_t *box = ts_alloc(4);
+  *box = s->raw ? 1 : 0;
+  return box;
 }
 
 // Everything buffered, then written. A short write is retried, and an
@@ -105,7 +200,16 @@ int32_t ts_stdio_write_bytes(TsStdio *s, TsArray *chunk) {
   return 1;
 }
 
-double ts_stdio_fd(TsStdio *s) { return (double)s->fd; }
+// The descriptor, and *absent* for a stream the program opened itself.
+//
+// Node's, and not a choice here: `tty.WriteStream` is a `net.Socket`
+// underneath and has no `fd` property at all, while `process.stdout.fd` is 1.
+// The three standard streams are the persistent ones, which is what tells them
+// apart without a second field.
+double ts_stdio_fd(TsStdio *s) {
+  if (s->rc != TS_RC_PERSISTENT) return tsi_opt_num_absent();
+  return (double)s->fd;
+}
 
 int tsi_stdio_fd_of(TsStdio *s) { return s->fd; }
 

@@ -45,5 +45,5 @@ console.log("same origin:", perf.performance.timeOrigin === performance.timeOrig
 // here is a terminal under the gate, and a descriptor that is not open at all
 // is false rather than an error.
 console.log(tty.isatty(0), tty.isatty(1), tty.isatty(2), tty.isatty(9999));
-console.log(tty.isatty(process.stdout.fd), tty.isatty(process.stderr.fd));
+console.log(tty.isatty(process.stdout.fd!), tty.isatty(process.stderr.fd!));
 export {};

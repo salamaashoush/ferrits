@@ -47,6 +47,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_stdio_write_bytes", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_stdio_fd", "double", &["ptr"], Flag::NOUNWIND),
     rt("ts_stdio_is_tty", "ptr", &["ptr"], Flag::NOUNWIND),
+    // A stream over a descriptor the program opened. It refuses one that is
+    // not a terminal, which is what node does and why this can throw.
+    rt("ts_tty_open", "ptr", &["double"], Flag::NONE),
+    rt("ts_stdio_set_raw", "void", &["ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_stdio_is_raw", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_stdio_columns", "double", &["ptr"], Flag::NOUNWIND),
     rt("ts_stdio_rows", "double", &["ptr"], Flag::NOUNWIND),
     rt("ts_stdio_color_depth", "double", &["ptr"], Flag::NOUNWIND),

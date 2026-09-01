@@ -1,3 +1,9 @@
+// tsc-diverges: TS2845 -- `0 === -0` is `true` at run time in every engine, and
+// tsc calls the comparison one that "will always return 'false'". It reads the
+// two as the literal types `0` and `-0` and takes them for different values,
+// which is the one place its literal types and the language disagree. The line
+// is here because that comparison is exactly what `Object.is` differs from.
+//
 // `Object.is` and the list of an object's own property names.
 //
 // `Object.is` is the one comparison in the language that is not `===`, and it

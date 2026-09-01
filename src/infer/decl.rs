@@ -193,6 +193,15 @@ impl<'a> Infer<'a> {
     ) {
         let from = match dep {
             Dep::Builtin(module) => {
+                // `node:tty`'s two classes are one type here, both being a
+                // descriptor that is a terminal; `src/api/tty.rs` says why.
+                // Scoped to that module, because `fs.ReadStream` is a
+                // different thing entirely.
+                let name = if module == "tty" && name == "ReadStream" {
+                    "WriteStream"
+                } else {
+                    name
+                };
                 // A class is neither a member that is called nor one that is
                 // read: `import { Console } from "node:console"` binds a
                 // constructor, and the table names it by its prototype

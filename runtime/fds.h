@@ -16,6 +16,8 @@
 
 #include "buf.h"
 
+#include <termios.h>
+
 // Open here rather than behind a pointer because `console.log` appends to it
 // several times a line, and a call across a translation unit for four bytes
 // costs more than the bytes.
@@ -26,6 +28,12 @@ typedef struct TsStdio {
   // -1 until asked, then 0 or 1. `isatty` is a syscall and a program that
   // colours its output asks once per line.
   int32_t tty;
+  // Whether this stream put the terminal in raw mode, and what it was before.
+  // The state belongs to the terminal rather than to the object, so a stream
+  // that turned it on has to put it back: a program that exits without doing so
+  // leaves a shell that echoes nothing.
+  int32_t raw;
+  struct termios saved;
   TsBuf buf;
 } TsStdio;
 
@@ -47,6 +55,9 @@ void tsi_stdio_big(TsStdio *s, const char *p, size_t n);
 // sequences, and neither is worth reaching into the struct for.
 int tsi_stdio_fd_of(TsStdio *s);
 int tsi_stdio_is_tty_of(TsStdio *s);
+// Raw mode, and putting back what was there. `ts_stdio_drop` calls this so a
+// stream that goes out of scope cannot leave the terminal in it.
+void tsi_stdio_raw(TsStdio *s, int on);
 
 static inline void tsi_stdio_put(TsStdio *s, const char *p, size_t n) {
   if (n >= TS_FDS_HIGH) {
