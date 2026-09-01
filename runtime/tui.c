@@ -19,6 +19,7 @@
 #include "termbox2.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -100,34 +101,88 @@ double ts_tui_height(void) { return tui_open ? (double)tb_height() : 0.0; }
 
 void ts_tui_clear(void) { tb_clear(); }
 
-// The codepoints of one grapheme cluster, for a cell. A string longer than the
-// bound is truncated rather than refused: what is past it is not a glyph any
-// terminal draws, and a cell holds one glyph.
+// The codepoints of one grapheme cluster. A cell holds one glyph, and what is
+// past this bound is not a glyph any terminal draws.
 #define TUI_CLUSTER_MAX 32
 
 void ts_tui_set_cell(double x, double y, TsString *ch, double fg, double bg) {
   uint32_t cluster[TUI_CLUSTER_MAX];
   size_t n = 0;
-  const char *d = tsi_bytes(ch);
-  int64_t len = ch->len, at = 0;
-  while (at < len && n < TUI_CLUSTER_MAX) {
-    uint32_t cp;
-    int adv = tb_utf8_char_to_unicode(&cp, d + at);
-    if (adv <= 0) break;
-    cluster[n++] = cp;
-    at += adv;
-  }
+  // The first cluster and not the first codepoint: `setCell(x, y, "é", ...)`
+  // is one cell whether that was written as one codepoint or as two, and a
+  // caller that passes a whole word gets its first glyph rather than its first
+  // byte's worth.
+  tb_cluster_next(tsi_cstr(ch), cluster, TUI_CLUSTER_MAX, &n, NULL);
   if (n == 0) cluster[n++] = ' ';
-  // Out of bounds is clipping rather than a failure. A widget that draws past
-  // the edge of its area is what a scrolled list is, and every draw checking
-  // its own bounds is the check this one already does.
+  // Out of bounds is clipping rather than a failure, which is what a list
+  // scrolled past its area is.
   tb_set_cell_ex((int)x, (int)y, cluster, n, (uintattr_t)fg, (uintattr_t)bg);
 }
 
-double ts_tui_print(double x, double y, double fg, double bg, TsString *s) {
+// Every cell of a rectangle, in one call.
+//
+// A widget's background, a highlighted row and a gauge's bar are all this, and
+// through `setCell` they were a call across the boundary per cell: an 80x24
+// background cost 1920 of them and one decode of the same string each time.
+// Here the cluster is decoded once and the loop is C.
+void ts_tui_fill_rect(double x, double y, double w, double h, TsString *ch,
+                      double fg, double bg) {
+  uint32_t cluster[TUI_CLUSTER_MAX];
+  size_t n = 0;
+  tb_cluster_next(tsi_cstr(ch), cluster, TUI_CLUSTER_MAX, &n, NULL);
+  if (n == 0) cluster[n++] = ' ';
+  int x0 = (int)x, y0 = (int)y;
+  int x1 = x0 + (int)w, y1 = y0 + (int)h;
+  // Clipped here rather than a bounds check per cell inside termbox: the rows
+  // and columns outside the screen are not visited at all.
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > tb_width()) x1 = tb_width();
+  if (y1 > tb_height()) y1 = tb_height();
+  for (int cy = y0; cy < y1; cy++) {
+    for (int cx = x0; cx < x1; cx++) {
+      tb_set_cell_ex(cx, cy, cluster, n, (uintattr_t)fg, (uintattr_t)bg);
+    }
+  }
+}
+
+// One cell from a codepoint rather than a string.
+//
+// What a braille canvas draws with: `String.fromCodePoint(0x2800 + bits)`
+// allocates a string per cell and then has it decoded straight back, which for
+// a chart is one allocation per plotted cell per frame.
+void ts_tui_set_cell_code(double x, double y, double code, double fg,
+                          double bg) {
+  uint32_t cp = (uint32_t)code;
+  tb_set_cell((int)x, (int)y, cp, (uintattr_t)fg, (uintattr_t)bg);
+}
+
+double ts_tui_print(double x, double y, double fg, double bg, TsString *s,
+                    double max_cols) {
   size_t w = 0;
-  tb_print_ex((int)x, (int)y, (uintattr_t)fg, (uintattr_t)bg, &w, tsi_cstr(s));
+  int max = max_cols >= (double)INT_MAX ? INT_MAX : (int)max_cols;
+  if (max < 0) max = 0;
+  tb_print_bounded((int)x, (int)y, (uintattr_t)fg, (uintattr_t)bg, &w,
+                   tsi_cstr(s), max);
   return (double)w;
+}
+
+// The columns a string would take, from the same walk that draws it.
+//
+// A widget centres a title, wraps a paragraph and decides what fits by asking
+// this. Measuring it in TypeScript instead would mean a second width table,
+// and a second table is one that can disagree with the renderer about where a
+// glyph ends: every wide character in the layout would then be off by one.
+double ts_tui_width_of(TsString *s) {
+  uint32_t cluster[TUI_CLUSTER_MAX];
+  const char *str = tsi_cstr(s);
+  int total = 0, w = 0, used;
+  size_t n = 0;
+  while ((used = tb_cluster_next(str, cluster, TUI_CLUSTER_MAX, &n, &w)) > 0) {
+    str += used;
+    total += w;
+  }
+  return (double)total;
 }
 
 void ts_tui_present(void) {

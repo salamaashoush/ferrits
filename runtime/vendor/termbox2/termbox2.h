@@ -707,6 +707,24 @@ int tb_print(int x, int y, uintattr_t fg, uintattr_t bg, const char *str);
 int tb_printf(int x, int y, uintattr_t fg, uintattr_t bg, const char *fmt, ...);
 int tb_print_ex(int x, int y, uintattr_t fg, uintattr_t bg, size_t *out_w,
     const char *str);
+
+/* tsllvm: the same, stopping once `max_w` columns have been drawn. A widget
+ * placing text in a region of the screen would otherwise have to cut the string
+ * to a column count itself, which is the walk below written a second time.
+ */
+int tb_print_bounded(int x, int y, uintattr_t fg, uintattr_t bg, size_t *out_w,
+    const char *str, int max_w);
+
+/* tsllvm: one grapheme cluster off the front of `str`, which is the walk
+ * `tb_print*` does and the one thing a caller measuring or placing text needs
+ * from it. Answers the bytes consumed, and zero at the end; fills `out` with
+ * the cluster's codepoints, `nout` with how many and `width` with the columns
+ * it takes. A newline is a cluster of its own of width zero.
+ */
+#ifdef TB_OPT_EGC
+int tb_cluster_next(const char *str, uint32_t *out, size_t cap, size_t *nout,
+    int *width);
+#endif
 int tb_printf_ex(int x, int y, uintattr_t fg, uintattr_t bg, size_t *out_w,
     const char *fmt, ...);
 
@@ -2353,6 +2371,9 @@ static int bytebuf_reserve(struct bytebuf *b, size_t sz);
 static int bytebuf_free(struct bytebuf *b);
 static int tb_iswprint_ex(uint32_t ch, int *width);
 static int tb_cluster_width(uint32_t *ch, size_t nch);
+#ifdef TB_OPT_EGC
+static int tb_cluster_joins(const uint32_t *cluster, size_t n, uint32_t c);
+#endif
 
 int tb_init(void) {
     return tb_init_file("/dev/tty");
@@ -2655,17 +2676,14 @@ int tb_print(int x, int y, uintattr_t fg, uintattr_t bg, const char *str) {
 // tsllvm: which codepoint continues the cluster being built, beyond the
 // zero-width ones a width table already answers for.
 //
-// Two joins, both measured against what kitty, foot, wezterm and ghostty
-// draw. An emoji modifier (U+1F3FB..U+1F3FF) has width two in every table and
-// is a skin tone on the emoji before it, so `U+1F44D U+1F3FD` is one glyph and
-// not two. And whatever follows a U+200D joins what preceded it, so a family
+// Two joins, both measured against what kitty, foot, wezterm and ghostty draw.
+// An emoji modifier (U+1F3FB..U+1F3FF) has width two in every table and is a
+// skin tone on the emoji before it, so `U+1F44D U+1F3FD` is one glyph and not
+// two. And whatever follows a U+200D joins what preceded it, so a family
 // sequence is one glyph rather than the three its parts would be. A second
 // regional indicator joins the first for the same reason: a flag is one glyph.
-//
-// Without the extended cluster option a cell holds a single codepoint, so
-// there is nothing to join onto and this answers what upstream did.
-static int tb_cluster_joins(const uint32_t *cluster, size_t n, uint32_t c) {
 #ifdef TB_OPT_EGC
+static int tb_cluster_joins(const uint32_t *cluster, size_t n, uint32_t c) {
     uint32_t prev = cluster[n - 1];
     if (c >= 0x1f3fb && c <= 0x1f3ff) return 1;
     if (prev == 0x200d) return 1;
@@ -2673,20 +2691,90 @@ static int tb_cluster_joins(const uint32_t *cluster, size_t n, uint32_t c) {
         return n == 1 && prev >= 0x1f1e6 && prev <= 0x1f1ff;
     }
     return 0;
-#else
-    (void)cluster;
-    (void)n;
-    (void)c;
-    return 0;
-#endif
 }
+
+int tb_cluster_next(const char *str, uint32_t *out, size_t cap, size_t *nout,
+    int *width) {
+    size_t n = 0;
+    int used = 0, cw = 1, adv;
+    uint32_t uni;
+
+    if (cap < 1) {
+        if (nout) *nout = 0;
+        if (width) *width = 0;
+        return 0;
+    }
+
+    while (str[used]) {
+        adv = tb_utf8_char_to_unicode(&uni, str + used);
+        if (adv < 0) {
+            uni = 0xfffd; // replace invalid UTF-8 char with U+FFFD
+            adv = adv * -1;
+        } else if (adv == 0) {
+            break; // shouldn't get here
+        }
+        // A newline is a cluster of its own and joins nothing either way, so a
+        // caller walking a paragraph is handed the break rather than looking
+        // for it.
+        if (uni == '\n') {
+            if (n > 0) break;
+            out[n++] = uni;
+            used += adv;
+            break;
+        }
+        if (!tb_iswprint_ex(uni, &cw)) {
+            uni = 0xfffd; // replace non-printable with U+FFFD
+            cw = 1;
+        }
+        if (cw < 0) cw = 1;
+        if (n > 0 && cw != 0 && !tb_cluster_joins(out, n, uni)) break;
+        if (n >= cap) break;
+        out[n++] = uni;
+        used += adv;
+    }
+
+    if (nout) *nout = n;
+    if (width) {
+        if (n == 0 || (n == 1 && out[0] == '\n')) {
+            *width = 0;
+        } else {
+            int w = tb_cluster_width(out, n);
+            *width = w < 1 ? 1 : w; // a cluster of marks alone still takes a cell
+        }
+    }
+    return used;
+}
+#endif
 
 int tb_print_ex(int x, int y, uintattr_t fg, uintattr_t bg, size_t *out_w,
     const char *str) {
-    int rv, cw, clw, ix, have;
-    uint32_t uni;
+    return tb_print_bounded(x, y, fg, bg, out_w, str, INT_MAX);
+}
+
+// tsllvm: one cell per grapheme cluster rather than per codepoint, and a column
+// budget the caller sets.
+//
+// Upstream starts a cell per codepoint of non-zero width and attaches the
+// zero-width ones to the cell before, which draws three of the fifteen cases in
+// `benchmarks/tui/widths.h` at the wrong width: `U+26A0 U+FE0F` at 1, a ZWJ
+// family at 6 and a skin tone at 4, against the 2 every terminal renders. What
+// `tb_present` advances by is `tb_cluster_width` either way, so the two halves
+// disagreed about where the next glyph goes.
+//
+// The budget is what a widget placing text in a region of the screen needs.
+// Without it the caller has to cut the string to a column count itself, which
+// is this same walk written a second time and somewhere it can disagree.
+int tb_print_bounded(int x, int y, uintattr_t fg, uintattr_t bg, size_t *out_w,
+    const char *str, int max_w) {
+    int rv, ix, drawn = 0;
+#ifdef TB_OPT_EGC
     uint32_t cluster[TB_OPT_CLUSTER_MAX];
     size_t ncluster;
+    int clw, used;
+#else
+    int w, x_prev;
+    uint32_t uni;
+#endif
 
     if_not_init_return();
 
@@ -2695,73 +2783,68 @@ int tb_print_ex(int x, int y, uintattr_t fg, uintattr_t bg, size_t *out_w,
     }
 
     ix = x;
-    cw = 0;
-    ncluster = 0;
     if (out_w) *out_w = 0;
 
-    // One pass, one cell per grapheme cluster rather than per codepoint. The
-    // decode reads one ahead of what is emitted, because whether a cluster is
-    // finished is a question about the codepoint after it; `have` is false on
-    // the last turn, which is what flushes the tail.
-    while (1) {
-        have = 0;
-        if (*str) {
-            rv = tb_utf8_char_to_unicode(&uni, str);
-            if (rv < 0) {
-                uni = 0xfffd; // replace invalid UTF-8 char with U+FFFD
-                str += rv * -1;
-            } else if (rv > 0) {
-                str += rv;
-            } else {
-                break; // shouldn't get here
-            }
-            have = 1;
-            if (uni != '\n' && !tb_iswprint_ex(uni, &cw)) {
-                uni = 0xfffd; // replace non-printable with U+FFFD
-                cw = 1;
-            }
-            if (cw < 0) {
-                return TB_ERR; // shouldn't happen if iswprint
-            }
-            if (uni != '\n' && ncluster > 0 && ncluster < TB_OPT_CLUSTER_MAX
-                && (cw == 0 || tb_cluster_joins(cluster, ncluster, uni)))
-            {
 #ifdef TB_OPT_EGC
-                cluster[ncluster++] = uni;
-                continue;
-#endif
-            }
-        }
-
-        if (ncluster > 0) {
-#ifdef TB_OPT_EGC
-            clw = tb_cluster_width(cluster, ncluster);
-#else
-            clw = tb_wcwidth(cluster[0]);
-#endif
-            if (clw < 1) clw = 1; // a cluster of marks alone still takes a cell
-            if (cellbuf_in_bounds(&global.back, x, y)) {
-                if_err_return(rv,
-                    tb_set_cell_ex(x, y, cluster, ncluster, fg, bg));
-            }
-            x += clw;
-            if (out_w) *out_w += clw;
-            ncluster = 0;
-        }
-
-        if (!have) break;
-        if (uni == '\n') { // TODO: \r, \t, \v, \f, etc?
+    while ((used = tb_cluster_next(str, cluster, TB_OPT_CLUSTER_MAX, &ncluster,
+                &clw)) > 0)
+    {
+        str += used;
+        if (ncluster == 1 && cluster[0] == '\n') { // TODO: \r, \t, \v, \f, etc?
             x = ix;
+            drawn = 0;
             y += 1;
             continue;
         }
-#ifndef TB_OPT_EGC
-        // A cell holds one codepoint, so a combining mark has nowhere to go.
-        if (cw == 0) continue;
-#endif
-        cluster[0] = uni;
-        ncluster = 1;
+        if (drawn + clw > max_w) break;
+        if (cellbuf_in_bounds(&global.back, x, y)) {
+            if_err_return(rv, tb_set_cell_ex(x, y, cluster, ncluster, fg, bg));
+        }
+        x += clw;
+        drawn += clw;
+        if (out_w) *out_w += (size_t)clw;
     }
+#else
+    x_prev = x;
+    while (*str) {
+        rv = tb_utf8_char_to_unicode(&uni, str);
+
+        if (rv < 0) {
+            uni = 0xfffd; // replace invalid UTF-8 char with U+FFFD
+            str += rv * -1;
+        } else if (rv > 0) {
+            str += rv;
+        } else {
+            break; // shouldn't get here
+        }
+
+        if (uni == '\n') { // TODO: \r, \t, \v, \f, etc?
+            x = ix;
+            x_prev = x;
+            drawn = 0;
+            y += 1;
+            continue;
+        } else if (!tb_iswprint_ex(uni, &w)) {
+            uni = 0xfffd; // replace non-printable with U+FFFD
+            w = 1;
+        }
+
+        if (w < 0) {
+            return TB_ERR;   // shouldn't happen if iswprint
+        } else if (w == 0) { // combining character? TODO: UAX-29
+            (void)x_prev;
+        } else {
+            if (drawn + w > max_w) break;
+            if (cellbuf_in_bounds(&global.back, x, y)) {
+                if_err_return(rv, tb_set_cell(x, y, uni, fg, bg));
+            }
+            x_prev = x;
+            x += w;
+            drawn += w;
+            if (out_w) *out_w += (size_t)w;
+        }
+    }
+#endif
 
     return TB_OK;
 }

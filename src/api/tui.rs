@@ -54,9 +54,36 @@ members! {
         // A run of text in one style, which is what a widget actually emits and
         // is a single pass over the string rather than a call per cell.
         // Answers the columns it took, which is not the length: a CJK glyph is
-        // two and a family emoji is two.
-        fn print(Num, Num, Num, Num, Str) -> Num =
-            Lower::Rt("ts_tui_print", &[At(0), At(1), At(2), At(3), At(4)]);
+        // two columns and so is a family emoji.
+        //
+        // The column budget is what makes a widget's area an area. Without it
+        // the caller has to cut the string to a width itself, which is the
+        // cluster walk written a second time and somewhere it can disagree
+        // with the one that draws.
+        opt1 print(Num, Num, Num, Num, Str, Num) -> Num =
+            Lower::Rt("ts_tui_print", &[At(0), At(1), At(2), At(3), At(4),
+                                        AtOr(5, F(2_147_483_647.0))]);
+
+        // Every cell of a rectangle, in one call. A widget's background, a
+        // highlighted row and a gauge's bar are all this, and one call per cell
+        // across the boundary is what they cost otherwise: 1920 of them for an
+        // 80x24 background, each decoding the same string again.
+        fn fillRect(Num, Num, Num, Num, Str, Num, Num) -> Void =
+            Lower::Rt("ts_tui_fill_rect",
+                      &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
+
+        // One cell from a codepoint. What a braille canvas draws with:
+        // `String.fromCodePoint` per cell is an allocation per cell per frame,
+        // and the string is decoded straight back to the number it came from.
+        fn setCellCode(Num, Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_tui_set_cell_code",
+                      &[At(0), At(1), At(2), At(3), At(4)]);
+
+        // The columns a string would take, from the same walk. A second width
+        // table on the TypeScript side is one that can disagree with the
+        // renderer about where a glyph ends, and every wide character in the
+        // layout would then be off by one.
+        fn widthOf(Str) -> Num = Lower::Rt("ts_tui_width_of", &[At(0)]);
 
         // The diff against what is on the screen, and the bytes for it. This is
         // the whole of the frame's cost: 107 bytes for a one-row change, which
