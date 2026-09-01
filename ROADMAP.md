@@ -498,7 +498,7 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       Measured against the same programs written in C and compiled with the
       same clang, because beating the engines says nothing about how much is
       left: an entity update loop over two million objects is 57 ms either way
-      and one array per field is 8 against 7, so the loops themselves are at
+      and one array per field is 8 either way, so the loops themselves are at
       the ceiling. What was not: `a[i] = v` written as a statement read the
       place back to answer with, which is a load on the store it had just made
       and, for a counted element, a retain and a release with nothing between
@@ -511,7 +511,7 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       aligned. The last one is the fragile one: adding four lines to the chunk
       path took the whole allocator out of line at link time and cost 36% of an
       allocation loop, so every slow path that shares a function with a hot one
-      is `noinline` and `cold` now. `alloc` 50 ms against 78, `field_mono` 42
+      is `noinline` and `cold` now. `alloc` 55 ms against 78, `field_mono` 42
       against 73, `poly` 58 against 84, `push` 25 against 39, `strbuild` 14
       against 22, and building five million objects 12 ms against 26
 

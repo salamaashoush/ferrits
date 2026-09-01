@@ -185,7 +185,7 @@ between may call, a call being an unwind edge where the frame releases what it
 holds. And the old occupant is still released after the store, which is what
 makes `c[i] = p` safe where `p` is already what `c[i]` holds.
 
-`alloc` is 50 ms against 63, `poly` 58 against 67 and `field_mono` 42 against
+`alloc` is 55 ms against 63, `poly` 58 against 67 and `field_mono` 42 against
 73. `examples/conformance/store_ownership.ts` is one case per way of breaking
 it.
 
@@ -215,10 +215,10 @@ clang, because beating the engines says nothing about how much is left.
 
 | | tsllvm | clang C |
 |---|---|---|
-| an entity update loop over two million objects, twenty passes | 57 ms | 57 ms |
-| one array per field, five million elements, four passes | 8 ms | 7 ms |
-| `fib(40)` | 159 ms | 160 ms |
-| `new` in a loop with a ring and a release | 50 ms | 38 ms |
+| an entity update loop over two million objects, twenty passes | 57 ms | 56 ms |
+| one array per field, five million elements, four passes | 8 ms | 8 ms |
+| `fib(40)` | 159 ms | 155 ms |
+| `new` in a loop with a ring and a release | 55 ms | 38 ms |
 
 The first three are parity. `fib` is worth stating plainly: gcc does it in 63 ms
 because it unrolls the recursion, and clang does not, so this is the compiler's

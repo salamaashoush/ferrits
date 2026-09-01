@@ -38,8 +38,8 @@ type operators
   typeof                                  ok
   conditional type                        ok
   conditional type with `infer`           ok      T extends (infer U)[] ? U : T
-  numeric literal type                    refused no representation distinct
-                                                  from `number`
+  numeric literal type                    ok      main built these while this
+                                                  branch was open
 
 functions as values
   in a variable, argument, return         ok
@@ -117,10 +117,10 @@ closed it:
 
 | | tsllvm | clang C |
 |---|---|---|
-| an entity update loop over two million objects, twenty passes | 57 ms | 57 ms |
-| one array per field, five million elements, four passes | 8 ms | 7 ms |
-| `fib(40)` | 159 ms | 160 ms |
-| `new` in a loop with a ring and a release | 50 ms | 38 ms |
+| an entity update loop over two million objects, twenty passes | 57 ms | 56 ms |
+| one array per field, five million elements, four passes | 8 ms | 8 ms |
+| `fib(40)` | 159 ms | 155 ms |
+| `new` in a loop with a ring and a release | 55 ms | 38 ms |
 
 Three things were being paid that the machine was not. An assignment written as
 a statement read the place back to answer with, which is a load on the store it

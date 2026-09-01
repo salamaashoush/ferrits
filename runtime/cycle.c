@@ -15,8 +15,8 @@
 // **Nearly nothing is a candidate.** `src/cycle.rs` works out which layouts can
 // reach themselves at all. A `Particle { x: number; y: number }` cannot, so its
 // release is exactly what it was and it never comes here. Of the two hundred
-// and ten programs in `examples/` and `benchmarks/`, four have a layout that
-// can.
+// and twenty-one programs in `examples/` and `benchmarks/`, four have a layout
+// that can.
 //
 // **The traversal is emitted, not discovered.** Each layout the walk can reach
 // carries a number in its `kind` word, and the compiler writes a `trace` for it
