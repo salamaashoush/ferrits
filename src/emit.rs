@@ -2271,11 +2271,37 @@ impl<'a> Emitter<'a> {
                 self.line(format!("{vp} = getelementptr inbounds %C.{c}, ptr {v}, i32 0, i32 0"));
                 let vt = self.t();
                 self.line(format!("{vt} = load ptr, ptr {vp}"));
-                let fp = self.t();
-                self.line(format!("{fp} = getelementptr inbounds ptr, ptr {vt}, i64 1"));
-                let f = self.t();
-                self.line(format!("{f} = load ptr, ptr {fp}"));
-                self.line(format!("call void {f}(ptr {v})"));
+                // Which class this is, by its vtable, when there are few
+                // enough to name. The finaliser is small and per-class, so a
+                // direct call inlines it and the free folds into the caller;
+                // an indirect one is a call the optimiser has to assume the
+                // worst about. A program whose objects actually die does this
+                // once per object, so it is not the cold path it looks like.
+                let kin = self.descendants(c);
+                if kin.len() <= 3 {
+                    for (i, d) in kin.iter().enumerate() {
+                        let fin = self.layout_finalize(&FieldOwner::Class(d.clone()));
+                        if i + 1 == kin.len() {
+                            self.line(format!("call void @{fin}(ptr {v})"));
+                            break;
+                        }
+                        let eq = self.t();
+                        self.line(format!("{eq} = icmp eq ptr {vt}, @vt.{d}"));
+                        let hit = format!("fd{}_{i}", self.tmp);
+                        let miss = format!("fn{}_{i}", self.tmp);
+                        self.line(format!("br i1 {eq}, label %{hit}, label %{miss}"));
+                        let _ = writeln!(self.body, "{hit}:");
+                        self.line(format!("call void @{fin}(ptr {v})"));
+                        self.line(format!("br label %{after}"));
+                        let _ = writeln!(self.body, "{miss}:");
+                    }
+                } else {
+                    let fp = self.t();
+                    self.line(format!("{fp} = getelementptr inbounds ptr, ptr {vt}, i64 1"));
+                    let f = self.t();
+                    self.line(format!("{f} = load ptr, ptr {fp}"));
+                    self.line(format!("call void {f}(ptr {v})"));
+                }
                 self.line(format!("br label %{after}"));
                 let _ = writeln!(self.body, "{after}:");
                 return;

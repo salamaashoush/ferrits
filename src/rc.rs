@@ -976,9 +976,10 @@ fn reaches(body: &Body, from: LocalId, of: LocalId) -> bool {
 /// element traps rather than reading rubbish.
 fn mark_element_borrows(body: &mut Body) {
     let live_out = live_out_sets(body);
+    let preds = predecessor_counts(body);
     for b in 0..body.blocks.len() as BlockId {
         for seed in element_borrow_seeds(body, b) {
-            let Some(group) = borrow_group(body, b, seed, &live_out) else { continue };
+            let Some(group) = borrow_group(body, b, seed, &live_out, &preds) else { continue };
             for l in group {
                 body.locals[l as usize].borrowed = true;
                 body.locals[l as usize].borrows = Some(seed.1);
@@ -1010,71 +1011,113 @@ fn borrow_group(
     b: BlockId,
     seed: (usize, LocalId),
     live_out: &HashMap<BlockId, HashSet<LocalId>>,
+    preds: &[u32],
 ) -> Option<Vec<LocalId>> {
     let (at, container) = seed;
-    let stmts = &body.blocks[b as usize].stmts;
-    let StmtKind::Assign(Place::Local(root), _) = &stmts[at].kind else { return None };
+    let StmtKind::Assign(Place::Local(root), _) = &body.blocks[b as usize].stmts[at].kind else {
+        return None;
+    };
     let mut group = vec![*root];
 
-    // Whether the run may cross a call. Two things have to hold and both are
-    // about the container rather than the callee: nothing outside this body
-    // can name it, so no call can pop or splice it, and it is still live where
-    // the block ends, so nothing released it while the borrow was open. A hot
-    // loop satisfies both, which is the shape this is for: `xs[i].m()` was
-    // paying an increment and a decrement a turn for a reference the array
-    // held throughout.
-    let across_calls = confined(body, container)
-        && live_out.get(&b).is_some_and(|s| s.contains(&container));
+    // Whether the region may cross a call. What decides it is the container
+    // rather than the callee: nothing outside this body can name it, so no
+    // call can pop or splice it, and it is still live where each block ends,
+    // so nothing released it while the borrow was open. A hot loop satisfies
+    // both, which is the shape this is for: `xs[i].m()` was paying an
+    // increment and a decrement a turn for a reference the array held
+    // throughout.
+    let across_calls = confined(body, container);
 
-    // The value may pass through temporaries on its way to the name the
-    // program gave it, and each of those is the same borrow.
-    let mut last = at;
-    for (i, st) in stmts.iter().enumerate().skip(at + 1) {
-        // A store through an index may replace the very element being
-        // borrowed, and a call may pop, splice or reassign the container
-        // unless it provably cannot reach it.
-        if stores_through_index(&st.kind) {
-            break;
+    // The blocks the borrow is live over, as (block, its last read). One
+    // block unless the region crosses a call, and a call ends a block here,
+    // so `c.value = c.value + 1` is three of them.
+    let mut region: Vec<(BlockId, usize)> = Vec::new();
+    let mut cur = b;
+    let mut from = at + 1;
+    loop {
+        if across_calls && !live_out.get(&cur).is_some_and(|s| s.contains(&container)) {
+            return None;
         }
-        if statement_calls(&st.kind)
-            && !(across_calls && !reads_any(&st.kind, &[container]))
-        {
-            break;
-        }
-        match &st.kind {
-            StmtKind::Assign(Place::Local(q), RValue::Use(o))
-                if o.local().is_some_and(|l| group.contains(&l)) =>
+        let stmts = &body.blocks[cur as usize].stmts;
+        let mut last = if cur == b { at } else { 0 };
+        let mut stopped = false;
+        for (i, st) in stmts.iter().enumerate().skip(from) {
+            // A store through an index may replace the very element being
+            // borrowed, and a call may pop, splice or reassign the container
+            // unless it provably cannot reach it.
+            if stores_through_index(&st.kind)
+                || (statement_calls(&st.kind)
+                    && !(across_calls && !reads_any(&st.kind, &[container])))
             {
-                if !counted(body, *q) || body.locals[*q as usize].boxed {
-                    return None;
-                }
-                group.push(*q);
-                last = i;
+                stopped = true;
+                break;
             }
-            _ => {
-                if reads_any(&st.kind, &group) {
-                    if !borrow_use_is_safe(&st.kind, &group) {
+            match &st.kind {
+                StmtKind::Assign(Place::Local(q), RValue::Use(o))
+                    if o.local().is_some_and(|l| group.contains(&l)) =>
+                {
+                    if !counted(body, *q) || body.locals[*q as usize].boxed {
                         return None;
                     }
+                    group.push(*q);
                     last = i;
                 }
+                _ => {
+                    if reads_any(&st.kind, &group) {
+                        if !borrow_use_is_safe(&st.kind, &group) {
+                            return None;
+                        }
+                        last = i;
+                    }
+                }
             }
-        }
-        // Reassigning the container releases the array the borrow points into.
-        if let StmtKind::Assign(Place::Local(w), _) = &st.kind {
-            if *w == container {
+            // Reassigning the container releases the array the borrow points
+            // into.
+            if matches!(&st.kind, StmtKind::Assign(Place::Local(w), _) if *w == container) {
+                stopped = true;
                 break;
             }
         }
+        region.push((cur, last));
+
+        // On into the block the call returns to, when that call is its only
+        // way in. A join reached from anywhere else would need the borrow to
+        // hold on paths this never looked at.
+        if stopped || !across_calls {
+            break;
+        }
+        let Term::Call { args, ret, .. } = &body.blocks[cur as usize].term else { break };
+        if args.iter().any(|o| o.local() == Some(container))
+            || preds.get(*ret as usize).copied().unwrap_or(2) != 1
+            || region.iter().any(|(x, _)| x == ret)
+        {
+            break;
+        }
+        cur = *ret;
+        from = 0;
     }
 
-    // Every read has to be inside the run just walked. One outside it is past
-    // a call, in another block, or after the container changed.
-    if !reads_confined(body, b, last, &group, container, across_calls) {
+    // Every read has to be inside the region just walked. One outside it is
+    // past a call this could not follow, or after the container changed.
+    if !reads_confined(body, &region, &group, container, across_calls) {
         return None;
     }
     Some(group)
 }
+
+/// How many blocks branch to each block.
+fn predecessor_counts(body: &Body) -> Vec<u32> {
+    let mut n = vec![0u32; body.blocks.len()];
+    for blk in &body.blocks {
+        for s in blk.term.successors() {
+            if let Some(c) = n.get_mut(s as usize) {
+                *c += 1;
+            }
+        }
+    }
+    n
+}
+
 
 /// Whether anything outside this body could name the container.
 ///
@@ -1082,13 +1125,12 @@ fn borrow_group(
 /// cannot disturb one this function made and never let out, and an element
 /// borrowed across that call is still the array's to keep alive.
 ///
-/// Every mention of the local has to be one of four shapes: the single
-/// definition that makes it, an index either way, its length, and an argument
-/// to a runtime helper. The last is the one worth stating: the convention is
-/// that a helper borrows what it is passed, and a helper that keeps a
-/// reference keeps it by storing through a slot, which is a store this test
-/// sees and refuses. Anything else, being copied to another local included,
-/// answers no.
+/// Every mention of the local has to be one of four shapes: the definition
+/// that makes it, an index either way, its length, and an argument to a
+/// runtime helper. The last is the one worth stating: the convention is that a
+/// helper borrows what it is passed, and one that keeps a reference keeps it
+/// by storing through a slot, which is a store this test sees and refuses.
+/// Anything else, being copied into a local that escapes included, answers no.
 ///
 /// `--rc-check` poisons a freed block, so a borrow this let through wrongly
 /// traps at the read rather than reading rubbish.
@@ -1106,9 +1148,9 @@ fn confined(body: &Body, container: LocalId) -> bool {
                     continue;
                 };
                 let Some(src) = o.local() else { continue };
-                for (a, b) in [(*d, src), (src, *d)] {
-                    if alias.contains(&a) && !alias.contains(&b) {
-                        alias.push(b);
+                for (x, y) in [(*d, src), (src, *d)] {
+                    if alias.contains(&x) && !alias.contains(&y) {
+                        alias.push(y);
                         grew = true;
                     }
                 }
@@ -1208,9 +1250,10 @@ fn reads_any(k: &StmtKind, group: &[LocalId]) -> bool {
     reads.iter().any(|l| group.contains(l))
 }
 
-/// The uses a borrow may be put to: reading one of its fields, and writing one.
-/// Anything else either keeps the value somewhere the borrow does not cover or
-/// hands it to something that might.
+/// The uses a borrow may be put to: reading one of its fields, writing one, and
+/// the handful of reads that answer a question about the value without keeping
+/// it. Anything else either keeps the value somewhere the borrow does not cover
+/// or hands it to something that might.
 fn borrow_use_is_safe(k: &StmtKind, group: &[LocalId]) -> bool {
     match k {
         StmtKind::Assign(Place::Local(_), RValue::Load(Place::Field { base, .. })) => {
@@ -1218,6 +1261,18 @@ fn borrow_use_is_safe(k: &StmtKind, group: &[LocalId]) -> bool {
         }
         StmtKind::Assign(Place::Field { base, .. }, rv) => {
             group.contains(base) && !rvalue_touches(rv, group)
+        }
+        // `x instanceof C` loads the vtable pointer and compares it, `typeof`
+        // of a union reads the tag beside the payload, and a length is a field
+        // of the header. None of the three can outlive the statement.
+        StmtKind::Assign(Place::Local(_), RValue::IsInstance { value, .. }) => {
+            value.local().is_some_and(|l| group.contains(&l))
+        }
+        StmtKind::Assign(Place::Local(_), RValue::UnionTag { value, .. }) => {
+            value.local().is_some_and(|l| group.contains(&l))
+        }
+        StmtKind::Assign(Place::Local(_), RValue::Len(o)) => {
+            o.local().is_some_and(|l| group.contains(&l))
         }
         _ => false,
     }
@@ -1237,28 +1292,29 @@ fn rvalue_touches(rv: &RValue, group: &[LocalId]) -> bool {
 /// at or before `last`.
 fn reads_confined(
     body: &Body,
-    b: BlockId,
-    last: usize,
+    region: &[(BlockId, usize)],
     group: &[LocalId],
     container: LocalId,
     across_calls: bool,
 ) -> bool {
+    let upto = |b: BlockId| region.iter().find(|(x, _)| *x == b).map(|(_, l)| *l);
     for (bi, blk) in body.blocks.iter().enumerate() {
+        let here = upto(bi as BlockId);
         for (i, st) in blk.stmts.iter().enumerate() {
             if !reads_any(&st.kind, group) {
                 continue;
             }
-            if bi as BlockId != b || i > last {
+            if here.is_none_or(|l| i > l) {
                 return false;
             }
         }
         let ends = terminator_reads(&blk.term);
         if ends.iter().any(|l| group.contains(l)) {
-            // The block's own terminator may read the borrow when it is a call
-            // that cannot reach the container. That is the common case rather
-            // than a corner: a method call on an element ends its block,
-            // because a call that can unwind is a terminator here.
-            let ok = across_calls && bi as BlockId == b && !ends.contains(&container);
+            // A block in the region may end on a call that reads the borrow.
+            // That is the common case rather than a corner: a call that can
+            // unwind is a terminator here, so a method call on an element ends
+            // its block.
+            let ok = across_calls && here.is_some() && !ends.contains(&container);
             if !ok {
                 return false;
             }
