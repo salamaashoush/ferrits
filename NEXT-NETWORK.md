@@ -128,7 +128,48 @@ server that accepts an unmasked frame is a protocol violation rather than a
 leniency. Continuation frames and a control frame interleaved with a fragmented
 message are the two the naive implementation gets wrong.
 
-### 3. HTTP/3 -- **not started, and it is the whole of what is left of this file**
+### 3. HTTP/3 -- **not started; here is the vendoring, measured**
+
+Nothing below has changed. What is added is the answer to the first question it
+raises, so the next session does not spend its afternoon on it: **the vendoring
+works, and the TLS backend it needs is already here.**
+
+Measured at ngtcp2 v1.13.0, nghttp3 v1.11.0 and sfparse at its tip, compiled
+with this project's C standard and its base flags, `-std=c23` with the feature
+macros and `-O2`:
+
+- ngtcp2's `lib/`: 41 `.c` files, all of them compile, no failures.
+- nghttp3's `lib/`: 30 `.c` files, plus `sfparse`, which is a submodule rather
+  than part of the tree and is 1 more. All compile, no failures.
+- ngtcp2's `crypto/shared.c` and `crypto/boringssl/boringssl.c`: both compile
+  against the BoringSSL that is already vendored here.
+- Every one of the three is MIT, with no linking condition, which is the same
+  licence argument nghttp2 already passed.
+
+**The vendored BoringSSL has the QUIC API.** `SSL_CTX_set_quic_method`,
+`SSL_provide_quic_data`, `SSL_set_quic_transport_params`,
+`SSL_get_peer_quic_transport_params`, `SSL_process_quic_post_handshake` and
+`ssl_encryption_level_t` are all in `runtime/vendor/boringssl/include/openssl/ssl.h`,
+so this adds no third TLS stack and no second copy of the one that is here.
+
+What a `config.h` has to answer, which is the whole of what the two `lib/`
+trees read and is written down rather than generated, exactly as nghttp2's is:
+`HAVE_ARPA_INET_H`, `HAVE_NETINET_IN_H`, `HAVE_UNISTD_H`, `HAVE_ENDIAN_H`,
+`HAVE_BYTESWAP_H`, `HAVE_DECL_BE64TOH` and `HAVE_DECL_BSWAP_64`. Each library
+also wants its `version.h`, which its `.in` file generates with two
+substitutions. Both need `-DNGTCP2_STATICLIB` and `-DNGHTTP3_STATICLIB`.
+
+Two include paths are not obvious and cost a build each: `crypto/boringssl/`
+needs `crypto/` and `lib/` on the line as well as `crypto/includes`, and
+nghttp3's `lib/sfparse` is a git submodule, so a plain `--depth 1` clone of
+nghttp3 does not have it and `nghttp3_http.c` will not compile.
+
+The vendoring was deliberately not committed. Seventy-three translation units
+that nothing calls is dead weight in the tree and in every gate that rebuilds
+the runtime under a new flag set, and there is no observable behaviour to hold
+it to until the transport under it exists. Land the two together.
+
+**What is actually left after that**, which is all of it:
 
 The largest single item and the one to do last of the three. It is QUIC, which
 is its own transport rather than a framing over a socket that is already there.
