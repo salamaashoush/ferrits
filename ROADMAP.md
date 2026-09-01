@@ -412,8 +412,8 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       `mark_element_borrows` stopped giving up at the first call: what decides
       whether a borrow survives one is the container, not the callee, and an
       array this body made and never let out cannot be reached by anything.
-      639 ms to 84 on a method call, 180 to 81 on allocation, 106 to 18 on the
-      super chain, 115 to 26 on `instanceof`, against bun's 126, 84, 57 and 50.
+      639 ms to 84 on a method call, 180 to 82 on allocation, 106 to 18 on the
+      super chain, 115 to 26 on `instanceof`, against bun's 125, 82, 57 and 49.
       `NEXT-CLASSES.md` carries the survey behind it and what an open world
       would cost, which is all of that back
 

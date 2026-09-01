@@ -101,18 +101,18 @@ The pairs are otherwise identical programs printing the same checksum, and the
 runner compares every checksum against node.
 
 ```
-$ RUNS=7 ./benchmarks/dispatch/run.sh          # load average 1.33
+$ RUNS=7 ./benchmarks/dispatch/run.sh          # load average 1.21
 case            tsllvm       bun      node
-mono                85       125       478
-poly                84       126       477
-mixed               84       176       494
-field_mono          73       143       187
-field_poly          71       144       187
-alloc               78        84       201
-alloc_poly          81        84       201
-accessor            55        63       276
+mono                85       124       477
+poly                84       125       478
+mixed               84       177       494
+field_mono          72       146       190
+field_poly          72       146       191
+alloc               78        82       201
+alloc_poly          82        82       202
+accessor            56        63       278
 superchain          18        57        26
-isinstance          26        50       270
+isinstance          26        49       244
 ```
 
 The same ten programs on `3091db0`, this branch's starting point, built from a
@@ -168,7 +168,7 @@ of a reference the array held throughout. `mark_element_borrows` already
 elided those and gave up at the first call, because a callee might splice the
 container. The container is what decides that, not the callee: an array this
 body made and never let out cannot be reached by anything, which is what
-`confined` tests. `accessor` is 78 to 55 and `isinstance` 115 to 26 on that
+`confined` tests. `accessor` is 78 to 56 and `isinstance` 115 to 26 on that
 alone.
 
 Two readings of the table are worth keeping.
@@ -177,12 +177,16 @@ Two readings of the table are worth keeping.
 pointer costs 112 bytes of binary and nothing measurable on field access. It
 was never the expense; losing the direct call was.
 
-**Every row beats both engines now, and `poly` beat neither before.** 639
-against node's 477 was a compiler losing, at the thing it exists to win, to
-support a feature no program in the repository uses. bun is flat at 125 and 126
-because JavaScriptCore's inline cache does at run time what `method_impls` does
-at compile time, and pays 176 on `mixed` where a second target arrives; this
-pays nothing there, because both targets are compiled in.
+**Every row beats node and nine of the ten beat bun**, where four beat neither
+before. `alloc_poly` is the tenth and is a tie: 82 against 82, which is what a
+polymorphic allocation costs once the finaliser is reached by a compare rather
+than through the vtable, and the remaining four milliseconds over `alloc` are
+the header word being written. 639 against node's 477 was a compiler losing, at
+the thing it exists to win, to support a feature no program in the repository
+uses. bun is flat at 124 and 125 because JavaScriptCore's inline cache does at
+run time what `method_impls` does at compile time, and pays 177 on `mixed`
+where a second target arrives; this pays nothing there, because both targets
+are compiled in.
 
 **And the assumption is nearly always true.** Over every example and benchmark
 in the repository, counted from the MIR:
@@ -556,7 +560,7 @@ open world removes the set rather than lengthening it:
   so nothing inlines.
 
 `3091db0` is a fair proxy for that compiler and measures 639 ms on `poly`
-against 84 today, and 180 against 81 on `alloc_poly`. Against node's 477 on the
+against 84 today, and 180 against 82 on `alloc_poly`. Against node's 477 on the
 same program: a compiler that gives up the closed set to support a feature
 seventeen files in 518 packages use, and no reachable file uses, would be
 slower than the engine it replaces at the thing it exists to be faster at.
