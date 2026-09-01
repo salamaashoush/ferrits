@@ -394,6 +394,47 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       took it. And assignability is decided coinductively, so a layout that
       holds itself has an answer
 
+- [x] AY. What a class costs, measured and then removed. `benchmarks/dispatch/`
+      is ten programs and the first numbers this area has had; every one of
+      them now beats bun and node, and four of them did not before. Dispatch
+      asked whether a class has any subclass rather than whether one overrides
+      the method being called, so an inherited method went through the vtable:
+      it asks per member now, and a super chain four deep has no virtual call
+      in it. Every release of a polymorphic class went through the vtable, not
+      only the last one, so a borrowed receiver's decrement was an indirect
+      call that spilled the accumulator around it every iteration; the count is
+      decremented at the release site and the vtable gained a finaliser slot
+      for what is left. And a virtual call was assumed to unwind, which made it
+      an `invoke` and blocked everything after it: the implementations feed the
+      unwinding fixpoint now, and a call with two or three of them becomes a
+      compare and direct calls that inline. On `poly.ts` LLVM folds both arms
+      into one multiply. Then the counting was all that was left, so
+      `mark_element_borrows` stopped giving up at the first call: what decides
+      whether a borrow survives one is the container, not the callee, and an
+      array this body made and never let out cannot be reached by anything.
+      639 ms to 84 on a method call, 180 to 81 on allocation, 106 to 18 on the
+      super chain, 115 to 26 on `instanceof`, against bun's 126, 84, 57 and 50.
+      `NEXT-CLASSES.md` carries the survey behind it and what an open world
+      would cost, which is all of that back
+
+- [x] AZ. An optional property is a property only once something writes one.
+      A layout has a slot for `x?: number` either way and `Object.keys` read
+      the layout, so `{ y: 2 }` answered `["x","y"]` where node answers `["y"]`
+      and the printer said `{ x: undefined, y: 2 }`. A structural layout with
+      one now carries a word of presence bits after its fields, so no index the
+      MIR names moves and a layout with nothing optional pays nothing; a class
+      has none, a declared field being an own property in JavaScript whether or
+      not the constructor assigned it. `delete` clears the bit, which is the
+      first time it has removed anything here, and a spread carries the
+      source's word rather than its slots. Three smaller divergences went with
+      it. `{ __proto__: v }` was an own property where it sets the prototype
+      and is no key at all. A spread claimed its source's fields in
+      alphabetical order rather than the order they enumerate, which conflicted
+      with every literal that wrote the same shape out. And a runtime check
+      written as `&&`, `||` or `?:` was folded by the loader and by neither the
+      checker nor the builder, so the shape every polyfill bundle ships in
+      reported errors where the `if` spelling compiled
+
 ## Not implemented
 
 These are compile errors with a specific message, never silent divergence:
@@ -417,7 +458,9 @@ These are compile errors with a specific message, never silent divergence:
   bound to the holder. The parse itself is built
 - import cycles, which have no evaluation order that runs each module once
 - importing a value declared only in a `.d.ts`, there being no code behind it
-- `delete`, there being no property a fixed layout could remove
+- `delete` of a property the layout must have, there being no slot a fixed
+  layout could remove. One that admits `undefined` is built: the layout keeps
+  a presence bit for it and `delete` clears that
 - spreading an array into a call, whose length is not known ahead of time
 - `new.target`, which is the class as a value, and a class is not a value here
 - decorators, `abstract`
@@ -775,8 +818,12 @@ that nobody wrote down is the failure mode, not the approximation.
   adding the case rather than by remembering to measure.
 - `benchmarks/micro/run.sh` holds `await` at 9 ms, `spawn` at 2 and `timers`
   at 1, and `benchmarks/run.sh` does not move. `benchmarks/server/run.sh` holds
-  the server, `benchmarks/dgram/run.sh` the datagram round trip and
-  `benchmarks/dns/run.sh` the resolver. Check `uptime` first; all of them are
+  the server, `benchmarks/dgram/run.sh` the datagram round trip,
+  `benchmarks/dns/run.sh` the resolver and `benchmarks/dispatch/run.sh` what a
+  method call, a field, an allocation and an `instanceof` cost on a class.
+  That last one compares its own checksums against node on every row, so a
+  change that got faster by doing less work is a red row rather than a faster
+  one. Check `uptime` first; all of them are
   worthless above a load average of three, and the server one is the worst of
   them for it.
 

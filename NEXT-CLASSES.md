@@ -1,14 +1,14 @@
-# Prompt: classes, prototypes, and what an open world costs a closed compiler
-
-Paste this as the next task. Nothing here is blocked on a library or on a
-decision someone else has to make. What it is blocked on is a number, and the
-number is now measured: `benchmarks/dispatch/run.sh`.
+# Classes, prototypes, and what an open world costs a closed compiler
 
 The question underneath every item is one question. A dependency writes to a
 prototype or to the global object, and this compiler has laid the program out
 already. Either that is a compile error naming the construct, or the layout
 stops being fixed. There is no third answer, and most of this file is about how
 expensive the second one is.
+
+It was written as a prompt and is now a record: the dispatch work it asked for
+is done, four divergences it found are fixed, and `benchmarks/dispatch/run.sh`
+is the number it was blocked on. What is left is at the end.
 
 ## Where this stands
 
@@ -43,13 +43,17 @@ $ ./target/release/tsllvm emit --unchecked-index benchmarks/dispatch/field_poly.
 
 Sixteen bytes to twenty-four, from a class the program never makes.
 
-**The vtable is release-first.** `emit.rs:394` writes
-`@vt.C = [ptr @ts.drop.C.C, ...methods]`, slot zero being the exact release
-because a base-typed pointer has to run the derived class's or it frees the
-wrong fields and hands the allocator the wrong size. That is the same layout
-Rust gives a `dyn Trait` (`drop_in_place`, size, align, then the methods, in
-`library/core/src/ptr/metadata.rs:141`) minus the two words a class already
-knows.
+**The vtable is release-first.** `emit.rs` writes
+`@vt.C = [ptr @ts.drop.C.C, ptr @ts.fin.C.C, ...methods]`. Slot zero is the
+exact release and slot one the same work with the count already spent, because
+a base-typed pointer has to run the derived class's either way or it frees the
+wrong fields and hands the allocator the wrong size. Two entries rather than
+one because the count is the same instruction for every class in the hierarchy
+and the fields are not, which is what lets `emit_release` decrement inline and
+reach the vtable only on the release that takes the count to zero. The first
+two words are the layout Rust gives a `dyn Trait` (`drop_in_place`, size,
+align, then the methods, in `library/core/src/ptr/metadata.rs:141`) minus the
+two a class already knows.
 
 **`instanceof` is an identity test against a constant.** `emit.rs:2356` loads
 field zero and compares it against `@vt.C` for every descendant of the named
@@ -58,93 +62,132 @@ that test: its own documentation says comparing vtable pointers is unreliable,
 vtables being duplicated across codegen units and deduplicated within one. One
 module for the whole program is what buys it.
 
-**A method call is direct unless class hierarchy analysis says otherwise.**
-This is the load-bearing function, `virtual_slot` (`src/build/call.rs:81`):
+**A method call is direct unless more than one implementation could answer
+it.** This is the load-bearing function, `virtual_slot` (`src/build/call.rs`):
 
 ```rust
 if !ci.polymorphic { return None; }
-let derived = self.a.class_order.iter()
-    .any(|n| n != class && Infer::derives_from(self.a, n, class));
-if !derived { return None; }
+if Infer::method_impls(self.a, class, prop).len() < 2 { return None; }
 ```
 
-`None` becomes `Callee::Static` at `call.rs:1920` and LLVM inlines it. `Some`
-becomes `Callee::Virtual` and `emit.rs:3231` writes the load, the index and the
-indirect call. Nothing marks a method `final`; the answer is computed from the
-whole program every time.
+`None` becomes `Callee::Static` and LLVM inlines it. `Some` becomes
+`Callee::Virtual`, and where the set is two or three the emitter turns that
+into a compare against each implementation and a direct call to it, the last
+arm needing no test because nothing can add one after the compile. Nothing
+marks a method `final`; the answer is computed from the whole program every
+time.
 
-**A release is virtual too.** `emit.rs:2068`: a polymorphic class is released
-through slot zero of its own vtable, because the static type may be a base. So
-making a class polymorphic makes both its calls and its frees indirect, which
-is why the loop below has two indirect calls in it and not one.
+Asking per member rather than per class is what keeps an inherited method
+direct. A hierarchy usually overrides a few of its methods, and the ones it
+does not are the majority: `superchain`, four classes deep with `super` at
+every link, has no virtual call in it at all.
+
+**A release reaches the vtable only on the last one.** `emit_release`
+decrements inline, because that is the same instruction whichever class this
+turns out to be, and calls the finaliser through slot one only when the count
+hit zero. A class with no descendant takes the ordinary direct release however
+polymorphic it is: there is one layout it can be. What the vtable is for is the
+part that genuinely differs, and it runs once per object rather than once per
+reference.
 
 ## What the closed world is worth
 
-There was no number for any of this. There is now, and the pairs are otherwise
-identical programs printing the same checksum.
+There was no number for any of this, and the first one said the closed world
+was worth 5.5x and that giving it up would put this compiler behind node. Both
+halves turned out to be understatements, because collecting it took three
+things rather than one.
+
+The pairs are otherwise identical programs printing the same checksum, and the
+runner compares every checksum against node.
 
 ```
-$ RUNS=5 ./benchmarks/dispatch/run.sh        # load average 1.16
-case            tsllvm       bun      node   bytes   checks
-mono               116       124       478   39616   ok
-poly               639       125       477   39784   ok
-mixed              641       177       494   39896   ok
-field_mono          72       144       187   27176   ok
-field_poly          73       142       191   27248   ok
-
-case         call sites
-mono         virtual 0, direct to a method 1
-poly         virtual 1, direct to a method 0
-mixed        virtual 1, direct to a method 0
+$ RUNS=7 ./benchmarks/dispatch/run.sh          # load average 1.33
+case            tsllvm       bun      node
+mono                85       125       478
+poly                84       126       477
+mixed               84       176       494
+field_mono          73       143       187
+field_poly          71       144       187
+alloc               78        84       201
+alloc_poly          81        84       201
+accessor            55        63       276
+superchain          18        57        26
+isinstance          26        50       270
 ```
 
-`mono` and `poly` differ by one subclass, declared and never instantiated.
-Every receiver in both is a `Shape`, every answer is identical, and the second
-is **5.5 times slower**. That is the price of the closed world, and it is worth
-being exact about where it goes, because the indirect branch is the small half.
+The same ten programs on `3091db0`, this branch's starting point, built from a
+`git archive` of it so the figure is measured rather than remembered:
 
 ```
-$ objdump -d mono.bin | grep -A2 cvtsi2sdq        # the whole loop body
-cvtsi2sdq (%rcx),%xmm0
-addsd  %xmm0,%xmm0
-addsd  %xmm0,%xmm1
-
-$ objdump -d poly.bin                             # the same loop
-mov    (%r12),%rax
-call   *0x8(%rax)          # area, through slot 1
-mov    (%r12),%rax
-call   *(%rax)             # the release, through slot 0
+mono 115   poly 639   mixed 641   field_mono 72   field_poly 72
+alloc 77   alloc_poly 180   accessor 78   superchain 106   isinstance 115
 ```
 
-`area()` is `cvtsi2sdq; addsd; ret` either way. Inlined it is two instructions
-in the loop; called it is a function the optimiser cannot see into, so the
-reference counting that folded into a compare and a branch becomes a second
-indirect call. Swift's own optimisation guide says the same thing without the
-number: dynamic dispatch is slower than a direct call "because it prevents many
-compiler optimizations in addition to the overhead of performing the indirect
-call itself" (`docs/OptimizationTips.rst`).
+**`poly` went from 639 to 84, and it is the same program.** What it cost was
+three assumptions, each of which was cheaper to make than to guard against.
 
-Two more readings of that table matter.
+**Dispatch asked the wrong question.** `virtual_slot` tested whether a class
+has any subclass, not whether one overrides the method being called. A
+hierarchy usually overrides a few of its methods and inherits the rest, so an
+inherited method went through the vtable for no reason. `Infer::method_impls`
+asks per member now, which is why `superchain`, four classes deep, has no
+virtual call at all.
 
-**`field_mono` and `field_poly` are a tie.** The header word costs 72 bytes of
-binary and nothing measurable on field access. The vtable pointer is not the
-expense; losing the direct call is.
+**The release went through the vtable on every reference, not on the last
+one.** A polymorphic class released through slot zero, so a borrowed receiver's
+decrement was an indirect call the optimiser could not see through: it spilled
+the accumulator to the stack around it every iteration and could not pair it
+with the increment three instructions earlier. The count is decremented at the
+release site now and only the release that reaches zero calls anything, which
+is what the finaliser slot is for.
 
-**`poly` is slower than node.** 639 against 477. A program this compiler wins
-by four times with class hierarchy analysis, it loses without it. bun is flat
-at 124 and 125, because JavaScriptCore's inline cache does at run time what
-`virtual_slot` does at compile time, and pays 177 on `mixed` where a second
-target arrives. That is the honest shape of the tradeoff: an engine with a
-profile degrades gracefully, and an ahead-of-time compiler that gave up its
-assumption has nothing to degrade to.
+**A virtual call was assumed to unwind**, so it was an `invoke`, so it could
+not be turned into a compare and direct calls. The implementations are known,
+so they join the unwinding fixpoint like any direct call and a hierarchy whose
+methods do not throw keeps `nounwind`.
+
+With those three, a call with two or three implementations becomes a compare
+and direct calls, and both arms inline. On `poly` LLVM then folds the whole
+dispatch into one multiply:
+
+```
+$ objdump -d poly.bin                       # the hot loop, in full
+mov    (%rdi),%rcx                          # the vtable
+cmp    %rdx,0x10(%rcx)                      # is it Shape.area?
+sete   %r13b
+cvtsi2sdq 0x8(%rdi),%xmm1                   # both arms, inlined
+mulsd  (%r15,%r12,8),%xmm1                  # times 2.0 or 3.0, by the flag
+addsd  %xmm1,%xmm0
+```
+
+**And then the counting was the whole of what was left.** `perf stat` said all
+of it was instruction count rather than misprediction or memory: 6.3 cycles an
+iteration at an IPC above 5, no cache misses, 13,340 branch misses in 100
+million. Ten of the thirty-odd instructions were an increment and a decrement
+of a reference the array held throughout. `mark_element_borrows` already
+elided those and gave up at the first call, because a callee might splice the
+container. The container is what decides that, not the callee: an array this
+body made and never let out cannot be reached by anything, which is what
+`confined` tests. `accessor` is 78 to 55 and `isinstance` 115 to 26 on that
+alone.
+
+Two readings of the table are worth keeping.
+
+**`field_mono` and `field_poly` are a tie, and always were.** The vtable
+pointer costs 112 bytes of binary and nothing measurable on field access. It
+was never the expense; losing the direct call was.
+
+**Every row beats both engines now, and `poly` beat neither before.** 639
+against node's 477 was a compiler losing, at the thing it exists to win, to
+support a feature no program in the repository uses. bun is flat at 125 and 126
+because JavaScriptCore's inline cache does at run time what `method_impls` does
+at compile time, and pays 176 on `mixed` where a second target arrives; this
+pays nothing there, because both targets are compiled in.
 
 **And the assumption is nearly always true.** Over every example and benchmark
-in the repository:
+in the repository, counted from the MIR:
 
 ```
-$ for f in examples/**/*.ts benchmarks/{suite,micro}/*.ts; do
-    ./target/release/tsllvm --emit-mir --unchecked-index "$f" 2>/dev/null; done \
-  | grep -cE 'call Virtual|call Static\("@ts\.[A-Z]'
 programs compiled              166
 with at least one method call   11
 with any virtual call at all     4
@@ -153,95 +196,81 @@ method call sites, virtual       9
 ```
 
 Thirty-two of forty-one method call sites are direct, and the four programs
-holding all nine virtual ones are the four written to test inheritance:
-`classes.ts`, `class_members.ts`, `error_subclass.ts`, `instanceof.ts`. Every
-other program in the repository would pay the 5.5x for a feature it never uses.
+holding all nine virtual ones are the four written to test inheritance.
 
 ## What a program is told today
 
-Every construct in the brief was run rather than read. Six of the seven are
-compile errors, which is the contract holding. Two things that are not in that
-list are divergences, and both were found this way.
+Every construct in the brief was run rather than read. Six of the seven were
+compile errors, which is the contract holding. Four things that were not in
+that list were divergences, and all four came out of running the near
+neighbours of the constructs that refuse.
 
 ```
 $ tsllvm build p.ts
-String.prototype.trimLeft = function () {...}   error: `String` is not defined
-Array.prototype.at = function (i) {...}         error: `Array` is not defined
-globalThis.fetch = myFetch                      error: `globalThis` is not defined
+String.prototype.trimLeft = function () {...}   error: a program cannot add `trimLeft` to
+                                                       `String.prototype`; the surface is fixed
+                                                       when the program is compiled. `trimLeft`
+                                                       is not built here, and the line that
+                                                       would build it goes in src/api/string.rs
+globalThis.fetch = myFetch                      error: a program cannot add `fetch` to
+                                                       `globalThis` ...
 Object.defineProperty(obj, 'x', {...})          error: `Object.defineProperty` is declared
                                                        but not implemented yet
 Object.setPrototypeOf(a, b)                     error: `Object.setPrototypeOf` is not supported
 obj.__proto__ = other                           error: `unknown` has no property `__proto__`
 delete (o as any).x                             error: `delete` is only defined on a
                                                        declared property here
-A.prototype.m = function () {...}               error: `A` has no static `prototype`
 ```
 
-**The refusals are right and four of the messages are not.** `String` and
-`Array` are refused as undefined identifiers, and the error then cascades:
-`String.prototype` reports "`number` has no property `prototype`", the `number`
-being a fallback type the program never wrote. One line of source produces nine
-errors, none of which says what the program actually did. The contract asks for
-a compile error naming the construct, and "`String` is not defined" names a
-binding. `Object.setPrototypeOf` is the message the other four should read
-like.
+**The messages used to name a binding rather than a construct.** `String` is
+not a value here, so `String.prototype.trimLeft = f` was refused as an
+undefined identifier, the fallback type cascaded into the right-hand side, and
+one line of source reported nine errors none of which said what the program had
+done. It reports one now, and GraalVM's shape is the one worth copying: the
+refusal carries the line that would fix it.
 
-**Divergence found and fixed: `{ __proto__: v }` in an object literal.**
+**`{ __proto__: v }` in an object literal was an own property.** Node answers
+`[]` to `Object.keys` for it and `{}` to `JSON.stringify`; this built a field
+and printed it. `src/loader.rs:891` already refused the same key in imported
+JSON, where it means the opposite, and the literal half was never covered. It
+is refused now on exactly the spelling that diverges: node was enumerated
+first, and `{ __proto__ }`, `{ __proto__() {} }` and a computed key are own
+properties there too and were already right here.
 
-```ts
-const o = { x: 1, __proto__: { y: 2 } }
-console.log(Object.keys(o)); console.log(JSON.stringify(o)); console.log(o)
-```
+**An optional property was a property whether or not anything wrote one.** A
+layout has a slot for `x?: number` either way and `Object.keys` read the
+layout, so `{ y: 2 }` answered `["x","y"]` against node's `["y"]` and printed
+`{ x: undefined, y: 2 }`. `for...in` and `in` refused the same question
+honestly, which is what made this one worth chasing: the contract was being
+held in one place and given up in another.
 
-```
-node     [ 'x' ]                   {"x":1}                       { x: 1 }
-tsllvm   [ 'x', '__proto__' ]      {"x":1,"__proto__":{"y":2}}   { x: 1, ['__proto__']: {...} }
-```
+A structural layout with an optional property now carries a word of presence
+bits after its fields, so no index the MIR names moves and a layout with
+nothing optional pays nothing. A literal sets what it wrote, a store sets the
+bit it wrote, a spread carries the source's word rather than its slots, and
+`delete` clears it, which is the first time `delete` has removed anything here.
+A class has none: a declared field is an own property in JavaScript whether or
+not the constructor assigned it. `examples/conformance/optional_props.ts` pins
+all of it against node, including the two cases that look alike and are not, a
+property left out and one written as `undefined`.
 
-Written out, `__proto__:` sets the prototype and is not an own property at all.
-This compiler made it a field. `src/loader.rs:891` already refuses the same key
-in an imported JSON file, where it means the opposite, and the object-literal
-half was never covered. It is refused now (`src/infer/expr.rs:888`), on exactly
-the spelling that diverges: node was enumerated first, and the shorthand
-`{ __proto__ }`, the method `{ __proto__() {} }` and a computed key are all own
-properties in node and were already right here.
-`examples/conformance/proto_key.ts` pins the three that agree. It carries a
-`bun-diverges` line because bun sets the prototype for the shorthand too, which
-the standard does not.
+**A runtime check written as an operator was not folded.** `if ("Bun" in
+globalThis) {...}` compiled and dropped the arm; `"Bun" in globalThis && (...)`
+reported three errors. The loader elided the dead side when it collected
+imports and only `IfStatement` reached the checker and the builder. Minified
+code is all operators, which is every polyfill bundle that ships, so this was
+the difference between the machinery working and working on nothing. All four
+forms now ask `loader::fold_bool` in all three places, and `in` answers over a
+prototype from the API table, so `"trimStart" in String.prototype || (...)`
+drops the patch beside it. `examples/modules/polyfill/shim.js` is `next`'s own
+bundle in the shape it ships in and compiles to nothing.
 
-**Divergence found and not fixed: an optional property is always an own
-property.** This is a design decision rather than an oversight, so it belongs
-in this file rather than in a patch.
-
-```ts
-const o: { x?: number; y: number } = { y: 2 }
-console.log(Object.keys(o)); console.log(o)
-```
-
-```
-node     [ 'y' ]              { y: 2 }
-tsllvm   [ 'x', 'y' ]         { x: undefined, y: 2 }
-```
-
-A layout has a slot for `x` whether or not anything was assigned to it, and
-`Object.keys` and `console.log` both read the layout. `JSON.stringify` agrees
-with node by accident, skipping `undefined` as the standard requires.
-
-`delete` rests on this. `ROADMAP.md` lists `delete` as refused, and it is
-refused for a property the layout must have; for one that admits `undefined` it
-compiles to a store, on the reasoning written at `src/infer/expr.rs:392` that
-"a `delete` and an `undefined` store say the same thing and are observable the
-same way". They are not: `Object.keys` and `console.log` tell them apart. The
-premise is what is wrong, not the lowering.
-
-Three ways out, in increasing cost. Refuse `delete` on an optional property
-too, which is honest and loses a construct that works for `JSON.stringify`.
-Give an optional field a presence bit, one bit per optional field in a header
-word, read by the three walks that enumerate (`Object.keys`, the printer,
-`JSON.stringify`) and by nothing on the hot path. Or write it down in
-`ROADMAP.md`'s named divergences and leave it. The middle one is cheap because
-the readers are already a fixed set of three and the compiler emits all three
-from the static type.
+Two smaller things came out of the same pass. A conditional over two classes in
+one hierarchy joined to a union nothing can build rather than to their common
+base, so `cond ? new Left(i) : new Right(i)` would not type. And a spread
+claimed its source's fields in layout order, which is alphabetical, rather than
+in the order they enumerate, so `{ ...p }` for an `{ x, y, tag }` said
+`tag, x, y` and conflicted with every literal that wrote the same shape out.
 
 ## What other compiled languages charge for extension
 
@@ -513,35 +542,43 @@ all.
 
 A per-object property table, or a vtable on every class with a fallback
 dispatch. This is the option the measurement was built to answer, and the
-answer is no.
+answer got firmer rather than softer while the measurement was being taken.
 
-**The cost to a call that never needed it is 5.5x.** Not the guard, and not the
-header word, which measures as a tie. The cost is that a call the optimiser can
-see through becomes one it cannot, and with it the release folds back into a
-second indirect call. 116 ms becomes 639. Against node's 477 on the same
-program: a compiler that gives up class hierarchy analysis to support a feature
+**The cost to a call that never needed it is 7.6x**, and it is not the guard
+and not the header word, which measures as a tie. It is that all three
+mechanisms above rest on knowing the complete set of implementations, and an
+open world removes the set rather than lengthening it:
+
+- `Infer::method_impls` cannot answer, so every call goes through the vtable.
+- The unwinding fixpoint cannot see the callees, so every call is an `invoke`
+  and nothing downstream of it can be speculated.
+- With no set to compare against, there is nothing to turn into direct calls,
+  so nothing inlines.
+
+`3091db0` is a fair proxy for that compiler and measures 639 ms on `poly`
+against 84 today, and 180 against 81 on `alloc_poly`. Against node's 477 on the
+same program: a compiler that gives up the closed set to support a feature
 seventeen files in 518 packages use, and no reachable file uses, would be
 slower than the engine it replaces at the thing it exists to be faster at.
 
-There is no partial version that avoids this. `virtual_slot` asks whether *any*
-class in the program extends this one. A prototype a program can write to is a
-subclass that might exist, for every class, always, so the test answers yes
-everywhere and every method call in every program becomes indirect.
+There is no partial version that avoids this. A prototype a program can write
+to is a subclass that might exist, for every class, always, so the test answers
+yes everywhere and every method call in every program becomes indirect.
 
-A dynamic path costs about the same as a vtable when it is actually taken: a
-name looked up in a `Map` and called through the closure measured 3.4 ns an
-iteration against the vtable's 3.2, both against the direct call's 0.6. The
-lookup hoisted out of that loop, so 3.4 is a floor rather than a figure; a
-lookup that cannot hoist is worse. Either way the dynamic tier is not cheap
-when used and ruinous when merely possible, which is the ordering that decides
-this.
+The dynamic tier is not cheap when used either. A name looked up in a `Map` and
+called through the closure measured 3.4 ns an iteration against a vtable's 3.2
+and a direct call's 0.4; the lookup hoisted out of that loop, so 3.4 is a floor
+rather than a figure. Not cheap when used and ruinous when merely possible is
+the ordering that decides this.
 
 **If it is ever built, it is Go's shape and not Objective-C's.** A guarded
 direct call to the known target with an indirect fallback keeps inlining on the
-path that matters, and the guard is a compare against a constant. Objective-C's
-shape, a cache lookup on every call, puts the cost on every program. And it is
-opt-in per declaration the way Swift's `dynamic` is, so a program that wants it
-says so and a program that does not pays nothing.
+path that matters, and the guard is a compare against a constant. That is now
+exactly what `speculate` emits for a closed set, so the machinery for the open
+one already exists and what it would need is a target to fall back to.
+Objective-C's shape, a cache lookup on every call, puts the cost on every
+program. And it would be opt-in per declaration the way Swift's `dynamic` is,
+so a program that wants it says so and a program that does not pays nothing.
 
 ## `globalThis` as a writable surface
 
@@ -581,22 +618,32 @@ divergence above: the layout has a slot either way. Whichever answer is chosen
 for optional fields has to be the answer here too, or the two disagree about the
 same word.
 
-## What to build, in the order the value falls
+## What is built, and what is left
 
-1. **The refusal messages**, option 1. Nothing depends on it, it is the contract
-   working properly rather than accidentally, and it carries the line the user
-   would write.
-2. **`Array.prototype.at`, `flat` and `flatMap`**, which are three lines in
-   `src/api/array.rs` and are three of the four real polyfills the survey found.
-3. **The optional-property divergence**, decided one of the three ways above and
-   written down whichever way it goes. `delete` rests on it and so does item 5.
-4. **The logical-expression fold in the checker and the builder**, which is the
-   half of the loader's existing mechanism that minified code needs.
-5. **`in` over a prototype surface**, which turns the guard every polyfill bundle
-   is written with into a constant.
-6. **`globalThis` as a synthesised layout**, which is the demand the survey
-   actually found.
-7. **Nothing else.** Option 4 is costed at 5.5x on every method call in every
+Items 1, 3, 4 and 5 of the original list are done, and the dispatch work the
+measurement asked for is done with them. What that leaves:
+
+1. **`Array.prototype.at`, `flat` and `flatMap`.** Three lines in
+   `src/api/array.rs`, and three of the four real polyfills the survey found. A
+   fourth, `Promise.prototype.finally`, is already built and its guard already
+   folds.
+2. **`globalThis` as a synthesised layout**, which is the demand the survey
+   actually found: 178 writes against 17 to a prototype, and the frequent names
+   are a framework keeping module state somewhere a second copy of itself can
+   find it. The section above says what has to hold, and the rule that keeps it
+   safe is that a name the runtime already has is a collision refused by name
+   rather than a silent shadow.
+3. **`for...in` and `in` over an optional property**, which are compile errors
+   naming the property and are now answerable: the presence word is the thing
+   they said the layout does not record. Neither is a divergence today, so this
+   is a feature rather than a fix.
+4. **`Object.keys` over a layout written with two property orders**, which is a
+   refusal that fires more often than it should. A spread no longer causes one
+   spuriously, but `{ ...p, x: 5 }` genuinely enumerates `y` before `x` where
+   `{ x: 1, y: 2 }` does not, and one layout has one order. What would remove it
+   is per-object key order, which is a hash table, which is the thing this
+   compiler exists not to be.
+5. **Nothing else.** Option 4 is costed at 7.6x on every method call in every
    program, for a feature no reachable file in 518 packages uses.
 
 ## Traps
@@ -640,6 +687,6 @@ Without it tsc stops at `TS2688`, says nothing about the file, and that counts
 as a pass. `bun install` first.
 
 **Measure on a quiet machine.** `benchmarks/dispatch/run.sh` prints its own
-inner-loop milliseconds, but the 5.5x between `mono` and `poly` is the
-difference between an inlined loop and a called one, and above a load average of
+inner-loop milliseconds, and the differences it is there to show are the
+difference between an inlined loop and a called one. Above a load average of
 three the machine is what is being measured. `uptime` first.
