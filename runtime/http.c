@@ -1213,6 +1213,11 @@ TsString *ts_msg_type(TsMessage *m) {
 
 void tsi_msg_set_type(TsMessage *m, int32_t which) { m->msg_type = which; }
 
+// What the peer spoke, for a message this file did not parse. A client reads
+// it off the status line and the server off the request line, and `httpVersion`
+// answers the same field either way.
+void tsi_msg_set_version(TsMessage *m, int32_t minor) { m->http_minor = minor; }
+
 // The reason phrase, which is the one the wire carried where there was one and
 // the status's own otherwise. Node answers the empty string for a code it has
 // no phrase for rather than inventing one, so the table below is the set it
@@ -3517,6 +3522,11 @@ void ts_res_end_bytes(TsMessage *m, TsArray *chunk) {
 // The listeners are released the moment the body is over. A listener that
 // captured the message it is on is a cycle, and this is the terminal state
 // that breaks it, exactly as a socket's is `end`.
+// The same, for a filler outside this file. A client's `response` listener
+// registers for the body and returns exactly as a server's `request` listener
+// does, so the body is handed over after that and through the same path.
+void tsi_msg_deliver_body(TsMessage *m) { msg_deliver_body(m); }
+
 static void msg_deliver_body(TsMessage *m) {
   if (tsi_listening(m->on_data)) {
     // The same bytes `request.bytes()` answers, through the same helper: this

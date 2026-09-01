@@ -119,6 +119,15 @@ events! {
         end() = "ts_msg_on_end";
     }
 
+    // `http.ClientRequest`, which is node's own client: the answer is an event
+    // rather than a value. `response` is handed the message to read, exactly
+    // as a server's `request` listener is, and `error` is where a connection
+    // that never answered is reported.
+    "http.ClientRequest.prototype" {
+        response(IncomingMessage) = "ts_creq_on_response";
+        error(Error) = "ts_creq_on_error";
+    }
+
     // `net.Socket`. Node hands `data` a `Buffer`, which is a `Uint8Array`
     // subclass and is not built, so this hands over the `Uint8Array` itself:
     // the same bytes and the same methods, and it prints as what it is.

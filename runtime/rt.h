@@ -81,6 +81,7 @@ enum {
   TS_OBJ_HTTP2 = 0x68,
   TS_OBJ_HTTP2SRV = 0x69,
   TS_OBJ_CIPHER = 0x6A,
+  TS_OBJ_CREQ = 0x6B,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

@@ -32,6 +32,11 @@
 //   a body read through the stream, which is a counted object per response and
 //     a counted chunk per read, and is also the path where the response is
 //     handed over before its body has arrived.
+//   the same request through node's own client, which is the same object under
+//     the other surface: a listener list per request and a message handed to
+//     one rather than settled into a promise. A listener that captures the
+//     request it is on is the cycle every emitter here has, and a request is
+//     terminal when it has answered.
 //
 // The redirect is the interesting case: a chain that is abandoned halfway has
 // a response, a header set and a parsed URL live at the moment it is thrown
@@ -132,6 +137,19 @@ for (let i = 0; i < turns; i++) {
     }
     reader.releaseLock();
   }
+
+  // Node's own client, which is the same machinery reporting through events.
+  await new Promise<void>((done) => {
+    const client = http.request(base + "/echo", { method: "POST" });
+    client.setHeader("x-mark", "1");
+    client.on("response", (answer) => {
+      answer.on("data", (chunk) => {
+        total += chunk.length;
+      });
+      answer.on("end", () => done());
+    });
+    client.end("through the client");
+  });
 
   // The same through a body large enough to pause, which is the path where
   // nothing holds the request between two reads.

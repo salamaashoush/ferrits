@@ -22,6 +22,7 @@
 
 #include "async.h"
 #include "collections.h"
+#include "emitter.h"
 #include "except.h"
 #include "http.h"
 #include "net.h"
@@ -140,7 +141,21 @@ typedef TsPromise *(*HcOpen)(const char *host, int32_t port, int32_t secure,
 
 typedef struct HcReq {
   int32_t rc;
+  // Program-visible as `http.ClientRequest`, which is the same object under
+  // node's own surface: `fetch` settles a promise and this emits, and nothing
+  // else about it differs.
+  int32_t kind;
   TsPromise *out;
+  // Where the answer goes when it is not a promise. A request the program was
+  // handed reports through these, and `hc_hand_over` and `hc_fail` are the two
+  // places that choose.
+  TsListener *on_response;
+  TsListener *on_error;
+  // Whether `end` has been called, so that a second is a no-op rather than a
+  // second request.
+  int32_t sent;
+  // The body a program wrote with `write`, held until `end` sends it.
+  TsArray *pending_body;
   // The socket, one reference, or NULL before it is opened.
   void *watch;
 
@@ -265,6 +280,9 @@ static void hc_unwatch(HcReq *r) {
 }
 
 static void hc_req_free(HcReq *r) {
+  tsi_listeners_free(&r->on_response);
+  tsi_listeners_free(&r->on_error);
+  if (r->pending_body) ts_array_drop(r->pending_body);
   hc_unwatch(r);
   if (r->signal) ts_signal_drop(r->signal);
   if (r->watch) ts_watch_drop(r->watch);
@@ -323,7 +341,8 @@ static void hc_chain(HcReq *r, TsPromise *p, void (*resume)(void *)) {
 // the body is. A request that has done both is finished and every callback
 // still in flight for it returns at once.
 static int hc_live(const HcReq *r) {
-  return r->out != NULL || (r->res != NULL && !r->body_done);
+  return r->out != NULL || tsi_listening(r->on_response) ||
+         tsi_listening(r->on_error) || (r->res != NULL && !r->body_done);
 }
 
 // The failure a caller sees, in the words the surface it was asked through
@@ -395,6 +414,25 @@ static void hc_fail(HcReq *r, const char *why) {
     }
     ts_promise_drop(r->out);
     r->out = NULL;
+    return;
+  }
+  // Node's own surface reports a failure as an `error` event rather than as a
+  // rejection, and a request that never got an answer has nothing else to
+  // report through. A request whose response is already out is past this: its
+  // failure belongs to the body below.
+  if (!r->handed && tsi_listening(r->on_error)) {
+    r->body_done = 1;
+    // The error is handed over rather than lent, which is what every other
+    // emitter here does: `net.c` and `dgram.c` both pass `tsi_error_new`
+    // straight in and let the listener keep what it wants. Dropping it after
+    // releases a reference nobody took, which is a use after free the moment
+    // a listener holds on to it.
+    tsi_emit1(&r->on_error, tsi_error_new(why));
+    // A failed request is terminal, so the listeners go with it: a listener
+    // that captured the request it is on is a cycle, and this is what breaks
+    // it, exactly as a socket's `end` does.
+    tsi_listeners_free(&r->on_response);
+    tsi_listeners_free(&r->on_error);
     return;
   }
   if (!r->res || r->body_done) return;
@@ -529,18 +567,12 @@ static void hc_render(HcReq *r, const char *path, size_t path_len,
   hc_puts(a, " ");
   hc_put(a, path, path_len);
   if (query_len) hc_put(a, query, query_len);
-  hc_puts(a, " HTTP/1.1\r\nhost: ");
-  hc_puts(a, r->host);
-  // The port only where it is not the scheme's, which is what the URL
-  // serialisation drops and what node writes.
-  if (r->port != (r->secure ? 443 : 80)) {
-    hc_puts(a, ":");
-    hc_put_uint(a, (uint64_t)r->port);
-  }
-  // The caller's, where they wrote one: `connection: close` is how a program
-  // asks for a socket that is not kept, and node sends it. Otherwise a `HEAD`
-  // gets `close`, which is undici declining to keep a connection whose framing
-  // it never reads, and everything else is kept.
+  hc_puts(a, " HTTP/1.1\r\n");
+
+  // The caller's `connection`, where they wrote one: `close` is how a program
+  // asks for a socket that is not kept. Otherwise a `HEAD` gets `close`, which
+  // is undici declining to keep a connection whose framing it never reads, and
+  // everything else is kept.
   int32_t n = tsi_headers_count(r->headers);
   const char *conn = NULL;
   size_t conn_len = 0;
@@ -549,18 +581,32 @@ static void hc_render(HcReq *r, const char *path, size_t path_len,
     const char *value;
     size_t nlen, vlen;
     tsi_headers_at(r->headers, i, &name, &nlen, &value, &vlen);
-    if (!hc_fold_eq(name, nlen, "connection")) continue;
-    conn = value;
-    conn_len = vlen;
+    if (hc_fold_eq(name, nlen, "connection")) {
+      conn = value;
+      conn_len = vlen;
+    }
   }
   int head = r->method->len == 4 && memcmp(m, "HEAD", 4) == 0;
-  hc_puts(a, "\r\nconnection: ");
-  if (conn) {
-    hc_put(a, conn, conn_len);
-  } else {
-    hc_puts(a, head ? "close" : "keep-alive");
+  const char *conn_text = conn ? NULL : (head ? "close" : "keep-alive");
+
+  // `fetch` writes the connection's own fields before the program's, folded,
+  // and `http.request` writes them after, capitalised. Neither order is
+  // required by anything; both are what node does and both are visible to a
+  // server that echoes what it was sent.
+  if (r->wrapped) {
+    hc_puts(a, "host: ");
+    hc_puts(a, r->host);
+    // The port only where it is not the scheme's, which is what the URL
+    // serialisation drops and what node writes.
+    if (r->port != (r->secure ? 443 : 80)) {
+      hc_puts(a, ":");
+      hc_put_uint(a, (uint64_t)r->port);
+    }
+    hc_puts(a, "\r\nconnection: ");
+    if (conn_text) hc_puts(a, conn_text);
+    else hc_put(a, conn, conn_len);
+    hc_puts(a, "\r\n");
   }
-  hc_puts(a, "\r\n");
 
   int typed = 0;
   for (int32_t i = 0; i < n; i++) {
@@ -575,36 +621,54 @@ static void hc_render(HcReq *r, const char *path, size_t path_len,
     hc_put(a, value, vlen);
     hc_puts(a, "\r\n");
   }
-  // What the Fetch standard calls extracting a body, which gives each kind its
-  // own media type: a string `text/plain;charset=UTF-8`, a `URLSearchParams`
-  // the form encoding, and bytes and a stream none at all. It goes on the list
-  // after whatever the program wrote, which is where node puts it, and a
-  // program that wrote its own is describing the message and keeps it.
-  if (!typed && r->form) {
-    hc_puts(a, "content-type: application/x-www-form-urlencoded;charset=UTF-8\r\n");
-  } else if (!typed && r->body_str) {
-    hc_puts(a, "content-type: text/plain;charset=UTF-8\r\n");
-  }
 
-  hc_puts(a,
-          "accept: */*\r\n"
-          "accept-language: *\r\n"
-          "sec-fetch-mode: cors\r\n"
-          "user-agent: node\r\n"
-          "accept-encoding: gzip, deflate\r\n");
+  const char *body = NULL;
+  int64_t body_len = hc_body_len(r, &body);
+
+  if (r->wrapped) {
+    // What the Fetch standard calls extracting a body, which gives each kind
+    // its own media type: a string `text/plain;charset=UTF-8`, a
+    // `URLSearchParams` the form encoding, and bytes and a stream none at all.
+    // It goes on the list after whatever the program wrote, which is where
+    // node puts it, and a program that wrote its own keeps it.
+    if (!typed && r->form) {
+      hc_puts(a,
+              "content-type: application/x-www-form-urlencoded;charset=UTF-8\r\n");
+    } else if (!typed && r->body_str) {
+      hc_puts(a, "content-type: text/plain;charset=UTF-8\r\n");
+    }
+    hc_puts(a,
+            "accept: */*\r\n"
+            "accept-language: *\r\n"
+            "sec-fetch-mode: cors\r\n"
+            "user-agent: node\r\n"
+            "accept-encoding: gzip, deflate\r\n");
+  } else {
+    // Node's own client adds none of the five above and no media type: a
+    // request carries what the program set and nothing else.
+    hc_puts(a, "Host: ");
+    hc_puts(a, r->host);
+    if (r->port != (r->secure ? 443 : 80)) {
+      hc_puts(a, ":");
+      hc_put_uint(a, (uint64_t)r->port);
+    }
+    hc_puts(a, "\r\nConnection: ");
+    if (conn_text) hc_puts(a, conn_text);
+    else hc_put(a, conn, conn_len);
+    hc_puts(a, "\r\n");
+  }
 
   // A stream has no length to declare, so it is framed a chunk at a time and
   // the head says so. Everything else has one.
   if (r->body_stream) {
-    hc_puts(a, "transfer-encoding: chunked\r\n\r\n");
+    hc_puts(a, r->wrapped ? "transfer-encoding: chunked\r\n\r\n"
+                          : "Transfer-Encoding: chunked\r\n\r\n");
     return;
   }
-  const char *body = NULL;
-  int64_t body_len = hc_body_len(r, &body);
   // No field at all where there is no body, which is what node writes: a `GET`
   // carries neither the length nor a zero.
   if (body) {
-    hc_puts(a, "content-length: ");
+    hc_puts(a, r->wrapped ? "content-length: " : "Content-Length: ");
     hc_put_uint(a, (uint64_t)body_len);
     hc_puts(a, "\r\n");
   }
@@ -860,13 +924,23 @@ static const TsBodyOps hc_body_ops = {hc_client_await_body,
 // arriving and the message says so, which is what lets `text()` park and
 // `body` stream.
 static void hc_hand_over(HcReq *r) {
-  if (r->handed || !r->out) return;
+  if (r->handed || (!r->out && !tsi_listening(r->on_response))) return;
   r->handed = 1;
   // A reference for the pointer the message is about to hold, released by
   // `hc_stop_filling`. See `filling` above for what its absence cost.
   r->filling = 1;
   hc_dup(r);
   tsi_msg_set_filler(r->res, r, &hc_body_ops);
+  if (!r->out) {
+    // Node's own surface, where the answer is an event rather than a value.
+    // The listener registers for the body and returns, exactly as a request
+    // listener on the server does, and the body is handed over after that.
+    TsMessage *res = r->res;
+    ts_msg_dup(res);
+    tsi_emit1(&r->on_response, res);
+    ts_msg_drop(res);
+    return;
+  }
   ts_msg_dup(r->res);
   tsi_promise_settle_ptr(r->out, r->res);
   ts_promise_drop(r->out);
@@ -926,6 +1000,7 @@ static int hc_take_head(HcReq *r, size_t before) {
   size_t head_len = (size_t)rv;
   r->status = status;
   r->res = tsi_msg_new_response(status);
+  tsi_msg_set_version(r->res, minor);
   // The reason phrase as it arrived rather than the one the status usually
   // has: a server is free to send its own and a program can read it back.
   if (msg_len) tsi_msg_set_status_text(r->res, msg, msg_len);
@@ -1128,6 +1203,12 @@ static void hc_finish(HcReq *r) {
   r->res = NULL;
   tsi_msg_set_filler(res, NULL, NULL);
   tsi_msg_body_done(res);
+  // Node's own surface reads a body through `data` and `end`, and the
+  // listeners were registered when `response` fired. This is the same handover
+  // the server does after its request listener returns.
+  if (!r->wrapped && r->handed && tsi_listening(r->on_response)) {
+    tsi_msg_deliver_body(res);
+  }
   ts_msg_drop(res);
   hc_stop_filling(r);
 }
@@ -1212,15 +1293,26 @@ static void hc_connected(void *p) {
   if (!hc_live(r)) return;
   if (tsi_promise_state(s->p) == 2) {
     // The socket layer's message is node's for `http.request`, which is what
-    // that surface emits: `connect ECONNREFUSED 127.0.0.1:1` says what
+    // that surface reports: `connect ECONNREFUSED 127.0.0.1:1` says what
     // happened and where. `fetch` says `fetch failed` instead, so the error
     // already made is dropped rather than forwarded.
     void *err = ts_promise_take_error(s->p);
     if (err && !r->wrapped) {
-      tsi_promise_reject_owned(r->out, err);
-      ts_promise_drop(r->out);
-      r->out = NULL;
-      return;
+      if (r->out) {
+        tsi_promise_reject_owned(r->out, err);
+        ts_promise_drop(r->out);
+        r->out = NULL;
+        return;
+      }
+      if (tsi_listening(r->on_error)) {
+        // Handed over rather than lent, which is what every emitter here
+        // does; the reference `take_error` gave is the one that travels.
+        r->body_done = 1;
+        tsi_emit1(&r->on_error, err);
+        tsi_listeners_free(&r->on_response);
+        tsi_listeners_free(&r->on_error);
+        return;
+      }
     }
     if (err && tsi_error_ops) tsi_error_ops->drop(err);
     hc_fail(r, "the connection could not be opened");
@@ -1358,15 +1450,136 @@ static TsPromise *hc_request(TsString *url, TsString *method, void *headers,
   return out;
 }
 
+// ------------------------------------------------- node's own client surface
+//
+// `http.request` hands the program a request rather than a promise: it is
+// written into, ended, and answers through a `response` event. The object is
+// the same `HcReq` `fetch` drives, so the writer, the parser, the pool and the
+// redirect handling are all the one implementation and only the report differs.
+
+void ts_creq_dup(void *p) {
+  HcReq *r = p;
+  if (!r || r->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (r->rc < 0) rc_fail("dup of a ClientRequest whose count is negative", r);
+  if (r->kind != TS_OBJ_CREQ)
+    rc_fail("dup of a ClientRequest with a corrupt kind, probably freed", r);
+#endif
+  r->rc++;
+}
+
+void ts_creq_drop(void *p) {
+  HcReq *r = p;
+  if (!r || r->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (r->rc < 0) rc_fail("drop of a ClientRequest whose count is negative", r);
+  if (r->kind != TS_OBJ_CREQ)
+    rc_fail("drop of a ClientRequest with a corrupt kind, probably freed", r);
+#endif
+  hc_drop(r);
+}
+
+TS_ELEM_OPS(ts_elem_creq, void, ts_creq_dup, ts_creq_drop);
+
+// The request as it is being built, before anything is sent. Nothing is opened
+// here: `end` is what starts it, which is node's, and it is what lets a
+// program set a header on the line after the call.
+static HcReq *creq_new(TsString *url, TsString *method, void *headers,
+                       int32_t follow, HcOpen open, int32_t allow_tls) {
+  HcReq *r = calloc(1, sizeof *r);
+  if (!r) trap("out of memory starting an HTTP request");
+  r->rc = 1;
+  r->kind = TS_OBJ_CREQ;
+  r->open = open;
+  r->follow = follow;
+  r->clen = -1;
+  r->secure = allow_tls;
+  r->method = method ? method : ts_str_new_lit("GET");
+  if (method) ts_str_dup(method);
+  r->headers = ts_headers_copy(headers);
+  r->url = url;
+  ts_str_dup(url);
+  r->outbuf = ts_array_new(1, 0, NULL);
+  r->inbuf = ts_array_new(1, HC_READ, NULL);
+  return r;
+}
+
+TsHeaders *ts_creq_headers(HcReq *r) {
+  ts_headers_dup(r->headers);
+  return r->headers;
+}
+
+void ts_creq_write(HcReq *r, TsString *chunk) {
+  if (!chunk || chunk->len == 0) return;
+  if (!r->pending_body) r->pending_body = ts_array_new(1, 0, NULL);
+  hc_put(r->pending_body, tsi_bytes(chunk), (size_t)chunk->len);
+}
+
+void ts_creq_write_bytes(HcReq *r, TsArray *chunk) {
+  if (!chunk || chunk->len == 0) return;
+  if (!r->pending_body) r->pending_body = ts_array_new(1, 0, NULL);
+  hc_put(r->pending_body, chunk->data, (size_t)chunk->len);
+}
+
+// `end`, which is what sends. A second is a no-op rather than a second
+// request, which is node's: a request is ended once.
+void ts_creq_end(HcReq *r) {
+  if (r->sent) return;
+  r->sent = 1;
+  if (r->pending_body) {
+    r->body_bytes = r->pending_body;
+    r->pending_body = NULL;
+  }
+  TsUrlParts parts;
+  TsUrl *keep = NULL;
+  int32_t ok = tsi_url_parts(r->url, NULL, &parts, &keep);
+  if (ok != 1 || (parts.secure && !r->secure)) {
+    if (keep) tsi_url_parts_free(keep);
+    hc_fail(r, ok != 1 ? "the URL could not be parsed"
+                       : "this request cannot be made over https");
+    return;
+  }
+  hc_adopt(r, &parts, keep);
+  hc_start(r);
+}
+
+void ts_creq_end_str(HcReq *r, TsString *chunk) {
+  ts_creq_write(r, chunk);
+  ts_creq_end(r);
+}
+
+void ts_creq_end_bytes(HcReq *r, TsArray *chunk) {
+  ts_creq_write_bytes(r, chunk);
+  ts_creq_end(r);
+}
+
+// The program giving up on a request in flight, which node calls `destroy`.
+void ts_creq_destroy(HcReq *r) {
+  if (r->body_done && !r->out) return;
+  hc_fail(r, "the request was destroyed");
+}
+
+#define TS_CREQ_ON(fn, slot)                                                 \
+  void fn(HcReq *r, void *cb, double mode, const TsElemOps *ops) {           \
+    (void)ops;                                                               \
+    tsi_listen(&r->slot, cb, (int32_t)mode);                                 \
+  }
+
+TS_CREQ_ON(ts_creq_on_response, on_response)
+TS_CREQ_ON(ts_creq_on_error, on_error)
+
 // ------------------------------------------------------------- the entries
 
 // `http.request` and `http.get`, which are plaintext by definition: `https:`
 // is `node:https` and a different entry, so nothing here reaches `tls.c`.
-TsPromise *ts_http_client_request(TsString *url, TsString *method,
-                                  void *headers, TsString *body_str,
-                                  TsArray *body_bytes) {
-  return hc_request(url, method, headers, body_str, body_bytes, NULL, 0, 0,
-                    NULL, hc_open_plain, NULL, 0, 0);
+// `http.request(url, options?)`, which is plaintext by definition: node's
+// `https` half is a different module and is the entry below.
+//
+// Nothing is opened here. The program is handed a request to write into and
+// `end` is what sends it, which is node's shape and what lets a header be set
+// on the line after the call.
+HcReq *ts_http_request(TsString *url, TsString *method, void *headers) {
+  return creq_new(url, method, headers, 0, hc_open_plain, 0);
 }
 
 // The TLS connector, and **the one function in this file that names anything
@@ -1438,6 +1651,13 @@ TsPromise *ts_fetch_request(TsMessage *req, int32_t follow, void *signal) {
 // refused one of them would not be `fetch`. That is why this is the function
 // that links the record layer: a program that calls it gets BoringSSL and a
 // program that calls `http.request` does not.
+// `https.request`, which is the same request with the record layer under it.
+// It is the second function in this file that names `tls.c`, and it is only
+// reached by a program that asks for it.
+HcReq *ts_https_request(TsString *url, TsString *method, void *headers) {
+  return creq_new(url, method, headers, 0, hc_open_tls, 1);
+}
+
 TsPromise *ts_fetch(TsString *url, TsString *method, void *headers,
                     TsString *body_str, TsArray *body_bytes, void *body_stream,
                     int32_t follow, int32_t form, void *signal) {

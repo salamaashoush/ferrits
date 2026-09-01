@@ -227,6 +227,15 @@ pub enum Ty {
     /// A session rather than a connection because that is what multiplexes: a
     /// request is a stream inside one of these, and several are in flight at
     /// once over the same socket, which is the whole of what HTTP/2 is for.
+    /// `http.ClientRequest`, which is the request half of node's own client:
+    /// a program is handed one, writes a body into it, ends it, and is given
+    /// the answer through a `response` event rather than as a value.
+    ///
+    /// It is the same object `runtime/httpc.c` drives for `fetch`, under the
+    /// other surface. What differs is only where the answer goes: `fetch`
+    /// settles a promise and this emits, which is the same split `net` and
+    /// `net/promises` already are.
+    ClientRequest,
     Http2Session,
     /// An HTTP/2 server: a TLS listener, the certificate every connection it
     /// accepts negotiates with, and the handler each request runs.
@@ -959,6 +968,7 @@ impl std::fmt::Display for Ty {
             Ty::Decipher => f.write_str("Decipher"),
             Ty::CryptoKey => f.write_str("CryptoKey"),
             Ty::Zlib => f.write_str("Zlib"),
+            Ty::ClientRequest => f.write_str("http.ClientRequest"),
             Ty::Http2Session => f.write_str("ClientHttp2Session"),
             Ty::Http2Server => f.write_str("Http2SecureServer"),
             Ty::TlsSocket => f.write_str("TLSSocket"),
@@ -1088,6 +1098,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::TlsServer, Some("tls.Server.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
     b(Ty::SecureContext, Some("SecureContext.prototype"), ("ts_tlsctx_dup", "ts_tlsctx_drop"), "@ts_elem_tlsctx"),
     b(Ty::Zlib, Some("Zlib.prototype"), ("ts_zlib_dup", "ts_zlib_drop"), "@ts_elem_zlib"),
+    b(Ty::ClientRequest, Some("http.ClientRequest.prototype"), ("ts_creq_dup", "ts_creq_drop"), "@ts_elem_creq"),
     b(Ty::Http2Session, Some("ClientHttp2Session.prototype"), ("ts_http2_dup", "ts_http2_drop"), "@ts_elem_http2"),
     b(Ty::Http2Server, Some("Http2SecureServer.prototype"), ("ts_http2_server_dup", "ts_http2_server_drop"), "@ts_elem_http2srv"),
 ];

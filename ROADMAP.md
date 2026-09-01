@@ -546,10 +546,21 @@ through a client, because reading it through a client would hide exactly that.
 The client half is built, in `runtime/httpc.c`: a request writer, a response
 parser over the picohttpparser the server already reads requests with, and a
 pool keyed on scheme, host and port so a burst is one connection rather than
-one each. `fetch` is the surface, and it is node's whole one bar what needs a
-type this compiler does not have. `node:http`'s own `request` and `get` are
-still `Todo`, because a `ClientRequest` is a `Writable` and an `EventEmitter`
-and those are what item 1 below is about.
+one each. It has two surfaces over the one implementation. `fetch` is node's
+whole Web one bar what needs a type this compiler does not have, and
+`http.request`, `http.get` and the `https` pair are node's own: the program is
+handed a `ClientRequest`, writes into it, ends it, and is told the answer
+through a `response` event.
+
+That second one needed no general `EventEmitter`. A `ClientRequest` has two
+events with known signatures, `response` and `error`, which is what
+`src/api/event.rs` is for; what a general emitter waits on is an *open* set of
+names, and a client does not have one.
+
+The two write different heads and both are node's, read off it through a raw
+socket: `fetch` writes the connection's fields first and folded and adds five
+of its own, and `http.request` writes what the program set first and then
+`Host`, `Connection` and `Content-Length` capitalised and adds nothing.
 
 What is left is the rest of a socket's own members: `setNoDelay`,
 `setKeepAlive`, `setTimeout`, `pause`, `resume`, `bytesRead` and the flags; and

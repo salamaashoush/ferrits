@@ -82,6 +82,10 @@ void tsi_msg_body_rejected(TsMessage *m, void *err);
 // which is the backpressure a filler that can stop reading acts on.
 int32_t tsi_msg_body_push(TsMessage *m, const char *p, int64_t n);
 void tsi_msg_body_done(TsMessage *m);
+// The body to whatever registered for it with `on("data")` and `on("end")`,
+// which is how node's own surface reads one. A listener registers and returns,
+// and this is what runs after that.
+void tsi_msg_deliver_body(TsMessage *m);
 void tsi_msg_drop_body(TsMessage *m);
 void tsi_msg_trim_body(TsMessage *m, int64_t len);
 // The stream a filler is feeding, which it makes and the message keeps. NULL
@@ -128,6 +132,7 @@ void tsi_msg_set_redirected(TsMessage *m);
 // `Response.type`: 0 `default`, 1 `basic`, 2 `error`. A client sets the second
 // on everything it fetches.
 void tsi_msg_set_type(TsMessage *m, int32_t which);
+void tsi_msg_set_version(TsMessage *m, int32_t minor);
 // The method and the target of a message somebody else made, which is what an
 // HTTP client needs of a `Request` it was handed rather than an init.
 TsString *ts_msg_method(TsMessage *m);
@@ -154,6 +159,9 @@ int32_t tsi_msg_streamed(const TsMessage *m);
 // by line needs and what `get` cannot answer: a name may repeat, and the order
 // is the one the program appended in.
 void ts_headers_dup(void *h);
+// A copy rather than a second name for one set, which is what filling a header
+// list from an init is.
+TsHeaders *ts_headers_copy(TsHeaders *from);
 void ts_headers_drop(void *h);
 int32_t tsi_headers_count(const TsHeaders *h);
 void tsi_headers_at(const TsHeaders *h, int32_t i, const char **name,

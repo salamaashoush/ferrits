@@ -25,8 +25,13 @@ members! {
         // Declared and not built: node's event-shaped server, and the client
         // half that `node:http` does not have either.
         opt0 createServer(Opts, Str) -> _ = Lower::Todo;
-        fn request(Str) -> Void = Lower::Todo;
-        fn get(Str) -> Void = Lower::Todo;
+        // The same request with the record layer under it, which is the whole
+        // of what `node:https`'s client half is: `runtime/httpc.c` drives one
+        // implementation and the scheme decides the connector.
+        opt1 request(Str, _) -> ClientRequest =
+            Lower::Custom(crate::build::lower::httpc::client_request);
+        opt1 get(Str, _) -> ClientRequest =
+            Lower::Custom(crate::build::lower::httpc::client_request);
         prop globalAgent() -> _ = Lower::Todo;
     }
 }

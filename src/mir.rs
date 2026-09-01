@@ -925,6 +925,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Decipher
         | Ty::CryptoKey
         | Ty::Zlib
+        | Ty::ClientRequest
         | Ty::Http2Session
         | Ty::Http2Server
         | Ty::TlsSocket

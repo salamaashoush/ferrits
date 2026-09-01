@@ -17,8 +17,26 @@ pub(super) static MEMBERS: &[Rt] = &[
     // init at the call. Everything is read off the message.
     rt("ts_fetch_request", "ptr", &["ptr", "i32", "ptr"],
        f(Flag::NOUNWIND, Flag::LOOP)),
-    // `http.request` and `http.get`, which are plaintext by definition: node's
-    // `https` half is a different module and would be a different entry.
-    rt("ts_http_client_request", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr"],
+    // `http.request` and `https.request`, which hand the program a request
+    // rather than a promise: it is written into, ended, and answers through a
+    // `response` event. The object is the same one `fetch` drives, so the
+    // writer, the parser, the pool and the redirects are one implementation
+    // and only the report differs.
+    rt("ts_http_request", "ptr", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_https_request", "ptr", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_creq_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_creq_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_creq_headers", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_creq_write", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_creq_write_bytes", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_creq_end", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_creq_end_str", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_creq_end_bytes", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_creq_destroy", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The two events a request has. A listener registers and returns, and the
+    // answer arrives after that, which is the rule every emitter here follows.
+    rt("ts_creq_on_response", "void", &["ptr", "ptr", "double", "ptr"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_creq_on_error", "void", &["ptr", "ptr", "double", "ptr"],
        f(Flag::NOUNWIND, Flag::LOOP)),
 ];

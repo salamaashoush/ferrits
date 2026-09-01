@@ -404,3 +404,161 @@ pub fn request_new<'a>(
     );
     Ok((rv, Ty::Request, Repr::F64))
 }
+
+/// `http.request(url, options?)`, `http.get`, and the `https` pair.
+///
+/// The options are read where they are written, exactly as `fetch`'s init is,
+/// so `method` and `headers` are checked at compile time and a name this does
+/// not implement is an error naming it. `get` is `request` with the body ended
+/// for you, which is the whole of node's difference between them.
+pub fn client_request<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(input) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`request` needs a URL");
+    };
+    let (rv, ty, repr) = b.expr(input)?;
+    let url = match ty.inner() {
+        Ty::Url => {
+            let u = b.materialise(rv, ty, repr);
+            let rv = b.rt_call("ts_url_href", vec![u], Ty::Str, Repr::F64);
+            b.into_temp(rv, Ty::Str, Repr::F64)
+        }
+        _ => {
+            let (rv, ty, repr) = b.convert(rv, ty, repr, &Ty::Str, Repr::F64);
+            b.materialise(rv, ty, repr)
+        }
+    };
+    let init = cx.call.arguments.get(1).and_then(|a| a.as_expression());
+    let init = read_init(b, cx.span, init, cx.name())?;
+    if init.stream_body
+        || !matches!(init.body_str, Operand::Const(Const::Undef))
+        || !matches!(init.body_bytes, Operand::Const(Const::Undef))
+    {
+        return err(
+            b.file,
+            cx.span,
+            "a request's body is written into it rather than given to it: call \
+             `req.write(...)` or `req.end(body)`",
+        );
+    }
+    if init.duplex || !matches!(init.signal, Operand::Const(Const::Undef)) {
+        return err(
+            b.file,
+            cx.span,
+            "`duplex` and `signal` are `fetch`'s: a request destroys with \
+             `req.destroy()`",
+        );
+    }
+    // The scheme is the module's rather than the URL's, which is what makes
+    // `http.request` unable to link the record layer at all: `node:https` is a
+    // different import and a different helper.
+    let helper = if cx.member.surface == "https" { "ts_https_request" } else { "ts_http_request" };
+    let rv = b.rt_call(
+        helper,
+        vec![url, init.method, init.headers],
+        Ty::ClientRequest,
+        Repr::F64,
+    );
+    let req = b.into_temp(rv, Ty::ClientRequest, Repr::F64);
+    // `get` is `request` with the body ended, which is node's own difference.
+    if cx.name() == "get" {
+        let call = b.rt_call("ts_creq_end", vec![req.clone()], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(call));
+    }
+    Ok((RValue::Use(req), Ty::ClientRequest, Repr::F64))
+}
+
+/// The head a request carries, through the `Headers` it already holds. One
+/// object rather than a second header store, so `req.headers.get(...)` and
+/// `req.getHeader(...)` answer about the same rows.
+fn creq_head<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Operand> {
+    let recv = cx.receiver(b)?;
+    let rv = b.rt_call("ts_creq_headers", vec![recv], Ty::Headers, Repr::F64);
+    Ok(b.into_temp(rv, Ty::Headers, Repr::F64))
+}
+
+pub fn creq_set_header<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let hs = creq_head(b, &cx)?;
+    let (name, value) = two_strings(b, &cx, "setHeader")?;
+    let call = b.rt_call("ts_headers_set", vec![hs, name, value], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+}
+
+pub fn creq_get_header<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let hs = creq_head(b, &cx)?;
+    let name = one_string(b, &cx, "getHeader")?;
+    let out = Ty::Str.opt_with(crate::ty::Nullish::NULL);
+    let rv = b.rt_call("ts_headers_get", vec![hs, name], out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}
+
+pub fn creq_remove_header<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let hs = creq_head(b, &cx)?;
+    let name = one_string(b, &cx, "removeHeader")?;
+    let call = b.rt_call("ts_headers_delete", vec![hs, name], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+}
+
+pub fn creq_write<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`write` needs something to write");
+    };
+    creq_chunk(b, e, recv, "ts_creq_write", "ts_creq_write_bytes")?;
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+}
+
+pub fn creq_end<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    match cx.call.arguments.first().and_then(|a| a.as_expression()) {
+        Some(e) => creq_chunk(b, e, recv, "ts_creq_end_str", "ts_creq_end_bytes")?,
+        None => {
+            let call = b.rt_call("ts_creq_end", vec![recv], Ty::Void, Repr::Int);
+            b.emit(StmtKind::Eval(call));
+        }
+    }
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+}
+
+/// A chunk that is a string or bytes, which is one member rather than two for
+/// the reason a response's `write` is: node's is one and the type decides.
+fn creq_chunk<'a>(
+    b: &mut Builder<'a>,
+    e: &'a Expression<'a>,
+    recv: Operand,
+    as_str: &'static str,
+    as_bytes: &'static str,
+) -> R<()> {
+    let (rv, t, r) = b.expr(e)?;
+    let call = match t.inner() {
+        Ty::TypedArray(_) => {
+            let chunk = b.materialise(rv, t, r);
+            b.rt_call(as_bytes, vec![recv, chunk], Ty::Void, Repr::Int)
+        }
+        _ => {
+            let (rv, t, r) = b.convert(rv, t, r, &Ty::Str, Repr::F64);
+            let chunk = b.materialise(rv, t, r);
+            b.rt_call(as_str, vec![recv, chunk], Ty::Void, Repr::Int)
+        }
+    };
+    b.emit(StmtKind::Eval(call));
+    Ok(())
+}
+
+fn one_string<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, what: &str) -> R<Operand> {
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, format!("`{what}` needs a name"));
+    };
+    let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
+    Ok(b.materialise(rv, t, r))
+}
+
+fn two_strings<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, what: &str) -> R<(Operand, Operand)> {
+    let name = one_string(b, cx, what)?;
+    let Some(e) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, format!("`{what}` needs a value"));
+    };
+    let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
+    Ok((name, b.materialise(rv, t, r)))
+}

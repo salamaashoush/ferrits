@@ -384,6 +384,7 @@ macro_rules! t {
     ($r:expr, Decipher) => { Ty::Decipher };
     ($r:expr, CryptoKey) => { Ty::CryptoKey };
     ($r:expr, Zlib) => { Ty::Zlib };
+    ($r:expr, ClientRequest) => { Ty::ClientRequest };
     ($r:expr, Http2Session) => { Ty::Http2Session };
     ($r:expr, Http2Server) => { Ty::Http2Server };
     ($r:expr, TlsSocket) => { Ty::TlsSocket };

@@ -51,10 +51,18 @@ members! {
         // promise `serve`'s own parking, ordering and batching already handle.
         opt0 createServer((Fn(IncomingMessage, ServerResponse) -> Void)) -> HttpServer =
             Lower::Custom(crate::build::lower::http::create_server);
-        // The client half, which needs a client: an HTTP/1.1 request writer, a
-        // response parser, and pooling so it is not one socket per request.
-        fn request(Str) -> Void = Lower::Todo;
-        fn get(Str) -> Void = Lower::Todo;
+        // Node's own client, which hands the program a request rather than a
+        // promise: it is written into, ended, and answers through a `response`
+        // event. `fetch` is the same machinery under the Web surface, and
+        // `runtime/httpc.c` is the one implementation of both.
+        //
+        // The options are read where they are written, so `method` and
+        // `headers` are checked at compile time. `get` is `request` with the
+        // body ended for you, which is the whole of node's difference.
+        opt1 request(Str, _) -> ClientRequest =
+            Lower::Custom(crate::build::lower::httpc::client_request);
+        opt1 get(Str, _) -> ClientRequest =
+            Lower::Custom(crate::build::lower::httpc::client_request);
 
         // The reason phrase for every code node has one for, keyed by the code
         // written out. Built from the same table the status line is written
@@ -110,6 +118,13 @@ members! {
         // flat array of name and value rather than pairs. `headers` above is
         // the folded and joined view of the same rows.
         prop rawHeaders() -> ([Str]) = Lower::Rt("ts_msg_raw_headers", &[Recv]);
+        // What a client's answer carries and a server's request does not. They
+        // are one object under one surface here, exactly as node's
+        // `IncomingMessage` is: node leaves them undefined on a request and
+        // this answers the zero and the empty string a message nobody gave
+        // either.
+        prop statusCode() -> Num = Lower::Rt("ts_msg_status", &[Recv]);
+        prop statusMessage() -> Str = Lower::Rt("ts_msg_status_text", &[Recv]);
         // The body, which node reads as a stream: `data` then `end`, delivered
         // after the request listener has returned. `src/api/event.rs` carries
         // what each hands over.
@@ -176,6 +191,31 @@ members! {
         // A string or bytes, which are the same body written two ways.
         fn write(_) -> Void = Lower::Custom(crate::build::lower::http::write);
         opt0 end(_) -> Void = Lower::Custom(crate::build::lower::http::end);
+    }
+
+    // What a program writes a request into, and asks about it.
+    "http.ClientRequest.prototype" {
+        fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn removeListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        // The head, until `end` sends it. Reading one back is the same
+        // `Headers` a response's is, so `get`, `has` and `delete` are already
+        // there and nothing is repeated here.
+        prop headers() -> Headers = Lower::Rt("ts_creq_headers", &[Recv]);
+        fn setHeader(Str, Str) -> Void =
+            Lower::Custom(crate::build::lower::httpc::creq_set_header);
+        fn getHeader(Str) -> (Null<Str>) =
+            Lower::Custom(crate::build::lower::httpc::creq_get_header);
+        fn removeHeader(Str) -> Void =
+            Lower::Custom(crate::build::lower::httpc::creq_remove_header);
+        // A string or bytes, which are the same body written two ways.
+        fn write(_) -> Void = Lower::Custom(crate::build::lower::httpc::creq_write);
+        opt0 end(_) -> Void = Lower::Custom(crate::build::lower::httpc::creq_end);
+        // Giving up on a request in flight, which fails it rather than leaving
+        // a connection nobody is reading.
+        fn destroy() -> Void = Lower::Rt("ts_creq_destroy", &[Recv]);
     }
 
     "Server.prototype" {
