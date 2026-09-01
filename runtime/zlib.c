@@ -78,13 +78,39 @@ typedef struct ZWork {
   char err[160];
 } ZWork;
 
-// The buffer a transform grows into. 16 KB to begin with, doubling, which is
-// two reallocations for a megabyte of text and none for a header.
+// The buffer a transform grows into where nothing can say how big it will be.
 enum { Z_CHUNK = 16384 };
+
+// How big to make it before starting, which is worth getting close to: every
+// growth is a `realloc` that copies what is already there, so a 4 MB result
+// reached by doubling from 16 KB copies about 8 MB on its way.
+//
+// Deflating has an exact answer, `deflateBound`, which is the input and a
+// fraction. Inflating has one only for gzip, whose last four bytes are the
+// uncompressed length; RFC 1952 puts it there for exactly this. For the other
+// two framings there is nothing to read, so this guesses at four times the
+// input, which covers the ordinary text case in one allocation and grows from
+// there when it does not.
+static size_t first_size(int deflating, int wrap, const uint8_t *in,
+                         size_t in_len) {
+  if (deflating) return in_len + in_len / 8 + 1024;
+  if (wrap == WRAP_GZIP && in_len >= 4) {
+    uint32_t isize = (uint32_t)in[in_len - 4] | ((uint32_t)in[in_len - 3] << 8)
+                     | ((uint32_t)in[in_len - 2] << 16)
+                     | ((uint32_t)in[in_len - 1] << 24);
+    // The field is modulo 2^32, so it is a hint rather than a promise: a
+    // member larger than 4 GB reports the remainder and the loop grows past
+    // it. One byte more than nothing, because `Z_FINISH` into a zero-length
+    // buffer is `Z_BUF_ERROR` rather than the end.
+    if (isize) return (size_t)isize + 1;
+  }
+  size_t want = in_len * 4;
+  return want < Z_CHUNK ? Z_CHUNK : want;
+}
 
 static int z_grow(uint8_t **buf, size_t *cap, size_t want) {
   if (*cap >= want) return 1;
-  size_t next = *cap ? *cap * 2 : Z_CHUNK;
+  size_t next = *cap ? *cap * 2 : want;
   while (next < want) next *= 2;
   uint8_t *p = realloc(*buf, next);
   if (!p) return 0;
@@ -110,7 +136,7 @@ static int z_run(int deflating, int wrap, int level, const uint8_t *in,
   }
   size_t cap = 0;
   uint8_t *buf = NULL;
-  if (!z_grow(&buf, &cap, Z_CHUNK)) {
+  if (!z_grow(&buf, &cap, first_size(deflating, wrap, in, in_len))) {
     snprintf(err, err_cap, "out of memory");
     goto fail;
   }

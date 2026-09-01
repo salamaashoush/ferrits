@@ -130,12 +130,29 @@ a flag set per file; it is also *slower* compressing at level 1 on this data,
 which is what its SSE2 `compare256` does against the C one here.
 
 What it does not match is zlib's ratio at level 1. zlib-ng's level 1 is a
-different algorithm, `deflate_quick`, aimed at throughput; on 190 KB of this
-project's own prose it writes 0.5607 of the input where zlib writes 0.4191,
-which is 34% more bytes for 3.2x the speed. At the default level the two agree:
-0.3718 against 0.3679, about 1%. A program that writes `level: 1` and cares
-about the size should write a higher one, and that is a difference from node
-rather than a bug in either.
+different algorithm, `deflate_quick`, aimed at throughput: it writes 0.5578 of
+that prose where zlib writes 0.4164, which is 34% more bytes for 2.8x the
+speed. bun writes 0.5578 too. A program that writes `level: 1` and cares about
+the size should write a higher one, and that is a difference from node rather
+than a bug in either.
+
+The gap widens on a corpus with a very small vocabulary, which is where
+zlib-ng's level 6 `deflate_medium` loses most to zlib's `deflate_slow`: on 4 MB
+built from fifteen repeated tokens it is 0.1208 against 0.1076, twelve percent.
+Real text is the one percent above.
+
+Against the engines, on 290 KB of this project's own prose, best of five with
+the inflate side timed a hundred at a time:
+
+                  level 1 deflate   level 6 deflate   inflate   ratio at 6
+    tsllvm            425.5 MB/s         93.8 MB/s   864 MB/s      0.3684
+    node               153.6 MB/s         54.8 MB/s   629 MB/s      0.3647
+    bun                395.1 MB/s         87.8 MB/s   691 MB/s      0.3684
+
+bun's ratio is ours to four figures at every level, which is what says it ships
+zlib-ng as well; node's is zlib's. So the speed column is what this vendoring
+bought against node and the ratio column is what it cost, and the cost is about
+one percent on text.
 
 What that costs to vendor is a directory of C and three generated headers.
 `zconf-ng.h` is its `.in` file unchanged, `zlib-ng.h` is its `.in` file with the
