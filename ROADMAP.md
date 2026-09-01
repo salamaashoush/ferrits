@@ -569,11 +569,19 @@ Nothing on a node module is a name node does not have. `net/promises` and
 `dgram/promises` are separate modules for that reason, and the one place this
 slipped, a `port` property on `net.Server` where node has `address()`, is gone.
 
-**1. What a request is still for.** `JSON.parse` and the request body are
-built, so an API server is a program that runs here rather than a list of
-things it is waiting on. What is left before Express is `Buffer`, a general
-`EventEmitter` over a declared event list, and node's own stream classes, in
-that order; `NEXT-HTTP.md` carries why each is where it is.
+**1. What a request is still for.** `JSON.parse`, the request body, `Buffer`
+and the HTTP client are built, so an API server is a program that runs here
+rather than a list of things it is waiting on. What is left before Express is a
+general `EventEmitter` over a declared event list and node's own stream
+classes.
+
+What the three frameworks actually stop on was measured rather than predicted,
+and none of them stops on a member: Fastify wants three modules,
+`node:async_hooks`, `node:diagnostics_channel` and `node:perf_hooks`; Express
+wants four and a computed `require`; and Hono stops on its own shipped
+JavaScript, whose declarations are a parallel tree that TypeScript's per-file
+resolution cannot reach. `NEXT-HTTP.md` section 3a has the numbers and what
+each would take.
 
 **1a. Reading an array out of an `unknown` without asking it first.** The one
 divergence the top type left, and the design is written rather than open. A

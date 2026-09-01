@@ -192,6 +192,41 @@ handler and then returns, exactly as `net.Socket`'s does.
 `req.setEncoding("utf8")` belongs with this and is worth building at the same
 time rather than after, for the reason in the traps below.
 
+### 3a. What the three frameworks actually stop on, measured
+
+Written after the client was built and the three were compiled, because the
+list below is not what the section after this one predicted. None of them stops
+on a member. `bun install`ed at hono 4.13.5, express 5.2.1 and fastify 5.12.1,
+and `tsllvm check` over a four-line program using each:
+
+- **Hono** stops on its own JavaScript: eight unannotated parameters, eight
+  unannotated fields, a private `#` field, an empty array literal with no type,
+  and three computed method names. Its declarations exist and are not reachable
+  per file: they are a parallel tree, `dist/types/http-exception.d.ts` beside
+  `dist/http-exception.js`, and TypeScript's own algorithm resolves a relative
+  `./http-exception.js` to `dist/http-exception.d.ts`, which is not there.
+  `pair_types` is doing the right thing and finding nothing. tsc never notices
+  because it never compiles `dist/*.js` at all.
+- **Express** stops on four modules, `node:querystring`, `string_decoder`,
+  `tty` and `node:async_hooks`, and on a computed `require` that cannot be
+  resolved ahead of time, which is what CommonJS conditional loading looks
+  like.
+- **Fastify** stops on three modules and nothing else so far:
+  `node:async_hooks`, `node:diagnostics_channel` and `node:perf_hooks`.
+
+So the shortest list belongs to Fastify and not to Hono, which is the opposite
+of what "Hono first, it is Web-standard" predicts: being Web-standard decides
+what a framework *asks the runtime for*, and none of these three got far enough
+to ask. What decides the order is whose JavaScript this compiler can type and
+whose dependencies it has.
+
+That makes the honest next step a module at a time rather than a framework at a
+time, and `node:stream` and a general `EventEmitter` are still on the list
+because Express and Fastify both reach them the moment their imports resolve.
+Hono needs neither and needs something larger: either types inferred for
+unannotated JavaScript, or a declaration tree resolved by a rule TypeScript
+does not have.
+
 ### 3. What Express actually needs on top
 
 Express is the target because it is the thing an API server is written with,
@@ -246,12 +281,12 @@ session, so it has nothing to do with readiness and works over TLS unchanged;
 Four things settled it and are worth not re-deciding.
 
 **The wire bytes were read off node through a raw socket.** Not out of its
-documentation, which does not say them. The header set `fetch` adds, the order
-it writes them in, that a string body carries `text/plain;charset=UTF-8` and
-bytes carry none, that a `HEAD` gets `connection: close`, that a
-`content-length` disagreeing with the body is a refusal and a
-`transfer-encoding` is another: every one of those is a line in
-`examples/extensions/fetch_wire.ts` because a server that echoes what it was
+documentation, which does not say them. What had to be measured: the header set
+`fetch` adds and the order it writes them in; that a string body carries
+`text/plain;charset=UTF-8` and bytes carry none; that a `HEAD` gets
+`connection: close`; and that a `content-length` disagreeing with the body is a
+refusal, as a `transfer-encoding` is. Every one is a line in
+`examples/extensions/fetch_wire.ts`, because a server that echoes what it was
 sent is the only way to see them.
 
 **The promise settles on the head.** Node's does, and it is the whole reason
