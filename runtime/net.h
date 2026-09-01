@@ -59,6 +59,15 @@ TsPromise *tsi_watch_handshake(TsWatch *w);
 // the plain socket the handshake then runs over.
 TsPromise *ts_connect_async(TsString *host, double port);
 TsPromise *ts_accept_async(TsWatch *w);
+// The byte stream itself, which is where a protocol written over a socket
+// reads and writes: `runtime/http2.c` drives a session with these two.
+TsPromise *ts_socket_read(TsWatch *w, TsArray *into);
+TsPromise *ts_socket_write(TsWatch *w, TsArray *from);
+// The protocol ALPN chose, for a caller that has to check before it speaks.
+TsString *ts_tls_alpn(TsWatch *w);
+TsPromise *ts_tls_accept(TsWatch *listener, void *context);
+TsPromise *ts_socket_close(TsWatch *w);
+double ts_watch_port(TsWatch *w);
 
 // The record layer for a descriptor whose readiness somebody else owns, which
 // is what `runtime/http.c` needs: it accepts its own connections and keeps its

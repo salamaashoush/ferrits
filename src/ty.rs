@@ -214,6 +214,16 @@ pub enum Ty {
     /// The certificate, the key and the roots a connection is made from, which
     /// a server holds once for every connection it accepts.
     SecureContext,
+    /// An HTTP/2 session over one connection, which is a `nghttp2_session` and
+    /// the socket it runs on.
+    ///
+    /// A session rather than a connection because that is what multiplexes: a
+    /// request is a stream inside one of these, and several are in flight at
+    /// once over the same socket, which is the whole of what HTTP/2 is for.
+    Http2Session,
+    /// An HTTP/2 server: a TLS listener, the certificate every connection it
+    /// accepts negotiates with, and the handler each request runs.
+    Http2Server,
     /// A compression stream fed a chunk at a time, which is what an HTTP body
     /// wants: the answer is produced as the input arrives rather than after
     /// all of it has.
@@ -940,6 +950,8 @@ impl std::fmt::Display for Ty {
             Ty::Hmac => f.write_str("Hmac"),
             Ty::CryptoKey => f.write_str("CryptoKey"),
             Ty::Zlib => f.write_str("Zlib"),
+            Ty::Http2Session => f.write_str("ClientHttp2Session"),
+            Ty::Http2Server => f.write_str("Http2SecureServer"),
             Ty::TlsSocket => f.write_str("TLSSocket"),
             Ty::TlsServer => f.write_str("tls.Server"),
             Ty::SecureContext => f.write_str("SecureContext"),
@@ -1063,6 +1075,8 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::TlsServer, Some("tls.Server.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
     b(Ty::SecureContext, Some("SecureContext.prototype"), ("ts_tlsctx_dup", "ts_tlsctx_drop"), "@ts_elem_tlsctx"),
     b(Ty::Zlib, Some("Zlib.prototype"), ("ts_zlib_dup", "ts_zlib_drop"), "@ts_elem_zlib"),
+    b(Ty::Http2Session, Some("ClientHttp2Session.prototype"), ("ts_http2_dup", "ts_http2_drop"), "@ts_elem_http2"),
+    b(Ty::Http2Server, Some("Http2SecureServer.prototype"), ("ts_http2_server_dup", "ts_http2_server_drop"), "@ts_elem_http2srv"),
 ];
 
 /// The row for a type, where it is one of these.

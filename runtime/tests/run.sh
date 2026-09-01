@@ -62,7 +62,12 @@ FEATURES+=("-DTSLLVM_NODE_VERSION=\"$NODE_VERSION\"")
 # tests compiling: `crypto.c` includes <openssl/digest.h> like any other unit.
 INC=(-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada
      -Iruntime/vendor/boringssl/include -Iruntime/vendor/boringssl
-     -Iruntime/vendor/zlib-ng)
+     -Iruntime/vendor/zlib-ng -Iruntime/vendor/nghttp2
+     -Iruntime/vendor/nghttp2/includes)
+# nghttp2 reads a `config.h` for the four things it asks the platform, and the
+# one beside its sources is written down rather than generated. `vendor_flags`
+# in `src/main.rs` passes the same define.
+VDEF=(-DHAVE_CONFIG_H)
 # `crypto.c` calls into BoringSSL, so these have to link it. Rather than
 # compile 405 more translation units here, ask the compiler for the archive it
 # already built: every `ts_` symbol is defined by the objects above, so the
@@ -77,7 +82,7 @@ fail=0
 VOBJ=()
 for f in "${VENDOR[@]}"; do
   o="$out/$(echo "$f" | tr / _).o"
-  if ! $CC -O2 -std=c23 "${FEATURES[@]}" "${INC[@]}" -c "$f" -o "$o" 2>"$out/verr"; then
+  if ! $CC -O2 -std=c23 "${FEATURES[@]}" "${INC[@]}" "${VDEF[@]}" -c "$f" -o "$o" 2>"$out/verr"; then
     echo "FAIL  $f"; sed -n 1,3p "$out/verr"; exit 1
   fi
   VOBJ+=("$o")

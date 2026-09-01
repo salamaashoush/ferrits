@@ -153,6 +153,7 @@ mod dgram;
 mod dns;
 mod fs;
 mod http;
+mod http2;
 mod iter;
 mod json;
 mod regex;
@@ -189,6 +190,7 @@ static TABLES: &[&[Rt]] = &[
     dns::MEMBERS,
     fs::MEMBERS,
     http::MEMBERS,
+    http2::MEMBERS,
     iter::MEMBERS,
     json::MEMBERS,
     regex::MEMBERS,
@@ -297,7 +299,7 @@ pub fn check_abi(ir: &str) -> Vec<String> {
 /// rest are blocking syscalls that return before they answer, which is a
 /// different thing from work the loop has to come back to.
 const LOOP_UNITS: &[&str] =
-    &["async.c", "dgram.c", "dns.c", "fs.c", "http.c", "net.c", "stream.c", "subtle.c", "tls.c", "zlib.c"];
+    &["async.c", "dgram.c", "dns.c", "fs.c", "http.c", "net.c", "stream.c", "subtle.c", "tls.c", "zlib.c", "http2.c"];
 
 /// Whether every helper's `LOOP` flag agrees with the unit that defines it.
 ///

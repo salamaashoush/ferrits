@@ -1,0 +1,119 @@
+//! `http2.connect`, which is a TLS connection with ALPN `h2` and a session
+//! over it.
+//!
+//! Written here rather than as two calls a program makes, because the two are
+//! one operation: a socket that negotiated `http/1.1` is not something to hand
+//! back and let the program discover, and the ALPN list is not an option the
+//! caller gets to choose. `runtime/http2.c` checks what was chosen and refuses
+//! the rest by name.
+
+use super::super::*;
+use super::Cx;
+
+pub fn connect<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(host) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`http2.connect` needs a host");
+    };
+    let (rv, t, r) = b.expr_as(host, &Ty::Str, Repr::F64)?;
+    let host = b.materialise(rv, t, r);
+    // The same string twice: it is the name the connection is made to and the
+    // `:authority` every request on it carries.
+    let authority = host.clone();
+    let port = match cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
+        Some(e) => {
+            let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
+            b.materialise(rv, t, r)
+        }
+        None => Operand::Const(Const::F64(443f64.to_bits())),
+    };
+    // The trust anchors, where the program named them. Everything else about
+    // the connection is settled: the ALPN list is `h2` and nothing else, and a
+    // server that will not speak it is a refusal rather than a fallback, since
+    // falling back would answer a session over a protocol this cannot drive.
+    let (ca, reject) = tls_options(b, &cx, 2)?;
+    let alpn = b.intern("h2");
+    let empty = b.intern("");
+    let ctx = b.rt_call(
+        "ts_tlsctx_new",
+        vec![
+            Operand::Const(Const::Undef),
+            Operand::Const(Const::Undef),
+            ca,
+            Operand::Const(Const::Str(alpn)),
+            reject,
+            Operand::Const(Const::Bool(false)),
+        ],
+        Ty::SecureContext,
+        Repr::F64,
+    );
+    let ctx = b.into_temp(ctx, Ty::SecureContext, Repr::F64);
+    let socket = Ty::Promise(Box::new(Ty::TlsSocket));
+    let rv = b.rt_call(
+        "ts_tls_connect",
+        vec![host, port, ctx, Operand::Const(Const::Str(empty))],
+        socket.clone(),
+        Repr::F64,
+    );
+    let handshake = b.into_temp(rv, socket, Repr::F64);
+    // The session is made once the handshake has finished, so what the program
+    // awaits is one promise rather than two.
+    let out = Ty::Promise(Box::new(Ty::Http2Session));
+    let rv = b.rt_call(
+        "ts_http2_session_of",
+        vec![handshake, authority],
+        out.clone(),
+        Repr::F64,
+    );
+    Ok((rv, out, Repr::F64))
+}
+
+/// `ca` and `rejectUnauthorized`, which are the two of node's TLS options a
+/// connection here reads. The rest belong to a server or to a client
+/// certificate, neither of which this makes.
+fn tls_options<'a>(
+    b: &mut Builder<'a>,
+    cx: &Cx<'a>,
+    at: usize,
+) -> R<(Operand, Operand)> {
+    let Some(e) = cx.call.arguments.get(at).and_then(|a| a.as_expression()) else {
+        return Ok((Operand::Const(Const::Undef), Operand::Const(Const::Bool(true))));
+    };
+    let Expression::ObjectExpression(o) = e.without_parentheses() else {
+        return err(
+            b.file,
+            cx.span,
+            "`http2.connect` takes its options written out at the call, as `{ ca }`",
+        );
+    };
+    let mut ca = Operand::Const(Const::Undef);
+    let mut reject = Operand::Const(Const::Bool(true));
+    for p in &o.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = p else {
+            return err(b.file, cx.span, "TLS options are named, not spread");
+        };
+        let Some(name) = p.key.static_name() else {
+            return err(b.file, cx.span, "a TLS option's name has to be written out");
+        };
+        match name.as_ref() {
+            "ca" => {
+                let (rv, t, r) = b.expr_as(&p.value, &Ty::Str, Repr::F64)?;
+                ca = b.materialise(rv, t, r);
+            }
+            "rejectUnauthorized" => {
+                let (rv, t, r) = b.expr_as(&p.value, &Ty::Bool, Repr::Int)?;
+                reject = b.materialise(rv, t, r);
+            }
+            other => {
+                return err(
+                    b.file,
+                    cx.span,
+                    format!(
+                        "`http2.connect` here reads `ca` and `rejectUnauthorized`, \
+                         and this object has a `{other}`"
+                    ),
+                )
+            }
+        }
+    }
+    Ok((ca, reject))
+}

@@ -25,6 +25,7 @@
 #include "collections.h"
 #include "except.h"
 #include "collections.h"
+#include "addr.h"
 #include "net.h"
 #include "text.h"
 
@@ -414,12 +415,22 @@ static TsPromise *wrap(TsWatch *w, TsTlsContext *c, TsString *servername,
     SSL_set_connect_state(t->ssl);
     if (servername && servername->len > 0) {
       const char *name = tsi_cstr(servername);
-      SSL_set_tlsext_host_name(t->ssl, name);
+      // An address literal is not a name. RFC 6066 says SNI carries a host
+      // name and never an address, and the certificate check is against the
+      // `iPAddress` entries rather than the DNS ones, which is a different
+      // call: `SSL_set1_host` on "127.0.0.1" matches nothing and every
+      // connection to a literal failed verification.
+      int literal = tsi_ip_kind(servername) != 0;
+      if (!literal) SSL_set_tlsext_host_name(t->ssl, name);
       // The name the certificate has to carry. Without this a chain that
       // verifies against the roots but was issued for somebody else is
       // accepted, which is the whole of what a man in the middle needs.
       if (c->verify) {
-        SSL_set1_host(t->ssl, name);
+        if (literal) {
+          X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(t->ssl), name);
+        } else {
+          SSL_set1_host(t->ssl, name);
+        }
       }
     }
   }
@@ -569,7 +580,8 @@ static void accept_settled(void *p) {
   ts_promise_drop(hs);
 }
 
-TsPromise *ts_tls_accept(TsWatch *listener, TsTlsContext *ctx) {
+TsPromise *ts_tls_accept(TsWatch *listener, void *context) {
+  TsTlsContext *ctx = context;
   TsPromise *out = tsi_promise_for(&ts_elem_watch);
   AcceptCtx *a = calloc(1, sizeof *a);
   if (!a) trap("out of memory accepting a TLS connection");

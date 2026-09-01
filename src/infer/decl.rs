@@ -1919,6 +1919,8 @@ impl<'a> Infer<'a> {
                     "DataView" => return Ty::DataView,
                     "CryptoKey" => return Ty::CryptoKey,
                     "Zlib" => return Ty::Zlib,
+                    "ClientHttp2Session" => return Ty::Http2Session,
+                    "Http2SecureServer" => return Ty::Http2Server,
                     "TLSSocket" => return Ty::TlsSocket,
                     "SecureContext" => return Ty::SecureContext,
                     "Hash" => return Ty::Hash,

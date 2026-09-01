@@ -382,6 +382,8 @@ macro_rules! t {
     ($r:expr, Hmac) => { Ty::Hmac };
     ($r:expr, CryptoKey) => { Ty::CryptoKey };
     ($r:expr, Zlib) => { Ty::Zlib };
+    ($r:expr, Http2Session) => { Ty::Http2Session };
+    ($r:expr, Http2Server) => { Ty::Http2Server };
     ($r:expr, TlsSocket) => { Ty::TlsSocket };
     ($r:expr, TlsServer) => { Ty::TlsServer };
     ($r:expr, SecureContext) => { Ty::SecureContext };
@@ -584,6 +586,7 @@ mod fs_promises;
 mod globals;
 mod globalthis;
 mod http;
+mod http2;
 mod https;
 mod intl;
 mod iterator;
@@ -644,6 +647,7 @@ static TABLES: &[&[Member]] = &[
     globals::MEMBERS,
     globalthis::MEMBERS,
     http::MEMBERS,
+    http2::MEMBERS,
     https::MEMBERS,
     intl::MEMBERS,
     iterator::MEMBERS,
@@ -700,6 +704,7 @@ pub static MODULES: &[&str] = &[
     "fs",
     "fs/promises",
     "http",
+    "http2",
     "https",
     "module",
     "net",

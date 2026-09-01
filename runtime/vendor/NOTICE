@@ -146,3 +146,28 @@ The `arch/x86`, `arch/arm` and `arch/power` directories hold one header each
 and no code: `inftrees.c` includes the platform's intrinsics header whenever
 the compiler targets that platform, which is not the same question as whether
 the vector kernels are built.
+
+
+nghttp2/ is copied from nghttp2/nghttp2 at b6729c4 (18 August 2026), MIT
+licensed, and the licence is beside the sources. It is `node:http2`.
+
+It is here rather than written because HTTP/2 is HPACK, framing and flow
+control: a protocol implementation rather than a binding, and the only one of
+the four vendored trees here whose job could not be done by a few hundred lines
+of this project's own. What it costs is small enough that the size argument
+never came up: twenty-six plain C files, and a program that opens a session
+links 151,976 bytes of it against a 14,344-byte floor.
+
+The licence is what wolfSSL's was not. MIT with no named-project list and no
+linking condition, so a program this compiler builds carries nghttp2 the way it
+carries picohttpparser, and `NEXT-TLS.md`'s argument about GPLv3 in a
+compiler's output does not arise.
+
+What is vendored is `lib/`, its public header, a `config.h` of four defines and
+the version header its `.in` file generates with two substitutions. No cmake,
+for the same reason BoringSSL needs none: the two things its build would
+generate are written down instead.
+
+Only the library is taken. `src/` is nghttp2's own client, server and proxy,
+which are C++ and want libev, libc-ares and a great deal else; none of it is
+reachable from the four entry points `runtime/http2.c` uses.

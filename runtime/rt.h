@@ -78,6 +78,8 @@ enum {
   TS_OBJ_CRYPTOKEY = 0x65,
   TS_OBJ_TLSCTX = 0x66,
   TS_OBJ_ZLIB = 0x67,
+  TS_OBJ_HTTP2 = 0x68,
+  TS_OBJ_HTTP2SRV = 0x69,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

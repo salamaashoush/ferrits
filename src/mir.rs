@@ -923,6 +923,8 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Hmac
         | Ty::CryptoKey
         | Ty::Zlib
+        | Ty::Http2Session
+        | Ty::Http2Server
         | Ty::TlsSocket
         | Ty::TlsServer
         | Ty::SecureContext

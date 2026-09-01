@@ -790,6 +790,17 @@ struct TsHttp {
   // plain HTTP link BoringSSL's SSL layer, which is 1.2 MB.
   void *tls;
   const TsTlsOps *tls_ops;
+  // How a listener lets its context go, and how it wraps what it accepts.
+  //
+  // Pointers rather than calls by name, for the reason the table above is one:
+  // a name here is a reference from this file, and `tls.c` reaches BoringSSL's
+  // SSL layer. `http_shut` and `listener_readable` are on every HTTP path, so
+  // naming either would put 1.2 MB into a program that serves plain HTTP.
+  // `ts_serve_tls` fills both, and it is the only function here that names
+  // anything in `tls.c`; nothing reaches it in a program that never asks for
+  // a certificate.
+  void (*ctx_drop)(void *ctx);
+  void *(*ctx_wrap)(void *ctx, int fd, const TsTlsOps **ops);
   // Whether the handshake has finished, and which readiness it is waiting for
   // while it has not. A record is a unit, so a read may need to write.
   int32_t tls_ready;
@@ -1027,8 +1038,8 @@ static void http_shut(TsHttp *h) {
     if (h->role == ROLE_CONN) {
       h->tls_ops->shutdown(h->tls);
       h->tls_ops->release(h->tls);
-    } else {
-      ts_tlsctx_drop(h->tls);
+    } else if (h->ctx_drop) {
+      h->ctx_drop(h->tls);
     }
     h->tls = NULL;
     h->tls_ops = NULL;
@@ -2390,7 +2401,7 @@ static void listener_readable(TsHttp *s) {
     tsi_socket_prepare(fd);
     TsHttp *c = http_new(fd, ROLE_CONN);
     if (s->tls) {
-      c->tls = tsi_tls_new(s->tls, fd, &c->tls_ops);
+      c->tls = s->ctx_wrap(s->tls, fd, &c->tls_ops);
       if (!c->tls) {
         http_shut(c);
         ts_http_drop(c);
@@ -2466,6 +2477,8 @@ static TsPromise *serve_with(TsString *host, double port, void *handler,
   if (context) {
     ts_tlsctx_dup(context);
     s->tls = context;
+    s->ctx_drop = ts_tlsctx_drop;
+    s->ctx_wrap = tsi_tls_new;
   }
   s->done = ts_promise_new_of(NULL);
   // `tsi_http_listening` takes the reference this holds, whichever way the bind
@@ -2484,6 +2497,97 @@ TsPromise *ts_serve(TsString *host, double port, void *handler) {
 TsPromise *ts_serve_tls(TsString *host, double port, void *handler,
                         void *context) {
   return serve_with(host, port, handler, context);
+}
+
+// A `Response` an HTTP client built, which is the same object a handler
+// answers with: one `Response` in this runtime, so `text()`, `json()` and
+// `console.log` all work on it without knowing where it came from.
+TsMessage *tsi_msg_new_response(int32_t status) {
+  TsMessage *m = msg_new();
+  m->status = status;
+  m->headers = headers_new(1);
+  return m;
+}
+
+void tsi_msg_set_header(TsMessage *m, const char *name, size_t nlen,
+                        const char *value, size_t vlen) {
+  if (!m->headers) m->headers = headers_new(1);
+  char *n = dup_slice(name, nlen);
+  char *v = dup_slice(value, vlen);
+  if (!n || !v || !headers_room(m->headers)) {
+    free(n);
+    free(v);
+    return;
+  }
+  TsHeaders *h = m->headers;
+  h->rows[h->n].name = n;
+  h->rows[h->n].name_len = (int32_t)nlen;
+  h->rows[h->n].value = v;
+  h->rows[h->n].value_len = (int32_t)vlen;
+  h->n++;
+}
+
+void tsi_msg_take_body(TsMessage *m, char *bytes, int64_t len) {
+  m->raw = bytes;
+  m->raw_len = len;
+  m->raw_owned = bytes != NULL;
+}
+
+TsMessage *tsi_msg_new_request(const char *method, size_t mlen, const char *url,
+                               size_t ulen) {
+  TsMessage *m = msg_new();
+  m->method = dup_slice(method, mlen);
+  m->method_len = (int32_t)mlen;
+  m->url = dup_slice(url, ulen);
+  m->url_len = (int32_t)ulen;
+  m->owned = 1;
+  m->headers = headers_new(1);
+  return m;
+}
+
+void tsi_msg_set_line(TsMessage *m, const char *method, const char *url) {
+  if (m->owned) {
+    free((void *)(uintptr_t)m->method);
+    free((void *)(uintptr_t)m->url);
+  }
+  size_t ml = strlen(method), ul = strlen(url);
+  m->method = dup_slice(method, ml);
+  m->method_len = (int32_t)ml;
+  m->url = dup_slice(url, ul);
+  m->url_len = (int32_t)ul;
+  m->owned = 1;
+}
+
+int32_t tsi_msg_status(const TsMessage *m) { return m->status; }
+
+int32_t tsi_msg_header_count(const TsMessage *m) {
+  return m->headers ? m->headers->n : 0;
+}
+
+void tsi_msg_header_at(const TsMessage *m, int32_t i, const char **name,
+                       size_t *nlen, const char **value, size_t *vlen) {
+  const HeaderRow *r = &m->headers->rows[i];
+  *name = r->name;
+  *nlen = (size_t)r->name_len;
+  *value = r->value;
+  *vlen = (size_t)r->value_len;
+}
+
+const char *tsi_msg_body(const TsMessage *m, size_t *len) {
+  if (m->body) {
+    *len = (size_t)m->body->len;
+    return ts_str_flatten(m->body);
+  }
+  if (m->raw) {
+    *len = (size_t)m->raw_len;
+    return m->raw;
+  }
+  *len = 0;
+  return NULL;
+}
+
+int32_t tsi_msg_streamed(const TsMessage *m) {
+  return !m->body && !m->raw && m->stream ? 1 : 0;
 }
 
 double ts_http_port(TsHttp *h) { return (double)h->local_port; }

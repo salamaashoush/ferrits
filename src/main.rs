@@ -748,8 +748,13 @@ fn runtime_objects(
 
     // The vendored ones are compiled from the same flags with this project's
     // warnings taken back out, which is the only difference between them.
-    let vendor_flags: Vec<String> =
+    let mut vendor_flags: Vec<String> =
         cflags.iter().filter(|f| !C_WARNINGS.contains(&f.as_str())).cloned().collect();
+    // nghttp2 reads a `config.h` for the four things it asks the platform, and
+    // the one beside its sources is written down rather than generated. Its
+    // own build defines this the same way; without it the library compiles
+    // with no `<arpa/inet.h>` and calls `htonl` undeclared.
+    vendor_flags.push("-DHAVE_CONFIG_H".into());
     // The C++ ones take the same set again with the standard swapped and the
     // feature macros dropped. Those narrow what libc's headers declare, which
     // is what the C half wants and what the C++ standard library's own headers
@@ -1159,9 +1164,9 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 41] = [
+const RUNTIME_UNITS: [&str; 42] = [
     "core.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
-    "bigint.c", "buffer.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c",
+    "bigint.c", "buffer.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c",
     "url.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
     "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c",
@@ -1174,7 +1179,7 @@ const RUNTIME_UNITS: [&str; 41] = [
 /// turning a single warning off for everyone to accommodate it would be worse.
 /// The standard, the optimisation level and `-flto` are still the same, so the
 /// object is the same kind of object every other unit produces.
-const VENDOR_UNITS: [&str; 28] = [
+const VENDOR_UNITS: [&str; 54] = [
     "vendor/picohttpparser/picohttpparser.c",
     // zlib-ng, which is `node:zlib` and HTTP content encoding.
     //
@@ -1196,6 +1201,23 @@ const VENDOR_UNITS: [&str; 28] = [
     "vendor/zlib-ng/functable.c", "vendor/zlib-ng/infback.c", "vendor/zlib-ng/inflate.c",
     "vendor/zlib-ng/inftrees.c", "vendor/zlib-ng/insert_string.c", "vendor/zlib-ng/trees.c",
     "vendor/zlib-ng/uncompr.c", "vendor/zlib-ng/zutil.c",
+    // nghttp2, which is `node:http2`. MIT, twenty-six plain C files, one
+    // hand-written `config.h` of four defines and one generated version
+    // header: no cmake, and 151,976 bytes linked into a program that opens a
+    // session. `runtime/vendor/NOTICE` carries the comparison.
+    "vendor/nghttp2/nghttp2_alpn.c", "vendor/nghttp2/nghttp2_buf.c",
+    "vendor/nghttp2/nghttp2_callbacks.c", "vendor/nghttp2/nghttp2_debug.c",
+    "vendor/nghttp2/nghttp2_extpri.c", "vendor/nghttp2/nghttp2_frame.c",
+    "vendor/nghttp2/nghttp2_hd.c", "vendor/nghttp2/nghttp2_hd_huffman.c",
+    "vendor/nghttp2/nghttp2_hd_huffman_data.c", "vendor/nghttp2/nghttp2_helper.c",
+    "vendor/nghttp2/nghttp2_http.c", "vendor/nghttp2/nghttp2_map.c",
+    "vendor/nghttp2/nghttp2_mem.c", "vendor/nghttp2/nghttp2_option.c",
+    "vendor/nghttp2/nghttp2_outbound_item.c", "vendor/nghttp2/nghttp2_pq.c",
+    "vendor/nghttp2/nghttp2_priority_spec.c", "vendor/nghttp2/nghttp2_queue.c",
+    "vendor/nghttp2/nghttp2_ratelim.c", "vendor/nghttp2/nghttp2_rcbuf.c",
+    "vendor/nghttp2/nghttp2_session.c", "vendor/nghttp2/nghttp2_stream.c",
+    "vendor/nghttp2/nghttp2_submit.c", "vendor/nghttp2/nghttp2_time.c",
+    "vendor/nghttp2/nghttp2_version.c", "vendor/nghttp2/sfparse.c",
 ];
 
 /// BoringSSL, which is `node:crypto`, `crypto.subtle`, `node:tls` and
@@ -1711,6 +1733,8 @@ fn vendor_include() -> Vec<String> {
         format!("-I{}", dir.join("vendor/boringssl/include").display()),
         format!("-I{}", dir.join("vendor/boringssl").display()),
         format!("-I{}", dir.join("vendor/zlib-ng").display()),
+        format!("-I{}", dir.join("vendor/nghttp2").display()),
+        format!("-I{}", dir.join("vendor/nghttp2/includes").display()),
     ]
 }
 
