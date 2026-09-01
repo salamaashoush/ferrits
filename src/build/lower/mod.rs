@@ -78,6 +78,7 @@ pub mod object;
 pub mod path;
 pub mod process;
 pub mod promise;
+pub mod querystring;
 pub mod readline;
 pub mod stream;
 pub mod string;

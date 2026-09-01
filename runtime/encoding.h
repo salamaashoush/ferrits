@@ -24,6 +24,17 @@ void ts_coder_drop(void *p);
 // character, which is what the standard says the end of a stream does.
 TsString *ts_decoder_decode(TsCoder *c, TsArray *bytes, int32_t stream);
 
+// The lenient UTF-8 decode, for bytes that arrived from outside the program
+// with no decoder object attached: each maximal invalid subpart becomes one
+// U+FFFD, which is what the Encoding Standard says and what node answers for a
+// query string carrying a lone surrogate written as escapes.
+TsString *tsi_utf8_lenient(const unsigned char *d, size_t n);
+
+// Whether `encodeURIComponent` (1) or `encodeURI` (0) writes this byte as it
+// stands. `node:querystring`'s escape is the first of those exactly, so it
+// reads this table rather than keeping one of its own.
+int tsi_uri_keeps(unsigned char c, int32_t component);
+
 // What a `TextDecoderStream` answers for the three the standard gives it,
 // which are the decoder's own and not the stream's.
 TsString *ts_coder_encoding(TsCoder *c);

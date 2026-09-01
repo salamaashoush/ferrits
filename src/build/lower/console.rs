@@ -666,6 +666,17 @@ impl<'a> Builder<'a> {
                     return Ok(());
                 }
                 let vt = (*vt).clone();
+                // `[Object: null prototype] ` where the table says so, which
+                // is what `querystring.parse` answers and what node prints in
+                // front of one. The type cannot say it, so the value is asked;
+                // an ordinary record answers no and writes nothing.
+                let pre = self.rt_call(
+                    "ts_ins_null_proto",
+                    vec![o.clone()],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(pre));
                 let begin = self.rt_call(
                     "ts_ins_begin",
                     vec![Operand::Const(Const::Int(0))],

@@ -442,6 +442,11 @@ typedef struct TsMap {
   int32_t rc;
   int32_t kind;
   int32_t key_kind;
+  // Whether this table stands for an object made without a prototype, which
+  // node prints as `[Object: null prototype] { ... }` and a program can see.
+  // `querystring.parse` is what answers one. It sits in the four bytes the
+  // alignment of `len` was already spending, so a table costs no more for it.
+  int32_t null_proto;
   int64_t len;       // live entries
   int64_t used;      // entries array occupancy, including tombstones
   int64_t cap;
@@ -584,6 +589,9 @@ static int map_eq(TsMap *m, MapEntry *e, double kn, TsString *ks) {
 
 void tsi_map_persist(TsMap *m) { m->rc = TS_RC_PERSISTENT; }
 
+void tsi_map_null_proto(TsMap *m) { m->null_proto = 1; }
+int32_t tsi_map_is_null_proto(const TsMap *m) { return m->null_proto; }
+
 TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops) {
   // Only the index has to arrive zeroed, a zero there meaning an empty slot.
   // The entries are bounded by `used` and every field below is assigned, so
@@ -595,6 +603,7 @@ TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops
   m->rc = 1;
   m->kind = TS_OBJ_MAP;
   m->key_kind = key_kind;
+  m->null_proto = 0;
   m->kops = kops;
   m->vops = vops;
   m->cap = TS_MAP_INLINE;

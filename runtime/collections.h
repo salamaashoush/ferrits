@@ -22,6 +22,12 @@ void tsi_array_reserve(TsArray *a, int64_t want);
 
 TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops);
 void tsi_map_persist(TsMap *m);
+// Whether this table stands for an object made without a prototype, which
+// `console.log` prints in front of it. Set by `querystring.parse` and read by
+// `runtime/inspect.c`; the bit lives on the table because the type does not
+// say it and a program can see the difference.
+void tsi_map_null_proto(TsMap *m);
+int32_t tsi_map_is_null_proto(const TsMap *m);
 // The slot a key already has, or NULL. Unlike `insert` it neither adds an
 // entry nor releases the value that is there, which is what a caller that
 // wants to combine the two rather than replace one needs.

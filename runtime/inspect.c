@@ -62,6 +62,11 @@ typedef struct {
   size_t first;
   int kind;
   size_t base_off, base_len;
+  // Text that belongs to the opening brace rather than in front of it, which
+  // is what node's `braces[0]` is: `[Object: null prototype] {` is one token
+  // to the width calculation and `Map(2) {` is two. Getting that wrong is one
+  // character of break length, which decides whether a line wraps.
+  size_t pre_off, pre_len;
   int64_t more;
   // The deepest nesting reached inside this frame, which is what node's
   // `ctx.currentDepth - recurseTimes < ctx.compact` test needs.
@@ -105,6 +110,10 @@ static void ents_push(size_t off, size_t len) {
 // A pending key, written before the next value as `key: `.
 static size_t pending_off, pending_len;
 static int has_pending;
+
+// A pending brace prefix, taken by the next frame that opens.
+static size_t brace_off, brace_len;
+static int has_brace;
 
 static void emit_entry(const char *body, size_t n) {
   if (has_pending) {
@@ -245,6 +254,23 @@ void ts_ins_pre(TsString *s) {
   pending_len += n;
 }
 
+// The prefix an object made without a prototype prints, decided by the table
+// rather than by the type: nothing in a `Record`'s type says which it is, and
+// `querystring.parse` is what answers one. The dict printer makes this call
+// before it opens the frame, and a table that is an ordinary object writes
+// nothing.
+//
+// It is part of the opening brace and not a prefix in front of it, which is
+// what node makes it: the twenty-six characters count towards the width, so an
+// object that fits on one line without the marker breaks with it.
+void ts_ins_null_proto(TsMap *m) {
+  if (m && tsi_map_is_null_proto(m)) {
+    brace_off = arena_put("[Object: null prototype] ", 25);
+    brace_len = 25;
+    has_brace = 1;
+  }
+}
+
 void ts_ins_key(TsString *s) {
   const char *d = ts_str_flatten(s);
   size_t n = (size_t)s->len;
@@ -317,6 +343,9 @@ void ts_ins_begin(int32_t kind) {
   f->key_len = pending_len;
   f->has_key = has_pending;
   has_pending = 0;
+  f->pre_off = brace_off;
+  f->pre_len = has_brace ? brace_len : 0;
+  has_brace = 0;
 }
 
 // `Map(2)` and `Set(3)`, which carry their size before the brace.
@@ -496,12 +525,16 @@ static size_t render(Frame *f, size_t indent, char **out) {
   size_t n = ents_n - first;
 
   if (n == 0) {
-    char *buf = scratch_for(f->base_len + 4);
+    char *buf = scratch_for(f->pre_len + f->base_len + 4);
     char *o = buf;
     if (f->base_len) {
       memcpy(o, arena.data + f->base_off, f->base_len);
       o += f->base_len;
       *o++ = ' ';
+    }
+    if (f->pre_len) {
+      memcpy(o, arena.data + f->pre_off, f->pre_len);
+      o += f->pre_len;
     }
     *o++ = open;
     *o++ = close;
@@ -522,14 +555,18 @@ static size_t render(Frame *f, size_t indent, char **out) {
   // `{ a: { b: { c: 1 } } }` on one line and breaks a shallower object that is
   // merely wide.
   if (f->depth < INS_COMPACT && !grouped) {
-    size_t start = n + indent + 1 + f->base_len + 10;
+    size_t start = n + indent + 1 + f->pre_len + f->base_len + 10;
     if (below_break(first, n, start) && !has_newline(first, n)) {
-      char *buf = scratch_for(widest + n * 2 + f->base_len + 8);
+      char *buf = scratch_for(widest + n * 2 + f->pre_len + f->base_len + 8);
       char *o = buf;
       if (f->base_len) {
         memcpy(o, arena.data + f->base_off, f->base_len);
         o += f->base_len;
         *o++ = ' ';
+      }
+      if (f->pre_len) {
+        memcpy(o, arena.data + f->pre_off, f->pre_len);
+        o += f->pre_len;
       }
       *o++ = open;
       *o++ = ' ';
@@ -548,12 +585,17 @@ static size_t render(Frame *f, size_t indent, char **out) {
   }
 
   // One entry a line, indented two past the brace.
-  char *buf = scratch_for(widest + n * (indent + 6) + indent + f->base_len + 8);
+  char *buf =
+      scratch_for(widest + n * (indent + 6) + indent + f->pre_len + f->base_len + 8);
   char *o = buf;
   if (f->base_len) {
     memcpy(o, arena.data + f->base_off, f->base_len);
     o += f->base_len;
     *o++ = ' ';
+  }
+  if (f->pre_len) {
+    memcpy(o, arena.data + f->pre_off, f->pre_len);
+    o += f->pre_len;
   }
   *o++ = open;
   for (size_t i = 0; i < n; i++) {

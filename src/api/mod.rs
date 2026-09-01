@@ -604,6 +604,7 @@ mod os;
 mod path;
 mod process;
 mod promise;
+mod querystring;
 mod readline;
 pub mod record;
 mod proxy;
@@ -665,6 +666,7 @@ static TABLES: &[&[Member]] = &[
     path::MEMBERS,
     process::MEMBERS,
     promise::MEMBERS,
+    querystring::MEMBERS,
     readline::MEMBERS,
     proxy::MEMBERS,
     reflect::MEMBERS,
@@ -715,6 +717,7 @@ pub static MODULES: &[&str] = &[
     "os",
     "path",
     "process",
+    "querystring",
     "readline",
     "readline/promises",
     "stream",

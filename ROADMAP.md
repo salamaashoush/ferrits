@@ -671,6 +671,23 @@ JavaScript, whose declarations are a parallel tree that TypeScript's per-file
 resolution cannot reach. `NEXT-HTTP.md` section 3a has the numbers and what
 each would take.
 
+`node:querystring` is the first of those four and is built: `parse`,
+`stringify`, `escape`, `unescape` and node's older `decode` and `encode` names
+for the first two. It is not `URLSearchParams` under another name and the
+places it differs are what a program sees: a name written twice answers an
+array rather than the last value, the separator and the equals sign are
+arguments, a malformed escape travels unchanged where `decodeURIComponent`
+throws, and a thousand names is a limit rather than an error.
+
+`parse` answers a `Record<unknown>`, which is the honest reading of node's
+`Dict<string | string[]>`: a program has to ask which of the two it got either
+way. And what it answers is an object made without a prototype, which node
+prints as `[Object: null prototype] { ... }`; the bit is on the table rather
+than in the type, because nothing in a `Record`'s type says which it is, and it
+is part of the opening brace rather than a prefix in front of one, because the
+twenty-six characters count towards the width that decides whether the line
+wraps.
+
 **1a. Reading an array out of an `unknown` without asking it first.** The one
 divergence the top type left, and the design is written rather than open. A
 container already carries the word that says what its slots hold, which is what

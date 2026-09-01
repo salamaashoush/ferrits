@@ -374,6 +374,14 @@ static TsString *decode_utf8(const unsigned char *d, size_t n, int fatal) {
   return utf8_repair_span(d, n, fatal);
 }
 
+// The same decode a `TextDecoder` without `fatal` does, for the callers that
+// have bytes from outside the program and no decoder object: `node:querystring`
+// answers three replacement characters for `%ED%A0%80`, which is this rule and
+// not a second one.
+TsString *tsi_utf8_lenient(const unsigned char *d, size_t n) {
+  return decode_utf8(d, n, 0);
+}
+
 static TsString *decode_utf16(const unsigned char *d, size_t n, int big,
                               int fatal) {
   size_t units = n / 2;
@@ -641,7 +649,11 @@ static int uri_class(unsigned char c) {
 }
 
 // Whether an encoder with this flag writes the byte as it stands.
-static int uri_keeps(unsigned char c, int32_t component) {
+//
+// `node:querystring`'s own escape is `encodeURIComponent`'s table byte for
+// byte, which was read off node rather than assumed, so it reaches this rather
+// than carrying a second copy of the set.
+int tsi_uri_keeps(unsigned char c, int32_t component) {
   int cls = uri_class(c);
   return cls == URI_UNESCAPED || (!component && cls == URI_RESERVED);
 }
@@ -663,7 +675,7 @@ TsString *ts_uri_encode(TsString *s, int32_t component) {
   int64_t n = s->len;
   int64_t len = 0;
   for (int64_t i = 0; i < n; i++) {
-    len += uri_keeps((unsigned char)d[i], component) ? 1 : 3;
+    len += tsi_uri_keeps((unsigned char)d[i], component) ? 1 : 3;
     if (len < 0) trap("encoded URI is too long");
   }
   static const char HEX[] = "0123456789ABCDEF";
@@ -671,7 +683,7 @@ TsString *ts_uri_encode(TsString *s, int32_t component) {
   char *o = out;
   for (int64_t i = 0; i < n; i++) {
     unsigned char c = (unsigned char)d[i];
-    if (uri_keeps(c, component)) {
+    if (tsi_uri_keeps(c, component)) {
       *o++ = (char)c;
       continue;
     }

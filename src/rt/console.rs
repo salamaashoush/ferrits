@@ -11,6 +11,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_ins_more", "void", &["i64"], Flag::NOUNWIND),
     rt("ts_ins_key", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_ins_pre", "void", &["ptr"], Flag::NOUNWIND),
+    // The same prefix, decided by the table rather than by the type: a
+    // `Record` made without a prototype prints one and an ordinary one does
+    // not, and nothing in the type says which.
+    rt("ts_ins_null_proto", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_ins_arrow", "void", &[], Flag::NOUNWIND),
     rt("ts_ins_str", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_ins_word", "void", &["ptr"], Flag::NOUNWIND),
