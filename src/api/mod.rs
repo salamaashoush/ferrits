@@ -1203,9 +1203,26 @@ pub fn normalise(spec: &str) -> Option<&'static str> {
 /// does not exist from a specifier that was never meant to be one.
 pub const TSLLVM_NS: &str = "tsllvm:";
 
+/// The surfaces in this namespace that are TypeScript rather than a table, and
+/// where each one's source is in the tree the compiler unpacks.
+///
+/// The widget layer is compiled with the program that draws with it, which is
+/// the decision the whole of `tsllvm:tui` turns on: a widget tree is
+/// monomorphic classes with vtables over reference counting and no collector to
+/// pause a frame, and the alternative was a line of `src/api/tui.rs` per widget
+/// method. It ships inside this binary the way the runtime's C does, and for
+/// the same reason: a path into the tree the compiler was built from exists on
+/// no other machine.
+pub static LIBRARIES: &[(&str, &str)] = &[("tsllvm:tui/widgets", "lib/tui/widgets.ts")];
+
 /// Every name in this namespace, for the error that follows one that is not.
 pub fn tsllvm_modules() -> Vec<&'static str> {
-    MODULES.iter().filter(|m| m.starts_with(TSLLVM_NS)).copied().collect()
+    MODULES
+        .iter()
+        .filter(|m| m.starts_with(TSLLVM_NS))
+        .copied()
+        .chain(LIBRARIES.iter().map(|(n, _)| *n))
+        .collect()
 }
 
 /// The half of `MODULES` node also has, which is what `module.builtinModules`

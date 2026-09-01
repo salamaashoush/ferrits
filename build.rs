@@ -1,4 +1,4 @@
-//! Packs `runtime/` into the compiler binary.
+//! Packs `runtime/` and `lib/` into the compiler binary.
 //!
 //! Without this the compiler is not something you can hand anybody: it reaches
 //! for `CARGO_MANIFEST_DIR/runtime` at every compile, which is an absolute
@@ -17,6 +17,7 @@ use std::io::Write;
 
 fn main() {
     println!("cargo:rerun-if-changed=runtime");
+    println!("cargo:rerun-if-changed=lib");
     let root = std::path::Path::new("runtime");
     let mut files: Vec<std::path::PathBuf> = Vec::new();
     collect(root, &mut files);
@@ -41,12 +42,30 @@ fn main() {
     });
     files.sort();
 
+    // `lib/` is TypeScript rather than C, and travels the same way for the same
+    // reason: a program that imports `tsllvm:tui/widgets` needs the source, and
+    // reaching for `CARGO_MANIFEST_DIR/lib` is a path that exists on no other
+    // machine. It is compiled with the program that imports it, which is the
+    // whole point of writing the widget layer in TypeScript, so what ships is
+    // the source and not an object.
+    let lib = std::path::Path::new("lib");
+    let mut lib_files: Vec<std::path::PathBuf> = Vec::new();
+    collect(lib, &mut lib_files);
+    lib_files.retain(|f| f.extension().and_then(|e| e.to_str()) == Some("ts"));
+    lib_files.sort();
+
     // Name, then bytes, repeated. A tar reader is a dependency and a format
     // with permissions, owners and timestamps in it, none of which survive
     // being written back out anyway.
     let mut raw: Vec<u8> = Vec::new();
-    for f in &files {
-        let rel = f.strip_prefix(root).expect("under runtime/").to_string_lossy().into_owned();
+    let named = files
+        .iter()
+        .map(|f| (f, f.strip_prefix(root).expect("under runtime/").to_path_buf()))
+        // Under `lib/` in the unpacked tree, which is where the loader looks:
+        // the name keeps the directory rather than being made relative to it.
+        .chain(lib_files.iter().map(|f| (f, f.to_path_buf())));
+    for (f, rel) in named {
+        let rel = rel.to_string_lossy().into_owned();
         let data = std::fs::read(f).unwrap_or_else(|e| panic!("reading {}: {e}", f.display()));
         raw.extend_from_slice(&u32::try_from(rel.len()).expect("path length").to_le_bytes());
         raw.extend_from_slice(rel.as_bytes());

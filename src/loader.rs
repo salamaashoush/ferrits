@@ -354,6 +354,15 @@ impl<'a> Loader<'a> {
         // specifier does, because nothing on disk is ever called `tsllvm:tui`
         // and the message that came back would be about a package. What is
         // useful here is the list, which is short.
+        // The half of the namespace that is TypeScript. It is compiled with the
+        // program rather than called into, so what a specifier answers here is
+        // a file like any other, and the file is in the tree this binary
+        // unpacked itself into.
+        if let Some((_, rel)) = crate::api::LIBRARIES.iter().find(|(n, _)| *n == spec) {
+            let path = crate::runtime_dir().join(rel);
+            let id = self.add(&path, Some((from, span)))?;
+            return Some(Dep::File(id));
+        }
         if spec.starts_with(crate::api::TSLLVM_NS) {
             let have = crate::api::tsllvm_modules().join("`, `");
             self.err(
