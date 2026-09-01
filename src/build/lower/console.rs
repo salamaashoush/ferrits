@@ -181,8 +181,8 @@ impl<'a> Builder<'a> {
         let helper: &'static str = match (ty, repr) {
             (Ty::Str, _) => "ts_log_str",
             (Ty::Bool | Ty::BoolLit(_), _) => "ts_log_bool",
-            (Ty::Num, Repr::Int) => "ts_log_int",
-            (Ty::Num, Repr::F64) => "ts_log_num",
+            (Ty::Num | Ty::NumSet(_), Repr::Int) => "ts_log_int",
+            (Ty::Num | Ty::NumSet(_), Repr::F64) => "ts_log_num",
             _ => "ts_log_str",
         };
         let rv = self.rt_call(helper, vec![o], Ty::Void, Repr::Int);
@@ -192,7 +192,16 @@ impl<'a> Builder<'a> {
 
     /// Whether `console.log` can print this without a formatter frame.
     fn is_scalar_log(ty: &Ty) -> bool {
-        matches!(ty.inner(), Ty::Str | Ty::Bool | Ty::BoolLit(_) | Ty::Num | Ty::Undef | Ty::Null)
+        matches!(
+            ty.inner(),
+            Ty::Str
+                | Ty::Bool
+                | Ty::BoolLit(_)
+                | Ty::Num
+                | Ty::NumSet(_)
+                | Ty::Undef
+                | Ty::Null
+        )
     }
 
     /// The `util.inspect` walk, emitted from the static type.
@@ -279,7 +288,7 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call("ts_ins_bool", vec![o], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(rv));
             }
-            Ty::Num => {
+            Ty::Num | Ty::NumSet(_) => {
                 let helper = if repr == Repr::Int { "ts_ins_int" } else { "ts_ins_num" };
                 let rv = self.rt_call(helper, vec![o], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(rv));
@@ -1402,8 +1411,8 @@ impl<'a> Builder<'a> {
         }
         let helper: &'static str = match (ty.inner(), repr) {
             (Ty::Bool, _) => "ts_log_raw_bool",
-            (Ty::Num, Repr::Int) => "ts_log_raw_i64",
-            (Ty::Num, Repr::F64) => "ts_log_raw_num",
+            (Ty::Num | Ty::NumSet(_), Repr::Int) => "ts_log_raw_i64",
+            (Ty::Num | Ty::NumSet(_), Repr::F64) => "ts_log_raw_num",
             _ => "ts_log_raw",
         };
         let rv = self.rt_call(helper, vec![o], Ty::Void, Repr::Int);

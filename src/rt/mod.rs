@@ -67,7 +67,7 @@ const fn f4(a: Flag, b: Flag, c: Flag, d: Flag) -> Flag {
 pub fn elem_kind(t: &crate::ty::Ty, int_repr: bool) -> i32 {
     use crate::ty::Ty;
     match t {
-        Ty::Num => {
+        Ty::Num | Ty::NumSet(_) => {
             if int_repr {
                 4
             } else {
@@ -101,7 +101,7 @@ pub fn any_kind(t: &crate::ty::Ty, int_repr: bool) -> i32 {
         Ty::Opt(inner, _) if inner.is_ptr() => any_kind(inner, int_repr),
         Ty::Unknown => 1,
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => 2,
-        Ty::Num => {
+        Ty::Num | Ty::NumSet(_) => {
             if int_repr {
                 4
             } else {

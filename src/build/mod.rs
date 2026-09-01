@@ -329,8 +329,8 @@ fn stmt_kind(s: &Statement<'_>) -> &'static str {
 /// off so the callee can supply its default.
 fn zero_of(t: &Ty, r: Repr) -> Operand {
     Operand::Const(match t {
-        Ty::Num if r == Repr::Int => Const::Int(0),
-        Ty::Num => Const::F64(0),
+        Ty::Num | Ty::NumSet(_) if r == Repr::Int => Const::Int(0),
+        Ty::Num | Ty::NumSet(_) => Const::F64(0),
         Ty::Bool | Ty::BoolLit(_) => Const::Bool(false),
         // An optional number's absence is one of its spare NaNs rather than a
         // null pointer, because the value is a double and not a reference.

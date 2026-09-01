@@ -6,6 +6,15 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use super::*;
 use super::ALIAS_DEPTH;
 
+/// A numeric literal type's value, where it is a whole number a `double` holds
+/// exactly. Anything else is refused where it is written.
+pub(super) fn whole(v: f64) -> Option<i64> {
+    if v.fract() != 0.0 || !v.is_finite() || v.abs() > 9007199254740992.0 {
+        return None;
+    }
+    Some(v as i64)
+}
+
 impl<'a> Infer<'a> {
     /// What a specifier in the file being walked names. The loader already
     /// resolved and reported it, so a miss here is a specifier that failed to
@@ -1006,15 +1015,12 @@ impl<'a> Infer<'a> {
     }
 
     fn union_ty(&mut self, span: Span, types: &'a [TSType<'a>]) -> Ty {
-        let mut n = Nullish { null: false, undef: false };
-        let mut lits: Vec<String> = Vec::new();
-        let mut members: Vec<Ty> = Vec::new();
+        let mut u = UnionParts::default();
         for m in types {
             let r = self.resolve(m);
-            self.collect_member(r, &mut n, &mut lits, &mut members);
+            self.collect_member(r, &mut u);
         }
-
-        self.assemble_union(span, n, lits, members)
+        self.assemble_union(span, u)
     }
 
     /// The type a collected set of members makes, once the nullish part and
@@ -1023,13 +1029,8 @@ impl<'a> Infer<'a> {
     /// It is the tail of `union_ty` and it has a second caller: `T[K]` over a
     /// set of keys is the union of what each names, and that union has to be
     /// built the same way or two spellings of one type would not be equal.
-    pub(super) fn assemble_union(
-        &mut self,
-        span: Span,
-        n: Nullish,
-        mut lits: Vec<String>,
-        mut members: Vec<Ty>,
-    ) -> Ty {
+    pub(super) fn assemble_union(&mut self, span: Span, u: UnionParts) -> Ty {
+        let UnionParts { n, mut lits, mut nums, mut members } = u;
         if !lits.is_empty() {
             lits.sort();
             lits.dedup();
@@ -1040,6 +1041,16 @@ impl<'a> Infer<'a> {
                     Ty::StrSet(lits)
                 };
                 members.push(set);
+            }
+        }
+        // The same for the numeric ones, and `number` in the union swallows
+        // them for the reason `string` swallows a string literal: a set beside
+        // the type it is a set of is that type.
+        if !nums.is_empty() {
+            nums.sort_unstable();
+            nums.dedup();
+            if !members.contains(&Ty::Num) {
+                members.push(Ty::NumSet(nums));
             }
         }
         match members.len() {
@@ -1072,32 +1083,27 @@ impl<'a> Infer<'a> {
     /// A nested union flattens rather than nesting: `(A | B) | C` and
     /// `A | (B | C)` are both `A | B | C`, so the tag a value carries does not
     /// depend on how the type was spelled.
-    pub(super) fn collect_member(
-        &mut self,
-        r: Ty,
-        n: &mut Nullish,
-        lits: &mut Vec<String>,
-        members: &mut Vec<Ty>,
-    ) {
+    pub(super) fn collect_member(&mut self, r: Ty, u: &mut UnionParts) {
         match r {
-            Ty::Null => n.null = true,
-            Ty::Undef | Ty::Void => n.undef = true,
+            Ty::Null => u.n.null = true,
+            Ty::Undef | Ty::Void => u.n.undef = true,
             // A member that cannot happen contributes nothing to the layout.
             Ty::Never => {}
-            Ty::StrLit(v) => lits.push(v),
-            Ty::StrSet(vs) => lits.extend(vs),
+            Ty::StrLit(v) => u.lits.push(v),
+            Ty::StrSet(vs) => u.lits.extend(vs),
+            Ty::NumSet(vs) => u.nums.extend(vs),
             Ty::Opt(inner, m) => {
-                *n = n.union(m);
-                self.collect_member(*inner, n, lits, members);
+                u.n = u.n.union(m);
+                self.collect_member(*inner, u);
             }
             Ty::Sum(i) => {
                 for t in self.a.sums[i as usize].members.clone() {
-                    self.collect_member(t, n, lits, members);
+                    self.collect_member(t, u);
                 }
             }
             r => {
-                if !members.contains(&r) {
-                    members.push(r);
+                if !u.members.contains(&r) {
+                    u.members.push(r);
                 }
             }
         }
@@ -1131,14 +1137,12 @@ impl<'a> Infer<'a> {
             Ty::StrLit(n) => one(self, n),
             Ty::StrSet(ns) => {
                 let ns = ns.clone();
-                let mut members: Vec<Ty> = Vec::new();
-                let mut n = Nullish { null: false, undef: false };
-                let mut lits: Vec<String> = Vec::new();
+                let mut u = UnionParts::default();
                 for name in &ns {
                     let t = one(self, name);
-                    self.collect_member(t, &mut n, &mut lits, &mut members);
+                    self.collect_member(t, &mut u);
                 }
-                self.assemble_union(span, n, lits, members)
+                self.assemble_union(span, u)
             }
             Ty::Str => match obj.inner() {
                 Ty::Dict(v) => (**v).clone().opt(),
@@ -2199,9 +2203,7 @@ impl<'a> Infer<'a> {
             // one either.
             TSType::TSConditionalType(c) => {
                 if let Some((name, members)) = self.distributes_over(&c.check_type) {
-                    let mut n = Nullish { null: false, undef: false };
-                    let mut lits: Vec<String> = Vec::new();
-                    let mut out: Vec<Ty> = Vec::new();
+                    let mut u = UnionParts::default();
                     for m in members {
                         let mut scope = HashMap::default();
                         scope.insert(name.clone(), m);
@@ -2214,9 +2216,9 @@ impl<'a> Infer<'a> {
                             self.resolve(&c.false_type)
                         };
                         self.type_params.pop();
-                        self.collect_member(r, &mut n, &mut lits, &mut out);
+                        self.collect_member(r, &mut u);
                     }
-                    return self.assemble_union(c.span, n, lits, out);
+                    return self.assemble_union(c.span, u);
                 }
                 let check = self.resolve(&c.check_type);
                 let extends = self.resolve(&c.extends_type);
@@ -2229,18 +2231,58 @@ impl<'a> Infer<'a> {
             // `{ [K in keyof T]: F<T[K]> }`. One field per key, with `K` bound
             // to that key while its type is resolved, so the body may name it.
             TSType::TSMappedType(m) => self.mapped_type(m),
-            // `"fulfilled"` as a type. Only string literals: a numeric
-            // literal type would need the value to survive into a `number`,
-            // which has no spare bit pattern to distinguish it from any other
-            // double, and a boolean one buys nothing `true`/`false` does not.
+            // `"fulfilled"` and `404` as types. Both are held exactly as the
+            // type they are a literal of, so neither costs anything at run
+            // time; what they buy is that the set of values is known, which is
+            // what makes `100 | 101 | 102` reject `999` the way `tsc` does.
+            //
+            // A boolean literal type is `boolean`: `true` and `false` are the
+            // whole of that type, so a set of them buys nothing. A fractional
+            // one is refused by name, because membership is an equality
+            // between doubles and two spellings of the same fraction are not
+            // always the same double.
             TSType::TSLiteralType(l) => match &l.literal {
                 TSLiteral::StringLiteral(sl) => Ty::StrLit(sl.value.as_str().to_string()),
                 TSLiteral::BooleanLiteral(_) => Ty::Bool,
+                TSLiteral::NumericLiteral(nl) => match whole(nl.value) {
+                    Some(v) => Ty::NumSet(vec![v]),
+                    None => {
+                        self.err(
+                            nl.span,
+                            "a numeric literal type here is a whole number: membership \
+                             in a set of them is an equality between doubles, and two \
+                             spellings of the same fraction are not always the same one",
+                        );
+                        Ty::Num
+                    }
+                },
+                // `-1` parses as a unary minus over a literal rather than as
+                // one, which is the only reason this arm is not the one above.
+                TSLiteral::UnaryExpression(ue)
+                    if ue.operator == UnaryOperator::UnaryNegation =>
+                {
+                    match &ue.argument {
+                        Expression::NumericLiteral(nl) => match whole(-nl.value) {
+                            Some(v) => Ty::NumSet(vec![v]),
+                            None => {
+                                self.err(
+                                    ue.span,
+                                    "a numeric literal type here is a whole number",
+                                );
+                                Ty::Num
+                            }
+                        },
+                        _ => {
+                            self.err(ue.span, "this literal type is not supported");
+                            Ty::Num
+                        }
+                    }
+                }
                 other => {
                     self.err(
                         other.span(),
-                        "only a string literal type is supported; a numeric \
-                         literal type has no representation distinct from `number`",
+                        "only a string, boolean or whole-number literal type is \
+                         supported here",
                     );
                     Ty::Num
                 }

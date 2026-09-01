@@ -1001,6 +1001,10 @@ pub fn rc_managed(ty: &Ty) -> bool {
         // and a matcher is code rather than a value.
         Ty::Regex
         | Ty::Num
+        // A set of numeric literal types is a `number` and is not counted
+        // either: the values are the same eight bytes and the set is what the
+        // checker knows about them.
+        | Ty::NumSet(_)
         | Ty::Bool
         | Ty::BoolLit(_)
         | Ty::Void

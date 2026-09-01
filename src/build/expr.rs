@@ -780,7 +780,7 @@ impl<'a> Builder<'a> {
                 let c = not(c, self);
                 (c, Ty::Bool, Repr::Int)
             }
-            Ty::Num => {
+            Ty::Num | Ty::NumSet(_) => {
                 let d = self.coerce(ov, ot, or_, Repr::F64);
                 let c = self.rt_call("ts_sum_eq_num", vec![tv, d, tag], Ty::Bool, Repr::Int);
                 let c = not(c, self);

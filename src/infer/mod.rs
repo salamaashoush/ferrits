@@ -942,6 +942,20 @@ pub(super) const PENDING: Ty = Ty::Never;
 /// diagnostic the parameter had anyway.
 const PARAM_DEPTH: usize = 16;
 
+/// A union being assembled, member by member.
+///
+/// The literal halves are collected apart from the rest because a union of
+/// them is one type rather than a sum: `"a" | "b"` is a `StrSet` and
+/// `100 | 200` is a `NumSet`, each held exactly as the type it is a set of.
+/// Threading four values through the walk instead is what this replaced.
+#[derive(Default)]
+pub(super) struct UnionParts {
+    pub n: crate::ty::Nullish,
+    pub lits: Vec<String>,
+    pub nums: Vec<i64>,
+    pub members: Vec<Ty>,
+}
+
 /// How deep a type may expand before it is refused by name.
 ///
 /// A type that resolves into itself has no answer to settle on and there is

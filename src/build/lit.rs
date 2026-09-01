@@ -405,8 +405,10 @@ impl<'a> Builder<'a> {
             // `string` is, so they are already in string form.
             (Ty::Str | Ty::StrLit(_) | Ty::StrSet(_), _) => return Ok(o),
             (Ty::Bool | Ty::BoolLit(_), _) => "ts_bool_to_str",
-            (Ty::Num, Repr::Int) => "ts_int_to_str",
-            (Ty::Num, Repr::F64) => "ts_num_to_str",
+            // A set of numeric literal types is held exactly as a `number`
+            // is, so it converts the same way.
+            (Ty::Num | Ty::NumSet(_), Repr::Int) => "ts_int_to_str",
+            (Ty::Num | Ty::NumSet(_), Repr::F64) => "ts_num_to_str",
             // The digits and no `n`, which is where a string conversion and
             // the inspector part company: `String(10n)` is `"10"` and
             // `console.log(10n)` is `10n`.

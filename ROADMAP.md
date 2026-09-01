@@ -479,9 +479,9 @@ These are compile errors with a specific message, never silent divergence:
   a compile error naming the type, and so is an array or a record whose
   elements are one of those, `rt::any_kind` being what says a container can
   describe its own slots
-- unions other than `T | null`, `T | undefined`, string literals, and
-  discriminated unions of object shapes. Each rejection names the member that
-  made it one
+- unions other than `T | null`, `T | undefined`, string literals, whole-number
+  literals, and discriminated unions of object shapes. Each rejection names the
+  member that made it one
 - `JSON.parse`'s reviver, which is a call per name and per value with `this`
   bound to the holder. The parse itself is built
 - import cycles, which have no evaluation order that runs each module once
@@ -811,9 +811,23 @@ TypeScript's per-file resolution cannot reach, so against it every field and
 parameter is unannotated: eight of each, a private `#` field, an empty array
 literal and three computed method names. Its *source* is `.ts` with real
 annotations, which is what the front end is for, and compiling that from the
-GitHub repo at v4.13.5 answers **one kind of error, twenty times**: a union of
+GitHub repo at v4.13.5 answered **one kind of error, twenty times**: a union of
 numeric literal types, `type InfoStatusCode = 100 | 101 | 102 | 103`, all of
-them in `src/utils/http-status.ts`. Nothing else in the library stops it.
+them in `src/utils/http-status.ts`.
+
+Those are built now. `100 | 101 | 102` is held exactly as a `number` is, and
+what the set buys is which values a program may write: `999` there is the error
+`tsc` reports and used to be a `number` this compiler accepted. Everything a
+`number` has, a set of them has, because the values are the same eight bytes.
+A boolean literal type stays `boolean` and a fractional one is refused where it
+is written, membership being an equality between doubles.
+
+What that leaves is no longer one thing. Hono's source moves on to twenty
+errors of eight kinds, and every one of them is already in the list above:
+`any`, `keyof` over something that is not a union, a mapped type whose keys are
+not strings, and an interface named across a file boundary. The answer the
+measurement was for is therefore in: it is not a resolution rule and it is not
+inference over unannotated JavaScript, it is the type system's own frontier.
 
 Two things had to be fixed to get that far and both are corrections. A cycle
 that closes through *types* is not an ordering error: `import type` evaluates

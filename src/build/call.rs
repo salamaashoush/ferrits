@@ -1258,7 +1258,7 @@ impl<'a> Builder<'a> {
                     // as an integer, and every helper takes it as a double, so
                     // the widening happens here rather than in each entry.
                     match recv_ty {
-                        Some(Ty::Num) => {
+                        Some(t) if t.is_num() => {
                             let r = self.operand_repr(o);
                             self.coerce(o.clone(), Ty::Num, r, Repr::F64)
                         }

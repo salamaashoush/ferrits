@@ -100,7 +100,7 @@ impl<'a> Builder<'a> {
             return Ok(());
         }
         let call = match ty {
-            Ty::Num => {
+            Ty::Num | Ty::NumSet(_) => {
                 let d = self.coerce(v, Ty::Num, repr, Repr::F64);
                 self.rt_call("ts_json_num", vec![w.clone(), d], Ty::Void, Repr::Int)
             }
@@ -117,7 +117,7 @@ impl<'a> Builder<'a> {
             Ty::Array(elem) => {
                 let whole = match elem.as_ref() {
                     Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Some("ts_json_arr_str"),
-                    Ty::Num => Some(if self.elem_r(elem) == Repr::Int {
+                    Ty::Num | Ty::NumSet(_) => Some(if self.elem_r(elem) == Repr::Int {
                         "ts_json_arr_i64"
                     } else {
                         "ts_json_arr_f64"
@@ -473,7 +473,9 @@ impl<'a> Builder<'a> {
         // reserving room for one property.
         let flat = lead.is_some();
         let together = match &f.ty {
-            Ty::Num => Some(if flat { "ts_json_lit_num" } else { "ts_json_field_num" }),
+            Ty::Num | Ty::NumSet(_) => {
+                Some(if flat { "ts_json_lit_num" } else { "ts_json_field_num" })
+            }
             Ty::Bool | Ty::BoolLit(_) => {
                 Some(if flat { "ts_json_lit_bool" } else { "ts_json_field_bool" })
             }
@@ -483,7 +485,7 @@ impl<'a> Builder<'a> {
             _ => None,
         };
         if let Some(helper) = together {
-            let value = if f.ty == Ty::Num {
+            let value = if f.ty.is_num() {
                 self.coerce(v, Ty::Num, f.repr, Repr::F64)
             } else {
                 v

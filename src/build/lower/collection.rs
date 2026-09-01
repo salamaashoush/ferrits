@@ -686,7 +686,7 @@ impl<'a> Builder<'a> {
     /// number instead produced a `sitofp` of a pointer, which is IR that does
     /// not verify.
     pub(in crate::build) fn map_key(&mut self, o: Operand, kty: &Ty) -> (Operand, Operand) {
-        if matches!(kty, Ty::Num | Ty::Bool) {
+        if matches!(kty, Ty::Num | Ty::NumSet(_) | Ty::Bool) {
             let held = self.operand_repr(&o);
             let n = self.coerce(o, Ty::Num, held, Repr::F64);
             return (n, Operand::Const(Const::Undef));

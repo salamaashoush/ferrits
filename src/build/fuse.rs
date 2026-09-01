@@ -641,7 +641,9 @@ impl<'a> Builder<'a> {
             // Every entry in these two tables answers from its arguments and
             // leaves the receiver alone.
             Ty::Str => crate::api::find("String.prototype", prop).is_some(),
-            Ty::Num => crate::api::find("Number.prototype", prop).is_some(),
+            Ty::Num | Ty::NumSet(_) => {
+                crate::api::find("Number.prototype", prop).is_some()
+            }
             _ => false,
         }
     }

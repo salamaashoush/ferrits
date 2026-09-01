@@ -70,7 +70,40 @@ impl<'a> Infer<'a> {
     fn tc_expr_inner(&mut self, e: &'a Expression<'a>, hint: Option<&Ty>) -> Ty {
         match e {
             Expression::NullLiteral(_) => Ty::Null,
-            Expression::NumericLiteral(_) => Ty::Num,
+            // The same rule a string literal follows below: a numeric literal
+            // takes its literal type only where one is wanted, so `let n = 1`
+            // stays a `number` the way `let` does in TypeScript. Where the
+            // hint is a set, the literal is kept even if it is not a member,
+            // so the error reads `expected 100 | 101, found 999` rather than
+            // naming `number`.
+            Expression::NumericLiteral(nl) => match hint.map(Ty::inner) {
+                Some(Ty::NumSet(_)) => match crate::infer::decl::whole(nl.value) {
+                    Some(v) => Ty::NumSet(vec![v]),
+                    None => Ty::Num,
+                },
+                _ => Ty::Num,
+            },
+            // `-1` is a unary minus over a literal rather than a literal, so a
+            // set that holds one is reached through this arm rather than the
+            // one above. Nothing else about the expression changes: it folds
+            // to the same constant it always did.
+            Expression::UnaryExpression(ue)
+                if ue.operator == UnaryOperator::UnaryNegation
+                    && matches!(hint.map(Ty::inner), Some(Ty::NumSet(_))) =>
+            {
+                match &ue.argument {
+                    Expression::NumericLiteral(nl) => {
+                        match crate::infer::decl::whole(-nl.value) {
+                            Some(v) => Ty::NumSet(vec![v]),
+                            None => Ty::Num,
+                        }
+                    }
+                    other => {
+                        self.tc_expr(other, None);
+                        Ty::Num
+                    }
+                }
+            }
             Expression::BigIntLiteral(_) => Ty::BigInt,
             Expression::BooleanLiteral(_) => Ty::Bool,
             // A string literal takes a literal type only where one is wanted.
@@ -1131,7 +1164,12 @@ impl<'a> Infer<'a> {
                 Ty::Num
             }
             B::LessThan | B::LessEqualThan | B::GreaterThan | B::GreaterEqualThan => {
-                if l != r || !(l.is_num() || l == Ty::Str || l == Ty::BigInt) {
+                // Two numbers order against each other whichever sets of
+                // literal types they were declared with: what a set says is
+                // which values may be written, and every one of them is a
+                // number that compares like any other.
+                let both_num = l.is_num() && r.is_num();
+                if !both_num && (l != r || !(l == Ty::Str || l == Ty::BigInt)) {
                     self.err(b.span, format!("cannot compare `{}` with `{}`", self.a.show(&l), self.a.show(&r)));
                 }
                 Ty::Bool
@@ -1898,12 +1936,10 @@ impl<'a> Infer<'a> {
                 cur = self.a.classes.get(&n).and_then(|c| c.base.clone());
             }
         }
-        let mut n = Nullish { null: false, undef: false };
-        let mut lits: Vec<String> = Vec::new();
-        let mut members: Vec<Ty> = Vec::new();
-        self.collect_member(a.clone(), &mut n, &mut lits, &mut members);
-        self.collect_member(b.clone(), &mut n, &mut lits, &mut members);
-        self.assemble_union(span, n, lits, members)
+        let mut u = UnionParts::default();
+        self.collect_member(a.clone(), &mut u);
+        self.collect_member(b.clone(), &mut u);
+        self.assemble_union(span, u)
     }
 
     /// The type a path was declared with, before any test or store narrowed

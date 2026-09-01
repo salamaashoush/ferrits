@@ -111,6 +111,21 @@ pub enum Ty {
     /// The members are sorted and deduplicated, so two spellings of the same
     /// union are the same type.
     StrSet(Vec<String>),
+    /// A union of numeric literal types: `100 | 101 | 102`. Also just a
+    /// `number` at run time, and kept for the reason `StrSet` is: widening it
+    /// to `number` would accept `999`, which `tsc` rejects, and a divergence
+    /// that accepts too much is still a divergence.
+    ///
+    /// Integers only. A fractional literal type is refused by name where it is
+    /// written: the members are compared for membership and two spellings of
+    /// the same fraction are not always the same double, so a set of them
+    /// would answer that question by luck.
+    ///
+    /// A one-member set is a literal type, which is why there is no separate
+    /// `NumLit`: `100` and `100 | 100` are the same set and the same type.
+    /// The members are sorted and deduplicated, so two spellings of the same
+    /// union are the same type.
+    NumSet(Vec<i64>),
     /// A discriminated union of object shapes, tagged by a field whose type is
     /// a string literal in every member. The index is into `Analysis::unions`.
     ///
@@ -667,7 +682,7 @@ impl Prim {
 }
 
 /// Which of `null` and `undefined` a value may be.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash, Default)]
 pub struct Nullish {
     pub null: bool,
     pub undef: bool,
@@ -772,7 +787,7 @@ impl Ty {
 
     pub fn ll(&self) -> &'static str {
         match self {
-            Ty::Num => "double",
+            Ty::Num | Ty::NumSet(_) => "double",
             Ty::Bool | Ty::BoolLit(_) => "i1",
             Ty::Void => "void",
             Ty::Never => "void",
@@ -786,7 +801,7 @@ impl Ty {
     /// LLVM type once representation selection has run.
     pub fn ll_repr(&self, r: Repr) -> &'static str {
         match self {
-            Ty::Num => r.ll(),
+            Ty::Num | Ty::NumSet(_) => r.ll(),
             // An optional number is always the double form: the absence is a
             // NaN, and an `i64` has no room for one.
             other => other.ll(),
@@ -797,7 +812,7 @@ impl Ty {
         match self {
             Ty::Bool | Ty::BoolLit(_) => (1, 1),
             Ty::Void | Ty::Never => (0, 1),
-            Ty::Num => match r {
+            Ty::Num | Ty::NumSet(_) => match r {
                 Repr::Int | Repr::F64 => (8, 8),
             },
             _ => (8, 8),
@@ -812,8 +827,15 @@ impl Ty {
         }
     }
 
+    /// A `number`, including the sets of literal ones.
+    ///
+    /// They are held exactly as a `number` is: the same eight bytes, the same
+    /// representation choice, the same arithmetic. What a set adds is which
+    /// values a program may write, which is a question for the checker and
+    /// nothing below it. Answering `false` here would make `100 | 101` a type
+    /// arithmetic refuses.
     pub fn is_num(&self) -> bool {
-        matches!(self, Ty::Num)
+        matches!(self, Ty::Num | Ty::NumSet(_))
     }
 
     /// A `boolean` or one of the two values of one, which are held the same
@@ -829,6 +851,7 @@ impl Ty {
     pub fn widen_lits(&self) -> Ty {
         match self {
             Ty::StrLit(_) | Ty::StrSet(_) => Ty::Str,
+            Ty::NumSet(_) => Ty::Num,
             Ty::BoolLit(_) => Ty::Bool,
             Ty::Opt(t, n) => Ty::Opt(Box::new(t.widen_lits()), *n),
             other => other.clone(),
@@ -892,6 +915,12 @@ impl Ty {
             (Ty::BoolLit(_), Ty::Bool) => true,
             (Ty::StrLit(a), Ty::StrSet(w)) => w.contains(a),
             (Ty::StrSet(a), Ty::StrSet(w)) => a.iter().all(|m| w.contains(m)),
+            // A set of numeric literals is a `number`, and one of a wider set.
+            // Nothing goes the other way, for the reason a string literal does
+            // not: widening `number` back would accept every number where
+            // three values were meant.
+            (Ty::NumSet(_), Ty::Num) => true,
+            (Ty::NumSet(a), Ty::NumSet(w)) => a.iter().all(|m| w.contains(m)),
             (Ty::Opt(s, sn), Ty::Opt(w, wn)) => wn.covers(*sn) && s.assignable_to(w),
             (s, Ty::Opt(w, _)) => s.assignable_to(w),
             // Either the value or a promise of it, which is the whole of what
@@ -1013,6 +1042,17 @@ impl std::fmt::Display for Ty {
             Ty::MatchResult => f.write_str("RegExpMatchArray"),
             Ty::StrLit(v) => write!(f, "\"{v}\""),
             Ty::BoolLit(v) => write!(f, "{v}"),
+            Ty::NumSet(vs) => {
+                let mut first = true;
+                for v in vs {
+                    if !first {
+                        f.write_str(" | ")?;
+                    }
+                    write!(f, "{v}")?;
+                    first = false;
+                }
+                Ok(())
+            }
             Ty::StrSet(vs) => {
                 for (i, v) in vs.iter().enumerate() {
                     if i > 0 {
@@ -1163,6 +1203,7 @@ pub fn type_of_name(t: &Ty) -> &'static str {
         Ty::Num => "number",
         Ty::BigInt => "bigint",
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => "string",
+        Ty::NumSet(_) => "number",
         Ty::BoolLit(_) => "boolean",
         Ty::Bool => "boolean",
         Ty::Undef | Ty::Void | Ty::Never => "undefined",
@@ -1205,6 +1246,7 @@ pub fn unknown_members() -> Vec<Ty> {
 pub fn unknown_member_for(t: &Ty) -> Option<Ty> {
     match t {
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Some(Ty::Str),
+        Ty::NumSet(_) => Some(Ty::Num),
         Ty::BoolLit(_) => Some(Ty::Bool),
         Ty::Num => Some(Ty::Num),
         Ty::Bool => Some(Ty::Bool),
@@ -1231,7 +1273,8 @@ pub fn boxable(t: &Ty) -> bool {
     match t {
         Ty::Array(_) | Ty::Dict(_) | Ty::TypedArray(_) => false,
         Ty::Sum(_) | Ty::Unknown | Ty::Described | Ty::Opt(..) => false,
-        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::Bool | Ty::BoolLit(_) => false,
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_) | Ty::Bool
+        | Ty::BoolLit(_) => false,
         Ty::Null | Ty::Undef | Ty::Void | Ty::Never => false,
         other => other.is_ptr(),
     }

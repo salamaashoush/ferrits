@@ -921,7 +921,10 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         // has been through `widen_lits` before it arrives here, so this covers
         // those too.
         Ty::Str => Some("String.prototype"),
-        Ty::Num => Some("Number.prototype"),
+        // A set of numeric literal types has every method a `number` has, so
+        // it reaches the same surface: what the set says is which values a
+        // program may write, not what may be asked of one.
+        Ty::Num | Ty::NumSet(_) => Some("Number.prototype"),
         Ty::Array(_) => Some("Array.prototype"),
         Ty::Map(..) => Some("Map.prototype"),
         Ty::AsyncLocalStorage(_) => Some("AsyncLocalStorage.prototype"),
