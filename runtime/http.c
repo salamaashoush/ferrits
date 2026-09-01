@@ -1489,6 +1489,11 @@ struct TsHttp {
   // a listener the program wrote. `http.h` carries why that is a table.
   void *up_owner;
   const TsUpgradeHooks *up_hooks;
+  // This server was made to be upgraded and serves nothing else, which is what
+  // `new WebSocketServer({ port })` is. A plain request to one is answered 426
+  // Upgrade Required, which is the answer `ws` installs a request handler to
+  // give and is a different thing from a server with no handler at all.
+  int32_t upgrade_only;
   // How to release the `ServerResponse` this hands a listener, which is a
   // message and is released through the table the compiler emitted.
   const TsElemOps *msg_ops;
@@ -2292,6 +2297,25 @@ static int render(TsHttp *c, TsMessage *res, int keep_alive) {
   return flush_span(c, body, body_len) ? 1 : -1;
 }
 
+// What a server that exists only to be upgraded says to a plain request.
+//
+// `ws` installs a request handler answering this on the server it creates for
+// `{ port }`, so a browser pointed at the port gets a sentence rather than an
+// empty 500. The body is `http.STATUS_CODES[426]`, which is the phrase this
+// file already has.
+static void send_upgrade_required(TsHttp *c) {
+  static const char body[] = "Upgrade Required";
+  if (cork_used) flush(c);
+  refresh_date();
+  CORK_LIT("HTTP/1.1 426 Upgrade Required\r\n");
+  cork_put(date_line, date_len);
+  CORK_LIT("content-type: text/plain\r\ncontent-length: 16\r\n"
+           "connection: close\r\n\r\n");
+  cork_put(body, sizeof body - 1);
+  c->closing = 1;
+  flush(c);
+}
+
 // The last thing this connection says. Whatever the batch had already rendered
 // goes out first: a malformed request after three good ones does not cancel
 // their answers, it follows them.
@@ -2722,7 +2746,10 @@ static int dispatch(TsHttp *c, TsMessage *req, int keep, int *parked) {
   ts_msg_drop(req);
 
   if (!answer) {
-    send_error(c, 500);
+    // A server that exists only to be upgraded says so; one that was given no
+    // handler at all is a program error and stays a 500.
+    if (c->server && c->server->upgrade_only) send_upgrade_required(c);
+    else send_error(c, 500);
     return 0;
   }
   if (is_promise) {
@@ -2769,6 +2796,27 @@ static int has_token(const HeaderRow *r, const char *want, size_t wn) {
   return 0;
 }
 
+// Every subprotocol a client offered, as the array a `handleProtocols` hook is
+// handed. `ws` passes a `Set`; an array of strings is the same thing a program
+// iterates and one allocation fewer, and the field's grammar forbids a repeat
+// anyway.
+static TsArray *upgrade_protocols(const HeaderRow *r) {
+  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  int32_t i = 0;
+  while (i < r->value_len) {
+    while (i < r->value_len && (r->value[i] == ' ' || r->value[i] == ',')) i++;
+    int32_t start = i;
+    while (i < r->value_len && r->value[i] != ',') i++;
+    int32_t end = i;
+    while (end > start && r->value[end - 1] == ' ') end--;
+    if (end <= start) continue;
+    TsString *one = str_of(r->value + start, (size_t)(end - start));
+    void *slot = ts_array_push_slot(out);
+    memcpy(slot, &one, sizeof one);
+  }
+  return out;
+}
+
 // `Upgrade: websocket`, and the four other things RFC 6455 requires of the
 // request. A request that names the upgrade and gets any of them wrong is
 // answered 400 rather than served as an ordinary request: it asked for
@@ -2800,7 +2848,7 @@ static int try_upgrade(TsHttp *c, TsMessage *req, char *buf, size_t len,
   // target nothing serves costs the parse and no socket at all.
   if (c->server->up_hooks && c->server->up_hooks->accepts
       && !c->server->up_hooks->accepts(c->server->up_owner, req->url,
-                                       (size_t)req->url_len)) {
+                                       (size_t)req->url_len, req)) {
     send_error(c, 400);
     return 1;
   }
@@ -2808,10 +2856,12 @@ static int try_upgrade(TsHttp *c, TsMessage *req, char *buf, size_t len,
   int32_t proto = headers_find(req->headers, "sec-websocket-protocol", 22);
   const char *pname = NULL;
   size_t pn = 0;
+  char pbuf[256];
   if (proto >= 0) {
-    // One protocol is chosen, and it is the first the client offered: this
-    // runtime has no way to be told which of a list a program wants, so
-    // choosing the first is the rule and it is written down here.
+    // The first the client offered, which is the rule without a hook and is
+    // what `ws` does. `handleProtocols` is the hook, and it is handed every
+    // one they offered rather than only the first: a server that speaks the
+    // second of three has no other way to say so.
     const HeaderRow *r = &req->headers->rows[proto];
     int32_t i = 0;
     while (i < r->value_len && (r->value[i] == ' ' || r->value[i] == ',')) i++;
@@ -2822,6 +2872,17 @@ static int try_upgrade(TsHttp *c, TsMessage *req, char *buf, size_t len,
     if (end > start) {
       pname = r->value + start;
       pn = (size_t)(end - start);
+    }
+    if (c->server->up_hooks && c->server->up_hooks->protocol) {
+      TsArray *offered = upgrade_protocols(r);
+      size_t chosen = 0;
+      c->server->up_hooks->protocol(c->server->up_owner, offered, req, pbuf,
+                                    sizeof pbuf, &chosen);
+      ts_array_drop(offered);
+      // The empty string is what `handleProtocols` returning `false` means: no
+      // `Sec-WebSocket-Protocol` field at all rather than an empty one.
+      pname = chosen ? pbuf : NULL;
+      pn = chosen;
     }
   }
 
@@ -3445,6 +3506,7 @@ void tsi_http_listening(void *server, int fd, const char *address, int32_t port,
     // back here rather than travelling with it.
     tsi_promise_settle_ptr(opened, s);
     tsi_emit0(&s->on_listening);
+    if (s->up_hooks && s->up_hooks->listening) s->up_hooks->listening(s->up_owner);
     return;
   }
   // The promise hands the server over; the reference `serve` took for the bind
@@ -3838,6 +3900,10 @@ void tsi_http_set_upgrade(TsHttp *h, void *owner, const TsUpgradeHooks *hooks) {
   h->up_owner = owner;
   h->up_hooks = hooks;
 }
+
+void *tsi_http_upgrade_owner(const TsHttp *h) { return h->up_owner; }
+
+void tsi_http_upgrade_only(TsHttp *h) { h->upgrade_only = 1; }
 
 TS_HTTP_ON(ts_http_on_request, on_request)
 TS_HTTP_ON(ts_http_on_listening, on_listening)

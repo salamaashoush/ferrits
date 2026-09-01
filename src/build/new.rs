@@ -50,6 +50,62 @@ impl<'a> Builder<'a> {
         })
     }
 
+    /// One numeric option off a constructor's options object, or the default
+    /// where it was not written.
+    ///
+    /// The default matters as much as the value. `ws` documents a number for
+    /// each of its bounds and a zero that turns one off, and the two are not
+    /// the same: a program that wrote nothing gets `ws`'s number and one that
+    /// wrote zero gets no bound. Supplying the default here rather than in the
+    /// runtime is what keeps that distinction, the runtime having no way to
+    /// tell a zero somebody wrote from one nobody did.
+    fn num_option(
+        &mut self,
+        opts: Option<&'a Expression<'a>>,
+        name: &str,
+        default: f64,
+    ) -> R<Operand> {
+        match opts.and_then(|e| self.named_option(e, name)) {
+            Some(p) => {
+                let (rv, ty, repr) = self.expr_as(p, &Ty::Num, Repr::F64)?;
+                Ok(self.materialise(rv, ty, repr))
+            }
+            None => Ok(Operand::Const(Const::F64(default.to_bits()))),
+        }
+    }
+
+    /// The same for a flag, and for the same reason.
+    fn flag_option(
+        &mut self,
+        opts: Option<&'a Expression<'a>>,
+        name: &str,
+        default: bool,
+    ) -> R<Operand> {
+        match opts.and_then(|e| self.named_option(e, name)) {
+            Some(p) => {
+                let (rv, ty, repr) = self.expr_as(p, &Ty::Bool, Repr::Int)?;
+                Ok(self.materialise(rv, ty, repr))
+            }
+            None => Ok(Operand::Const(Const::Bool(default))),
+        }
+    }
+
+    /// A callback option, or the null pointer where none was written.
+    fn hook_option(
+        &mut self,
+        opts: Option<&'a Expression<'a>>,
+        name: &str,
+        want: Ty,
+    ) -> R<Operand> {
+        match opts.and_then(|e| self.named_option(e, name)) {
+            Some(p) => {
+                let (rv, ty, repr) = self.expr_as(p, &want, Repr::F64)?;
+                Ok(self.materialise(rv, ty, repr))
+            }
+            None => Ok(Operand::Const(Const::Undef)),
+        }
+    }
+
     /// One named option off a `new WebSocket` options object, or the null
     /// pointer where it was not written.
     fn ws_option(&mut self, e: &'a Expression<'a>, want: &str) -> R<Operand> {
@@ -361,9 +417,62 @@ impl<'a> Builder<'a> {
                 }
                 None => Operand::Const(Const::Undef),
             };
+            // The rest of `ws`'s bag, each with `ws`'s own default where the
+            // program wrote nothing. The checker has already refused a name
+            // this does not build and both `port` and `server` at once.
+            let verify = self.hook_option(
+                opts,
+                "verifyClient",
+                Ty::Fn(Box::new(crate::ty::FnTy {
+                    params: vec![Ty::IncomingMessage],
+                    ret: Ty::Bool,
+                })),
+            )?;
+            let protocols = self.hook_option(
+                opts,
+                "handleProtocols",
+                Ty::Fn(Box::new(crate::ty::FnTy {
+                    params: vec![Ty::Array(Box::new(Ty::Str)), Ty::IncomingMessage],
+                    ret: Ty::Str,
+                })),
+            )?;
+            let max_payload = self.num_option(opts, "maxPayload", 104_857_600.0)?;
+            let max_fragments = self.num_option(opts, "maxFragments", 16_384.0)?;
+            let max_buffered = self.num_option(opts, "maxBufferedChunks", 262_144.0)?;
+            let close_timeout = self.num_option(opts, "closeTimeout", 30_000.0)?;
+            let tracking = self.flag_option(opts, "clientTracking", true)?;
+            let auto_pong = self.flag_option(opts, "autoPong", true)?;
+            let skip_utf8 = self.flag_option(opts, "skipUTF8Validation", false)?;
+            let sync_events = self.flag_option(opts, "allowSynchronousEvents", true)?;
+            // `{ server }` takes another server's upgrades and binds nothing,
+            // which is how an HTTP application and a WebSocket route share a
+            // port. Several may attach to one server, which is what `ws`
+            // reaches `noServer` for.
+            if let Some(e) = opts.and_then(|e| self.named_option(e, "server")) {
+                let (rv, ty, repr) = self.expr_as(e, &Ty::HttpServer, Repr::F64)?;
+                let http = self.materialise(rv, ty, repr);
+                let rv = self.rt_call(
+                    "ts_ws_server_attach",
+                    vec![
+                        http, path, verify, protocols, max_payload, max_fragments,
+                        max_buffered, close_timeout, tracking, auto_pong, skip_utf8,
+                        sync_events,
+                    ],
+                    Ty::WsServer,
+                    Repr::F64,
+                );
+                return Ok((rv, Ty::WsServer, Repr::F64));
+            }
+            // The connection queue the kernel holds, which only a server that
+            // binds one of its own has.
+            let backlog = self.num_option(opts, "backlog", 0.0)?;
             let rv = self.rt_call(
                 "ts_ws_server_new",
-                vec![host, port, path],
+                vec![
+                    host, port, path, verify, protocols, max_payload, max_fragments,
+                    max_buffered, close_timeout, backlog, tracking, auto_pong,
+                    skip_utf8, sync_events,
+                ],
                 Ty::WsServer,
                 Repr::F64,
             );

@@ -33,6 +33,10 @@ void tsi_http_flush_held(void);
 // and there is no reason to have two of it. `net.c` calls back into
 // `tsi_http_listening` with the descriptor it opened.
 TsPromise *tsi_http_bind(TsString *host, double port, void *server);
+// The same with the connection queue the program chose, which is `ws`'s
+// `backlog` and node's `listen` third argument.
+TsPromise *tsi_http_bind_at(TsString *host, double port, void *server,
+                            double backlog);
 void tsi_http_listening(void *server, int fd, const char *address, int32_t port,
                         TsPromise *opened);
 
@@ -53,15 +57,35 @@ typedef struct TsMessage TsMessage;
 // only caller of `tsi_http_set_upgrade`, and it clears the hook before it lets
 // the server go, which is what makes `owner` a borrow rather than a count.
 typedef struct TsUpgradeHooks {
-  // Whether this target is one the owner takes. Answering zero is a 400 and no
-  // socket is made for it at all, which is what `ws`'s `path` option is.
-  int (*accepts)(void *owner, const char *target, size_t len);
+  // Whether this handshake is one the owner takes. Answering zero is a 400 and
+  // no socket is made for it at all, which is what `ws`'s `path` option and
+  // its `verifyClient` both are. The target is borrowed out of the read buffer
+  // so a path compare costs nothing; the request is there for an owner that
+  // has to look at more than the target.
+  int (*accepts)(void *owner, const char *target, size_t len, TsMessage *req);
   // The socket, and the request that asked for it. Both are borrowed: the
   // caller holds a reference on each across the call.
   void (*upgraded)(void *owner, TsMessage *req, void *ws);
+  // The bind, for an owner that forwards it. `ws` emits `listening` whether it
+  // made the server or was handed one, so this fires from the same place the
+  // `listening` event does.
+  void (*listening)(void *owner);
+  // Which of the subprotocols the client offered the owner takes, written into
+  // `out` and its length into `len`. Zero sends no `Sec-WebSocket-Protocol` at
+  // all; without a hook the first offered is chosen.
+  void (*protocol)(void *owner, TsArray *offered, TsMessage *req, char *out,
+                   size_t cap, size_t *len);
 } TsUpgradeHooks;
 
 void tsi_http_set_upgrade(TsHttp *h, void *owner, const TsUpgradeHooks *hooks);
+// Who already has them, so a second `WebSocketServer` on one server joins that
+// one's chain rather than replacing it. Null where nothing is attached.
+void *tsi_http_upgrade_owner(const TsHttp *h);
+// This server exists only to be upgraded, so a plain request to it is answered
+// 426 rather than 500. `new WebSocketServer({ port })` is the only caller, and
+// `ws` gets the same answer by installing a request handler on the server it
+// creates.
+void tsi_http_upgrade_only(TsHttp *h);
 
 typedef struct TsStream TsStream;
 typedef struct TsHeaders TsHeaders;

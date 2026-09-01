@@ -1177,28 +1177,38 @@ impl<'a> Infer<'a> {
         // what `path` decides here. Both are honest gaps rather than options
         // quietly ignored.
         if cname == "WebSocketServer" {
-            const BUILT: &[&str] = &["host", "path", "port"];
+            // Every option `ws` documents, and the four that are refused
+            // carry the reason rather than being dropped.
+            const BUILT: &[&str] = &[
+                "allowSynchronousEvents",
+                "autoPong",
+                "backlog",
+                "clientTracking",
+                "closeTimeout",
+                "handleProtocols",
+                "host",
+                "maxBufferedChunks",
+                "maxFragments",
+                "maxPayload",
+                "path",
+                "port",
+                "server",
+                "skipUTF8Validation",
+                "verifyClient",
+            ];
             const WHY: &[(&str, &str)] = &[
-                ("server", "attaching to an HTTP server the program already has \
-                  is a second owner for one listening descriptor, which is a \
-                  decision this compiler has not made"),
-                ("noServer", "a server that binds nothing is the same decision \
-                  as `server`"),
-                ("verifyClient", "a callback that may reject a handshake is a \
-                  second shape for what `path` decides, and it runs before \
-                  there is a socket to report through"),
-                ("handleProtocols", "choosing between the subprotocols a client \
-                  offered is a decision this runtime has no way to be told, \
-                  which is why `new WebSocket` takes one and not a list"),
+                ("noServer", "a server that binds nothing is only useful with \
+                  `handleUpgrade`, which takes the `Duplex` node's `upgrade` \
+                  event hands over; this one hands over a `WebSocket`, so \
+                  there is no socket of that shape to pass it. Several \
+                  `{ server, path }` servers on one `http.Server` are what \
+                  `noServer` routes between, and they are built"),
                 ("perMessageDeflate", "the compression extension is not \
                   negotiated here at all, so accepting the option would be \
                   answering a program that asked for it"),
-                ("maxPayload", "the frame and message bounds are the runtime's \
-                  own and are not settable yet"),
-                ("clientTracking", "there is nothing to turn off: the open \
-                  sockets are a pointer on each of them, and the `Set` \
-                  `clients` answers is built the first time a program asks \
-                  for one"),
+                ("WebSocket", "the socket a connection answers is a builtin \
+                  type rather than a class, so there is nothing to extend and \
+                  nothing to name here"),
             ];
             match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(Expression::ObjectExpression(o)) => {
@@ -1219,8 +1229,35 @@ impl<'a> Infer<'a> {
                             continue;
                         }
                         let want = match name.as_ref() {
-                            "port" => Ty::Num,
+                            "backlog" | "closeTimeout" | "maxBufferedChunks"
+                            | "maxFragments" | "maxPayload" | "port" => Ty::Num,
+                            "allowSynchronousEvents" | "autoPong"
+                            | "clientTracking" | "skipUTF8Validation" => Ty::Bool,
                             "host" | "path" => Ty::Str,
+                            "server" => Ty::HttpServer,
+                            // Which of the subprotocols a client offered this
+                            // server takes. `ws` hands over a `Set` and takes
+                            // `string | false`; this hands over the array a
+                            // program iterates either way, and the empty
+                            // string is what `false` means: no
+                            // `Sec-WebSocket-Protocol` field at all.
+                            "handleProtocols" => Ty::Fn(Box::new(crate::ty::FnTy {
+                                params: vec![
+                                    Ty::Array(Box::new(Ty::Str)),
+                                    Ty::IncomingMessage,
+                                ],
+                                ret: Ty::Str,
+                            })),
+                            // The gate a handshake passes, which is where
+                            // authentication goes. `ws` passes
+                            // `{ origin, secure, req }` and takes a boolean or
+                            // a callback; the request is where the other two
+                            // are read from, and a callback that may answer
+                            // later is a second shape.
+                            "verifyClient" => Ty::Fn(Box::new(crate::ty::FnTy {
+                                params: vec![Ty::IncomingMessage],
+                                ret: Ty::Bool,
+                            })),
                             _ => {
                                 self.err(
                                     p.value.span(),
@@ -1244,10 +1281,44 @@ impl<'a> Infer<'a> {
                          `{ port, host, path }`",
                     );
                 }
-                None => self.err(n.span, "`new WebSocketServer` needs a port"),
+                None => self.err(
+                    n.span,
+                    "`new WebSocketServer` needs a `port` to bind or a `server` whose \
+                     upgrades to take",
+                ),
             }
             if n.arguments.len() > 1 {
                 self.err(n.span, "`new WebSocketServer` takes its options and nothing else");
+            }
+            // One or the other. A server that binds a port of its own and one
+            // that takes another's upgrades are two objects, and a program
+            // that wrote both meant one of them.
+            if let Some(Expression::ObjectExpression(o)) =
+                n.arguments.first().and_then(|a| a.as_expression())
+            {
+                let has = |k: &str| {
+                    o.properties.iter().any(|p| match p {
+                        ObjectPropertyKind::ObjectProperty(p) => {
+                            p.key.static_name().is_some_and(|n| n == k)
+                        }
+                        _ => false,
+                    })
+                };
+                if has("server") && has("port") {
+                    self.err(
+                        n.span,
+                        "`new WebSocketServer` takes `port` or `server` and not both: one \
+                         binds a port of its own and the other takes the upgrades of a \
+                         server the program already has",
+                    );
+                }
+                if !has("server") && !has("port") {
+                    self.err(
+                        n.span,
+                        "`new WebSocketServer` needs a `port` to bind or a `server` whose \
+                         upgrades to take",
+                    );
+                }
             }
             return Ty::WsServer;
         }

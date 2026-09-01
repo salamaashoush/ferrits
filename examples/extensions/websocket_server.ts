@@ -33,7 +33,15 @@
 import { WebSocketServer } from "ws";
 
 const dec = new TextDecoder();
-const wss = new WebSocketServer({ port: 0, host: "127.0.0.1", path: "/chat" });
+const wss = new WebSocketServer({
+  port: 0,
+  host: "127.0.0.1",
+  path: "/chat",
+  // Which of the subprotocols a client offered this server takes. Without one
+  // the first is chosen, which is what `ws` does and is the wrong answer for a
+  // server that speaks the second of three.
+  handleProtocols: (offered) => (offered.includes("v2") ? "v2" : ""),
+});
 
 function say(s: string): void {
   console.log(s);
@@ -81,10 +89,16 @@ wss.on("connection", (sock, req) => {
   });
 });
 
-wss.on("listening", () => {
+wss.on("listening", async () => {
   const addr = wss.address();
   say("listening " + addr.address + " " + addr.family + " port>0 " + String(addr.port > 0));
   const base = "ws://127.0.0.1:" + String(addr.port);
+
+  // A server bound to a port of its own serves nothing but upgrades, so a
+  // browser pointed at it gets a sentence rather than an empty error. `ws`
+  // installs a request handler saying exactly this on the server it creates.
+  const page = await fetch("http://127.0.0.1:" + String(addr.port) + "/");
+  say("plain request " + String(page.status) + " " + JSON.stringify(await page.text()));
 
   // A target this server does not answer on. `ws` compares the path up to its
   // query and answers 400 for anything else, so there is no socket and no
@@ -94,10 +108,14 @@ wss.on("listening", () => {
   wrong.on("close", () => {
     say("wrong path refused");
 
-    a = new WebSocket(base + "/chat?who=a");
+    a = new WebSocket(base + "/chat?who=a", "v2");
     a.on("open", () => {
+      say("a agreed on " + JSON.stringify(a!.protocol));
+      // No subprotocol offered at all, so the hook is not asked and the
+      // handshake carries no `Sec-WebSocket-Protocol` either way.
       b = new WebSocket(base + "/chat?who=b");
       b.on("open", () => {
+        say("b agreed on " + JSON.stringify(b!.protocol));
         b!.send("hello");
       });
       b.on("message", (data) => {

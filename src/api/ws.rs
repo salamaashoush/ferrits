@@ -67,6 +67,14 @@ members! {
         opt0 close(Num, Str) -> Void =
             Lower::Rt("ts_ws_close", &[Recv, AtOr(0, F(1000.0)), AtOr(1, Lit::Undef)]);
 
+        // The hang-up, which is the other half of `close`. `close` starts a
+        // handshake and waits for the peer to answer it; this closes the
+        // connection now, and both ends see 1006 because there was no code on
+        // the wire. It is what a server does to a client that has stopped
+        // answering pings, which is the pattern `ws`'s documentation opens
+        // with.
+        fn terminate() -> Void = Lower::Rt("ts_ws_terminate", &[Recv]);
+
         // The two control frames a program may send itself. A `ping` is
         // answered by the peer and a `pong` answers one; an incoming `ping` is
         // answered here without the program being told, which is what the
@@ -112,6 +120,11 @@ members! {
             Lower::Rt("ts_ws_server_clients", &[Recv]);
         fn address() -> _ from wss_address =
             Lower::Rt("ts_ws_server_address", &[Recv, Ops]);
+        // The `path` compare on its own, which is the same test this server
+        // runs before it answers a handshake. A program routing upgrades by
+        // hand asks it.
+        fn shouldHandle(IncomingMessage) -> Bool =
+            Lower::Rt("ts_ws_server_should_handle", &[Recv, At(0)]);
         // Closing the server closes the sockets it has open, which is the same
         // decision `Server.close` made one layer down and is what `wss.close()`
         // plus a walk of `clients` is in `ws`.

@@ -870,6 +870,57 @@ and then read its `done` promise: a segfault under `--rc-check`. Every existing
 example kept a closure that captured the server, which is why nothing had seen
 it.
 
+**Then the whole of `ws`'s option bag**, read off its own `doc/ws.md` and its
+sources rather than guessed, because an application that sets one of these and
+behaves differently here is a divergence whatever the name did.
+
+`{ server }` takes the upgrades of a server the program already has and binds
+nothing of its own, which is how an HTTP application and a WebSocket route
+share a port and is the shape `ws` is used in far more often than `{ port }`;
+`close()` on one of those stops taking upgrades and leaves the site up, which
+is what `ws` does. **Several may attach to one server**, walked in attachment
+order, the first whose `path` and `verifyClient` take the handshake getting it:
+that is what `ws` reaches `noServer` and `handleUpgrade` for, and written this
+way it needs no `Duplex` to pass around, which is the one thing this upgrade
+path does not have.
+
+`verifyClient` runs before there is a socket, so a handshake it refuses is a
+400 and no `connection` event, and it is handed the request, which is where a
+token, a cookie or an `authorization` field is read from. `handleProtocols` is
+asked which of the subprotocols a client offered this server takes, where
+without it the first is chosen. `maxPayload`, `maxFragments` and
+`maxBufferedChunks` are the three bounds a peer is held to, with `ws`'s own
+defaults and `ws`'s rule that zero turns one off; the second and third are what
+answer a peer that sends a million empty continuations or dribbles a byte a
+read, neither of which `maxPayload` sees. `closeTimeout` is how long the close
+handshake is waited for before the connection is taken down, which is the one
+way a program that closed everything still did not exit. `autoPong`,
+`skipUTF8Validation`, `allowSynchronousEvents`, `clientTracking` and `backlog`
+are each a flag with an effect, and `terminate`, `shouldHandle` and a plain
+request answered **426 Upgrade Required** are the rest of the surface a
+deployment touches.
+
+Two of the defaults matter as much as the values, and they are the compiler's
+rather than the runtime's. `ws` documents a number for each bound and a zero
+that turns it off, and the two are not the same answer; the runtime cannot tell
+a zero a program wrote from one nobody did, so `src/build/new.rs` supplies
+`ws`'s number where nothing was written and passes a written zero through.
+
+Three options stay refused with the reason rather than being ignored.
+`noServer` needs `handleUpgrade`'s `Duplex`, which is the paragraph above.
+`WebSocket` names a class to instantiate, and the socket here is a builtin type
+rather than a class, so there is nothing to extend. `perMessageDeflate` is the
+compression extension and is not negotiated at all yet, so taking the option
+would be answering a program that asked for it.
+
+One divergence follows from a decision this runtime made before any of this. A
+message past 128 KiB goes out as continuation frames here and as one frame in
+`ws`, which is written down in `runtime/ws.c` and is why the send starts before
+the last of it has been framed. A program that sets `maxFragments` low and
+talks to this runtime's own client therefore trips a bound that `ws` talking to
+`ws` would not. The default of sixteen thousand fragments is four hundred times
+past what `maxPayload` allows, so nothing reaches it by accident.
+
 **1b''. Server-sent events, both ends.** Built. `text/event-stream` is a
 stream of bytes with a framing on it, and both halves of that were already
 here: the stream is the one a `Response` body has been since the server was

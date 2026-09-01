@@ -110,14 +110,29 @@ const server = net.createServer((sock) => {
       const rows = head.split("\r\n");
       const target = (rows[0] ?? "").split(" ")[1] ?? "";
       let key = "";
+      let offered: string[] = [];
       for (const row of rows.slice(1)) {
         const at = row.indexOf(":");
         if (at < 0) {
           continue;
         }
-        if (row.slice(0, at).trim().toLowerCase() === "sec-websocket-key") {
+        const name = row.slice(0, at).trim().toLowerCase();
+        if (name === "sec-websocket-key") {
           key = row.slice(at + 1).trim();
         }
+        if (name === "sec-websocket-protocol") {
+          offered = row.slice(at + 1).split(",").map((p) => p.trim()).filter((p) => p !== "");
+        }
+      }
+      // A request that is not an upgrade at all: a server bound to a port of
+      // its own serves nothing else, so it says so rather than failing.
+      if (key === "") {
+        const body = "Upgrade Required";
+        sock.end(
+          "HTTP/1.1 426 Upgrade Required\r\ncontent-type: text/plain\r\ncontent-length: " +
+            String(body.length) + "\r\nconnection: close\r\n\r\n" + body
+        );
+        return;
       }
       // The path compare, up to the query, which is what `ws`'s `path` option
       // is. Anything else is a 400 and no socket at all.
@@ -128,9 +143,13 @@ const server = net.createServer((sock) => {
         return;
       }
       const accept = crypto.createHash("sha1").update(key + GUID).digest("base64");
+      // `handleProtocols`, which is asked only where the client offered
+      // something and whose empty answer sends no field at all.
+      const chosen = offered.length > 0 && offered.includes("v2") ? "v2" : "";
       sock.write(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
-          accept + "\r\n\r\n"
+          accept + "\r\n" +
+          (chosen === "" ? "" : "Sec-WebSocket-Protocol: " + chosen + "\r\n") + "\r\n"
       );
       shaken = true;
       clients.add(sock);
@@ -180,7 +199,7 @@ const server = net.createServer((sock) => {
   });
 });
 
-server.on("listening", () => {
+server.on("listening", async () => {
   const addr = server.address();
   const port = addr === null || typeof addr === "string" ? 0 : addr.port;
   const family = addr === null || typeof addr === "string" ? "" : addr.family;
@@ -188,15 +207,20 @@ server.on("listening", () => {
   say("listening " + address + " " + family + " port>0 " + String(port > 0));
   const base = "ws://127.0.0.1:" + String(port);
 
+  const page = await fetch("http://127.0.0.1:" + String(port) + "/");
+  say("plain request " + String(page.status) + " " + JSON.stringify(await page.text()));
+
   const wrong = new WebSocket(base + "/other");
   wrong.onerror = (): void => {};
   wrong.onclose = (): void => {
     say("wrong path refused");
 
-    a = new WebSocket(base + "/chat?who=a");
+    a = new WebSocket(base + "/chat?who=a", "v2");
     a.onopen = (): void => {
+      say("a agreed on " + JSON.stringify(a!.protocol));
       b = new WebSocket(base + "/chat?who=b");
       b.onopen = (): void => {
+        say("b agreed on " + JSON.stringify(b!.protocol));
         b!.send("hello");
       };
       b.onmessage = (ev: MessageEvent): void => {

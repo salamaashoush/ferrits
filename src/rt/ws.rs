@@ -19,6 +19,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_ws_ping", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_ws_pong", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_ws_close", "void", &["ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The hang-up, which is the other half of `close`: no handshake, and the
+    // peer sees the connection go rather than a close frame.
+    rt("ts_ws_terminate", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // The four listeners, one helper each, which is what `src/api/event.rs`
     // names rather than a slot number.
     rt("ts_ws_on_open", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
@@ -31,7 +34,23 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The server, which is an `http.Server` with a hook on its upgrade. The
     // bind is a turn later than the constructor, so this leaves work on the
     // loop and answers before any of it has happened.
-    rt("ts_ws_server_new", "ptr", &["ptr", "double", "ptr"],
+    // The whole of `ws`'s option bag as an argument list rather than a struct,
+    // because `abi-check` holds a helper's arguments against the table that
+    // declares it and a struct passed by value would be a layout two files
+    // agree on by hand.
+    rt("ts_ws_server_new", "ptr",
+       &["ptr", "double", "ptr", "ptr", "ptr", "double", "double", "double",
+         "double", "double", "i32", "i32", "i32", "i32"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+    // The same server over one the program already has, which is `{ server }`
+    // and is how an HTTP application and a WebSocket route share a port. It
+    // binds nothing, so there is no backlog to choose.
+    rt("ts_ws_server_attach", "ptr",
+       &["ptr", "ptr", "ptr", "ptr", "double", "double", "double", "double",
+         "i32", "i32", "i32", "i32"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+    // The path compare on its own, for a program routing upgrades by hand.
+    rt("ts_ws_server_should_handle", "i32", &["ptr", "ptr"],
        f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_ws_server_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_ws_server_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

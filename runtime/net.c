@@ -768,6 +768,10 @@ typedef struct NetWork {
   // Whose bind this is, for the HTTP server, which registers the descriptor
   // itself rather than taking a `Listener` around it.
   void *ctx;
+  // The queue of connections the kernel holds before this process accepts
+  // them, which is `ws`'s `backlog` and node's `listen` third argument. Zero
+  // is node's own 511.
+  int32_t backlog;
 } NetWork;
 
 static void net_free(NetWork *n) {
@@ -821,9 +825,12 @@ static int bind_and_listen(NetWork *n, TsPromise *p) {
   // Without this a server restarted inside the two minutes a closed connection
   // spends in TIME_WAIT cannot take its own port back.
   setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-  // Node's backlog, which is the one a program does not choose.
+  // Node's backlog where nothing chose one, which is 511 and is the number
+  // node itself writes; `ws`'s `backlog` option and node's `listen` third
+  // argument are what set it otherwise.
+  int backlog = n->backlog > 0 ? n->backlog : 511;
   if (bind(fd, (struct sockaddr *)&n->addr, n->addrlen) != 0
-      || listen(fd, 511) != 0) {
+      || listen(fd, backlog) != 0) {
     int e = errno;
     close(fd);
     tsi_reject_addr(p, "listen", e, n->host, n->port);
@@ -917,9 +924,9 @@ static void connect_done(TsWork *ww) {
 // hand over a socket and `serve` hands over an HTTP server. A promise given the
 // wrong pair releases the value through the wrong destructor, which
 // `--rc-check` catches as a dup of something whose kind is not what it claims.
-static TsPromise *net_start(TsString *host, double port, int passive,
-                            void (*done)(TsWork *), void *ctx,
-                            const TsElemOps *ops) {
+static TsPromise *net_start_at(TsString *host, double port, int passive,
+                               void (*done)(TsWork *), void *ctx,
+                               const TsElemOps *ops, int32_t backlog) {
   TsPromise *p = tsi_promise_for(ops);
   NetWork *n = calloc(1, sizeof *n);
   if (!n) trap("out of memory opening a socket");
@@ -940,6 +947,7 @@ static TsPromise *net_start(TsString *host, double port, int passive,
   }
   n->port = (int32_t)port;
   n->passive = passive;
+  n->backlog = backlog;
   n->w.run = lookup_run;
   n->w.done = done;
 
@@ -965,6 +973,12 @@ static TsPromise *net_start(TsString *host, double port, int passive,
   return p;
 }
 
+static TsPromise *net_start(TsString *host, double port, int passive,
+                            void (*done)(TsWork *), void *ctx,
+                            const TsElemOps *ops) {
+  return net_start_at(host, port, passive, done, ctx, ops, 0);
+}
+
 TsPromise *ts_listen_async(TsString *host, double port) {
   return net_start(host, port, 1, listen_done, NULL, &ts_elem_watch);
 }
@@ -977,7 +991,14 @@ TsPromise *ts_connect_async(TsString *host, double port) {
 // `listen` does, so it is the same code; what differs is who owns the socket
 // afterwards, and that is `http.c`.
 TsPromise *tsi_http_bind(TsString *host, double port, void *server) {
-  return net_start(host, port, 1, serve_done, server, &ts_elem_http);
+  return net_start_at(host, port, 1, serve_done, server, &ts_elem_http, 0);
+}
+
+// The same with a backlog the program chose, which is `ws`'s `backlog` option.
+TsPromise *tsi_http_bind_at(TsString *host, double port, void *server,
+                            double backlog) {
+  return net_start_at(host, port, 1, serve_done, server, &ts_elem_http,
+                      backlog > 0 ? (int32_t)backlog : 0);
 }
 
 typedef struct NetWork NetWork;

@@ -21,7 +21,15 @@ import { WebSocketServer } from "ws";
 
 const TURNS = Number(process.argv[2] ?? "40");
 const dec = new TextDecoder();
-const wss = new WebSocketServer({ port: 0, host: "127.0.0.1", path: "/room" });
+// `verifyClient` runs once a handshake, before there is a socket, and is
+// handed the request the server is about to reuse: a reference taken around
+// that call and not given back is one message a turn.
+const wss = new WebSocketServer({
+  port: 0,
+  host: "127.0.0.1",
+  path: "/room",
+  verifyClient: (req) => req.url.length > 0,
+});
 let sink = 0;
 let done = 0;
 let port = 0;
@@ -41,6 +49,16 @@ wss.on("connection", (sock, req) => {
   });
 });
 
+// Half the turns end with the close handshake and half with a hang-up, so both
+// paths out of a socket are released the same number of times.
+function stop(ws: WebSocket): void {
+  if (done % 2 === 0) {
+    ws.close(1000, "turn over");
+    return;
+  }
+  ws.terminate();
+}
+
 function turn(): void {
   const ws = new WebSocket("ws://127.0.0.1:" + String(port) + "/room?turn=" + String(done));
   ws.on("open", () => {
@@ -48,7 +66,7 @@ function turn(): void {
   });
   ws.on("message", (data) => {
     sink += data.length;
-    ws.close(1000, "turn over");
+    stop(ws);
   });
   ws.on("close", (code) => {
     sink += code;

@@ -50,11 +50,24 @@ enum {
   WS_PONG = 0xA,
 };
 
-// A frame this runtime will assemble, and a message it will deliver. Both are
-// bounds on what arrives from outside the program, which is the only reason
-// they exist: without them a peer decides how much memory this process uses.
-#define WS_MAX_FRAME (64 * 1024 * 1024)
-#define WS_MAX_MESSAGE (64 * 1024 * 1024)
+// The bounds a peer is held to, which are the whole reason any of them exist:
+// without them the other end decides how much memory this process uses. All
+// three are `ws`'s, with `ws`'s defaults, and a `WebSocketServer` may change
+// any of them; zero turns one off, which is what `ws` documents.
+//
+//   `maxPayload` is what one message may be, as one frame or as several.
+//   `maxFragments` is how many frames one message may be made of, which
+//     bounds a peer that sends a million empty continuations.
+//   `maxBufferedChunks` is how many reads may arrive without a whole frame
+//     coming out of them, which bounds a peer that dribbles a byte at a time.
+#define WS_MAX_PAYLOAD (100 * 1024 * 1024)
+#define WS_MAX_FRAGMENTS (16 * 1024)
+#define WS_MAX_BUFFERED (256 * 1024)
+
+// How long a close handshake is waited for before the connection is taken
+// down, which is `ws`'s `closeTimeout`. Without it a peer that never answers a
+// close frame leaves a socket open for the life of the process.
+#define WS_CLOSE_TIMEOUT 30000.0
 #define WS_READ_CHUNK 65536
 
 // Where a message stops being one frame.
@@ -100,6 +113,32 @@ typedef struct TsWs {
   unsigned char *frag;
   size_t frag_len, frag_cap;
   int32_t frag_op;
+
+  // The bounds this socket holds its peer to, and the four flags a
+  // `WebSocketServer` may set. Every one of them is `ws`'s, and a client
+  // socket gets the defaults: `new WebSocket` has no options bag of its own
+  // here beyond the record layer's.
+  int64_t max_payload;
+  int64_t max_fragments;
+  int64_t max_buffered;
+  // Frames in the message being assembled, and reads since the last whole
+  // frame came out. Both reset where the thing they count finishes.
+  int64_t fragments;
+  int64_t buffered;
+  // Whether an incoming ping is answered without the program being asked,
+  // which the standard requires of an endpoint and `ws` lets a server turn
+  // off; whether a text message that is not valid UTF-8 fails the connection;
+  // and whether more than one message may be delivered in a turn.
+  int32_t auto_pong;
+  int32_t skip_utf8;
+  int32_t sync_events;
+  // How long the close handshake is waited for, and the timer waiting.
+  double close_timeout;
+  TsPromise *close_timer;
+  // An event waiting for a turn of its own, which is what `sync_events` off
+  // means. Nothing is parsed while one is outstanding, so the next message
+  // cannot overtake the one that has not been delivered.
+  int32_t deferring;
 
   // The handshake. A client holds what it expects back; a server holds
   // nothing, having already answered.
@@ -187,6 +226,12 @@ static TsWs *ws_new(int32_t is_client) {
   w->state = WS_CONNECTING;
   w->is_client = is_client;
   w->close_code = 1006;
+  w->max_payload = WS_MAX_PAYLOAD;
+  w->max_fragments = WS_MAX_FRAGMENTS;
+  w->max_buffered = WS_MAX_BUFFERED;
+  w->auto_pong = 1;
+  w->sync_events = 1;
+  w->close_timeout = WS_CLOSE_TIMEOUT;
   return w;
 }
 
@@ -293,6 +338,11 @@ static void ws_finish(TsWs *w) {
   // releases the one that set held, which may be the last: nothing below would
   // otherwise be reading a live socket.
   ts_ws_dup(w);
+  if (w->close_timer) {
+    tsi_timer_cancel(w->close_timer);
+    ts_promise_drop(w->close_timer);
+    w->close_timer = NULL;
+  }
   if (w->owner) {
     struct TsWsServer *s = w->owner;
     w->owner = NULL;
@@ -400,11 +450,69 @@ static void ws_fail(TsWs *w, uint16_t code, const char *why) {
 
 // Delivers one whole message. `bin` is what the standard calls the opcode and
 // what `ws` hands a listener beside the payload.
+static void ws_parse(TsWs *w);
+static void ws_pump(TsWs *w);
+
+// An event held for a turn of its own, which is what `ws`'s
+// `allowSynchronousEvents` turned off asks for. `kind` is which of the three
+// it is, because they do not share a listener shape: a message carries the
+// bytes and a flag, and a control frame carries the bytes alone.
+enum { WS_LATE_MESSAGE = 0, WS_LATE_PING = 1, WS_LATE_PONG = 2 };
+
+typedef struct WsLate {
+  TsWs *w;
+  TsArray *bytes;
+  int32_t kind;
+  int32_t bin;
+} WsLate;
+
+static void ws_late_drop(void *p) {
+  WsLate *l = p;
+  ts_array_drop(l->bytes);
+  ts_ws_drop(l->w);
+  free(l);
+}
+
+static void ws_late_run(void *p) {
+  WsLate *l = p;
+  TsWs *w = l->w;
+  w->deferring = 0;
+  if (w->state == WS_CLOSED) return;
+  if (l->kind == WS_LATE_MESSAGE) {
+    tsi_emit_data(&w->on_message, l->bytes, l->bin != 0);
+  } else {
+    tsi_emit1(l->kind == WS_LATE_PING ? &w->on_ping : &w->on_pong, l->bytes);
+  }
+  if (w->state == WS_CLOSED) return;
+  // Whatever arrived while this was waiting, which nothing was allowed to
+  // parse until the event before it had been delivered.
+  if (w->acc_len) ws_parse(w);
+  ws_pump(w);
+}
+
+// The turn an event gets where a program asked for one apiece. `ws` calls it
+// `allowSynchronousEvents` and defaults it on, its own note being that off is
+// closer to the WHATWG standard and slower: what it costs here is a task and a
+// pass through the loop for every message rather than a call.
+static void ws_later(TsWs *w, TsArray *bytes, int32_t kind, int32_t bin) {
+  WsLate *l = malloc(sizeof *l);
+  if (!l) trap("out of memory delivering a WebSocket event");
+  l->w = w;
+  ts_ws_dup(w);
+  l->bytes = bytes;
+  ts_array_dup(bytes);
+  l->kind = kind;
+  l->bin = bin;
+  w->deferring = 1;
+  tsi_defer(ws_late_run, l, ws_late_drop);
+}
+
 static void ws_deliver(TsWs *w, const unsigned char *p, size_t n, int bin) {
   if (!tsi_listening(w->on_message)) return;
   TsArray *bytes = ts_array_new(1, (int64_t)n, NULL);
   if (n) memcpy(bytes->data, p, n);
-  tsi_emit_data(&w->on_message, bytes, bin != 0);
+  if (w->sync_events) tsi_emit_data(&w->on_message, bytes, bin != 0);
+  else ws_later(w, bytes, WS_LATE_MESSAGE, bin);
   ts_array_drop(bytes);
 }
 
@@ -452,8 +560,8 @@ static int ws_one_frame(TsWs *w, size_t *used) {
                          : "a client frame was not masked");
     return -1;
   }
-  if (len > WS_MAX_FRAME) {
-    ws_fail(w, 1009, "the frame is larger than this runtime will assemble");
+  if (w->max_payload && len > (uint64_t)w->max_payload) {
+    ws_fail(w, 1009, "the frame is larger than this socket will assemble");
     return -1;
   }
   unsigned char key[4] = {0, 0, 0, 0};
@@ -487,12 +595,19 @@ static int ws_one_frame(TsWs *w, size_t *used) {
     if (op == WS_PING || op == WS_PONG) {
       // The answer goes first and is not conditional on anything listening:
       // an endpoint owes a pong for every ping it takes.
-      if (op == WS_PING) ws_frame(w, WS_PONG, body, (size_t)len, 1);
+      // `ws`'s `autoPong`, which is on by default: an endpoint owes a pong
+      // for every ping it takes, and a program that turns this off has said it
+      // will answer them itself.
+      if (op == WS_PING && w->auto_pong) ws_frame(w, WS_PONG, body, (size_t)len, 1);
       TsListener **list = op == WS_PING ? &w->on_ping : &w->on_pong;
       if (tsi_listening(*list)) {
         TsArray *bytes = ts_array_new(1, (int64_t)len, NULL);
         if (len) memcpy(bytes->data, body, (size_t)len);
-        tsi_emit1(list, bytes);
+        if (w->sync_events) {
+          tsi_emit1(list, bytes);
+        } else {
+          ws_later(w, bytes, op == WS_PING ? WS_LATE_PING : WS_LATE_PONG, 0);
+        }
         ts_array_drop(bytes);
       }
       return 1;
@@ -559,8 +674,15 @@ static int ws_one_frame(TsWs *w, size_t *used) {
     w->frag_op = op;
     w->frag_len = 0;
   }
-  if (w->frag_len + (size_t)len > WS_MAX_MESSAGE) {
-    ws_fail(w, 1009, "the message is larger than this runtime will assemble");
+  if (w->max_payload && w->frag_len + (size_t)len > (size_t)w->max_payload) {
+    ws_fail(w, 1009, "the message is larger than this socket will assemble");
+    return -1;
+  }
+  // Frames rather than bytes, which is the other way a peer can make this
+  // process work without sending much: a million empty continuations cost
+  // nothing to send and are a million passes through the parser.
+  if (w->max_fragments && ++w->fragments > w->max_fragments) {
+    ws_fail(w, 1008, "too many message fragments");
     return -1;
   }
   ws_put(&w->frag, &w->frag_len, &w->frag_cap, body, (size_t)len);
@@ -568,8 +690,11 @@ static int ws_one_frame(TsWs *w, size_t *used) {
 
   int bin = w->frag_op == WS_BINARY;
   // A text message has to be valid UTF-8, and the standard says a connection
-  // carrying one that is not is failed rather than substituted.
-  if (!bin) {
+  // carrying one that is not is failed rather than substituted. `ws`'s
+  // `skipUTF8Validation` is what turns that off, and its own documentation
+  // says to set it only where the peer is trusted: what it buys is a pass over
+  // every text message that is not made.
+  if (!bin && !w->skip_utf8) {
     TsString *check = ws_str_utf8((const char *)w->frag, w->frag_len);
     if (!check) {
       ws_fail(w, 1007, "a text message was not valid UTF-8");
@@ -580,13 +705,14 @@ static int ws_one_frame(TsWs *w, size_t *used) {
   size_t mlen = w->frag_len;
   w->frag_op = 0;
   w->frag_len = 0;
+  w->fragments = 0;
   ws_deliver(w, w->frag, mlen, bin);
   return 1;
 }
 
 static void ws_parse(TsWs *w) {
   size_t off = 0;
-  while (w->state != WS_CLOSED) {
+  while (w->state != WS_CLOSED && !w->deferring) {
     size_t used = 0;
     // The parser reads from the front, so what has been consumed is dropped
     // before each frame rather than after the loop: a close inside one of them
@@ -653,7 +779,21 @@ static void ws_read_settled(void *p) {
     return;
   }
   ws_put(&w->acc, &w->acc_len, &w->acc_cap, w->inbuf->data, (size_t)got);
+  // Reads that arrived without a whole frame coming out of them, which is
+  // `ws`'s `maxBufferedChunks` counted where this parser can see it: `ws`
+  // holds a list of unparsed buffers and bounds its length, and this holds one
+  // byte run and bounds how many reads went into it without producing a frame.
+  // Same peer, same bound, same 1008.
+  size_t before = w->acc_len;
   ws_parse(w);
+  if (w->state != WS_CLOSED) {
+    if (w->acc_len < before) {
+      w->buffered = 0;
+    } else if (w->max_buffered && ++w->buffered > w->max_buffered) {
+      ws_fail(w, 1008, "too many buffered chunks");
+      return;
+    }
+  }
   ws_pump(w);
 }
 
@@ -1182,6 +1322,47 @@ void ts_ws_pong(TsWs *w, TsArray *a) {
   ws_pump(w);
 }
 
+typedef struct WsCloseWait {
+  TsWs *w;
+  TsPromise *p;
+} WsCloseWait;
+
+static void ws_close_wait_drop(void *p) {
+  WsCloseWait *c = p;
+  ts_promise_drop(c->p);
+  ts_ws_drop(c->w);
+  free(c);
+}
+
+// The close handshake did not finish. `ws` calls this `closeTimeout` and
+// defaults it to thirty seconds: without it a peer that never answers a close
+// frame leaves a socket registered for the life of the process, which is the
+// one way a program that closes everything still does not exit.
+static void ws_close_expired(void *p) {
+  WsCloseWait *c = p;
+  TsWs *w = c->w;
+  if (w->close_timer) {
+    ts_promise_drop(w->close_timer);
+    w->close_timer = NULL;
+  }
+  if (w->state != WS_CLOSING) return;
+  w->clean = 0;
+  ws_finish(w);
+}
+
+static void ws_close_arm(TsWs *w) {
+  if (w->close_timer || !(w->close_timeout > 0)) return;
+  TsPromise *t = ts_timer(w->close_timeout);
+  w->close_timer = t;
+  WsCloseWait *c = malloc(sizeof *c);
+  if (!c) trap("out of memory closing a WebSocket");
+  c->w = w;
+  ts_ws_dup(w);
+  c->p = t;
+  ts_promise_dup(t);
+  tsi_promise_continue(t, ws_close_expired, c, ws_close_wait_drop);
+}
+
 void ts_ws_close(TsWs *w, double code, TsString *reason) {
   if (w->state == WS_CLOSED || w->state == WS_CLOSING) return;
   uint16_t c = 1000;
@@ -1203,7 +1384,26 @@ void ts_ws_close(TsWs *w, double code, TsString *reason) {
   if (reason) ts_str_dup(reason);
   w->clean = 1;
   w->state = WS_CLOSING;
+  ws_close_arm(w);
   ws_pump(w);
+}
+
+// The hang-up, which is `ws`'s `terminate` and is the other half of `close`.
+//
+// `close` starts a handshake and waits for the peer to answer it; this closes
+// the connection now. The peer sees the socket go rather than a close frame,
+// which is 1006, and so does this end: there was no code on the wire either
+// way. It is what a server does to a client that has stopped answering pings,
+// which is the pattern `ws`'s own documentation opens with.
+void ts_ws_terminate(TsWs *w) {
+  if (w->state == WS_CLOSED) return;
+  w->close_code = 1006;
+  w->clean = 0;
+  if (w->close_reason) {
+    ts_str_drop(w->close_reason);
+    w->close_reason = NULL;
+  }
+  ws_finish(w);
 }
 
 // The listeners, one helper per event, which is what `src/api/event.rs` names.
@@ -1280,6 +1480,50 @@ struct TsWsServer {
   // without a `path`.
   char *path;
   size_t path_len;
+  // Whether this made the server underneath. One handed over with `{ server }`
+  // belongs to the program: `wss.close()` stops taking upgrades on it and
+  // leaves the server itself listening, which is what `ws` does and is the
+  // only sensible answer when an HTTP application is serving pages on it.
+  int32_t owns_http;
+  // The other servers attached to the same `http.Server`, and which of them
+  // is taking the handshake being answered.
+  //
+  // This is what `ws` uses `noServer` and `handleUpgrade` for: one HTTP server
+  // routed to several WebSocket servers by path. Written out as an attachment
+  // apiece it needs no `Duplex` to pass around, which is the thing this
+  // upgrade path does not have. The head of the chain is what `TsHttp` holds,
+  // and `taking` is set by `accepts` and read by `upgraded`, which
+  // `try_upgrade` calls back to back with nothing between that could reenter.
+  //
+  // Counted, because the chain is what keeps a server alive that the program
+  // attached and then let go of: `ws` does the same, an attached server being
+  // reachable from the HTTP server's listener list.
+  TsWsServer *attach_next;
+  TsWsServer *taking;
+  // The queue of connections the kernel holds before this accepts them, and
+  // whether `wss.clients` is a set a program can see.
+  double backlog;
+  int32_t tracking;
+  // Which of the subprotocols a client offered this server takes, which is
+  // `ws`'s `handleProtocols`. Answering the empty string sends no
+  // `Sec-WebSocket-Protocol` at all, which is what returning `false` does
+  // there; without one the first offered is chosen, which is what `ws` does.
+  void *protocols;
+  // What a socket accepted here is held to, all of them `ws`'s and passed on
+  // unchanged.
+  int64_t max_fragments;
+  int64_t max_buffered;
+  int32_t auto_pong;
+  int32_t skip_utf8;
+  int32_t sync_events;
+  double close_timeout;
+  // The gate a handshake passes before there is a socket, which is `ws`'s
+  // `verifyClient`. Held as the closure object rather than as a copy of its
+  // fields, for the reason `TsHttp` holds a handler that way: keeping it means
+  // keeping a reference.
+  void *verify;
+  // What a socket accepted here will assemble, which is `ws`'s `maxPayload`.
+  int64_t max_payload;
   // The open sockets, oldest last, and the `Set` a program sees them through.
   // The list is always kept and the set is made on the first `wss.clients`.
   TsWs *conns;
@@ -1301,11 +1545,27 @@ void ts_ws_server_dup(void *p) {
 static void ws_server_track(TsWsServer *s, TsWs *w) {
   ts_ws_dup(w);
   w->owner = s;
+  // Everything a `WebSocketServer`'s options say about a socket, passed on
+  // where the socket is accepted rather than read back through the server:
+  // a socket outlives the attachment in the one case that matters, which is a
+  // server closed while a connection it made is still open.
+  w->max_payload = s->max_payload;
+  w->max_fragments = s->max_fragments;
+  w->max_buffered = s->max_buffered;
+  w->auto_pong = s->auto_pong;
+  w->skip_utf8 = s->skip_utf8;
+  w->sync_events = s->sync_events;
+  w->close_timeout = s->close_timeout;
   w->srv_next = s->conns;
   if (s->conns) s->conns->srv_at = &w->srv_next;
   s->conns = w;
   w->srv_at = &s->conns;
-  if (s->clients) {
+  // The visible set, where the program asked for one. `ws`'s `clientTracking`
+  // turned off leaves `wss.clients` empty rather than absent: the property is
+  // a `Set` in `ws`'s own type declarations, so a program written against them
+  // reads `.size` either way, and the list this server closes through is the
+  // pointer chain above and costs nothing.
+  if (s->tracking && s->clients) {
     // Keyed by the pointer, which is what a `Set` of objects is here and what
     // the standard says two objects are equal by. The slot carries no value: a
     // set answers whether the key is there.
@@ -1376,8 +1636,13 @@ static void ws_server_stop(TsWsServer *s, int tell) {
   }
   if (s->http) {
     tsi_http_set_upgrade(s->http, NULL, NULL);
-    TsPromise *p = ts_http_close(s->http);
-    if (p) ts_promise_drop(p);
+    // Only one this made. A server handed over with `{ server }` is the
+    // program's, and an HTTP application serving pages on it has not asked to
+    // stop doing that.
+    if (s->owns_http) {
+      TsPromise *p = ts_http_close(s->http);
+      if (p) ts_promise_drop(p);
+    }
   }
   if (tell) tsi_emit0(&s->on_close);
   tsi_listeners_free(&s->on_connection);
@@ -1391,7 +1656,10 @@ void ts_ws_server_drop(void *p) {
   if (!s || s->rc == TS_RC_PERSISTENT) return;
   if (--s->rc > 0) return;
   ws_server_stop(s, 0);
+  if (s->attach_next) ts_ws_server_drop(s->attach_next);
   if (s->http) ts_http_drop(s->http);
+  if (s->verify) ts_closure_drop(s->verify);
+  if (s->protocols) ts_closure_drop(s->protocols);
   if (s->host) ts_str_drop(s->host);
   free(s->path);
   ts_free(s, (int64_t)sizeof(TsWsServer));
@@ -1399,19 +1667,55 @@ void ts_ws_server_drop(void *p) {
 
 TS_ELEM_OPS(ts_elem_wssrv, void, ts_ws_server_dup, ts_ws_server_drop);
 
-// `ws`'s `shouldHandle`: the target up to its query, compared with the `path`
-// option. Everything is taken where none was written.
-static int ws_server_accepts(void *owner, const char *target, size_t len) {
-  TsWsServer *s = owner;
+// Whether this handshake is one this server takes, which is two questions.
+//
+// `ws`'s `shouldHandle` is the first: the target up to its query, compared
+// with the `path` option, and everything taken where none was written. It runs
+// against the target where it lies in the loop's read buffer, so a server with
+// a path pays a `memcmp` and no allocation for a request it refuses.
+//
+// `verifyClient` is the second and is where authentication goes: the request
+// is the one the handshake arrived on, so a cookie, an `authorization` field
+// or a query parameter are all readable, and answering false is a 400 before
+// there is a socket. `ws` passes `{ origin, secure, req }` and takes either a
+// boolean or a callback; this passes the request, which is where the other two
+// are read from, and takes the boolean. A callback that may answer later is a
+// second shape and is refused by name.
+static int ws_server_takes(TsWsServer *s, const char *target, size_t len,
+                           TsMessage *req) {
   if (s->closed) return 0;
-  if (!s->path) return 1;
-  const char *q = memchr(target, '?', len);
-  size_t n = q ? (size_t)(q - target) : len;
-  return n == s->path_len && memcmp(target, s->path, n) == 0;
+  if (s->path) {
+    const char *q = memchr(target, '?', len);
+    size_t n = q ? (size_t)(q - target) : len;
+    if (n != s->path_len || memcmp(target, s->path, n) != 0) return 0;
+  }
+  if (!s->verify) return 1;
+  TsClosureRef *c = s->verify;
+  ts_msg_dup(req);
+  bool ok = ((bool (*)(void *, void *))c->code)(c->env, req);
+  ts_msg_drop(req);
+  return ok;
+}
+
+static int ws_server_accepts(void *owner, const char *target, size_t len,
+                             TsMessage *req) {
+  TsWsServer *head = owner;
+  head->taking = NULL;
+  // In attachment order, and the first that takes it wins. A program that
+  // attaches two servers with the same path has written the second one out of
+  // reach, which is what `ws` does with two `handleUpgrade` calls in an `if`.
+  for (TsWsServer *s = head; s; s = s->attach_next) {
+    if (!ws_server_takes(s, target, len, req)) continue;
+    head->taking = s;
+    return 1;
+  }
+  return 0;
 }
 
 static void ws_server_upgraded(void *owner, TsMessage *req, void *ws) {
-  TsWsServer *s = owner;
+  TsWsServer *head = owner;
+  TsWsServer *s = head->taking ? head->taking : head;
+  head->taking = NULL;
   TsWs *w = ws;
   // On the list before anything is told, which is `ws`'s order: it adds the
   // socket and registers its own `close` listener before it emits
@@ -1425,8 +1729,44 @@ static void ws_server_upgraded(void *owner, TsMessage *req, void *ws) {
   tsi_emit(&s->on_connection, args, 2);
 }
 
-static const TsUpgradeHooks ws_server_hooks = {ws_server_accepts,
-                                               ws_server_upgraded};
+// Which of the subprotocols the client offered this server takes, which is
+// `ws`'s `handleProtocols`. The offered list is handed over as an array of
+// strings rather than as a `Set`, a set of strings being the same thing a
+// program iterates and one fewer allocation; answering the empty string sends
+// no `Sec-WebSocket-Protocol` at all, which is what returning `false` does
+// there.
+static void ws_server_protocol(void *owner, TsArray *offered, TsMessage *req,
+                               char *out, size_t cap, size_t *len) {
+  TsWsServer *head = owner;
+  TsWsServer *s = head->taking ? head->taking : head;
+  *len = 0;
+  if (!s->protocols) return;
+  TsClosureRef *c = s->protocols;
+  ts_array_dup(offered);
+  ts_msg_dup(req);
+  TsString *chosen = ((TsString * (*)(void *, void *, void *)) c->code)(
+      c->env, offered, req);
+  ts_msg_drop(req);
+  ts_array_drop(offered);
+  if (!chosen) return;
+  size_t n = (size_t)chosen->len;
+  if (n > 0 && n < cap) {
+    memcpy(out, tsi_bytes(chosen), n);
+    *len = n;
+  }
+  ts_str_drop(chosen);
+}
+
+
+// The bind, forwarded. `ws` emits `listening` whether it made the server or
+// was handed one, and this is where a server it made reports.
+static void ws_server_listening(void *owner) {
+  tsi_emit0(&((TsWsServer *)owner)->on_listening);
+}
+
+static const TsUpgradeHooks ws_server_hooks = {
+    ws_server_accepts, ws_server_upgraded, ws_server_listening,
+    ws_server_protocol};
 
 typedef struct WsSrvStep {
   TsWsServer *s;
@@ -1440,28 +1780,21 @@ static void ws_srv_step_drop(void *p) {
   free(st);
 }
 
+// The bind, where it failed. A bind that worked has already reported through
+// `ws_server_listening`, which fires from the same place `http.Server`'s own
+// `listening` event does, so there is nothing to do here for one.
 static void ws_server_bound(void *p) {
   WsSrvStep *st = p;
   TsWsServer *s = st->s;
-  if (tsi_promise_state(st->p) == 2) {
-    // Node's rule for an emitter with nothing listening for `error` is to
-    // throw it, and `ws` inherits it: a server on a port already in use has to
-    // say so rather than sit there bound to nothing.
-    void *err = ts_promise_take_error(st->p);
-    if (!tsi_listening(s->on_error)) ts_throw(err, tsi_error_ops);
-    // Handed over rather than lent, for the reason `ws_emit_error` gives: a
-    // listener that keeps it holds the only reference.
-    tsi_emit1(&s->on_error, err);
-    return;
-  }
-  // `ts_promise_take_value` hands over a reference already taken, and the one
-  // `ts_http_create_server` made is the one this server owns. Keeping a second
-  // is what leaked a watcher per connection the last time it was not read.
-  uint64_t v = ts_promise_take_value(st->p);
-  void *h;
-  memcpy(&h, &v, sizeof h);
-  if (h) ts_http_drop(h);
-  tsi_emit0(&s->on_listening);
+  if (tsi_promise_state(st->p) != 2) return;
+  // Node's rule for an emitter with nothing listening for `error` is to throw
+  // it, and `ws` inherits it: a server on a port already in use has to say so
+  // rather than sit there bound to nothing.
+  void *err = ts_promise_take_error(st->p);
+  if (!tsi_listening(s->on_error)) ts_throw(err, tsi_error_ops);
+  // Handed over rather than lent, for the reason `ws_emit_error` gives: a
+  // listener that keeps it holds the only reference.
+  tsi_emit1(&s->on_error, err);
 }
 
 // The turn after the constructor, which is what the banner above is about.
@@ -1472,7 +1805,7 @@ static void ws_server_bind(void *p) {
   // `ts_http_listen` takes one: this server is holding its own and the promise
   // releases what it was settled with.
   ts_http_dup(s->http);
-  TsPromise *bp = tsi_http_bind(s->host, s->port, s->http);
+  TsPromise *bp = tsi_http_bind_at(s->host, s->port, s->http, s->backlog);
   WsSrvStep *st = malloc(sizeof *st);
   if (!st) trap("out of memory starting a WebSocket server");
   st->s = s;
@@ -1485,24 +1818,117 @@ static void ws_server_bind(void *p) {
   ts_promise_drop(bp);
 }
 
-TsWsServer *ts_ws_server_new(TsString *host, double port, TsString *path) {
+// The whole of `ws`'s option bag as one argument list, which is what both
+// constructors settle before either binds anything.
+//
+// A double per number and a pointer per closure rather than a struct the
+// compiler would have to lay out: `abi-check` holds a helper's argument list
+// against the table that declares it, and a struct passed by value would be a
+// layout two files agree on by hand. Zero means "what `ws` defaults to" for
+// each of the counts, which is not the same as `ws`'s own zero: there, zero
+// turns a bound off. `src/build/lower/ws.rs` is where that distinction is
+// made, because the compiler can see whether the program wrote one.
+typedef struct WsServerOpts {
+  TsString *path;
+  void *verify;
+  void *protocols;
+  double max_payload;
+  double max_fragments;
+  double max_buffered;
+  double close_timeout;
+  double backlog;
+  int32_t tracking;
+  int32_t auto_pong;
+  int32_t skip_utf8;
+  int32_t sync_events;
+} WsServerOpts;
+
+static TsWsServer *ws_server_alloc(const WsServerOpts *o) {
   TsWsServer *s = ts_alloc((int64_t)sizeof(TsWsServer));
   memset(s, 0, sizeof *s);
   s->rc = 1;
   s->kind = TS_OBJ_WSSRV;
+  s->max_payload = (int64_t)o->max_payload;
+  s->max_fragments = (int64_t)o->max_fragments;
+  s->max_buffered = (int64_t)o->max_buffered;
+  s->close_timeout = o->close_timeout;
+  s->backlog = o->backlog;
+  s->tracking = o->tracking;
+  s->auto_pong = o->auto_pong;
+  s->skip_utf8 = o->skip_utf8;
+  s->sync_events = o->sync_events;
+  if (o->path) {
+    s->path_len = (size_t)o->path->len;
+    s->path = malloc(s->path_len ? s->path_len : 1);
+    if (!s->path) trap("out of memory starting a WebSocket server");
+    memcpy(s->path, tsi_bytes(o->path), s->path_len);
+  }
+  if (o->verify) {
+    ts_obj_dup(o->verify);
+    s->verify = o->verify;
+  }
+  if (o->protocols) {
+    ts_obj_dup(o->protocols);
+    s->protocols = o->protocols;
+  }
+  return s;
+}
+
+TsWsServer *ts_ws_server_new(TsString *host, double port, TsString *path,
+                             void *verify, void *protocols, double max_payload,
+                             double max_fragments, double max_buffered,
+                             double close_timeout, double backlog,
+                             int32_t tracking, int32_t auto_pong,
+                             int32_t skip_utf8, int32_t sync_events) {
+  WsServerOpts o = {path,          verify,        protocols,  max_payload,
+                    max_fragments, max_buffered,  close_timeout, backlog,
+                    tracking,      auto_pong,     skip_utf8,  sync_events};
+  TsWsServer *s = ws_server_alloc(&o);
   s->http = ts_http_create_server();
+  s->owns_http = 1;
   tsi_http_set_upgrade(s->http, s, &ws_server_hooks);
+  tsi_http_upgrade_only(s->http);
   s->host = host ? host : ts_str_new_lit("127.0.0.1");
   if (host) ts_str_dup(host);
   s->port = port;
-  if (path) {
-    s->path_len = (size_t)path->len;
-    s->path = malloc(s->path_len ? s->path_len : 1);
-    if (!s->path) trap("out of memory starting a WebSocket server");
-    memcpy(s->path, tsi_bytes(path), s->path_len);
-  }
   ts_ws_server_dup(s);
   tsi_defer(ws_server_bind, s, ts_ws_server_drop);
+  return s;
+}
+
+// `new WebSocketServer({ server })`, which is how an HTTP application and a
+// WebSocket route share one port and is the shape most deployments have.
+//
+// Nothing is bound here: the server was handed over already listening or about
+// to be, and all this does is take its upgrades. That is also why `close()`
+// leaves it alone, and why `listening` still arrives: the hook fires from the
+// same place `http.Server`'s own event does.
+//
+// Several may attach to one server, which is what `ws` reaches `noServer` and
+// `handleUpgrade` for: the chain is walked in attachment order and the first
+// whose `path` and `verifyClient` take the handshake gets it.
+TsWsServer *ts_ws_server_attach(TsHttp *http, TsString *path, void *verify,
+                                void *protocols, double max_payload,
+                                double max_fragments, double max_buffered,
+                                double close_timeout, int32_t tracking,
+                                int32_t auto_pong, int32_t skip_utf8,
+                                int32_t sync_events) {
+  WsServerOpts o = {path,          verify,       protocols, max_payload,
+                    max_fragments, max_buffered, close_timeout, 0,
+                    tracking,      auto_pong,    skip_utf8, sync_events};
+  TsWsServer *s = ws_server_alloc(&o);
+  ts_http_dup(http);
+  s->http = http;
+  TsWsServer *head = tsi_http_upgrade_owner(http);
+  if (head) {
+    // Onto the end of the chain, so the order a program attached in is the
+    // order a handshake is offered to them.
+    while (head->attach_next) head = head->attach_next;
+    ts_ws_server_dup(s);
+    head->attach_next = s;
+  } else {
+    tsi_http_set_upgrade(http, s, &ws_server_hooks);
+  }
   return s;
 }
 
@@ -1516,13 +1942,30 @@ TsWsServer *ts_ws_server_new(TsString *host, double port, TsString *path) {
 TsMap *ts_ws_server_clients(TsWsServer *s) {
   if (!s->clients) {
     s->clients = ts_map_new(2, &ts_elem_ws, NULL);
-    for (TsWs *w = s->conns; w; w = w->srv_next) {
-      uint64_t *slot = ts_map_insert(s->clients, 0, (TsString *)w);
-      *slot = 0;
+    if (s->tracking) {
+      for (TsWs *w = s->conns; w; w = w->srv_next) {
+        uint64_t *slot = ts_map_insert(s->clients, 0, (TsString *)w);
+        *slot = 0;
+      }
     }
   }
   ts_map_dup(s->clients);
   return s->clients;
+}
+
+// `wss.shouldHandle(req)`, which is the path compare on its own: a program
+// routing upgrades by hand asks it, and it is the same test the server runs
+// before it answers a handshake.
+int32_t ts_ws_server_should_handle(TsWsServer *s, TsMessage *req) {
+  if (!s->path) return 1;
+  TsString *url = ts_msg_url(req);
+  const char *p = tsi_bytes(url);
+  size_t len = (size_t)url->len;
+  const char *q = memchr(p, '?', len);
+  size_t n = q ? (size_t)(q - p) : len;
+  int32_t ok = n == s->path_len && memcmp(p, s->path, n) == 0;
+  ts_str_drop(url);
+  return ok;
 }
 
 void *ts_ws_server_address(TsWsServer *s, const TsElemOps *ops) {
