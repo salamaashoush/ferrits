@@ -6,9 +6,13 @@
 _default:
     @just --list --unsorted
 
-[doc("Build the compiler")]
+# `warm` is not decoration. The runtime is packed into the binary and compiled
+# on first use, which is 15.4 seconds; doing it here means the gates, which run
+# many builds at once, never race each other for that work.
+[doc("Build the compiler, and the runtime it carries")]
 build:
     cargo build --release
+    ./target/release/tsllvm warm
 
 # `unsafe_code` is forbidden and every clippy lint denied, both in Cargo.toml,
 # so this fails rather than warns.

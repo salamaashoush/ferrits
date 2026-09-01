@@ -1,0 +1,89 @@
+//! Packs `runtime/` into the compiler binary.
+//!
+//! Without this the compiler is not something you can hand anybody: it reaches
+//! for `CARGO_MANIFEST_DIR/runtime` at every compile, which is an absolute
+//! path into the tree it was built from and exists on no other machine. What
+//! it needs there is 18 MB across 764 files, most of it a vendored TLS stack.
+//!
+//! The shape is the sources rather than a prebuilt archive, and both were
+//! measured. The archive is smaller compressed (2,119,495 bytes against
+//! 3,302,014) and needs no compiling at all, but it is LTO bitcode, so it is
+//! tied to the clang that produced it and answers only the flags it was built
+//! with. The sources are compiled by whatever clang is on the machine and
+//! answer `-O0`, `--sanitize`, `--no-lto` and `--fips-module` too. With the
+//! object cache on disk the compile is paid once per machine rather than once
+//! per session, which is what makes the slower shape the better one.
+use std::io::Write;
+
+fn main() {
+    println!("cargo:rerun-if-changed=runtime");
+    let root = std::path::Path::new("runtime");
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    collect(root, &mut files);
+    // Only what compiling a program reaches for. `tests/` and `probes/` are
+    // this project's own gates, they run from the source tree, and a compiler
+    // has no business carrying shell scripts and a Dockerfile inside it.
+    // `gen/sources.json` is BoringSSL's manifest, which is how the unit list is
+    // regenerated and not something a build reads.
+    files.retain(|f| {
+        let rel = f.strip_prefix(root).unwrap_or(f);
+        let top = rel.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned());
+        if matches!(top.as_deref(), Some("tests") | Some("probes")) {
+            return false;
+        }
+        let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let name = f.file_name().and_then(|e| e.to_str()).unwrap_or("");
+        // The licences travel with it: what this binary emits is linked
+        // against them, so their notices belong wherever it goes.
+        matches!(ext, "c" | "h" | "cc" | "cpp" | "S" | "inc")
+            || name.starts_with("LICENSE")
+            || name == "NOTICE"
+    });
+    files.sort();
+
+    // Name, then bytes, repeated. A tar reader is a dependency and a format
+    // with permissions, owners and timestamps in it, none of which survive
+    // being written back out anyway.
+    let mut raw: Vec<u8> = Vec::new();
+    for f in &files {
+        let rel = f.strip_prefix(root).expect("under runtime/").to_string_lossy().into_owned();
+        let data = std::fs::read(f).unwrap_or_else(|e| panic!("reading {}: {e}", f.display()));
+        raw.extend_from_slice(&u32::try_from(rel.len()).expect("path length").to_le_bytes());
+        raw.extend_from_slice(rel.as_bytes());
+        raw.extend_from_slice(&u32::try_from(data.len()).expect("file length").to_le_bytes());
+        raw.extend_from_slice(&data);
+    }
+
+    let packed = miniz_oxide::deflate::compress_to_vec(&raw, 9);
+    let out = std::path::Path::new(&std::env::var("OUT_DIR").expect("OUT_DIR")).join("runtime.pack");
+    let mut f = std::fs::File::create(&out).expect("creating the pack");
+    f.write_all(&packed).expect("writing the pack");
+
+    // The uncompressed length, so the extractor allocates once rather than
+    // growing, and a content key so a new compiler extracts beside the old one
+    // rather than over it.
+    println!("cargo:rustc-env=TSLLVM_PACK_RAW_LEN={}", raw.len());
+    println!("cargo:rustc-env=TSLLVM_PACK_KEY={:016x}", key(&packed));
+}
+
+fn key(bytes: &[u8]) -> u64 {
+    // FNV-1a, because this needs a name and not a guarantee.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect(&p, out);
+        } else if p.is_file() {
+            out.push(p);
+        }
+    }
+}

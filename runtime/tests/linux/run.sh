@@ -69,6 +69,12 @@ VENDOR=$(sed -n '/^const VENDOR_UNITS/,/;$/p' src/main.rs \
 # the C++ standard library. Both extensions, because the vendored fdlibm is a
 # `.cc`: matching only `.cpp` compiled everything except it and the link then
 # failed on `ts_math_acos`, a container away from the change that added it.
+BORINGSSL=$(sed -n '/^const BORINGSSL_UNITS/,/^];/p' src/main.rs \
+  | grep -oE '"[^"]+"' | tr -d '"' | tr '\n' ' ')
+[ -n "$BORINGSSL" ] || { echo "cannot read BORINGSSL_UNITS from src/main.rs" >&2; exit 1; }
+BORINGSSL_ASM=$(sed -n '/^const BORINGSSL_ASM/,/^];/p' src/main.rs \
+  | grep -oE '"[^"]+"' | tr -d '"' | tr '\n' ' ')
+[ -n "$BORINGSSL_ASM" ] || { echo "cannot read BORINGSSL_ASM from src/main.rs" >&2; exit 1; }
 VENDOR_CXX=$(sed -n '/^const VENDOR_CXX_UNITS/,/;$/p' src/main.rs \
              | grep -oE '"[a-z_/.0-9]*\.(cpp|cc)"' | tr -d '"' | tr '\n' ' ')
 [ -n "$VENDOR_CXX" ] || { echo "cannot read VENDOR_CXX_UNITS from src/main.rs" >&2; exit 1; }
@@ -82,12 +88,15 @@ NODE_VERSION=$(sed -n 's/^const NODE_COMPAT: &str = "\(.*\)";/\1/p' src/main.rs 
   echo "cannot read the versions from Cargo.toml and src/main.rs" >&2; exit 1; }
 
 docker run --rm -i -v "$PWD:/src:ro" tsllvm-linux bash -s \
-  "$CASES" "$UNITS" "$VENDOR" "$VENDOR_CXX" "$VERSION" "$NODE_VERSION" <<'SH'
+  "$CASES" "$UNITS" "$VENDOR" "$VENDOR_CXX" "$VERSION" "$NODE_VERSION" \
+  "$BORINGSSL" "$BORINGSSL_ASM" <<'SH'
 set -u
 cases="$1"
 units="$2"
 vendor="$3"
 vendor_cxx="$4"
+boringssl="$7"
+boringssl_asm="$8"
 version="$5"
 node_version="$6"
 cp -r /src/runtime /work/runtime
@@ -111,7 +120,8 @@ fail=0
 
 # Somebody else's code first, with the warnings off. `-Werror` over a generated
 # parser reports things nobody here can act on.
-INC="-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada"
+# The same set `vendor_include` passes; see the note in ../run.sh.
+INC="-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada -Iruntime/vendor/boringssl/include -Iruntime/vendor/boringssl"
 VOBJ=""
 for f in $vendor; do
   o="/tmp/$(basename "$f").o"
@@ -120,6 +130,33 @@ for f in $vendor; do
   fi
   VOBJ="$VOBJ $o"
 done
+
+# BoringSSL, which `crypto.c` calls into. Four hundred and five translation
+# units, so this is the one place here that compiles in parallel: sequentially
+# it is ten minutes and nobody would run the gate. The bound is the core count
+# for the reason `object_cache` has one, which is that the unbounded version
+# took the machine down.
+mkdir -p /tmp/bssl
+BJOBS=$(nproc 2>/dev/null || echo 4)
+for f in $boringssl $boringssl_asm; do
+  o="/tmp/bssl/$(echo "$f" | tr '/' '_').o"
+  case "$f" in
+    *.S) clang -O2 -DNDEBUG -fno-asynchronous-unwind-tables -ffunction-sections \
+           -fdata-sections -Wa,--noexecstack $INC -c "runtime/$f" -o "$o" 2>>/tmp/be & ;;
+    *)   clang++ -std=gnu++17 -O2 -DNDEBUG -DOPENSSL_SMALL -DBORINGSSL_IMPLEMENTATION \
+           -fno-exceptions -fno-rtti -fvisibility=hidden -fno-common \
+           -fno-strict-aliasing -fno-asynchronous-unwind-tables -ffunction-sections \
+           -fdata-sections -Wa,--noexecstack $INC -c "runtime/$f" -o "$o" 2>>/tmp/be & ;;
+  esac
+  while [ "$(jobs -r | wc -l)" -ge "$BJOBS" ]; do wait -n; done
+done
+wait
+if ! ar rcs /tmp/bssl.a /tmp/bssl/*.o 2>/dev/null; then
+  echo "FAIL  BoringSSL did not build"; head -4 /tmp/be; fail=1
+else
+  echo "ok    BoringSSL builds here too ($(ls /tmp/bssl | wc -l) objects)"
+fi
+VOBJ="$VOBJ /tmp/bssl.a"
 # The C++ one, with the standard swapped and the feature macros dropped, which
 # is what `src/main.rs` does with the same list.
 for f in $vendor_cxx; do

@@ -27,9 +27,18 @@ oxc_resolver = "=11.24.3"
 # random, so what the compiler emits no longer varies between runs.
 rustc-hash = "=2.1.3"
 
+# The compiler carries `runtime/` inside it, which is 18 MB of C, C++ and
+# assembly across 764 files, and 3.3 MB of it deflated. Pure Rust and no build
+# script of its own: `zstd` is a megabyte smaller and pulls a C build into a
+# compiler whose whole argument is that it does not need one.
+miniz_oxide = "=0.8.9"
+
 # The compiler contains no `unsafe`, and this is what keeps it that way. Every
 # pointer trick in this project lives under `runtime/`, where C can be held to
 # it by the warning set rather than hidden behind a Rust block.
+[build-dependencies]
+miniz_oxide = "=0.8.9"
+
 [lints.rust]
 unsafe_code = "forbid"
 absolute_paths_not_starting_with_crate = "deny"

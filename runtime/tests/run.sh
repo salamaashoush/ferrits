@@ -50,7 +50,17 @@ FEATURES+=("-DTSLLVM_VERSION=\"$VERSION\"")
 NODE_VERSION=$(sed -n 's/^const NODE_COMPAT: &str = "\(.*\)";/\1/p' src/main.rs | head -1)
 [ -n "$NODE_VERSION" ] || { echo "cannot read NODE_COMPAT from src/main.rs" >&2; exit 1; }
 FEATURES+=("-DTSLLVM_NODE_VERSION=\"$NODE_VERSION\"")
-INC=(-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada)
+# The same set `vendor_include` in `src/main.rs` passes. Nothing reads both,
+# which is why adding BoringSSL there and not here stopped every one of these
+# tests compiling: `crypto.c` includes <openssl/digest.h> like any other unit.
+INC=(-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada
+     -Iruntime/vendor/boringssl/include -Iruntime/vendor/boringssl)
+# `crypto.c` calls into BoringSSL, so these have to link it. Rather than
+# compile 405 more translation units here, ask the compiler for the archive it
+# already built: every `ts_` symbol is defined by the objects above, so the
+# only members the linker takes out of it are BoringSSL's own.
+BSSL=$(cargo run --release --quiet -- warm 2>/dev/null | tail -1)
+[ -f "$BSSL" ] || { echo "cannot get the runtime archive from \`tsllvm warm\`" >&2; exit 1; }
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 fail=0
 
@@ -78,7 +88,7 @@ for t in runtime/tests/*_test.c; do
         -Wcast-function-type-strict -Wmissing-variable-declarations \
         -Wmissing-noreturn -Werror \
         "${INC[@]}" \
-        "$t" "${UNITS[@]}" "$out/vendor.o" "${CXXOBJ[@]}" -lm $CXXLIB \
+        "$t" "${UNITS[@]}" "$out/vendor.o" "${CXXOBJ[@]}" "$BSSL" -lm $CXXLIB \
         -o "$out/$n" 2>"$out/err"; then
     echo "FAIL  $n (compile)"; sed -n 1,3p "$out/err"; fail=1; continue
   fi

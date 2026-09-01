@@ -147,6 +147,7 @@ mod bytes;
 mod collection;
 mod console;
 mod core;
+mod crypto;
 mod date;
 mod dgram;
 mod dns;
@@ -179,6 +180,7 @@ static TABLES: &[&[Rt]] = &[
     collection::MEMBERS,
     console::MEMBERS,
     core::MEMBERS,
+    crypto::MEMBERS,
     date::MEMBERS,
     dgram::MEMBERS,
     dns::MEMBERS,

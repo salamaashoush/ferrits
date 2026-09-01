@@ -127,6 +127,12 @@ fn main() {
             Cmd::Emit
         }
         Some("abi-check") => return abi_check(),
+        // Unpacks the runtime and compiles it, so the first real build does
+        // not. Everything under `runtime/` is 449 translation units and 15.4
+        // seconds of a cold build against 0.07 warm, and none of it depends on
+        // the program being compiled, so it is work that belongs to whoever
+        // installs the compiler rather than to whoever first uses it.
+        Some("warm") => return warm_cache(),
         // Prints a `.wasm` module as text and stops. A fixture checked in as
         // bytes is otherwise unreadable, and a refusal names a byte offset,
         // which is only useful next to the instruction at it.
@@ -366,26 +372,7 @@ fn main() {
     // Everything that reaches the C. These are the cache key as well as the
     // command, so a flag added here and not passed to `runtime_objects` would
     // hand back objects built for a different program.
-    let mut cflags: Vec<String> = vec![
-        opt.clone(),
-        // The runtime is compiled with the C standard pinned and every warning
-        // that has ever caught something here turned on. Without `-std` it was
-        // whatever the toolchain happened to default to, so a compiler upgrade
-        // could change the language under it.
-        "-std=c23".into(),
-    ];
-    cflags.extend(C_FEATURE_MACROS.iter().map(|s| (*s).to_string()));
-    cflags.push(version_define());
-    cflags.push(node_version_define());
-    cflags.extend(C_WARNINGS.iter().map(|s| (*s).to_string()));
-    // C has no exceptions, so clang marks every function in the runtime
-    // `nounwind`. Under LTO that is fatal rather than untidy: `ts_throw`
-    // inlines into its caller, the caller inherits the claim, and LLVM deletes
-    // the unwind edge of every `invoke` reaching it, which deletes the cleanup
-    // pads and the releases in them. The throw then reports itself uncaught.
-    // This says what is true, that an exception passes through the runtime.
-    cflags.push("-fexceptions".into());
-    cflags.push("-fno-math-errno".into());
+    let mut cflags = base_cflags(&opt);
     if stats {
         cflags.push("-DTS_STATS".into());
     }
@@ -465,10 +452,15 @@ fn main() {
         // A program that reaches no C++ should not carry a dependency on the
         // C++ standard library, and one that reaches none of the runtime
         // should not carry that either. The linker knows what was used.
-        .args(if cfg!(target_os = "macos") {
-            ["-Wl,-dead_strip", "-Wl,-dead_strip_dylibs"]
-        } else {
-            ["-Wl,--gc-sections", "-Wl,--as-needed"]
+        // Under the sanitisers this drops the section holding ASan's module
+        // constructor while `.init_array` still points at it, and every
+        // program that reaches C++ fails to link with "defined in discarded
+        // section". Dead stripping is a size argument and `--sanitize` is not
+        // a size build, so it simply does not apply there.
+        .args(match (cfg!(target_os = "macos"), sanitize) {
+            (_, true) => &[][..],
+            (true, false) => &["-Wl,-dead_strip", "-Wl,-dead_strip_dylibs"][..],
+            (false, false) => &["-Wl,--gc-sections", "-Wl,--as-needed"][..],
         })
         .arg("-o")
         .arg(&exe)
@@ -530,6 +522,61 @@ fn dump_repr(a: &infer::Analysis, graph: &loader::Graph<'_>) {
 /// the emitter writes its `declare` lines from. A signature that disagrees is
 /// IR that verifies and then miscompiles, so this is the one place both halves
 /// are looked at together.
+/// Compiles the runtime for the default flags and stops.
+///
+/// The flag set has to be the one an ordinary build uses or this warms a cache
+/// nothing will read, which is why it goes through `runtime_objects` rather
+/// than assembling a list of its own.
+/// Everything that reaches the C and does not depend on a flag the caller
+/// passed. `warm` and an ordinary build must agree about this exactly, because
+/// it is most of the cache key: a difference here warms a directory nothing
+/// will ever look in.
+fn base_cflags(opt: &str) -> Vec<String> {
+    let mut cflags: Vec<String> = vec![
+        opt.to_string(),
+        // The runtime is compiled with the C standard pinned and every warning
+        // that has ever caught something here turned on. Without `-std` it was
+        // whatever the toolchain happened to default to, so a compiler upgrade
+        // could change the language under it.
+        "-std=c23".into(),
+    ];
+    cflags.extend(C_FEATURE_MACROS.iter().map(|s| (*s).to_string()));
+    cflags.push(version_define());
+    cflags.push(node_version_define());
+    cflags.extend(C_WARNINGS.iter().map(|s| (*s).to_string()));
+    // C has no exceptions, so clang marks every function in the runtime
+    // `nounwind`. Under LTO that is fatal rather than untidy: `ts_throw`
+    // inlines into its caller, the caller inherits the claim, and LLVM deletes
+    // the unwind edge of every `invoke` reaching it, which deletes the cleanup
+    // pads and the releases in them. The throw then reports itself uncaught.
+    // This says what is true, that an exception passes through the runtime.
+    cflags.push("-fexceptions".into());
+    cflags.push("-fno-math-errno".into());
+    cflags
+}
+
+fn warm_cache() {
+    let started = std::time::Instant::now();
+    let dir = runtime_dir();
+    let unpacked = started.elapsed();
+    let mut cflags = base_cflags("-O3");
+    cflags.push("-flto".into());
+    let objects = runtime_objects(&cflags, "-O3", false, &[], false);
+    eprintln!(
+        "runtime unpacked to {} in {:.2}s, and built in {:.2}s",
+        dir.display(),
+        unpacked.as_secs_f64(),
+        started.elapsed().as_secs_f64() - unpacked.as_secs_f64(),
+    );
+    // The archive on stdout and nothing else, so a script can use it. The C
+    // tests link against this rather than compiling BoringSSL a second time:
+    // they define every `ts_` symbol themselves, so archive granularity means
+    // the only members pulled out of it are the ones nothing else provides.
+    if let Some(a) = objects.first() {
+        println!("{}", a.display());
+    }
+}
+
 fn abi_check() {
     // One unit at a time, because `-o -` cannot hold more than one output. A
     // helper and the layout it takes need not live in the same file, so the
@@ -723,9 +770,15 @@ fn runtime_objects(
         "-fno-asynchronous-unwind-tables".into(),
         "-Wa,--noexecstack".into(),
     ];
-    if sanitize {
-        bssl_flags.extend(sanitize_flags.iter().map(|s| (*s).to_string()));
-    }
+    // Not instrumented, even under `--sanitize`.
+    //
+    // What that gate is for is this project's own memory operations, and
+    // BoringSSL is somebody else's code with its own. Instrumenting it puts an
+    // ASan module constructor and destructor in each of 405 translation units,
+    // and under `-flto` the combined object references them from
+    // `.init_array` while their sections are discarded, so every program that
+    // reaches C++ fails to link. Sanitised code calling uninstrumented code is
+    // ordinary; what is lost is coverage of a library this gate never claimed.
     // The assembly takes none of the C++ half of that, and is where the speed
     // is: SHA on the SHA extensions, AES-GCM on VAES, the bignum cores.
     let mut bssl_asm_flags: Vec<String> = vec![
@@ -734,16 +787,20 @@ fn runtime_objects(
         "-fno-asynchronous-unwind-tables".into(),
         "-Wa,--noexecstack".into(),
     ];
-    if sanitize {
-        bssl_asm_flags.extend(sanitize_flags.iter().map(|s| (*s).to_string()));
-    }
+
     // Per-function sections are what make a hashing program 30,944 bytes
     // rather than 1,551,120, and they are also what a FIPS build cannot have:
     // the module is validated as one contiguous image, so the linker must not
     // be able to take it apart. `--fips-module` keeps it whole and pays the
     // size, for a build that wants to go on to BoringSSL's own delocate step.
     // It is not a validated build on its own and does not claim to be.
-    if !fips_module {
+    //
+    // And not under the sanitisers either. ASan puts its module constructor in
+    // a `.text.asan.module_ctor` section and references it from `.init_array`;
+    // with per-function sections the linker discards the one and keeps the
+    // reference, and every program that reaches C++ fails to link with
+    // "defined in discarded section". Size is not what `--sanitize` is for.
+    if !fips_module && !sanitize {
         bssl_flags.push("-ffunction-sections".into());
         bssl_flags.push("-fdata-sections".into());
         bssl_asm_flags.push("-ffunction-sections".into());
@@ -765,8 +822,17 @@ fn runtime_objects(
     // not: as bitcode the symbol is claimed before libstdc++ is consulted and
     // the link fails with a duplicate definition, which is what every URL
     // program did.
-    let shim_flags: Vec<String> =
-        cxx_nothrow_flags.iter().filter(|f| f.as_str() != "-flto").cloned().collect();
+    // Nor instrumented, for a reason that follows from not being bitcode. An
+    // ASan-instrumented object that is not bitcode puts its module constructor
+    // in a comdat the LTO object also defines, and the linker keeps the
+    // reference while discarding the definition: "defined in discarded
+    // section", on every program that reaches C++. There is nothing here for a
+    // sanitiser to find anyway, the whole file being `free` and `abort`.
+    let shim_flags: Vec<String> = cxx_nothrow_flags
+        .iter()
+        .filter(|f| f.as_str() != "-flto" && !sanitize_flags.contains(&f.as_str()))
+        .cloned()
+        .collect();
     for (i, p) in vendored_cxx.iter().enumerate() {
         let name = VENDOR_CXX_UNITS[i];
         let flags = match name {
@@ -978,7 +1044,7 @@ fn object_cache(units: &[&Unit], tag: &str) -> PathBuf {
     });
     let jobs = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
     let mut running: Vec<(usize, std::process::Child)> = Vec::new();
-    let mut done = |slot: (usize, std::process::Child)| {
+    let done = |slot: (usize, std::process::Child)| {
         let (i, mut child) = slot;
         match child.wait() {
             Ok(s) if s.success() => {}
@@ -1444,9 +1510,106 @@ fn sweep_stale(dir: &Path, age: std::time::Duration) {
     }
 }
 
+/// `runtime/`, packed by `build.rs` and carried inside this binary.
+static RUNTIME_PACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runtime.pack"));
+
+/// Where the runtime's sources are, which is wherever this binary put them.
+///
+/// Always the unpacked copy, never the tree beside the source. That is one
+/// code path rather than two, so what a shipped binary does is what every gate
+/// here exercises; and it is not stale, because `build.rs` reruns on any
+/// change under `runtime/` and a changed pack unpacks under a new key.
 fn runtime_dir() -> PathBuf {
-    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime");
-    if here.exists() { here } else { PathBuf::from("runtime") }
+    let dir = cache_root().join("runtime").join(env!("TSLLVM_PACK_KEY"));
+    // A marker written last, so a half-written directory is never mistaken for
+    // a finished one.
+    let done = dir.join(".unpacked");
+    if done.is_file() {
+        return dir;
+    }
+    unpack_runtime(&dir, &done)
+}
+
+fn unpack_runtime(dir: &Path, done: &Path) -> PathBuf {
+    // The same lock the object cache takes, for the same reason: the gates run
+    // many builds at once and the first one on a new machine would otherwise
+    // have all of them writing the same 764 files over each other.
+    let lock = dir.with_extension("lock");
+    let _ = std::fs::create_dir_all(dir.parent().unwrap_or(dir));
+    if std::fs::create_dir(&lock).is_err() {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(300) {
+            if done.is_file() {
+                return dir.to_path_buf();
+            }
+            if !lock.is_dir() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    if done.is_file() {
+        let _ = std::fs::remove_dir(&lock);
+        return dir.to_path_buf();
+    }
+
+    let raw_len: usize = env!("TSLLVM_PACK_RAW_LEN").parse().unwrap_or(0);
+    let Ok(raw) = miniz_oxide::inflate::decompress_to_vec_with_limit(RUNTIME_PACK, raw_len.max(1))
+    else {
+        let _ = std::fs::remove_dir(&lock);
+        fail("the runtime packed into this binary did not decompress");
+    };
+
+    // Into a staging directory and then renamed, so nothing ever reads a
+    // partly written tree even if this process dies in the middle.
+    let staging = dir.with_extension(format!("{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    let mut at = 0usize;
+    while at + 4 <= raw.len() {
+        let n = read_u32(&raw, &mut at) as usize;
+        if at + n > raw.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&raw[at..at + n]).into_owned();
+        at += n;
+        if at + 4 > raw.len() {
+            break;
+        }
+        let len = read_u32(&raw, &mut at) as usize;
+        if at + len > raw.len() {
+            break;
+        }
+        let path = staging.join(&name);
+        if let Some(parent) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                let _ = std::fs::remove_dir(&lock);
+                fail(&format!("creating {}: {e}", parent.display()));
+            }
+        }
+        if let Err(e) = std::fs::write(&path, &raw[at..at + len]) {
+            let _ = std::fs::remove_dir(&lock);
+            fail(&format!("writing {}: {e}", path.display()));
+        }
+        at += len;
+    }
+    let _ = std::fs::write(staging.join(".unpacked"), b"");
+    // Another process may have won; its copy is this copy, the key is the
+    // content.
+    if std::fs::rename(&staging, dir).is_err() && !done.is_file() {
+        let _ = std::fs::remove_dir_all(&staging);
+        let _ = std::fs::remove_dir(&lock);
+        fail("could not put the unpacked runtime in place");
+    }
+    let _ = std::fs::remove_dir_all(&staging);
+    let _ = std::fs::remove_dir(&lock);
+    dir.to_path_buf()
+}
+
+fn read_u32(b: &[u8], at: &mut usize) -> u32 {
+    let mut n = [0u8; 4];
+    n.copy_from_slice(&b[*at..*at + 4]);
+    *at += 4;
+    u32::from_le_bytes(n)
 }
 
 fn locate_runtime() -> Vec<PathBuf> {
@@ -1514,6 +1677,8 @@ USAGE
     tsllvm emit  <file.ts>              print LLVM IR to stdout
     tsllvm abi-check                    check the runtime's C surface against
                                         the table the emitter declares from
+    tsllvm warm                         unpack and compile the runtime now, so
+                                        the first build does not
 
     tsllvm <file.ts>                    same as `build`
 
