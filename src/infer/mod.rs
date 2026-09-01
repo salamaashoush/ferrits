@@ -103,6 +103,27 @@ pub fn tracks_presence(fields: &[Field]) -> bool {
     fields.len() <= 32 && fields.iter().any(|f| f.ty.nullish().is_some_and(|n| n.undef))
 }
 
+/// One entry of a class's vtable, which is a member that a subclass can
+/// replace. A getter and a setter are as replaceable as a method and were
+/// neither in the table nor asked about: `const a: A = new B()` read `a.v`
+/// through `A`'s getter whatever `B` declared. The three live in three maps
+/// under one name, so the kind is what tells them apart rather than a prefix
+/// on the name, which a string-literal key could have collided with.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum VSlot {
+    Method(String),
+    Get(String),
+    Set(String),
+}
+
+impl VSlot {
+    pub fn name(&self) -> &str {
+        match self {
+            VSlot::Method(n) | VSlot::Get(n) | VSlot::Set(n) => n,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ClassInfo {
     pub name: String,
@@ -111,7 +132,7 @@ pub struct ClassInfo {
     pub methods: HashMap<String, FnSig>,
     /// Virtual dispatch slot for each method reachable on this class,
     /// inherited slots keeping their base-class index.
-    pub vslots: Vec<String>,
+    pub vslots: Vec<VSlot>,
     /// True when the class takes part in a hierarchy, in which case objects
     /// carry a vtable pointer. A standalone class pays nothing.
     pub polymorphic: bool,
@@ -161,6 +182,17 @@ impl Analysis {
             cur = ci.base.clone();
         }
         None
+    }
+
+    /// The signature a class holds for one vtable slot, from whichever of the
+    /// three namespaces the slot names.
+    pub fn slot_sig(&self, class: &str, slot: &VSlot) -> Option<&FnSig> {
+        let ci = self.classes.get(class)?;
+        match slot {
+            VSlot::Method(n) => ci.methods.get(n),
+            VSlot::Get(n) => ci.getters.get(n),
+            VSlot::Set(n) => ci.setters.get(n),
+        }
     }
 
     pub fn static_method(&self, class: &str, name: &str) -> Option<FnSig> {

@@ -170,6 +170,20 @@ impl<'a> Builder<'a> {
                     let wr = st.param_repr.first().copied().unwrap_or(Repr::F64);
                     let (vrv, vt, vr) = self.expr_as(&a.right, &want, wr)?;
                     let v = self.materialise(vrv, vt, vr);
+                    // Through the vtable where more than one implementation
+                    // is reachable, for the reason a getter is: a subclass may
+                    // replace it and the static type is not what decides.
+                    let member = crate::infer::VSlot::Set(prop.to_string());
+                    if let Some(slot) = self.virtual_slot(&cname, &member) {
+                        let rv = self.call_with(
+                            Callee::Virtual { recv: recv.clone(), class: cname.clone(), slot },
+                            vec![recv, v.clone()],
+                            Ty::Void,
+                            Repr::Int,
+                        );
+                        self.emit(StmtKind::Eval(rv));
+                        return Ok((RValue::Use(v), want, wr));
+                    }
                     let rv = self.user_call(
                         st.ll_name,
                         vec![recv, v.clone()],

@@ -400,13 +400,12 @@ impl<'a> Emitter<'a> {
                 format!("ptr @{}", self.layout_drop(&owner)),
                 format!("ptr @{}", self.layout_finalize(&owner)),
             ];
-            entries.extend(c
-                .vslots
-                .iter()
-                .map(|slot| match c.methods.get(slot) {
+            entries.extend(c.vslots.iter().map(|slot| {
+                match self.a.slot_sig(&c.name, slot) {
                     Some(sig) => format!("ptr {}", sig.ll_name),
                     None => "ptr null".to_string(),
-                }));
+                }
+            }));
             let _ = writeln!(
                 m,
                 "@vt.{} = internal unnamed_addr constant [{} x ptr] [{}]",
@@ -2149,8 +2148,8 @@ impl<'a> Emitter<'a> {
     fn speculable(&self, class: &str, slot: u32) -> Option<Vec<String>> {
         const MOST: usize = 3;
         let ci = self.a.classes.get(class)?;
-        let method = ci.vslots.get(slot.checked_sub(2)? as usize)?;
-        let names = crate::infer::Infer::method_impls(self.a, class, method);
+        let member = ci.vslots.get(slot.checked_sub(2)? as usize)?;
+        let names = crate::infer::Infer::method_impls(self.a, class, member);
         (names.len() >= 2 && names.len() <= MOST).then_some(names)
     }
 

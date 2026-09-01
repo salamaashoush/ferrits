@@ -339,20 +339,19 @@ impl<'a> Infer<'a> {
             if !c.polymorphic {
                 continue;
             }
-            for slot in &c.vslots {
+            for slot in &c.vslots.clone() {
                 // Collect the join over every class in the hierarchy that has
                 // an entry for this slot.
                 let mut ret = Repr::Int;
                 let mut params: Vec<Repr> = Vec::new();
                 let mut holders: Vec<String> = Vec::new();
                 for other in &names {
-                    let oc = &self.a.classes[other];
                     if !Self::derives_from(&self.a, other, name)
                         && !Self::derives_from(&self.a, name, other)
                     {
                         continue;
                     }
-                    let Some(sig) = oc.methods.get(slot) else { continue };
+                    let Some(sig) = self.a.slot_sig(other, slot) else { continue };
                     ret = ret.join(sig.ret_repr);
                     if params.len() < sig.param_repr.len() {
                         params.resize(sig.param_repr.len(), Repr::Int);
@@ -363,8 +362,11 @@ impl<'a> Infer<'a> {
                     holders.push(other.clone());
                 }
                 for h in holders {
-                    let Some(sig) = self.a.classes.get_mut(&h).and_then(|c| c.methods.get_mut(slot))
-                    else {
+                    let Some(sig) = self.a.classes.get_mut(&h).and_then(|c| match slot {
+                        VSlot::Method(n) => c.methods.get_mut(n),
+                        VSlot::Get(n) => c.getters.get_mut(n),
+                        VSlot::Set(n) => c.setters.get_mut(n),
+                    }) else {
                         continue;
                     };
                     if sig.ret_repr != ret {
@@ -1225,6 +1227,19 @@ impl<'a> Infer<'a> {
                             return Repr::Int;
                         }
                     }
+                }
+            }
+            // A static method is a top-level function under a key the class
+            // holds, so it goes through the same fixpoint an ordinary call
+            // does. Without this the call answered `F64` for a body the
+            // fixpoint had settled on an `i64`, and the caller then read the
+            // bits as a double: `class A { static m(): number { return 1 } }`
+            // printed 5e-324, which is the bits of 1. Every static method
+            // answering a number was wrong, and only a number, because that is
+            // the one type with two representations.
+            if let Some(cls) = self.class_value(&m.object) {
+                if let Some(key) = self.a.static_key(&cls, &prop) {
+                    return self.rp_named_call(&key, c);
                 }
             }
             let Some(Ty::Class(cname)) = obj_ty else { return self.rp_args(c) };

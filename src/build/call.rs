@@ -5,6 +5,7 @@
 //! the lowering is control flow rather than a call.
 
 use super::*;
+use crate::infer::VSlot;
 
 impl<'a> Builder<'a> {
     /// A call to a runtime helper. The table says whether it can throw, which
@@ -86,17 +87,17 @@ impl<'a> Builder<'a> {
     /// time, which is only sound because nothing can add an implementation
     /// after the compile. That is the closed world, and
     /// `benchmarks/dispatch/run.sh` measures what it is worth.
-    fn virtual_slot(&self, class: &str, prop: &str) -> Option<u32> {
+    pub(in crate::build) fn virtual_slot(&self, class: &str, member: &VSlot) -> Option<u32> {
         let ci = self.a.classes.get(class)?;
         if !ci.polymorphic {
             return None;
         }
-        if crate::infer::Infer::method_impls(self.a, class, prop).len() < 2 {
+        if crate::infer::Infer::method_impls(self.a, class, member).len() < 2 {
             return None;
         }
         // Slot zero is the class's release and slot one its finaliser, so
-        // declared methods start at two.
-        ci.vslots.iter().position(|s| s == prop).map(|i| i as u32 + 2)
+        // declared members start at two.
+        ci.vslots.iter().position(|s| s == member).map(|i| i as u32 + 2)
     }
 
     pub(in crate::build) fn call_with(&mut self, func: Callee, args: Vec<Operand>, ty: Ty, repr: Repr) -> RValue {
@@ -1942,7 +1943,7 @@ impl<'a> Builder<'a> {
                 };
                 let mut args = vec![recv.clone()];
                 args.extend(self.args_for(c, &sig)?);
-                let func = match self.virtual_slot(name, &prop) {
+                let func = match self.virtual_slot(name, &VSlot::Method(prop.clone())) {
                     Some(slot) => {
                         Callee::Virtual { recv, class: name.clone(), slot }
                     }

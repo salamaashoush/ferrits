@@ -424,7 +424,24 @@ impl<'a> Builder<'a> {
                 return err(self.file, span, format!("unknown class `{name}`"));
             };
             if let Some(g) = info.getters.get(prop).cloned() {
-                let rv = self.user_call(g.ll_name.clone(), vec![o], g.ret.clone(), g.ret_repr);
+                // A getter is as replaceable as a method, so it dispatches
+                // like one: `const a: A = new B()` reading `a.v` has to reach
+                // `B`'s. This was a direct call to whatever the static type
+                // declared, which answered the base's value for every
+                // overridden accessor in the program.
+                let member = crate::infer::VSlot::Get(prop.to_string());
+                // The receiver is both what the vtable is read from and the
+                // accessor's own first argument, which is how a method call
+                // passes it too.
+                let rv = match self.virtual_slot(name, &member) {
+                    Some(slot) => self.call_with(
+                        Callee::Virtual { recv: o.clone(), class: name.clone(), slot },
+                        vec![o],
+                        g.ret.clone(),
+                        g.ret_repr,
+                    ),
+                    None => self.user_call(g.ll_name.clone(), vec![o], g.ret.clone(), g.ret_repr),
+                };
                 return Ok(self.convert(rv, g.ret, g.ret_repr, &ty, repr));
             }
             let Some(index) = info.fields.iter().position(|f| f.name == prop) else {

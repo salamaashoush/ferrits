@@ -398,7 +398,13 @@ impl<'a> Builder<'a> {
         for el in &class.body.body {
             let ClassElement::PropertyDefinition(pd) = el else { continue };
             let Some(init) = &pd.value else { continue };
-            let Some(fname) = crate::infer::prop_name(&pd.key) else { continue };
+            // `field_name` rather than `prop_name`: a `#private` key is a
+            // `PrivateIdentifier`, which `prop_name` answers `None` for, so
+            // the initialiser beside it was skipped without a word.
+            // `class C { #v: number = 2 }` read back zero, and assigning the
+            // same field in the constructor worked, which is what made it look
+            // like a private-field read rather than a field-initialiser bug.
+            let Some(fname) = crate::infer::field_name(&pd.key) else { continue };
             let Some(index) = info.fields.iter().position(|f| f.name == fname) else {
                 continue;
             };

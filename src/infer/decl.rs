@@ -2871,11 +2871,9 @@ impl<'a> Infer<'a> {
             return;
         }
         let Some(base) = self.a.classes.get(name).and_then(|c| c.base.clone()) else {
-            let vslots: Vec<String> = {
+            let vslots: Vec<VSlot> = {
                 let c = &self.a.classes[name];
-                let mut m: Vec<String> = c.methods.keys().cloned().collect();
-                m.sort();
-                m
+                own_slots(c)
             };
             if let Some(c) = self.a.classes.get_mut(name) {
                 c.vslots = vslots;
@@ -2919,13 +2917,10 @@ impl<'a> Infer<'a> {
             c.ctor_min = b.ctor_min;
         }
         let mut slots = b.vslots;
-        let mut extra: Vec<String> = c
-            .methods
-            .keys()
-            .filter(|m| !slots.contains(m))
-            .cloned()
-            .collect();
-        extra.sort();
+        // A slot the base already has keeps the base's index, so a base-typed
+        // pointer reads the same entry whatever the object turns out to be.
+        let mut extra: Vec<VSlot> =
+            own_slots(c).into_iter().filter(|m| !slots.contains(m)).collect();
         slots.append(&mut extra);
         c.vslots = slots;
         c.polymorphic = true;
@@ -2967,15 +2962,13 @@ impl<'a> Infer<'a> {
     /// `methods` is flattened when a class is merged with its base, so a class
     /// that overrides nothing answers its base's symbol here and lands in the
     /// same entry.
-    pub fn method_impls(a: &Analysis, class: &str, method: &str) -> Vec<String> {
+    pub fn method_impls(a: &Analysis, class: &str, slot: &VSlot) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for name in &a.class_order {
             if !Self::derives_from(a, name, class) {
                 continue;
             }
-            let Some(sig) = a.classes.get(name).and_then(|c| c.methods.get(method)) else {
-                continue;
-            };
+            let Some(sig) = a.slot_sig(name, slot) else { continue };
             if !out.contains(&sig.ll_name) {
                 out.push(sig.ll_name.clone());
             }
@@ -3284,6 +3277,25 @@ pub(super) const UNDEFINED_JSON: &str = "`JSON.stringify` of `undefined` answers
 /// and the two do not conflict: one is the other with an optional left out.
 /// What conflicts is two orders that disagree about a property they both have,
 /// and that is what has no single answer.
+/// Every member of a class that a subclass could replace, in one order.
+///
+/// Sorted by name within each kind and the kinds in a fixed order, because the
+/// index is what a base-typed pointer reads and two runs of the compiler have
+/// to agree on it.
+fn own_slots(c: &ClassInfo) -> Vec<VSlot> {
+    let mut out: Vec<VSlot> = Vec::new();
+    let mut names: Vec<&String> = c.methods.keys().collect();
+    names.sort();
+    out.extend(names.iter().map(|n| VSlot::Method((*n).clone())));
+    let mut names: Vec<&String> = c.getters.keys().collect();
+    names.sort();
+    out.extend(names.iter().map(|n| VSlot::Get((*n).clone())));
+    let mut names: Vec<&String> = c.setters.keys().collect();
+    names.sort();
+    out.extend(names.iter().map(|n| VSlot::Set((*n).clone())));
+    out
+}
+
 fn merge_keys(a: &[String], b: &[String]) -> Option<Vec<String>> {
     if a == b {
         return Some(a.to_vec());
