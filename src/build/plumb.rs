@@ -26,6 +26,7 @@ impl<'a> Builder<'a> {
             unwind: Vec::new(),
             unwind_entry: Vec::new(),
             fn_thunks: std::collections::BTreeSet::new(),
+            discard: false,
             bound_envs: HashMap::default(),
             bound_thunks: std::collections::BTreeSet::new(),
             witnesses: std::collections::BTreeMap::new(),

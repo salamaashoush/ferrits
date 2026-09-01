@@ -207,6 +207,15 @@ pub struct Builder<'a> {
     /// slot holding the receiver. Shared so that two `c.m.bind(c)` in one
     /// program are two closures over one layout rather than two layouts.
     bound_envs: HashMap<String, u32>,
+    /// Whether the assignment about to be built is a statement, so what it
+    /// answers with is thrown away.
+    ///
+    /// JavaScript says `a[i] = v` answers `v`, and the place is where that
+    /// answer is read from. As a statement nobody reads it, and reading it
+    /// anyway is a load, a count and a release per store: on
+    /// `benchmarks/dispatch/alloc.ts` that was a retain and a release of the
+    /// element that had just been stored, with nothing between them.
+    discard: bool,
     /// The bound-method thunks already written, so a second `bind` of one
     /// method names the first rather than defining it again.
     bound_thunks: std::collections::BTreeSet<String>,

@@ -6,6 +6,9 @@
 #include "text.h"
 
 #include <pthread.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 [[noreturn]] void ts_oob(int64_t index, int64_t len) {
   fprintf(stderr, "tsllvm: array index %lld out of range (length %lld)\n",
@@ -107,12 +110,42 @@ void *tsi_xalloc_k(size_t n, [[maybe_unused]] enum TsAllocKind k) {
   return p;
 }
 
-// Nothing is ever freed (there is no GC yet), so object allocation is a
-// pointer bump inside 1 MiB chunks rather than a malloc call. Escaping objects
-// and rope nodes both come from here.
-#define TS_CHUNK (1u << 20)
+// Object allocation is a pointer bump inside a chunk rather than a malloc
+// call. Escaping objects and rope nodes both come from here.
+//
+// The chunk is two megabytes and aligned to two megabytes, which is what makes
+// the kernel able to back it with one page rather than five hundred and
+// twelve. It is not a memory decision, it is a translation one: five million
+// particles walked in an order that is not the order they were allocated in
+// spent 30.5 million of its 20 million reads in the page walker, against 3,633
+// for the same walk over one large mapping. A one-megabyte chunk can never be
+// a huge page whatever the system is set to, so this is the whole of the
+// difference. Nothing here is touched until it is written, so the reservation
+// is address space rather than memory and the resident size is unchanged.
+#define TS_CHUNK (2u << 20)
 static char *bump_ptr = NULL;
 static size_t bump_left = 0;
+
+// One chunk from the OS, aligned so it can be a huge page.
+//
+// `aligned_alloc` needs a size that is a multiple of the alignment, which
+// every caller here already gives it. Where it fails, plain `malloc` is the
+// answer that was there before and costs only the translations.
+// `noinline` because `raw_alloc` is inlined into every allocation site by the
+// link-time pass, and what decides whether it still is is how big it is. With
+// this body in line the whole allocator stopped being inlined and `alloc.ts`
+// paid a call and nineteen instructions an object, which is 36% of it.
+__attribute__((noinline, cold)) static char *bump_chunk(size_t bytes) {
+  size_t want = (bytes + (TS_CHUNK - 1)) & ~(size_t)(TS_CHUNK - 1);
+  char *p = aligned_alloc(TS_CHUNK, want);
+  if (!p) return malloc(bytes);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+  // Only asks. With `transparent_hugepage/enabled` at `always` the kernel has
+  // already decided, and at `madvise` this is what decides it.
+  (void)madvise(p, want, MADV_HUGEPAGE);
+#endif
+  return p;
+}
 
 // Segregated free lists over the bump chunks.
 //
@@ -177,13 +210,14 @@ static void *raw_alloc(size_t n) {  // `n` is already a multiple of TS_GRAIN
   if (n > bump_left) {
     bump_retire_tail();
     size_t chunk = n > TS_CHUNK ? n : TS_CHUNK;
-    bump_ptr = malloc(chunk);
+    bump_ptr = bump_chunk(chunk);
     if (!bump_ptr) {
       fputs("tsllvm: out of memory\n", stderr);
       exit(1);
     }
-    bump_left = chunk;
-    tsi_stat_reserve(chunk);
+    // What `bump_chunk` rounded up to, so the tail is not stranded.
+    bump_left = (chunk + (TS_CHUNK - 1)) & ~(size_t)(TS_CHUNK - 1);
+    tsi_stat_reserve(bump_left);
   }
   void *p = bump_ptr;
   bump_ptr += n;

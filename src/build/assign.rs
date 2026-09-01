@@ -156,6 +156,9 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn assign(&mut self, a: &'a AssignmentExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        // Taken rather than read, because the right hand side is built from
+        // here and an assignment inside it answers for itself.
+        let discard = std::mem::take(&mut self.discard);
         // A property backed by a setter is a call, not a store, so the target
         // is resolved before anything asks for a place it does not have.
         if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
@@ -450,6 +453,9 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Assign(place.clone(), rrv));
                 self.terminate(Term::Goto(join));
                 self.start(join);
+                if discard {
+                    return Ok(discarded());
+                }
                 let node = a.node_id();
                 let want = self.node_ty(node);
                 let wr = self.node_repr(node);
@@ -535,6 +541,14 @@ impl<'a> Builder<'a> {
             }
         };
         self.emit(StmtKind::Assign(place.clone(), rv));
+        if discard {
+            return Ok(discarded());
+        }
         Ok((RValue::Use(Operand::Copy(place)), ty, repr))
     }
+}
+
+/// What an assignment answers where nobody asked.
+fn discarded() -> (RValue, Ty, Repr) {
+    (RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int)
 }
