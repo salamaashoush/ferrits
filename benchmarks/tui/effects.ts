@@ -27,7 +27,7 @@ const argv = process.argv;
 const repeats = Number(argv[2] ?? "5");
 
 // Their canvas geometry, and their input: `LINES - 4` rows of `COLS - 10`.
-const t = new Terminal().open(false);
+const t = new Terminal().open("off");
 const ROWS = Math.max(1, t.area.h - 4);
 const COLS = Math.max(20, t.area.w - 10);
 const N = ROWS * COLS;

@@ -21,7 +21,7 @@ const FRAME = 1 / 30;
 
 const snap = sample();
 const ui = new Ui();
-const t = new Terminal().open(false);
+const t = new Terminal().open("off");
 
 t.draw((s) => draw(s, snap, ui, FRAME));
 

@@ -8,7 +8,7 @@
 import { Block, Constraint, Layout, List, ListState, Paragraph, Style, Color, Terminal }
   from "tsllvm:tui/widgets";
 
-const t = new Terminal().open(false);
+const t = new Terminal().open("off");
 const rows = ["alpha", "beta", "gamma", "delta"];
 const state = new ListState();
 state.select(1);

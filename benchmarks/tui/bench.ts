@@ -28,7 +28,7 @@ const body = wide
   ? "中文 the quick brown fox ⚠️ jumps over 👨‍👩‍👧 the lazy dog"
   : "the quick brown fox jumps over the lazy dog";
 
-const t = new Terminal().open(false);
+const t = new Terminal().open("off");
 const state = new ListState();
 
 const start = performance.now();

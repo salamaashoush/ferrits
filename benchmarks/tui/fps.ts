@@ -16,7 +16,7 @@ const argv = process.argv;
 const seconds = Number(argv[2] ?? "2");
 const mode = argv[3] ?? "partial";
 
-const t = new Terminal().open(false);
+const t = new Terminal().open("off");
 const area = t.area;
 let frames = 0;
 sines = new Array<number>(area.w);

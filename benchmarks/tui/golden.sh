@@ -44,6 +44,12 @@ for f in benchmarks/tui/scenes/*.ts; do
   if ! $BIN --release $mode "$f" -o "$work/$b" >/dev/null 2>"$work/err"; then
     echo "FAIL  $b (compile): $(sed -n 1p "$work/err")"; fail=1; continue
   fi
+  # A scene may have a file of keystrokes beside it, which is how the input
+  # path gets a gate at all: what a byte sequence decodes to is as much a
+  # contract as what a frame draws, and nothing else here can see it.
+  feed=benchmarks/tui/scenes/$b.keys
+  export TUI_FEED=""
+  [ -f "$feed" ] && TUI_FEED=$feed
   if ! python3 benchmarks/tui/onpty.py "$COLS" "$ROWS" "$TERM_NAME" "$work/$b" \
        > "$work/$b.raw" 2>"$work/$b.err"; then
     echo "FAIL  $b (run): $(sed -n 1p "$work/$b.err")"; fail=1; continue

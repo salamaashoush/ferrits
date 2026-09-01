@@ -10,7 +10,7 @@ import {
   Span, Sparkline, Style, Table, Tabs, Terminal, centred, rgb,
 } from "tsllvm:tui/widgets";
 
-const t = new Terminal().open(false);
+const t = new Terminal().open("off");
 const list = new ListState();
 list.select(1);
 const table = new ListState();

@@ -27,6 +27,11 @@ def run(argv, cols, rows, env=None, feed=b"", settle=0.10):
     os.close(slave)
     os.close(err_w)
     if feed:
+        # After the program has opened the terminal and put it in raw mode.
+        # Written before that, the bytes are still delivered -- the tty buffers
+        # them -- but they arrive through the line discipline the program is
+        # about to replace, and `\r` would become `\n` on the way.
+        time.sleep(0.25)
         os.write(master, feed)
 
     out = bytearray()
@@ -65,7 +70,15 @@ def run(argv, cols, rows, env=None, feed=b"", settle=0.10):
 if __name__ == "__main__":
     cols, rows = int(sys.argv[1]), int(sys.argv[2])
     term = sys.argv[3]
-    out, err, code = run(sys.argv[4:], cols, rows, env={"TERM": term, "COLORTERM": "truecolor"})
+    # A file of keystrokes to send once the program is up, for a scene about
+    # input rather than about drawing. Python's own escapes, so a test can
+    # write `\x1b[<0;5;5M` and mean the six bytes of a mouse report.
+    feed = b""
+    path = os.environ.get("TUI_FEED", "")
+    if path:
+        feed = open(path, "rb").read().decode("unicode_escape").encode("latin-1")
+    out, err, code = run(sys.argv[4:], cols, rows,
+                         env={"TERM": term, "COLORTERM": "truecolor"}, feed=feed)
     sys.stdout.buffer.write(out)
     sys.stderr.buffer.write(err)
     sys.exit(code)
