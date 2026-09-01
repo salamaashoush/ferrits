@@ -20,6 +20,7 @@ const PATH: string = "/socket";
 const FEED: string = "/feed";
 const MAX_PAYLOAD = 1024;
 const dec = new TextDecoder();
+const enc = new TextEncoder();
 
 function say(s: string): void {
   console.log(s);
@@ -196,6 +197,81 @@ app.on("listening", async () => {
   const page = await fetch("http://127.0.0.1:" + String(port) + "/hello");
   say("http " + (await page.text()));
 
+  // The other server shape, which here is a second `http.createServer`: what
+  // the file beside this uses is `serve`, a handler from a request to a
+  // response rather than a `request` listener, and there is no engine that
+  // has one. What a program sees of the difference is nothing, which is the
+  // point.
+  const fifth = (): void => {
+    const fast = http.createServer((req, res) => {
+      res.end("served:" + req.url);
+    });
+    fast.on("upgrade", (req, socket: net.Socket) => {
+      const target = req.url ?? "";
+      if (target !== "/ws") {
+        socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        return;
+      }
+      const key = String(req.headers["sec-websocket-key"] ?? "");
+      const accept = crypto.createHash("sha1").update(key + GUID).digest("base64");
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+          accept + "\r\n\r\n"
+      );
+      let buf = Buffer.alloc(0);
+      socket.on("error", () => {});
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        // Small masked frames only, which is every frame this round sends: a
+        // word of text and a close.
+        while (buf.length >= 6) {
+          const op = buf[0]! & 0x0f;
+          const len = buf[1]! & 0x7f;
+          if (len > 125 || buf.length < 6 + len) {
+            return;
+          }
+          const mask = buf.subarray(2, 6);
+          const body = Buffer.from(buf.subarray(6, 6 + len));
+          buf = buf.subarray(6 + len);
+          for (let i = 0; i < body.length; i++) {
+            body[i] = body[i]! ^ mask[i & 3]!;
+          }
+          if (op === 0x8) {
+            // The peer's close, answered and then the connection goes: node's
+            // `server.close()` waits for what is still open, so a socket left
+            // here is a process that never exits.
+            socket.write(frame(0x8, Uint8Array.from([0x03, 0xe8])));
+            socket.destroy();
+            return;
+          }
+          if (op === 0x1) {
+            socket.write(frame(0x1, enc.encode(dec.decode(body).toUpperCase())));
+          }
+        }
+      });
+    });
+    fast.on("listening", async () => {
+      const a2 = fast.address();
+      const p2 = a2 === null || typeof a2 === "string" ? 0 : a2.port;
+      const page = await fetch("http://127.0.0.1:" + String(p2) + "/page");
+      say("http " + (await page.text()));
+      const ws = new WebSocket("ws://127.0.0.1:" + String(p2) + "/ws");
+      ws.onopen = (): void => {
+        ws.send("over serve");
+      };
+      ws.onerror = (): void => {};
+      ws.onmessage = (ev: MessageEvent): void => {
+        say("client got " + String(ev.data));
+        ws.close(1000, "done");
+      };
+      ws.onclose = (): void => {
+        fast.close();
+        app.close();
+      };
+    });
+    fast.listen(0, "127.0.0.1");
+  };
+
   const fourth = (): void => {
     const ws = new WebSocket(base + "/feed");
     ws.onerror = (): void => {};
@@ -207,7 +283,7 @@ app.on("listening", async () => {
       clients.clear();
       const again = await fetch("http://127.0.0.1:" + String(port) + "/still-here");
       say("http " + (await again.text()) + " after the sockets closed");
-      app.close();
+      fifth();
     };
   };
 

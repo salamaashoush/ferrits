@@ -1234,7 +1234,27 @@ impl<'a> Infer<'a> {
                             "allowSynchronousEvents" | "autoPong"
                             | "clientTracking" | "skipUTF8Validation" => Ty::Bool,
                             "host" | "path" => Ty::Str,
-                            "server" => Ty::HttpServer,
+                            // Either shape of server this compiler has, which
+                            // are one `TsHttp` under two types: node's own,
+                            // and the one `serve` answers. A handshake is
+                            // taken before the handler or the `request`
+                            // listener sees it either way, so pages and
+                            // sockets share a port whichever was written.
+                            "server" => {
+                                let got = self.tc_expr(&p.value, Some(&Ty::HttpServer));
+                                if !matches!(got.inner(), Ty::HttpServer | Ty::Server) {
+                                    self.err(
+                                        p.value.span(),
+                                        format!(
+                                            "`new WebSocketServer`'s `server` is one this \
+                                             program already has, from `http.createServer`, \
+                                             `https.createServer` or `serve`; this is a `{}`",
+                                            self.a.show(&got)
+                                        ),
+                                    );
+                                }
+                                continue;
+                            }
                             // Which of the subprotocols a client offered this
                             // server takes. `ws` hands over a `Set` and takes
                             // `string | false`; this hands over the array a

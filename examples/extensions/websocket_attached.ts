@@ -23,8 +23,10 @@
 //     it, rather than deciding how much memory this process uses.
 //   `terminate` is the other half of `close`: no handshake, the connection
 //     goes now, and both ends see 1006 because there was no code on the wire.
-import http from "node:http";
+import http, { serve } from "node:http";
 import { WebSocketServer } from "ws";
+
+const dec = new TextDecoder();
 
 function say(s: string): void {
   console.log(s);
@@ -98,6 +100,36 @@ app.on("listening", async () => {
   const page = await fetch("http://127.0.0.1:" + String(port) + "/hello");
   say("http " + (await page.text()));
 
+  // Fifth: the other server shape. `serve` takes a handler from a request to
+  // a response rather than a `request` listener, and it is the faster of the
+  // two here; a handshake is taken before the handler sees it either way, so
+  // the same `{ server }` attaches to one.
+  const fifth = async (): Promise<void> => {
+    const fast = await serve(0, (req) => new Response("served:" + req.url), "127.0.0.1");
+    const sock = new WebSocketServer({ server: fast, path: "/ws" });
+    sock.on("connection", (s2) => {
+      s2.on("message", (d) => {
+        s2.send(dec.decode(d).toUpperCase());
+      });
+    });
+    const page = await fetch("http://127.0.0.1:" + String(fast.port) + "/page");
+    say("http " + (await page.text()));
+    const ws = new WebSocket("ws://127.0.0.1:" + String(fast.port) + "/ws");
+    ws.on("open", () => {
+      ws.send("over serve");
+    });
+    ws.on("error", () => {});
+    ws.on("message", (d) => {
+      say("client got " + dec.decode(d));
+      ws.close(1000, "done");
+    });
+    ws.on("close", async () => {
+      await sock.close();
+      await fast.close();
+      await app.close();
+    });
+  };
+
   // Fourth: the other server on the same port, which takes it by path.
   const fourth = (): void => {
     const ws = new WebSocket(base + "/feed");
@@ -108,7 +140,7 @@ app.on("listening", async () => {
       await feed.close();
       const again = await fetch("http://127.0.0.1:" + String(port) + "/still-here");
       say("http " + (await again.text()) + " after the sockets closed");
-      await app.close();
+      await fifth();
     });
   };
 

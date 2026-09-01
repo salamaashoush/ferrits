@@ -449,7 +449,10 @@ impl<'a> Builder<'a> {
             // port. Several may attach to one server, which is what `ws`
             // reaches `noServer` for.
             if let Some(e) = opts.and_then(|e| self.named_option(e, "server")) {
-                let (rv, ty, repr) = self.expr_as(e, &Ty::HttpServer, Repr::F64)?;
+                // Either server type, which are one `TsHttp` under two names
+                // and one counting pair: the checker has already refused
+                // anything that is neither.
+                let (rv, ty, repr) = self.expr(e)?;
                 let http = self.materialise(rv, ty, repr);
                 let rv = self.rt_call(
                     "ts_ws_server_attach",

@@ -884,6 +884,13 @@ that is what `ws` reaches `noServer` and `handleUpgrade` for, and written this
 way it needs no `Duplex` to pass around, which is the one thing this upgrade
 path does not have.
 
+`{ server }` takes **either server this compiler has**, which are one `TsHttp`
+under two types: node's own, from `http.createServer` or `https.createServer`,
+and the one `serve` answers. A handshake is taken before the handler or the
+`request` listener sees it either way, so pages and sockets share a port
+whichever shape was written, and a `wss://` server is `https.createServer` with
+the same attachment on it.
+
 `verifyClient` runs before there is a socket, so a handshake it refuses is a
 400 and no `connection` event, and it is handed the request, which is where a
 token, a cookie or an `authorization` field is read from. `handleProtocols` is
