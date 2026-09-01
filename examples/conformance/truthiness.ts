@@ -90,3 +90,31 @@ console.log(0 / 0 ? "t" : "f");
 const empty: string[] = [];
 const bag: Record<string, string> = {};
 console.log(empty ? "t" : "f", bag ? "t" : "f");
+
+// A `number` that may be absent, which is the one shape whose falsy values a
+// pointer test cannot answer: it is a double with two spare NaN payloads
+// standing for the absence rather than a box, so `0` and `NaN` have to come
+// out false alongside it and not merely "present". `a[i]` over a number array
+// is the ordinary way to hold one.
+function level(n: number | undefined): string {
+  if (n) {
+    return "n=" + String(n);
+  }
+  return "falsy";
+}
+const levels: number[] = [0, 1, -0, 2];
+for (let i = 0; i < 5; i++) {
+  console.log(level(levels[i]));
+}
+console.log(level(NaN), level(undefined), level(0));
+
+const maybeZero: number | undefined = 0;
+const maybeNull: number | null = 0;
+console.log(maybeZero ? "t" : "f", maybeNull ? "t" : "f");
+console.log(maybeZero || 99, maybeZero ?? 99);
+console.log(String(maybeZero && 99));
+let counted: number | undefined = 0;
+while (counted) {
+  counted = undefined;
+}
+console.log("while did not run:", counted === 0);

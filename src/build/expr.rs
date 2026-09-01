@@ -2358,12 +2358,26 @@ impl<'a> Builder<'a> {
             self.start(join);
             return Operand::Copy(Place::Local(out));
         }
+        // A `number` that may be absent is a double with two spare NaN
+        // payloads standing for the absence rather than a box, so it is asked
+        // exactly what a `number` is asked and nothing more: both payloads are
+        // NaNs, NaN is falsy, and so absent, zero and NaN come out false
+        // together. Comparing it against the absent payload the way a pointer
+        // is compared against null made `0` and `NaN` truthy, which is the
+        // answer JavaScript gives for neither, and `if (a[i])` over a number
+        // array is the shape that finds it.
+        // A `number | undefined` is a double whatever representation a plain
+        // `number` was given, the two payloads being NaNs, so the width comes
+        // from the type here rather than from what was selected for the local.
+        let opt_num = ty.is_opt() && ty.inner().is_num();
+        let num = ty.is_num() || opt_num;
+        let doubles = opt_num || self.operand_repr(&o) == Repr::F64;
         // Everything else compares against its own zero, which for a pointer is
         // null and for a number is the zero of whichever representation it is
         // held in.
-        let zero = if ty.is_ptr() || ty.is_opt() {
+        let zero = if (ty.is_ptr() || ty.is_opt()) && !num {
             Const::Undef
-        } else if self.operand_repr(&o) == Repr::Int {
+        } else if !doubles {
             Const::Int(0)
         } else {
             Const::F64(0)
@@ -2377,7 +2391,7 @@ impl<'a> Builder<'a> {
         // answers that it is there. Only a double can be one, and `x == x` is
         // the ordered test that rules it out. LLVM folds the pair back into
         // one `fcmp one`.
-        if ty.is_num() && self.operand_repr(&o) == Repr::F64 {
+        if num && doubles {
             let ordered = self.into_temp(
                 RValue::Binary(BinOp::Eq, o.clone(), o),
                 Ty::Bool,
