@@ -6,10 +6,7 @@ class Right extends Base2 {}
 
 const N = 100000000;
 const xs: Base2[] = [];
-for (let i = 0; i < 64; i++) {
-  if (i % 2 === 0) xs.push(new Left(i));
-  else xs.push(new Right(i));
-}
+for (let i = 0; i < 64; i++) xs.push(i % 2 === 0 ? new Left(i) : new Right(i));
 const start = Date.now();
 let s = 0;
 for (let i = 0; i < N; i++) if (xs[i & 63]! instanceof Left) s += 1;

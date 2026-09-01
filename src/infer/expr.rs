@@ -584,6 +584,22 @@ impl<'a> Infer<'a> {
                 self.either(c.span, &a, &b)
             }
             Expression::AssignmentExpression(a) => {
+                // `X.prototype.m = f` and `globalThis.n = v`, which are what a
+                // polyfill does when its guard did not fold. Both used to be
+                // refused as an undefined identifier: `String` is not a value
+                // here, so the message named the binding, the fallback type
+                // cascaded into the right side, and one line of source
+                // reported nine errors none of which said what the program had
+                // done. This says it once and says what would fix it.
+                if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
+                    if let Some(msg) = self.extension_write(m) {
+                        self.err(m.span, msg);
+                        // The right side is still typed, so a mistake inside
+                        // it is still reported; what is skipped is checking it
+                        // against a target that does not exist.
+                        return self.tc_expr(&a.right, None);
+                    }
+                }
                 let target = self.tc_target(&a.left);
                 match a.operator {
                     AssignmentOperator::Assign => {
@@ -1157,6 +1173,52 @@ impl<'a> Infer<'a> {
                 self.err(b.span, format!("operator `{}` is not supported", op.as_str()));
                 Ty::Num
             }
+        }
+    }
+
+    /// The message for a write that would extend a surface this compiler laid
+    /// out, or `None` where the target is an ordinary property.
+    fn extension_write(&self, m: &StaticMemberExpression<'a>) -> Option<String> {
+        let prop = m.property.name.as_str();
+        // `globalThis.x = v`, where `globalThis` is not a value here at all.
+        if let Expression::Identifier(id) = &m.object {
+            if matches!(id.name.as_str(), "globalThis" | "global") {
+                return Some(format!(
+                    "a program cannot add `{prop}` to `{}`; the global surface is fixed \
+                     when the program is compiled. `typeof {prop}`, `\"{prop}\" in \
+                     globalThis` and `{}.{prop}` are answered at compile time, so a \
+                     feature test around this write folds and the write is never reached",
+                    id.name, id.name
+                ));
+            }
+        }
+        // `X.prototype.m = f`.
+        let Expression::StaticMemberExpression(inner) = &m.object else { return None };
+        if inner.property.name.as_str() != "prototype" {
+            return None;
+        }
+        let Expression::Identifier(base) = &inner.object else { return None };
+        let base = base.name.as_str();
+        let surface = format!("{base}.prototype");
+        if !crate::api::has_surface(&surface) {
+            return Some(format!(
+                "`{surface}` is not a surface this compiler has, so there is nothing \
+                 for `{prop}` to be added to"
+            ));
+        }
+        let file = format!("src/api/{}.rs", base.to_lowercase());
+        match crate::api::surface_has(&surface, prop) {
+            Some(true) => Some(format!(
+                "a program cannot assign to `{surface}.{prop}`; the surface is fixed when \
+                 the program is compiled, and `{prop}` is already built. A polyfill \
+                 guarded by `\"{prop}\" in {surface}` folds to nothing here, which is \
+                 the shape that works"
+            )),
+            _ => Some(format!(
+                "a program cannot add `{prop}` to `{surface}`; the surface is fixed when \
+                 the program is compiled. `{prop}` is not built here, and the line that \
+                 would build it goes in {file}"
+            )),
         }
     }
 
@@ -1746,6 +1808,20 @@ impl<'a> Infer<'a> {
     /// neither stands in for the other the answer is both. Before there was a
     /// general union that was an error; now it is the type it always was.
     fn either(&mut self, span: Span, a: &Ty, b: &Ty) -> Ty {
+        // Two classes in one hierarchy are their nearest common base. A union
+        // of them would be a second way to say a relationship the layouts
+        // already have, and there is no tag to tell the members apart with:
+        // `cond ? new Left(n) : new Right(n)` is a `Base`, which is the same
+        // answer `Base[]` holding both of them gives.
+        if let (Ty::Class(x), Ty::Class(y)) = (a.inner(), b.inner()) {
+            let mut cur = Some(x.clone());
+            while let Some(n) = cur {
+                if crate::infer::Infer::derives_from(&self.a, y, &n) {
+                    return Ty::Class(n);
+                }
+                cur = self.a.classes.get(&n).and_then(|c| c.base.clone());
+            }
+        }
         let mut n = Nullish { null: false, undef: false };
         let mut lits: Vec<String> = Vec::new();
         let mut members: Vec<Ty> = Vec::new();
