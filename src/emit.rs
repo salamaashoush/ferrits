@@ -116,6 +116,7 @@ pub struct Emitter<'a> {
     /// written once every function is emitted, because writing one can ask for
     /// another: a class holding an object holding a string.
     drops: std::collections::BTreeMap<String, FieldOwner>,
+    finalizes: std::collections::BTreeMap<String, FieldOwner>,
     /// Cell releases asked for, by the type each cell holds.
     cells: std::collections::BTreeMap<String, Ty>,
     /// The retains a tagged type needs written, by symbol.
@@ -218,6 +219,7 @@ impl<'a> Emitter<'a> {
             retains: std::collections::BTreeMap::new(),
             fast_math: false,
             drops: std::collections::BTreeMap::new(),
+            finalizes: std::collections::BTreeMap::new(),
             cells: std::collections::BTreeMap::new(),
             union_tables: std::collections::BTreeSet::new(),
             builds_unknown: false,
@@ -378,10 +380,21 @@ impl<'a> Emitter<'a> {
             if !c.polymorphic {
                 continue;
             }
-            // Slot zero is the release. A base-typed pointer has to run the
-            // derived class's, or it releases the wrong fields and hands the
-            // allocator the wrong size.
-            let mut entries = vec![format!("ptr @{}", self.layout_drop(&FieldOwner::Class(c.name.clone())))];
+            // Slot zero is the release and slot one the finaliser, which is
+            // the same work without the count: a base-typed pointer has to run
+            // the derived class's either way, or it releases the wrong fields
+            // and hands the allocator the wrong size.
+            //
+            // Two entries rather than one because the count is the same
+            // instruction for every class and the fields are not. `emit_release`
+            // decrements inline and reaches slot one only on the release that
+            // took the count to zero, so a live object costs no call at all and
+            // the pair around a borrowed receiver folds away.
+            let owner = FieldOwner::Class(c.name.clone());
+            let mut entries = vec![
+                format!("ptr @{}", self.layout_drop(&owner)),
+                format!("ptr @{}", self.layout_finalize(&owner)),
+            ];
             entries.extend(c
                 .vslots
                 .iter()
@@ -487,7 +500,18 @@ impl<'a> Emitter<'a> {
                 seeds.insert(entry.name.trim_start_matches('@').to_string());
             }
         }
-        self.unwinding = crate::mir::unwinding_bodies(bodies, &seeds);
+        // The implementations a vtable slot can reach, for the fixpoint. A
+        // borrow of `self.a` rather than of `self`, so the closure and the
+        // assignment do not overlap.
+        let a = self.a;
+        let virt = |class: &str, slot: u32| -> Vec<String> {
+            let Some(ci) = a.classes.get(class) else { return Vec::new() };
+            let Some(m) = slot.checked_sub(2).and_then(|i| ci.vslots.get(i as usize)) else {
+                return Vec::new();
+            };
+            crate::infer::Infer::method_impls(a, class, m)
+        };
+        self.unwinding = crate::mir::unwinding_bodies(bodies, &seeds, &virt);
         for b in bodies {
             let text = self.function(b);
             // A body can ask for a constant while it is being written, and the
@@ -597,12 +621,23 @@ impl<'a> Emitter<'a> {
                 .filter(|(k, _)| !written.contains(*k))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            if pending.is_empty() && cells.is_empty() {
+            let fins: Vec<(String, FieldOwner)> = self
+                .finalizes
+                .iter()
+                .filter(|(k, _)| !written.contains(*k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if pending.is_empty() && cells.is_empty() && fins.is_empty() {
                 break;
             }
             for (sym, owner) in pending {
                 written.insert(sym);
                 let text = self.layout_drop_body(&owner);
+                m.push_str(&text);
+            }
+            for (sym, owner) in fins {
+                written.insert(sym);
+                let text = self.layout_finalize_body(&owner);
                 m.push_str(&text);
             }
             for (sym, inner) in cells {
@@ -1596,6 +1631,48 @@ impl<'a> Emitter<'a> {
         sym
     }
 
+    /// The symbol for a layout's finaliser, which is its release with the
+    /// count already known to have reached zero.
+    fn layout_finalize(&mut self, owner: &FieldOwner) -> String {
+        let sym = finalize_symbol(owner);
+        self.finalizes.insert(sym.clone(), owner.clone());
+        sym
+    }
+
+    /// Release every counted field and hand the block back, without touching
+    /// the count.
+    ///
+    /// Only a class in a hierarchy has one, and only because its release is
+    /// the one thing here that cannot be settled statically. The decrement is
+    /// the same instruction whichever class this turns out to be, so it is
+    /// emitted at the release site; what is left for the vtable is the part
+    /// that genuinely differs, and it runs once per object rather than once
+    /// per reference.
+    fn layout_finalize_body(&mut self, owner: &FieldOwner) -> String {
+        let sym = finalize_symbol(owner);
+        let (fields, size) = self.layout_fields(owner);
+        let saved = std::mem::take(&mut self.body);
+        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+
+        self.rt_used("ts_free");
+        for (i, ty, cell) in fields {
+            let fp = self.field_ptr("%p", i, owner);
+            let v = self.t();
+            self.line(format!("{v} = load ptr, ptr {fp}"));
+            if cell {
+                self.emit_cell_release(&v, &ty);
+            } else {
+                self.emit_release(&v, &ty);
+            }
+        }
+        self.line(format!("call void @ts_free(ptr %p, i64 {size})"));
+        self.line("ret void");
+
+        let body = std::mem::replace(&mut self.body, saved);
+        self.tmp = saved_tmp;
+        format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{body}}}\n")
+    }
+
     /// Release every counted field, then hand the block back.
     ///
     /// The compiler knows the layout, so this is specialised rather than a
@@ -2058,6 +2135,100 @@ impl<'a> Emitter<'a> {
         Some(sym)
     }
 
+    /// The implementations a virtual call could reach, when there are few
+    /// enough of them to be worth testing for by name.
+    ///
+    /// `None` where the set is too wide to unroll: past a handful the compares
+    /// cost more than the indirect call saves, and each arm is a copy of the
+    /// callee the inliner may take.
+    fn speculable(&self, class: &str, slot: u32) -> Option<Vec<String>> {
+        const MOST: usize = 3;
+        let ci = self.a.classes.get(class)?;
+        let method = ci.vslots.get(slot.checked_sub(2)? as usize)?;
+        let names = crate::infer::Infer::method_impls(self.a, class, method);
+        (names.len() >= 2 && names.len() <= MOST).then_some(names)
+    }
+
+    /// A chain of compares against the implementations, each arm a direct call.
+    ///
+    /// The arguments are already evaluated, so they are shared rather than
+    /// recomputed per arm. An `invoke` keeps its unwind edge in every arm: the
+    /// pad releases what is live at this program point and that is the same
+    /// set whichever implementation runs, and it reads through the frame
+    /// slots rather than through phis, so extra predecessors cost it nothing.
+    fn speculate(
+        &mut self,
+        f: &str,
+        names: &[String],
+        parts: &[String],
+        ret_ll: &str,
+    ) -> (String, String) {
+        let n = self.tmp;
+        let join = format!("sj{n}");
+        let inv = self.invoke.take();
+        let void = ret_ll == "void";
+        let mut arms: Vec<(String, String)> = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let sym = name.trim_start_matches('@');
+            let last = i + 1 == names.len();
+            // The last one is whatever is left, so it is not tested for:
+            // nothing can add an implementation after the compile.
+            let here = if last {
+                format!("sn{n}_{}", i - 1)
+            } else {
+                let eq = self.t();
+                self.line(format!("{eq} = icmp eq ptr {f}, @{sym}"));
+                let taken = format!("sd{n}_{i}");
+                self.line(format!("br i1 {eq}, label %{taken}, label %sn{n}_{i}"));
+                let _ = writeln!(self.body, "{taken}:");
+                taken
+            };
+            let args = parts.join(", ");
+            match &inv {
+                None => {
+                    if void {
+                        self.line(format!("call void @{sym}({args})"));
+                    } else {
+                        let t = self.t();
+                        self.line(format!("{t} = call {ret_ll} @{sym}({args})"));
+                        arms.push((t, here));
+                    }
+                    self.line(format!("br label %{join}"));
+                }
+                Some((_, pad)) => {
+                    let head = if void {
+                        String::new()
+                    } else {
+                        let t = self.t();
+                        arms.push((t.clone(), here));
+                        format!("{t} = ")
+                    };
+                    self.line(format!(
+                        "{head}invoke {ret_ll} @{sym}({args}) to label %{join} unwind label %{pad}"
+                    ));
+                }
+            }
+            if !last {
+                let _ = writeln!(self.body, "sn{n}_{i}:");
+            }
+        }
+        let _ = writeln!(self.body, "{join}:");
+        let out = if void {
+            String::new()
+        } else {
+            let t = self.t();
+            let phi: Vec<String> =
+                arms.iter().map(|(v, l)| format!("[ {v}, %{l} ]")).collect();
+            self.line(format!("{t} = phi {ret_ll} {}", phi.join(", ")));
+            t
+        };
+        if let Some((cont, _)) = inv {
+            self.line(format!("br label %{cont}"));
+            let _ = writeln!(self.body, "{cont}:");
+        }
+        (out, if void { "void".into() } else { ret_ll.into() })
+    }
+
     fn emit_release(&mut self, v: &str, ty: &Ty) {
         if let Some((_, drop)) = crate::rc::counting_ops(ty) {
             self.rt_used(drop);
@@ -2067,33 +2238,43 @@ impl<'a> Emitter<'a> {
         let Some(owner) = self.layout_of(ty) else { return };
         // A class in a hierarchy is released through its vtable: the static
         // type may be a base, and the derived class has more fields and a
-        // bigger block.
+        // bigger block. A class with no descendant is not that case however
+        // polymorphic it is, because there is one layout it can be, so it
+        // takes the ordinary direct release and the count folds with whatever
+        // took it.
         if let FieldOwner::Class(c) = &owner {
-            if self.a.classes.get(c).is_some_and(|i| i.polymorphic) {
-                let notnull = self.t();
-                self.line(format!("{notnull} = icmp ne ptr {v}, null"));
-                // `null` is a singleton shaped like a string, not an instance,
-                // so field zero of it is a header word rather than a vtable.
-                // Reading it and calling through it is a jump to address zero.
-                let notnull = if ty.nullish().is_some_and(|n| n.null) {
-                    let notsingleton = self.t();
-                    self.line(format!("{notsingleton} = icmp ne ptr {v}, {NULL_VALUE}"));
-                    let both = self.t();
-                    self.line(format!("{both} = and i1 {notnull}, {notsingleton}"));
-                    both
-                } else {
-                    notnull
-                };
+            if self.a.classes.get(c).is_some_and(|i| i.polymorphic)
+                && crate::infer::Infer::has_descendant(self.a, c)
+            {
+                // The decrement first, and inline. It is the same instruction
+                // for every class in the hierarchy, so putting it behind the
+                // call cost every release an indirect jump the optimiser
+                // cannot see through: it spilled live registers around it and
+                // could not pair the increment a borrowed receiver had just
+                // done with the decrement here. Now a release that does not
+                // free costs no call at all, and only the object's last one
+                // reaches the vtable.
+                //
+                // `ts_obj_release` answers zero for a null pointer and for the
+                // `null` singleton, whose header reads as persistent, so
+                // neither reaches the load below.
+                self.rt_used("ts_obj_release");
+                let dead = self.t();
+                self.line(format!("{dead} = call i32 @ts_obj_release(ptr {v})"));
+                let last = self.t();
+                self.line(format!("{last} = icmp ne i32 {dead}, 0"));
                 let live = format!("vd{}", self.tmp);
                 let after = format!("vda{}", self.tmp);
-                self.line(format!("br i1 {notnull}, label %{live}, label %{after}"));
+                self.line(format!("br i1 {last}, label %{live}, label %{after}"));
                 let _ = writeln!(self.body, "{live}:");
                 let vp = self.t();
                 self.line(format!("{vp} = getelementptr inbounds %C.{c}, ptr {v}, i32 0, i32 0"));
                 let vt = self.t();
                 self.line(format!("{vt} = load ptr, ptr {vp}"));
+                let fp = self.t();
+                self.line(format!("{fp} = getelementptr inbounds ptr, ptr {vt}, i64 1"));
                 let f = self.t();
-                self.line(format!("{f} = load ptr, ptr {vt}"));
+                self.line(format!("{f} = load ptr, ptr {fp}"));
                 self.line(format!("call void {f}(ptr {v})"));
                 self.line(format!("br label %{after}"));
                 let _ = writeln!(self.body, "{after}:");
@@ -3246,6 +3427,19 @@ impl<'a> Emitter<'a> {
                     let (v, ll) = self.operand(b, a);
                     parts.push(format!("{ll} {v}"));
                 }
+                // Every implementation this call could reach is known, so a
+                // small set of them is a compare and a direct call rather than
+                // a jump the optimiser cannot follow. What that buys is not
+                // the branch, which the indirect call predicts just as well;
+                // it is that a direct callee inlines, and the two-instruction
+                // method bodies this is usually dispatching to disappear.
+                //
+                // The last arm needs no test. Nothing can add an
+                // implementation after the compile, so if it is none of the
+                // others it is that one.
+                if let Some(names) = self.speculable(class, *slot) {
+                    return self.speculate(&f, &names, &parts, ret_ll);
+                }
                 if ret_ll == "void" {
                     self.call_line("", &format!("void {f}({})", parts.join(", ")));
                     return (String::new(), "void".into());
@@ -3671,6 +3865,15 @@ fn drop_symbol(owner: &FieldOwner) -> String {
         FieldOwner::Union(i) => format!("ts.drop.U.{i}"),
         FieldOwner::Sum(i) => format!("ts.drop.Sum.{i}"),
         FieldOwner::Unknown => "ts.drop.Unknown".to_string(),
+    }
+}
+
+/// The symbol for a layout's finaliser, which is its release with the count
+/// already spent. Only a class in a hierarchy gets one.
+fn finalize_symbol(owner: &FieldOwner) -> String {
+    match owner {
+        FieldOwner::Class(c) => format!("ts.fin.C.{c}"),
+        _ => format!("ts.fin.{}", drop_symbol(owner).trim_start_matches("ts.drop.")),
     }
 }
 

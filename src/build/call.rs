@@ -77,22 +77,26 @@ impl<'a> Builder<'a> {
     ///
     /// A class with no subclass anywhere in the program is called directly
     /// however many `virtual`-looking methods it declares, which is what makes
-    /// the common case free.
+    /// the common case free. So is a class with subclasses that all inherit
+    /// this particular method: what decides the call is how many
+    /// implementations of *this name* a receiver of this type could reach, not
+    /// whether the hierarchy has more than one member.
+    ///
+    /// Both are whole-program answers and neither is checked again at run
+    /// time, which is only sound because nothing can add an implementation
+    /// after the compile. That is the closed world, and
+    /// `benchmarks/dispatch/run.sh` measures what it is worth.
     fn virtual_slot(&self, class: &str, prop: &str) -> Option<u32> {
         let ci = self.a.classes.get(class)?;
         if !ci.polymorphic {
             return None;
         }
-        let derived = self
-            .a
-            .class_order
-            .iter()
-            .any(|n| n != class && crate::infer::Infer::derives_from(self.a, n, class));
-        if !derived {
+        if crate::infer::Infer::method_impls(self.a, class, prop).len() < 2 {
             return None;
         }
-        // Slot zero is the class's release, so declared methods start at one.
-        ci.vslots.iter().position(|s| s == prop).map(|i| i as u32 + 1)
+        // Slot zero is the class's release and slot one its finaliser, so
+        // declared methods start at two.
+        ci.vslots.iter().position(|s| s == prop).map(|i| i as u32 + 2)
     }
 
     pub(in crate::build) fn call_with(&mut self, func: Callee, args: Vec<Operand>, ty: Ty, repr: Repr) -> RValue {

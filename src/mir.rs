@@ -203,19 +203,28 @@ impl Body {
 /// a fixpoint over the call graph: a body unwinds if it throws, if it calls a
 /// runtime helper that throws, or if it calls anything that does.
 ///
-/// A call through a closure or a vtable is assumed to unwind. The callee is
-/// not known here, and being wrong in that direction only costs optimisation.
+/// A call through a closure is assumed to unwind. The callee is not known
+/// here, and being wrong in that direction only costs optimisation. A call
+/// through a vtable is not that case: `impls` answers every implementation it
+/// could reach, so they join the fixpoint like any direct call and a hierarchy
+/// whose methods do not throw keeps `nounwind`. That matters more than it
+/// sounds: an `invoke` cannot be speculated into direct calls, so assuming the
+/// worst here cost the whole of `emit.rs`'s devirtualisation.
 /// `extra` names functions that are not bodies here and do unwind, which is
 /// what a wasm export's wrapper is: a trap throws, and a caller that keeps
 /// `nounwind` loses the landing pad the `try` around it needs. They are seeds
 /// rather than an afterthought because the fixpoint has to carry them up the
 /// call graph like any other.
-pub fn unwinding_bodies(bodies: &[Body], extra: &HashSet<String>) -> HashSet<String> {
-    let mut calls: HashMap<&str, Vec<&str>> = HashMap::default();
+pub fn unwinding_bodies(
+    bodies: &[Body],
+    extra: &HashSet<String>,
+    impls: &dyn Fn(&str, u32) -> Vec<String>,
+) -> HashSet<String> {
+    let mut calls: HashMap<&str, Vec<String>> = HashMap::default();
     let mut unwinds: HashSet<String> = extra.clone();
 
     for body in bodies {
-        let mut direct: Vec<&str> = Vec::new();
+        let mut direct: Vec<String> = Vec::new();
         let mut seed = false;
         for blk in &body.blocks {
             if matches!(blk.term, Term::Throw { .. } | Term::Resume) {
@@ -236,7 +245,7 @@ pub fn unwinding_bodies(bodies: &[Body], extra: &HashSet<String>) -> HashSet<Str
             for c in callees {
                 match c {
                     Callee::Static(n) | Callee::Lambda { func: n, .. } => {
-                        direct.push(n.trim_start_matches('@'));
+                        direct.push(n.trim_start_matches('@').to_string());
                     }
                     Callee::Runtime(n) => {
                         if crate::rt::find(n).is_some_and(|r| r.unwinds()) {
@@ -246,7 +255,18 @@ pub fn unwinding_bodies(bodies: &[Body], extra: &HashSet<String>) -> HashSet<Str
                     // A method reached through a witness is whatever the value
                     // that crossed into it declares, which is not known here.
                     Callee::Bound { .. } => seed = true,
-                    Callee::Virtual { .. } | Callee::Closure(_) => seed = true,
+                    Callee::Virtual { class, slot, .. } => {
+                        let names = impls(class, *slot);
+                        // An empty answer is a slot this cannot resolve, which
+                        // is the old behaviour and the safe one.
+                        if names.is_empty() {
+                            seed = true;
+                        }
+                        for n in names {
+                            direct.push(n.trim_start_matches('@').to_string());
+                        }
+                    }
+                    Callee::Closure(_) => seed = true,
                     Callee::Intrinsic(..) => {}
                 }
             }
@@ -269,7 +289,7 @@ pub fn unwinding_bodies(bodies: &[Body], extra: &HashSet<String>) -> HashSet<Str
             if unwinds.contains(*caller) {
                 continue;
             }
-            if callees.iter().any(|c| unwinds.contains(*c)) {
+            if callees.iter().any(|c| unwinds.contains(c.as_str())) {
                 unwinds.insert((*caller).to_string());
                 changed = true;
             }

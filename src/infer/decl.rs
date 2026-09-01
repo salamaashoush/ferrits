@@ -2944,6 +2944,45 @@ impl<'a> Infer<'a> {
         false
     }
 
+    /// Whether any other class in the program inherits from this one.
+    ///
+    /// A polymorphic class with no descendant carries a vtable because its
+    /// base has one, and a value of that exact type still needs no dispatch:
+    /// there is one layout it can be and one release that can run.
+    pub fn has_descendant(a: &Analysis, class: &str) -> bool {
+        a.class_order
+            .iter()
+            .any(|n| n != class && Self::derives_from(a, n, class))
+    }
+
+    /// The distinct implementations of `method` a receiver of this static type
+    /// could reach, as the symbols they lower to.
+    ///
+    /// One entry means the call is exact however many subclasses there are,
+    /// which is the common shape: a hierarchy usually overrides a few of its
+    /// methods and inherits the rest. Asking per method rather than per class
+    /// is what keeps the inherited ones direct, and a direct call is worth
+    /// several times the indirect one because it inlines.
+    ///
+    /// `methods` is flattened when a class is merged with its base, so a class
+    /// that overrides nothing answers its base's symbol here and lands in the
+    /// same entry.
+    pub fn method_impls(a: &Analysis, class: &str, method: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for name in &a.class_order {
+            if !Self::derives_from(a, name, class) {
+                continue;
+            }
+            let Some(sig) = a.classes.get(name).and_then(|c| c.methods.get(method)) else {
+                continue;
+            };
+            if !out.contains(&sig.ll_name) {
+                out.push(sig.ll_name.clone());
+            }
+        }
+        out
+    }
+
     /// Struct size depends on field representations, so it is recomputed after
     /// the fixpoint settles.
     pub fn finish_layouts(a: &mut Analysis) {

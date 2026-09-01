@@ -975,9 +975,10 @@ fn reaches(body: &Body, from: LocalId, of: LocalId) -> bool {
 /// sentence. `--rc-check` poisons a freed block, so a borrow that outlived its
 /// element traps rather than reading rubbish.
 fn mark_element_borrows(body: &mut Body) {
+    let live_out = live_out_sets(body);
     for b in 0..body.blocks.len() as BlockId {
         for seed in element_borrow_seeds(body, b) {
-            let Some(group) = borrow_group(body, b, seed) else { continue };
+            let Some(group) = borrow_group(body, b, seed, &live_out) else { continue };
             for l in group {
                 body.locals[l as usize].borrowed = true;
                 body.locals[l as usize].borrows = Some(seed.1);
@@ -1004,19 +1005,40 @@ fn element_borrow_seeds(body: &Body, b: BlockId) -> Vec<(usize, LocalId)> {
 
 /// Every local the seeded value flows into by a bare copy, or `None` where any
 /// of them is used in a way the elision cannot account for.
-fn borrow_group(body: &Body, b: BlockId, seed: (usize, LocalId)) -> Option<Vec<LocalId>> {
+fn borrow_group(
+    body: &Body,
+    b: BlockId,
+    seed: (usize, LocalId),
+    live_out: &HashMap<BlockId, HashSet<LocalId>>,
+) -> Option<Vec<LocalId>> {
     let (at, container) = seed;
     let stmts = &body.blocks[b as usize].stmts;
     let StmtKind::Assign(Place::Local(root), _) = &stmts[at].kind else { return None };
     let mut group = vec![*root];
 
+    // Whether the run may cross a call. Two things have to hold and both are
+    // about the container rather than the callee: nothing outside this body
+    // can name it, so no call can pop or splice it, and it is still live where
+    // the block ends, so nothing released it while the borrow was open. A hot
+    // loop satisfies both, which is the shape this is for: `xs[i].m()` was
+    // paying an increment and a decrement a turn for a reference the array
+    // held throughout.
+    let across_calls = confined(body, container)
+        && live_out.get(&b).is_some_and(|s| s.contains(&container));
+
     // The value may pass through temporaries on its way to the name the
     // program gave it, and each of those is the same borrow.
     let mut last = at;
     for (i, st) in stmts.iter().enumerate().skip(at + 1) {
-        // A call may pop, splice or reassign the container, and a store
-        // through an index may replace the very element being borrowed.
-        if statement_calls(&st.kind) || stores_through_index(&st.kind) {
+        // A store through an index may replace the very element being
+        // borrowed, and a call may pop, splice or reassign the container
+        // unless it provably cannot reach it.
+        if stores_through_index(&st.kind) {
+            break;
+        }
+        if statement_calls(&st.kind)
+            && !(across_calls && !reads_any(&st.kind, &[container]))
+        {
             break;
         }
         match &st.kind {
@@ -1048,10 +1070,124 @@ fn borrow_group(body: &Body, b: BlockId, seed: (usize, LocalId)) -> Option<Vec<L
 
     // Every read has to be inside the run just walked. One outside it is past
     // a call, in another block, or after the container changed.
-    if !reads_confined(body, b, last, &group) {
+    if !reads_confined(body, b, last, &group, container, across_calls) {
         return None;
     }
     Some(group)
+}
+
+/// Whether anything outside this body could name the container.
+///
+/// To pop, splice or reassign an array, something has to hold it. So a call
+/// cannot disturb one this function made and never let out, and an element
+/// borrowed across that call is still the array's to keep alive.
+///
+/// Every mention of the local has to be one of four shapes: the single
+/// definition that makes it, an index either way, its length, and an argument
+/// to a runtime helper. The last is the one worth stating: the convention is
+/// that a helper borrows what it is passed, and a helper that keeps a
+/// reference keeps it by storing through a slot, which is a store this test
+/// sees and refuses. Anything else, being copied to another local included,
+/// answers no.
+///
+/// `--rc-check` poisons a freed block, so a borrow this let through wrongly
+/// traps at the read rather than reading rubbish.
+fn confined(body: &Body, container: LocalId) -> bool {
+    // Every local that may name the same array. The builder brings one into
+    // being through a temporary and a move, so asking only about the name the
+    // program wrote would miss where it came from.
+    let mut alias = vec![container];
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                let StmtKind::Assign(Place::Local(d), RValue::Use(o)) = &st.kind else {
+                    continue;
+                };
+                let Some(src) = o.local() else { continue };
+                for (a, b) in [(*d, src), (src, *d)] {
+                    if alias.contains(&a) && !alias.contains(&b) {
+                        alias.push(b);
+                        grew = true;
+                    }
+                }
+            }
+        }
+    }
+    if alias.iter().any(|l| body.params.contains(l)) {
+        return false;
+    }
+
+    let mut made = false;
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let (reads, write) = statement_effects(&st.kind);
+            let names = |l: &LocalId| alias.contains(l);
+            if !reads.iter().any(names) && !write.is_some_and(|w| names(&w)) {
+                continue;
+            }
+            if write.is_some_and(|w| names(&w)) {
+                let StmtKind::Assign(_, rv) = &st.kind else { return false };
+                match rv {
+                    // The null every counted local starts as, and a move from
+                    // somewhere else that names the same array.
+                    RValue::Use(o) => {
+                        if !(matches!(o, Operand::Const(Const::Undef))
+                            || o.local().is_some_and(|l| names(&l)))
+                        {
+                            return false;
+                        }
+                    }
+                    // Something that makes a container rather than naming one
+                    // that already exists.
+                    RValue::Array { .. } | RValue::Call { func: Callee::Runtime(_), .. } => {
+                        made = true;
+                        if reads.iter().any(names) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+                continue;
+            }
+            if !mention_is_confining(&st.kind, &alias) {
+                return false;
+            }
+        }
+        if terminator_reads(&blk.term).iter().any(|l| alias.contains(l))
+            && !matches!(&blk.term, Term::Call { func: Callee::Runtime(_), .. })
+        {
+            return false;
+        }
+    }
+    made
+}
+
+/// The uses that leave a container unreachable from anywhere else: an index
+/// either way, its length, and an argument to a runtime helper.
+fn mention_is_confining(k: &StmtKind, alias: &[LocalId]) -> bool {
+    let names = |l: LocalId| alias.contains(&l);
+    let rv = match k {
+        StmtKind::Assign(Place::Index { base, index }, rv) => {
+            // Storing into it is fine. Storing it into itself is not.
+            return names(*base)
+                && !index.local().is_some_and(names)
+                && !rvalue_touches(rv, alias);
+        }
+        StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rv,
+        _ => return false,
+    };
+    match rv {
+        RValue::Load(Place::Index { base, index }) => {
+            names(*base) && !index.local().is_some_and(names)
+        }
+        RValue::Len(o) => o.local().is_some_and(names),
+        // A helper borrows what it is handed, and one that keeps a reference
+        // keeps it by storing through a slot, which is a store this sees.
+        RValue::Call { func: Callee::Runtime(_), .. } => true,
+        _ => false,
+    }
 }
 
 /// Whether a statement can run arbitrary code.
@@ -1099,7 +1235,14 @@ fn rvalue_touches(rv: &RValue, group: &[LocalId]) -> bool {
 
 /// Whether every read of the group in the whole body falls inside this block,
 /// at or before `last`.
-fn reads_confined(body: &Body, b: BlockId, last: usize, group: &[LocalId]) -> bool {
+fn reads_confined(
+    body: &Body,
+    b: BlockId,
+    last: usize,
+    group: &[LocalId],
+    container: LocalId,
+    across_calls: bool,
+) -> bool {
     for (bi, blk) in body.blocks.iter().enumerate() {
         for (i, st) in blk.stmts.iter().enumerate() {
             if !reads_any(&st.kind, group) {
@@ -1109,8 +1252,16 @@ fn reads_confined(body: &Body, b: BlockId, last: usize, group: &[LocalId]) -> bo
                 return false;
             }
         }
-        if terminator_reads(&blk.term).iter().any(|l| group.contains(l)) {
-            return false;
+        let ends = terminator_reads(&blk.term);
+        if ends.iter().any(|l| group.contains(l)) {
+            // The block's own terminator may read the borrow when it is a call
+            // that cannot reach the container. That is the common case rather
+            // than a corner: a method call on an element ends its block,
+            // because a call that can unwind is a terminator here.
+            let ok = across_calls && bi as BlockId == b && !ends.contains(&container);
+            if !ok {
+                return false;
+            }
         }
     }
     true
