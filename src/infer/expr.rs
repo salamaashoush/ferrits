@@ -410,6 +410,28 @@ impl<'a> Infer<'a> {
             Expression::BinaryExpression(b) => self.tc_binary(b),
             // `a || b` evaluates to one of its operands, not to a boolean.
             Expression::LogicalExpression(l) => {
+                // The same fold the loader made when it decided which imports
+                // to collect. `if (isBun) { ... }` is the statement arm below;
+                // this is what the identical test looks like once a minifier
+                // has been over it, which is how every polyfill that ships is
+                // written: `"trimStart" in String.prototype || (...)`.
+                //
+                // Neither side is checked when the fold decides it. What the
+                // test names are this compiler's own constants rather than the
+                // program's values, `globalThis` not being a value here at
+                // all, and the side it kills is code for another runtime.
+                if let Some(decided) = crate::loader::fold_bool(&l.left) {
+                    let live = match l.operator {
+                        LogicalOperator::And => Some(decided),
+                        LogicalOperator::Or => Some(!decided),
+                        LogicalOperator::Coalesce => None,
+                    };
+                    match live {
+                        Some(true) => return self.tc_expr(&l.right, hint),
+                        Some(false) => return Ty::Bool,
+                        None => {}
+                    }
+                }
                 let lt = self.tc_expr(&l.left, hint);
                 if !(matches!(lt, Ty::Bool | Ty::Num | Ty::Str) || lt.is_opt() || lt.is_ptr()) {
                     self.err(l.left.span(), format!("`{}` is not usable as a condition", self.a.show(&lt)));
@@ -488,6 +510,14 @@ impl<'a> Infer<'a> {
                 }
             }
             Expression::ConditionalExpression(c) => {
+                // The arm a runtime check cannot reach is not typed, for the
+                // reason the `if` and the `&&` are not: the loader did not
+                // read what it imports. This is the third spelling of one
+                // test, and a minifier writes all three from the same source.
+                if let Some(live) = crate::loader::fold_bool(&c.test) {
+                    let taken = if live { &c.consequent } else { &c.alternate };
+                    return self.tc_expr(taken, hint);
+                }
                 self.tc_cond(&c.test);
                 let saved = self.narrow(&c.test, true);
                 // An arm that is an empty list says nothing about what it

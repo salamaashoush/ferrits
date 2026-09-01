@@ -1082,6 +1082,23 @@ pub fn global_typeof(name: &str) -> Option<&'static str> {
     TABLE.iter().find(|(n, _)| *n == name).map(|(_, t)| *t)
 }
 
+/// Whether a surface this compiler declares has a working member by that name.
+///
+/// `"trimStart" in String.prototype` is how a polyfill asks, and it is the
+/// same question `global_typeof` answers for a name on the global object. The
+/// answer comes from the one table, so what the fold claims and what a call to
+/// the member would do cannot disagree.
+///
+/// `None` for a surface not declared here, which leaves the branch to be
+/// walked. A member declared and not built answers `false`, which is the
+/// truthful reading: the program cannot call it either.
+pub fn surface_has(surface: &str, name: &str) -> Option<bool> {
+    if !surfaces().contains(surface) {
+        return None;
+    }
+    Some(find(surface, name).is_some_and(|m| !matches!(m.lower, Lower::Todo)))
+}
+
 /// `node:fs` and `fs` name the same module; anything else is not one we have.
 pub fn normalise(spec: &str) -> Option<&'static str> {
     let bare = spec.trim_start_matches("node:");

@@ -957,13 +957,22 @@ fn fold_binary(b: &BinaryExpression<'_>) -> Option<bool> {
         BinaryOperator::StrictEquality | BinaryOperator::Equality => true,
         BinaryOperator::StrictInequality | BinaryOperator::Inequality => false,
         // `"Bun" in globalThis`, which is how `std-env` asks and is not a
-        // comparison at all.
+        // comparison at all, and `"trimStart" in String.prototype`, which is
+        // how a polyfill asks the same thing about a method. Every polyfill
+        // bundle that ships is written the second way, guarding an assignment
+        // this compiler refuses; folding the guard is what stops the refusal
+        // firing for a member that is already here.
         BinaryOperator::In => {
             let Expression::StringLiteral(name) = &b.left else { return None };
-            if !is_global_this(&b.right) {
+            let name = name.value.as_str();
+            if is_global_this(&b.right) {
+                return crate::api::global_typeof(name).map(|t| t != "undefined");
+            }
+            let (obj, prop) = static_member(&b.right)?;
+            if prop != "prototype" {
                 return None;
             }
-            return crate::api::global_typeof(name.value.as_str()).map(|t| t != "undefined");
+            return crate::api::surface_has(&format!("{obj}.prototype"), name);
         }
         _ => return None,
     };

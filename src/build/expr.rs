@@ -2038,6 +2038,24 @@ impl<'a> Builder<'a> {
     /// has to be evaluated at its own type rather than at the result type: the
     /// whole point of the test is that the left is the wider one.
     fn logical(&mut self, l: &'a LogicalExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        // The side a runtime check cannot reach is not built, because the
+        // loader never read what it imports and the checker never typed it.
+        // All three ask `loader::fold_bool`, so a side cannot be alive for one
+        // of them and dead for another.
+        if let Some(decided) = crate::loader::fold_bool(&l.left) {
+            match l.operator {
+                LogicalOperator::And if decided => return self.expr(&l.right),
+                LogicalOperator::Or if !decided => return self.expr(&l.right),
+                LogicalOperator::Coalesce => {}
+                _ => {
+                    return Ok((
+                        RValue::Use(Operand::Const(Const::Bool(decided))),
+                        Ty::Bool,
+                        Repr::Int,
+                    ))
+                }
+            }
+        }
         let node = node_id_of_logical(l);
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
@@ -2271,6 +2289,12 @@ impl<'a> Builder<'a> {
     }
 
     fn conditional(&mut self, c: &'a ConditionalExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        // The arm a runtime check cannot reach is not built. All three of the
+        // loader, the checker and this ask `loader::fold_bool`, so an arm
+        // cannot be alive for one of them and dead for another.
+        if let Some(live) = crate::loader::fold_bool(&c.test) {
+            return self.expr(if live { &c.consequent } else { &c.alternate });
+        }
         let node = node_id_of_cond(c);
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
