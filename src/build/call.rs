@@ -742,6 +742,14 @@ impl<'a> Builder<'a> {
             }
             args.push(Operand::Const(Const::Int(given as i64)));
         }
+        // A base with no constructor and no field initialisers has no body to
+        // run, so there is no symbol to call: `abstract class S { abstract m() }`
+        // and a subclass writing `super()` named one that was never emitted.
+        // `has_ctor` is the same question the constructor builder asks before
+        // emitting one, so the two cannot disagree.
+        if !info.has_ctor {
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64));
+        }
         let rv = self.user_call(format!("ts.{base}.ctor"), args, Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
         Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
