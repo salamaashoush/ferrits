@@ -385,7 +385,18 @@ impl<'a> Builder<'a> {
             return Ok(self.convert(rv, Ty::Num, Repr::F64, &ty, repr));
         }
 
-        if prop == "length" {
+        // Only where the type has a length of its own. A class or an object
+        // may declare a `length` of its own and it is an ordinary field or
+        // getter, so this arm answers for the types that have one built in and
+        // falls through for everything else; matching the name first made
+        // `class Box { get length() { ... } }` an error naming the MIR
+        // builder, which is not where the property was.
+        if prop == "length"
+            && matches!(
+                base,
+                Ty::Str | Ty::Array(_) | Ty::TypedArray(_) | Ty::MatchResult | Ty::Tuple(_)
+            )
+        {
             // A length is a plain integer whatever the surrounding expression
             // wants it as, so it is produced as one and widened after. Claiming
             // the wanted type here would hand a raw i64 to something expecting
@@ -399,12 +410,7 @@ impl<'a> Builder<'a> {
                 Ty::Tuple(items) => {
                     RValue::Use(Operand::Const(Const::Int(items.len() as i64)))
                 }
-                other => {
-                    return err(self.file, 
-                        span,
-                        format!("`{other}.length` is not supported yet in the MIR builder"),
-                    )
-                }
+                _ => unreachable!("the match above is the same list"),
             };
             return Ok(self.convert(rv, Ty::Num, Repr::Int, &ty, repr));
         }
