@@ -2036,6 +2036,51 @@ impl<'a> Infer<'a> {
                         }
                     }
                 };
+                // A parameter in scope stands for whatever the instantiation
+                // bound it to, and it shadows a type of the same name, which
+                // is what `T` means inside the declaration that named it.
+                if let Some(t) = self.type_params.iter().rev().find_map(|s| s.get(&n)) {
+                    return t.clone();
+                }
+                let file = self.file as usize;
+                if self.generic_aliases[file].contains_key(&n)
+                    || self.generic_shapes[file].contains_key(&n)
+                {
+                    return self.instantiate(&n, r);
+                }
+                if let Some(k) = self.a.enum_scope[file].get(&n) {
+                    return self.a.enums[k].ty();
+                }
+                if let Some(i) = self.shape_by_name[file].get(&n) {
+                    return self.a.shape_ty(*i);
+                }
+                if let Some(k) = self.class_key(&n) {
+                    return Ty::Class(k.clone());
+                }
+                // `Box<string>`, which is a class of its own: one field list,
+                // one vtable and one set of methods per set of arguments.
+                if self.generic_classes[file].contains_key(&n) {
+                    let written: Vec<&'a TSType<'a>> = match &r.type_arguments {
+                        Some(a) => a.params.iter().collect(),
+                        None => Vec::new(),
+                    };
+                    return self.class_ref(r.span, &n, &written).unwrap_or(Ty::Num);
+                }
+                // An alias written in another file names types in that file's
+                // scope, so it is resolved there rather than here.
+                if let Some((from, body)) = self.aliases[file].get(&n).copied() {
+                    let save = self.file;
+                    self.file = from;
+                    let t = self.resolve(body);
+                    self.file = save;
+                    return t;
+                }
+                // The names this compiler gives types of its own, after every
+                // name the program declared: a `type Event = ...` of its own is
+                // that type and not the Web platform's, which is the rule
+                // TypeScript follows and the rule the value side already
+                // followed. Reading these first made `Response`, `Event` and
+                // every other builtin name unusable as a name of one's own.
                 // A typed array takes no type argument: its element width is
                 // the name.
                 if let Some(p) = crate::ty::Prim::from_name(&n) {
@@ -2216,45 +2261,6 @@ impl<'a> Infer<'a> {
                         };
                     }
                     _ => {}
-                }
-                // A parameter in scope stands for whatever the instantiation
-                // bound it to, and it shadows a type of the same name, which
-                // is what `T` means inside the declaration that named it.
-                if let Some(t) = self.type_params.iter().rev().find_map(|s| s.get(&n)) {
-                    return t.clone();
-                }
-                let file = self.file as usize;
-                if self.generic_aliases[file].contains_key(&n)
-                    || self.generic_shapes[file].contains_key(&n)
-                {
-                    return self.instantiate(&n, r);
-                }
-                if let Some(k) = self.a.enum_scope[file].get(&n) {
-                    return self.a.enums[k].ty();
-                }
-                if let Some(i) = self.shape_by_name[file].get(&n) {
-                    return self.a.shape_ty(*i);
-                }
-                if let Some(k) = self.class_key(&n) {
-                    return Ty::Class(k.clone());
-                }
-                // `Box<string>`, which is a class of its own: one field list,
-                // one vtable and one set of methods per set of arguments.
-                if self.generic_classes[file].contains_key(&n) {
-                    let written: Vec<&'a TSType<'a>> = match &r.type_arguments {
-                        Some(a) => a.params.iter().collect(),
-                        None => Vec::new(),
-                    };
-                    return self.class_ref(r.span, &n, &written).unwrap_or(Ty::Num);
-                }
-                // An alias written in another file names types in that file's
-                // scope, so it is resolved there rather than here.
-                if let Some((from, body)) = self.aliases[file].get(&n).copied() {
-                    let save = self.file;
-                    self.file = from;
-                    let t = self.resolve(body);
-                    self.file = save;
-                    return t;
                 }
                 self.err(r.span, format!("unknown type `{n}`"));
                 Ty::Num

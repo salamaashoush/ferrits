@@ -401,7 +401,7 @@ impl<'a> Builder<'a> {
                     // replaces the last assignment rather than adding to it.
                     let args = self.table_args(
                         spec,
-                        &[v.clone()],
+                        std::slice::from_ref(&v),
                         1,
                         Some(&recv),
                         Some(t.inner()),

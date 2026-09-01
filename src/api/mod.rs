@@ -581,9 +581,8 @@ macro_rules! members {
 const fn bare(name: &'static str) -> &'static str {
     let b = name.as_bytes();
     if b.len() > 2 && b[0] == b'r' && b[1] == b'#' {
-        match name.split_at(2) {
-            (_, rest) => rest,
-        }
+        let (_, rest) = name.split_at(2);
+        rest
     } else {
         name
     }

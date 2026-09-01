@@ -1,3 +1,8 @@
+// bun-diverges: bun's `WebSocket` defaults `binaryType` to its own
+// `"nodebuffer"` where node and the standard say `"blob"`. Node is the
+// contract, and the line is worth printing: what a socket does with a binary
+// frame before a program says anything is the default, and `MessageEvent.data`
+// is a different type under each of the three names.
 // engines-only: the same conversation as `websocket.ts`, with the half node
 // does not have written out.
 //

@@ -9,8 +9,11 @@
 
 use super::*;
 
+/// One of the three: the helper that answers it and the type it comes back as.
+type Reader = (&'static str, fn() -> Ty);
+
 /// The three, in the order `runtime/event.h` numbers them.
-const READERS: [(&str, fn() -> Ty); 3] = [
+const READERS: [Reader; 3] = [
     ("ts_event_data_str", || Ty::Str),
     ("ts_event_data_buffer", || Ty::ArrayBuffer),
     ("ts_event_data_blob", || Ty::Blob),

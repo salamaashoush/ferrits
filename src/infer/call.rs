@@ -867,6 +867,13 @@ impl<'a> Infer<'a> {
         // `new WASI({ version, args, env, preopens, returnOnExit })`. The
         // options are node's own, and each is checked here because what a
         // module can reach is decided by them: `preopens` is the sandbox.
+        // A class the program declared wins its name, exactly as it does in a
+        // type annotation. The arms below are what a program that declared
+        // none reaches, and reading them first made every builtin name
+        // unusable as a class of one's own.
+        if self.a.classes.contains_key(&cname) {
+            return self.tc_new_class(cname, n);
+        }
         if cname == "WASI" {
             self.tc_wasi_options(n);
             return Ty::Wasi;
@@ -2028,6 +2035,15 @@ impl<'a> Infer<'a> {
             self.err(n.span, why.to_string());
             return Ty::Num;
         }
+        self.tc_new_class(cname, n)
+    }
+
+    /// `new C(...)` for a class the program declares.
+    ///
+    /// Split out so a class whose name a builtin also has can reach it before
+    /// the arms above: `class Response {}` is that class and not the runtime's,
+    /// which is the rule a type annotation follows too.
+    fn tc_new_class(&mut self, cname: String, n: &'a NewExpression<'a>) -> Ty {
         let Some(info) = self.a.classes.get(&cname) else {
             if crate::api::has_surface(&cname) {
                 self.err(n.span, format!("`{cname}` is declared but not implemented yet"));
@@ -2071,6 +2087,7 @@ impl<'a> Infer<'a> {
         }
         Ty::Class(cname)
     }
+
 
 
     /// A call on a surface the table names, whether it was reached through a

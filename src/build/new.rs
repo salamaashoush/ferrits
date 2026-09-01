@@ -226,6 +226,12 @@ impl<'a> Builder<'a> {
                 },
             },
         };
+        // A class the program declared wins its name, exactly as it does in a
+        // type annotation and in `tc_new`. The arms below are what a program
+        // that declared none reaches.
+        if self.a.classes.contains_key(&cname) {
+            return self.new_class_expr(cname, n);
+        }
         if cname == "AbortController" {
             let rv = self.rt_call_pure("ts_signal_new");
             self.used_rt.insert("ts_signal_new");
@@ -1102,6 +1108,19 @@ impl<'a> Builder<'a> {
             self.collection_init(&recv, init, &ty, &kty, &vty, n.span)?;
             return Ok((RValue::Use(recv), ty, Repr::F64));
         }
+        self.new_class_expr(cname, n)
+    }
+
+    /// `new C(...)` for a class the program declares.
+    ///
+    /// Split out so a class whose name a builtin also has can reach it before
+    /// the arms above, which is the same rule `tc_new` follows: the two halves
+    /// are written by hand and have to agree about which one a name means.
+    fn new_class_expr(
+        &mut self,
+        cname: String,
+        n: &'a NewExpression<'a>,
+    ) -> R<(RValue, Ty, Repr)> {
         let Some(info) = self.a.classes.get(&cname).cloned() else {
             return err(self.file, n.span, format!("`new {cname}` is not supported yet in the MIR builder"));
         };
@@ -1154,4 +1173,5 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Eval(call));
         Ok((RValue::Use(obj), ty, Repr::F64))
     }
+
 }
