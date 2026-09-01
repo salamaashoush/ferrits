@@ -919,6 +919,8 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::WasmMemory
         | Ty::Wasi
         | Ty::Readline
+        | Ty::Hash
+        | Ty::Hmac
         | Ty::MatchResult
         | Ty::TextDecoder
         | Ty::TextEncoder

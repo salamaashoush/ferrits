@@ -192,6 +192,15 @@ pub enum Ty {
     /// A `node:readline` interface, which is a descriptor, the lines read off
     /// it that nothing has taken yet, and whoever is waiting for one.
     Readline,
+    /// `createHash(alg)` and `createHmac(alg, key)`, which are one BoringSSL
+    /// context each and one runtime object under two types.
+    ///
+    /// Separate types for the reason `Socket` and `Listener` are: node gives
+    /// `copy` to a `Hash` and not to an `Hmac`, and a keyed digest is not
+    /// interchangeable with an unkeyed one wherever one is passed on. What the
+    /// split buys is that `createHmac("sha256", k).copy()` does not compile.
+    Hash,
+    Hmac,
     /// A wasm module's linear memory, as the object node hands out for one.
     ///
     /// Not an `ArrayBuffer`, though that is what the bytes are. `memory.grow`
@@ -898,6 +907,8 @@ impl std::fmt::Display for Ty {
             Ty::WasmMemory => f.write_str("WebAssembly.Memory"),
             Ty::Wasi => f.write_str("WASI"),
             Ty::Readline => f.write_str("Interface"),
+            Ty::Hash => f.write_str("Hash"),
+            Ty::Hmac => f.write_str("Hmac"),
             Ty::MatchResult => f.write_str("RegExpMatchArray"),
             Ty::StrLit(v) => write!(f, "\"{v}\""),
             Ty::BoolLit(v) => write!(f, "{v}"),
@@ -1008,6 +1019,10 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::WasmMemory, Some("WebAssembly.Memory.prototype"), ("ts_wasm_mem_dup", "ts_wasm_mem_drop"), "@ts_elem_wasm_mem"),
     b(Ty::Wasi, Some("WASI.prototype"), ("ts_wasi_dup", "ts_wasi_drop"), "@ts_elem_wasi"),
     b(Ty::Readline, Some("Interface.prototype"), ("ts_readline_dup", "ts_readline_drop"), "@ts_elem_readline"),
+    // One `TsHash` under both, so one counting pair: which context it holds is
+    // the object's own business and not the type's.
+    b(Ty::Hash, Some("Hash.prototype"), ("ts_hash_dup", "ts_hash_drop"), "@ts_elem_hash"),
+    b(Ty::Hmac, Some("Hmac.prototype"), ("ts_hash_dup", "ts_hash_drop"), "@ts_elem_hash"),
 ];
 
 /// The row for a type, where it is one of these.

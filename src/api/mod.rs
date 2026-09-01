@@ -323,6 +323,16 @@ macro_rules! t {
             "utf8".into(),
         ])
     };
+    // The three spellings a digest is written in. Node's `digest` takes
+    // node's whole encoding list, and the rest of it is either the raw bytes
+    // under a name (`latin1`, `binary`) or a decode of a digest as text
+    // (`utf8`, `ascii`), neither of which is a string this runtime can hold
+    // faithfully. Naming the three is what turns the others into an error
+    // naming them rather than a string that is wrong in the high bytes.
+    // Sorted, because `StrSet` holds its members that way.
+    ($r:expr, DigestEnc) => {
+        Ty::StrSet(vec!["base64".into(), "base64url".into(), "hex".into()])
+    };
     ($r:expr, Num) => { Ty::Num };
     ($r:expr, Bool) => { Ty::Bool };
     ($r:expr, Void) => { Ty::Void };
@@ -351,6 +361,8 @@ macro_rules! t {
     ($r:expr, SearchParams) => { Ty::SearchParams };
     ($r:expr, RegExp) => { Ty::RegExp };
     ($r:expr, Readline) => { Ty::Readline };
+    ($r:expr, Hash) => { Ty::Hash };
+    ($r:expr, Hmac) => { Ty::Hmac };
     ($r:expr, MatchResult) => { Ty::MatchResult };
     // What a listener taking a failure is handed. The program's own `Error`,
     // which is the one the runtime lays out from `ts_set_error_layout`.

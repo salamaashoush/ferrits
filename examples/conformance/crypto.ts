@@ -1,6 +1,6 @@
 // `node:crypto`, the part that is built: one-shot digests, random bytes and a
 // constant-time comparison. Everything here has to be byte-identical to node.
-import { hash, randomUUID, randomBytes, timingSafeEqual, getRandomValues } from "node:crypto";
+import { hash, randomUUID, randomBytes, timingSafeEqual, getRandomValues, createHash, createHmac } from "node:crypto";
 
 const enc = new TextEncoder();
 
@@ -62,6 +62,65 @@ try {
 // each engine's own, so what is compared is that it threw.
 try {
   console.log(hash("not-a-digest", abc));
+  console.log("never reached");
+} catch (e) {
+  console.log("refused:", e instanceof Error);
+}
+
+// The streaming pair. `createHash(a).update(b).digest()` written as one
+// expression is reduced to the one-shot above and never builds an object; the
+// answers have to be the same either way, which is what the pairs below check.
+console.log(createHash("sha256").update("abc").digest("hex"));
+console.log(createHash("sha256").update(abc).digest("hex"));
+console.log(createHash("sha512").update("abc").digest("hex"));
+console.log(createHash("md5").update("").digest("hex"));
+
+const streamed = createHash("sha256");
+streamed.update("a");
+streamed.update("b");
+streamed.update(enc.encode("c"));
+console.log("streamed:", streamed.digest("hex"));
+
+// The three spellings of one digest.
+console.log(createHash("sha256").update("abc").digest("base64"));
+console.log(createHash("sha256").update("abc").digest("base64url"));
+const raw = createHash("sha1").update("abc").digest();
+console.log("bytes:", raw.length, raw[0], raw[19]);
+
+// A forked state, which hashes a common prefix once.
+const prefix = createHash("sha256");
+prefix.update("ab");
+const forked = prefix.copy();
+prefix.update("c");
+forked.update("d");
+console.log("copy:", prefix.digest("hex"));
+console.log("copy:", forked.digest("hex"));
+
+// RFC 4231's second test case, and the same key given as bytes.
+console.log(createHmac("sha256", "Jefe").update("what do ya want for nothing?").digest("hex"));
+console.log(createHmac("sha256", enc.encode("Jefe")).update("what do ya want for nothing?").digest("hex"));
+console.log(createHmac("sha512", "key").update(abc).digest("base64"));
+
+const keyed = createHmac("sha256", "key");
+keyed.update("one");
+keyed.update("two");
+console.log("hmac streamed:", keyed.digest("hex"));
+
+// Node finalises the object on `digest`, so a second call throws rather than
+// answering the same bytes again.
+const spent = createHash("sha256");
+spent.update("x");
+spent.digest("hex");
+try {
+  spent.digest("hex");
+  console.log("never reached");
+} catch (e) {
+  console.log("digest twice:", e instanceof Error);
+}
+
+// A digest name neither engine knows, from the streaming half too.
+try {
+  createHash("not-a-digest").update("x").digest("hex");
   console.log("never reached");
 } catch (e) {
   console.log("refused:", e instanceof Error);

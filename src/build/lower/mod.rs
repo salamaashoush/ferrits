@@ -59,6 +59,7 @@ pub mod collection;
 pub mod dict;
 pub mod regex;
 pub mod console;
+pub mod crypto;
 pub mod date;
 pub mod event;
 pub mod fs;

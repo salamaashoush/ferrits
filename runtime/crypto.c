@@ -20,9 +20,15 @@
 
 #include <openssl/crypto.h>
 #include <openssl/digest.h>
+#include <openssl/hmac.h>
 #include <openssl/mem.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
+
+// `runtime/bytes.c`'s, which is what `Buffer.toString("base64")` already
+// writes with. A digest spelled in base64 is the same encoding, so it is the
+// same encoder rather than a second one here.
+TsString *ts_bytes_to_base64(TsArray *a, int32_t url, int32_t omit_padding);
 
 // ------------------------------------------------------------------ digests
 
@@ -199,4 +205,193 @@ int32_t ts_crypto_timing_safe_equal(TsArray *a, TsArray *b) {
   }
   if (a->len == 0) return 1;
   return CRYPTO_memcmp(a->data, b->data, (size_t)a->len) == 0 ? 1 : 0;
+}
+
+// --------------------------------------------------- streaming hash and hmac
+
+// `createHash(alg).update(x).digest()`, which is what most code writes.
+//
+// One object over both, because the two differ in which BoringSSL context
+// they hold and in nothing else a caller can see. `update` and `digest` are
+// one implementation each rather than two that would drift.
+//
+// The one-shot chain does not reach here at all: `createHash(a).update(b)
+// .digest()` written as one expression is reduced to `EVP_Digest` by
+// `src/build/lower/crypto.rs`, so a context is allocated only where the
+// program keeps the object and feeds it more than once.
+typedef struct TsHash {
+  int32_t rc;
+  int32_t kind;
+  const EVP_MD *md;
+  // Exactly one of these is set. `EVP_MD_CTX` for a digest, `HMAC_CTX` for a
+  // keyed one; BoringSSL has no single context that does both.
+  EVP_MD_CTX *ctx;
+  HMAC_CTX *hctx;
+} TsHash;
+
+void ts_hash_dup(void *p) {
+  TsHash *h = p;
+  if (!h || h->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (h->rc < 0) rc_fail("dup of a hash whose count is already negative", h);
+  if (h->kind != TS_OBJ_HASH)
+    rc_fail("dup of a hash with a corrupt kind, probably already freed", h);
+#endif
+  h->rc++;
+}
+
+void ts_hash_drop(void *p) {
+  TsHash *h = p;
+  if (!h || h->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (h->rc < 0) rc_fail("drop of a hash whose count is already negative", h);
+  if (h->kind != TS_OBJ_HASH)
+    rc_fail("drop of a hash with a corrupt kind, probably already freed", h);
+#endif
+  if (--h->rc > 0) return;
+  if (h->ctx) EVP_MD_CTX_free(h->ctx);
+  if (h->hctx) HMAC_CTX_free(h->hctx);
+  ts_free(h, (int64_t)sizeof(TsHash));
+}
+
+TS_ELEM_OPS(ts_elem_hash, void, ts_hash_dup, ts_hash_drop);
+
+static TsHash *hash_alloc(const EVP_MD *md) {
+  TsHash *h = ts_alloc((int64_t)sizeof(TsHash));
+  memset(h, 0, sizeof *h);
+  h->rc = 1;
+  h->kind = TS_OBJ_HASH;
+  h->md = md;
+  return h;
+}
+
+// A digest whose `digest` has already been called. Node keeps the object and
+// throws on the next use rather than answering the same bytes again, and a
+// program can see the difference, so the freed context is the flag.
+[[noreturn]] static void already_called(void) {
+  tsi_throw_named("Error", "Digest already called");
+}
+
+void *ts_hash_new(TsString *alg) {
+  const EVP_MD *md = digest_for(alg);
+  if (md == NULL) unknown_digest(alg);
+  TsHash *h = hash_alloc(md);
+  h->ctx = EVP_MD_CTX_new();
+  if (h->ctx == NULL || !EVP_DigestInit_ex(h->ctx, md, NULL)) {
+    ts_hash_drop(h);
+    tsi_throw_named("Error", "digest failed");
+  }
+  return h;
+}
+
+static void *hmac_new(TsString *alg, const void *key, size_t len) {
+  const EVP_MD *md = digest_for(alg);
+  if (md == NULL) unknown_digest(alg);
+  TsHash *h = hash_alloc(md);
+  h->hctx = HMAC_CTX_new();
+  // A zero-length key is legal and is what an empty string gives, but
+  // `HMAC_Init_ex` reads the pointer whatever the length, so it gets one.
+  static const unsigned char empty[1] = {0};
+  if (h->hctx == NULL || !HMAC_Init_ex(h->hctx, key ? key : empty, len, md, NULL)) {
+    ts_hash_drop(h);
+    tsi_throw_named("Error", "hmac failed");
+  }
+  return h;
+}
+
+void *ts_hmac_new(TsString *alg, TsArray *key) {
+  return hmac_new(alg, key->data, (size_t)key->len);
+}
+
+void *ts_hmac_new_str(TsString *alg, TsString *key) {
+  return hmac_new(alg, ts_str_flatten(key), (size_t)key->len);
+}
+
+static void hash_feed(TsHash *h, const void *data, size_t len) {
+  if (h->ctx == NULL && h->hctx == NULL) already_called();
+  int ok = h->ctx ? EVP_DigestUpdate(h->ctx, data, len)
+                  : HMAC_Update(h->hctx, (const uint8_t *)data, len);
+  if (!ok) tsi_throw_named("Error", "digest failed");
+}
+
+// `update` answers the object it was called on, so the caller's release has to
+// have something to release: without the dup it frees what the caller still
+// holds. `ts_crypto_random_fill` has the same shape and the same comment.
+void *ts_hash_update(TsHash *h, TsArray *data) {
+  hash_feed(h, data->data, (size_t)data->len);
+  ts_hash_dup(h);
+  return h;
+}
+
+void *ts_hash_update_str(TsHash *h, TsString *data) {
+  hash_feed(h, ts_str_flatten(data), (size_t)data->len);
+  ts_hash_dup(h);
+  return h;
+}
+
+// The bytes, and the context given back with them: node's `digest` finalises
+// the object, and holding a context whose state can no longer be used would be
+// the only allocation this file makes that outlives its use.
+static int64_t hash_final(TsHash *h, unsigned char out[EVP_MAX_MD_SIZE]) {
+  unsigned int n = 0;
+  int ok;
+  if (h->ctx) {
+    ok = EVP_DigestFinal_ex(h->ctx, out, &n);
+    EVP_MD_CTX_free(h->ctx);
+    h->ctx = NULL;
+  } else if (h->hctx) {
+    ok = HMAC_Final(h->hctx, out, &n);
+    HMAC_CTX_free(h->hctx);
+    h->hctx = NULL;
+  } else {
+    already_called();
+  }
+  if (!ok) tsi_throw_named("Error", "digest failed");
+  return (int64_t)n;
+}
+
+TsArray *ts_hash_digest(TsHash *h) {
+  unsigned char d[EVP_MAX_MD_SIZE];
+  int64_t n = hash_final(h, d);
+  TsArray *out = ts_array_new(1, n, NULL);
+  memcpy(out->data, d, (size_t)n);
+  return out;
+}
+
+// The spelling, for the three encodings a digest is written in. Anything else
+// is refused by the declared parameter type rather than here, so this sees
+// only these three.
+TsString *ts_hash_digest_enc(TsHash *h, TsString *enc) {
+  unsigned char d[EVP_MAX_MD_SIZE];
+  int64_t n = hash_final(h, d);
+  const char *e = ts_str_flatten(enc);
+  if (enc->len == 3 && memcmp(e, "hex", 3) == 0) return hex_of(d, n);
+  TsArray *bytes = ts_array_new(1, n, NULL);
+  memcpy(bytes->data, d, (size_t)n);
+  // `base64url` is written without padding, which is what node's own
+  // `digest("base64url")` answers and what `Buffer.toString` does too.
+  int url = enc->len == 9;
+  TsString *out = ts_bytes_to_base64(bytes, url, url);
+  ts_array_drop(bytes);
+  return out;
+}
+
+// `hash.copy()`, which forks the state so a common prefix is hashed once.
+void *ts_hash_copy(TsHash *h) {
+  if (h->ctx == NULL && h->hctx == NULL) already_called();
+  TsHash *c = hash_alloc(h->md);
+  if (h->ctx) {
+    c->ctx = EVP_MD_CTX_new();
+    if (c->ctx == NULL || !EVP_MD_CTX_copy_ex(c->ctx, h->ctx)) {
+      ts_hash_drop(c);
+      tsi_throw_named("Error", "digest failed");
+    }
+  } else {
+    c->hctx = HMAC_CTX_new();
+    if (c->hctx == NULL || !HMAC_CTX_copy_ex(c->hctx, h->hctx)) {
+      ts_hash_drop(c);
+      tsi_throw_named("Error", "hmac failed");
+    }
+  }
+  return c;
 }

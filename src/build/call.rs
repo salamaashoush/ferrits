@@ -1735,6 +1735,12 @@ impl<'a> Builder<'a> {
         if let Some(plan) = self.fusable(c, m) {
             return self.fused_chain(plan, ty, repr, m.span);
         }
+        // And a digest written as one chain is one call, for the same reason:
+        // lowering the receiver is what allocates the context the reduction
+        // exists to avoid.
+        if let Some(r) = self.one_shot_digest(c, m, m.span)? {
+            return Ok(r);
+        }
         let (orv, ot, or_) = self.expr(&m.object)?;
         let recv = self.materialise(orv, ot.clone(), or_);
         self.method_on((recv, ot, or_), &prop, c, ty, repr, m.span)
