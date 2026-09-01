@@ -14,6 +14,8 @@ use super::Cx;
 const ZLIB: i64 = 0;
 const GZIP: i64 = 1;
 const RAW: i64 = 2;
+/// `unzip`, which is either of the first two decided by the first bytes.
+const ANY: i64 = 3;
 
 /// What the member's name says: the framing, and whether it compresses.
 fn shape(name: &str) -> Option<(i64, bool)> {
@@ -31,6 +33,7 @@ fn shape(name: &str) -> Option<(i64, bool)> {
         "inflate" => (ZLIB, false),
         "deflateraw" => (RAW, true),
         "inflateraw" => (RAW, false),
+        "unzip" => (ANY, false),
         _ => return None,
     })
 }

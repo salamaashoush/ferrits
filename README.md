@@ -224,7 +224,8 @@ the pieces a first example needed:
   ECDH, Ed25519 and X25519, with raw, spki and pkcs8 keys.
   `createHash(a).update(b).digest()` written as one expression never builds the
   object: it is the `EVP_Digest` one-shot, which is two million 64-byte digests
-  in 153 ms against node's 713. Every `subtle` operation runs on the
+  in 153 ms against node's 713. `createCipheriv`, `pbkdf2Sync` and `randomInt`
+  are node's own shapes beside them. Every `subtle` operation runs on the
   threadpool, because node settles one after the microtask queue has drained
   and a program that interleaves the two can see it.
 - **`node:tls` and `node:https`**. TLS is a transform on a socket's byte

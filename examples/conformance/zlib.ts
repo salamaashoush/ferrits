@@ -6,7 +6,7 @@
 // a framing byte, or a checksum, and each of those is defined by the format.
 import {
   gzipSync, gunzipSync, deflateSync, inflateSync, deflateRawSync, inflateRawSync,
-  crc32,
+  unzipSync, crc32,
 } from "node:zlib";
 
 const enc = new TextEncoder();
@@ -64,3 +64,15 @@ try {
 console.log("crc32:", crc32(enc.encode("hello")));
 console.log("crc32 seeded:", crc32(enc.encode("lo"), crc32(enc.encode("hel"))));
 console.log("crc32 empty:", crc32(empty));
+
+// `unzip`, which reads either framing by looking at the first bytes. The
+// library does the looking, so a gzip member and a zlib stream both go in and
+// the same text comes out.
+console.log("unzip gzip:", dec.decode(unzipSync(gz)) === text);
+console.log("unzip zlib:", dec.decode(unzipSync(df)) === text);
+try {
+  unzipSync(enc.encode("neither framing at all"));
+  console.log("never reached");
+} catch (e) {
+  console.log("unzip refuses:", e instanceof Error);
+}

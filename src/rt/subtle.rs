@@ -44,25 +44,25 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_subtle_kdf", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr", "double", "double"],
        f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_subtle_kdf_key", "ptr",
-       &["ptr", "ptr", "ptr", "ptr", "ptr", "double", "double", "ptr", "ptr", "i32"],
+       &["ptr", "ptr", "ptr", "ptr", "ptr", "double", "double", "ptr", "ptr", "i32", "ptr"],
        f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_subtle_agree", "ptr", &["ptr", "ptr", "ptr", "double"],
        f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_subtle_agree_key", "ptr", &["ptr", "ptr", "ptr", "double", "ptr", "ptr", "i32"],
+    rt("ts_subtle_agree_key", "ptr", &["ptr", "ptr", "ptr", "double", "ptr", "ptr", "i32", "ptr"],
        f(Flag::NOUNWIND, Flag::LOOP)),
 
     // Two entries for one member again, because the promise carries a
     // different thing: a secret key is one `CryptoKey` and the rest are the
     // record holding two, whose counting pair travels as the last argument.
-    rt("ts_subtle_generate", "ptr", &["ptr", "ptr", "double", "i32"],
+    rt("ts_subtle_generate", "ptr", &["ptr", "ptr", "double", "i32", "ptr"],
        f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_subtle_generate_pair", "ptr",
-       &["ptr", "ptr", "ptr", "double", "double", "i32", "ptr"],
+       &["ptr", "ptr", "ptr", "double", "double", "i32", "ptr", "ptr"],
        f(Flag::NOUNWIND, Flag::LOOP)),
 
-    rt("ts_subtle_import_secret", "ptr", &["ptr", "ptr", "ptr", "i32"],
+    rt("ts_subtle_import_secret", "ptr", &["ptr", "ptr", "ptr", "i32", "ptr"],
        f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_subtle_import_pkey", "ptr", &["double", "ptr", "ptr", "ptr", "ptr", "i32"],
+    rt("ts_subtle_import_pkey", "ptr", &["double", "ptr", "ptr", "ptr", "ptr", "i32", "ptr"],
        f(Flag::NOUNWIND, Flag::LOOP)),
     // The one that cannot be split at the call: `exportKey("raw", k)` is a
     // secret key's bytes or a public point, and which of the two is the key's
@@ -76,6 +76,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_cryptokey_algorithm", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_cryptokey_hash", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_cryptokey_curve", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The array of strings the call named, built in the runtime: every
+    // `string[]` walks `ts_elem_str`, which is a table it already has, so
+    // there is no shape here for it to be unable to name.
+    rt("ts_cryptokey_usages", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_cryptokey_length", "i64", &["ptr"], Flag::NOUNWIND),
     rt("ts_cryptokey_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_cryptokey_drop", "void", &["ptr"], Flag::NOUNWIND),

@@ -1925,6 +1925,8 @@ impl<'a> Infer<'a> {
                     "SecureContext" => return Ty::SecureContext,
                     "Hash" => return Ty::Hash,
                     "Hmac" => return Ty::Hmac,
+                    "Cipher" => return Ty::Cipher,
+                    "Decipher" => return Ty::Decipher,
                     "TaskGroup" => return Ty::Group(Box::new(arg(self, 0))),
                     // A weak table is a strong one here; `src/api/weak.rs`
                     // carries why nothing a program can write tells them

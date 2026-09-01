@@ -190,6 +190,11 @@ typedef struct TsCryptoKey {
   uint8_t *raw;
   size_t raw_len;
   EVP_PKEY *pkey;
+  // What the call said the key is for, comma-separated. The specification
+  // enumerates them and the runtime does not act on them: what an operation
+  // may be handed is checked against the key's algorithm, which is a stronger
+  // statement than the list. Keeping them is so `key.usages` can answer.
+  char usages[96];
 } TsCryptoKey;
 
 void ts_cryptokey_dup(void *p) {
@@ -251,6 +256,28 @@ TsString *ts_cryptokey_algorithm(TsCryptoKey *k) {
 // the rest do not: an empty string is what a key with no hash answers.
 TsString *ts_cryptokey_hash(TsCryptoKey *k) {
   return ts_str_new_lit(k->md ? md_name(k->md) : "");
+}
+
+// The list, as the array of strings node answers.
+//
+// Built here rather than joined and split in the compiled code, because an
+// array of strings needs no shape the runtime cannot name: every one of them
+// walks `ts_elem_str`, which is `collections.h`'s own.
+TsArray *ts_cryptokey_usages(TsCryptoKey *k) {
+  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  const char *p = k->usages;
+  while (*p) {
+    const char *comma = strchr(p, ',');
+    size_t n = comma ? (size_t)(comma - p) : strlen(p);
+    char *copy = tsi_bump_k(n + 1, TS_K_STR_DATA);
+    memcpy(copy, p, n);
+    copy[n] = 0;
+    TsString *s = tsi_str_known(copy, (int64_t)n, (int64_t)n);
+    memcpy(ts_array_push_slot(out), &s, 8);
+    if (!comma) break;
+    p = comma + 1;
+  }
+  return out;
 }
 
 TsString *ts_cryptokey_curve(TsCryptoKey *k) {
@@ -316,6 +343,7 @@ typedef struct SubtleWork {
   EVP_PKEY *pkey[2];
   int pkey_type[2];
   uint8_t *secret; size_t secret_len;
+  char usages[96];
   // `deriveKey`, which is `deriveBits` and then `importKey` over what came
   // out. One work item rather than two so the bits never become a value the
   // program could have held: they are the key and nothing else.
@@ -371,6 +399,13 @@ static SubtleWork *work_new(int op) {
   return s;
 }
 
+// The usage list a call named, copied where the key it makes can answer it.
+static void set_usages(SubtleWork *s, TsString *usages) {
+  if (usages && usages->len > 0) {
+    snprintf(s->usages, sizeof s->usages, "%s", tsi_cstr(usages));
+  }
+}
+
 // The bytes as an `ArrayBuffer`, which is what every one of these answers.
 static TsBuffer *buffer_of(const uint8_t *p, size_t n) {
   TsBuffer *b = ts_buffer_new((double)n, (double)n, 0);
@@ -409,8 +444,43 @@ static void flag_done(TsWork *w) {
 // The key a completion builds out of what `run` left, taking the material
 // with it: the work's own `EVP_PKEY` and secret are cleared so `work_free`
 // does not free what the key now owns.
+// Which half of a pair a usage belongs to.
+//
+// The specification partitions the list rather than giving both keys all of
+// it: a private key may sign and a public one may verify, and a pair asked for
+// `["sign", "verify"]` ends up with one each. A secret key is not a half of
+// anything and keeps the lot.
+static int usage_is_public(const char *name, size_t n) {
+  static const char *const PUB[] = {"encrypt", "verify", "wrapKey"};
+  for (size_t i = 0; i < sizeof PUB / sizeof *PUB; i++) {
+    if (strlen(PUB[i]) == n && memcmp(PUB[i], name, n) == 0) return 1;
+  }
+  return 0;
+}
+
+static void split_usages(char *out, size_t cap, const char *all, int type) {
+  size_t at = 0;
+  out[0] = 0;
+  const char *p = all;
+  while (*p) {
+    const char *comma = strchr(p, ',');
+    size_t n = comma ? (size_t)(comma - p) : strlen(p);
+    int keep = type == KEY_SECRET
+               || (type == KEY_PUBLIC) == (usage_is_public(p, n) != 0);
+    if (keep && at + n + 2 < cap) {
+      if (at) out[at++] = ',';
+      memcpy(out + at, p, n);
+      at += n;
+      out[at] = 0;
+    }
+    if (!comma) break;
+    p = comma + 1;
+  }
+}
+
 static TsCryptoKey *take_key(SubtleWork *s, int which) {
   TsCryptoKey *k = key_alloc(s->pkey_type[which], s->alg);
+  split_usages(k->usages, sizeof k->usages, s->usages, s->pkey_type[which]);
   k->extractable = which == 0 && s->pkey[1] ? 1 : s->extractable;
   k->md = s->md;
   k->curve = s->curve;
@@ -1384,9 +1454,10 @@ TsPromise *ts_subtle_kdf(TsString *alg, TsString *hash, TsCryptoKey *key,
 TsPromise *ts_subtle_kdf_key(TsString *alg, TsString *hash, TsCryptoKey *key,
                              TsArray *salt, TsArray *info, double n0, double bits,
                              TsString *to_alg, TsString *to_hash,
-                             int32_t extractable) {
+                             int32_t extractable, TsString *usages) {
   SubtleWork *s = derive_work(alg, hash, key, NULL, salt, info, n0, bits, to_alg,
                               to_hash, extractable);
+  set_usages(s, usages);
   if (s->to_alg == ALG_NONE) fail(s, "Unrecognized algorithm name");
   return start(s, &ts_elem_cryptokey, run_kdf_key_w, key_done);
 }
@@ -1400,21 +1471,23 @@ TsPromise *ts_subtle_agree(TsString *alg, TsCryptoKey *key, TsCryptoKey *peer,
 
 TsPromise *ts_subtle_agree_key(TsString *alg, TsCryptoKey *key, TsCryptoKey *peer,
                                double bits, TsString *to_alg, TsString *to_hash,
-                               int32_t extractable) {
+                               int32_t extractable, TsString *usages) {
   SubtleWork *s = derive_work(alg, NULL, key, peer, NULL, NULL, 0, bits, to_alg,
                               to_hash, extractable);
+  set_usages(s, usages);
   if (s->to_alg == ALG_NONE) fail(s, "Unrecognized algorithm name");
   return start(s, &ts_elem_cryptokey, run_agree_key_w, key_done);
 }
 
 // The secret-key half of `generateKey`, which answers one key.
 TsPromise *ts_subtle_generate(TsString *alg, TsString *hash, double n0,
-                              int32_t extractable) {
+                              int32_t extractable, TsString *usages) {
   SubtleWork *s = work_new(OP_GENERATE);
   s->alg = alg_of(alg);
   s->md = md_of(hash);
   s->n0 = n0;
   s->extractable = extractable;
+  set_usages(s, usages);
   return start(s, &ts_elem_cryptokey, run_gen_secret_w, key_done);
 }
 
@@ -1423,7 +1496,7 @@ TsPromise *ts_subtle_generate(TsString *alg, TsString *hash, double n0,
 // two of them.
 TsPromise *ts_subtle_generate_pair(TsString *alg, TsString *hash, TsString *curve,
                                    double n0, double n1, int32_t extractable,
-                                   const TsElemOps *ops) {
+                                   TsString *usages, const TsElemOps *ops) {
   SubtleWork *s = work_new(OP_GENERATE);
   s->alg = alg_of(alg);
   s->md = md_of(hash);
@@ -1431,6 +1504,7 @@ TsPromise *ts_subtle_generate_pair(TsString *alg, TsString *hash, TsString *curv
   s->n0 = n0;
   s->n1 = n1;
   s->extractable = extractable;
+  set_usages(s, usages);
   if ((s->alg == ALG_ECDSA || s->alg == ALG_ECDH) && s->curve == NID_undef) {
     fail(s, "Unrecognized algorithm name");
   }
@@ -1439,7 +1513,7 @@ TsPromise *ts_subtle_generate_pair(TsString *alg, TsString *hash, TsString *curv
 
 static SubtleWork *import_work(double format, TsArray *data, TsString *alg,
                                TsString *hash, TsString *curve,
-                               int32_t extractable) {
+                               int32_t extractable, TsString *usages) {
   SubtleWork *s = work_new(OP_IMPORT);
   s->format = (int)format;
   s->alg = alg_of(alg);
@@ -1447,20 +1521,21 @@ static SubtleWork *import_work(double format, TsArray *data, TsString *alg,
   s->curve = curve_of(curve);
   s->extractable = extractable;
   s->data = copy_bytes(data, &s->data_len);
+  set_usages(s, usages);
   if (s->alg == ALG_NONE) fail(s, "Unrecognized algorithm name");
   return s;
 }
 
 TsPromise *ts_subtle_import_secret(TsArray *data, TsString *alg, TsString *hash,
-                                   int32_t extractable) {
-  SubtleWork *s = import_work(0, data, alg, hash, NULL, extractable);
+                                   int32_t extractable, TsString *usages) {
+  SubtleWork *s = import_work(0, data, alg, hash, NULL, extractable, usages);
   return start(s, &ts_elem_cryptokey, run_import_secret_w, key_done);
 }
 
 TsPromise *ts_subtle_import_pkey(double format, TsArray *data, TsString *alg,
                                  TsString *hash, TsString *curve,
-                                 int32_t extractable) {
-  SubtleWork *s = import_work(format, data, alg, hash, curve, extractable);
+                                 int32_t extractable, TsString *usages) {
+  SubtleWork *s = import_work(format, data, alg, hash, curve, extractable, usages);
   return start(s, &ts_elem_cryptokey, run_import_pkey_w, key_done);
 }
 

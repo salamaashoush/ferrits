@@ -184,10 +184,13 @@ members! {
         fn has(Str) -> Bool = Lower::Rt("ts_headers_has", &[Recv, At(0)]);
         fn delete(Str) -> Void = Lower::Rt("ts_headers_delete", &[Recv, At(0)]);
 
-        // Appending keeps both values under one name, which needs the row list
-        // to answer more than one; `get` then joins them with a comma. Nothing
-        // reads two yet, so this says so rather than dropping the first.
-        fn append(Str, Str) -> Void = Lower::Todo;
-        fn getSetCookie() -> ([Str]) = Lower::Todo;
+        // Appending keeps both values. Every name but `Set-Cookie` becomes one
+        // row joined by a comma, which is what the field grammar says a
+        // repeated field means; `Set-Cookie` stays several rows, because its
+        // value may hold a comma in a date and two of them joined cannot be
+        // taken apart again. `getSetCookie` is how those are read.
+        fn append(Str, Str) -> Void =
+            Lower::Rt("ts_headers_append", &[Recv, At(0), At(1)]);
+        fn getSetCookie() -> ([Str]) = Lower::Rt("ts_headers_set_cookie", &[Recv]);
     }
 }

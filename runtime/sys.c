@@ -23,6 +23,13 @@
 #include <time.h>
 #include <unistd.h>
 
+// The vendored libraries, for their version strings alone. Each is a macro in
+// its own header, so `process.versions` cannot report a version other than the
+// one that is linked.
+#include <nghttp2/nghttp2ver.h>
+#include <openssl/crypto.h>
+#include <zlib-ng.h>
+
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
@@ -1048,6 +1055,15 @@ TsRecResourceUsage *ts_resource_usage(const TsElemOps *ops) {
 // This runtime's own version, under its own name. `process.versions.node` is
 // absent rather than invented: a program that asks whether it is running under
 // node deserves the answer it would get anywhere else that is not node.
+// Each library's own version, read from its own header so that updating the
+// vendored tree updates this and nothing has to remember to.
+//
+// `OPENSSL_VERSION_TEXT` is `"OpenSSL 1.1.1 (compatible; BoringSSL)"`, and
+// node's key holds the version without the product name in front of it.
+#define TSI_BORINGSSL_VERSION (&OPENSSL_VERSION_TEXT[sizeof("OpenSSL ") - 1])
+#define TSI_ZLIBNG_VERSION ZLIBNG_VERSION
+#define TSI_NGHTTP2_VERSION NGHTTP2_VERSION
+
 TsMap *ts_versions(void) {
   static TsMap *cache = NULL;
   if (cache) {
@@ -1061,18 +1077,26 @@ TsMap *ts_versions(void) {
   // bun and deno included, because the question it is asked is whether the
   // node API surface is there.
   //
-  // Nothing else is invented. This runtime links libm and the C++ standard
-  // library and nothing else, so it has no `openssl`, no `v8`, no `uv` and no
-  // `icu` to report, and a number that is not true would send the feature
-  // detection that reads these the wrong way.
+  // Then one key per library that is actually linked, each reporting that
+  // library's own version rather than the version node would give for it. A
+  // program reads these to decide whether a codec or a cipher is there, so a
+  // key that appears before the code does is worse than one that is missing,
+  // and a number that is not true sends the same detection the wrong way.
   //
-  // TODO: this list grows with the runtime rather than ahead of it. zlib,
-  // crypto (`openssl` or whichever library backs it), `icu` and `unicode`, and
-  // `zstd` and `brotli` beside them, are each a key here the day the library
-  // is linked, reporting that library's own version and not node's. Add the
-  // row in the same commit that adds the dependency: a program checks these to
-  // decide whether a codec or a cipher is there, so a key that appears before
-  // the code does is worse than one that is missing.
+  // `openssl` is BoringSSL's own words for itself, which is the honest answer
+  // to a question that has no other one: BoringSSL is not OpenSSL and has no
+  // version of its own to give, and what it does have is the API level it
+  // implements. bun answers `1.1.0` here on the same library. Keeping the
+  // parenthesis means nobody reads this as OpenSSL while `parseFloat` still
+  // gets the API level, which is what the detection is asking for.
+  //
+  // `zlib` is zlib-ng's version and not zlib's, for the reason
+  // `runtime/vendor/NOTICE` gives for using it at all. bun, which also ships
+  // zlib-ng, answers a commit hash here; a version is more use.
+  //
+  // Still absent, because still not linked: `v8`, `uv` and `icu`, which this
+  // runtime has no equivalent of at all, and `brotli` and `zstd`, which
+  // `node:zlib` declares and refuses by name.
   // 1 is the string key kind. It is not a capacity, which is the mistake this
   // comment exists to stop: passing 2 builds an object-keyed table, every
   // lookup by a string misses, and iteration still answers, so the map reads
@@ -1082,6 +1106,9 @@ TsMap *ts_versions(void) {
   static const char *const pairs[][2] = {
       {"node", TSLLVM_NODE_VERSION},
       {"tsllvm", TSLLVM_VERSION},
+      {"openssl", TSI_BORINGSSL_VERSION},
+      {"zlib", TSI_ZLIBNG_VERSION},
+      {"nghttp2", TSI_NGHTTP2_VERSION},
   };
   for (size_t i = 0; i < sizeof pairs / sizeof pairs[0]; i++) {
     TsString *k = ts_str_new_lit(pairs[i][0]);

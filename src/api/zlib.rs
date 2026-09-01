@@ -70,6 +70,14 @@ members! {
         opt1 adler32(Bytes, Num) -> Num =
             Lower::Rt("ts_zlib_adler32", &[AtOr(1, F(1.0)), At(0)]);
 
+        // `unzip`, which reads either framing by looking at the first bytes.
+        // The library does the looking, so this is the same three helpers with
+        // a fourth window value; it inflates only, there being no such thing
+        // as compressing to a framing that has not been chosen.
+        opt1 unzipSync(Bytes, Opts) -> _ from buffer_ty = SYNC;
+        opt1 unzip(Bytes, Opts) -> _ from promise_ty = ASYNC;
+        opt0 createUnzip(Opts) -> _ from stream_ty = MAKE;
+
         // Declared and not built. Brotli and zstd are each a second library
         // with a second format, and a name that answered a deflate stream
         // instead would be a divergence rather than a gap.
@@ -79,11 +87,6 @@ members! {
         opt0 createBrotliDecompress(Opts) -> _ = Lower::Todo;
         opt1 zstdCompressSync(Bytes, Opts) -> Buffer = Lower::Todo;
         opt1 zstdDecompressSync(Bytes, Opts) -> Buffer = Lower::Todo;
-        // The unzip family reads either framing by sniffing the first bytes,
-        // which is a decision about the data rather than about the algorithm
-        // and which nothing here makes yet.
-        opt1 unzipSync(Bytes, Opts) -> Buffer = Lower::Todo;
-        opt0 createUnzip(Opts) -> _ = Lower::Todo;
     }
 
     "Zlib.prototype" {

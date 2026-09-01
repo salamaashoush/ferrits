@@ -99,6 +99,8 @@ console.log("derived raw:", hex(await crypto.subtle.exportKey("raw", derived)));
 // it decrypts what it encrypted.
 const aes = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
 console.log("aes:", aes.type, aes.extractable, new Uint8Array(await crypto.subtle.exportKey("raw", aes)).length);
+// A secret key is not half of anything, so it keeps the whole list.
+console.log("aes usages:", aes.usages.join("|"));
 const aesCt = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv12 }, aes, msg);
 console.log("aes round trip:", dec.decode(new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv12 }, aes, aesCt))));
 
@@ -106,6 +108,9 @@ console.log("aes round trip:", dec.decode(new Uint8Array(await crypto.subtle.dec
 // spki and came back.
 const ec = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
 console.log("ecdsa:", ec.publicKey.type, ec.privateKey.type, ec.privateKey.extractable);
+// The specification partitions the list rather than giving both halves all of
+// it: a private key may sign and a public one may verify.
+console.log("ecdsa usages:", ec.privateKey.usages.join("|"), ec.publicKey.usages.join("|"));
 const ecSig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, ec.privateKey, msg);
 console.log("ecdsa siglen:", new Uint8Array(ecSig).length);
 console.log("ecdsa ok:", await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, ec.publicKey, ecSig, msg));

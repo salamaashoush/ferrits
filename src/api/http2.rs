@@ -45,6 +45,11 @@ members! {
         // upgrade dance, which is a second protocol path.
         opt0 createServer(Opts, Str) -> _ = Lower::Todo;
         opt0 createSecureServer(Opts, Str) -> _ = Lower::Todo;
+        // These three are an object of seven settings, one of which is a
+        // boolean. A record here holds strings, numbers and pointers, so no
+        // one of them can be that object, and the settings a session actually
+        // uses are the ones `runtime/http2.c` submits rather than anything a
+        // program hands over.
         opt0 getDefaultSettings() -> _ = Lower::Todo;
         opt1 getPackedSettings(Opts) -> Bytes = Lower::Todo;
         fn getUnpackedSettings(Bytes) -> _ = Lower::Todo;
@@ -73,10 +78,12 @@ members! {
         fn close() -> (Promise<Void>) = Lower::Rt("ts_http2_close", &[Recv]);
         prop closed() -> Bool = Lower::Rt("ts_http2_closed", &[Recv]);
 
+        // Always `h2`: a session is not made at all unless ALPN chose it.
+        prop alpnProtocol() -> Str = Lower::Rt("ts_http2_alpn", &[Recv]);
+
         // Declared and not built: server push is a stream the server opens,
         // which is an event and not an answer to anything the program asked.
         fn on(Str, Str) -> Self = Lower::Todo;
-        prop alpnProtocol() -> Str = Lower::Todo;
     }
 }
 

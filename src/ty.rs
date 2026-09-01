@@ -201,6 +201,13 @@ pub enum Ty {
     /// split buys is that `createHmac("sha256", k).copy()` does not compile.
     Hash,
     Hmac,
+    /// `createCipheriv` and `createDecipheriv`, which are one `EVP_CIPHER_CTX`
+    /// under two types for the reason `Hash` and `Hmac` are: what may be asked
+    /// of them does not overlap. `getAuthTag` is an encrypt's and `setAuthTag`
+    /// a decrypt's, and reading either off the wrong one is a compile error
+    /// rather than a state the runtime has to refuse.
+    Cipher,
+    Decipher,
     /// A TLS connection and the listener that accepts them, which are the same
     /// `TsWatch` a `Socket` and a `Listener` are, with a record layer over the
     /// byte stream.
@@ -948,6 +955,8 @@ impl std::fmt::Display for Ty {
             Ty::Readline => f.write_str("Interface"),
             Ty::Hash => f.write_str("Hash"),
             Ty::Hmac => f.write_str("Hmac"),
+            Ty::Cipher => f.write_str("Cipher"),
+            Ty::Decipher => f.write_str("Decipher"),
             Ty::CryptoKey => f.write_str("CryptoKey"),
             Ty::Zlib => f.write_str("Zlib"),
             Ty::Http2Session => f.write_str("ClientHttp2Session"),
@@ -1069,6 +1078,10 @@ pub static BUILTINS: &[Builtin] = &[
     // the object's own business and not the type's.
     b(Ty::Hash, Some("Hash.prototype"), ("ts_hash_dup", "ts_hash_drop"), "@ts_elem_hash"),
     b(Ty::Hmac, Some("Hmac.prototype"), ("ts_hash_dup", "ts_hash_drop"), "@ts_elem_hash"),
+    // One `TsCipher` under both, so one counting pair: which direction it goes
+    // is the object's own business and not the type's.
+    b(Ty::Cipher, Some("Cipher.prototype"), ("ts_cipher_dup", "ts_cipher_drop"), "@ts_elem_cipher"),
+    b(Ty::Decipher, Some("Decipher.prototype"), ("ts_cipher_dup", "ts_cipher_drop"), "@ts_elem_cipher"),
     b(Ty::CryptoKey, Some("CryptoKey.prototype"), ("ts_cryptokey_dup", "ts_cryptokey_drop"), "@ts_elem_cryptokey"),
     // The same `TsWatch` a socket and a listener are, so the same pair.
     b(Ty::TlsSocket, Some("TLSSocket.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),

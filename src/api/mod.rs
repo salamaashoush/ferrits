@@ -380,6 +380,8 @@ macro_rules! t {
     ($r:expr, Readline) => { Ty::Readline };
     ($r:expr, Hash) => { Ty::Hash };
     ($r:expr, Hmac) => { Ty::Hmac };
+    ($r:expr, Cipher) => { Ty::Cipher };
+    ($r:expr, Decipher) => { Ty::Decipher };
     ($r:expr, CryptoKey) => { Ty::CryptoKey };
     ($r:expr, Zlib) => { Ty::Zlib };
     ($r:expr, Http2Session) => { Ty::Http2Session };

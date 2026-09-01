@@ -20,6 +20,9 @@
 
 #include <openssl/crypto.h>
 #include <openssl/digest.h>
+#include <openssl/cipher.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/mem.h>
 #include <openssl/rand.h>
@@ -394,4 +397,286 @@ void *ts_hash_copy(TsHash *h) {
     }
   }
   return c;
+}
+
+// --------------------------------------------------------------- key stretch
+
+// PBKDF2, which is `subtle.deriveBits` without the promise or the key object.
+// Node's synchronous name is what most code that hashes a password writes.
+TsArray *ts_crypto_pbkdf2(TsString *password, TsArray *salt, double iterations,
+                          double keylen, TsString *alg) {
+  const EVP_MD *md = digest_for(alg);
+  if (md == NULL) unknown_digest(alg);
+  if (!(iterations >= 1) || iterations > 2147483647.0) {
+    tsi_throw_named("RangeError", "The value of \"iterations\" is out of range");
+  }
+  if (!(keylen >= 0) || keylen > 2147483647.0) {
+    tsi_throw_named("RangeError", "The value of \"keylen\" is out of range");
+  }
+  int64_t n = (int64_t)keylen;
+  TsArray *out = ts_array_new(1, n, NULL);
+  const char *p = ts_str_flatten(password);
+  if (!PKCS5_PBKDF2_HMAC(p, (size_t)password->len,
+                         (const uint8_t *)salt->data, (size_t)salt->len,
+                         (uint32_t)iterations, md, (size_t)n,
+                         (uint8_t *)out->data)) {
+    ts_array_drop(out);
+    tsi_throw_named("Error", "key derivation failed");
+  }
+  return out;
+}
+
+// --------------------------------------------------------------- random ints
+
+// `randomInt(min, max)`, whose contract is that every value in the half-open
+// range is equally likely. Taking a modulus of a random word is not that: the
+// low values get one extra draw each whenever the range does not divide the
+// word, which is a bias a program cannot see and cannot correct for.
+//
+// So the draw is rejected and retried above the largest multiple of the range
+// that fits. Node does the same and for the same reason.
+double ts_crypto_random_int(double min, double max) {
+  if (!(min < max)) {
+    tsi_throw_named("ERR_OUT_OF_RANGE",
+                    "The value of \"max\" is out of range. It must be greater than "
+                    "the value of \"min\"");
+  }
+  if (min != (double)(int64_t)min || max != (double)(int64_t)max) {
+    tsi_throw_named("ERR_OUT_OF_RANGE", "The value of \"min\" is out of range");
+  }
+  // Node's own cap: the range has to fit in 48 bits, which is what its
+  // `randomInt` documents and refuses past.
+  double span = max - min;
+  if (span > 281474976710655.0) {
+    tsi_throw_named("ERR_OUT_OF_RANGE",
+                    "The value of \"max - min\" is out of range. It must be <= "
+                    "281474976710655");
+  }
+  uint64_t range = (uint64_t)span;
+  // The largest multiple of `range` a 64-bit draw can reach. Anything at or
+  // above it is thrown away, which is at most one draw in two.
+  uint64_t limit = UINT64_MAX - (UINT64_MAX % range) - 1;
+  uint64_t v;
+  do {
+    if (!RAND_bytes((unsigned char *)&v, sizeof v)) {
+      tsi_throw_named("Error", "random bytes are not available");
+    }
+  } while (v > limit);
+  return min + (double)(v % range);
+}
+
+// ------------------------------------------------- streaming cipher and decipher
+
+// `createCipheriv(alg, key, iv).update(a).update(b).final()`, which is node's
+// shape for a transform that does not fit in memory at once.
+//
+// The same object either way, as `Hash` and `Hmac` are: which direction it
+// goes is one flag, and every member below is one implementation rather than
+// two that would drift. What it is not is `subtle.encrypt`, which takes the
+// whole message and answers the whole answer; a stream has to hold a partial
+// block, which is what `EVP_CIPHER_CTX` does and what makes this an object.
+typedef struct TsCipher {
+  int32_t rc;
+  int32_t kind;
+  int32_t encrypting;
+  int32_t finished;
+  // Whether this mode authenticates, which decides whether `getAuthTag` and
+  // `setAuthTag` are meaningful and whether `final` can fail on the contents.
+  int32_t aead;
+  int32_t tag_len;
+  EVP_CIPHER_CTX *ctx;
+  // The tag: produced by `final` when encrypting, and given by `setAuthTag`
+  // before it when decrypting.
+  unsigned char tag[16];
+  int32_t have_tag;
+} TsCipher;
+
+void ts_cipher_dup(void *p) {
+  TsCipher *c = p;
+  if (!c || c->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (c->rc < 0) rc_fail("dup of a cipher whose count is already negative", c);
+  if (c->kind != TS_OBJ_CIPHER)
+    rc_fail("dup of a cipher with a corrupt kind, probably already freed", c);
+#endif
+  c->rc++;
+}
+
+void ts_cipher_drop(void *p) {
+  TsCipher *c = p;
+  if (!c || c->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (c->rc < 0) rc_fail("drop of a cipher whose count is already negative", c);
+  if (c->kind != TS_OBJ_CIPHER)
+    rc_fail("drop of a cipher with a corrupt kind, probably already freed", c);
+#endif
+  if (--c->rc > 0) return;
+  if (c->ctx) EVP_CIPHER_CTX_free(c->ctx);
+  ts_free(c, (int64_t)sizeof(TsCipher));
+}
+
+TS_ELEM_OPS(ts_elem_cipher, void, ts_cipher_dup, ts_cipher_drop);
+
+// The cipher names node accepts, mapped to BoringSSL's. The set is the one
+// this runtime implements and a name outside it is refused by name, which is
+// the same contract `digest_for` keeps: node takes whatever its OpenSSL knows.
+static const EVP_CIPHER *cipher_for(TsString *alg, int *aead) {
+  const char *n = ts_str_flatten(alg);
+  int64_t len = alg->len;
+  *aead = 0;
+#define TS_CIPH(lit, c, is_aead)                                    \
+  if (len == (int64_t)(sizeof(lit) - 1) && memcmp(n, lit, sizeof(lit) - 1) == 0) { \
+    *aead = (is_aead);                                              \
+    return c;                                                       \
+  }
+  TS_CIPH("aes-128-gcm", EVP_aes_128_gcm(), 1);
+  TS_CIPH("aes-192-gcm", EVP_aes_192_gcm(), 1);
+  TS_CIPH("aes-256-gcm", EVP_aes_256_gcm(), 1);
+  TS_CIPH("aes-128-cbc", EVP_aes_128_cbc(), 0);
+  TS_CIPH("aes-192-cbc", EVP_aes_192_cbc(), 0);
+  TS_CIPH("aes-256-cbc", EVP_aes_256_cbc(), 0);
+  TS_CIPH("aes-128-ctr", EVP_aes_128_ctr(), 0);
+  TS_CIPH("aes-192-ctr", EVP_aes_192_ctr(), 0);
+  TS_CIPH("aes-256-ctr", EVP_aes_256_ctr(), 0);
+#undef TS_CIPH
+  return NULL;
+}
+
+[[noreturn]] static void unknown_cipher(TsString *alg) {
+  char msg[128];
+  const char *n = ts_str_flatten(alg);
+  int64_t len = alg->len > 64 ? 64 : alg->len;
+  snprintf(msg, sizeof msg, "Unknown cipher: %.*s", (int)len, n);
+  tsi_throw_named("Error", msg);
+}
+
+void *ts_cipher_new(TsString *alg, TsArray *key, TsArray *iv, int32_t encrypting) {
+  int aead = 0;
+  const EVP_CIPHER *c = cipher_for(alg, &aead);
+  if (c == NULL) unknown_cipher(alg);
+  if (key->len != (int64_t)EVP_CIPHER_key_length(c)) {
+    tsi_throw_named("RangeError", "Invalid key length");
+  }
+  // GCM takes any nonce length and names 12 bytes as the one to use; the block
+  // modes take exactly the block size. Node refuses a wrong one rather than
+  // padding it, and so does this.
+  if (!aead && iv->len != (int64_t)EVP_CIPHER_iv_length(c)) {
+    tsi_throw_named("RangeError", "Invalid initialization vector");
+  }
+  if (aead && iv->len == 0) {
+    tsi_throw_named("RangeError", "Invalid initialization vector");
+  }
+  TsCipher *x = ts_alloc((int64_t)sizeof(TsCipher));
+  memset(x, 0, sizeof *x);
+  x->rc = 1;
+  x->kind = TS_OBJ_CIPHER;
+  x->encrypting = encrypting ? 1 : 0;
+  x->aead = aead;
+  x->tag_len = 16;
+  x->ctx = EVP_CIPHER_CTX_new();
+  int ok = x->ctx != NULL;
+  if (ok && aead) {
+    ok = EVP_CipherInit_ex(x->ctx, c, NULL, NULL, NULL, x->encrypting)
+         && EVP_CIPHER_CTX_ctrl(x->ctx, EVP_CTRL_AEAD_SET_IVLEN, (int)iv->len, NULL)
+         && EVP_CipherInit_ex(x->ctx, NULL, NULL, (const unsigned char *)key->data,
+                              (const unsigned char *)iv->data, x->encrypting);
+  } else if (ok) {
+    ok = EVP_CipherInit_ex(x->ctx, c, NULL, (const unsigned char *)key->data,
+                           (const unsigned char *)iv->data, x->encrypting);
+  }
+  if (!ok) {
+    ts_cipher_drop(x);
+    tsi_throw_named("Error", "the cipher could not be started");
+  }
+  return x;
+}
+
+// `update(data)`, which answers whatever whole blocks came out of it. A block
+// mode holds back a partial block, so this is routinely shorter than what went
+// in and is empty for the first short write.
+TsArray *ts_cipher_update(TsCipher *c, TsArray *data) {
+  if (c->finished) tsi_throw_named("Error", "Trying to add data in unsupported state");
+  // A block cipher may answer up to one block more than it was given, which is
+  // what the padding of the previous call is.
+  int64_t cap = data->len + 32;
+  TsArray *out = ts_array_new(1, cap, NULL);
+  int n = 0;
+  if (!EVP_CipherUpdate(c->ctx, (unsigned char *)out->data, &n,
+                        (const unsigned char *)data->data, (int)data->len)) {
+    ts_array_drop(out);
+    tsi_throw_named("Error", "the cipher failed");
+  }
+  out->len = n;
+  return out;
+}
+
+// The additional data a GCM message authenticates without encrypting, which
+// has to go in before any plaintext does.
+void ts_cipher_set_aad(TsCipher *c, TsArray *aad) {
+  if (!c->aead) {
+    tsi_throw_named("Error", "this cipher does not authenticate additional data");
+  }
+  int n = 0;
+  if (!EVP_CipherUpdate(c->ctx, NULL, &n, (const unsigned char *)aad->data,
+                        (int)aad->len)) {
+    tsi_throw_named("Error", "the additional data was refused");
+  }
+}
+
+// The tag a decrypt is checked against, which node takes before `final` and
+// which `final` is what verifies.
+void ts_cipher_set_tag(TsCipher *c, TsArray *tag) {
+  if (!c->aead) tsi_throw_named("Error", "this cipher has no authentication tag");
+  if (tag->len < 4 || tag->len > 16) {
+    tsi_throw_named("RangeError", "Invalid authentication tag length");
+  }
+  memcpy(c->tag, tag->data, (size_t)tag->len);
+  c->tag_len = (int32_t)tag->len;
+  c->have_tag = 1;
+}
+
+TsArray *ts_cipher_final(TsCipher *c) {
+  if (c->finished) tsi_throw_named("Error", "Trying to add data in unsupported state");
+  if (c->aead && !c->encrypting) {
+    if (!c->have_tag) {
+      tsi_throw_named("Error", "Unsupported state or unable to authenticate data");
+    }
+    if (!EVP_CIPHER_CTX_ctrl(c->ctx, EVP_CTRL_AEAD_SET_TAG, c->tag_len, c->tag)) {
+      tsi_throw_named("Error", "Unsupported state or unable to authenticate data");
+    }
+  }
+  unsigned char buf[64];
+  int n = 0;
+  int ok = EVP_CipherFinal_ex(c->ctx, buf, &n);
+  c->finished = 1;
+  if (!ok) {
+    ERR_clear_error();
+    // The one failure a program is expected to handle: the message was not
+    // written by whoever holds the key, or was changed on the way.
+    tsi_throw_named("Error",
+                    c->aead && !c->encrypting
+                        ? "Unsupported state or unable to authenticate data"
+                        : "wrong final block length");
+  }
+  if (c->aead && c->encrypting) {
+    if (!EVP_CIPHER_CTX_ctrl(c->ctx, EVP_CTRL_AEAD_GET_TAG, c->tag_len, c->tag)) {
+      tsi_throw_named("Error", "the authentication tag is not available");
+    }
+    c->have_tag = 1;
+  }
+  TsArray *out = ts_array_new(1, n, NULL);
+  if (n) memcpy(out->data, buf, (size_t)n);
+  return out;
+}
+
+// The tag an encrypt produced, which is only there once `final` has run: it
+// authenticates the whole message and there is no whole message before then.
+TsArray *ts_cipher_get_tag(TsCipher *c) {
+  if (!c->aead) tsi_throw_named("Error", "this cipher has no authentication tag");
+  if (!c->have_tag) {
+    tsi_throw_named("Error", "Attempting to get auth tag in unsupported state");
+  }
+  TsArray *out = ts_array_new(1, c->tag_len, NULL);
+  memcpy(out->data, c->tag, (size_t)c->tag_len);
+  return out;
 }

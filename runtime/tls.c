@@ -34,6 +34,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
+#include <stdio.h>
 #include <string.h>
 
 // `net.c`'s, which is the counting pair a promise carrying a socket needs.
@@ -645,3 +646,85 @@ static TsString *peer_name(TsWatch *w, int issuer) {
 
 TsString *ts_tls_peer_subject(TsWatch *w) { return peer_name(w, 0); }
 TsString *ts_tls_peer_issuer(TsWatch *w) { return peer_name(w, 1); }
+
+// ------------------------------------------------------------- the anchors
+
+// The roots this build trusts, as the PEM texts they are stored in.
+//
+// Node's `rootCertificates` is the list it bundles; this is the store the
+// platform keeps, which is the same divergence `ROADMAP.md` names for
+// verification itself. A machine with no store answers an empty array rather
+// than throwing: the question is what is trusted, and the answer is nothing.
+TsArray *ts_tls_root_certificates(void) {
+  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  const char *path = NULL;
+  for (size_t i = 0; i < sizeof CA_FILES / sizeof *CA_FILES; i++) {
+    FILE *probe = fopen(CA_FILES[i], "rb");
+    if (probe) {
+      fclose(probe);
+      path = CA_FILES[i];
+      break;
+    }
+  }
+  if (!path) return out;
+  FILE *f = fopen(path, "rb");
+  if (!f) return out;
+  // One PEM block at a time, kept whole: the text between the two markers is
+  // what a program hands back to `ca`, so it goes across as it is stored
+  // rather than parsed and re-encoded.
+  char line[512];
+  char *block = NULL;
+  size_t len = 0, cap = 0;
+  int inside = 0;
+  while (fgets(line, sizeof line, f)) {
+    if (!inside) {
+      if (strncmp(line, "-----BEGIN CERTIFICATE-----", 27) != 0) continue;
+      inside = 1;
+      len = 0;
+    }
+    size_t n = strlen(line);
+    if (len + n + 1 > cap) {
+      size_t next = cap ? cap * 2 : 4096;
+      while (next < len + n + 1) next *= 2;
+      char *p = realloc(block, next);
+      if (!p) break;
+      block = p;
+      cap = next;
+    }
+    memcpy(block + len, line, n);
+    len += n;
+    block[len] = 0;
+    if (strncmp(line, "-----END CERTIFICATE-----", 25) == 0) {
+      inside = 0;
+      char *copy = tsi_bump_k(len + 1, TS_K_STR_DATA);
+      memcpy(copy, block, len + 1);
+      TsString *s = tsi_str_known(copy, (int64_t)len, (int64_t)len);
+      memcpy(ts_array_push_slot(out), &s, 8);
+    }
+  }
+  free(block);
+  fclose(f);
+  return out;
+}
+
+// The session this connection negotiated, as the bytes a resumption would
+// need. Empty where there is none, which is every connection before its
+// handshake and every one the peer issued no ticket for.
+TsArray *ts_tls_get_session(TsWatch *w) {
+  TsTls *t = tls_of(w);
+  if (!t) return ts_array_new(1, 0, NULL);
+  SSL_SESSION *sess = SSL_get1_session(t->ssl);
+  if (!sess) return ts_array_new(1, 0, NULL);
+  uint8_t *der = NULL;
+  size_t len = 0;
+  if (!SSL_SESSION_to_bytes(sess, &der, &len)) {
+    SSL_SESSION_free(sess);
+    ERR_clear_error();
+    return ts_array_new(1, 0, NULL);
+  }
+  TsArray *out = ts_array_new(1, (int64_t)len, NULL);
+  memcpy(out->data, der, len);
+  OPENSSL_free(der);
+  SSL_SESSION_free(sess);
+  return out;
+}

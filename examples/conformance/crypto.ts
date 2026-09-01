@@ -1,6 +1,7 @@
 // `node:crypto`, the part that is built: one-shot digests, random bytes and a
 // constant-time comparison. Everything here has to be byte-identical to node.
-import { hash, randomUUID, randomBytes, timingSafeEqual, getRandomValues, createHash, createHmac } from "node:crypto";
+import { hash, randomUUID, randomBytes, timingSafeEqual, getRandomValues, createHash, createHmac,
+         createCipheriv, createDecipheriv, pbkdf2Sync, randomInt } from "node:crypto";
 
 const enc = new TextEncoder();
 
@@ -124,4 +125,111 @@ try {
   console.log("never reached");
 } catch (e) {
   console.log("refused:", e instanceof Error);
+}
+
+// The password stretch, against RFC 6070's vectors and one of node's own.
+function hex(b: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < b.length; i++) out += b[i]!.toString(16).padStart(2, "0");
+  return out;
+}
+console.log("pbkdf2 sha1:", hex(pbkdf2Sync("password", enc.encode("salt"), 1, 20, "sha1")));
+console.log("pbkdf2 sha1:", hex(pbkdf2Sync("password", enc.encode("salt"), 4096, 20, "sha1")));
+console.log("pbkdf2 sha256:", hex(pbkdf2Sync("password", enc.encode("salt"), 4096, 32, "sha256")));
+console.log("pbkdf2 sha512:", pbkdf2Sync("p", enc.encode("s"), 10, 64, "sha512").length);
+
+// A uniform integer, which is not comparable, so what is checked is its range
+// and that every value is an integer.
+let lo = 1000;
+let hi = -1;
+let whole = true;
+for (let i = 0; i < 50000; i++) {
+  const v = randomInt(3, 9);
+  if (v < lo) lo = v;
+  if (v > hi) hi = v;
+  if (v !== Math.floor(v)) whole = false;
+}
+console.log("randomInt range:", lo, hi, whole);
+let below = 0;
+for (let i = 0; i < 50000; i++) if (randomInt(2) === 0) below++;
+console.log("randomInt one arg:", below > 22000 && below < 28000);
+try {
+  randomInt(5, 5);
+  console.log("never reached");
+} catch (e) {
+  console.log("empty range:", e instanceof Error);
+}
+
+// The streaming cipher, fed in two pieces so the partial block is exercised.
+const ckey = new Uint8Array(32);
+for (let i = 0; i < 32; i++) ckey[i] = i;
+const nonce = new Uint8Array(12);
+for (let i = 0; i < 12; i++) nonce[i] = i + 1;
+const block = new Uint8Array(16);
+for (let i = 0; i < 16; i++) block[i] = i;
+const plain = enc.encode("the quick brown fox jumps over the lazy dog");
+
+function join(parts: Uint8Array[]): Uint8Array {
+  let n = 0;
+  for (const p of parts) n += p.length;
+  const out = new Uint8Array(n);
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
+const gcm = createCipheriv("aes-256-gcm", ckey, nonce);
+const sealed = join([gcm.update(plain.subarray(0, 10)), gcm.update(plain.subarray(10)), gcm.final()]);
+const gtag = gcm.getAuthTag();
+console.log("gcm:", hex(sealed));
+console.log("gcm tag:", hex(gtag));
+const ungcm = createDecipheriv("aes-256-gcm", ckey, nonce);
+ungcm.setAuthTag(gtag);
+console.log("gcm back:", new TextDecoder().decode(join([ungcm.update(sealed), ungcm.final()])));
+
+// The additional data authenticates without encrypting, so the body is the
+// same and the tag is not.
+const withAad = createCipheriv("aes-256-gcm", ckey, nonce);
+withAad.setAAD(enc.encode("header"));
+const aadBody = join([withAad.update(plain), withAad.final()]);
+console.log("aad:", hex(aadBody) === hex(sealed), hex(withAad.getAuthTag()) !== hex(gtag));
+
+// A tag that does not check out must not decrypt.
+const wrong = gtag.slice();
+wrong[0] = wrong[0]! ^ 1;
+const bad = createDecipheriv("aes-256-gcm", ckey, nonce);
+bad.setAuthTag(wrong);
+try {
+  bad.update(sealed);
+  bad.final();
+  console.log("never reached");
+} catch (e) {
+  console.log("tampered:", e instanceof Error);
+}
+
+// CBC pads to the block and CTR does not.
+const cbc = createCipheriv("aes-256-cbc", ckey, block);
+const padded = join([cbc.update(plain), cbc.final()]);
+console.log("cbc:", hex(padded), padded.length % 16 === 0);
+const uncbc = createDecipheriv("aes-256-cbc", ckey, block);
+console.log("cbc back:", new TextDecoder().decode(join([uncbc.update(padded), uncbc.final()])));
+const ctr = createCipheriv("aes-256-ctr", ckey, block);
+const counted = join([ctr.update(plain), ctr.final()]);
+console.log("ctr:", hex(counted), counted.length === plain.length);
+
+// A name and a key length neither engine takes.
+try {
+  createCipheriv("not-a-cipher", ckey, block);
+  console.log("never reached");
+} catch (e) {
+  console.log("unknown cipher:", e instanceof Error);
+}
+try {
+  createCipheriv("aes-256-cbc", new Uint8Array(16), block);
+  console.log("never reached");
+} catch (e) {
+  console.log("wrong key length:", e instanceof Error);
 }

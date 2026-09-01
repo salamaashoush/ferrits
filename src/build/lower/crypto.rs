@@ -54,6 +54,35 @@ pub fn digest<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     }
 }
 
+/// `randomInt(max)` and `randomInt(min, max)`, which is node's overloading of
+/// one function on how many arguments were written.
+///
+/// A default cannot stand in for the missing one: the argument that is left
+/// off is the *first*, so `randomInt(6)` is `randomInt(0, 6)` and reading a
+/// default at position one would answer `randomInt(6, 0)`.
+pub fn random_int<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let n = cx.call.arguments.len();
+    let (lo, hi) = match n {
+        1 => (None, arg_at(&cx, 0)),
+        2 => (arg_at(&cx, 0), arg_at(&cx, 1)),
+        _ => return err(b.file, cx.span, "`randomInt` takes a max, or a min and a max"),
+    };
+    let min = match lo {
+        None => Operand::Const(Const::F64(0f64.to_bits())),
+        Some(e) => {
+            let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
+            b.materialise(rv, t, r)
+        }
+    };
+    let Some(hi) = hi else {
+        return err(b.file, cx.span, "`randomInt` needs a max");
+    };
+    let (rv, t, r) = b.expr_as(hi, &Ty::Num, Repr::F64)?;
+    let max = b.materialise(rv, t, r);
+    let rv = b.rt_call("ts_crypto_random_int", vec![min, max], Ty::Num, Repr::F64);
+    Ok((rv, Ty::Num, Repr::F64))
+}
+
 fn arg_at<'a>(cx: &Cx<'a>, i: usize) -> Option<&'a Expression<'a>> {
     cx.call.arguments.get(i).and_then(|a| a.as_expression())
 }

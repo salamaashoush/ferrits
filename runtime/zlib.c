@@ -29,7 +29,7 @@
 
 // Which framing the stream carries, which is the whole difference between
 // node's three names for one algorithm.
-enum { WRAP_ZLIB = 0, WRAP_GZIP = 1, WRAP_RAW = 2 };
+enum { WRAP_ZLIB = 0, WRAP_GZIP = 1, WRAP_RAW = 2, WRAP_ANY = 3 };
 
 // The window bits each framing asks for. Raw deflate is the negative form and
 // gzip is the base plus sixteen, which is zlib's own encoding.
@@ -37,6 +37,11 @@ static int window_of(int wrap) {
   switch (wrap) {
     case WRAP_GZIP: return 15 + 16;
     case WRAP_RAW: return -15;
+    // `unzip`, which reads either framing by looking at the first bytes. The
+    // library does the looking: 32 added to the window asks it to, and it is
+    // the same encoding gzip's 16 is. It is an inflate-only form, which is why
+    // nothing deflates with it.
+    case WRAP_ANY: return 15 + 32;
     default: return 15;
   }
 }
@@ -94,7 +99,11 @@ enum { Z_CHUNK = 16384 };
 static size_t first_size(int deflating, int wrap, const uint8_t *in,
                          size_t in_len) {
   if (deflating) return in_len + in_len / 8 + 1024;
-  if (wrap == WRAP_GZIP && in_len >= 4) {
+  // The trailer is gzip's, so a stream being sniffed only has one if it turned
+  // out to be gzip. Reading it is safe either way: it is a hint that the loop
+  // grows past when it is wrong.
+  if ((wrap == WRAP_GZIP || wrap == WRAP_ANY) && in_len >= 4
+      && in_len >= 2 && (uint8_t)in[0] == 0x1f && (uint8_t)in[1] == 0x8b) {
     uint32_t isize = (uint32_t)in[in_len - 4] | ((uint32_t)in[in_len - 3] << 8)
                      | ((uint32_t)in[in_len - 2] << 16)
                      | ((uint32_t)in[in_len - 1] << 24);

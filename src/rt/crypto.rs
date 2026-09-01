@@ -33,4 +33,24 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_hash_copy", "ptr", &["ptr"], Flag::NONE),
     rt("ts_hash_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_hash_drop", "void", &["ptr"], Flag::NOUNWIND),
+
+    // The two node spells synchronously and `crypto.subtle` spells with a
+    // promise and a key object. A digest name this runtime does not have and a
+    // count out of range are both errors naming themselves, so neither is
+    // `NOUNWIND`.
+    rt("ts_crypto_pbkdf2", "ptr", &["ptr", "ptr", "double", "double", "ptr"], Flag::NONE),
+    rt("ts_crypto_random_int", "double", &["double", "double"], Flag::NONE),
+
+    // The streaming cipher, which is the `Hash` shape over an
+    // `EVP_CIPHER_CTX`. None of these can claim `NOUNWIND`: a key of the wrong
+    // length, a tag that does not check out and a member called out of order
+    // are each an error naming itself.
+    rt("ts_cipher_new", "ptr", &["ptr", "ptr", "ptr", "i32"], Flag::NONE),
+    rt("ts_cipher_update", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_cipher_final", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_cipher_set_aad", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_cipher_set_tag", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_cipher_get_tag", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_cipher_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_cipher_drop", "void", &["ptr"], Flag::NOUNWIND),
 ];

@@ -36,14 +36,53 @@ members! {
         fn createHmac(Str, _) -> _ from hmac_ty =
             Lower::Custom(crate::build::lower::crypto::create_hmac);
 
-        // Declared and not built. Each of these is an object with streaming
-        // `update`, which is the shape `Hash` now has, over a cipher or a
-        // key rather than a digest.
-        fn createCipheriv(Str, Str, Str) -> Str = Lower::Todo;
-        fn createDecipheriv(Str, Str, Str) -> Str = Lower::Todo;
-        fn pbkdf2Sync(Str, Str, Num, Num, Str) -> Str = Lower::Todo;
-        fn randomInt(Num, Num) -> Num = Lower::Todo;
-        fn generateKeyPairSync(Str, Str) -> Str = Lower::Todo;
+        // The streaming cipher, which is what node's own name is: a transform
+        // fed a piece at a time, where `crypto.subtle.encrypt` takes the whole
+        // message. The key and the iv are bytes; node also takes a string and
+        // reads it as latin1, which is a spelling this runtime does not hold.
+        fn createCipheriv(Str, Bytes, Bytes) -> Cipher =
+            Lower::Rt("ts_cipher_new", &[At(0), At(1), At(2), Const(B(true))]);
+        fn createDecipheriv(Str, Bytes, Bytes) -> Decipher =
+            Lower::Rt("ts_cipher_new", &[At(0), At(1), At(2), Const(B(false))]);
+
+        // The password stretch, which is `subtle.deriveBits` without the
+        // promise or the key object. The password is a string here and bytes
+        // there, which is node's own split between the two APIs.
+        fn pbkdf2Sync(Str, Bytes, Num, Num, Str) -> Buffer =
+            Lower::Rt("ts_crypto_pbkdf2", &[At(0), At(1), At(2), At(3), At(4)]);
+        // A uniform integer in `[min, max)`. `randomInt(max)` is the one-
+        // argument form node also has, and it is this with a zero written in.
+        opt1 randomInt(Num, Num) -> Num =
+            Lower::Custom(crate::build::lower::crypto::random_int);
+
+        // Declared and not built. `generateKeyPairSync` answers a pair of
+        // `KeyObject`s, which is node's own key type and is not `CryptoKey`:
+        // it carries a PEM or DER encoding and the encoding options that
+        // produced it, and nothing here has one.
+        fn generateKeyPairSync(Str, Opts) -> _ = Lower::Todo;
+    }
+
+    // The cipher's two halves. They share every helper, being one object;
+    // what differs is that a tag is produced by one and given to the other,
+    // and declaring them apart is what makes reading the wrong one an error
+    // naming it rather than a state the runtime refuses at run time.
+    "Cipher.prototype" {
+        fn update(Bytes) -> Buffer = Lower::Rt("ts_cipher_update", &[Recv, At(0)]);
+        fn final() -> Buffer = Lower::Rt("ts_cipher_final", &[Recv]);
+        // The additional data a GCM message authenticates without encrypting,
+        // which has to go in before any plaintext does.
+        fn setAAD(Bytes) -> Void = Lower::Rt("ts_cipher_set_aad", &[Recv, At(0)]);
+        // Only after `final`: the tag authenticates the whole message, and
+        // there is no whole message before then.
+        fn getAuthTag() -> Buffer = Lower::Rt("ts_cipher_get_tag", &[Recv]);
+    }
+
+    "Decipher.prototype" {
+        fn update(Bytes) -> Buffer = Lower::Rt("ts_cipher_update", &[Recv, At(0)]);
+        fn final() -> Buffer = Lower::Rt("ts_cipher_final", &[Recv]);
+        fn setAAD(Bytes) -> Void = Lower::Rt("ts_cipher_set_aad", &[Recv, At(0)]);
+        // Before `final`, which is what verifies it.
+        fn setAuthTag(Bytes) -> Void = Lower::Rt("ts_cipher_set_tag", &[Recv, At(0)]);
     }
 
     // The two streaming surfaces. They share every helper, because they are
@@ -121,10 +160,15 @@ members! {
         prop namedCurve() -> Str = Lower::Rt("ts_cryptokey_curve", &[Recv]);
         prop length() -> Num = Lower::Rt("ts_cryptokey_length", &[Recv]);
 
+        // The list the call named, which the specification enumerates and
+        // this does not act on: what an operation may be handed is checked
+        // against the key's algorithm, which is the stronger statement.
+        prop usages() -> [Str] = Lower::Rt("ts_cryptokey_usages", &[Recv]);
+
         // Declared and not built: an object whose fields are a different set
-        // per algorithm, and an array of the strings the call was given.
+        // per algorithm, which no one record can be. The three questions that
+        // are the same everywhere are the properties above.
         prop algorithm() -> _ = Lower::Todo;
-        prop usages() -> [Str] = Lower::Todo;
     }
 }
 

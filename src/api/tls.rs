@@ -42,13 +42,20 @@ members! {
         opt1 listen(Num, Str) -> (Promise<TlsServer>) =
             Lower::Custom(crate::build::lower::tls::listen);
 
+        // What this build trusts, which is the platform's store rather than
+        // node's bundled list: the same divergence `ROADMAP.md` names for
+        // verification itself. Each entry is the PEM text as it is stored, so
+        // a program can hand one straight back as `ca`.
+        prop rootCertificates() -> [Str] =
+            Lower::Rt("ts_tls_root_certificates", &[]);
+
         // Declared and not built. Node's server is an `EventEmitter` whose
         // `secureConnection` event carries the socket, which is the shape the
-        // module docstring says this does not take.
+        // module docstring says this does not take; the other two take a
+        // certificate object, and the whole certificate is not a value here.
         opt0 createServer(Opts, Str) -> _ = Lower::Todo;
         fn checkServerIdentity(Str, Str) -> Str = Lower::Todo;
         fn createSecurePair(Str) -> Str = Lower::Todo;
-        prop rootCertificates() -> [Str] = Lower::Todo;
     }
 
     "tls.Server.prototype" {
@@ -94,10 +101,16 @@ members! {
         prop peerSubject() -> Str = Lower::Rt("ts_tls_peer_subject", &[Recv]);
         prop peerIssuer() -> Str = Lower::Rt("ts_tls_peer_issuer", &[Recv]);
 
-        // Declared and not built. A renegotiation and a session ticket are
-        // both state this keeps and does not offer a name for yet.
+        // The session, as the bytes a resumption would need. Empty before the
+        // handshake and empty where the peer issued no ticket.
+        fn getSession() -> Buffer = Lower::Rt("ts_tls_get_session", &[Recv]);
+
+        // Declared and not built. `getPeerCertificate` answers an object of
+        // eighteen fields, several of which are certificates themselves, and
+        // no one record can be that; the two lines of it a program reads are
+        // properties above. Renegotiation does not exist in TLS 1.3 and this
+        // build's floor is 1.2, so the name would only ever refuse.
         fn getPeerCertificate(Bool) -> _ = Lower::Todo;
-        fn getSession() -> Bytes = Lower::Todo;
         fn renegotiate(Opts, Str) -> Bool = Lower::Todo;
     }
 

@@ -17,6 +17,7 @@ pub(super) static MEMBERS: &[Rt] = &[
        f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_http2_close", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_http2_closed", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_http2_alpn", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_http2_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // The server: a TLS listener, the context every connection negotiates
     // with, and the handler each request runs.

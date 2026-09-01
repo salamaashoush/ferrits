@@ -45,6 +45,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_headers_get", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_headers_set", "void", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_headers_has", "i32", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // Appending keeps both values: one row joined by a comma for every name but
+    // `Set-Cookie`, which the Fetch standard never combines because its value
+    // may hold one. That is the only name this file's row list may repeat.
+    rt("ts_headers_append", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_headers_set_cookie", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_headers_delete", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
 
     // `node:http`'s own server, which is the same one under listeners: the

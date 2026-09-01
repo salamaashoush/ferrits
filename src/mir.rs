@@ -921,6 +921,8 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Readline
         | Ty::Hash
         | Ty::Hmac
+        | Ty::Cipher
+        | Ty::Decipher
         | Ty::CryptoKey
         | Ty::Zlib
         | Ty::Http2Session

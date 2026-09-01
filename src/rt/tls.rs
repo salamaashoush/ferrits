@@ -26,4 +26,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_tls_cipher", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_tls_peer_subject", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_tls_peer_issuer", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The roots this build trusts, read from the store rather than bundled,
+    // and the session a connection negotiated. Neither can fail: a machine
+    // with no store has nothing trusted and says so with an empty array, and a
+    // connection with no ticket has no session.
+    rt("ts_tls_root_certificates", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_tls_get_session", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
 ];

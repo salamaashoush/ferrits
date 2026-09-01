@@ -24,6 +24,32 @@ if (node !== undefined) {
   console.log("major at least 20:", Number(major) >= 20);
 }
 
+// One key per library that is actually linked, which is what a program reads
+// to decide whether a codec or a cipher is there. The digits are each
+// library's own and differ per engine, so what is compared is that the key is
+// a string: node ships zlib, OpenSSL and nghttp2, and this ships zlib-ng,
+// BoringSSL and the same nghttp2.
+console.log("openssl:", typeof v.openssl === "string");
+console.log("zlib:", typeof v.zlib === "string");
+console.log("nghttp2:", typeof v.nghttp2 === "string");
+
+// Which libraries are linked is each engine's own business and not something
+// to compare: node ships brotli, zstd, v8, uv and icu and this ships none of
+// them, so `v.brotli` is a string there and absent here.
+//
+// What every engine agrees on is only that a key holds a string. It is not
+// that the string says anything: node answers `nghttp3` and `ngtcp2` as the
+// empty string, having a key for each QUIC library whether or not the build
+// has one. This runtime does the opposite and reports a key only for a library
+// it links, because a key that appears before the code does sends the feature
+// detection that reads it the wrong way. That is a difference in what is
+// reported rather than in how, so what is checked here is the how.
+let allStrings = true;
+for (const k of Object.keys(v)) {
+  if (typeof v[k] !== "string") allStrings = false;
+}
+console.log("every key is a string:", allStrings, Object.keys(v).length > 0);
+
 // The runtime detection every cross-runtime library writes, in order. This is
 // the line that matters: an engine has to land on its own branch.
 declare const Bun: unknown;

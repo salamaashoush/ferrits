@@ -479,6 +479,14 @@ TsPromise *ts_http2_close(TsHttp2 *h) {
 
 int32_t ts_http2_closed(TsHttp2 *h) { return h->closed; }
 
+// What ALPN chose, which for a session that exists is always `h2`:
+// `ts_http2_session_of` refuses anything else before one is made. Node has the
+// name on its session too, and answers the same thing for the same reason.
+TsString *ts_http2_alpn(TsHttp2 *h) {
+  (void)h;
+  return ts_str_new_lit("h2");
+}
+
 // The session, made once the handshake has finished. `http2.connect` is one
 // operation to a program and two here: the socket and the session over it, and
 // what it awaits is one promise rather than two.

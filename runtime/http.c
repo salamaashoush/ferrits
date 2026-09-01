@@ -252,13 +252,20 @@ static void headers_detach(TsHeaders *h) {
 // HTTP field names are case-insensitive, and so are the tokens the framing
 // fields carry: `Chunked` and `100-Continue` are what they say they are. The
 // parser hands both over as they were sent rather than folded, so the
-// comparison is what folds, and `want` is lower case.
+// comparison is what folds.
+//
+// Both sides, not one. This used to fold the stored name against a `want` the
+// comment promised was lower case, which was true of every caller inside this
+// file and not of `Headers.get`, whose `want` is whatever the program wrote:
+// `h.set("Content-Type", ...)` then `h.get("CONTENT-TYPE")` answered null.
 static int fold_eq(const char *p, int32_t n, const char *want, size_t wn) {
   if ((size_t)n != wn) return 0;
   for (size_t i = 0; i < wn; i++) {
     char a = p[i];
+    char b = want[i];
     if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
-    if (a != want[i]) return 0;
+    if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+    if (a != b) return 0;
   }
   return 1;
 }
@@ -295,14 +302,107 @@ static TsString *str_utf8(const char *p, size_t n) {
   return tsi_str_own(fixed, (int64_t)fixed_n, u16);
 }
 
+// The one field the Fetch standard never combines.
+//
+// Every other name appended twice becomes one row holding both values joined
+// by a comma, because that is what the field grammar says a repeated field
+// means. `Set-Cookie` is not that grammar: its value may contain a comma in a
+// date, so two of them joined cannot be taken apart again. The standard
+// therefore keeps them as separate rows and gives `getSetCookie` to read them,
+// which is why this file's row list may hold a duplicate name at all.
+static int is_set_cookie(const char *n, size_t len) {
+  return fold_eq(n, (int32_t)len, "set-cookie", 10);
+}
+
 // `Headers.get`, which answers `null` rather than `undefined` when there is no
 // such field. That is the whole reason the runtime is handed the program's null
 // singleton at startup: a null pointer already means `undefined`.
+//
+// Every row with the name, joined by a comma and a space, which is what the
+// standard says `get` answers whether the values arrived as one field or
+// several. Only `Set-Cookie` can be more than one row here, so this is the
+// single-row read for every other name.
 void *ts_headers_get(TsHeaders *h, TsString *name) {
   const char *n = tsi_cstr(name);
-  int32_t at = headers_find(h, n, strlen(n));
+  size_t nn = strlen(n);
+  int32_t at = headers_find(h, n, nn);
   if (at < 0) return tsi_null;
-  return str_of(h->rows[at].value, (size_t)h->rows[at].value_len);
+  size_t total = 0;
+  int32_t rows = 0;
+  for (int32_t i = at; i < h->n; i++) {
+    if (!name_is(&h->rows[i], n, nn)) continue;
+    total += (size_t)h->rows[i].value_len;
+    rows++;
+  }
+  if (rows == 1) return str_of(h->rows[at].value, (size_t)h->rows[at].value_len);
+  total += (size_t)(rows - 1) * 2;
+  char *b = tsi_bump_k(total + 1, TS_K_STR_DATA);
+  size_t off = 0;
+  for (int32_t i = at; i < h->n; i++) {
+    if (!name_is(&h->rows[i], n, nn)) continue;
+    if (off) {
+      b[off++] = ',';
+      b[off++] = ' ';
+    }
+    memcpy(b + off, h->rows[i].value, (size_t)h->rows[i].value_len);
+    off += (size_t)h->rows[i].value_len;
+  }
+  b[off] = '\0';
+  return tsi_str_alloc(b, (int64_t)off);
+}
+
+// One row added, whatever is already there.
+static void headers_push(TsHeaders *h, const char *n, size_t nn, const char *v,
+                         size_t vn) {
+  char *nc = dup_slice(n, nn);
+  char *vc = dup_slice(v, vn);
+  if (!nc || !vc || !headers_room(h)) {
+    free(nc);
+    free(vc);
+    return;
+  }
+  h->rows[h->n].name = nc;
+  h->rows[h->n].name_len = (int32_t)nn;
+  h->rows[h->n].value = vc;
+  h->rows[h->n].value_len = (int32_t)vn;
+  h->n++;
+}
+
+// `Headers.append`, which adds a value rather than replacing one.
+void ts_headers_append(TsHeaders *h, TsString *name, TsString *value) {
+  headers_detach(h);
+  const char *n = tsi_cstr(name);
+  const char *v = tsi_cstr(value);
+  size_t nn = strlen(n), vn = strlen(v);
+  int32_t at = headers_find(h, n, nn);
+  if (at < 0 || is_set_cookie(n, nn)) {
+    headers_push(h, n, nn, v, vn);
+    return;
+  }
+  // Joined into the row that is there, so `get` reads one value and the
+  // rendering writes one field, which is what the grammar means.
+  size_t old = (size_t)h->rows[at].value_len;
+  char *both = malloc(old + 2 + vn + 1);
+  if (!both) return;
+  memcpy(both, h->rows[at].value, old);
+  both[old] = ',';
+  both[old + 1] = ' ';
+  memcpy(both + old + 2, v, vn);
+  both[old + 2 + vn] = '\0';
+  free((void *)(uintptr_t)h->rows[at].value);
+  h->rows[at].value = both;
+  h->rows[at].value_len = (int32_t)(old + 2 + vn);
+}
+
+// `getSetCookie`, which is the one field a program has to read row by row.
+TsArray *ts_headers_set_cookie(TsHeaders *h) {
+  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  for (int32_t i = 0; i < h->n; i++) {
+    if (!name_is(&h->rows[i], "set-cookie", 10)) continue;
+    TsString *s = str_of(h->rows[i].value, (size_t)h->rows[i].value_len);
+    memcpy(ts_array_push_slot(out), &s, 8);
+  }
+  return out;
 }
 
 int32_t ts_headers_has(TsHeaders *h, TsString *name) {
@@ -322,6 +422,18 @@ void ts_headers_set(TsHeaders *h, TsString *name, TsString *value) {
     free((void *)(uintptr_t)h->rows[at].value);
     h->rows[at].value = vc;
     h->rows[at].value_len = (int32_t)strlen(vc);
+    // Any further row with the same name goes: `set` replaces the field, and
+    // only `Set-Cookie` can have been more than one to begin with.
+    int32_t out = at + 1;
+    for (int32_t i = at + 1; i < h->n; i++) {
+      if (name_is(&h->rows[i], n, nn)) {
+        free((void *)(uintptr_t)h->rows[i].name);
+        free((void *)(uintptr_t)h->rows[i].value);
+        continue;
+      }
+      h->rows[out++] = h->rows[i];
+    }
+    h->n = out;
     return;
   }
   char *nc = dup_slice(n, nn);
@@ -337,16 +449,23 @@ void ts_headers_set(TsHeaders *h, TsString *name, TsString *value) {
   h->n++;
 }
 
+// Every row with the name, not the first: `Set-Cookie` may be several and
+// deleting one of them would leave a field the program asked to be rid of.
 void ts_headers_delete(TsHeaders *h, TsString *name) {
   const char *n = tsi_cstr(name);
-  int32_t at = headers_find(h, n, strlen(n));
-  if (at < 0) return;
-  if (h->owned) {
-    free((void *)(uintptr_t)h->rows[at].name);
-    free((void *)(uintptr_t)h->rows[at].value);
+  size_t nn = strlen(n);
+  int32_t out = 0;
+  for (int32_t i = 0; i < h->n; i++) {
+    if (name_is(&h->rows[i], n, nn)) {
+      if (h->owned) {
+        free((void *)(uintptr_t)h->rows[i].name);
+        free((void *)(uintptr_t)h->rows[i].value);
+      }
+      continue;
+    }
+    h->rows[out++] = h->rows[i];
   }
-  for (int32_t i = at; i + 1 < h->n; i++) h->rows[i] = h->rows[i + 1];
-  h->n--;
+  h->n = out;
 }
 
 // --------------------------------------------------------------- a message

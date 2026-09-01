@@ -223,6 +223,35 @@ fn flag<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, at: usize) -> R<Operand> {
     Ok(b.materialise(rv, t, r))
 }
 
+/// The usage list a call wrote, as one comma-separated string.
+///
+/// The runtime does not act on it: what an operation may be handed is checked
+/// against the key's algorithm, which is a stronger statement than the list.
+/// It is carried so `key.usages` can answer, and joined here rather than
+/// walked there because the runtime would otherwise build a container for a
+/// value a program reads once.
+fn usages<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, at: usize) -> R<Operand> {
+    let Some(e) = cx.call.arguments.get(at).and_then(|a| a.as_expression()) else {
+        let i = b.intern("");
+        return Ok(Operand::Const(Const::Str(i)));
+    };
+    let want = Ty::Array(Box::new(Ty::Str));
+    let (rv, t, r) = b.expr_as(e, &want, Repr::F64)?;
+    let list = b.materialise(rv, t, r);
+    let sep = b.intern(",");
+    let rv = b.rt_call(
+        "ts_array_join",
+        vec![
+            list,
+            Operand::Const(Const::Str(sep)),
+            Operand::Const(Const::Int(crate::rt::elem_kind(&Ty::Str, false) as i64)),
+        ],
+        Ty::Str,
+        Repr::F64,
+    );
+    Ok(b.into_temp(rv, Ty::Str, Repr::F64))
+}
+
 fn promise(inner: Ty) -> Ty {
     Ty::Promise(Box::new(inner))
 }
@@ -411,13 +440,17 @@ pub fn derive<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         let to_name = str_const(b, &to.name);
         let to_hash = opt_name(b, &to, "hash")?;
         let extractable = flag(b, &cx, 3)?;
+        let used = usages(b, &cx, 4)?;
         let out = promise(Ty::CryptoKey);
         let (helper, args) = if agreement {
-            ("ts_subtle_agree_key", vec![name, k, peer, bits, to_name, to_hash, extractable])
+            (
+                "ts_subtle_agree_key",
+                vec![name, k, peer, bits, to_name, to_hash, extractable, used],
+            )
         } else {
             (
                 "ts_subtle_kdf_key",
-                vec![name, hash, k, salt, info, n0, bits, to_name, to_hash, extractable],
+                vec![name, hash, k, salt, info, n0, bits, to_name, to_hash, extractable, used],
             )
         };
         let rv = b.rt_call(helper, args, out.clone(), Repr::F64);
@@ -482,13 +515,14 @@ pub fn generate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     }
     let name = str_const(b, &alg.name);
     let hash = opt_name(b, &alg, "hash")?;
+    let used = usages(b, &cx, 2)?;
     if secret {
         let n0 = opt_num(b, &alg, "length")?;
         let extractable = flag(b, &cx, 1)?;
         let out = promise(Ty::CryptoKey);
         let rv = b.rt_call(
             "ts_subtle_generate",
-            vec![name, hash, n0, extractable],
+            vec![name, hash, n0, extractable, used],
             out.clone(),
             Repr::F64,
         );
@@ -523,7 +557,7 @@ pub fn generate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let out = promise(pair);
     let rv = b.rt_call(
         "ts_subtle_generate_pair",
-        vec![name, hash, curve, n0, n1, extractable, ops],
+        vec![name, hash, curve, n0, n1, extractable, used, ops],
         out.clone(),
         Repr::F64,
     );
@@ -595,6 +629,7 @@ pub fn import_key<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> 
     let name = str_const(b, &alg.name);
     let hash = opt_name(b, &alg, "hash")?;
     let extractable = flag(b, &cx, 3)?;
+    let used = usages(b, &cx, 4)?;
     let out = promise(Ty::CryptoKey);
     // A raw secret key is its bytes and nothing else. Splitting it from the
     // key parsers is what keeps a program that imports one from linking every
@@ -616,7 +651,7 @@ pub fn import_key<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> 
         }
         let rv = b.rt_call(
             "ts_subtle_import_secret",
-            vec![data, name, hash, extractable],
+            vec![data, name, hash, extractable, used],
             out.clone(),
             Repr::F64,
         );
@@ -625,7 +660,7 @@ pub fn import_key<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> 
     let curve = opt_name(b, &alg, "namedCurve")?;
     let rv = b.rt_call(
         "ts_subtle_import_pkey",
-        vec![format, data, name, hash, curve, extractable],
+        vec![format, data, name, hash, curve, extractable, used],
         out.clone(),
         Repr::F64,
     );

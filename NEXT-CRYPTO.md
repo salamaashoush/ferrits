@@ -45,22 +45,35 @@ multiplexes; the server takes `http.serve`'s handler unchanged.
 `--release` is `-O3` with it. Every gate and every benchmark script passes
 `--release`.
 
+**Then the gaps that were gaps.** `createCipheriv` and `createDecipheriv` as a
+`Cipher`/`Decipher` pair over one `EVP_CIPHER_CTX`; `pbkdf2Sync` and
+`randomInt`; `CryptoKey.usages`, partitioned per half of a pair as the
+specification says; `zlib`'s `unzip` family; `tls.rootCertificates` and
+`getSession`; `Headers.append` and `getSetCookie`; and `process.versions`
+reporting each linked library under its own version.
+
 ## What is still declared and not built
 
-- `crypto.createCipheriv` and `createDecipheriv`, `pbkdf2Sync`, `randomInt`,
-  `generateKeyPairSync`. Each is node's own shape over what `crypto.subtle`
-  already does; `KeyObject` is the type they hang off and it does not exist.
+Everything here needs a type this compiler does not have, a second library, or
+a record that cannot hold what node's object holds.
+
+- `crypto.generateKeyPairSync`, which answers a pair of `KeyObject`s. That is
+  node's own key type and is not `CryptoKey`: it carries a PEM or DER encoding
+  and the options that produced it, and nothing here has one.
 - `subtle.wrapKey` and `unwrapKey`, which are `encrypt` and `decrypt` over an
   exported key, and AES-KW, which is the wrapping algorithm neither reaches.
-- `CryptoKey.algorithm` and `usages`: an object whose fields are a different
-  set per algorithm, and an array of the strings the call was given. The parts
-  of the first that are the same question everywhere are named one at a time
-  instead, which is surface node does not have.
+- `CryptoKey.algorithm`: an object whose fields are a different set per
+  algorithm, which no one record can be. The three questions that are the same
+  everywhere are properties beside it, which is surface node does not have.
 - `zlib`'s brotli and zstd families, each a second library with a second
-  format, and the `unzip` family, which sniffs the framing.
-- `http2`'s cleartext server and node's event-shaped one. An HTTP/2 response
-  whose body is a stream is a 501 rather than a body cut off partway: it needs
-  nghttp2's deferred data provider, which is not written.
+  format.
+- `http2`'s cleartext server, node's event-shaped one, and its three settings
+  helpers, which answer an object holding a boolean that a record cannot. An
+  HTTP/2 response whose body is a stream is a 501 rather than a body cut off
+  partway: it needs nghttp2's deferred data provider.
+- `tls.getPeerCertificate`, an object of eighteen fields several of which are
+  certificates themselves, and `renegotiate`, which TLS 1.3 does not have and
+  this build's floor is 1.2.
 - `node:http`'s client. `request` and `get` are still `Todo` there, and
   `https`' are for the same reason: it is a request writer, a response parser
   and a connection pool, and it is a piece of work rather than a transport
@@ -110,6 +123,14 @@ plain C files, and 151,976 bytes linked. `runtime/vendor/NOTICE` again.
   is picked up by `build.rs`; a new *kind* of file needs its extension in the
   filter. And a stale packed runtime is what a mysterious hang usually is:
   `cargo build` is what repacks it.
+- **A header name comparison has to fold both sides.** `fold_eq` folded the
+  stored name against a `want` its comment promised was lower case, which was
+  true of every caller inside `http.c` and not of `Headers.get`, whose `want`
+  is whatever the program wrote: `h.get("CONTENT-TYPE")` answered null.
+- **`process.versions` gets a key the day a library is linked and not before.**
+  A program reads them to decide whether a codec or a cipher is there. Node
+  reports `nghttp3` and `ngtcp2` as the empty string whether or not its build
+  has them, which is the same mistake the other way round.
 - **The C test scripts read the unit lists from `src/main.rs`.** Both of them
   do now, and the include list and the vendored defines with them; the one that
   kept its own copy stopped every runtime test linking the day zlib-ng arrived.
