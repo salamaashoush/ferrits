@@ -871,6 +871,23 @@ impl<'a> Infer<'a> {
                         self.err(pr.span, "unsupported property key");
                         continue;
                     };
+                    // `{ __proto__: v }` written out sets the prototype and is
+                    // not a key at all: node answers `[]` to `Object.keys` for
+                    // it and `{}` to `JSON.stringify`. Every other spelling of
+                    // the name is an ordinary own property, which is what this
+                    // builds, so only the written-out one is refused:
+                    // `{ __proto__ }`, `{ __proto__() {} }` and a computed key
+                    // all agree with node already. `src/loader.rs` refuses the
+                    // same key in imported JSON, where it means the opposite.
+                    if name == "__proto__" && !pr.shorthand && !pr.method {
+                        self.err(
+                            pr.span,
+                            "`__proto__:` in an object literal sets the prototype, which no \
+                             fixed layout has; `{ __proto__ }` and `{ __proto__() {} }` are \
+                             the spellings that mean an own property",
+                        );
+                        continue;
+                    }
                     let fhint = want.as_ref().and_then(|w| w.field(&name)).map(|(_, f)| f.ty.clone());
                     // `const state = { errors: [] }` puts the container one
                     // level below the binding, and `state.errors.push(...)` is
