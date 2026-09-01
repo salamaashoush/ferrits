@@ -61,15 +61,21 @@ export class Surface {
   /// clusters, and a caller scrolling horizontally has the string and can do it
   /// once instead of on every draw.
   text(x: number, y: number, s: string, style: Style): number {
+    return this.textIn(x, y, this.area.w - x, s, style);
+  }
+
+  /// The same, in a column budget narrower than the rest of the line: a table
+  /// cell, or a label that must not run into the one beside it.
+  ///
+  /// One call and no allocation, which is what a table wanted: a sub-surface
+  /// per cell was a `Rect` and a `Surface` for every cell of every frame, and
+  /// the answer already says how many columns went in so nothing has to measure
+  /// the string a second time.
+  textIn(x: number, y: number, w: number, s: string, style: Style): number {
     if (x < 0 || y < 0 || x >= this.area.w || y >= this.area.h) return 0;
-    return print(
-      this.area.x + x,
-      this.area.y + y,
-      style.fg,
-      style.bg,
-      s,
-      this.area.w - x,
-    );
+    const room = Math.min(w, this.area.w - x);
+    if (room <= 0) return 0;
+    return print(this.area.x + x, this.area.y + y, style.fg, style.bg, s, room);
   }
 
   /// The same, placed in a width rather than at a column.

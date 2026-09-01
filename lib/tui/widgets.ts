@@ -551,11 +551,11 @@ export class Table extends Widget {
       const cell = row.cells[c]!;
       let x = col.x;
       for (let k = 0; k < cell.spans.length; k++) {
-        const span = cell.spans[k]!;
-        const at = target.sub(new Rect(target.area.x + x, target.area.y + y, col.right - x, 1));
-        at.text(0, 0, span.text, style);
-        x += Math.min(widthOf(span.text), col.right - x);
         if (x >= col.right) break;
+        const span = cell.spans[k]!;
+        // The budget is the column's, and what comes back is what went in, so
+        // nothing here measures the string or allocates a view of the cell.
+        x += target.textIn(x, y, col.right - x, span.text, style);
       }
     }
   }
