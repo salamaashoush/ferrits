@@ -565,7 +565,7 @@ impl<'a> Builder<'a> {
                 if m.kind != MethodDefinitionKind::Method || m.value.body.is_none() {
                     continue;
                 }
-                let Some(mname) = crate::infer::prop_name(&m.key) else { continue };
+                let Some(mname) = crate::infer::field_name(&m.key) else { continue };
                 let sig = if m.r#static {
                     let key = format!("{cname}.static.{mname}");
                     self.a.fns.get(&key).cloned()
@@ -577,7 +577,7 @@ impl<'a> Builder<'a> {
                 let owned = if m.r#static {
                     sig.ll_name == format!("@ts.{cname}.static.{mname}")
                 } else {
-                    sig.ll_name == format!("@ts.{cname}.{mname}")
+                    sig.ll_name == format!("@ts.{cname}.{}", crate::infer::symbolic(&mname))
                 };
                 if !owned {
                     continue;

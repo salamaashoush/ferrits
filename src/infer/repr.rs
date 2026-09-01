@@ -288,7 +288,7 @@ impl<'a> Infer<'a> {
                     self.cur_fn = prev;
                 }
                 MethodDefinitionKind::Method => {
-                    let Some(mname) = prop_name(&m.key) else { continue };
+                    let Some(mname) = field_name(&m.key) else { continue };
                     let sig = self.a.classes[&cname].methods[&mname].clone();
                     self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                     let prev = self.cur_fn.replace(FnKey::Method(cname.clone(), mname.clone()));
@@ -1038,6 +1038,41 @@ impl<'a> Infer<'a> {
     }
 
     fn rp_call(&mut self, c: &'a CallExpression<'a>) -> Repr {
+        // `this.#m(...)`, which the checker resolves to a method under a name
+        // carrying its `#`. Without this the call answered `F64` for a body
+        // the fixpoint had settled on an `i64` and the caller read the bits as
+        // a double, which is what a static method used to do.
+        if let Expression::PrivateFieldExpression(pf) = &c.callee {
+            let obj = self.rp_expr(&pf.object);
+            let _ = obj;
+            let name = format!("#{}", pf.field.name);
+            let recv = self.a.ty.get(&pf.object.node_id()).cloned();
+            if let Some(Ty::Class(cls)) = recv.map(|t| t.inner().clone()) {
+                let sig = self.a.classes.get(&cls).and_then(|ci| ci.methods.get(&name)).cloned();
+                if let Some(sig) = sig {
+                    for (i, arg) in c.arguments.iter().enumerate() {
+                        let Some(e) = arg.as_expression() else { continue };
+                        let r = self.rp_expr(e);
+                        if r == Repr::F64
+                            && i < sig.param_repr.len()
+                            && sig.param_repr[i] != Repr::F64
+                        {
+                            if let Some(s) = self
+                                .a
+                                .classes
+                                .get_mut(&cls)
+                                .and_then(|ci| ci.methods.get_mut(&name))
+                            {
+                                s.param_repr[i] = Repr::F64;
+                                self.changed = true;
+                            }
+                        }
+                    }
+                    return sig.ret_repr;
+                }
+            }
+            return self.rp_args(c);
+        }
         if matches!(&c.callee, Expression::Super(_)) {
             for arg in &c.arguments {
                 if let Some(e) = arg.as_expression() {

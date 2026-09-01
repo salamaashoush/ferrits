@@ -241,11 +241,11 @@ impl<'a> Builder<'a> {
                 match m.kind {
                     MethodDefinitionKind::Constructor => declared_ctor = Some((&**m, &**fbody)),
                     MethodDefinitionKind::Method => {
-                        let Some(mname) = crate::infer::prop_name(&m.key) else { continue };
+                        let Some(mname) = crate::infer::field_name(&m.key) else { continue };
                         let Some(sig) = info.methods.get(&mname).cloned() else { continue };
                         // An inherited method belongs to the class that declared
                         // it; only that class emits a body.
-                        if sig.ll_name != format!("@ts.{cname}.{mname}") {
+                        if sig.ll_name != format!("@ts.{cname}.{}", crate::infer::symbolic(&mname)) {
                             continue;
                         }
                         out.push(self.build_method(

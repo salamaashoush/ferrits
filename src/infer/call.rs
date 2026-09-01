@@ -1676,6 +1676,30 @@ impl<'a> Infer<'a> {
     /// nothing in its argument to say what the array holds, and TypeScript
     /// resolves the same call from the same place.
     pub(super) fn tc_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
+        // `this.#m(...)`. A private member is reachable only from inside the
+        // class that declares it, so the call is exact and needs none of the
+        // dispatch below.
+        if let Expression::PrivateFieldExpression(pf) = &c.callee {
+            let recv = self.tc_expr(&pf.object, None);
+            let name = format!("#{}", pf.field.name);
+            let Ty::Class(cls) = recv.inner().clone() else {
+                self.err(pf.span, format!("`{name}` is only on a class"));
+                return Ty::Num;
+            };
+            let Some(sig) = self.a.classes.get(&cls).and_then(|ci| ci.methods.get(&name)).cloned()
+            else {
+                self.err(pf.span, format!("`{cls}` has no private method `{name}`"));
+                return Ty::Num;
+            };
+            let what = format!("`{cls}.{name}`");
+            if c.arguments.len() < sig.min_args || c.arguments.len() > sig.params.len() {
+                self.err(
+                    c.span,
+                    format!("{what} takes {}..{} argument(s)", sig.min_args, sig.params.len()),
+                );
+            }
+            return self.tc_call_args(c, &sig.params, sig.ret, &what);
+        }
         if matches!(&c.callee, Expression::Super(_)) {
             // `super(...)` runs the base constructor on the same object.
             let Some(FnKey::Ctor(cls)) = self.cur_fn.clone() else {

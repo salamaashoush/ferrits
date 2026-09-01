@@ -388,7 +388,7 @@ impl<'a> Infer<'a> {
                     self.cur_fn = prev;
                 }
                 MethodDefinitionKind::Method => {
-                    let Some(mname) = prop_name(&m.key) else { continue };
+                    let Some(mname) = field_name(&m.key) else { continue };
                     let sig = self.a.classes[&cname].methods[&mname].clone();
                     self.bind_params(&f.params, &sig.params);
                     let prev = self.cur_fn.replace(FnKey::Method(cname.clone(), mname.clone()));

@@ -2789,7 +2789,12 @@ impl<'a> Infer<'a> {
                                 ctor = Some(params);
                             }
                             MethodDefinitionKind::Method => {
-                                let Some(mname) = prop_name(&m.key) else {
+                                // `field_name` so a `#private` method is
+                                // named. Its symbol cannot carry the `#`, so
+                                // that is mangled; the name in the table keeps
+                                // it, which is what makes `this.#m()` find it
+                                // and an ordinary `m` a different member.
+                                let Some(mname) = field_name(&m.key) else {
                                     self.err(m.span, "computed method names are not supported");
                                     continue;
                                 };
@@ -2815,7 +2820,7 @@ impl<'a> Infer<'a> {
                                         is_async: f.r#async,
                                         is_generator: false,
                                         yields: Ty::Void,
-                                        ll_name: format!("@ts.{name}.{mname}"),
+                                        ll_name: format!("@ts.{name}.{}", symbolic(&mname)),
                                         params,
                                         ret,
                                         param_repr: vec![Repr::Int; n],
@@ -3375,7 +3380,9 @@ pub(super) const UNDEFINED_JSON: &str = "`JSON.stringify` of `undefined` answers
 /// to agree on it.
 fn own_slots(c: &ClassInfo) -> Vec<VSlot> {
     let mut out: Vec<VSlot> = Vec::new();
-    let mut names: Vec<&String> = c.methods.keys().collect();
+    // A `#private` member is not reachable from a subclass and cannot be
+    // replaced by one, so it is never dispatched through.
+    let mut names: Vec<&String> = c.methods.keys().filter(|n| !n.starts_with('#')).collect();
     names.sort();
     out.extend(names.iter().map(|n| VSlot::Method((*n).clone())));
     let mut names: Vec<&String> = c.getters.keys().collect();
@@ -3385,6 +3392,17 @@ fn own_slots(c: &ClassInfo) -> Vec<VSlot> {
     names.sort();
     out.extend(names.iter().map(|n| VSlot::Set((*n).clone())));
     out
+}
+
+/// A member name as it can appear in a symbol.
+///
+/// `#` is not a character an unquoted LLVM identifier may hold, and a private
+/// member is the only name that has one.
+pub fn symbolic(name: &str) -> String {
+    match name.strip_prefix('#') {
+        Some(rest) => format!("priv${rest}"),
+        None => name.to_string(),
+    }
 }
 
 /// Whether a constructor parameter also declares a field.
