@@ -12,6 +12,7 @@
 // would be a C header transcribed into TypeScript. An event here carries the
 // name node's own `keypress` carries, `"up"` and `"c"` with a modifier bit
 // beside it, so the fifty constants stay on this side of the boundary.
+#include "collections.h"
 #include "except.h"
 #include "rt.h"
 #include "text.h"
@@ -51,6 +52,11 @@ static_assert(TB_MOD_MOTION == 8, "MOD_MOTION in src/api/tui.rs");
 // not the same as knowing.
 static int tui_open = 0;
 
+// Whether the program asked for the motion reports a terminal only sends when
+// it is told to, which is what hovering needs and what nothing turns off but
+// this file.
+static int tui_hover = 0;
+
 // The terminal goes back to how it was found however the program leaves.
 //
 // A TUI that throws past its own shutdown, or calls `process.exit`, otherwise
@@ -60,6 +66,13 @@ static int tui_open = 0;
 static void tsi_tui_restore(void) {
   if (tui_open) {
     tui_open = 0;
+    // termbox's own teardown turns off 1000, 1002, 1015 and 1006 and has never
+    // heard of 1003, so a program that asked for hover has to take it back
+    // itself or leave the shell reporting every mouse move as garbage.
+    if (tui_hover) {
+      tb_send("\x1b[?1003l", 8);
+      tui_hover = 0;
+    }
     tb_shutdown();
   }
 }
@@ -146,6 +159,39 @@ void ts_tui_fill_rect(double x, double y, double w, double h, TsString *ch,
   }
 }
 
+// The style of a rectangle of cells, changed without touching what is in them.
+//
+// This is what layering amounts to in a terminal. There is no transparency and
+// no compositor: a popup is drawn after what it covers, on the same frame. What
+// a modal wants beyond that is for the screen behind it to recede, and that
+// means restyling cells whose characters it does not know and must not lose.
+//
+// `add_fg` is or-ed into each cell's foreground, which is how an attribute such
+// as dim is added without replacing the colour; `set_bg` replaces the
+// background where `has_bg` says to. Reaching into the back buffer is the only
+// way to do either: every other entry point wants the character as well, and
+// the character is precisely what is being preserved.
+void ts_tui_restyle(double x, double y, double w, double h, double add_fg,
+                    double set_bg, int32_t has_bg) {
+  struct tb_cell *buf = tb_cell_buffer();
+  if (!buf) return;
+  int cols = tb_width(), rows = tb_height();
+  if (cols <= 0 || rows <= 0) return;
+  int x0 = (int)x, y0 = (int)y;
+  int x1 = x0 + (int)w, y1 = y0 + (int)h;
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > cols) x1 = cols;
+  if (y1 > rows) y1 = rows;
+  for (int cy = y0; cy < y1; cy++) {
+    for (int cx = x0; cx < x1; cx++) {
+      struct tb_cell *c = &buf[cy * cols + cx];
+      c->fg |= (uintattr_t)add_fg;
+      if (has_bg) c->bg = (uintattr_t)set_bg;
+    }
+  }
+}
+
 // One cell from a codepoint rather than a string.
 //
 // What a braille canvas draws with: `String.fromCodePoint(0x2800 + bits)`
@@ -165,6 +211,31 @@ double ts_tui_print(double x, double y, double fg, double bg, TsString *s,
   tb_print_bounded((int)x, (int)y, (uintattr_t)fg, (uintattr_t)bg, &w,
                    tsi_cstr(s), max);
   return (double)w;
+}
+
+// A string as its grapheme clusters, which is what editing a line of text has
+// to move over.
+//
+// Not codepoints: backspace over a family emoji would take one person off it,
+// and over `é` written as `e` plus a combining acute it would leave a bare
+// accent. Not characters either, for the same reason. The walk is the one that
+// draws, so what a text field deletes is exactly what it drew.
+TsArray *ts_tui_graphemes(TsString *str, const TsElemOps *ops) {
+  uint32_t cluster[TUI_CLUSTER_MAX];
+  const char *s = tsi_cstr(str);
+  TsArray *out = ts_array_new((int64_t)sizeof(void *), 0, ops);
+  size_t n = 0;
+  int used;
+  while ((used = tb_cluster_next(s, cluster, TUI_CLUSTER_MAX, &n, NULL)) > 0) {
+    char buf[TUI_CLUSTER_MAX * 4 + 1];
+    int at = 0;
+    for (size_t i = 0; i < n; i++) at += tsi_utf8_encode(cluster[i], buf + at);
+    buf[at] = 0;
+    TsString *piece = ts_str_new_lit(buf);
+    memcpy(ts_array_push_slot(out), &piece, sizeof piece);
+    s += used;
+  }
+  return out;
 }
 
 // The columns a string would take, from the same walk that draws it.
@@ -203,12 +274,35 @@ void ts_tui_set_output_mode(TsString *mode) {
   if (rv < TB_OK) tsi_tui_fail("the output mode was refused", rv);
 }
 
-void ts_tui_set_input_mode(TsString *mode, int32_t mouse) {
+void ts_tui_set_input_mode(TsString *mode, TsString *mouse) {
   const char *m = tsi_cstr(mode);
+  const char *mm = tsi_cstr(mouse);
   int want = strcmp(m, "alt") == 0 ? TB_INPUT_ALT : TB_INPUT_ESC;
-  if (mouse) want |= TB_INPUT_MOUSE;
+  int hover = strcmp(mm, "hover") == 0;
+  if (hover || strcmp(mm, "click") == 0) want |= TB_INPUT_MOUSE;
   int rv = tb_set_input_mode(want);
   if (rv < TB_OK) tsi_tui_fail("the input mode was refused", rv);
+
+  // termbox asks for 1000, 1002, 1015 and 1006: a button going down, a button
+  // going up, motion *while a button is held*, and the coordinates in a form
+  // that survives a terminal wider than 223 columns. What it does not ask for
+  // is 1003, motion with no button at all, which is what hovering is.
+  //
+  // Its parser already understands the reports: 1003 sends the same SGR form,
+  // and motion with no button arrives as button 3 with the motion bit, which
+  // reads back as a release that moved. Nothing here had to be taught anything;
+  // the terminal had to be asked.
+  // Appended to termbox's own output buffer, so it reaches the terminal with
+  // the first frame rather than immediately. That is what every program does
+  // anyway -- open, then draw -- and there is no public flush that would not
+  // also emit a frame.
+  if (hover && !tui_hover) {
+    tb_send("\x1b[?1003h", 8);
+    tui_hover = 1;
+  } else if (!hover && tui_hover) {
+    tb_send("\x1b[?1003l", 8);
+    tui_hover = 0;
+  }
 }
 
 void ts_tui_set_cursor(double x, double y) { tb_set_cursor((int)x, (int)y); }
@@ -292,7 +386,7 @@ static TsString *tsi_tui_char(uint32_t cp) {
 
 static void *tsi_tui_event(struct tb_event *ev) {
   TsRecTuiEvent *r = ts_alloc((int64_t)sizeof(TsRecTuiEvent));
-  double mods = (double)ev->mod;
+  uint32_t mods = ev->mod;
   const char *name = "";
   TsString *ch = NULL;
 
@@ -314,19 +408,34 @@ static void *tsi_tui_event(struct tb_event *ev) {
       if (known) {
         name = known;
         ch = ts_str_new_lit("");
+        // termbox marks *every* C0 byte a control key, so tab arrives as
+        // ctrl-tab, return as ctrl-enter and backspace as ctrl-backspace. A
+        // key with a name of its own is that key: node's `keypress` reports
+        // `{ name: "tab", ctrl: false }` for a tab, and a terminal that can
+        // tell ctrl-tab apart sends a different sequence for it entirely.
+        mods &= ~(uint32_t)TB_MOD_CTRL;
       } else if (ev->key >= 1 && ev->key <= 26) {
-        // A control letter, which termbox reports as the code alone. Node
-        // reports `{ name: 'c', ctrl: true }` for ctrl-C and so does this, so
-        // a program tests one name rather than a number in the C0 range.
+        // A control letter, which termbox reports as the code alone with the
+        // control bit already set. Node reports `{ name: 'c', ctrl: true }`
+        // for ctrl-C and so does this, so a program tests one name rather
+        // than a number in the C0 range. The bit is not added again here: it
+        // is already in `mods`, and adding it made ctrl-C read as shift.
         char letter[2] = {(char)('a' + (int)ev->key - 1), 0};
         ch = ts_str_new_lit("");
         r->name = ts_str_new_lit(letter);
-        mods += TB_MOD_CTRL;
         name = NULL;
       } else {
         ch = tsi_tui_char(ev->ch);
-        r->name = ch;
-        ts_str_dup(ch);
+        // A space is a character and not a control code, so termbox reports it
+        // in `ch` with no key at all and it would otherwise be named `" "`.
+        // Node's `keypress` calls it `space`, and a program testing for it
+        // should not have to know which of the two doors it came through.
+        if (ev->ch == 0x20) {
+          r->name = ts_str_new_lit("space");
+        } else {
+          r->name = ch;
+          ts_str_dup(ch);
+        }
         name = NULL;
       }
       break;
@@ -334,7 +443,7 @@ static void *tsi_tui_event(struct tb_event *ev) {
   }
   if (name) r->name = ts_str_new_lit(name);
   r->ch = ch;
-  r->mod = mods;
+  r->mod = (double)mods;
   r->x = (double)ev->x;
   r->y = (double)ev->y;
   return r;

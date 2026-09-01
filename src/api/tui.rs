@@ -72,6 +72,19 @@ members! {
             Lower::Rt("ts_tui_fill_rect",
                       &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
 
+        // The style of a rectangle, changed without touching what is in it.
+        //
+        // What layering amounts to in a terminal: there is no transparency and
+        // no compositor, so a popup is drawn after what it covers and a modal
+        // that wants the screen behind it to recede has to restyle cells whose
+        // characters it does not know and must not lose. `addFg` is or-ed into
+        // each foreground, which adds an attribute such as dim without
+        // replacing the colour.
+        opt2 restyle(Num, Num, Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_tui_restyle",
+                      &[At(0), At(1), At(2), At(3), AtOr(4, F(0.0)),
+                        AtOr(5, F(0.0)), Have(5)]);
+
         // One cell from a codepoint. What a braille canvas draws with:
         // `String.fromCodePoint` per cell is an allocation per cell per frame,
         // and the string is decoded straight back to the number it came from.
@@ -84,6 +97,11 @@ members! {
         // renderer about where a glyph ends, and every wide character in the
         // layout would then be off by one.
         fn widthOf(Str) -> Num = Lower::Rt("ts_tui_width_of", &[At(0)]);
+
+        // The same walk, as the pieces rather than the total. What editing a
+        // line of text moves over: backspace by codepoint takes one person off
+        // a family emoji and leaves a bare accent behind an `é`.
+        fn graphemes(Str) -> [Str] = Lower::Rt("ts_tui_graphemes", &[At(0), Ops]);
 
         // The diff against what is on the screen, and the bytes for it. This is
         // the whole of the frame's cost: 107 bytes for a one-row change, which
@@ -98,8 +116,11 @@ members! {
         // `"esc"` reports a lone escape as itself and `"alt"` folds it into the
         // next key as a modifier, which is the choice every terminal program
         // makes and neither answer is right for both.
-        opt1 setInputMode(InputMode, Bool) -> Void =
-            Lower::Rt("ts_tui_set_input_mode", &[At(0), AtOr(1, B(false))]);
+        // `"click"` is a button going down, going up, and moving while held;
+        // `"hover"` adds motion with no button, which the terminal only sends
+        // when it is asked and which nothing but this turns back off.
+        opt1 setInputMode(InputMode, MouseMode) -> Void =
+            Lower::Rt("ts_tui_set_input_mode", &[At(0), AtOr(1, S("off"))]);
 
         fn setCursor(Num, Num) -> Void = Lower::Rt("ts_tui_set_cursor", &[At(0), At(1)]);
         fn hideCursor() -> Void = Lower::Rt("ts_tui_hide_cursor", &[]);

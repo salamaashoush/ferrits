@@ -10,6 +10,7 @@ import {
   pollEvent,
   present,
   print,
+  restyle,
   setCell,
   setCellCode,
   setCursor,
@@ -21,6 +22,7 @@ import {
   MOD_CTRL,
   MOD_MOTION,
   MOD_SHIFT,
+  STYLE_DIM,
 } from "tsllvm:tui";
 
 import { Rect } from "./geometry.ts";
@@ -123,6 +125,21 @@ export class Surface {
     this.rect(x, y, 1, h, ch, style);
   }
 
+  /// Everything already drawn in this area, dimmed.
+  ///
+  /// What a modal does to the screen behind it. The characters are untouched,
+  /// which is the whole point: nothing here can read them back and redraw them,
+  /// and a fill would erase what the dimming is meant to leave visible.
+  dim(): void {
+    restyle(this.area.x, this.area.y, this.area.w, this.area.h, STYLE_DIM);
+  }
+
+  /// The same, replacing the background instead: a wash of colour over
+  /// whatever is beneath, keeping the text.
+  tint(bg: number): void {
+    restyle(this.area.x, this.area.y, this.area.w, this.area.h, 0, bg);
+  }
+
   /// One cell from a codepoint rather than a string, for a caller that
   /// computed the character: a braille canvas would otherwise allocate a
   /// string per plotted cell per frame and have it decoded straight back.
@@ -181,14 +198,24 @@ export class Event {
   get isPress(): boolean {
     return this.isMouse && !this.motion && this.button !== "release" && !this.isWheel;
   }
+  /// The pointer moving with a button held. Motion with no button is
+  /// `isHover`, which the terminal reports as a release that moved.
   get isDrag(): boolean {
-    return this.isMouse && this.motion;
+    return this.isMouse && this.motion && this.button !== "release";
   }
   get isRelease(): boolean {
     return this.isMouse && this.button === "release";
   }
   get isWheel(): boolean {
     return this.button === "wheelUp" || this.button === "wheelDown";
+  }
+  /// The pointer moving with no button held, which is what hovering is.
+  ///
+  /// It arrives as a release that moved, because that is how the terminal
+  /// reports it: button three with the motion bit. Only sent at all where the
+  /// program asked for `setInputMode(mode, "hover")`.
+  get isHover(): boolean {
+    return this.isMouse && this.motion && this.button === "release";
   }
   /// -1 for a wheel up and 1 for a wheel down, and 0 for anything else, which
   /// is what a list adds to its selection.
@@ -234,7 +261,10 @@ export class Terminal {
 
   /// Raw mode, the alternate screen and truecolor. `mouse` asks for the
   /// button and motion reports as well, which not every terminal sends.
-  open(mouse: boolean): Terminal {
+  /// `"off"`, `"click"` or `"hover"`. The last asks the terminal for motion
+  /// with no button held, which it does not send otherwise and which nothing
+  /// but `close` turns back off.
+  open(mouse: "off" | "click" | "hover"): Terminal {
     init();
     setInputMode("esc", mouse);
     hideCursor();
