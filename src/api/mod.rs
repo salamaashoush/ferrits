@@ -829,6 +829,75 @@ pub static MODULES: &[&str] = &[
     "tsllvm:tui",
 ];
 
+/// Which classes each builtin module exports by name.
+///
+/// A class is neither a member that is called nor one that is read, so the
+/// members table cannot say a module has one: `import { Console } from
+/// "node:console"` binds a constructor the table names by its prototype
+/// surface. Asking only whether that surface exists is a question about the
+/// whole program rather than about this module, and it accepted
+/// `import { Blob } from "node:fs"`, which node answers with a `SyntaxError`
+/// and `tsc` rejects. A program this compiler accepts that `tsc` rejects is a
+/// bug in the same way the reverse is.
+///
+/// Read off node 26 rather than guessed, by importing each module and asking
+/// which of this compiler's surface names it answers a function for. Two
+/// results are worth knowing: `Event`, `EventTarget` and `CustomEvent` are
+/// globals there and `node:events` exports none of them, and `node:http` is
+/// where `WebSocket`, `MessageEvent` and `CloseEvent` come from. A module with
+/// no line here exports no class this compiler has.
+///
+/// `ws` is the one entry that is not node's, node having no WebSocket server;
+/// its two are the package's own.
+pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
+    ("async_hooks", &["AsyncLocalStorage", "AsyncResource"]),
+    ("buffer", &["Blob", "Buffer", "File"]),
+    ("console", &["Console"]),
+    ("crypto", &["Hash", "Hmac"]),
+    ("dgram", &["Socket"]),
+    ("diagnostics_channel", &["Channel"]),
+    ("events", &["EventEmitter"]),
+    ("fs", &["Stats", "WriteStream"]),
+    ("http", &["CloseEvent", "MessageEvent", "Server", "WebSocket"]),
+    ("https", &["Server"]),
+    ("net", &["Server", "Socket"]),
+    ("readline", &["Interface"]),
+    ("readline/promises", &["Interface"]),
+    ("string_decoder", &["StringDecoder"]),
+    ("tls", &["SecureContext", "Server", "TLSSocket"]),
+    ("tty", &["ReadStream", "WriteStream"]),
+    ("url", &["URL", "URLSearchParams"]),
+    ("util", &["TextDecoder", "TextEncoder"]),
+    ("wasi", &["WASI"]),
+    ("ws", &["WebSocket", "WebSocketServer"]),
+];
+
+/// Whether a builtin module exports this class by name.
+pub fn module_class(module: &str, name: &str) -> bool {
+    MODULE_CLASSES
+        .iter()
+        .any(|(m, cs)| *m == module && cs.contains(&name))
+}
+
+/// A builtin module that does export it, for the error that names one which
+/// does not. The first, which is enough to point at: two modules exporting the
+/// same class export the same class.
+pub fn module_with_class(name: &str) -> Option<&'static str> {
+    MODULE_CLASSES
+        .iter()
+        .find(|(_, cs)| cs.contains(&name))
+        .map(|(m, _)| *m)
+}
+
+/// A library under this module's own name, for the error a program written
+/// against the wrong half of a namespace gets: `tsllvm:tui` is the terminal
+/// and `tsllvm:tui/widgets` is the widget layer, and every class is in the
+/// second.
+pub fn library_under(module: &str) -> Option<&'static str> {
+    let prefix = format!("{module}/");
+    LIBRARIES.iter().map(|(n, _)| *n).find(|n| n.starts_with(&prefix))
+}
+
 fn all() -> impl Iterator<Item = &'static Member> {
     TABLES.iter().flat_map(|t| t.iter())
 }

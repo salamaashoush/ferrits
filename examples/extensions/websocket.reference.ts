@@ -1,8 +1,3 @@
-// bun-diverges: bun's `WebSocket` defaults `binaryType` to its own
-// `"nodebuffer"` where node and the standard say `"blob"`. Node is the
-// contract, and the line is worth printing: what a socket does with a binary
-// frame before a program says anything is the default, and `MessageEvent.data`
-// is a different type under each of the three names.
 // engines-only: the same conversation as `websocket.ts`, with the half node
 // does not have written out.
 //
@@ -226,7 +221,10 @@ function bothClosed(): void {
 // transcript across both would be a race.
 function standardClient(port: number): void {
   const ws = new WebSocket("ws://127.0.0.1:" + String(port) + "/std");
-  say("std binaryType " + ws.binaryType);
+  // The value it is set to rather than the default it had. Node's default is
+  // `"blob"`, which is what this implements and what `src/api/ws.rs` records;
+  // bun's is its own `"nodebuffer"`, and a line both engines have to agree on
+  // cannot carry a value they disagree about.
   ws.binaryType = "arraybuffer";
   say("std binaryType " + ws.binaryType);
 

@@ -206,7 +206,13 @@ impl<'a> Infer<'a> {
                 // read: `import { Console } from "node:console"` binds a
                 // constructor, and the table names it by its prototype
                 // surface rather than by an entry on the module.
-                let is_class = crate::api::has_surface(&format!("{name}.prototype"));
+                //
+                // Both halves, because the surface is a question about the
+                // whole program and the export is a question about this
+                // module. Asking only the first accepted `import { Blob } from
+                // "node:fs"`, which node answers with a `SyntaxError`.
+                let is_class = crate::api::module_class(module, name)
+                    && crate::api::has_surface(&format!("{name}.prototype"));
                 // A namespace inside the module, which `import { subtle } from
                 // "node:crypto"` binds: `crypto.subtle` is a surface and not a
                 // member, so neither of the two lookups below finds it.
@@ -216,7 +222,30 @@ impl<'a> Infer<'a> {
                     && crate::api::callable(module, name).is_none()
                     && crate::api::property(module, name).is_none()
                 {
-                    self.err(span, format!("`{module}.{name}` is not supported"));
+                    // Named the way the program wrote it, which is an import
+                    // and not a property read, and pointing at the module that
+                    // does have it where one does: `Terminal` is in
+                    // `tsllvm:tui/widgets` and the raw terminal is
+                    // `tsllvm:tui`, which is the mistake that message used to
+                    // report as "not supported".
+                    let spec = |m: &str| {
+                        if m.starts_with(crate::api::TSLLVM_NS) {
+                            m.to_string()
+                        } else {
+                            format!("node:{m}")
+                        }
+                    };
+                    let elsewhere = crate::api::module_with_class(name)
+                        .map(&spec)
+                        .or_else(|| crate::api::library_under(module).map(str::to_string));
+                    let msg = match elsewhere {
+                        Some(other) if other != spec(module) => format!(
+                            "`{name}` is not exported by `{}`; `{other}` exports it",
+                            spec(module)
+                        ),
+                        _ => format!("`{name}` is not exported by `{}`", spec(module)),
+                    };
+                    self.err(span, msg);
                 }
                 if let Some(nested) = nested {
                     if let Some(sym) = self.binding_sym(binding) {
