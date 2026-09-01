@@ -463,6 +463,37 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       and `rc-test.sh` checks the pair. That found six more decoders that
       allocate a worst case and free by what they used
 
+- [x] BC. Generics, monomorphised. `class Box<T>` was "unknown type `T`" and a
+      type argument had to be one this compiler holds as a pointer, so `id(3)`
+      was refused. Both were the same question about what a type parameter
+      becomes at run time, and the answer is one class and one body per set of
+      arguments: `Box<number>` holds a double where `Box<string>` holds a
+      pointer, and the representation fixpoint walks each instantiation under
+      its own scope rather than copying the first one's answer. Three things
+      were already wrong and only showed once one body was walked twice. A
+      lambda written in a generic body was keyed by its syntax, so the second
+      instantiation redefined the first's lifted function. A parameter property
+      never demoted its field, the store being synthesised rather than walked,
+      so `new BoxN(2.5)` read back 2. And what one class member proved about
+      `this` was still believed by the next, which accepted a sibling returning
+      `this.v` as a `string` and answered null; an assignment also cleared what
+      it proved before its own right side was typed, so
+      `while (c !== null) { c = c.next }` reported the null it had just ruled
+      out. A static on a generic class and `instanceof` of one are refused by
+      name: both are one thing in JavaScript and one per instantiation here
+
+- [x] BD. A function called where it is not named, and a method with its
+      receiver. `fs[i](x)` is the indirect call a closure in a variable already
+      gets, so an element of an array of them, a property of a record and the
+      answer of another call are one path. `c.m` stays a compile error and now
+      says why, JavaScript handing back the method with no receiver at all;
+      `c.m.bind(c)` is a closure over it and a thunk that dispatches through
+      the vtable where more than one implementation is reachable. `infer` went
+      with them: a conditional's pattern is matched against the checked type
+      rather than compared, so `T extends (infer U)[] ? U : never` and every
+      `Awaited` or `ReturnType` written by hand resolve instead of being
+      refused
+
 **1d. The timers, and the handle that makes one cancellable.** `setTimeout`
 answered nothing, so a timer could be armed and never cleared and
 `setInterval` could not exist at all. It answers a `Timeout` now, which is
@@ -486,6 +517,18 @@ so rather than answering a third thing.
 
 These are compile errors with a specific message, never silent divergence:
 
+- an array whose elements are values rather than pointers. Measured before
+  designing, which is what `benchmarks/objects/millions.ts`, `scattered.ts` and
+  `values.ts` are: one walk over five million entities, laid out three ways.
+  Pointers walked in allocation order is 18 ms, the same array in any other
+  order is 90, and one array per field with no pointers in it is 7. The middle
+  row is what an entity array is after a few frames of making and dropping, so
+  the layout is worth an order of magnitude rather than the 2.4x the best case
+  shows, and 82 MB against 187. What is not settled is whether the compiler
+  should reach it on its own. The packed layout is already reachable by hand,
+  and already faster here than in either engine. Inferring it costs an escape
+  and identity analysis over every array, a second element ABI, and a rule for
+  when `a[i]` is a place rather than a copy
 - a record whose keys are known: `Record<string, T>` with a type per key. A
   layout has fixed offsets and a record is a hash table, and a mapped type over
   a record of definitions wants both, the precise type per key for the reader
@@ -493,7 +536,7 @@ These are compile errors with a specific message, never silent divergence:
   record read answers rather than the `number` its definition asked for, which
   is what a clap-ts program narrows at each use. Nothing is wrong at run time;
   what is missing is the precision
-- `any`, and generics. `unknown` holds a string, a number, a boolean, `null`,
+- `any`. `unknown` holds a string, a number, a boolean, `null`,
   any array and any record; a `Date`, a class instance or a `Map` inside one is
   a compile error naming the type, and so is an array or a record whose
   elements are one of those, `rt::any_kind` being what says a container can
@@ -1099,6 +1142,11 @@ that nobody wrote down is the failure mode, not the approximation.
   know, keeping the original type rather than asserting.
 - A synthesised class has to mark its base polymorphic itself; the pass that
   does it walks only the classes the program declares.
+- Anything keyed by `NodeId` or `SymbolId` alone is one answer for every
+  instantiation of a generic body. The scoped maps are what keep them apart,
+  and a read that goes to `a.ty` or `a.var_repr` directly rather than through
+  `ty_at`, `var_ty_of`, `var_r` or the builder's `node_ty` gets the first
+  instantiation's answer. That is a wrong type or a wrong width, not an error.
 - `ts_array_new` takes the element size first, not a capacity.
 - The `tsc` half of the conformance gate is only real if `@types/node`
   resolves. Without it tsc stops at `TS2688`, says nothing about the file, and
