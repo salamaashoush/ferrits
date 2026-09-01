@@ -23,10 +23,18 @@ use super::*;
 
 members! {
     "buffer" {
-        prop kMaxLength() -> Num = Lower::Todo;
-        prop kStringMaxLength() -> Num = Lower::Todo;
-        fn isUtf8(Bytes) -> Bool = Lower::Todo;
-        fn isAscii(Bytes) -> Bool = Lower::Todo;
+        // The two node reports, and they are node's numbers rather than this
+        // allocator's: a program reads them to size a chunk before it asks
+        // for one, so answering something larger would be a promise this
+        // cannot keep and something smaller would refuse what node allows.
+        // `kMaxLength` is what a `Buffer` may be and `kStringMaxLength` what
+        // `toString` may answer, and they differ by a factor of sixteen
+        // because V8's string is the tighter of the two.
+        prop kMaxLength() -> Num = Lower::Const(I(9007199254740991));
+        prop kStringMaxLength() -> Num = Lower::Const(I(536870888));
+        // What the bytes are, rather than what a decode of them would be.
+        fn isUtf8(Bytes) -> Bool = Lower::Rt("ts_buf_is_utf8", &[At(0)]);
+        fn isAscii(Bytes) -> Bool = Lower::Rt("ts_buf_is_ascii", &[At(0)]);
     }
 
     "Buffer" {
@@ -63,6 +71,17 @@ members! {
         fn compare(Buffer) -> Num = Lower::Rt("ts_buf_compare", &[Recv, At(0)]);
         opt1 copy(Buffer, Num, Num, Num) -> Num =
             Lower::Rt("ts_buf_copy", &[Recv, At(0), AtOr(1, I(0)), AtOr(2, I(0)), AtOrLen(3)]);
+        // Declared and not built, and the reason is the record rather than the
+        // walk. It answers `{ type: "Buffer", data: number[] }`, whose first
+        // field is named `type`, which `records!` cannot spell because it
+        // takes an `ident` and `type` is a Rust keyword, and whose second is
+        // an array of numbers, which no record here has: a record's fields are
+        // scalars and one nested record.
+        //
+        // What a program actually reaches this through is
+        // `JSON.stringify(buf)`, and that answers node's shape:
+        // `src/build/lower/json.rs` writes it where the type is known, which
+        // is the same place it decides everything else about a document.
         opt0 toJSON() -> Str = Lower::Todo;
 
         // One byte has no byte order, which is why these four take no suffix.

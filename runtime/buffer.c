@@ -340,6 +340,26 @@ static int64_t length_arg(double v) {
   return (int64_t)v;
 }
 
+// `buffer.isUtf8` and `buffer.isAscii`, which node answers about the bytes
+// rather than about what they were decoded as.
+//
+// The first is `tsi_utf8_measure`, which is what every decode here already
+// asks and answers -1 for a sequence that is not valid; a second scan would be
+// a second opinion about what UTF-8 is. The second is one comparison a byte,
+// because ASCII is the high bit and nothing else.
+int32_t ts_buf_is_utf8(TsArray *a) {
+  if (!a || a->len == 0) return 1;
+  return tsi_utf8_measure(a->data, (size_t)a->len) >= 0;
+}
+
+int32_t ts_buf_is_ascii(TsArray *a) {
+  if (!a) return 1;
+  for (int64_t i = 0; i < a->len; i++) {
+    if ((unsigned char)a->data[i] > 0x7f) return 0;
+  }
+  return 1;
+}
+
 TsArray *ts_buf_alloc(double len, double fill) {
   TsArray *a = ts_array_new(1, length_arg(len), NULL);
   int b = (int)((int64_t)fill & 0xFF);

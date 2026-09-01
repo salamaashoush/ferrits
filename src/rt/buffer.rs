@@ -3,6 +3,12 @@
 use super::{Flag, Rt, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
+    // What the bytes are, rather than what a decode of them would be.
+    // `isUtf8` is `tsi_utf8_measure`, which is the question every decode here
+    // already asks: a second scan would be a second opinion about what UTF-8
+    // is.
+    rt("ts_buf_is_utf8", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_buf_is_ascii", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_buf_is_encoding", "i32", &["ptr"], Flag::NOUNWIND),
     // A length that is not an integer or is negative is a `RangeError`, and an
     // encoding node does not have is a `TypeError`, so most of these throw.

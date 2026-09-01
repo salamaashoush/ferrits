@@ -132,6 +132,36 @@ impl<'a> Builder<'a> {
                 }
                 return self.json_list(w, v, elem, false, span);
             }
+            // A `Buffer` writes `{"type":"Buffer","data":[...]}`, which is
+            // what node's `Buffer.prototype.toJSON` answers and what
+            // `JSON.stringify` reaches through it. It is written here rather
+            // than through that member because this is where the type is
+            // known, which is where every other decision about a document is
+            // made; the member itself needs a record this cannot spell, and
+            // `src/api/buffer.rs` says why.
+            Ty::TypedArray(crate::ty::Prim::U8B) => {
+                let open =
+                    self.rt_call("ts_json_obj_open", vec![w.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(open));
+                let key = Operand::Const(Const::Str(self.intern(&json_quoted("type"))));
+                let val = Operand::Const(Const::Str(self.intern("Buffer")));
+                let call = self.rt_call(
+                    "ts_json_field_str",
+                    vec![w.clone(), key, val],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(call));
+                let key = Operand::Const(Const::Str(self.intern(&json_quoted("data"))));
+                let call =
+                    self.rt_call("ts_json_key", vec![w.clone(), key], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
+                self.json_list(w, v, &Ty::Num, false, span)?;
+                let close =
+                    self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(close));
+                return Ok(());
+            }
             // An object with the indices as names, which surprises people and
             // is what both engines print.
             Ty::TypedArray(_) => return self.json_list(w, v, &Ty::Num, true, span),
