@@ -354,6 +354,14 @@ impl<'a> Infer<'a> {
             }
         }
         for el in &class.body.body {
+            if let ClassElement::StaticBlock(b) = el {
+                // A static block sees the class's statics and nothing of an
+                // instance, which is what `this_sym` staying empty says.
+                self.cur_class = Some(cname.clone());
+                self.tc_seq(&b.body);
+                self.cur_class = None;
+                continue;
+            }
             let ClassElement::MethodDefinition(m) = el else { continue };
             let f = &m.value;
             if m.r#static {

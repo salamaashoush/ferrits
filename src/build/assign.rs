@@ -75,6 +75,13 @@ impl<'a> Builder<'a> {
             AssignmentTarget::AssignmentTargetIdentifier(id) => self.ident_place(id),
             AssignmentTarget::PrivateFieldExpression(p) => {
                 let prop = format!("#{}", p.field.name);
+                if let Some(cls) = self.class_value(&p.object) {
+                    let Some((owner, f)) = self.a.static_field(&cls, &prop) else {
+                        return err(self.file, p.span, format!("`{cls}` has no static `{prop}`"));
+                    };
+                    let g = crate::infer::Analysis::static_global(&owner, &prop);
+                    return Ok((Place::Global(g), f.ty, f.repr));
+                }
                 let (orv, ot, or_) = self.expr(&p.object)?;
                 let o = self.materialise(orv, ot.clone(), or_);
                 let Some(base_local) = o.local() else {

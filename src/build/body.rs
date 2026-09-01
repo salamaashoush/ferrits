@@ -41,6 +41,12 @@ impl<'a> Builder<'a> {
     fn static_inits(&mut self, class: &'a Class<'a>, name: &str) -> R<()> {
         let Some(cname) = self.class_key(name).cloned() else { return Ok(()) };
         for el in &class.body.body {
+            if let ClassElement::StaticBlock(b) = el {
+                for st in &b.body {
+                    self.stmt(st)?;
+                }
+                continue;
+            }
             let ClassElement::PropertyDefinition(p) = el else { continue };
             if !p.r#static {
                 continue;

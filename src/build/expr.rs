@@ -120,9 +120,16 @@ impl<'a> Builder<'a> {
             Expression::BinaryExpression(b) => self.binary(b),
             Expression::LogicalExpression(l) => self.logical(l),
             Expression::PrivateFieldExpression(p) => {
+                let name = format!("#{}", p.field.name);
+                if let Some(cls) = self.class_value(&p.object) {
+                    let Some((owner, f)) = self.a.static_field(&cls, &name) else {
+                        return err(self.file, p.span, format!("`{cls}` has no static `{name}`"));
+                    };
+                    let g = crate::infer::Analysis::static_global(&owner, &name);
+                    return Ok((RValue::Load(Place::Global(g)), f.ty, f.repr));
+                }
                 let (orv, ot, or_) = self.expr(&p.object)?;
                 let o = self.materialise(orv, ot.clone(), or_);
-                let name = format!("#{}", p.field.name);
                 self.member_on((o, ot, or_), &name, p.node_id(), p.span)
             }
             // A tagged template is a call whose first argument is a constant:

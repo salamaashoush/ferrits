@@ -336,8 +336,19 @@ impl<'a> Infer<'a> {
             // `this.#x` is an ordinary field under a name no ordinary property
             // can collide with, so the layout carries it like any other.
             Expression::PrivateFieldExpression(p) => {
-                let obj = self.tc_expr(&p.object, None);
                 let name = format!("#{}", p.field.name);
+                // `C.#n`, a static private. The object is the class itself,
+                // which is not a value, so it never reaches `tc_expr`.
+                if let Some(cls) = self.class_value(&p.object) {
+                    return match self.a.static_field(&cls, &name) {
+                        Some((_, f)) => f.ty.clone(),
+                        None => {
+                            self.err(p.span, format!("`{cls}` has no static `{name}`"));
+                            Ty::Num
+                        }
+                    };
+                }
+                let obj = self.tc_expr(&p.object, None);
                 self.tc_member_of(obj.inner().clone(), &name, p.span)
             }
             // A tagged template is an ordinary call: the strings are a constant
@@ -1305,8 +1316,18 @@ impl<'a> Infer<'a> {
                 self.tc_member_of(obj.inner().clone(), prop, m.span)
             }
             AssignmentTarget::PrivateFieldExpression(p) => {
-                let obj = self.tc_expr(&p.object, None);
                 let name = format!("#{}", p.field.name);
+                // `C.#n = v`, the write half of a static private.
+                if let Some(cls) = self.class_value(&p.object) {
+                    return match self.a.static_field(&cls, &name) {
+                        Some((_, f)) => f.ty.clone(),
+                        None => {
+                            self.err(p.span, format!("`{cls}` has no static `{name}`"));
+                            Ty::Num
+                        }
+                    };
+                }
+                let obj = self.tc_expr(&p.object, None);
                 self.tc_member_of(obj.inner().clone(), &name, p.span)
             }
             AssignmentTarget::ComputedMemberExpression(m) => {

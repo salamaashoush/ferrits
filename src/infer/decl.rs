@@ -2870,6 +2870,10 @@ impl<'a> Infer<'a> {
                             }
                         }
                     }
+                    // A static block runs where it is written, with the
+                    // static initialisers around it, so it declares nothing
+                    // here and is walked by the checker and the builder.
+                    ClassElement::StaticBlock(_) => {}
                     _ => self.err(el.span(), "unsupported class element"),
                 }
             }
