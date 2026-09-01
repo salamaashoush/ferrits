@@ -121,7 +121,7 @@ fail=0
 # Somebody else's code first, with the warnings off. `-Werror` over a generated
 # parser reports things nobody here can act on.
 # The same set `vendor_include` passes; see the note in ../run.sh.
-INC="-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada -Iruntime/vendor/boringssl/include -Iruntime/vendor/boringssl -Iruntime/vendor/zlib-ng -Iruntime/vendor/nghttp2 -Iruntime/vendor/nghttp2/includes"
+INC="-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada -Iruntime/vendor/boringssl/include -Iruntime/vendor/boringssl -Iruntime/vendor/zlib-ng -Iruntime/vendor/nghttp2 -Iruntime/vendor/nghttp2/includes -Iruntime/vendor/termbox2"
 # nghttp2 reads a `config.h` for the four things it asks the platform, and the
 # one beside its sources is written down rather than generated. `vendor_flags`
 # in `src/main.rs` passes the same define.

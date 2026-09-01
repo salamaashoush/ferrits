@@ -14,7 +14,7 @@ export { Event, Surface, Terminal } from "./surface.ts";
 
 import { widthOf } from "tsllvm:tui";
 import { Constraint, Layout, Rect } from "./geometry.ts";
-import { Align, Color, Line, Span, Style } from "./style.ts";
+import { Align, Color, Line, Style } from "./style.ts";
 import { Surface } from "./surface.ts";
 
 /// Everything that can be drawn into an area.
@@ -939,6 +939,12 @@ export class Canvas {
   }
 }
 
+/// What a point is drawn with.
+///
+/// `braille` is eight dots to the cell, so a series has four times the vertical
+/// resolution of one drawn with characters and costs no more cells to diff.
+/// The other two are a character per point, which is what a terminal that
+/// renders braille poorly wants and what a sparse scatter reads better as.
 export const Marker = { braille: 0, dot: 1, block: 2 };
 
 export class Dataset {
@@ -967,6 +973,13 @@ export class Dataset {
   }
   static scatter(name: string, points: number[][], style: Style): Dataset {
     return new Dataset(name, points, style, Marker.braille, true);
+  }
+  /// The same two with a character per point rather than a braille dot.
+  static dots(name: string, points: number[][], style: Style): Dataset {
+    return new Dataset(name, points, style, Marker.dot, true);
+  }
+  static blocks(name: string, points: number[][], style: Style): Dataset {
+    return new Dataset(name, points, style, Marker.block, false);
   }
 }
 
@@ -1056,21 +1069,43 @@ export class Chart extends Widget {
     // last. The later dataset wins the cell, which is what a legend is for.
     for (let d = 0; d < this.datasets.length; d++) {
       const set = this.datasets[d]!;
-      const canvas = new Canvas(plotW, plotH);
+      // A character marker draws at cell resolution and has no canvas at all;
+      // braille draws at eight dots to the cell and needs one.
+      const dotted = set.marker !== Marker.braille;
+      const glyph = set.marker === Marker.dot ? "•" : "█";
+      const canvas = dotted ? undefined : new Canvas(plotW, plotH);
+      const w = dotted ? plotW : canvas!.w;
+      const h = dotted ? plotH : canvas!.h;
       let px = 0;
       let py = 0;
       let have = false;
       for (let i = 0; i < set.points.length; i++) {
         const p = set.points[i]!;
-        const cx = ((p[0]! - this.x.min) / xs) * (canvas.w - 1);
-        const cy = (1 - (p[1]! - this.y.min) / ys) * (canvas.h - 1);
-        if (set.scatter || !have) canvas.plot(cx, cy);
-        else canvas.line(px, py, cx, cy);
+        const cx = ((p[0]! - this.x.min) / xs) * (w - 1);
+        const cy = (1 - (p[1]! - this.y.min) / ys) * (h - 1);
+        if (canvas !== undefined) {
+          if (set.scatter || !have) canvas.plot(cx, cy);
+          else canvas.line(px, py, cx, cy);
+        } else if (set.scatter || !have) {
+          plot.cell(Math.round(cx), Math.round(cy), glyph, set.style);
+        } else {
+          // The same walk `Canvas.line` does, one cell at a time.
+          const steps = Math.max(Math.abs(cx - px), Math.abs(cy - py));
+          for (let k = 0; k <= steps; k++) {
+            const t = steps === 0 ? 0 : k / steps;
+            plot.cell(
+              Math.round(px + (cx - px) * t),
+              Math.round(py + (cy - py) * t),
+              glyph,
+              set.style,
+            );
+          }
+        }
         px = cx;
         py = cy;
         have = true;
       }
-      canvas.render(plot, set.style);
+      if (canvas !== undefined) canvas.render(plot, set.style);
     }
 
     for (let i = 0; i < this.y.labels.length; i++) {
