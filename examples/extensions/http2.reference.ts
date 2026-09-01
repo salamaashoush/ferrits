@@ -85,6 +85,14 @@ server.on("stream", (stream: ServerHttp2Stream, headers) => {
       stream.end("gone");
       return;
     }
+    if (target === "/stream") {
+      stream.respond({ ":status": 200, "content-type": "text/plain" });
+      for (let n = 1; n <= 5; n++) {
+        stream.write("chunk" + String(n) + " ");
+      }
+      stream.end();
+      return;
+    }
     stream.respond({ ":status": 200, "content-type": "text/plain" });
     stream.end("method=" + method + " target=" + target + " body=" + body);
   });
@@ -103,21 +111,25 @@ await new Promise<void>((resolve) => s.on("connect", () => resolve()));
 function ask(method: string, path: string, body?: Uint8Array): Promise<{
   status: number;
   type: string;
+  length: string | null;
   text: string;
 }> {
   return new Promise((resolve) => {
     const req = s.request({ ":method": method, ":path": path });
     let status = 0;
     let type = "";
+    let length: string | null = null;
     let text = "";
     req.on("response", (h) => {
       status = Number(h[":status"]);
       type = String(h["content-type"] ?? "");
+      const cl = h["content-length"];
+      length = cl === undefined ? null : String(cl);
     });
     req.on("data", (c: Buffer) => {
       text += c.toString();
     });
-    req.on("end", () => resolve({ status, type, text }));
+    req.on("end", () => resolve({ status, type, length, text }));
     if (body) req.write(Buffer.from(body));
     req.end();
   });
@@ -145,6 +157,9 @@ console.log("in order:", ra.text.includes("/a"), rb.text.includes("/b"),
 const big = "x".repeat(100000);
 const echoed = await ask("POST", "/big", enc.encode(big));
 console.log("large body:", echoed.text.length, echoed.text.endsWith("x".repeat(20)));
+
+const streamed = await ask("GET", "/stream");
+console.log("streamed:", streamed.status, streamed.length, "|", streamed.text);
 
 console.log("closed before:", s.closed);
 await new Promise<void>((resolve) => s.close(() => resolve()));

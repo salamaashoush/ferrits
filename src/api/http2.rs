@@ -12,12 +12,16 @@
 //! which is the whole of what HTTP/2 is for and what the promise shape makes
 //! ordinary: start them, then await them.
 //!
-//! The server half is not built. It is the same nghttp2 session with the
-//! callbacks the other way round, and it has to meet `runtime/http.c`'s
-//! handler dispatch, its response rendering and its streaming bodies; that is
-//! a piece of work rather than a second set of arguments, and a half of it
-//! that answered some requests and dropped others is the divergence this
-//! project refuses. `createSecureServer` is declared and says so by name.
+//! The server half is built, in the same shape: `serve` takes a listener and
+//! the handler `http.serve` takes. A response whose body is a stream works
+//! through nghttp2's deferred data provider, which is what a body of unknown
+//! length needs: nghttp2 asks for bytes whenever it has room, which is more
+//! often than a stream has any, so the frame is deferred and the chunk that
+//! arrives is what resumes it. Answering zero instead would be read as the end
+//! of the body, which is why this used to answer 501.
+//!
+//! What is not built is node's *event-shaped* server, whose `stream` event
+//! carries a duplex. `createSecureServer` is declared and says so by name.
 
 use super::*;
 
@@ -41,8 +45,9 @@ members! {
             Lower::Rt("ts_http2_serve", &[At(0), At(2), At(1)]);
 
         // Declared and not built. Node's server is an `EventEmitter` whose
-        // `stream` event carries a duplex, and cleartext HTTP/2 needs the
-        // upgrade dance, which is a second protocol path.
+        // `stream` event carries a duplex, which is node's own stream classes
+        // rather than anything HTTP/2 needs; cleartext HTTP/2 needs the
+        // upgrade dance on top of that, which is a second protocol path.
         opt0 createServer(Opts, Str) -> _ = Lower::Todo;
         opt0 createSecureServer(Opts, Str) -> _ = Lower::Todo;
         // These three are an object of seven settings, one of which is a

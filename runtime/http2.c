@@ -20,6 +20,7 @@
 #include "except.h"
 #include "http.h"
 #include "net.h"
+#include "stream.h"
 #include "text.h"
 
 #include <nghttp2/nghttp2.h>
@@ -58,6 +59,18 @@ typedef struct H2Stream {
   // The response the handler answered, held until nghttp2 has read it out:
   // the header slices below point into it.
   TsMessage *answer;
+  // A response whose body is a stream rather than bytes. `out` above is then
+  // the chunk in hand rather than the whole body, and the three below are what
+  // makes that work: the source, whether a chunk is being pulled from it, and
+  // whether it has said there are no more.
+  //
+  // nghttp2 asks for data whenever it has room, which is more often than a
+  // stream has any, so the read callback answers `NGHTTP2_ERR_DEFERRED` and
+  // the chunk that arrives later is what resumes it. Without that a body of
+  // unknown length could only be refused, which is what this used to do.
+  TsStream *src;
+  int32_t pulling;
+  int32_t src_done;
 } H2Stream;
 
 typedef struct H2Server H2Server;
@@ -105,6 +118,7 @@ static void stream_free(H2Stream *s) {
   if (s->promise) ts_promise_drop(s->promise);
   if (s->res) ts_msg_drop(s->res);
   if (s->answer) ts_msg_drop(s->answer);
+  if (s->src) ts_stream_drop(s->src);
   free(s->body);
   free(s->out);
   free(s->method);
@@ -676,19 +690,105 @@ static int on_request_data(nghttp2_session *session, uint8_t flags,
 
 // The response body, which nghttp2 pulls rather than being handed so that it
 // can frame and flow-control it.
+// One chunk of a streamed response body, pulled and handed to nghttp2 when it
+// arrives. The stream is named by its id rather than held, because the client
+// may reset it while the pull is out.
+typedef struct {
+  TsHttp2 *h;
+  int32_t id;
+  TsPromise *promise;
+} Pulling;
+
+static void pulling_drop(void *p) {
+  Pulling *w = p;
+  ts_promise_drop(w->promise);
+  ts_http2_drop(w->h);
+  free(w);
+}
+
+static void pull_settled(void *p);
+
+// Asks the source for the next chunk, unless one is already outstanding. The
+// next is asked for only when nghttp2 has run out, so a peer that reads slowly
+// slows the source rather than filling this process with what it has not read:
+// the flow-control window is what holds it back.
+static void stream_pull(TsHttp2 *h, H2Stream *s) {
+  if (!s->src || s->pulling || s->src_done) return;
+  Pulling *w = calloc(1, sizeof *w);
+  if (!w) trap("out of memory reading a response body");
+  TsPromise *p = ts_stream_read(s->src);
+  ts_http2_dup(h);
+  w->h = h;
+  w->id = s->id;
+  w->promise = p;
+  s->pulling = 1;
+  tsi_promise_continue(p, pull_settled, w, pulling_drop);
+}
+
 static ssize_t answer_read(nghttp2_session *session, int32_t stream_id,
                            uint8_t *buf, size_t length, uint32_t *data_flags,
                            nghttp2_data_source *source, void *user) {
   (void)session;
   (void)stream_id;
-  (void)user;
   H2Stream *s = source->ptr;
   size_t left = s->out_len - s->out_off;
   size_t n = left < length ? left : length;
   if (n) memcpy(buf, s->out + s->out_off, n);
   s->out_off += n;
-  if (s->out_off >= s->out_len) *data_flags |= NGHTTP2_DATA_FLAG_EOF;
-  return (ssize_t)n;
+  if (s->out_off < s->out_len) return (ssize_t)n;
+  // A body that was bytes is finished when its bytes are gone.
+  if (!s->src) {
+    *data_flags |= NGHTTP2_DATA_FLAG_EOF;
+    return (ssize_t)n;
+  }
+  if (s->src_done) {
+    *data_flags |= NGHTTP2_DATA_FLAG_EOF;
+    return (ssize_t)n;
+  }
+  // Nothing in hand and more to come. Answering zero here would be read as the
+  // end of the body, so the frame is deferred instead and the chunk that
+  // arrives is what resumes it. Bytes already copied go out now.
+  if (n) return (ssize_t)n;
+  stream_pull(user, s);
+  return NGHTTP2_ERR_DEFERRED;
+}
+
+static void pull_settled(void *p) {
+  Pulling *w = p;
+  TsHttp2 *h = w->h;
+  H2Stream *s = stream_of(h, w->id);
+  if (!s) return;
+  s->pulling = 0;
+  if (tsi_promise_state(w->promise) == 2) {
+    // The source failed part way. The head has gone and no length was ever
+    // declared, so there is no status left to change: resetting the stream is
+    // what tells the peer the body it was reading is not all there.
+    s->src_done = 1;
+    nghttp2_submit_rst_stream(h->session, NGHTTP2_FLAG_NONE, s->id,
+                              NGHTTP2_INTERNAL_ERROR);
+    pump(h);
+    return;
+  }
+  if (ts_stream_read_done(w->promise)) {
+    s->src_done = 1;
+  } else {
+    uint64_t bits = ts_promise_take_value(w->promise);
+    TsArray *a = NULL;
+    memcpy(&a, &bits, sizeof a);
+    if (!a) {
+      s->src_done = 1;
+    } else {
+      free(s->out);
+      s->out = malloc((size_t)a->len ? (size_t)a->len : 1);
+      if (!s->out) trap("out of memory answering an HTTP/2 request");
+      memcpy(s->out, a->data, (size_t)a->len);
+      s->out_len = (size_t)a->len;
+      s->out_off = 0;
+      ts_array_drop(a);
+    }
+  }
+  nghttp2_session_resume_data(h->session, s->id);
+  pump(h);
 }
 
 // The answer on the wire: the status, whatever the handler set, and the body.
@@ -719,21 +819,32 @@ static void submit_answer(TsHttp2 *h, H2Stream *s, TsMessage *res) {
   }
   size_t blen = 0;
   const char *body = tsi_msg_body(res, &blen);
+  TsStream *src = tsi_msg_streamed(res) ? tsi_msg_stream(res) : NULL;
   char clen[24];
-  int cl = snprintf(clen, sizeof clen, "%zu", blen);
-  nv[at].name = (uint8_t *)(uintptr_t) "content-length";
-  nv[at].namelen = 14;
-  nv[at].value = (uint8_t *)clen;
-  nv[at].valuelen = (size_t)cl;
-  nv[at].flags = NGHTTP2_NV_FLAG_NO_COPY_NAME;
-  at++;
+  // A stream declares no length, for the reason a chunked HTTP/1 answer does
+  // not: nobody knows it yet. HTTP/2 needs no framing for that, the END_STREAM
+  // flag being what says the body is over.
+  if (!src) {
+    int cl = snprintf(clen, sizeof clen, "%zu", blen);
+    nv[at].name = (uint8_t *)(uintptr_t) "content-length";
+    nv[at].namelen = 14;
+    nv[at].value = (uint8_t *)clen;
+    nv[at].valuelen = (size_t)cl;
+    nv[at].flags = NGHTTP2_NV_FLAG_NO_COPY_NAME;
+    at++;
+  }
 
-  if (blen) {
+  if (!src && blen) {
     s->out = malloc(blen);
     if (!s->out) trap("out of memory answering an HTTP/2 request");
     memcpy(s->out, body, blen);
     s->out_len = blen;
     s->out_off = 0;
+  }
+  if (src) {
+    ts_stream_dup(src);
+    if (s->src) ts_stream_drop(s->src);
+    s->src = src;
   }
   // Held until nghttp2 has read the body out, which is also what keeps the
   // header slices above valid: they point into this response.
@@ -743,8 +854,12 @@ static void submit_answer(TsHttp2 *h, H2Stream *s, TsMessage *res) {
   nghttp2_data_provider2 provider;
   provider.source.ptr = s;
   provider.read_callback = answer_read;
-  nghttp2_submit_response2(h->session, s->id, nv, at, blen ? &provider : NULL);
+  int has_body = src != NULL || blen != 0;
+  nghttp2_submit_response2(h->session, s->id, nv, at, has_body ? &provider : NULL);
   free(nv);
+  // The first chunk is asked for now rather than when nghttp2 first defers,
+  // so the body starts arriving without waiting for a round trip.
+  if (src) stream_pull(h, s);
   pump(h);
 }
 
@@ -763,13 +878,6 @@ static void submit_status(TsHttp2 *h, H2Stream *s, int32_t status) {
 static void answer_with(TsHttp2 *h, H2Stream *s, TsMessage *res) {
   if (!res) {
     submit_status(h, s, 500);
-    return;
-  }
-  if (tsi_msg_streamed(res)) {
-    // A body that is a stream has no length and needs the deferred data
-    // provider, which is not built. Refused rather than answered wrong, a
-    // response cut off partway being the wrong answer here.
-    submit_status(h, s, 501);
     return;
   }
   submit_answer(h, s, res);

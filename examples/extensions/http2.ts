@@ -71,6 +71,25 @@ const listener = await listen(0, "127.0.0.1");
 const server = serve(listener, async (req) => {
   const body = req.method === "POST" ? await req.text() : "";
   if (req.url === "/missing") return new Response("gone", { status: 404 });
+  // A body nobody knows the length of, which is what the deferred data
+  // provider is for: nghttp2 asks for bytes whenever it has room, which is
+  // more often than a stream has any, so the frame is deferred and the chunk
+  // that arrives is what resumes it. Answering zero instead would be read as
+  // the end of the body.
+  if (req.url === "/stream") {
+    let n = 0;
+    const chunks = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        n++;
+        if (n > 5) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(enc.encode("chunk" + String(n) + " "));
+      },
+    });
+    return new Response(chunks, { headers: { "content-type": "text/plain" } });
+  }
   return new Response("method=" + req.method + " target=" + req.url + " body=" + body, {
     headers: { "content-type": "text/plain" },
   });
@@ -108,6 +127,12 @@ const big = "x".repeat(100000);
 const echoed = await s.request("POST", "/big", enc.encode(big));
 const back = await echoed.text();
 console.log("large body:", back.length, back.endsWith("x".repeat(20)));
+
+// A body of unknown length, which carries no `content-length` and ends with
+// the END_STREAM flag rather than with a framing of its own.
+const streamed = await s.request("GET", "/stream");
+console.log("streamed:", streamed.status, streamed.headers.get("content-length"),
+            "|", await streamed.text());
 
 console.log("closed before:", s.closed);
 await s.close();

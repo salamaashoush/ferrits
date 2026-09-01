@@ -902,10 +902,17 @@ no event loop of its own. HTTP/3 is the same argument with quicly or ngtcp2 and
 picotls, plus a UDP path in the poller, and it is a larger one: QUIC is its own
 transport rather than a framing over the socket that is already here.
 
-What is left of HTTP/2 itself is the cleartext server, node's event-shaped one,
-and a response whose body is a stream, which is a 501 today rather than a body
-cut off partway: it needs nghttp2's deferred data provider.
-`NEXT-CRYPTO.md` carries the list.
+A response whose body is a stream is built, over nghttp2's deferred data
+provider: nghttp2 asks for bytes whenever it has room, which is more often than
+a stream has any, so the read callback defers the frame and the chunk that
+arrives is what resumes it. Answering zero instead would be read as the end of
+the body, which is why this used to be a 501. No `content-length` goes out and
+the END_STREAM flag is what says the body is over, which is HTTP/2's own
+framing rather than a chunked one.
+
+What is left of HTTP/2 itself is the cleartext server and node's event-shaped
+one, whose `stream` event carries a duplex and so waits on node's own stream
+classes. `NEXT-CRYPTO.md` carries the list.
 
 **5. Parallelism.** The decision was yes, so this is the one that needs the rc
 encoding's negative half. Shared values get atomic counts and the positive path
