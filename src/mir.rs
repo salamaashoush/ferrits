@@ -974,6 +974,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::AsyncLocalStorage(_)
         | Ty::AsyncResource
         | Ty::WebSocket
+        | Ty::WsServer
         | Ty::Blob
         | Ty::Timeout
         | Ty::Channel(_)

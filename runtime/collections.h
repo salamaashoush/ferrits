@@ -33,6 +33,10 @@ int32_t tsi_map_is_null_proto(const TsMap *m);
 // wants to combine the two rather than replace one needs.
 uint64_t *ts_map_slot(TsMap *m, double kn, TsString *ks);
 uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks);
+// Removing an entry, which releases the key and the value through the tables
+// the map was made with. A `Set` of objects is keyed by the pointer, so this
+// is how a socket leaves `wss.clients`.
+int32_t ts_map_delete(TsMap *m, double kn, TsString *ks);
 // The pairs of a table, borrowed rather than copied: `i` runs over the entry
 // slots, tombstones included, and a slot that is not live answers zero.
 int64_t tsi_map_slots(const TsMap *m);

@@ -20,6 +20,11 @@
 
 use super::*;
 
+/// What `wss.address()` answers, which is the record `net` and `http` use too.
+fn wss_address(r: &mut dyn Ret) -> Result<Ty, String> {
+    record::ty(r, "AddressInfo")
+}
+
 /// `send` takes a string or bytes, and which it is decides the opcode at the
 /// call rather than at run time. A text frame and a binary frame are different
 /// things on the wire and a receiver can tell them apart, so this is not a
@@ -83,5 +88,33 @@ members! {
         prop binaryType() -> Str = Lower::Todo;
         set binaryType(Str) -> Void = Lower::Todo;
         prop extensions() -> Str = Lower::Todo;
+    }
+
+    // `new WebSocketServer({ port })`, which is the `ws` package's shape.
+    //
+    // Node has no WebSocket server, so there is no name here whose behaviour
+    // node's decides. `ws` is what a program written against a server expects
+    // and its own source is what these were read off: `clients` is a set of
+    // the open sockets, `path` is compared against the target up to its query,
+    // and a `connection` listener is handed `(socket, request)`, which is the
+    // reverse of the order `upgrade` uses.
+    "WebSocketServer.prototype" {
+        fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn removeListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+
+        // The set itself rather than a copy, which is what `ws` answers and
+        // what a program iterating it to broadcast expects: a socket that
+        // closes while the program holds this is gone from it.
+        prop clients() -> (Set<WebSocket>) =
+            Lower::Rt("ts_ws_server_clients", &[Recv]);
+        fn address() -> _ from wss_address =
+            Lower::Rt("ts_ws_server_address", &[Recv, Ops]);
+        // Closing the server closes the sockets it has open, which is the same
+        // decision `Server.close` made one layer down and is what `wss.close()`
+        // plus a walk of `clients` is in `ws`.
+        fn close() -> (Promise<Void>) = Lower::Rt("ts_ws_server_close", &[Recv]);
     }
 }

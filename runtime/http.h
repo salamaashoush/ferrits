@@ -36,7 +36,33 @@ TsPromise *tsi_http_bind(TsString *host, double port, void *server);
 void tsi_http_listening(void *server, int fd, const char *address, int32_t port,
                         TsPromise *opened);
 
+// The node-shaped server, for the one caller that builds one without being a
+// program: `runtime/ws.c`'s `WebSocketServer` is an `http.Server` with a hook
+// on its upgrade rather than a second accept loop.
+TsHttp *ts_http_create_server(void);
+TsPromise *ts_http_close(TsHttp *h);
+void *ts_http_address_info(TsHttp *h, const TsElemOps *ops);
+
 typedef struct TsMessage TsMessage;
+
+// Who takes a request that stops being one, where it is not a listener.
+//
+// A `WebSocketServer` hands its `connection` listener its own socket and keeps
+// its own set of the open ones, neither of which is a closure this file could
+// call, so the boundary is a table rather than an event. `runtime/ws.c` is the
+// only caller of `tsi_http_set_upgrade`, and it clears the hook before it lets
+// the server go, which is what makes `owner` a borrow rather than a count.
+typedef struct TsUpgradeHooks {
+  // Whether this target is one the owner takes. Answering zero is a 400 and no
+  // socket is made for it at all, which is what `ws`'s `path` option is.
+  int (*accepts)(void *owner, const char *target, size_t len);
+  // The socket, and the request that asked for it. Both are borrowed: the
+  // caller holds a reference on each across the call.
+  void (*upgraded)(void *owner, TsMessage *req, void *ws);
+} TsUpgradeHooks;
+
+void tsi_http_set_upgrade(TsHttp *h, void *owner, const TsUpgradeHooks *hooks);
+
 typedef struct TsStream TsStream;
 typedef struct TsHeaders TsHeaders;
 

@@ -27,4 +27,23 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_ws_on_error", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_ws_on_ping", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_ws_on_pong", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+
+    // The server, which is an `http.Server` with a hook on its upgrade. The
+    // bind is a turn later than the constructor, so this leaves work on the
+    // loop and answers before any of it has happened.
+    rt("ts_ws_server_new", "ptr", &["ptr", "double", "ptr"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_ws_server_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_ws_server_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_ws_server_clients", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_ws_server_address", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_ws_server_close", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_ws_server_on_connection", "void", &["ptr", "ptr", "double", "ptr"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_ws_server_on_listening", "void", &["ptr", "ptr", "double", "ptr"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_ws_server_on_close", "void", &["ptr", "ptr", "double", "ptr"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_ws_server_on_error", "void", &["ptr", "ptr", "double", "ptr"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
 ];

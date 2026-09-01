@@ -87,6 +87,7 @@ enum {
   TS_OBJ_CHANNEL = 0x6E,
   TS_OBJ_TRACING = 0x6F,
   TS_OBJ_WS = 0x70,
+  TS_OBJ_WSSRV = 0x73,
   TS_OBJ_BLOB = 0x71,
   TS_OBJ_TIMEOUT = 0x72,
 };

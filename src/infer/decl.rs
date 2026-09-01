@@ -1971,6 +1971,7 @@ impl<'a> Infer<'a> {
                     // value a program cannot pass to a function of its own,
                     // which is what these lines are for.
                     "WebSocket" => return Ty::WebSocket,
+                    "WebSocketServer" => return Ty::WsServer,
                     "StringDecoder" => return Ty::StringDecoder,
                     "AsyncResource" => return Ty::AsyncResource,
                     "AsyncLocalStorage" => {

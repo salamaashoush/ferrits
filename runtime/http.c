@@ -1485,6 +1485,10 @@ struct TsHttp {
   // and this connection is finished with without closing anything.
   TsListener *on_upgrade;
   const TsElemOps *ws_ops;
+  // The same handover, where what takes it is a `WebSocketServer` rather than
+  // a listener the program wrote. `http.h` carries why that is a table.
+  void *up_owner;
+  const TsUpgradeHooks *up_hooks;
   // How to release the `ServerResponse` this hands a listener, which is a
   // message and is released through the table the compiler emitted.
   const TsElemOps *msg_ops;
@@ -2791,6 +2795,16 @@ static int try_upgrade(TsHttp *c, TsMessage *req, char *buf, size_t len,
     send_error(c, 400);
     return 1;
   }
+  // Which targets this server takes, which is `ws`'s `path` option. A request
+  // for another one is answered 400 before anything is handed over, so a
+  // target nothing serves costs the parse and no socket at all.
+  if (c->server->up_hooks && c->server->up_hooks->accepts
+      && !c->server->up_hooks->accepts(c->server->up_owner, req->url,
+                                       (size_t)req->url_len)) {
+    send_error(c, 400);
+    return 1;
+  }
+
   int32_t proto = headers_find(req->headers, "sec-websocket-protocol", 22);
   const char *pname = NULL;
   size_t pn = 0;
@@ -2841,10 +2855,18 @@ static int try_upgrade(TsHttp *c, TsMessage *req, char *buf, size_t len,
   c->closing = 1;
 
   ts_msg_dup(req);
-  void *args[2];
-  args[0] = req;
-  args[1] = ws;
-  tsi_emit(&c->server->on_upgrade, args, 2);
+  if (c->server->up_hooks) {
+    // `(socket, request)`, which is the order `ws` hands a `connection`
+    // listener and the reverse of the one `upgrade` uses. `runtime/ws.c` puts
+    // the socket in its set before it calls anything, so `wss.clients` holds
+    // this connection while the listener is running.
+    c->server->up_hooks->upgraded(c->server->up_owner, req, ws);
+  } else {
+    void *args[2];
+    args[0] = req;
+    args[1] = ws;
+    tsi_emit(&c->server->on_upgrade, args, 2);
+  }
   ts_msg_drop(req);
   // After the listener, so that a listener registered on the line after
   // `upgrade` is already there when the first frame is parsed.
@@ -2898,8 +2920,8 @@ static int serve_one(TsHttp *c, char *buf, size_t len, int *keep_alive,
   // the connection outlives the parser. Everything the upgrade needs is in the
   // headers that were just read, and what it takes away is the descriptor, the
   // record layer and the bytes after this request.
-  if (c->server && c->server->on_upgrade && try_upgrade(c, req, buf, len,
-                                                        (size_t)used)) {
+  if (c->server && (c->server->on_upgrade || c->server->up_hooks)
+      && try_upgrade(c, req, buf, len, (size_t)used)) {
     return -1;
   }
 
@@ -3809,6 +3831,14 @@ static void http_events_free(TsHttp *h) {
     tsi_listen(&h->slot, cb, (int32_t)mode);                       \
   }
 
+// The hook `http.h` describes, which is the whole of what `runtime/ws.c` needs
+// of this file to be a WebSocket server. Clearing it is how a
+// `WebSocketServer` on its way out stops this one calling back into it.
+void tsi_http_set_upgrade(TsHttp *h, void *owner, const TsUpgradeHooks *hooks) {
+  h->up_owner = owner;
+  h->up_hooks = hooks;
+}
+
 TS_HTTP_ON(ts_http_on_request, on_request)
 TS_HTTP_ON(ts_http_on_listening, on_listening)
 TS_HTTP_ON(ts_http_on_close, on_close)
@@ -3849,6 +3879,17 @@ void ts_http_listen(TsHttp *h, TsString *host, double port) {
   if (h->fd >= 0) {
     tsi_throw_message("listen EALREADY: the server is already listening");
   }
+  // The reference the bind's promise settles with.
+  //
+  // `tsi_http_listening` hands the server to the promise and the promise
+  // releases it when it goes, which is right for `serve`: the one `http_new`
+  // made travels into it and out again as the value the program awaits.
+  // Nothing is handed over here, the program already holding its own, so this
+  // is where the one the promise consumes comes from. Without it the count
+  // that survives the bind is the poller's alone, and `close` on a server the
+  // program has stopped holding frees it inside `http_shut` and then reads its
+  // `done` promise: a segfault under `--rc-check` and a poisoned read without.
+  ts_http_dup(h);
   ts_promise_drop(tsi_http_bind(host, port, h));
 }
 

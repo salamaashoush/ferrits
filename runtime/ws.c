@@ -28,6 +28,7 @@
 #include "collections.h"
 #include "emitter.h"
 #include "except.h"
+#include "http.h"
 #include "net.h"
 #include "rt.h"
 #include "text.h"
@@ -126,6 +127,19 @@ typedef struct TsWs {
   // program measuring liveness has no other way to know one arrived.
   TsListener *on_ping;
   TsListener *on_pong;
+
+  // The `WebSocketServer` that accepted this socket, and where this socket is
+  // on its list of open ones.
+  //
+  // The server holds a reference to every socket it accepted and the socket
+  // holds none back: a count either way would be a cycle neither end could
+  // break, and it is the server that decides when a connection is over.
+  // `srv_at` is where the link to this one lives, which is what makes leaving
+  // the list a pointer write rather than a walk; `runtime/http.c` links its
+  // own connections the same way and for the same reason.
+  struct TsWsServer *owner;
+  struct TsWs *srv_next;
+  struct TsWs **srv_at;
 } TsWs;
 
 static void ws_pump(TsWs *w);
@@ -270,9 +284,20 @@ static void ws_emit_error(TsWs *w, const char *msg) {
 // the lists here rather than waiting for a count that will not fall is the
 // same rule `net.Socket` follows and the reason `examples/leaks/` can measure
 // one at two sizes.
+static void ws_server_forget(struct TsWsServer *s, TsWs *w);
+
 static void ws_finish(TsWs *w) {
   if (w->state == WS_CLOSED) return;
   w->state = WS_CLOSED;
+  // A reference for the length of this. Leaving the server's `clients` set
+  // releases the one that set held, which may be the last: nothing below would
+  // otherwise be reading a live socket.
+  ts_ws_dup(w);
+  if (w->owner) {
+    struct TsWsServer *s = w->owner;
+    w->owner = NULL;
+    ws_server_forget(s, w);
+  }
   if (w->watch) {
     TsPromise *p = ts_socket_close(w->watch);
     if (p) ts_promise_drop(p);
@@ -290,6 +315,7 @@ static void ws_finish(TsWs *w) {
   tsi_listeners_free(&w->on_error);
   tsi_listeners_free(&w->on_ping);
   tsi_listeners_free(&w->on_pong);
+  ts_ws_drop(w);
 }
 
 // ---------------------------------------------------------------- the writer
@@ -1205,3 +1231,318 @@ void ts_ws_on_pong(void *w, void *cb, double mode, const TsElemOps *ops) {
   (void)ops;
   tsi_listen(&((TsWs *)w)->on_pong, cb, (int32_t)mode);
 }
+
+// ------------------------------------------------------- the WebSocket server
+//
+// `new WebSocketServer({ port })`, which is the `ws` package's shape and the
+// one nearly every WebSocket program in node is written against. Node has no
+// server of its own, so there is no node behaviour to match here; `ws` is what
+// a program expects, and its own source is what the rules below were read off
+// rather than its documentation.
+//
+// **It is an `http.Server` with a hook on its upgrade**, not a second accept
+// loop. Everything a connection costs is already paid there: the parser, the
+// request object, the descriptor handover and the record layer. What this adds
+// is three things and no more.
+//
+//   which targets it takes, which is `ws`'s `path` option and is a `memcmp`
+//     against the target where it lies in the loop's read buffer. A request
+//     for another target is answered 400 before a socket is made for it.
+//   the open sockets, which is one pointer on each of them and one on the
+//     server. `wss.clients` is a `Set` built out of that list the first time a
+//     program asks for one and kept up to date afterwards, so a server that
+//     never reads it pays for nothing: `ws`'s `clientTracking` option is
+//     refused for exactly that reason, there being nothing left to turn off.
+//   a `connection` listener handed `(socket, request)`, which is `ws`'s order
+//     and the reverse of the `upgrade` event's.
+//
+// **The bind is a turn later than the constructor.** `ws` creates a server and
+// calls `listen` on it, and node's `listen` is always asynchronous, so
+// `wss.on("listening", ...)` on the line after the constructor is registered
+// before anything fires. A bind for a numeric host finishes inside the call
+// here, so without the deferral that listener, and every `connection` listener
+// with it, would be registered after the event it was waiting for.
+
+typedef struct TsWsServer TsWsServer;
+
+struct TsWsServer {
+  int32_t rc;
+  int32_t kind;
+  // The server underneath, which this owns. Its upgrade hook points back here
+  // and is cleared before the reference is given back.
+  TsHttp *http;
+  // Where to bind, held until the turn the bind happens on.
+  TsString *host;
+  double port;
+  // The target this server answers on, as bytes rather than as a string: a
+  // request's target is a slice of the loop's read buffer, so the compare
+  // allocates nothing at all. Null takes every target, which is what `ws` does
+  // without a `path`.
+  char *path;
+  size_t path_len;
+  // The open sockets, oldest last, and the `Set` a program sees them through.
+  // The list is always kept and the set is made on the first `wss.clients`.
+  TsWs *conns;
+  TsMap *clients;
+  int32_t closed;
+  TsListener *on_connection;
+  TsListener *on_listening;
+  TsListener *on_close;
+  TsListener *on_error;
+};
+
+void ts_ws_server_dup(void *p) {
+  TsWsServer *s = p;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+  s->rc++;
+}
+
+// A socket joining the list, which is what accepting one is.
+static void ws_server_track(TsWsServer *s, TsWs *w) {
+  ts_ws_dup(w);
+  w->owner = s;
+  w->srv_next = s->conns;
+  if (s->conns) s->conns->srv_at = &w->srv_next;
+  s->conns = w;
+  w->srv_at = &s->conns;
+  if (s->clients) {
+    // Keyed by the pointer, which is what a `Set` of objects is here and what
+    // the standard says two objects are equal by. The slot carries no value: a
+    // set answers whether the key is there.
+    uint64_t *slot = ts_map_insert(s->clients, 0, (TsString *)w);
+    *slot = 0;
+  }
+}
+
+// A socket leaving it, which `ws_finish` calls on its way to the terminal
+// state. The caller holds a reference across this, because the one released
+// here may be the last.
+static void ws_server_forget(struct TsWsServer *s, TsWs *w) {
+  if (!w->srv_at) return;
+  *w->srv_at = w->srv_next;
+  if (w->srv_next) w->srv_next->srv_at = w->srv_at;
+  w->srv_at = NULL;
+  w->srv_next = NULL;
+  if (s->clients) ts_map_delete(s->clients, 0, (TsString *)w);
+  ts_ws_drop(w);
+}
+
+// The terminal state, which is where the listener lists go back.
+//
+// A listener that captured the server it is registered on is a reference from
+// the server to itself, which is what `wss.on("connection", () => wss.clients)`
+// is and what every broadcast written against this looks like. The lists are
+// released here rather than when a count falls, exactly as a socket's are in
+// `ws_finish`, and that is the whole of what breaks the cycle.
+//
+// Closing the server closes the sockets it has open, which is the decision
+// `ts_http_close` already made one layer down: `await wss.close()` meaning the
+// server is done is worth more than it meaning the server will be done
+// eventually, and a program that wants the close handshake first has
+// `wss.clients` to walk. `ws` leaves them open and its programs walk that set
+// by hand for exactly this.
+//
+// `tell` is what separates the two callers, and it is not a nicety. A program
+// that asked for this gets its listeners run; a server whose last reference
+// went does not, because running one would hand a value at zero to a closure
+// that may take a reference to it, and what comes back from that is a server
+// resurrected a line before it is freed. `ts_http_drop` draws the same line:
+// `http_shut` releases and `http_events_free` frees, and neither emits.
+static void ws_server_stop(TsWsServer *s, int tell) {
+  if (s->closed) return;
+  s->closed = 1;
+  while (s->conns) {
+    TsWs *w = s->conns;
+    // A reference of our own for the length of it: leaving the list is what
+    // releases the server's, and that may be the last one.
+    ts_ws_dup(w);
+    if (tell) {
+      // 1001 is "going away", which is what a server stopping under an open
+      // connection is. The peer sees the connection close rather than a close
+      // frame, exactly as an in-flight request does through `ts_http_close`.
+      w->close_code = 1001;
+      w->clean = 0;
+      ws_finish(w);
+    } else {
+      TsWsServer *owner = w->owner;
+      w->owner = NULL;
+      ws_server_forget(owner, w);
+    }
+    ts_ws_drop(w);
+  }
+  if (s->clients) {
+    ts_map_drop(s->clients);
+    s->clients = NULL;
+  }
+  if (s->http) {
+    tsi_http_set_upgrade(s->http, NULL, NULL);
+    TsPromise *p = ts_http_close(s->http);
+    if (p) ts_promise_drop(p);
+  }
+  if (tell) tsi_emit0(&s->on_close);
+  tsi_listeners_free(&s->on_connection);
+  tsi_listeners_free(&s->on_listening);
+  tsi_listeners_free(&s->on_close);
+  tsi_listeners_free(&s->on_error);
+}
+
+void ts_ws_server_drop(void *p) {
+  TsWsServer *s = p;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+  if (--s->rc > 0) return;
+  ws_server_stop(s, 0);
+  if (s->http) ts_http_drop(s->http);
+  if (s->host) ts_str_drop(s->host);
+  free(s->path);
+  ts_free(s, (int64_t)sizeof(TsWsServer));
+}
+
+TS_ELEM_OPS(ts_elem_wssrv, void, ts_ws_server_dup, ts_ws_server_drop);
+
+// `ws`'s `shouldHandle`: the target up to its query, compared with the `path`
+// option. Everything is taken where none was written.
+static int ws_server_accepts(void *owner, const char *target, size_t len) {
+  TsWsServer *s = owner;
+  if (s->closed) return 0;
+  if (!s->path) return 1;
+  const char *q = memchr(target, '?', len);
+  size_t n = q ? (size_t)(q - target) : len;
+  return n == s->path_len && memcmp(target, s->path, n) == 0;
+}
+
+static void ws_server_upgraded(void *owner, TsMessage *req, void *ws) {
+  TsWsServer *s = owner;
+  TsWs *w = ws;
+  // On the list before anything is told, which is `ws`'s order: it adds the
+  // socket and registers its own `close` listener before it emits
+  // `connection`, so `wss.clients` holds this one while the listener is
+  // running and has let go of it by the time the socket's own `close`
+  // listener does.
+  ws_server_track(s, w);
+  void *args[2];
+  args[0] = w;
+  args[1] = req;
+  tsi_emit(&s->on_connection, args, 2);
+}
+
+static const TsUpgradeHooks ws_server_hooks = {ws_server_accepts,
+                                               ws_server_upgraded};
+
+typedef struct WsSrvStep {
+  TsWsServer *s;
+  TsPromise *p;
+} WsSrvStep;
+
+static void ws_srv_step_drop(void *p) {
+  WsSrvStep *st = p;
+  ts_promise_drop(st->p);
+  ts_ws_server_drop(st->s);
+  free(st);
+}
+
+static void ws_server_bound(void *p) {
+  WsSrvStep *st = p;
+  TsWsServer *s = st->s;
+  if (tsi_promise_state(st->p) == 2) {
+    // Node's rule for an emitter with nothing listening for `error` is to
+    // throw it, and `ws` inherits it: a server on a port already in use has to
+    // say so rather than sit there bound to nothing.
+    void *err = ts_promise_take_error(st->p);
+    if (!tsi_listening(s->on_error)) ts_throw(err, tsi_error_ops);
+    // Handed over rather than lent, for the reason `ws_emit_error` gives: a
+    // listener that keeps it holds the only reference.
+    tsi_emit1(&s->on_error, err);
+    return;
+  }
+  // `ts_promise_take_value` hands over a reference already taken, and the one
+  // `ts_http_create_server` made is the one this server owns. Keeping a second
+  // is what leaked a watcher per connection the last time it was not read.
+  uint64_t v = ts_promise_take_value(st->p);
+  void *h;
+  memcpy(&h, &v, sizeof h);
+  if (h) ts_http_drop(h);
+  tsi_emit0(&s->on_listening);
+}
+
+// The turn after the constructor, which is what the banner above is about.
+static void ws_server_bind(void *p) {
+  TsWsServer *s = p;
+  if (s->closed) return;
+  // The reference the bind's promise settles with, for the reason
+  // `ts_http_listen` takes one: this server is holding its own and the promise
+  // releases what it was settled with.
+  ts_http_dup(s->http);
+  TsPromise *bp = tsi_http_bind(s->host, s->port, s->http);
+  WsSrvStep *st = malloc(sizeof *st);
+  if (!st) trap("out of memory starting a WebSocket server");
+  st->s = s;
+  ts_ws_server_dup(s);
+  st->p = bp;
+  ts_promise_dup(bp);
+  tsi_promise_continue(bp, ws_server_bound, st, ws_srv_step_drop);
+  // The reference this call holds, which is the one `ts_http_listen` gives
+  // back at the same point.
+  ts_promise_drop(bp);
+}
+
+TsWsServer *ts_ws_server_new(TsString *host, double port, TsString *path) {
+  TsWsServer *s = ts_alloc((int64_t)sizeof(TsWsServer));
+  memset(s, 0, sizeof *s);
+  s->rc = 1;
+  s->kind = TS_OBJ_WSSRV;
+  s->http = ts_http_create_server();
+  tsi_http_set_upgrade(s->http, s, &ws_server_hooks);
+  s->host = host ? host : ts_str_new_lit("127.0.0.1");
+  if (host) ts_str_dup(host);
+  s->port = port;
+  if (path) {
+    s->path_len = (size_t)path->len;
+    s->path = malloc(s->path_len ? s->path_len : 1);
+    if (!s->path) trap("out of memory starting a WebSocket server");
+    memcpy(s->path, tsi_bytes(path), s->path_len);
+  }
+  ts_ws_server_dup(s);
+  tsi_defer(ws_server_bind, s, ts_ws_server_drop);
+  return s;
+}
+
+// The set itself rather than a copy of it, which is what `ws` answers and what
+// a program iterating it to broadcast expects: a socket that closes while the
+// program holds this is gone from it.
+//
+// Built here rather than in the constructor. A server that broadcasts through
+// a list of its own never asks, and the list above is what the runtime uses,
+// so nothing that does not read this pays a hash for a connection.
+TsMap *ts_ws_server_clients(TsWsServer *s) {
+  if (!s->clients) {
+    s->clients = ts_map_new(2, &ts_elem_ws, NULL);
+    for (TsWs *w = s->conns; w; w = w->srv_next) {
+      uint64_t *slot = ts_map_insert(s->clients, 0, (TsString *)w);
+      *slot = 0;
+    }
+  }
+  ts_map_dup(s->clients);
+  return s->clients;
+}
+
+void *ts_ws_server_address(TsWsServer *s, const TsElemOps *ops) {
+  return ts_http_address_info(s->http, ops);
+}
+
+TsPromise *ts_ws_server_close(TsWsServer *s) {
+  TsPromise *p = tsi_promise_for_void();
+  ws_server_stop(s, 1);
+  tsi_promise_settle_void(p);
+  return p;
+}
+
+#define TS_WSSRV_ON(fn, slot)                                          \
+  void fn(void *p, void *cb, double mode, const TsElemOps *ops) {      \
+    (void)ops;                                                         \
+    tsi_listen(&((TsWsServer *)p)->slot, cb, (int32_t)mode);           \
+  }
+
+TS_WSSRV_ON(ts_ws_server_on_connection, on_connection)
+TS_WSSRV_ON(ts_ws_server_on_listening, on_listening)
+TS_WSSRV_ON(ts_ws_server_on_close, on_close)
+TS_WSSRV_ON(ts_ws_server_on_error, on_error)

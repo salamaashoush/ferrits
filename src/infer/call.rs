@@ -1125,6 +1125,91 @@ impl<'a> Infer<'a> {
             }
             return Ty::WebSocket;
         }
+        // `new WebSocketServer({ port })`, which is the `ws` package's shape and
+        // the one a WebSocket program in node is written against.
+        //
+        // Four of `ws`'s options are built and the rest are refused by name.
+        // Two of those refusals are worth the sentence they cost: `server`
+        // attaches to an HTTP server the program already has, which is a
+        // second owner for one listening descriptor, and `verifyClient` is a
+        // callback that may reject a handshake, which is a second shape for
+        // what `path` decides here. Both are honest gaps rather than options
+        // quietly ignored.
+        if cname == "WebSocketServer" {
+            const BUILT: &[&str] = &["host", "path", "port"];
+            const WHY: &[(&str, &str)] = &[
+                ("server", "attaching to an HTTP server the program already has \
+                  is a second owner for one listening descriptor, which is a \
+                  decision this compiler has not made"),
+                ("noServer", "a server that binds nothing is the same decision \
+                  as `server`"),
+                ("verifyClient", "a callback that may reject a handshake is a \
+                  second shape for what `path` decides, and it runs before \
+                  there is a socket to report through"),
+                ("handleProtocols", "choosing between the subprotocols a client \
+                  offered is a decision this runtime has no way to be told, \
+                  which is why `new WebSocket` takes one and not a list"),
+                ("perMessageDeflate", "the compression extension is not \
+                  negotiated here at all, so accepting the option would be \
+                  answering a program that asked for it"),
+                ("maxPayload", "the frame and message bounds are the runtime's \
+                  own and are not settable yet"),
+                ("clientTracking", "there is nothing to turn off: the open \
+                  sockets are a pointer on each of them, and the `Set` \
+                  `clients` answers is built the first time a program asks \
+                  for one"),
+            ];
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(Expression::ObjectExpression(o)) => {
+                    for p in &o.properties {
+                        let ObjectPropertyKind::ObjectProperty(p) = p else {
+                            self.err(n.span, "`new WebSocketServer` takes no spread");
+                            continue;
+                        };
+                        let Some(name) = p.key.static_name() else {
+                            self.err(n.span, "a `WebSocketServer` option's name has to be written out");
+                            continue;
+                        };
+                        if let Some((_, why)) = WHY.iter().find(|(k, _)| *k == name.as_ref()) {
+                            self.err(
+                                p.value.span(),
+                                format!("`new WebSocketServer` does not take `{name}`: {why}"),
+                            );
+                            continue;
+                        }
+                        let want = match name.as_ref() {
+                            "port" => Ty::Num,
+                            "host" | "path" => Ty::Str,
+                            _ => {
+                                self.err(
+                                    p.value.span(),
+                                    format!(
+                                        "`new WebSocketServer` has no `{name}` option; it takes {}",
+                                        BUILT.join(", ")
+                                    ),
+                                );
+                                continue;
+                            }
+                        };
+                        let got = self.tc_expr(&p.value, Some(&want));
+                        self.check_assign(p.value.span(), &got, &want);
+                    }
+                }
+                Some(e) => {
+                    self.tc_expr(e, None);
+                    self.err(
+                        e.span(),
+                        "`new WebSocketServer`'s options are written out at the call, as \
+                         `{ port, host, path }`",
+                    );
+                }
+                None => self.err(n.span, "`new WebSocketServer` needs a port"),
+            }
+            if n.arguments.len() > 1 {
+                self.err(n.span, "`new WebSocketServer` takes its options and nothing else");
+            }
+            return Ty::WsServer;
+        }
         // `new Date()` is the clock, `new Date(ms)` an instant, and
         // `new Date(y, mo, ...)` a local civil time. The string form is absent
         // for the reason `Date.parse` is: matching node means V8's own parser,

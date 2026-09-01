@@ -405,6 +405,11 @@ pub enum Ty {
     /// both because what may be asked of them does not differ: the direction
     /// decides which frames are masked and nothing above the wire can see it.
     WebSocket,
+    /// `new WebSocketServer({ port })`, which is the `ws` package's shape and
+    /// the one a WebSocket program in node is written against. It is an
+    /// `http.Server` with a hook on its upgrade rather than a second server,
+    /// which is why it shares that type's counting pair.
+    WsServer,
     /// A `node:diagnostics_channel` channel, carrying the type of the message
     /// it publishes: node's own declarations are generic in exactly that, and
     /// a subscriber that is handed an `unknown` would have to narrow a value
@@ -1019,6 +1024,7 @@ impl std::fmt::Display for Ty {
             Ty::AsyncLocalStorage(v) => write!(f, "AsyncLocalStorage<{v}>"),
             Ty::AsyncResource => f.write_str("AsyncResource"),
             Ty::WebSocket => f.write_str("WebSocket"),
+            Ty::WsServer => f.write_str("WebSocketServer"),
             Ty::Blob => f.write_str("Blob"),
             Ty::Timeout => f.write_str("Timeout"),
             Ty::Channel(v) => write!(f, "Channel<{v}>"),
@@ -1154,6 +1160,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::StringDecoder, Some("StringDecoder.prototype"), ("ts_coder_dup", "ts_coder_drop"), "@ts_elem_coder"),
     b(Ty::AsyncResource, Some("AsyncResource.prototype"), ("ts_async_resource_dup", "ts_async_resource_drop"), "@ts_elem_alsframe"),
     b(Ty::WebSocket, Some("WebSocket.prototype"), ("ts_ws_dup", "ts_ws_drop"), "@ts_elem_ws"),
+    b(Ty::WsServer, Some("WebSocketServer.prototype"), ("ts_ws_server_dup", "ts_ws_server_drop"), "@ts_elem_wssrv"),
     b(Ty::Blob, Some("Blob.prototype"), ("ts_blob_dup", "ts_blob_drop"), "@ts_elem_blob"),
     b(Ty::Timeout, Some("Timeout.prototype"), ("ts_timeout_dup", "ts_timeout_drop"), "@ts_elem_timeout"),
     b(Ty::WritableController, Some("WritableStreamDefaultController.prototype"), ("ts_writable_dup", "ts_writable_drop"), "@ts_elem_writable"),

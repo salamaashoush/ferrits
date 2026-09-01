@@ -108,6 +108,22 @@ events! {
         pong(Bytes) = "ts_ws_on_pong";
     }
 
+    // A `WebSocketServer`, whose set is `ws`'s and is closed for the reason a
+    // socket's is: what a server has is these four and nothing a program can
+    // add to.
+    //
+    // `connection` is handed the socket first and the request second, which is
+    // `ws`'s order and the reverse of `upgrade`'s. It is not an accident worth
+    // smoothing over: a program that only wants the socket writes one
+    // parameter, and the request is what a program routing on the target or
+    // reading a cookie off the handshake asks for.
+    "WebSocketServer.prototype" {
+        connection(WebSocket, IncomingMessage) = "ts_ws_server_on_connection";
+        listening() = "ts_ws_server_on_listening";
+        close() = "ts_ws_server_on_close";
+        error(Error) = "ts_ws_server_on_error";
+    }
+
     // `http.Server`. `request` is the one that matters and is the whole of
     // what `createServer` registers: the listener is handed a message to read
     // and a response to fill in, and the promise that finishing the second

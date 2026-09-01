@@ -28,6 +28,28 @@ impl<'a> Builder<'a> {
         Ok(Operand::Const(Const::Undef))
     }
 
+    /// One named property off an options object written out at the call, or
+    /// nothing where it was not written.
+    ///
+    /// The checker has already refused a name a constructor does not read and
+    /// a spread it cannot see through, so this only has to find one.
+    fn named_option(
+        &self,
+        e: &'a Expression<'a>,
+        want: &str,
+    ) -> Option<&'a Expression<'a>> {
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
+            return None;
+        };
+        o.properties.iter().find_map(|p| {
+            let ObjectPropertyKind::ObjectProperty(p) = p else { return None };
+            if p.key.static_name()? != want {
+                return None;
+            }
+            Some(&p.value)
+        })
+    }
+
     /// One named option off a `new WebSocket` options object, or the null
     /// pointer where it was not written.
     fn ws_option(&mut self, e: &'a Expression<'a>, want: &str) -> R<Operand> {
@@ -286,6 +308,42 @@ impl<'a> Builder<'a> {
                 Repr::F64,
             );
             return Ok((rv, Ty::WebSocket, Repr::F64));
+        }
+        // `new WebSocketServer({ port })`. The bind is a turn later, which is
+        // what makes `wss.on("listening", ...)` on the next line work: node's
+        // own `listen` is asynchronous and `ws` relies on it, and a numeric
+        // host binds inside the call here. The checker has already refused an
+        // option this does not build, so the four are read off by name.
+        if cname == "WebSocketServer" {
+            let opts = n.arguments.first().and_then(|a| a.as_expression());
+            let port = match opts.and_then(|e| self.named_option(e, "port")) {
+                Some(p) => {
+                    let (rv, ty, repr) = self.expr_as(p, &Ty::Num, Repr::F64)?;
+                    self.materialise(rv, ty, repr)
+                }
+                None => Operand::Const(Const::F64(0f64.to_bits())),
+            };
+            let host = match opts.and_then(|e| self.named_option(e, "host")) {
+                Some(p) => {
+                    let (rv, ty, repr) = self.expr(p)?;
+                    self.materialise(rv, ty, repr)
+                }
+                None => Operand::Const(Const::Undef),
+            };
+            let path = match opts.and_then(|e| self.named_option(e, "path")) {
+                Some(p) => {
+                    let (rv, ty, repr) = self.expr(p)?;
+                    self.materialise(rv, ty, repr)
+                }
+                None => Operand::Const(Const::Undef),
+            };
+            let rv = self.rt_call(
+                "ts_ws_server_new",
+                vec![host, port, path],
+                Ty::WsServer,
+                Repr::F64,
+            );
+            return Ok((rv, Ty::WsServer, Repr::F64));
         }
         // No arguments reads the clock; one is an instant in milliseconds;
         // more is a local civil time, which the runtime turns into an instant

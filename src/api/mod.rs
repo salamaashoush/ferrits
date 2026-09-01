@@ -381,6 +381,7 @@ macro_rules! t {
     ($r:expr, StringDecoder) => { Ty::StringDecoder };
     ($r:expr, AsyncResource) => { Ty::AsyncResource };
     ($r:expr, WebSocket) => { Ty::WebSocket };
+    ($r:expr, WsServer) => { Ty::WsServer };
     ($r:expr, Blob) => { Ty::Blob };
     ($r:expr, Timeout) => { Ty::Timeout };
     // A `node:diagnostics_channel` channel of whatever the receiver carries,
@@ -759,6 +760,13 @@ pub static MODULES: &[&str] = &[
     "url",
     "util",
     "worker_threads",
+    // Not one of node's. `ws` is the package every WebSocket program in node
+    // imports its server from, node having none of its own, and what it
+    // exports under that name is the surface `src/api/ws.rs` declares: a
+    // program that writes `import { WebSocketServer } from "ws"` gets this
+    // one rather than a resolution into `node_modules`. `WebSocket` comes out
+    // of it too, which is the same global the standard gives.
+    "ws",
     "zlib",
 ];
 

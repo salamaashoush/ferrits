@@ -825,6 +825,51 @@ that *started* the close handshake is the end that closes the connection while
 the other waits. That last one is what puts the two `close` events in node's
 order rather than the reverse.
 
+**1b'. A WebSocket server, in the `ws` package's shape.** Built. Node has no
+server at all: `http.createServer` plus an `upgrade` listener hands a program a
+raw socket and leaves RFC 6455 to it, so what every WebSocket program in node
+is written against is the `ws` package, and `new WebSocketServer({ port })` is
+the shape it has. That name is a global here and is also what
+`import { WebSocketServer } from "ws"` resolves to: `"ws"` is in `MODULES`
+beside the node ones, so a program pasted out of an application compiles
+without an edit.
+
+It is an `http.Server` with a hook on its upgrade rather than a second accept
+loop. Everything a connection costs is already paid there, so what the server
+adds is three things. `path` decides the target it answers on, compared up to
+the query against the request's target where it lies in the loop's read buffer,
+which is a `memcmp` and no allocation; a handshake for another target is
+answered 400 before a socket is made for it. `clients` is a `Set` of the open
+sockets, and it is built the first time a program asks for one: the runtime's
+own list is a pointer on each socket and one on the server, so a server that
+broadcasts through a list of its own pays no hash for a connection. That is why
+`ws`'s `clientTracking` option is refused rather than implemented, there being
+nothing left to turn off. And `connection` is handed `(socket, request)`, which
+is `ws`'s order and the reverse of `upgrade`'s.
+
+Two of `ws`'s options are refused with the reason rather than ignored. `server`
+attaches to an HTTP server the program already has, which is a second owner for
+one listening descriptor; `verifyClient` is a callback that may reject a
+handshake, which is a second shape for what `path` decides and runs before
+there is a socket to report through.
+
+The bind is a turn later than the constructor, which is not decoration: node's
+`listen` is always asynchronous and `ws` relies on it, while a bind for a
+numeric host finishes inside the call here, so `wss.on("listening", ...)` on
+the line after the constructor would otherwise be registered after the event it
+is waiting for.
+
+What this turned up is a reference that was missing from `server.listen` since
+`createServer` was written. `tsi_http_listening` settles the bind's promise with
+the server and the promise releases it when it goes, which is right for `serve`:
+the one `http_new` made travels into the promise and out again as the value the
+program awaits. `listen` hands over nothing, the program already holding its
+own, so the count that survived a bind was the poller's alone. A program that
+let go of its server before closing it therefore freed one inside `http_shut`
+and then read its `done` promise: a segfault under `--rc-check`. Every existing
+example kept a closure that captured the server, which is why nothing had seen
+it.
+
 **1c. Hono's own source, and what is actually left of it.** Measured rather
 than predicted, and the answer is much smaller than the one `dist` gave.
 
