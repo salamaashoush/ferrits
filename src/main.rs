@@ -351,14 +351,13 @@ fn main() {
         (Some(o), _) => o.clone(),
         (None, false) => input.with_extension(""),
         (None, true) => {
-            let mut p = std::env::temp_dir().join("tsllvm-cache");
+            let mut p = cache_root().join("run");
             let _ = std::fs::create_dir_all(&p);
             p.push(input.file_stem().unwrap_or_default());
             p
         }
     };
-    let dir = std::env::temp_dir().join(format!("tsllvm-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = scratch_dir();
     let ll = dir.join("out.ll");
     if let Err(e) = std::fs::write(&ll, &ir) {
         fail(&format!("writing {}: {e}", ll.display()));
@@ -479,6 +478,11 @@ fn main() {
         Ok(_) => fail("clang failed to link the module"),
         Err(e) => fail(&format!("could not run clang: {e}")),
     }
+
+    // The `.ll` has been consumed by clang and is not wanted again. Every
+    // path that gets this far removes it; the ones that do not are what
+    // `sweep_stale` is for, because `fail` exits and unwinds nothing.
+    drop_scratch(&dir);
 
     if run {
         let path = if exe.is_absolute() { exe } else { PathBuf::from(".").join(&exe) };
@@ -802,7 +806,7 @@ fn runtime_objects(
         vendor_dir.file_name().unwrap_or_default().to_string_lossy(),
         own_dir.file_name().unwrap_or_default().to_string_lossy()
     );
-    let cache = std::env::temp_dir().join("tsllvm-rt").join(stem);
+    let cache = cache_root().join("archives").join(stem);
     let archive = cache.join(RUNTIME_ARCHIVE);
     if archive.is_file() {
         return vec![archive];
@@ -903,9 +907,11 @@ fn object_cache(units: &[&Unit], tag: &str) -> PathBuf {
             Err(e) => fail(&format!("reading {}: {e}", p.display())),
         }
     }
-    let cache = std::env::temp_dir()
-        .join("tsllvm-rt")
-        .join(format!("{tag}-{:016x}", h.finish()));
+    let objects = cache_root().join("objects");
+    // Whatever a previous run abandoned, on the way past. A staging directory
+    // is `<key>.<pid>` beside the cache it was going to become.
+    sweep_stale(&objects, std::time::Duration::from_secs(3600));
+    let cache = objects.join(format!("{tag}-{:016x}", h.finish()));
     if units.iter().all(|u| cache.join(&u.obj).is_file()) {
         return cache;
     }
@@ -1365,6 +1371,78 @@ const VENDOR_CXX_UNITS: [&str; 5] =
 /// state and have no I/O, so `-fno-exceptions` says what is already true of
 /// them rather than taking anything away.
 const CXX_THROWS: &[&str] = &["vendor/ada/ada.cpp"];
+
+/// Where build artifacts live, which is deliberately not the temporary
+/// directory.
+///
+/// It used to be `std::env::temp_dir()`. On this machine that is `/tmp`, and
+/// `/tmp` is a tmpfs: the object cache was held in RAM, it reached 12 GB
+/// across 5,592 entries in a day, and a reboot wiped it so every session paid
+/// the cold build again. Both halves of that are wrong, and a cache that
+/// cannot survive a reboot is not a cache.
+///
+/// So it goes where a cache goes, which is the same place cargo, ccache and
+/// everything else put one. `TSLLVM_CACHE_DIR` overrides it, then
+/// `XDG_CACHE_HOME`, then `~/.cache`; the temporary directory is only the
+/// answer when there is no home to put it in.
+fn cache_root() -> PathBuf {
+    if let Some(d) = std::env::var_os("TSLLVM_CACHE_DIR") {
+        return PathBuf::from(d);
+    }
+    if let Some(d) = std::env::var_os("XDG_CACHE_HOME") {
+        if !d.is_empty() {
+            return PathBuf::from(d).join("tsllvm");
+        }
+    }
+    if let Some(h) = std::env::var_os("HOME") {
+        if !h.is_empty() {
+            return PathBuf::from(h).join(".cache").join("tsllvm");
+        }
+    }
+    std::env::temp_dir().join("tsllvm")
+}
+
+/// The per-compile scratch, which holds the `.ll` on its way to clang.
+///
+/// Removed by `drop_scratch` when the build finishes, and swept by age on the
+/// way in for the runs that did not get there: `fail` exits the process, so
+/// nothing unwinds and no destructor gets to tidy up. Not sweeping was worth
+/// 77,284 abandoned directories in `/tmp`.
+fn scratch_dir() -> PathBuf {
+    let root = cache_root().join("build");
+    sweep_stale(&root, std::time::Duration::from_secs(3600));
+    let dir = root.join(format!("{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        fail(&format!("creating {}: {e}", dir.display()));
+    }
+    dir
+}
+
+fn drop_scratch(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Anything under `dir` older than `age`, removed.
+///
+/// This is what collects a staging directory whose build lost the rename race
+/// and a scratch directory whose build died. Both are named by process id, and
+/// a pid is reused, so age rather than liveness is what decides.
+fn sweep_stale(dir: &Path, age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let now = std::time::SystemTime::now();
+    for e in entries.flatten() {
+        let Ok(meta) = e.metadata() else { continue };
+        let Ok(modified) = meta.modified() else { continue };
+        if now.duration_since(modified).is_ok_and(|d| d > age) {
+            if meta.is_dir() {
+                let _ = std::fs::remove_dir_all(e.path());
+            } else {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
 
 fn runtime_dir() -> PathBuf {
     let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime");
