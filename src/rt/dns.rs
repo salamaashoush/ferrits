@@ -8,6 +8,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // interning order and varies per program, so the operations travel as an
     // argument and the runtime treats them as opaque.
     rt("ts_dns_lookup", "ptr", &["ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // `getnameinfo`, on the pool for the reason `lookup` is: it blocks on the
+    // platform's own tables and its resolver.
+    rt("ts_dns_lookup_service", "ptr", &["ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // What `lookup(host, { all: true })` will call. Declared and unused
     // until a member can take an options object; the alternative was a name
     // node does not have, which is a program that runs nowhere else.

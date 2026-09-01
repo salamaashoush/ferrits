@@ -66,6 +66,13 @@ typedef struct {
   double family;
 } TsRecLookupAddress;
 
+// The same, for `lookupService`. Alphabetical again, and `abi-check` holds it
+// against the compiler's layout.
+typedef struct {
+  TsString *hostname;
+  TsString *service;
+} TsRecServiceName;
+
 static void *lookup_record(const char *text, int32_t family) {
   TsRecLookupAddress *r = ts_alloc((int64_t)sizeof(TsRecLookupAddress));
   // The record owns its string, and the pair the compiler emitted for this
@@ -196,6 +203,107 @@ static TsPromise *lookup_start(TsString *host, double family, int32_t all,
     tsi_promise_settle_error(p, "could not start a name lookup");
     ts_promise_drop(p);
     lookup_free(l);
+  }
+  return p;
+}
+
+// ------------------------------------------------------- `lookupService`
+//
+// `getnameinfo`, which is the other half of `lookup` rather than anything the
+// resolver does: an address and a port back to a host name and a service name.
+// It blocks on the platform's own tables and its resolver, so it goes to the
+// pool exactly as `lookup` does.
+
+typedef struct {
+  TsWork w;
+  TsPromise *promise;
+  char *address;
+  int32_t port;
+  char host[NI_MAXHOST];
+  char service[NI_MAXSERV];
+  int gai;
+} ServiceWork;
+
+static void service_free(ServiceWork *s) {
+  free(s->address);
+  free(s);
+}
+
+static void service_run(TsWork *ww) {
+  ServiceWork *s = (ServiceWork *)ww;
+  struct sockaddr_storage ss;
+  socklen_t len = 0;
+  // The address is parsed on this thread and no name lookup happens in it: an
+  // input that is not already an address is refused rather than resolved, for
+  // the reason node refuses one, that `lookupService` is the inverse of
+  // `lookup` and not another spelling of it.
+  TsString *text = ts_str_new_lit(s->address);
+  int ok = tsi_addr_parse(text, s->port, &ss, &len);
+  ts_str_drop(text);
+  if (!ok) {
+    // Not a resolver failure: the input was never an address. Node reports
+    // that as an argument error rather than an `ENOTFOUND`, so the two are
+    // told apart here rather than folded into the `getaddrinfo` message.
+    s->gai = -1;
+    return;
+  }
+  s->gai = getnameinfo((const struct sockaddr *)&ss, len, s->host,
+                       sizeof s->host, s->service, sizeof s->service, 0);
+}
+
+static void service_done(TsWork *ww) {
+  ServiceWork *s = (ServiceWork *)ww;
+  TsPromise *p = s->promise;
+  if (s->gai == -1) {
+    char msg[320];
+    snprintf(msg, sizeof msg, "The argument 'address' is invalid. Received '%s'",
+             s->address);
+    tsi_promise_settle_error(p, msg);
+  } else if (s->gai) {
+    tsi_reject_lookup(p, s->gai, s->address);
+  } else {
+    TsRecServiceName *r = ts_alloc((int64_t)sizeof(TsRecServiceName));
+    r->hostname = ts_str_new_lit(s->host);
+    r->service = ts_str_new_lit(s->service);
+    tsi_promise_settle_ptr(p, r);
+  }
+  ts_promise_drop(p);
+  service_free(s);
+}
+
+TsPromise *ts_dns_lookup_service(TsString *address, double port,
+                                 const TsElemOps *ops) {
+  TsPromise *p = tsi_promise_for(ops);
+  // Node's own check and its own words: a port outside the range is refused
+  // before anything is asked of the platform.
+  if (!(port >= 0) || port > 65535 || port != (double)(int32_t)port) {
+    // Node's own words, including the value it was given, which is what makes
+    // the message worth repeating rather than paraphrasing.
+    char num[40];
+    int64_t n = tsi_num_to_buf(port, num);
+    char msg[96];
+    snprintf(msg, sizeof msg,
+             "Port should be >= 0 and < 65536. Received type number (%.*s).",
+             (int)n, num);
+    tsi_promise_settle_error(p, msg);
+    return p;
+  }
+  ServiceWork *s = calloc(1, sizeof *s);
+  const char *a = address ? tsi_cstr(address) : "";
+  if (!s || !(s->address = strdup(a ? a : ""))) {
+    free(s);
+    tsi_promise_settle_error(p, "out of memory looking up a service");
+    return p;
+  }
+  s->promise = p;
+  ts_promise_dup(p);
+  s->port = (int32_t)port;
+  s->w.run = service_run;
+  s->w.done = service_done;
+  if (!tsi_loop_submit(&s->w)) {
+    tsi_promise_settle_error(p, "could not start a service lookup");
+    ts_promise_drop(p);
+    service_free(s);
   }
   return p;
 }

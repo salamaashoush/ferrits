@@ -30,6 +30,10 @@ fn srv_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Promise(Box::new(Ty::Array(Box::new(record::ty(r, "Srv")?)))))
 }
 
+fn service_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Promise(Box::new(record::ty(r, "ServiceName")?)))
+}
+
 // One record rather than a list of one, which is what node answers and what
 // makes this the only member here whose promise carries the record itself.
 fn soa_ty(r: &mut dyn Ret) -> Result<Ty, String> {
@@ -105,7 +109,11 @@ members! {
         fn resolveCaa(Str) -> _ = Lower::Todo;
         fn resolveNaptr(Str) -> _ = Lower::Todo;
         // `getnameinfo`, which is the other half of `lookup` rather than
-        // anything the resolver does.
-        fn lookupService(Str, Num) -> _ = Lower::Todo;
+        // anything the resolver does: an address and a port back to a host
+        // name and a service name. The address is parsed rather than resolved,
+        // which is node's rule too, so a name here is an error rather than a
+        // second lookup.
+        fn lookupService(Str, Num) -> _ from service_ty =
+            Lower::Rt("ts_dns_lookup_service", &[At(0), At(1), Ops]);
     }
 }

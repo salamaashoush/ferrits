@@ -74,6 +74,12 @@ records! {
     // request did not constrain it.
     LookupAddress { address: Str, family: Num }
 
+    // What `lookupService` answers, which is `getnameinfo` rather than
+    // anything the resolver does: an address and a port back to a name and a
+    // service. The service is a string even where it is a number, because
+    // that is what the platform's tables answer for a port with no name.
+    ServiceName { hostname: Str, service: Str }
+
     // What `server.address()` and `socket.address()` answer. `family` is
     // `"IPv4"` or `"IPv6"` here and a number in `LookupAddress`, which is
     // node's inconsistency rather than this one's and is why they are two

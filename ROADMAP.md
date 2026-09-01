@@ -555,9 +555,12 @@ same watcher discipline `net.c` uses. `node:dns` is done: `lookup` through
 `getaddrinfo` on a pool thread, and `resolve4`, `resolve6`, `resolveCname`,
 `resolveNs`, `resolvePtr`, `resolveTxt`, `resolveMx`, `resolveSrv`,
 `resolveSoa`, `reverse`, `getServers` and `setServers` through a stub resolver
-in `runtime/dns.c` rather than c-ares. What is left of it is `resolveCaa` and
-`resolveNaptr`, whose last key is the record's own tag so the shape is a union
-rather than a record, `lookupService`, and a TCP retry for a truncated answer.
+in `runtime/dns.c` rather than c-ares. `lookupService` is `getnameinfo` on the same pool: an address and a port back
+to a host name and a service name, with the address parsed rather than resolved
+so a name there is an argument error and not a second lookup. What is left of
+it is `resolveCaa` and `resolveNaptr`, whose last key is the record's own tag
+so the shape is a union rather than a record, and a TCP retry for a truncated
+answer.
 
 `node:net`'s own event surface is built: `createServer`, `server.listen`,
 `server.on("listening" | "connection" | "close" | "error")`, and a socket with
