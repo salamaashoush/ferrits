@@ -65,7 +65,7 @@ impl<'a> Builder<'a> {
             // the program by name: an assertion that read the member without
             // asking would be a wrong load.
             Expression::TSAsExpression(t) => {
-                let want = self.a.ty.get(&e.node_id()).cloned();
+                let want = self.node_ty_opt(e.node_id());
                 let (rv, got, r) = self.expr(&t.expression)?;
                 match want {
                     Some(w)
@@ -1024,9 +1024,9 @@ impl<'a> Builder<'a> {
         // undefined case is excluded has to read the box, so the narrowed type
         // is what the read produces.
         let node = id.node_id();
-        match self.a.ty.get(&node).cloned() {
+        match self.node_ty_opt(node) {
             Some(narrowed) if narrowed != ty && !self.no_narrow => {
-                let wr = self.a.repr.get(&node).copied().unwrap_or(repr);
+                let wr = self.node_repr_opt(node).unwrap_or(repr);
                 Ok(self.convert(rv, ty, repr, &narrowed, wr))
             }
             _ => Ok((rv, ty, repr)),
@@ -1097,7 +1097,7 @@ impl<'a> Builder<'a> {
 
         // Decided by the operands rather than by the result, a comparison of
         // two `bigint`s answering a `boolean`.
-        if self.a.ty.get(&b.left.node_id()).map(Ty::inner) == Some(&Ty::BigInt) {
+        if self.node_ty_opt(b.left.node_id()).map(|t| t.inner().clone()) == Some(Ty::BigInt) {
             return self.bigint_binary(b);
         }
 
@@ -1137,7 +1137,7 @@ impl<'a> Builder<'a> {
                 _ => None,
             };
             if let Some(e) = other {
-                let t = self.a.ty.get(&e.node_id()).cloned().unwrap_or(Ty::Void);
+                let t = self.node_ty(e.node_id());
                 if !t.is_opt() && !t.is_ptr() && !matches!(t, Ty::Null | Ty::Undef) {
                     // The operand is still evaluated: `f() === null` calls `f`.
                     let (rv, et, er) = self.expr(e)?;
@@ -1177,7 +1177,7 @@ impl<'a> Builder<'a> {
             let pair = typeof_literal(&b.left, &b.right)
                 .or_else(|| typeof_literal(&b.right, &b.left));
             if let Some((arg, word)) = pair {
-                let at = self.a.ty.get(&arg.node_id()).cloned();
+                let at = self.node_ty_opt(arg.node_id());
                 if let Some(at) = at {
                     if matches!(at.inner(), Ty::Sum(_) | Ty::Unknown) {
                         return self.typeof_tag_test(arg, &at, &word, eq);
@@ -1668,7 +1668,7 @@ impl<'a> Builder<'a> {
         // Negating and complementing a `bigint` are calls, the value being a
         // heap object with no register to negate.
         if matches!(u.operator, UnaryOperator::UnaryNegation | UnaryOperator::BitwiseNot)
-            && self.a.ty.get(&u.argument.node_id()).map(Ty::inner) == Some(&Ty::BigInt)
+            && self.node_ty_opt(u.argument.node_id()).map(|t| t.inner().clone()) == Some(Ty::BigInt)
         {
             let (rv, t, r) = self.expr(&u.argument)?;
             let v = self.materialise(rv, t, r);

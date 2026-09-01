@@ -809,7 +809,16 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn tc_new(&mut self, n: &'a NewExpression<'a>, hint: Option<&Ty>) -> Ty {
-        let Some(cname) = self.new_target(&n.callee, n.span) else { return Ty::Num };
+        // `new Box<string>(...)`, where the class the arguments name is built
+        // here if this is the first time anything asked for it.
+        let cname = match self.new_class(n) {
+            Some(Some(k)) => k,
+            Some(None) => return Ty::Num,
+            None => match self.new_target(&n.callee, n.span) {
+                Some(k) => k,
+                None => return Ty::Num,
+            },
+        };
         // Every construction site, for the analysis that turns a hierarchy
         // with one concrete member into a direct call.
         self.a.instantiated.insert(cname.clone());
@@ -2127,6 +2136,52 @@ impl<'a> Infer<'a> {
     /// anything. Only one member reads it: `Array.from({ length: n })` has
     /// nothing in its argument to say what the array holds, and TypeScript
     /// resolves the same call from the same place.
+    /// `c.m.bind(c)`, which is the receiver-carrying way to name a method.
+    ///
+    /// JavaScript's `c.m` is the method with no receiver at all, so calling it
+    /// reads `this` as `undefined` and throws; `bind` is what puts the two
+    /// together, and what this answers is the function that comes out. The
+    /// argument has to be the receiver itself, because a closure over one
+    /// object cannot be the method of another whose layout is different.
+    fn tc_bind(&mut self, c: &'a CallExpression<'a>) -> Option<Ty> {
+        let Expression::StaticMemberExpression(outer) = &c.callee else { return None };
+        if outer.property.name != "bind" {
+            return None;
+        }
+        let Expression::StaticMemberExpression(inner) = &outer.object else { return None };
+        // Quietly first, because a receiver that is not a class is not this
+        // form at all and the ordinary path types it again and reports what is
+        // wrong with it. Once it is one, the same expression is typed for real
+        // so a mistake inside it is still reported.
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let probe = self.tc_expr(&inner.object, None);
+        self.quiet = quiet;
+        let Ty::Class(cls) = probe.inner().clone() else { return None };
+        let name = inner.property.name.as_str().to_string();
+        let sig = self.a.classes.get(&cls)?.methods.get(&name)?.clone();
+        let recv = self.tc_expr(&inner.object, None);
+        let one = c.arguments.first().and_then(|a| a.as_expression());
+        let Some(one) = one.filter(|_| c.arguments.len() == 1) else {
+            self.err(
+                c.span,
+                format!("`{cls}.{name}.bind` takes the receiver and nothing else here"),
+            );
+            return Some(Ty::Never);
+        };
+        let got = self.tc_expr(one, Some(&recv));
+        if !self.compatible(&got, &recv) {
+            self.err(
+                one.span(),
+                format!(
+                    "`{cls}.{name}.bind` binds a `{cls}` or something that derives from \
+                     one, and this is a {}",
+                    self.a.show(&got)
+                ),
+            );
+        }
+        Some(Ty::Fn(Box::new(crate::ty::FnTy { params: sig.params, ret: sig.ret })))
+    }
+
     pub(super) fn tc_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
         // `this.#m(...)`. A private member is reachable only from inside the
         // class that declares it, so the call is exact and needs none of the
@@ -2171,6 +2226,9 @@ impl<'a> Infer<'a> {
                 }
             }
             return Ty::Void;
+        }
+        if let Some(t) = self.tc_bind(c) {
+            return t;
         }
         if let Expression::StaticMemberExpression(m) = &c.callee {
             let prop = m.property.name.as_str().to_string();

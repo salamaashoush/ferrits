@@ -162,7 +162,55 @@ impl<'a> Infer<'a> {
         self.a.var_ty.get(&s)
     }
 
+    /// What an expression turned out to be, under the instantiation being
+    /// walked. `Void` where nothing has typed it yet.
+    pub(super) fn ty_at(&self, node: NodeId) -> Ty {
+        if self.scope != 0 {
+            if let Some(t) = self.a.scoped_ty.get(&(self.scope, node)) {
+                return t.clone();
+            }
+        }
+        self.a.ty.get(&node).cloned().unwrap_or(Ty::Void)
+    }
+
+    /// The same question where the absence is the answer: a node nothing
+    /// typed is not a node that turned out to be `void`.
+    pub(super) fn ty_at_opt(&self, node: NodeId) -> Option<Ty> {
+        if self.scope != 0 {
+            if let Some(t) = self.a.scoped_ty.get(&(self.scope, node)) {
+                return Some(t.clone());
+            }
+        }
+        self.a.ty.get(&node).cloned()
+    }
+
+    /// The lifted body a lambda has under the instantiation being walked.
+    pub(super) fn lam(&self, node: NodeId) -> Option<&Lambda> {
+        self.a.lambdas.get(&(self.scope, node))
+    }
+
+    pub(super) fn lam_mut(&mut self, node: NodeId) -> Option<&mut Lambda> {
+        let scope = self.scope;
+        self.a.lambdas.get_mut(&(scope, node))
+    }
+
+    /// How a variable's `number` is held, under the instantiation being
+    /// walked.
+    ///
+    /// A symbol declared inside a generic body is a different variable in each
+    /// instantiation, and two of them may hold their numbers differently: what
+    /// `T` is decides what the body does with them. A module global is one
+    /// variable however many instantiations read it, so demoting one demotes
+    /// it everywhere.
     pub(super) fn demote_var(&mut self, s: SymbolId) {
+        if self.scope != 0 && !self.a.is_global.contains(&s) {
+            let key = (self.scope, s);
+            if self.a.scoped_var_repr.get(&key) != Some(&Repr::F64) {
+                self.a.scoped_var_repr.insert(key, Repr::F64);
+                self.changed = true;
+            }
+            return;
+        }
         if self.a.var_repr.get(&s) != Some(&Repr::F64) {
             self.a.var_repr.insert(s, Repr::F64);
             self.changed = true;
@@ -189,6 +237,11 @@ impl<'a> Infer<'a> {
             .is_some_and(|t| matches!(t, Ty::Opt(inner, _) if **inner == Ty::Num))
         {
             return Repr::F64;
+        }
+        if self.scope != 0 {
+            if let Some(r) = self.a.scoped_var_repr.get(&(self.scope, s)) {
+                return *r;
+            }
         }
         self.a.var_repr.get(&s).copied().unwrap_or(Repr::Int)
     }

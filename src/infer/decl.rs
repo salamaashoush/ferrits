@@ -177,6 +177,7 @@ impl<'a> Infer<'a> {
         e.alias = e.alias.or(t.alias);
         e.generic_alias = e.generic_alias.or_else(|| t.generic_alias.clone());
         e.generic_shape = e.generic_shape.or(t.generic_shape);
+        e.generic_class = e.generic_class.or_else(|| t.generic_class.clone());
         e.enumeration = e.enumeration.or_else(|| t.enumeration.clone());
         e
     }
@@ -284,6 +285,9 @@ impl<'a> Infer<'a> {
         }
         if let Some(g) = e.generic_fn {
             self.generic_fns[file].insert(local.to_string(), g);
+        }
+        if let Some(g) = e.generic_class {
+            self.generic_classes[file].insert(local.to_string(), g);
         }
         if let Some(k) = &e.enumeration {
             self.a.enum_scope[file].insert(local.to_string(), k.clone());
@@ -428,6 +432,7 @@ impl<'a> Infer<'a> {
             generic_alias: self.generic_aliases[file].get(name).cloned(),
             generic_shape: self.generic_shapes[file].get(name).copied(),
             generic_fn: self.generic_fns[file].get(name).cloned(),
+            generic_class: self.generic_classes[file].get(name).cloned(),
             enumeration: self.a.enum_scope[file].get(name).cloned(),
             var: None,
             module: None,
@@ -1158,6 +1163,134 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Which arm of a conditional type this is, resolved.
+    ///
+    /// `infer U` makes the test a pattern rather than a comparison: what is
+    /// asked is whether the checked type has the shape, and what comes out of
+    /// asking is what `U` was. So the two are one walk, and the true arm is
+    /// resolved with the answers bound.
+    fn conditional_arm(&mut self, c: &'a TSConditionalType<'a>) -> Ty {
+        if !has_infer(&c.extends_type) {
+            let check = self.resolve(&c.check_type);
+            let extends = self.resolve(&c.extends_type);
+            return if self.extends(&check, &extends) {
+                self.resolve(&c.true_type)
+            } else {
+                self.resolve(&c.false_type)
+            };
+        }
+        let check = self.resolve(&c.check_type);
+        let mut binds: HashMap<String, Ty> = HashMap::default();
+        if !self.infer_match(&c.extends_type, &check, &mut binds) {
+            return self.resolve(&c.false_type);
+        }
+        self.type_params.push(binds);
+        let t = self.resolve(&c.true_type);
+        self.type_params.pop();
+        t
+    }
+
+    /// Whether a type has the shape the pattern names, and what each `infer`
+    /// in it stood for.
+    ///
+    /// Structural and deliberately shallow, the same way `unify_ty` is: a
+    /// position this does not know about answers no rather than guessing, so
+    /// the conditional takes its false arm instead of binding a wrong type.
+    fn infer_match(
+        &mut self,
+        want: &'a TSType<'a>,
+        got: &Ty,
+        out: &mut HashMap<String, Ty>,
+    ) -> bool {
+        match want {
+            TSType::TSParenthesizedType(p) => self.infer_match(&p.type_annotation, got, out),
+            TSType::TSInferType(i) => {
+                out.insert(i.type_parameter.name.name.to_string(), got.inner().clone());
+                true
+            }
+            TSType::TSArrayType(a) => match got.inner() {
+                Ty::Array(e) => {
+                    let e = (**e).clone();
+                    self.infer_match(&a.element_type, &e, out)
+                }
+                _ => false,
+            },
+            TSType::TSTupleType(t) => match got.inner() {
+                Ty::Tuple(items) if items.len() == t.element_types.len() => {
+                    let items = items.clone();
+                    t.element_types
+                        .iter()
+                        .zip(&items)
+                        .all(|(w, g)| match w.as_ts_type() {
+                            Some(w) => self.infer_match(w, g, out),
+                            None => false,
+                        })
+                }
+                _ => false,
+            },
+            // `(...args: never[]) => infer R`, which is what `ReturnType` is
+            // written as. The parameters are matched where they were written
+            // and ignored where the pattern used a rest, that being the idiom
+            // for "whatever it takes".
+            TSType::TSFunctionType(f) => {
+                let Ty::Fn(sig) = got.inner() else { return false };
+                let sig = sig.clone();
+                for (i, p) in f.params.items.iter().enumerate() {
+                    let Some(ann) = &p.type_annotation else { continue };
+                    let Some(g) = sig.params.get(i) else { return false };
+                    let g = g.clone();
+                    if !self.infer_match(&ann.type_annotation, &g, out) {
+                        return false;
+                    }
+                }
+                let ret = sig.ret.clone();
+                self.infer_match(&f.return_type.type_annotation, &ret, out)
+            }
+            TSType::TSTypeReference(r) => {
+                let TSTypeName::IdentifierReference(id) = &r.type_name else { return false };
+                let n = id.name.as_str();
+                let passed: Vec<&'a TSType<'a>> = match &r.type_arguments {
+                    Some(a) => a.params.iter().collect(),
+                    None => Vec::new(),
+                };
+                if passed.is_empty() {
+                    // No arguments and no `infer` under it, so it is an
+                    // ordinary comparison.
+                    let extends = self.resolve(want);
+                    return self.extends(got, &extends);
+                }
+                let inner: Vec<Ty> = match (n, got.inner()) {
+                    ("Array" | "ReadonlyArray", Ty::Array(e)) => vec![(**e).clone()],
+                    ("Promise", Ty::Promise(e)) => vec![(**e).clone()],
+                    ("Set" | "ReadonlySet", Ty::Set(e)) => vec![(**e).clone()],
+                    ("Map" | "ReadonlyMap", Ty::Map(k, v)) => {
+                        vec![(**k).clone(), (**v).clone()]
+                    }
+                    ("Record", Ty::Dict(v)) => vec![Ty::Str, (**v).clone()],
+                    // A layout the checker built for a generic declaration
+                    // remembers which one and with what, so `G<infer U>`
+                    // against it is positional.
+                    (_, Ty::Shape(i)) => match self.a.shape_origin.get(i) {
+                        Some((from, args)) if from == n => args.clone(),
+                        _ => return false,
+                    },
+                    _ => return false,
+                };
+                if passed.len() > inner.len() {
+                    return false;
+                }
+                passed.iter().zip(&inner).all(|(w, g)| {
+                    let g = g.clone();
+                    self.infer_match(w, &g, out)
+                })
+            }
+            other => {
+                let extends = self.resolve(other);
+                self.extends(got, &extends)
+            }
+        }
+    }
+
     /// Whether `a extends b` holds, which is what a conditional type asks.
     ///
     /// It is assignability with one addition the value world has no use for:
@@ -1322,7 +1455,7 @@ impl<'a> Infer<'a> {
 
     /// The arguments a use gives a generic declaration, filled out with the
     /// defaults it declared.
-    fn bind_type_args(
+    pub(super) fn bind_type_args(
         &mut self,
         span: Span,
         name: &str,
@@ -2089,6 +2222,15 @@ impl<'a> Infer<'a> {
                 if let Some(k) = self.class_key(&n) {
                     return Ty::Class(k.clone());
                 }
+                // `Box<string>`, which is a class of its own: one field list,
+                // one vtable and one set of methods per set of arguments.
+                if self.generic_classes[file].contains_key(&n) {
+                    let written: Vec<&'a TSType<'a>> = match &r.type_arguments {
+                        Some(a) => a.params.iter().collect(),
+                        None => Vec::new(),
+                    };
+                    return self.class_ref(r.span, &n, &written).unwrap_or(Ty::Num);
+                }
                 // An alias written in another file names types in that file's
                 // scope, so it is resolved there rather than here.
                 if let Some((from, body)) = self.aliases[file].get(&n).copied() {
@@ -2226,25 +2368,13 @@ impl<'a> Infer<'a> {
                         let mut scope = HashMap::default();
                         scope.insert(name.clone(), m);
                         self.type_params.push(scope);
-                        let check = self.resolve(&c.check_type);
-                        let extends = self.resolve(&c.extends_type);
-                        let r = if self.extends(&check, &extends) {
-                            self.resolve(&c.true_type)
-                        } else {
-                            self.resolve(&c.false_type)
-                        };
+                        let r = self.conditional_arm(c);
                         self.type_params.pop();
                         self.collect_member(r, &mut u);
                     }
                     return self.assemble_union(c.span, u);
                 }
-                let check = self.resolve(&c.check_type);
-                let extends = self.resolve(&c.extends_type);
-                if self.extends(&check, &extends) {
-                    self.resolve(&c.true_type)
-                } else {
-                    self.resolve(&c.false_type)
-                }
+                self.conditional_arm(c)
             }
             // `{ [K in keyof T]: F<T[K]> }`. One field per key, with `K` bound
             // to that key while its type is resolved, so the body may name it.
@@ -2690,31 +2820,53 @@ impl<'a> Infer<'a> {
                 continue;
             }
             let local = (*local).to_string();
+            // A `class C<T>` has no layout and no name at run time: what a
+            // program gets is one class per set of arguments it writes, so
+            // the declaration is kept whole and nothing is filed under `C`.
+            if let Some(ps) = &class.type_parameters {
+                // A static is one variable the class owns, and in JavaScript
+                // there is one class however many type arguments a program
+                // writes. Monomorphising gives each instantiation its own, so
+                // `Counter.made` would count one instantiation's objects
+                // rather than all of them: that is a divergence, so it is
+                // refused by name instead.
+                for el in &class.body.body {
+                    let what = match el {
+                        ClassElement::StaticBlock(_) => Some("a static block".to_string()),
+                        ClassElement::PropertyDefinition(p) if p.r#static => {
+                            Some(format!("`{}`", field_name(&p.key).unwrap_or_default()))
+                        }
+                        ClassElement::MethodDefinition(m) if m.r#static => {
+                            Some(format!("`{}`", prop_name(&m.key).unwrap_or_default()))
+                        }
+                        _ => None,
+                    };
+                    if let Some(what) = what {
+                        self.err(
+                            el.span(),
+                            format!(
+                                "{what} is a static on the generic class `{local}`, which is \
+                                 one class per set of type arguments here and one class in \
+                                 JavaScript: a static would not be shared the way node's is"
+                            ),
+                        );
+                    }
+                }
+                self.generic_classes[file].insert(
+                    local.clone(),
+                    crate::infer::GenericClass {
+                        file: self.file,
+                        name: local,
+                        params: type_params_of(ps),
+                        decl: class,
+                    },
+                );
+                continue;
+            }
             let name = self.unique(&local);
             self.a.class_scope[file].insert(local, name.clone());
             self.a.class_order.push(name.clone());
-            self.a.classes.insert(
-                name.clone(),
-                ClassInfo {
-                    name,
-                    base: None,
-                    vslots: vec![],
-                    abstract_members: vec![],
-                    is_abstract: false,
-                    polymorphic: false,
-                    getters: HashMap::default(),
-                    setters: HashMap::default(),
-                    statics: vec![],
-                    static_methods: HashMap::default(),
-                    fields: vec![],
-                    methods: HashMap::default(),
-                    ctor: None,
-                    has_ctor: false,
-                    ctor_repr: vec![],
-                    ctor_min: 0,
-                    size: 0,
-                },
-            );
+            self.a.classes.insert(name.clone(), blank_class(name));
         }
 
     }
@@ -2725,26 +2877,70 @@ impl<'a> Infer<'a> {
         // Bases are recorded before members so a subclass may be declared
         // before the class it extends.
         for (class, local) in &classes {
-            let Some(h) = &class.heritage else { continue };
             let Some(name) = self.class_key(local).cloned() else { continue };
-            let Expression::Identifier(sup) = &h.expression else {
-                self.err(class.span, "a base class must be named directly");
-                continue;
-            };
-            let Some(base) = self.class_key(sup.name.as_str()).cloned() else {
-                self.err(class.span, format!("unknown base class `{}`", sup.name));
-                continue;
-            };
-            if let Some(c) = self.a.classes.get_mut(&name) {
-                c.base = Some(base.clone());
-                c.polymorphic = true;
-            }
-            if let Some(b) = self.a.classes.get_mut(&base) {
-                b.polymorphic = true;
-            }
+            self.record_base(class, &name);
         }
         for (class, local) in &classes {
             let Some(name) = self.class_key(local).cloned() else { continue };
+            self.define_class(class, local, &name);
+        }
+    }
+
+    /// What a class extends, and the two marks that say a vtable is needed.
+    ///
+    /// A base written `Base<string>` is an instantiation like any other, so
+    /// this is also where a generic class first gets built: the arguments are
+    /// resolved in whatever scope the `extends` was written in, which for a
+    /// `class Sub<T> extends Base<T>` is the instantiation being made.
+    pub(super) fn record_base(&mut self, class: &'a Class<'a>, name: &str) {
+        let Some(h) = &class.heritage else { return };
+        let Expression::Identifier(sup) = &h.expression else {
+            self.err(class.span, "a base class must be named directly");
+            return;
+        };
+        let local = sup.name.as_str();
+        let base = match self.class_key(local).cloned() {
+            Some(k) => k,
+            None => {
+                let file = self.file as usize;
+                let Some(g) = self.generic_classes[file].get(local).cloned() else {
+                    self.err(class.span, format!("unknown base class `{local}`"));
+                    return;
+                };
+                let written: Vec<&'a TSType<'a>> = match &h.type_arguments {
+                    Some(a) => a.params.iter().collect(),
+                    None => Vec::new(),
+                };
+                let Some(args) =
+                    self.bind_type_args(class.span, local, g.file, &g.params, &written)
+                else {
+                    return;
+                };
+                let Some(k) = self.instantiate_class(class.span, &g, args) else { return };
+                k
+            }
+        };
+        if let Some(c) = self.a.classes.get_mut(name) {
+            c.base = Some(base.clone());
+            c.polymorphic = true;
+        }
+        // A synthesised class has to mark its base itself: the pass that does
+        // it walks the classes the program declares, and an instantiation is
+        // not one of those.
+        if let Some(b) = self.a.classes.get_mut(&base) {
+            b.polymorphic = true;
+        }
+    }
+
+    /// One class's members, against the name its `ClassInfo` is filed under.
+    ///
+    /// Separate from `define_classes` because an instantiation names a class
+    /// the declaration does not: `Box<string>` and `Box<number>` are one piece
+    /// of syntax and two layouts, so what the members are read into comes from
+    /// the caller.
+    pub(super) fn define_class(&mut self, class: &'a Class<'a>, local: &str, name: &str) {
+        let name = name.to_string();
+        {
             // A JavaScript class carries no annotations, so where one is
             // declared beside it the members take their types from there. It
             // is `typed_by` for a class, and the reason it exists is that a
@@ -3034,20 +3230,25 @@ impl<'a> Infer<'a> {
     /// override keeps the slot its base assigned.
     pub(super) fn resolve_hierarchy(&mut self) {
         let order = self.a.class_order.clone();
-        let mut done: HashSet<String> = HashSet::default();
         for name in &order {
-            self.flatten_class(name, &mut done, &mut Vec::new());
+            self.flatten_class(name, &mut Vec::new());
         }
     }
 
-    fn flatten_class(&mut self, name: &str, done: &mut HashSet<String>, chain: &mut Vec<String>) {
-        if done.contains(name) {
+    /// One class merged with its base.
+    ///
+    /// The set of classes already done is on `self` rather than local to the
+    /// walk above, because an instantiation is flattened where it is made and
+    /// that may be before the walk runs at all. Merging one twice would put
+    /// the base's fields in front of a list that already begins with them.
+    pub(super) fn flatten_class(&mut self, name: &str, chain: &mut Vec<String>) {
+        if self.flattened.contains(name) {
             return;
         }
         if chain.iter().any(|c| c == name) {
             let span = Span::default();
             self.err(span, format!("`{name}` inherits from itself"));
-            done.insert(name.to_string());
+            self.flattened.insert(name.to_string());
             return;
         }
         let Some(base) = self.a.classes.get(name).and_then(|c| c.base.clone()) else {
@@ -3058,11 +3259,11 @@ impl<'a> Infer<'a> {
             if let Some(c) = self.a.classes.get_mut(name) {
                 c.vslots = vslots;
             }
-            done.insert(name.to_string());
+            self.flattened.insert(name.to_string());
             return;
         };
         chain.push(name.to_string());
-        self.flatten_class(&base, done, chain);
+        self.flatten_class(&base, chain);
         chain.pop();
 
         let b = self.a.classes[&base].clone();
@@ -3128,7 +3329,7 @@ impl<'a> Infer<'a> {
         slots.append(&mut extra);
         c.vslots = slots;
         c.polymorphic = true;
-        done.insert(name.to_string());
+        self.flattened.insert(name.to_string());
     }
 
     /// Whether `sub` is `base` or inherits from it.
@@ -3755,6 +3956,58 @@ fn opt_if(ty: Ty, n: Nullish) -> Ty {
 }
 
 /// The parameters a declaration takes, as the checker reads them.
+/// A class with its name and nothing else, for a declaration whose members
+/// have not been read yet.
+pub(super) fn blank_class(name: String) -> ClassInfo {
+    ClassInfo {
+        name,
+        base: None,
+        vslots: vec![],
+        abstract_members: vec![],
+        is_abstract: false,
+        polymorphic: false,
+        getters: HashMap::default(),
+        setters: HashMap::default(),
+        statics: vec![],
+        static_methods: HashMap::default(),
+        fields: vec![],
+        methods: HashMap::default(),
+        ctor: None,
+        has_ctor: false,
+        ctor_repr: vec![],
+        ctor_min: 0,
+        size: 0,
+    }
+}
+
+/// Whether a conditional's pattern names anything to read out of the type it
+/// is matched against.
+fn has_infer(t: &TSType<'_>) -> bool {
+    match t {
+        TSType::TSInferType(_) => true,
+        TSType::TSParenthesizedType(p) => has_infer(&p.type_annotation),
+        TSType::TSArrayType(a) => has_infer(&a.element_type),
+        TSType::TSTupleType(t) => {
+            t.element_types.iter().filter_map(|e| e.as_ts_type()).any(has_infer)
+        }
+        TSType::TSFunctionType(f) => {
+            has_infer(&f.return_type.type_annotation)
+                || f.params
+                    .items
+                    .iter()
+                    .filter_map(|p| p.type_annotation.as_ref())
+                    .any(|a| has_infer(&a.type_annotation))
+        }
+        TSType::TSTypeReference(r) => match &r.type_arguments {
+            Some(a) => a.params.iter().any(has_infer),
+            None => false,
+        },
+        TSType::TSUnionType(u) => u.types.iter().any(has_infer),
+        TSType::TSIntersectionType(i) => i.types.iter().any(has_infer),
+        _ => false,
+    }
+}
+
 fn type_params_of<'a>(
     ps: &'a TSTypeParameterDeclaration<'a>,
 ) -> Vec<crate::infer::TypeParam<'a>> {

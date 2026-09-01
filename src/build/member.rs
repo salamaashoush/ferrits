@@ -255,7 +255,7 @@ impl<'a> Builder<'a> {
         // `d.name` on a record is `d["name"]`: the key is written rather than
         // computed, and nothing else about the lookup differs.
         {
-            let obj_ty = self.a.ty.get(&m.object.node_id()).map(|t| t.inner().clone());
+            let obj_ty = self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone());
             if let Some(Ty::Dict(v)) = obj_ty {
                 let (orv, ot, or_) = self.expr(&m.object)?;
                 let d = self.materialise(orv, ot, or_);

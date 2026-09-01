@@ -93,7 +93,11 @@ impl<'a> Infer<'a> {
             if fv.declared.contains(&s) || self.a.is_global.contains(&s) {
                 continue;
             }
-            if !self.a.var_ty.contains_key(&s) {
+            // Under the instantiation being typed, because a parameter of a
+            // generic body has its type there and not in the program's own
+            // map. Reading the plain one dropped every capture of the second
+            // instantiation, and the lifted body then had no local for it.
+            if self.var_ty_of(s).is_none() {
                 continue; // a function or class name, reachable directly
             }
             if seen.insert(s) {
@@ -298,8 +302,9 @@ impl<'a> Infer<'a> {
         let n = self.lambda_n;
         self.lambda_n += 1;
         let np = ptys.len();
+        let scope = self.scope;
         self.a.lambdas.insert(
-            node,
+            (scope, node),
             Lambda {
                 ll_name: format!("@lambda.{n}"),
                 params: ptys.clone(),
@@ -352,7 +357,7 @@ impl<'a> Infer<'a> {
                 self.a.boxed.insert(*c);
             }
         }
-        if let Some(l) = self.a.lambdas.get_mut(&node) {
+        if let Some(l) = self.lam_mut(node) {
             l.captures = caps;
             l.captures_this = takes_this;
         }

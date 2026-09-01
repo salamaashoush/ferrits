@@ -508,7 +508,7 @@ pub enum Place {
     Global(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FieldOwner {
     Class(String),
     Shape(u32),

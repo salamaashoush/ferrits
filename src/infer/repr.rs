@@ -26,7 +26,7 @@ impl<'a> Infer<'a> {
 
     /// The element type of `e`'s array type, when it has one.
     fn arr_elem(&self, e: &'a Expression<'a>) -> Option<Ty> {
-        match self.a.ty.get(&e.node_id()).map(|t| t.inner()) {
+        match self.ty_at_opt(e.node_id()).as_ref().map(|t| t.inner()) {
             Some(Ty::Array(el)) => Some((**el).clone()),
             _ => None,
         }
@@ -65,7 +65,7 @@ impl<'a> Infer<'a> {
                 if self.module_of(&m.object).is_some() {
                     return true;
                 }
-                match self.a.ty.get(&m.object.node_id()).map(|t| t.inner()) {
+                match self.ty_at_opt(m.object.node_id()).as_ref().map(|t| t.inner()) {
                     // `filter`, `slice` and friends copy a payload the
                     // compiler laid out. `map` fills a fresh one, and whether
                     // that is safe depends on the callback, which `rp_call`
@@ -116,7 +116,7 @@ impl<'a> Infer<'a> {
             _ => return,
         };
         let node = arg.node_id();
-        if !self.a.lambdas.contains_key(&node) {
+        if self.lam(node).is_none() {
             return;
         }
         self.elem_cb.insert(node);
@@ -126,7 +126,7 @@ impl<'a> Infer<'a> {
             }
             let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
             if let Some(s) = self.binding_sym(id) {
-                if self.a.var_ty.get(&s).is_some_and(|t| t.is_num()) {
+                if self.var_ty_of(s).is_some_and(|t| t.is_num()) {
                     self.demote_var(s);
                 }
             }
@@ -144,7 +144,7 @@ impl<'a> Infer<'a> {
             // A callback the pass cannot see the body of proves nothing.
             _ => return Repr::F64,
         };
-        self.a.lambdas.get(&node).map(|l| l.nat_ret).unwrap_or(Repr::F64)
+        self.lam(node).map(|l| l.nat_ret).unwrap_or(Repr::F64)
     }
 
     pub(super) fn repr_pass(&mut self, program: &'a Program<'a>) {
@@ -153,14 +153,13 @@ impl<'a> Infer<'a> {
                 crate::loader::Top::Fn(f) => {
                     let Some(id) = &f.id else { continue };
                     // A generic function has no name in scope: what it is
-                    // called is decided per set of type arguments. Every
-                    // instantiation is the same body, and a type argument has
-                    // to be pointer-shaped, so how a number in it is held is
-                    // one answer; the first instantiation is where it is
-                    // worked out and `unify_instance_reprs` gives it to the
-                    // rest. Without this the body was never walked at all and
-                    // `return n` handed back an `i64` the caller read as a
-                    // `double`.
+                    // called is decided per set of type arguments, and the
+                    // first instantiation is the one that types into the
+                    // program's own maps. The rest are walked by
+                    // `rp_fn_instances`, each under its own scope, because two
+                    // instantiations need not hold a number the same way: a
+                    // `T` that is a `number` in one and a `string` in the
+                    // other decides that for the body.
                     let name = match self.fn_key(id.name.as_str()).cloned() {
                         Some(n) => n,
                         None => {
@@ -226,7 +225,80 @@ impl<'a> Infer<'a> {
     }
 
     fn rp_class(&mut self, class: &'a Class<'a>, name: &str) {
+        // A generic one has no members under that name: each instantiation is
+        // walked on its own, from the list the checker recorded.
+        if class.type_parameters.is_some() {
+            return;
+        }
         let Some(cname) = self.class_key(name).cloned() else { return };
+        self.rp_class_body(class, &cname);
+    }
+
+    /// Every instantiation of a generic function past the first, each under
+    /// the scope its body was typed in.
+    ///
+    /// The first is walked with the file it was declared in, from `repr_pass`
+    /// above, because it types into the program's own maps and everything
+    /// downstream sees it as an ordinary function.
+    pub(super) fn rp_fn_instances(&mut self) {
+        for inst in self.a.instances.clone() {
+            if inst.scope == 0 {
+                continue;
+            }
+            let Some(sig) = self.a.fns.get(&inst.key).cloned() else { continue };
+            let save_file = self.file;
+            let save_scope = self.scope;
+            self.file = inst.file;
+            self.scope = inst.scope;
+            let body = &self.graph.unit(inst.file).program.body;
+            let found = crate::loader::top_level(body)
+                .iter()
+                .filter_map(|t| t.as_fn())
+                .find(|f| f.node_id() == inst.node);
+            if let Some(f) = found {
+                self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
+                let prev = self.cur_fn.replace(FnKey::Free(inst.key.clone()));
+                if let Some(b) = &f.body {
+                    for st in &b.statements {
+                        self.rp_stmt(st);
+                    }
+                }
+                self.cur_fn = prev;
+            }
+            self.scope = save_scope;
+            self.file = save_file;
+        }
+    }
+
+    /// Every instantiation of a generic class, each under the scope its bodies
+    /// were typed in.
+    ///
+    /// Unlike a generic function, two of these are not one body: `Box<number>`
+    /// holds a `double` where `Box<bigint[]>` holds a pointer, and the field
+    /// each one is stored through belongs to that class alone. So the fixpoint
+    /// walks all of them rather than one and copying.
+    pub(super) fn rp_class_instances(&mut self) {
+        for inst in self.a.class_instances.clone() {
+            let save_file = self.file;
+            let save_scope = self.scope;
+            self.file = inst.file;
+            self.scope = inst.scope;
+            let body = &self.graph.unit(inst.file).program.body;
+            let found = crate::loader::top_level(body)
+                .iter()
+                .filter_map(|t| t.as_class())
+                .map(|(c, _)| c)
+                .find(|c| c.node_id() == inst.node);
+            if let Some(c) = found {
+                self.rp_class_body(c, &inst.key);
+            }
+            self.scope = save_scope;
+            self.file = save_file;
+        }
+    }
+
+    fn rp_class_body(&mut self, class: &'a Class<'a>, cname: &str) {
+        let cname = cname.to_string();
         for el in &class.body.body {
             if let ClassElement::PropertyDefinition(p) = el {
                 if let (Some(v), Some(fname)) = (&p.value, field_name(&p.key)) {
@@ -279,6 +351,21 @@ impl<'a> Infer<'a> {
                         ci.ctor.as_deref().unwrap_or(&[]),
                         &ci.ctor_repr,
                     );
+                    // `constructor(public v: number)` declares a field and
+                    // stores the parameter into it, and that store is
+                    // synthesised rather than written, so walking the body
+                    // never reaches it: the field stayed an integer whatever
+                    // the call sites passed, and `new BoxN(2.5)` read back 2.
+                    for (i, prm) in f.params.items.iter().enumerate() {
+                        if !crate::infer::is_param_property(prm) {
+                            continue;
+                        }
+                        let BindingPattern::BindingIdentifier(id) = &prm.pattern else {
+                            continue;
+                        };
+                        let r = ci.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
+                        self.demote_field(&cname, id.name.as_str(), r);
+                    }
                     let prev = self.cur_fn.replace(FnKey::Ctor(cname.clone()));
                     if let Some(b) = &f.body {
                         for s in &b.statements {
@@ -429,7 +516,7 @@ impl<'a> Infer<'a> {
             return;
         }
         if let Some(FnKey::Lambda(n)) = self.cur_fn.clone() {
-            if let Some(l) = self.a.lambdas.get_mut(&n) {
+            if let Some(l) = self.lam_mut(n) {
                 if l.ret.is_num() && l.nat_ret != Repr::F64 {
                     l.nat_ret = Repr::F64;
                     self.changed = true;
@@ -452,7 +539,7 @@ impl<'a> Infer<'a> {
                     None => return,
                 }
             }
-            Some(FnKey::Lambda(n)) => match self.a.lambdas.get_mut(&n) {
+            Some(FnKey::Lambda(n)) => match self.lam_mut(n) {
                 Some(l) => (&l.ret, &mut l.ret_repr),
                 None => return,
             },
@@ -545,7 +632,7 @@ impl<'a> Infer<'a> {
                 }
             }
             Statement::ForOfStatement(s) => {
-                let arr_ty = self.a.ty.get(&s.right.node_id()).cloned();
+                let arr_ty = self.ty_at_opt(s.right.node_id());
                 self.rp_expr(&s.right);
                 // Iterating a Set, a Map or an iterator walks the dense
                 // snapshot the runtime builds, and the runtime writes numbers
@@ -590,7 +677,7 @@ impl<'a> Infer<'a> {
             let Some(init) = &d.init else { continue };
             let r = self.rp_expr(init);
             if let Some(s) = self.binding_sym(id) {
-                if self.a.var_ty.get(&s).is_some_and(|t| t.is_num()) && r == Repr::F64 {
+                if self.var_ty_of(s).is_some_and(|t| t.is_num()) && r == Repr::F64 {
                     self.demote_var(s);
                 }
             }
@@ -624,7 +711,7 @@ impl<'a> Infer<'a> {
                 self.sym_of(id).is_some_and(|s| tagged(self.var_ty_of(s)))
             }
             Expression::ComputedMemberExpression(m) => {
-                match self.a.ty.get(&m.object.node_id()).map(Ty::inner) {
+                match self.ty_at_opt(m.object.node_id()).as_ref().map(|t| t.inner()) {
                     Some(Ty::Array(el) | Ty::Dict(el)) => tagged(Some(el)),
                     Some(Ty::Map(_, v)) => tagged(Some(v)),
                     _ => false,
@@ -632,7 +719,7 @@ impl<'a> Infer<'a> {
             }
             Expression::StaticMemberExpression(m) => {
                 let prop = m.property.name.as_str();
-                match self.a.ty.get(&m.object.node_id()).map(|t| t.inner().clone()) {
+                match self.ty_at_opt(m.object.node_id()).map(|t| t.inner().clone()) {
                     Some(Ty::Shape(i)) => self
                         .a
                         .shapes
@@ -711,7 +798,7 @@ impl<'a> Infer<'a> {
                 sig.map(|s| s.ret_repr).unwrap_or(Repr::F64)
             }
             Expression::PrivateFieldExpression(p) => {
-                let obj_ty = self.a.ty.get(&p.object.node_id()).cloned();
+                let obj_ty = self.ty_at_opt(p.object.node_id());
                 self.rp_expr(&p.object);
                 let name = format!("#{}", p.field.name);
                 match obj_ty {
@@ -796,7 +883,7 @@ impl<'a> Infer<'a> {
             Expression::UpdateExpression(u) => self.simple_target_repr(&u.argument),
             Expression::CallExpression(c) => {
                 let r = self.rp_call(c);
-                let t = self.a.ty.get(&e.node_id()).cloned();
+                let t = self.ty_at_opt(e.node_id());
                 if t.is_some_and(|t| Self::num_array(&t)) && !self.borrows_payload(e) {
                     self.demote_elem();
                 }
@@ -817,6 +904,16 @@ impl<'a> Infer<'a> {
                         })
                         .unwrap_or_default(),
                     _ => String::new(),
+                };
+                // A generic class has no name of its own, so which one this
+                // `new` builds is what the checker wrote down at the node.
+                let cname = if self.a.classes.contains_key(&cname) {
+                    cname
+                } else {
+                    match self.ty_at(n.node_id()) {
+                        Ty::Class(k) => k,
+                        _ => cname,
+                    }
                 };
                 let ctor_repr = self
                     .a
@@ -850,7 +947,7 @@ impl<'a> Infer<'a> {
                         return Repr::F64;
                     }
                 }
-                let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+                let obj_ty = self.ty_at_opt(m.object.node_id());
                 self.rp_expr(&m.object);
                 if prop == "length" {
                     return Repr::Int;
@@ -870,14 +967,14 @@ impl<'a> Infer<'a> {
             Expression::ComputedMemberExpression(m) => {
                 self.rp_expr(&m.object);
                 self.rp_expr(&m.expression);
-                let t = self.a.ty.get(&e.node_id()).cloned().unwrap_or(Ty::Num);
+                let t = self.ty_at_opt(e.node_id()).unwrap_or(Ty::Num);
                 // A typed array's element comes back in the representation its
                 // width reads back as, not the one the whole program settled
                 // on for a `number` element: there is no `i64` holding what a
                 // `Float64Array` holds. A checked read is a boxed option and
                 // is a pointer either way, which is what `elem_r` answers.
                 if t == Ty::Num {
-                    if let Some(Ty::TypedArray(p)) = self.a.ty.get(&m.object.node_id()).map(Ty::inner)
+                    if let Some(Ty::TypedArray(p)) = self.ty_at_opt(m.object.node_id()).as_ref().map(|t| t.inner())
                     {
                         return p.repr();
                     }
@@ -916,7 +1013,7 @@ impl<'a> Infer<'a> {
                     // settled by what is being delegated to, not by the
                     // subject expression, which is the container.
                     if y.delegate {
-                        if let Some(t) = self.a.ty.get(&a.node_id()).cloned() {
+                        if let Some(t) = self.ty_at_opt(a.node_id()) {
                             self.demote_for_snapshot(&t);
                             if delegated_elem(&t).is_some_and(|e| e.is_num()) {
                                 self.demote_elem();
@@ -929,7 +1026,7 @@ impl<'a> Infer<'a> {
                 Repr::F64
             }
             Expression::ObjectExpression(o) => {
-                let shape = match self.a.ty.get(&e.node_id()).map(|t| t.inner()) {
+                let shape = match self.ty_at_opt(e.node_id()).as_ref().map(|t| t.inner()) {
                     Some(Ty::Shape(i)) => Some(*i),
                     _ => None,
                 };
@@ -952,7 +1049,7 @@ impl<'a> Infer<'a> {
                         // Spreading an array copies its payload, so the two
                         // agree by construction. Everything else is a dense
                         // snapshot the runtime built out of doubles.
-                        let src = self.a.ty.get(&sp.argument.node_id()).cloned();
+                        let src = self.ty_at_opt(sp.argument.node_id());
                         // An integer width's payload widens to an integer, so
                         // it agrees with an integer element the same way an
                         // array's own payload does. A float width does not:
@@ -982,7 +1079,7 @@ impl<'a> Infer<'a> {
             }
             Expression::ArrowFunctionExpression(f) => {
                 let node = e.node_id();
-                if let Some(l) = self.a.lambdas.get(&node).cloned() {
+                if let Some(l) = self.lam(node).cloned() {
                     let free = self.elem_cb.contains(&node);
                     self.bind_param_reprs_at(&f.params, &l.params, &l.param_repr, free);
                     let prev = self.cur_fn.replace(FnKey::Lambda(node));
@@ -1005,7 +1102,7 @@ impl<'a> Infer<'a> {
             }
             Expression::FunctionExpression(f) => {
                 let node = e.node_id();
-                if let Some(l) = self.a.lambdas.get(&node).cloned() {
+                if let Some(l) = self.lam(node).cloned() {
                     let free = self.elem_cb.contains(&node);
                     self.bind_param_reprs_at(&f.params, &l.params, &l.param_repr, free);
                     let prev = self.cur_fn.replace(FnKey::Lambda(node));
@@ -1046,7 +1143,7 @@ impl<'a> Infer<'a> {
             let obj = self.rp_expr(&pf.object);
             let _ = obj;
             let name = format!("#{}", pf.field.name);
-            let recv = self.a.ty.get(&pf.object.node_id()).cloned();
+            let recv = self.ty_at_opt(pf.object.node_id());
             if let Some(Ty::Class(cls)) = recv.map(|t| t.inner().clone()) {
                 let sig = self.a.classes.get(&cls).and_then(|ci| ci.methods.get(&name)).cloned();
                 if let Some(sig) = sig {
@@ -1101,7 +1198,7 @@ impl<'a> Infer<'a> {
                                 // snapshot iterating one does, and the runtime
                                 // hands those back as doubles whatever the
                                 // fixpoint decided about the element.
-                                if let Some(t) = self.a.ty.get(&e.node_id()).cloned() {
+                                if let Some(t) = self.ty_at_opt(e.node_id()) {
                                     self.demote_for_snapshot(&t);
                                 }
                             }
@@ -1164,7 +1261,7 @@ impl<'a> Infer<'a> {
                 };
                 return self.rp_named_call(&key, c);
             }
-            let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+            let obj_ty = self.ty_at_opt(m.object.node_id());
             self.rp_expr(&m.object);
             if let Some(Ty::Array(el)) = &obj_ty {
                 let el = el.clone();
@@ -1220,7 +1317,7 @@ impl<'a> Infer<'a> {
                 // element representation survives only where the body is
                 // integral anyway.
                 if matches!(prop.as_str(), "map" | "flatMap") {
-                    let out = self.a.ty.get(&c.node_id()).cloned();
+                    let out = self.ty_at_opt(c.node_id());
                     if out.is_some_and(|t| Self::num_array(&t)) {
                         let arg = c.arguments.first().and_then(|a| a.as_expression());
                         if self.callback_nat_ret(arg) == Repr::F64 {
@@ -1341,7 +1438,7 @@ impl<'a> Infer<'a> {
                 None => Repr::F64,
             },
             AssignmentTarget::PrivateFieldExpression(p) => {
-                let obj_ty = self.a.ty.get(&p.object.node_id()).cloned();
+                let obj_ty = self.ty_at_opt(p.object.node_id());
                 let name = format!("#{}", p.field.name);
                 match obj_ty {
                     Some(Ty::Class(c)) => self
@@ -1362,7 +1459,7 @@ impl<'a> Infer<'a> {
                         .map(|(_, f)| f.repr)
                         .unwrap_or(Repr::F64);
                 }
-                let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+                let obj_ty = self.ty_at_opt(m.object.node_id());
                 match obj_ty {
                     Some(Ty::Class(c)) => self
                         .a
@@ -1388,7 +1485,7 @@ impl<'a> Infer<'a> {
                 None => Repr::F64,
             },
             SimpleAssignmentTarget::StaticMemberExpression(m) => {
-                let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+                let obj_ty = self.ty_at_opt(m.object.node_id());
                 match obj_ty {
                     Some(Ty::Class(c)) => self
                         .a
@@ -1414,13 +1511,13 @@ impl<'a> Infer<'a> {
         match t {
             AssignmentTarget::AssignmentTargetIdentifier(id) => {
                 if let Some(s) = self.sym_of(id) {
-                    if self.a.var_ty.get(&s).is_some_and(|t| t.is_num()) {
+                    if self.var_ty_of(s).is_some_and(|t| t.is_num()) {
                         self.demote_var(s);
                     }
                 }
             }
             AssignmentTarget::PrivateFieldExpression(p) => {
-                let obj_ty = self.a.ty.get(&p.object.node_id()).cloned();
+                let obj_ty = self.ty_at_opt(p.object.node_id());
                 if let Some(Ty::Class(c)) = obj_ty {
                     let name = format!("#{}", p.field.name);
                     self.demote_field(&c, &name, Repr::F64);
@@ -1441,7 +1538,7 @@ impl<'a> Infer<'a> {
                     }
                     return;
                 }
-                let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+                let obj_ty = self.ty_at_opt(m.object.node_id());
                 match obj_ty {
                     Some(Ty::Class(c)) => {
                         let f = m.property.name.as_str().to_string();
@@ -1455,7 +1552,7 @@ impl<'a> Infer<'a> {
                 }
             }
             AssignmentTarget::ComputedMemberExpression(m) => {
-                let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+                let obj_ty = self.ty_at_opt(m.object.node_id());
                 if let Some(Ty::Array(el)) = obj_ty.as_ref().map(|t| t.inner()) {
                     if el.is_num() {
                         self.demote_elem();

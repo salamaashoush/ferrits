@@ -9,7 +9,16 @@ impl<'a> Builder<'a> {
         match stmt {
             Statement::VariableDeclaration(d) => self.var_decl(d),
             Statement::ExpressionStatement(e) => {
+                // An assignment written as a statement answers with what it
+                // stored, and nobody reads it. Saying so here is what stops
+                // the place being read back: for a counted one that read is a
+                // load, a retain and a release, all of them per store.
+                self.discard = matches!(&e.expression, Expression::AssignmentExpression(_));
                 let (rv, ty, repr) = self.expr(&e.expression)?;
+                self.discard = false;
+                if ty == Ty::Void && matches!(rv, RValue::Use(Operand::Const(Const::Undef))) {
+                    return Ok(());
+                }
                 // A discarded value is still a value, and a counted one has to
                 // be released. A call that can unwind is already a terminator
                 // with a destination, so it lands in a local and the release
@@ -1271,7 +1280,10 @@ impl<'a> Builder<'a> {
         let bound = match binding {
             BindingPattern::BindingIdentifier(id) => {
                 let Some(sym) = self.sym_of(id) else { return Ok(()) };
-                let var_ty = self.a.var_ty.get(&sym).cloned().unwrap_or(elem.clone());
+                let var_ty = match self.var_ty(sym) {
+                    Ty::Void => elem.clone(),
+                    t => t,
+                };
                 let var_repr = self.var_repr(sym);
                 let l = self.body.new_local(var_ty.clone(), var_repr, Some(id.name.to_string()));
                 self.vars.insert(sym, l);

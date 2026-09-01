@@ -228,14 +228,58 @@ impl<'a> Builder<'a> {
     /// first local, which is what makes `this` an ordinary place rather than
     /// something the emitter has to special-case.
     pub fn build_classes(&mut self) -> R<Vec<Body>> {
-        self.each_file(Self::classes_of)
+        let mut out = self.each_file(Self::classes_of)?;
+        out.extend(self.build_class_instances()?);
+        Ok(out)
     }
 
     fn classes_of(&mut self, body: &'a [Statement<'a>]) -> R<Vec<Body>> {
         let mut out = Vec::new();
         for (class, name) in crate::loader::top_level(body).iter().filter_map(|t| t.as_class()) {
             let Some(cname) = self.class_key(name).cloned() else { continue };
-            let Some(info) = self.a.classes.get(&cname).cloned() else { continue };
+            out.extend(self.one_class(class, &cname)?);
+        }
+        Ok(out)
+    }
+
+    /// One body per instantiation of a generic class.
+    ///
+    /// The declaration is found by the node the checker recorded, and the
+    /// scope is what makes the same syntax mean two things, exactly as it does
+    /// for a generic function.
+    pub fn build_class_instances(&mut self) -> R<Vec<Body>> {
+        let mut out = Vec::new();
+        for inst in self.a.class_instances.clone() {
+            let save_file = self.file;
+            let save_scope = self.scope;
+            self.file = inst.file;
+            self.scope = inst.scope;
+            let found = self.generic_class_decl(inst.node);
+            let built = found.map(|c| self.one_class(c, &inst.key));
+            self.file = save_file;
+            self.scope = save_scope;
+            if let Some(r) = built {
+                out.extend(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The class declaration a recorded instantiation names.
+    fn generic_class_decl(&self, node: NodeId) -> Option<&'a Class<'a>> {
+        let body = &self.graph.unit(self.file).program.body;
+        crate::loader::top_level(body)
+            .iter()
+            .filter_map(|t| t.as_class())
+            .map(|(c, _)| c)
+            .find(|c| c.node_id() == node)
+    }
+
+    fn one_class(&mut self, class: &'a Class<'a>, cname: &str) -> R<Vec<Body>> {
+        let cname = cname.to_string();
+        let mut out = Vec::new();
+        {
+            let Some(info) = self.a.classes.get(&cname).cloned() else { return Ok(out) };
 
             let mut declared_ctor = None;
             for el in &class.body.body {

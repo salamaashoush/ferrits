@@ -656,8 +656,11 @@ impl<'a> Infer<'a> {
                         // the same way. It is what makes a variable given a
                         // value on the branch where it had none readable after
                         // the branch rejoins.
-                        if let Some(key) = self.assign_key(&a.left) {
-                            self.narrowed.insert(key, got);
+                        match self.assign_key(&a.left) {
+                            Some(key) => {
+                                self.narrowed.insert(key, got);
+                            }
+                            None => self.clear_target(&a.left),
                         }
                     }
                     // Every arithmetic and bitwise operator the binary form
@@ -688,6 +691,7 @@ impl<'a> Infer<'a> {
                                     a.operator.as_str()),
                             );
                         }
+                        self.clear_target(&a.left);
                     }
                     // `a ??= b` stores only when the test fails, and the
                     // value it produces is whatever the target holds after.
@@ -710,6 +714,7 @@ impl<'a> Infer<'a> {
                         {
                             self.err(a.span, format!("`{target}` is never nullish, so `??=` never stores"));
                         }
+                        self.clear_target(&a.left);
                         return want;
                     }
                 }
@@ -1076,6 +1081,24 @@ impl<'a> Infer<'a> {
         if b.operator == B::Instanceof {
             let l = self.tc_expr(&b.left, None);
             let Some(target) = self.class_value(&b.right) else {
+                // A generic class is as many classes as the program wrote
+                // arguments for, and `x instanceof Box` in JavaScript is true
+                // for every one of them. There is no single class here to
+                // answer it, and `Box<string>` is not a value that can be
+                // written on the right, so this is refused by name.
+                if let Expression::Identifier(id) = &b.right {
+                    if self.generic_class(id.name.as_str()).is_some() {
+                        self.err(
+                            b.span,
+                            format!(
+                                "`{}` is generic, so it is one class per set of type arguments \
+                                 here and `instanceof` names no one of them",
+                                id.name
+                            ),
+                        );
+                        return Ty::Bool;
+                    }
+                }
                 self.err(b.span, "`instanceof` needs a class name on the right");
                 return Ty::Bool;
             };
@@ -1297,15 +1320,11 @@ impl<'a> Infer<'a> {
                     if self.cur_fn.is_some() && self.a.is_global.contains(&s) {
                         self.a.captured.insert(s);
                     }
-                    self.narrowed.remove(&format!("v{}", s.index()));
                     self.var_ty_of(s).cloned().unwrap_or(Ty::Num)
                 }
                 None => self.undefined(id.span, &id.name),
             },
             AssignmentTarget::StaticMemberExpression(m) => {
-                if let Some(k) = self.member_key(m) {
-                    self.narrowed.remove(&k);
-                }
                 if let Some(c) = self.class_value(&m.object) {
                     let prop = m.property.name.as_str();
                     return self.static_member_ty(&c, prop, m.span);
@@ -1897,6 +1916,22 @@ impl<'a> Infer<'a> {
                 }
                 match self.a.classes.get(c).and_then(|ci| ci.field(prop)) {
                     Some((_, f)) => f.ty.clone(),
+                    // A method read rather than called. JavaScript hands back
+                    // a function with no receiver, so calling it reads `this`
+                    // as `undefined` and throws; answering a bound one here
+                    // would be a different program from node's. The two
+                    // spellings that do carry the receiver are named instead.
+                    None if self.a.classes.get(c).is_some_and(|ci| ci.methods.contains_key(prop)) => {
+                        self.err(
+                            m_span,
+                            format!(
+                                "`{prop}` is a method of `{c}`, and a method read as a value \
+                                 loses its receiver: write `.{prop}.bind(...)` or an arrow \
+                                 that calls it"
+                            ),
+                        );
+                        Ty::Never
+                    }
                     None => {
                         self.err(m_span, format!("`{c}` has no property `{prop}`"));
                         Ty::Num
@@ -2112,6 +2147,29 @@ impl<'a> Infer<'a> {
     /// proved never escapes the block it was written in, and a list that does
     /// not go through this simply does not get the narrowing rather than
     /// getting it wrongly.
+    /// Forgets what was proved about the place an assignment writes.
+    ///
+    /// After the right side has been typed, never before: `d = d.next` reads
+    /// `d` to compute what it stores, and at that point `d` is still whatever
+    /// the test above the assignment proved it was. Clearing first made
+    /// `while (d !== null) { d = d.next }` report the very null the loop had
+    /// just ruled out.
+    fn clear_target(&mut self, t: &'a AssignmentTarget<'a>) {
+        match t {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                if let Some(s) = self.sym_of(id) {
+                    self.narrowed.remove(&format!("v{}", s.index()));
+                }
+            }
+            AssignmentTarget::StaticMemberExpression(m) => {
+                if let Some(k) = self.member_key(m) {
+                    self.narrowed.remove(&k);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// The path an assignment target names, where it is one a test could have
     /// narrowed. Only a name and a chain of properties: anything computed is
     /// not a path a later read can be matched against.

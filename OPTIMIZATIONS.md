@@ -134,11 +134,68 @@ unbounded depth.
 `08_string_concat` went from 347 ms to under 1 ms. This is what V8's ConsString
 and JSC's rope strings do, for the same reason.
 
-## 7. Bump allocation
+## 7. Bump allocation, on pages the kernel can translate cheaply
 
-Nothing is freed, because there is no GC yet. Given that, object allocation has
-no business calling `malloc`: it is a pointer bump inside 1 MiB chunks. Arrays
-still use `malloc`/`realloc` because they are resized, which an arena cannot do.
+Object allocation has no business calling `malloc`: it is a pointer bump inside
+a chunk, with a segregated free list over the chunks so a released block comes
+straight back. Arrays still use `malloc`/`realloc` because they are resized,
+which an arena cannot do.
+
+The chunk is two megabytes and two-megabyte aligned, which is what lets the
+kernel back it with one page rather than five hundred and twelve. That is not a
+memory decision, it is a translation one, and it only shows once the heap is
+larger than the TLB reaches: five million particles walked in an order that is
+not the order they were allocated in spent 30.5 million of its twenty million
+reads in the page walker. With the chunks aligned it is 1.02 million, and the
+walk is 83 ms against 90. A one-megabyte chunk can never be a huge page
+whatever the system is set to, so the size is the whole of it.
+
+## 7a. What the allocator costs is whether it inlines
+
+The hot path of `raw_alloc` is a load and a store, and of `ts_array_push_slot`
+a compare and a bump. Both are inlined into every allocation site by the
+link-time pass, and whether they still are is decided by how big the function
+is: the slow path they carry counts against them even though it never runs.
+
+Adding four lines to the chunk path took the whole allocator out of line and
+cost `benchmarks/dispatch/alloc.ts` a call and nineteen instructions an object,
+which was 36% of it. Moving the slow paths behind `__attribute__((noinline,
+cold))` put it back, and doing the same for `grow_to` took building an array of
+five million objects from 26 ms to 12. `ts_str_drop`, `ts_str_flatten` and
+`ts_array_drop` are split the same way: the count that does not reach zero and
+the pointer a flat string already has are what nearly every call is, and both
+are now three instructions in the caller rather than a call into a switch.
+`strbuild` is 14 ms against 22 for that reason alone.
+
+**This is fragile and it is worth checking.** `objdump -d exe | grep -c 'call.*ts_array_push_slot'`
+answering anything but zero means a slow path grew.
+
+## 7b. A store hands over the reference it was given
+
+`c[i] = p` used to retain `p`, because the container is about to hold it, and
+release it again when `p` died at the end of the block. That is the same
+reference going in and coming out. Where every read of `p` after the store is a
+field of it, the container keeps the object alive across all of them, so
+neither is written.
+
+Three conditions, and each one is a way the pair stops being a pair. `p` has to
+own what it hands over: a borrow does not, and `a[i] = a[i]` would then leave
+the slot holding what the old value's release had just freed. Nothing in
+between may call, a call being an unwind edge where the frame releases what it
+holds. And the old occupant is still released after the store, which is what
+makes `c[i] = p` safe where `p` is already what `c[i]` holds.
+
+`alloc` is 55 ms against 63, `poly` 58 against 67 and `field_mono` 42 against
+73. `examples/conformance/store_ownership.ts` is one case per way of breaking
+it.
+
+## 7c. An assignment written as a statement answers with nothing
+
+JavaScript says `a[i] = v` answers `v`, and the place is where that answer is
+read from. Written as a statement nobody reads it, and reading it anyway is a
+load sitting on the store that had just been made, which is a dependency a loop
+cannot hide. For a counted element it is also a retain and a release with
+nothing between them. `field_mono` is 46 ms against 73 on this alone.
 
 ## 8. `--fast-math`, opt-in
 
@@ -151,14 +208,35 @@ Perry documents the same flag and the same reasoning, including the observation
 that Apple Clang contracts to FMA by default while Rust and LLVM's own defaults
 do not. `tsllvm` sits in the no-contract cluster unless you ask otherwise.
 
+## Where the ceiling is
+
+Measured against the same programs written in C and compiled with the same
+clang, because beating the engines says nothing about how much is left.
+
+| | tsllvm | clang C |
+|---|---|---|
+| an entity update loop over two million objects, twenty passes | 57 ms | 56 ms |
+| one array per field, five million elements, four passes | 8 ms | 8 ms |
+| `fib(40)` | 159 ms | 155 ms |
+| `new` in a loop with a ring and a release | 55 ms | 38 ms |
+
+The first three are parity. `fib` is worth stating plainly: gcc does it in 63 ms
+because it unrolls the recursion, and clang does not, so this is the compiler's
+ceiling rather than ours. What is left in the fourth is the bounds check on
+`ring[i & 63]`, which reloads the length and the payload pointer every turn
+because the growth path is a call the optimiser cannot rule out.
+
 ## What is still on the table
 
 - Element representation selection: `number[]` is always `double[]`. Choosing
   `i64[]` per array needs unification across aliasing arrays, not just the
   one-directional demotion used for scalars.
-- Bounds-check hoisting by loop versioning, for indices like `x[i & 63]` whose
-  range is known but whose bound is not the array's own length.
-- Devirtualisation: there is no `extends` yet, so there is nothing to
-  devirtualise, but class-hierarchy analysis is the natural next step.
-- Link-time optimization of the runtime, so `ts_array_ensure` and the string
-  helpers can inline into the caller.
+- Bounds-check hoisting by loop versioning, for `a[i]` in a loop bounded by
+  something other than `a.length`, and for indices like `x[i & 63]` whose range
+  is known. `Analysis::loop_guards` already splits a loop in two for the growth
+  question, so the shape exists.
+- The array of values: an array whose elements are objects, held inline. The
+  numbers that decide it are in `NEXT-GENERICS.md`, and what the layout is worth
+  is in `benchmarks/objects/`.
+- `tsi_utf8_measure` is 99% of reading a large file, and `json.c` already shows
+  what a vector type does for a byte scan.

@@ -3,6 +3,14 @@
 # than dispatch: an array of five million particles does not fit in any cache,
 # and what decides the walk is the layout it is walked through.
 #
+# `millions`, `scattered` and `values` are one walk over three layouts, and
+# together they are the whole of what an entity array costs. An array of
+# pointers walked in allocation order is the best case for it; the same array
+# walked in any other order is what an entity array is after a few frames of
+# making and dropping, and every element is then a cache miss. `values` is the
+# same walk with no pointers in it, written by hand as one array per field,
+# which is what a program can already spell today.
+#
 # `deep_chain` is the dispatch half of the same question. Eight classes
 # override one method and only the leaf is ever constructed, so the receiver
 # can only be one of them: `Infer::method_impls` asks which classes the program
@@ -40,7 +48,7 @@ runN() { inner "$@" >/dev/null 2>&1; local r=(); for _ in $(seq "$RUNS"); do r+=
 
 printf "%-18s %8s %8s %8s   %s\n" case tsllvm bun node checks
 fail=0
-for b in millions big_class arrays_in_class deep_chain; do
+for b in millions scattered values big_class arrays_in_class deep_chain; do
   f=benchmarks/objects/$b.ts
   $T --unchecked-index "$f" -o "$work/e" >/dev/null 2>&1 || {
     printf "%-18s %8s\n" "$b" "COMPILE"; fail=1; continue; }

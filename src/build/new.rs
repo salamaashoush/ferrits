@@ -194,19 +194,27 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn new_expr(&mut self, n: &'a NewExpression<'a>) -> R<(RValue, Ty, Repr)> {
-        let cname = match &n.callee {
+        let named = match &n.callee {
             Expression::Identifier(id) => {
                 let local = id.name.as_str();
-                self.class_key(local).cloned().unwrap_or_else(|| local.to_string())
+                Some(self.class_key(local).cloned().unwrap_or_else(|| local.to_string()))
             }
-            Expression::StaticMemberExpression(m) => {
-                let key = match self.module_of(&m.object) {
-                    Some(Dep::File(f)) => self.a.exports[f as usize]
-                        .get(m.property.name.as_str())
-                        .and_then(|e| e.class.clone()),
-                    _ => None,
-                };
-                match key {
+            Expression::StaticMemberExpression(m) => match self.module_of(&m.object) {
+                Some(Dep::File(f)) => self.a.exports[f as usize]
+                    .get(m.property.name.as_str())
+                    .and_then(|e| e.class.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        // A generic class has no name of its own: `Box<string>` and
+        // `Box<number>` are two classes and the syntax names neither, so which
+        // one this `new` builds is what the checker wrote down here.
+        let cname = match named {
+            Some(k) if self.a.classes.contains_key(&k) => k,
+            other => match self.node_ty(n.node_id()) {
+                Ty::Class(k) => k,
+                _ => match other {
                     Some(k) => k,
                     None => {
                         return err(
@@ -215,15 +223,8 @@ impl<'a> Builder<'a> {
                             "this `new` form is not supported yet in the MIR builder",
                         )
                     }
-                }
-            }
-            _ => {
-                return err(
-                    self.file,
-                    n.span,
-                    "this `new` form is not supported yet in the MIR builder",
-                )
-            }
+                },
+            },
         };
         if cname == "AbortController" {
             let rv = self.rt_call_pure("ts_signal_new");
@@ -881,7 +882,7 @@ impl<'a> Builder<'a> {
             // Over a buffer it owns nothing and reads somebody else's bytes,
             // which is the other constructor entirely rather than a variation
             // on this one.
-            if self.a.ty.get(&e.node_id()).map(Ty::inner) == Some(&Ty::ArrayBuffer) {
+            if self.node_ty_opt(e.node_id()).map(|t| t.inner().clone()) == Some(Ty::ArrayBuffer) {
                 let (brv, bt, br) = self.expr(e)?;
                 let buf = self.materialise(brv, bt, br);
                 let zero = Operand::Const(Const::F64(0f64.to_bits()));
@@ -917,7 +918,7 @@ impl<'a> Builder<'a> {
             }
             // The values, converted at this width, which is the same
             // operation `Int32Array.from` is.
-            if matches!(self.a.ty.get(&e.node_id()).map(Ty::inner), Some(Ty::Array(el)) if el.is_num())
+            if matches!(self.node_ty_opt(e.node_id()).as_ref().map(Ty::inner), Some(Ty::Array(el)) if el.is_num())
             {
                 let (arv, at, ar) = self.expr(e)?;
                 let src = self.materialise(arv, at, ar);
