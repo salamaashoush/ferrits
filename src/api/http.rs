@@ -55,6 +55,26 @@ members! {
         // response parser, and pooling so it is not one socket per request.
         fn request(Str) -> Void = Lower::Todo;
         fn get(Str) -> Void = Lower::Todo;
+
+        // The reason phrase for every code node has one for, keyed by the code
+        // written out. Built from the same table the status line is written
+        // from, so the two cannot disagree.
+        prop STATUS_CODES() -> (Record<Str>) =
+            Lower::Rt("ts_http_status_codes", &[]);
+        // The methods node's parser accepts, sorted as node sorts them. This
+        // server takes any token as a method, so the list is node's rather
+        // than anything derived here.
+        prop METHODS() -> ([Str]) = Lower::Rt("ts_http_methods", &[]);
+        // What node reads before it answers 431, and what this server's own
+        // limit is.
+        prop maxHeaderSize() -> Num = Lower::Const(I(16384));
+        // Both answer nothing and throw where the argument is not one, which
+        // is what node's do: a name is a token and a value carries no control
+        // character but a horizontal tab.
+        fn validateHeaderName(Str) -> Void =
+            Lower::Rt("ts_http_validate_header_name", &[At(0)]);
+        fn validateHeaderValue(Str, Str) -> Void =
+            Lower::Rt("ts_http_validate_header_value", &[At(0), At(1)]);
     }
 
     // Node's own server, which is the same `TsHttp` `Server` is. A program
@@ -80,6 +100,16 @@ members! {
         prop method() -> Str = Lower::Rt("ts_msg_method", &[Recv]);
         prop url() -> Str = Lower::Rt("ts_msg_url", &[Recv]);
         prop headers() -> (Record<Str>) = Lower::Rt("ts_msg_header_record", &[Recv]);
+        // What the peer spoke, which is not what this serves: a client that
+        // sent `HTTP/1.0` is `"1.0"` here.
+        prop httpVersion() -> Str = Lower::Rt("ts_msg_http_version", &[Recv]);
+        // Whether the body is all here, which is false only inside a handler
+        // called before the last of it arrived.
+        prop complete() -> Bool = Lower::Rt("ts_msg_complete", &[Recv]);
+        // The wire's own rows: its case, its order, repeats kept apart, and a
+        // flat array of name and value rather than pairs. `headers` above is
+        // the folded and joined view of the same rows.
+        prop rawHeaders() -> ([Str]) = Lower::Rt("ts_msg_raw_headers", &[Recv]);
         // The body, which node reads as a stream: `data` then `end`, delivered
         // after the request listener has returned. `src/api/event.rs` carries
         // what each hands over.
@@ -101,17 +131,51 @@ members! {
     "http.ServerResponse.prototype" {
         set statusCode(Num) -> Void = Lower::Rt("ts_res_status", &[Recv, At(0)]);
         prop statusCode() -> Num = Lower::Rt("ts_msg_status", &[Recv]);
-        // Node's second argument is an object of headers. An object literal
-        // is a layout rather than a record here, so a member taking one is
-        // what that waits on; a program that writes it gets an error naming
-        // the arity rather than a header set that quietly did nothing.
-        fn writeHead(Num) -> Self = Lower::Custom(crate::build::lower::http::write_head);
+        // The reason phrase on the status line. Node answers the empty string
+        // until something sets one, and sends the status's own where none was
+        // set; `Response.statusText` is the same field read through the Web
+        // surface.
+        prop statusMessage() -> Str = Lower::Rt("ts_res_status_message", &[Recv]);
+        set statusMessage(Str) -> Void =
+            Lower::Rt("ts_res_set_status_message", &[Recv, At(0)]);
+        // All three of node's shapes: a status, a status and a reason, and
+        // either with an object of headers written out at the call. The
+        // headers are read where they are written, so a name is a constant and
+        // a value is an ordinary expression.
+        opt1 writeHead(Num, _, _) -> Self =
+            Lower::Custom(crate::build::lower::http::write_head);
         fn setHeader(Str, Str) -> Void =
             Lower::Rt("ts_res_set_header", &[Recv, At(0), At(1)]);
         fn getHeader(Str) -> (Null<Str>) =
             Lower::Rt("ts_res_get_header", &[Recv, At(0)]);
-        fn write(Str) -> Void = Lower::Rt("ts_res_write", &[Recv, At(0)]);
-        opt0 end(Str) -> Void = Lower::Custom(crate::build::lower::http::end);
+        fn hasHeader(Str) -> Bool = Lower::Rt("ts_res_has_header", &[Recv, At(0)]);
+        fn removeHeader(Str) -> Void =
+            Lower::Rt("ts_res_remove_header", &[Recv, At(0)]);
+        // Folded, because a field name is case-insensitive and the names of an
+        // object are not. `getHeaders` is the same object `req.headers` is.
+        fn getHeaderNames() -> ([Str]) = Lower::Rt("ts_res_header_names", &[Recv]);
+        fn getHeaders() -> (Record<Str>) = Lower::Rt("ts_res_headers", &[Recv]);
+        // Whether the head has gone. Nothing goes out before `end` here, which
+        // is what makes one write per response possible, so this is false
+        // until the response is finished and node's is false until the head is
+        // written: the same moment for every response this server sends.
+        prop headersSent() -> Bool = Lower::Rt("ts_res_headers_sent", &[Recv]);
+        prop writableEnded() -> Bool = Lower::Rt("ts_res_writable_ended", &[Recv]);
+        // Declared and not built. Appending makes `getHeader` answer an array
+        // for that name and `getHeaders` hold one, which is `string |
+        // string[]` and a union this compiler does not have. A `Headers`
+        // joins instead, and answering the join here would be a different
+        // value under a name node also has.
+        fn appendHeader(Str, Str) -> Void = Lower::Todo;
+        // Declared and not built. Node's sends the head now; nothing goes out
+        // here before `end`, which is what makes one write per response
+        // possible, so there is nothing to send early. A no-op would make
+        // `headersSent` say the head had gone when it had not, which is a
+        // wrong answer rather than a missing one.
+        fn flushHeaders() -> Void = Lower::Todo;
+        // A string or bytes, which are the same body written two ways.
+        fn write(_) -> Void = Lower::Custom(crate::build::lower::http::write);
+        opt0 end(_) -> Void = Lower::Custom(crate::build::lower::http::end);
     }
 
     "Server.prototype" {

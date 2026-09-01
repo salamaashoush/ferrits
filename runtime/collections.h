@@ -22,6 +22,10 @@ void tsi_array_reserve(TsArray *a, int64_t want);
 
 TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops);
 void tsi_map_persist(TsMap *m);
+// The slot a key already has, or NULL. Unlike `insert` it neither adds an
+// entry nor releases the value that is there, which is what a caller that
+// wants to combine the two rather than replace one needs.
+uint64_t *ts_map_slot(TsMap *m, double kn, TsString *ks);
 uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks);
 // The pairs of a table, borrowed rather than copied: `i` runs over the entry
 // slots, tombstones included, and a slot that is not live answers zero.

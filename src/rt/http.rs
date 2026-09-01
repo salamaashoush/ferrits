@@ -41,6 +41,18 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_msg_status_text", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_redirected", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_type", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // What node's `IncomingMessage` answers beside its headers: what the peer
+    // spoke, whether the body is all here, and the wire's own rows.
+    rt("ts_msg_http_version", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_msg_complete", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_msg_raw_headers", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The module's own three, and the two validators. `STATUS_CODES` is built
+    // from `tsi_status_text` rather than a second list, which is what keeps it
+    // and the status line agreeing.
+    rt("ts_http_status_codes", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_http_methods", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_http_validate_header_name", "void", &["ptr"], Flag::LOOP),
+    rt("ts_http_validate_header_value", "void", &["ptr", "ptr"], Flag::LOOP),
     // `new Request(url, init)`, which is the same object a `Response` is under
     // the other type.
     rt("ts_request_new", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr", "i32"],
@@ -97,6 +109,19 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_res_set_header", "void", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_res_get_header", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_header_record", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The rest of what an outgoing message is asked about its head. `getHeader`
+    // and `getHeaders` answer a string and an object of strings, where node
+    // answers an array for a name that was appended to: nothing here appends,
+    // `appendHeader` being refused for that reason, so the two agree.
+    rt("ts_res_has_header", "i32", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_res_remove_header", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_res_header_names", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_res_headers", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_res_headers_sent", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_res_head_written", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_res_writable_ended", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_res_status_message", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_res_set_status_message", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // What `req.on("data")` and `req.on("end")` store. The body is already
     // buffered by the time a handler runs, so neither leaves anything on the
     // loop; they carry `LOOP` because `http.c` owns it and `abi-check` holds

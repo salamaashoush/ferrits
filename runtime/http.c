@@ -620,6 +620,13 @@ typedef struct TsMessage {
   // a filler with no buffer of its own uses it: the server hands over the
   // connection's buffer whole, and a client has nowhere else to put the bytes.
   int64_t raw_cap;
+  // Whether the whole message has arrived, which is `req.complete`.
+  //
+  // Not "nothing is filling it": node's is false inside a handler even for a
+  // body that came with the head, because it is set when the stream ends and
+  // the stream ends after the handler has had its turn to listen. So this is
+  // set where the `end` event fires, which is the same moment.
+  int32_t complete;
   // Whether the body has been read. A body is a stream in the standard and
   // reading one disturbs it, so the second `text()` or `bytes()` answers a
   // rejected promise rather than the bytes again. A message with no body at
@@ -657,6 +664,10 @@ typedef struct TsMessage {
   // Whether a redirect was followed to get here, which is `Response.redirected`
   // and the one thing about the chain that survives it.
   int32_t redirected;
+  // The minor version of HTTP/1 this message was, which is the `1` in
+  // `httpVersion`'s "1.1" and is `0` for a peer that spoke 1.0. A message the
+  // program built has none and answers node's default.
+  int32_t http_minor;
   // `Response.type`, as the three this can be: 0 `default`, which is a
   // response the program built, 1 `basic`, which is one a client fetched, and
   // 2 `error`, which is `Response.error()`. The other two the standard names,
@@ -688,6 +699,12 @@ typedef struct SrvRes {
   int64_t cap;
   TsPromise *done;
   int32_t ended;
+  // Whether anything has committed the head, which is what `headersSent`
+  // answers. Node sets it when the head goes on the wire, which is at
+  // `writeHead` or at the first `write`; nothing goes out here before `end`,
+  // so what this records is the same decision at the same moment rather than
+  // the send.
+  int32_t head_sent;
   // Whether `write` was called before `end`.
   //
   // Node's framing follows from when the head has to go out. `end(body)` alone
@@ -1158,6 +1175,33 @@ int32_t ts_msg_ok(TsMessage *m) {
 }
 
 int32_t ts_msg_redirected(TsMessage *m) { return m->redirected; }
+
+// `req.httpVersion`, which is what the peer spoke rather than what this
+// serves: a client that sent `HTTP/1.0` is `"1.0"` here and node says the same.
+TsString *ts_msg_http_version(TsMessage *m) {
+  return ts_str_new_lit(m->http_minor == 0 ? "1.0" : "1.1");
+}
+
+// `req.complete`, which is whether the whole message has arrived. It is false
+// inside a handler and true from the `end` event on, which is node's: the flag
+// is set where that event fires.
+int32_t ts_msg_complete(TsMessage *m) { return m->complete; }
+
+// `req.rawHeaders`, which is the wire's own: the case it used, the order it
+// sent them in, repeats kept apart, and a flat array of name and value rather
+// than pairs. `req.headers` is the folded and joined view of the same rows.
+TsArray *ts_msg_raw_headers(TsMessage *m) {
+  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  if (!m->headers) return out;
+  for (int32_t i = 0; i < m->headers->n; i++) {
+    const HeaderRow *r = &m->headers->rows[i];
+    TsString *n = str_of(r->name, (size_t)r->name_len);
+    TsString *v = str_of(r->value, (size_t)r->value_len);
+    memcpy(ts_array_push_slot(out), &n, 8);
+    memcpy(ts_array_push_slot(out), &v, 8);
+  }
+  return out;
+}
 
 TsString *ts_msg_type(TsMessage *m) {
   switch (m->msg_type) {
@@ -2042,12 +2086,16 @@ static int render(TsHttp *c, TsMessage *res, int keep_alive) {
       custom += (size_t)h->rows[i].name_len + (size_t)h->rows[i].value_len + 4;
     }
   }
-  // The status line, the date, a content type and a content length, plus what
-  // the handler set. The body is decided separately below, because it is the
-  // one part with no bound: a page is routinely larger than this whole buffer
-  // and copying it through would answer 500 to anything over sixteen
-  // kilobytes, which is what this used to do.
-  size_t head = 64 + date_len + custom;
+  // The status line, the date, the connection pair and a length or an
+  // encoding, plus what the handler set. The body is decided separately below,
+  // because it is the one part with no bound: a page is routinely larger than
+  // this whole buffer and copying it through would answer 500 to anything over
+  // sixteen kilobytes, which is what this used to do.
+  //
+  // The status line carries a reason a program may have set, so the bound
+  // counts it rather than assuming the longest one this file knows.
+  size_t reason = res->status_text ? strlen(res->status_text) : 40;
+  size_t head = 112 + reason + date_len + custom;
   if (!cork_room(head)) {
     if (!flush(c)) return -1;
     // Only a response whose own headers do not fit in the buffer reaches here,
@@ -2058,18 +2106,19 @@ static int render(TsHttp *c, TsMessage *res, int keep_alive) {
   CORK_LIT("HTTP/1.1 ");
   cork_used += put_uint(shared_cork + cork_used, (uint64_t)res->status);
   shared_cork[cork_used++] = ' ';
-  const char *text = status_text(res->status);
+  // The reason a program set, where it set one, and the status's own
+  // otherwise. `res.statusMessage = "..."` is observable on the status line
+  // and nowhere else.
+  const char *text =
+      res->status_text ? res->status_text : status_text(res->status);
   cork_put(text, strlen(text));
   CORK_LIT("\r\n");
-  cork_put(date_line, date_len);
-  if (streamed || pre_chunked) {
-    CORK_LIT("transfer-encoding: chunked\r\n");
-  } else if (!h || headers_find(h, "content-length", 14) < 0) {
-    CORK_LIT("content-length: ");
-    cork_used += put_uint(shared_cork + cork_used, body_len);
-    CORK_LIT("\r\n");
-  }
-  if (!keep_alive) CORK_LIT("connection: close\r\n");
+  // The order and the capitalisation are node's, which is not the order they
+  // were written in here before: node puts what the handler set first, in the
+  // order it set them, and then the four it decides itself, and it writes
+  // `date` folded and the other three capitalised. All of that is visible to
+  // anything reading the bytes, which is what `examples/extensions/`
+  // compares, and none of it was.
   if (h) {
     for (int32_t i = 0; i < h->n; i++) {
       cork_put(h->rows[i].name, (size_t)h->rows[i].name_len);
@@ -2077,6 +2126,26 @@ static int render(TsHttp *c, TsMessage *res, int keep_alive) {
       cork_put(h->rows[i].value, (size_t)h->rows[i].value_len);
       CORK_LIT("\r\n");
     }
+  }
+  cork_put(date_line, date_len);
+  if (keep_alive) {
+    CORK_LIT("Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n");
+  } else {
+    CORK_LIT("Connection: close\r\n");
+  }
+  // The three statuses that carry no body carry no framing either: node sends
+  // neither a length nor an encoding for them, and a `Content-Length: 0` on a
+  // 204 is a field the standard says must not be there.
+  int no_body = res->status == 204 || res->status == 304 ||
+                (res->status >= 100 && res->status < 200);
+  if (no_body) {
+    /* nothing */
+  } else if (streamed || pre_chunked) {
+    CORK_LIT("Transfer-Encoding: chunked\r\n");
+  } else if (!h || headers_find(h, "content-length", 14) < 0) {
+    CORK_LIT("Content-Length: ");
+    cork_used += put_uint(shared_cork + cork_used, body_len);
+    CORK_LIT("\r\n");
   }
   CORK_LIT("\r\n");
   if (streamed) {
@@ -2590,6 +2659,7 @@ static int serve_one(TsHttp *c, char *buf, size_t len, int *keep_alive,
   }
 
   TsMessage *req = take_req(c);
+  req->http_minor = minor;
   req->method = method;
   req->method_len = (int32_t)method_len;
   req->url = path;
@@ -3365,6 +3435,7 @@ void ts_res_status(TsMessage *m, double status) {
 static void srv_chunk(TsMessage *m, const char *data, int64_t n) {
   SrvRes *r = srv_of(m);
   r->chunked = 1;
+  r->head_sent = 1;
   if (n <= 0) return;
   char head[24];
   int k = snprintf(head, sizeof head, "%llx\r\n", (unsigned long long)n);
@@ -3462,6 +3533,9 @@ static void msg_deliver_body(TsMessage *m) {
     }
     ts_array_drop(a);
   }
+  // Before the `end` listeners run, because node's `complete` is true inside
+  // one: the flag and the event are the same moment.
+  m->complete = 1;
   tsi_emit0(&m->on_end);
   tsi_listeners_free(&m->on_data);
   tsi_listeners_free(&m->on_end);
@@ -3533,6 +3607,151 @@ TsString *ts_res_get_header(TsMessage *m, TsString *name) {
   return ts_headers_get(m->headers, name);
 }
 
+int32_t ts_res_has_header(TsMessage *m, TsString *name) {
+  if (!m->headers) return 0;
+  return ts_headers_has(m->headers, name);
+}
+
+void ts_res_remove_header(TsMessage *m, TsString *name) {
+  if (!m->headers) return;
+  ts_headers_delete(m->headers, name);
+}
+
+// `http.STATUS_CODES`, as the object node exports: every code it has a phrase
+// for, keyed by the code written out. It is built from `tsi_status_text` rather
+// than from a second list, which is what keeps it and the status line agreeing.
+TsMap *ts_http_status_codes(void) {
+  TsMap *out = ts_map_new(1 /* keyed by string */, &ts_elem_str, &ts_elem_str);
+  for (int32_t code = 100; code <= 599; code++) {
+    const char *text = tsi_status_text(code);
+    if (!text[0]) continue;
+    char key[8];
+    int n = snprintf(key, sizeof key, "%d", code);
+    TsString *k = str_of(key, (size_t)n);
+    TsString *v = ts_str_new_lit(text);
+    uint64_t *slot = ts_map_insert(out, 0, k);
+    memcpy(slot, &v, 8);
+    ts_str_drop(k);
+  }
+  return out;
+}
+
+// `http.METHODS`, which is the list node's parser accepts, sorted as node
+// sorts it. It is written out because it is llhttp's list and nothing here
+// derives it: this server takes any token as a method.
+TsArray *ts_http_methods(void) {
+  static const char *const names[] = {
+      "ACL", "BIND", "CHECKOUT", "CONNECT", "COPY", "DELETE", "GET", "HEAD",
+      "LINK", "LOCK", "M-SEARCH", "MERGE", "MKACTIVITY", "MKCALENDAR", "MKCOL",
+      "MOVE", "NOTIFY", "OPTIONS", "PATCH", "POST", "PROPFIND", "PROPPATCH",
+      "PURGE", "PUT", "QUERY", "REBIND", "REPORT", "SEARCH", "SOURCE",
+      "SUBSCRIBE", "TRACE", "UNBIND", "UNLINK", "UNLOCK", "UNSUBSCRIBE"};
+  size_t n = sizeof names / sizeof *names;
+  TsArray *out = ts_array_new(8, (int64_t)n, &ts_elem_str);
+  for (size_t i = 0; i < n; i++) {
+    TsString *s = ts_str_new_lit(names[i]);
+    memcpy(out->data + i * 8, &s, 8);
+  }
+  return out;
+}
+
+// `validateHeaderName` and `validateHeaderValue`, which answer nothing and
+// throw where the argument is not one. The grammar is RFC 9110's: a name is a
+// token, and a value carries no control character but a horizontal tab.
+void ts_http_validate_header_name(TsString *name) {
+  int64_t n = name ? name->len : 0;
+  const char *p = n ? tsi_bytes(name) : "";
+  int ok = n > 0;
+  for (int64_t i = 0; ok && i < n; i++) {
+    unsigned char c = (unsigned char)p[i];
+    ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+         (c >= 'A' && c <= 'Z') || strchr("!#$%&'*+-.^_`|~", (char)c) != NULL;
+  }
+  if (!ok) {
+    char msg[160];
+    snprintf(msg, sizeof msg,
+             "Header name must be a valid HTTP token [\"%.*s\"]", (int)n, p);
+    tsi_throw_named("TypeError", msg);
+  }
+}
+
+void ts_http_validate_header_value(TsString *name, TsString *value) {
+  int64_t n = value ? value->len : 0;
+  const char *p = n ? tsi_bytes(value) : "";
+  for (int64_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)p[i];
+    if (c == 9 || (c >= 32 && c != 127)) continue;
+    char msg[200];
+    snprintf(msg, sizeof msg,
+             "Invalid character in header content [\"%s\"]",
+             name ? tsi_cstr(name) : "");
+    tsi_throw_named("TypeError", msg);
+  }
+}
+
+// `getHeaderNames`, which node answers folded because a field name is
+// case-insensitive and the names of an object are not.
+TsArray *ts_res_header_names(TsMessage *m) {
+  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  if (!m->headers) return out;
+  for (int32_t i = 0; i < m->headers->n; i++) {
+    TsString *s = header_name_of(&m->headers->rows[i]);
+    memcpy(ts_array_push_slot(out), &s, 8);
+  }
+  return out;
+}
+
+// `getHeaders`, which is the same object `req.headers` is: node answers a
+// plain object with folded names rather than a `Headers`.
+TsMap *ts_msg_header_record(TsMessage *m);
+TsMap *ts_res_headers(TsMessage *m) { return ts_msg_header_record(m); }
+
+// `headersSent`, which is whether the head has gone.
+//
+// It is false until the response is finished here, and node's is false until
+// the head is written. Those are the same moment for every response this
+// server sends: nothing goes out before `end`, which is what makes one write
+// per response possible, and `writeHead` therefore only records what to send.
+int32_t ts_res_headers_sent(TsMessage *m) {
+  SrvRes *r = m->srv;
+  return r && (r->head_sent || r->ended);
+}
+
+// `writeHead` deciding the head, which is the moment node's `headersSent`
+// becomes true. Nothing goes out here until `end`, so this records the
+// decision rather than the send.
+//
+// It also decides the framing, and that is not bookkeeping. Node's head is on
+// the wire by the time this returns, so a body whose length nobody declared
+// can only be chunked; this server could still count the bytes at `end` and
+// send a length, and then the same handler would put different bytes on the
+// wire under the two. Called after the call's own headers are applied, so a
+// `content-length` written in `writeHead` itself counts.
+void ts_res_head_written(TsMessage *m) {
+  SrvRes *r = srv_of(m);
+  r->head_sent = 1;
+  if (!m->headers || headers_find(m->headers, "content-length", 14) < 0) {
+    r->chunked = 1;
+  }
+}
+
+int32_t ts_res_writable_ended(TsMessage *m) {
+  SrvRes *r = m->srv;
+  return r && r->ended;
+}
+
+// `res.statusMessage`, which is the reason phrase on the status line. Node
+// answers the empty string until something sets one and sends the status's own
+// where none was set, which is what `tsi_status_text` is.
+TsString *ts_res_status_message(TsMessage *m) {
+  return ts_str_new_lit(m->status_text ? m->status_text : "");
+}
+
+void ts_res_set_status_message(TsMessage *m, TsString *text) {
+  const char *t = text ? tsi_cstr(text) : "";
+  tsi_msg_set_status_text(m, t, strlen(t));
+}
+
 void *ts_http_address_info(TsHttp *h, const TsElemOps *ops) {
   (void)ops;
   TsRecAddressInfo *r = ts_alloc((int64_t)sizeof(TsRecAddressInfo));
@@ -3546,6 +3765,33 @@ void *ts_http_address_info(TsHttp *h, const TsElemOps *ops) {
 // `Headers`. That is node's own difference between `IncomingMessage` and the
 // Web `Request`, and the names are lower-cased there because HTTP's are
 // case-insensitive and an object's keys are not.
+// What a repeated field name does to `req.headers`, which is three rules and
+// not one.
+//
+// Node keeps the first for a list of names whose second copy is meaningless,
+// joins `cookie` with `"; "` because that is the field's own separator, and
+// joins everything else with `", "`. Read off node 26 rather than out of its
+// documentation, which describes the third and not the other two.
+//
+// `set-cookie` is node's fourth, an array, and is the one this cannot hold: a
+// `Record<Str>` holds strings. It joins like any other repeat here, which
+// `ROADMAP.md` names, and it is a response field that a request has no
+// business carrying anyway.
+static const char *header_join(const char *name, size_t n) {
+  static const char *const first_wins[] = {
+      "age", "authorization", "content-length", "content-type", "etag",
+      "expires", "from", "host", "if-modified-since", "if-unmodified-since",
+      "last-modified", "location", "max-forwards", "proxy-authorization",
+      "referer", "retry-after", "server", "user-agent"};
+  for (size_t i = 0; i < sizeof first_wins / sizeof *first_wins; i++) {
+    if (fold_eq(name, (int32_t)n, first_wins[i], strlen(first_wins[i]))) {
+      return NULL;
+    }
+  }
+  if (fold_eq(name, (int32_t)n, "cookie", 6)) return "; ";
+  return ", ";
+}
+
 TsMap *ts_msg_header_record(TsMessage *m) {
   TsMap *out = ts_map_new(1 /* keyed by string */, &ts_elem_str, &ts_elem_str);
   if (!m->headers) return out;
@@ -3560,6 +3806,31 @@ TsMap *ts_msg_header_record(TsMessage *m) {
     }
     lower[n] = '\0';
     TsString *key = ts_str_new_lit(lower);
+    // A name already there is one of the three rules above rather than an
+    // overwrite, which is what this used to be: the last copy won and node
+    // answers the first or the join.
+    uint64_t *found = ts_map_slot(out, 0, key);
+    if (found) {
+      const char *sep = header_join(lower, n);
+      if (!sep) {
+        ts_str_drop(key);
+        continue;
+      }
+      TsString *had = NULL;
+      memcpy(&had, found, 8);
+      size_t sn = strlen(sep);
+      size_t total = (size_t)had->len + sn + (size_t)row->value_len;
+      char *both = tsi_bump_k(total + 1, TS_K_STR_DATA);
+      memcpy(both, tsi_bytes(had), (size_t)had->len);
+      memcpy(both + had->len, sep, sn);
+      memcpy(both + had->len + sn, row->value, (size_t)row->value_len);
+      both[total] = '\0';
+      TsString *joined = tsi_str_alloc(both, (int64_t)total);
+      ts_str_drop(had);
+      memcpy(found, &joined, 8);
+      ts_str_drop(key);
+      continue;
+    }
     char *vbuf = tsi_bump_k((size_t)row->value_len + 1, TS_K_STR_DATA);
     memcpy(vbuf, row->value, (size_t)row->value_len);
     vbuf[row->value_len] = '\0';

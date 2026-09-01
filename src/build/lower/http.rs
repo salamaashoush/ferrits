@@ -183,6 +183,13 @@ pub fn listen<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 /// `res.writeHead(status)`, which sets the status and sends nothing: the head
 /// goes out when the body is finished, which is what makes one write per
 /// response possible.
+/// `res.writeHead(status[, statusMessage][, headers])`.
+///
+/// All three of node's shapes, and the headers are read where they are written
+/// rather than laid out as a value: the names are literals, so what crosses is
+/// one `set` each. That is the same builder `fetch`'s init and `new Headers`
+/// use, which is what keeps the three from disagreeing about what a header
+/// set is.
 pub fn write_head<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;
     let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
@@ -192,21 +199,113 @@ pub fn write_head<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> 
     let status = b.materialise(rv, t, r);
     let call = b.rt_call("ts_res_status", vec![recv.clone(), status], Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(call));
+
+    // The second argument is a reason phrase or the headers, which is what
+    // node tells apart by its type and this tells apart by its type too.
+    let mut rest = cx.call.arguments.iter().skip(1).filter_map(|a| a.as_expression());
+    let mut headers = None;
+    if let Some(second) = rest.next() {
+        let is_object = matches!(second.without_parentheses(), Expression::ObjectExpression(_));
+        if is_object {
+            headers = Some(second);
+        } else {
+            let (rv, t, r) = b.expr_as(second, &Ty::Str, Repr::F64)?;
+            let text = b.materialise(rv, t, r);
+            let call = b.rt_call(
+                "ts_res_set_status_message",
+                vec![recv.clone(), text],
+                Ty::Void,
+                Repr::Int,
+            );
+            b.emit(StmtKind::Eval(call));
+            headers = rest.next();
+        }
+    }
+    if let Some(e) = headers {
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
+            return err(
+                b.file,
+                cx.span,
+                "`writeHead`'s headers are an object written out at the call, so \
+                 that a name it does not have is an error naming it",
+            );
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                return err(b.file, cx.span, "`writeHead`'s headers are named, not spread");
+            };
+            let Some(name) = p.key.static_name() else {
+                return err(b.file, cx.span, "a header's name has to be written out");
+            };
+            let key = Operand::Const(Const::Str(b.intern(&name)));
+            let (rv, t, r) = b.expr_as(&p.value, &Ty::Str, Repr::F64)?;
+            let v = b.materialise(rv, t, r);
+            let call = b.rt_call(
+                "ts_res_set_header",
+                vec![recv.clone(), key, v],
+                Ty::Void,
+                Repr::Int,
+            );
+            b.emit(StmtKind::Eval(call));
+        }
+    }
+    // Last, because it reads the headers this call just set: node's head is on
+    // the wire by now, so a body whose length nobody declared can only be
+    // chunked, and a `content-length` written here counts.
+    let call = b.rt_call("ts_res_head_written", vec![recv.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
     Ok((RValue::Use(recv), Ty::ServerResponse, Repr::F64))
+}
+
+/// `res.write(chunk)` and `res.end([chunk])`, which take a string or bytes.
+///
+/// One member each rather than two, because node's is one and the type is what
+/// decides: a `Buffer` and a string are the same body written two ways and a
+/// handler should not have to spell which.
+fn chunk_call<'a>(
+    b: &mut Builder<'a>,
+    cx: &Cx<'a>,
+    e: &'a Expression<'a>,
+    recv: Operand,
+    as_str: &'static str,
+    as_bytes: &'static str,
+) -> R<()> {
+    let (rv, t, r) = b.expr(e)?;
+    let call = match t.inner() {
+        Ty::TypedArray(_) => {
+            let chunk = b.materialise(rv, t, r);
+            b.rt_call(as_bytes, vec![recv, chunk], Ty::Void, Repr::Int)
+        }
+        _ => {
+            let (rv, t, r) = b.convert(rv, t, r, &Ty::Str, Repr::F64);
+            let chunk = b.materialise(rv, t, r);
+            b.rt_call(as_str, vec![recv, chunk], Ty::Void, Repr::Int)
+        }
+    };
+    let _ = cx;
+    b.emit(StmtKind::Eval(call));
+    Ok(())
+}
+
+pub fn write<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`write` needs something to write");
+    };
+    chunk_call(b, &cx, e, recv, "ts_res_write", "ts_res_write_bytes")?;
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
 }
 
 /// `res.end([chunk])`, which is what settles the promise the handler answered
 /// with and hands the response back to the machinery `serve` already had.
 pub fn end<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;
-    let call = match cx.call.arguments.first().and_then(|a| a.as_expression()) {
-        Some(e) => {
-            let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
-            let chunk = b.materialise(rv, t, r);
-            b.rt_call("ts_res_end_str", vec![recv, chunk], Ty::Void, Repr::Int)
+    match cx.call.arguments.first().and_then(|a| a.as_expression()) {
+        Some(e) => chunk_call(b, &cx, e, recv, "ts_res_end_str", "ts_res_end_bytes")?,
+        None => {
+            let call = b.rt_call("ts_res_end", vec![recv], Ty::Void, Repr::Int);
+            b.emit(StmtKind::Eval(call));
         }
-        None => b.rt_call("ts_res_end", vec![recv], Ty::Void, Repr::Int),
-    };
-    b.emit(StmtKind::Eval(call));
+    }
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
 }

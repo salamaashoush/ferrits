@@ -2385,6 +2385,15 @@ impl<'a> Infer<'a> {
                 for (i, arg) in c.arguments.iter().enumerate() {
                     let Some(e) = arg.as_expression() else { continue };
                     match sg.params.get(i) {
+                        // A `_` parameter is the table saying it has nothing
+                        // true to write in that position, which is what a
+                        // member whose lowering reads the argument's own type
+                        // declares: `res.end` takes a string or bytes and
+                        // `writeHead` a reason or an object. The other two
+                        // paths already read it this way.
+                        Some(want) if *want == Ty::Void => {
+                            self.tc_expr(e, None);
+                        }
                         Some(want) => {
                             let got = self.tc_expr(e, Some(want));
                             self.check_assign(e.span(), &got, want);
