@@ -259,6 +259,32 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// A store into a container, with the value in a shape the counting pass
+    /// can name.
+    ///
+    /// `rc::stored_operand` reads an operand, or a load from a *local*, and
+    /// nothing else: those are the two it can write a retain against. A load
+    /// from another slot is neither, so `p.a = p.b` stored the value with no
+    /// retain and left the two fields holding one reference between them. The
+    /// first release freed it and the second read it back.
+    ///
+    /// Through a temporary the shape is the one every other path already has:
+    /// the borrowed load into a local takes a reference, and the local's last
+    /// read hands it to the field, so the pair cancels and the emitted code is
+    /// the same store it always was.
+    fn store_into(&mut self, place: &Place, rv: RValue, ty: &Ty, repr: Repr) {
+        let rv = match (place, &rv) {
+            (Place::Local(_), _) => rv,
+            (_, RValue::Load(Place::Local(_))) => rv,
+            (_, RValue::Load(_)) if crate::rc::runtime_counts(ty) => {
+                let t = self.into_temp(rv, ty.clone(), repr);
+                RValue::Use(t)
+            }
+            _ => rv,
+        };
+        self.emit(StmtKind::Assign(place.clone(), rv));
+    }
+
     fn target_place(&mut self, t: &'a AssignmentTarget<'a>) -> R<(Place, Ty, Repr)> {
         match t {
             AssignmentTarget::AssignmentTargetIdentifier(id) => self.ident_place(id),
@@ -492,7 +518,7 @@ impl<'a> Builder<'a> {
                 }
                 self.start(store);
                 let (rrv, _, _) = self.expr_as(&a.right, &ty, repr)?;
-                self.emit(StmtKind::Assign(place.clone(), rrv));
+                self.store_into(&place, rrv, &ty, repr);
                 self.terminate(Term::Goto(join));
                 self.start(join);
                 if discard {
@@ -582,7 +608,7 @@ impl<'a> Builder<'a> {
                 }
             }
         };
-        self.emit(StmtKind::Assign(place.clone(), rv));
+        self.store_into(&place, rv, &ty, repr);
         if discard {
             return Ok(discarded());
         }

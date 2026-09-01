@@ -107,3 +107,76 @@ for (let i = 0; i < 20; i++) {
   last = c.v;
 }
 console.log(last, holder[0]!.v);
+
+// --- one slot straight into another, which had no retain at all ---
+//
+// `p.a = p.b` stored the value with the shape the counting pass could not
+// name: it writes a retain against an operand or a load from a local, and a
+// load from another slot is neither. Both fields then held one reference
+// between them, so the first release freed what the second still pointed at.
+// Through a temporary the shape is the ordinary one and the slotPair cancels, so
+// the emitted code is the slotSame store it always was.
+class SlotPair {
+  a: string[] = [];
+  b: string[] = [];
+  #x: number[] = [];
+  #y: number[] = [];
+  #z: string[] = [];
+
+  swap(): void {
+    this.a = this.b;
+    this.b = [];
+  }
+  swapPrivate(): void {
+    this.#x = this.#y;
+    this.#y = [];
+  }
+  // A private field taking a public one's value, which is the slotSame store
+  // through the slotOther of the two spellings.
+  mixed(): void {
+    this.#z = this.a;
+    this.a = [];
+  }
+  seed(): void {
+    this.b.push("kept");
+    this.#y.push(7);
+  }
+  get sizes(): string {
+    return `${this.a.length},${this.b.length},${this.#x.length},${this.#y.length},${this.#z.length}`;
+  }
+}
+
+const slotPair = new SlotPair();
+for (let i = 0; i < 4; i++) {
+  slotPair.seed();
+  slotPair.swap();
+  slotPair.swapPrivate();
+}
+console.log("slotPair:", slotPair.sizes, slotPair.a.join("+"));
+slotPair.mixed();
+console.log("mixed:", slotPair.sizes);
+
+// The slotSame between two elements of the slotSame array, and between an array's
+// element and an object's field, which are the slotOther two slots that can be
+// either end of it.
+const slotRows: string[][] = [["one"], ["two"], ["three"]];
+slotRows[0] = slotRows[2]!;
+slotRows[2] = [];
+console.log("slotRows:", slotRows[0]!.join(""), slotRows[1]!.join(""), slotRows[2]!.length);
+
+const slotHolder = { left: ["l"], right: ["r"] };
+slotHolder.left = slotHolder.right;
+slotHolder.right = [];
+console.log("slotHolder:", slotHolder.left.join(""), slotHolder.right.length);
+
+// A slot into itself, which must not release what it is about to keep.
+const slotSame = { v: ["v"] };
+slotSame.v = slotSame.v;
+console.log("slotSame:", slotSame.v.join(""));
+
+// And through a cell, which is what a slotCaptured variable is.
+let slotCaptured: string[] = ["c"];
+const slotReadIt = (): number => slotCaptured.length;
+const slotOther: string[] = ["o"];
+slotCaptured = slotOther;
+console.log("cell:", slotReadIt(), slotCaptured.join(""), slotOther.join(""));
