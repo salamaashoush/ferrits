@@ -1163,6 +1163,134 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Which arm of a conditional type this is, resolved.
+    ///
+    /// `infer U` makes the test a pattern rather than a comparison: what is
+    /// asked is whether the checked type has the shape, and what comes out of
+    /// asking is what `U` was. So the two are one walk, and the true arm is
+    /// resolved with the answers bound.
+    fn conditional_arm(&mut self, c: &'a TSConditionalType<'a>) -> Ty {
+        if !has_infer(&c.extends_type) {
+            let check = self.resolve(&c.check_type);
+            let extends = self.resolve(&c.extends_type);
+            return if self.extends(&check, &extends) {
+                self.resolve(&c.true_type)
+            } else {
+                self.resolve(&c.false_type)
+            };
+        }
+        let check = self.resolve(&c.check_type);
+        let mut binds: HashMap<String, Ty> = HashMap::default();
+        if !self.infer_match(&c.extends_type, &check, &mut binds) {
+            return self.resolve(&c.false_type);
+        }
+        self.type_params.push(binds);
+        let t = self.resolve(&c.true_type);
+        self.type_params.pop();
+        t
+    }
+
+    /// Whether a type has the shape the pattern names, and what each `infer`
+    /// in it stood for.
+    ///
+    /// Structural and deliberately shallow, the same way `unify_ty` is: a
+    /// position this does not know about answers no rather than guessing, so
+    /// the conditional takes its false arm instead of binding a wrong type.
+    fn infer_match(
+        &mut self,
+        want: &'a TSType<'a>,
+        got: &Ty,
+        out: &mut HashMap<String, Ty>,
+    ) -> bool {
+        match want {
+            TSType::TSParenthesizedType(p) => self.infer_match(&p.type_annotation, got, out),
+            TSType::TSInferType(i) => {
+                out.insert(i.type_parameter.name.name.to_string(), got.inner().clone());
+                true
+            }
+            TSType::TSArrayType(a) => match got.inner() {
+                Ty::Array(e) => {
+                    let e = (**e).clone();
+                    self.infer_match(&a.element_type, &e, out)
+                }
+                _ => false,
+            },
+            TSType::TSTupleType(t) => match got.inner() {
+                Ty::Tuple(items) if items.len() == t.element_types.len() => {
+                    let items = items.clone();
+                    t.element_types
+                        .iter()
+                        .zip(&items)
+                        .all(|(w, g)| match w.as_ts_type() {
+                            Some(w) => self.infer_match(w, g, out),
+                            None => false,
+                        })
+                }
+                _ => false,
+            },
+            // `(...args: never[]) => infer R`, which is what `ReturnType` is
+            // written as. The parameters are matched where they were written
+            // and ignored where the pattern used a rest, that being the idiom
+            // for "whatever it takes".
+            TSType::TSFunctionType(f) => {
+                let Ty::Fn(sig) = got.inner() else { return false };
+                let sig = sig.clone();
+                for (i, p) in f.params.items.iter().enumerate() {
+                    let Some(ann) = &p.type_annotation else { continue };
+                    let Some(g) = sig.params.get(i) else { return false };
+                    let g = g.clone();
+                    if !self.infer_match(&ann.type_annotation, &g, out) {
+                        return false;
+                    }
+                }
+                let ret = sig.ret.clone();
+                self.infer_match(&f.return_type.type_annotation, &ret, out)
+            }
+            TSType::TSTypeReference(r) => {
+                let TSTypeName::IdentifierReference(id) = &r.type_name else { return false };
+                let n = id.name.as_str();
+                let passed: Vec<&'a TSType<'a>> = match &r.type_arguments {
+                    Some(a) => a.params.iter().collect(),
+                    None => Vec::new(),
+                };
+                if passed.is_empty() {
+                    // No arguments and no `infer` under it, so it is an
+                    // ordinary comparison.
+                    let extends = self.resolve(want);
+                    return self.extends(got, &extends);
+                }
+                let inner: Vec<Ty> = match (n, got.inner()) {
+                    ("Array" | "ReadonlyArray", Ty::Array(e)) => vec![(**e).clone()],
+                    ("Promise", Ty::Promise(e)) => vec![(**e).clone()],
+                    ("Set" | "ReadonlySet", Ty::Set(e)) => vec![(**e).clone()],
+                    ("Map" | "ReadonlyMap", Ty::Map(k, v)) => {
+                        vec![(**k).clone(), (**v).clone()]
+                    }
+                    ("Record", Ty::Dict(v)) => vec![Ty::Str, (**v).clone()],
+                    // A layout the checker built for a generic declaration
+                    // remembers which one and with what, so `G<infer U>`
+                    // against it is positional.
+                    (_, Ty::Shape(i)) => match self.a.shape_origin.get(i) {
+                        Some((from, args)) if from == n => args.clone(),
+                        _ => return false,
+                    },
+                    _ => return false,
+                };
+                if passed.len() > inner.len() {
+                    return false;
+                }
+                passed.iter().zip(&inner).all(|(w, g)| {
+                    let g = g.clone();
+                    self.infer_match(w, &g, out)
+                })
+            }
+            other => {
+                let extends = self.resolve(other);
+                self.extends(got, &extends)
+            }
+        }
+    }
+
     /// Whether `a extends b` holds, which is what a conditional type asks.
     ///
     /// It is assignability with one addition the value world has no use for:
@@ -2237,25 +2365,13 @@ impl<'a> Infer<'a> {
                         let mut scope = HashMap::default();
                         scope.insert(name.clone(), m);
                         self.type_params.push(scope);
-                        let check = self.resolve(&c.check_type);
-                        let extends = self.resolve(&c.extends_type);
-                        let r = if self.extends(&check, &extends) {
-                            self.resolve(&c.true_type)
-                        } else {
-                            self.resolve(&c.false_type)
-                        };
+                        let r = self.conditional_arm(c);
                         self.type_params.pop();
                         self.collect_member(r, &mut u);
                     }
                     return self.assemble_union(c.span, u);
                 }
-                let check = self.resolve(&c.check_type);
-                let extends = self.resolve(&c.extends_type);
-                if self.extends(&check, &extends) {
-                    self.resolve(&c.true_type)
-                } else {
-                    self.resolve(&c.false_type)
-                }
+                self.conditional_arm(c)
             }
             // `{ [K in keyof T]: F<T[K]> }`. One field per key, with `K` bound
             // to that key while its type is resolved, so the body may name it.
@@ -3858,6 +3974,34 @@ pub(super) fn blank_class(name: String) -> ClassInfo {
         ctor_repr: vec![],
         ctor_min: 0,
         size: 0,
+    }
+}
+
+/// Whether a conditional's pattern names anything to read out of the type it
+/// is matched against.
+fn has_infer(t: &TSType<'_>) -> bool {
+    match t {
+        TSType::TSInferType(_) => true,
+        TSType::TSParenthesizedType(p) => has_infer(&p.type_annotation),
+        TSType::TSArrayType(a) => has_infer(&a.element_type),
+        TSType::TSTupleType(t) => {
+            t.element_types.iter().filter_map(|e| e.as_ts_type()).any(has_infer)
+        }
+        TSType::TSFunctionType(f) => {
+            has_infer(&f.return_type.type_annotation)
+                || f.params
+                    .items
+                    .iter()
+                    .filter_map(|p| p.type_annotation.as_ref())
+                    .any(|a| has_infer(&a.type_annotation))
+        }
+        TSType::TSTypeReference(r) => match &r.type_arguments {
+            Some(a) => a.params.iter().any(has_infer),
+            None => false,
+        },
+        TSType::TSUnionType(u) => u.types.iter().any(has_infer),
+        TSType::TSIntersectionType(i) => i.types.iter().any(has_infer),
+        _ => false,
     }
 }
 

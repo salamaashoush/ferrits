@@ -92,3 +92,38 @@ const present: Maybe<"text"> = "present";
 const either: Maybe<"text" | undefined> = "absent";
 const either2: Maybe<"text" | undefined> = "present";
 console.log(absent, present, either, either2);
+
+// `infer` reads a type out of the shape rather than comparing against one, so
+// the test and the answer are the same walk: the pattern matches or the false
+// arm is taken, and nothing is bound to a guess.
+type Elem<T> = T extends (infer U)[] ? U : T;
+const one: Elem<string[]> = "in an array";
+const notAnArray: Elem<number> = 4;
+console.log(one, notAnArray);
+
+type Settled<T> = T extends Promise<infer U> ? U : T;
+const settled: Settled<Promise<number>> = 5;
+const unsettled: Settled<string> = "not a promise";
+console.log(settled, unsettled);
+
+type Answers<F> = F extends (...args: never[]) => infer R ? R : never;
+function label(n: number): string {
+  return `n=${n}`;
+}
+const answered: Answers<typeof label> = label(2);
+console.log(answered);
+
+type Values<M> = M extends Map<infer _K, infer V> ? V : never;
+const values: Values<Map<string, boolean>> = true;
+console.log(values);
+
+interface Cell<T> {
+  held: T;
+}
+type Held<C> = C extends Cell<infer U> ? U : never;
+const held: Held<Cell<string[]>> = ["a", "b"];
+console.log(held.join(","));
+
+type Pieces<T> = T extends [infer A, infer B] ? A : never;
+const piece: Pieces<[string, number]> = "left";
+console.log(piece);
