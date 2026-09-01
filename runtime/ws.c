@@ -133,6 +133,16 @@ struct TsWs {
   size_t frag_len, frag_cap;
   int32_t frag_op;
 
+  // The rooms this socket has joined, which is what `publish` sends to.
+  //
+  // A small array of strings rather than a table: a socket is in one or two
+  // rooms and a publish walks the server's own list of sockets anyway, so what
+  // this has to answer is "is this one of mine", which a handful of compares
+  // does faster than a hash.
+  TsString **topics;
+  int32_t topic_count;
+  int32_t topic_cap;
+
   // permessage-deflate, RFC 7692, where the handshake agreed on it.
   //
   // One raw deflate stream per direction, held open across messages and
@@ -254,6 +264,8 @@ void ts_ws_drop(void *p) {
   free(w->pre);
   tsi_zraw_free(w->deflate);
   tsi_zraw_free(w->inflate);
+  for (int32_t i = 0; i < w->topic_count; i++) ts_str_drop(w->topics[i]);
+  free(w->topics);
   tsi_listeners_free(&w->on_open);
   tsi_listeners_free(&w->on_message);
   tsi_listeners_free(&w->on_close);
@@ -655,6 +667,31 @@ static void ws_frame_rsv(TsWs *w, int op, const unsigned char *payload,
 static void ws_frame(TsWs *w, int op, const unsigned char *payload, size_t n,
                      int fin) {
   ws_frame_rsv(w, op, payload, n, fin, 0);
+}
+
+// The header a server puts in front of a payload, written into `head` and
+// answered as its length.
+//
+// A server masks nothing, which is what makes one frame serve a whole room:
+// the bytes a broadcast sends are the same for every socket, so they are built
+// once here and copied rather than framed again per recipient. A client's
+// frame carries a mask that is different every time and cannot be shared.
+static size_t ws_head_of(int op, size_t n, unsigned char *head) {
+  size_t hn = 0;
+  head[hn++] = (unsigned char)(0x80 | (op & 0x0F));
+  if (n < 126) {
+    head[hn++] = (unsigned char)n;
+  } else if (n <= 0xFFFF) {
+    head[hn++] = 126;
+    head[hn++] = (unsigned char)(n >> 8);
+    head[hn++] = (unsigned char)(n & 0xFF);
+  } else {
+    head[hn++] = 127;
+    for (int i = 7; i >= 0; i--) {
+      head[hn++] = (unsigned char)(n >> (unsigned)(i * 8) & 0xFF);
+    }
+  }
+  return hn;
 }
 
 // The close frame, which carries a code and an optional reason. A code below
@@ -1840,6 +1877,39 @@ void ts_ws_terminate(TsWs *w) {
   ws_finish(w);
 }
 
+// ---------------------------------------------------------------- the rooms
+
+static int32_t ws_topic_at(TsWs *w, TsString *topic) {
+  for (int32_t i = 0; i < w->topic_count; i++) {
+    if (ts_str_eq(w->topics[i], topic)) return i;
+  }
+  return -1;
+}
+
+void ts_ws_subscribe(TsWs *w, TsString *topic) {
+  if (ws_topic_at(w, topic) >= 0) return;
+  if (w->topic_count == w->topic_cap) {
+    int32_t next = w->topic_cap ? w->topic_cap * 2 : 4;
+    TsString **fresh = realloc(w->topics, (size_t)next * sizeof *fresh);
+    if (!fresh) trap("out of memory joining a WebSocket room");
+    w->topics = fresh;
+    w->topic_cap = next;
+  }
+  ts_str_dup(topic);
+  w->topics[w->topic_count++] = topic;
+}
+
+void ts_ws_unsubscribe(TsWs *w, TsString *topic) {
+  int32_t at = ws_topic_at(w, topic);
+  if (at < 0) return;
+  ts_str_drop(w->topics[at]);
+  w->topics[at] = w->topics[--w->topic_count];
+}
+
+int32_t ts_ws_is_subscribed(TsWs *w, TsString *topic) {
+  return ws_topic_at(w, topic) >= 0;
+}
+
 // The listeners, one helper per event, which is what `src/api/event.rs` names.
 void ts_ws_on_open(void *w, void *cb, double mode, const TsElemOps *ops) {
   (void)ops;
@@ -1969,6 +2039,10 @@ struct TsWsServer {
   void *verify;
   // What a socket accepted here will assemble, which is `ws`'s `maxPayload`.
   int64_t max_payload;
+  // The room's own compressor, for a `publish` whose subscribers reset their
+  // window after every message and so all deflate the same input the same way.
+  TsZRaw *pub_deflate;
+  int32_t pub_bits;
   // The open sockets, oldest last, and the `Set` a program sees them through.
   // The list is always kept and the set is made on the first `wss.clients`.
   TsWs *conns;
@@ -2107,6 +2181,7 @@ void ts_ws_server_drop(void *p) {
   if (!s || s->rc == TS_RC_PERSISTENT) return;
   if (--s->rc > 0) return;
   ws_server_stop(s, 0);
+  tsi_zraw_free(s->pub_deflate);
   if (s->attach_next) ts_ws_server_drop(s->attach_next);
   if (s->http) ts_http_drop(s->http);
   if (s->verify) ts_closure_drop(s->verify);
@@ -2469,6 +2544,110 @@ int32_t ts_ws_server_should_handle(TsWsServer *s, TsMessage *req) {
   int32_t ok = n == s->path_len && memcmp(p, s->path, n) == 0;
   ts_str_drop(url);
   return ok;
+}
+
+// One message to a room, framed once.
+//
+// This is what the whole surface is for. `wss.clients.forEach(c => c.send(m))`
+// is what a `ws` program writes and it frames the message once per socket:
+// a header, a length and a copy of the payload apiece. A room of a thousand
+// builds the same bytes a thousand times, and `perf` had `ws_frame` at a
+// quarter of a broadcast because of exactly that.
+//
+// A server masks nothing, so the frame is identical for every recipient: it is
+// built once and appended to each socket's queue. Only a socket that
+// negotiated `permessage-deflate` is framed for itself, because its window is
+// its own and two sockets do not share one.
+//
+// **Compression is where framing once actually pays.** Copying a twenty-byte
+// payload per socket is what it is; deflating it per socket is not. A room
+// whose sockets reset their window after every message starts each one from
+// the same state, so the same input deflates to the same bytes for all of
+// them, and one pass serves the room. zlib-ng deflates at 84 MB/s here and
+// copies at gigabytes, so this is the difference between a broadcast that
+// scales with the room and one that does not.
+//
+// A socket that *keeps* its window is framed for itself, because what it
+// compresses against is everything it has already been sent, which is its own.
+//
+// Answers how many it reached, which is what a program logs and is the only
+// thing `send` in a loop could tell it.
+static double ws_server_publish(TsWsServer *s, TsString *topic, int op,
+                                const unsigned char *p, size_t n) {
+  unsigned char head[14];
+  size_t hn = ws_head_of(op, n, head);
+  // The room's own compressed copy, made at most once and only where a socket
+  // that can share it turns up.
+  const unsigned char *shared = NULL;
+  size_t shared_len = 0;
+  size_t shared_hn = 0;
+  unsigned char shared_head[14];
+  int shared_bits = 0;
+  double sent = 0;
+  for (TsWs *w = s->conns; w; w = w->srv_next) {
+    if (w->state != WS_OPEN) continue;
+    if (topic && !ts_ws_is_subscribed(w, topic)) continue;
+    sent++;
+    if (w->pmd) {
+      // A window kept across messages is this socket's own history, so what it
+      // compresses to is not what anything else would.
+      int shareable = w->pmd_reset_out
+                      && (!w->pmd_threshold || (int64_t)n >= w->pmd_threshold);
+      if (!shareable) {
+        ws_send_message(w, op, p, n);
+        continue;
+      }
+      if (!shared || shared_bits != w->pmd_bits_out) {
+        if (!s->pub_deflate || s->pub_bits != w->pmd_bits_out) {
+          tsi_zraw_free(s->pub_deflate);
+          s->pub_deflate = tsi_zraw_new(1, w->pmd_bits_out);
+          s->pub_bits = w->pmd_bits_out;
+          if (!s->pub_deflate) {
+            ws_send_message(w, op, p, n);
+            continue;
+          }
+        }
+        const unsigned char *out = NULL;
+        size_t out_len = 0;
+        char err[160];
+        if (!tsi_zraw_run(s->pub_deflate, p, n, 0, &out, &out_len, err,
+                          sizeof err)) {
+          ws_send_message(w, op, p, n);
+          continue;
+        }
+        tsi_zraw_reset(s->pub_deflate);
+        if (out_len >= 4 && !memcmp(out + out_len - 4, WS_PMD_TAIL, 4)) out_len -= 4;
+        if (!out_len) out_len = 1;
+        shared = out;
+        shared_len = out_len;
+        shared_bits = w->pmd_bits_out;
+        shared_hn = ws_head_of(op, shared_len, shared_head);
+        shared_head[0] |= 0x40;
+      }
+      unsigned char *dst = ws_out_tip(w, shared_hn + shared_len);
+      tsi_copy_small((char *)dst, (const char *)shared_head, shared_hn);
+      memcpy(dst + shared_hn, shared, shared_len);
+      w->out->len += (int64_t)(shared_hn + shared_len);
+      ws_pump(w);
+      continue;
+    }
+    unsigned char *dst = ws_out_tip(w, hn + n);
+    tsi_copy_small((char *)dst, (const char *)head, hn);
+    if (n) memcpy(dst + hn, p, n);
+    w->out->len += (int64_t)(hn + n);
+    ws_pump(w);
+  }
+  return sent;
+}
+
+double ts_ws_server_publish_text(TsWsServer *s, TsString *topic, TsString *m) {
+  return ws_server_publish(s, topic, WS_TEXT, (const unsigned char *)tsi_bytes(m),
+                           (size_t)m->len);
+}
+
+double ts_ws_server_publish_bytes(TsWsServer *s, TsString *topic, TsArray *m) {
+  return ws_server_publish(s, topic, WS_BINARY, (const unsigned char *)m->data,
+                           (size_t)(m->len * m->elem_size));
 }
 
 void *ts_ws_server_address(TsWsServer *s, const TsElemOps *ops) {

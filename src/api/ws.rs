@@ -66,6 +66,16 @@ members! {
         prop bufferedAmount() -> Num = Lower::Rt("ts_ws_buffered", &[Recv]);
 
         fn send(_) -> Void from send_ty = Lower::Custom(crate::build::lower::ws::send);
+
+        // The rooms this socket is in, which is what `WebSocketServer.publish`
+        // sends to. Neither node nor `ws` has these; bun does, and the reason
+        // to is the measurement: a broadcast written as `send` in a loop
+        // frames the message once per socket, and a server masks nothing, so
+        // the bytes are the same for every recipient and can be built once.
+        fn subscribe(Str) -> Void = Lower::Rt("ts_ws_subscribe", &[Recv, At(0)]);
+        fn unsubscribe(Str) -> Void = Lower::Rt("ts_ws_unsubscribe", &[Recv, At(0)]);
+        fn isSubscribed(Str) -> Bool =
+            Lower::Rt("ts_ws_is_subscribed", &[Recv, At(0)]);
         // The code defaults to 1000, which is the one the standard calls
         // normal, and the reason to nothing.
         opt0 close(Num, Str) -> Void =
@@ -133,5 +143,20 @@ members! {
         // decision `Server.close` made one layer down and is what `wss.close()`
         // plus a walk of `clients` is in `ws`.
         fn close() -> (Promise<Void>) = Lower::Rt("ts_ws_server_close", &[Recv]);
+
+        // One message to every socket in a room, framed once for all of them,
+        // answering how many it reached.
+        //
+        // `wss.clients.forEach(c => c.send(m))` is what a `ws` program writes
+        // and it builds the frame once per socket; a server masks nothing, so
+        // those bytes are identical and this builds them once. A socket that
+        // negotiated `permessage-deflate` is framed for itself, its window
+        // being its own.
+        //
+        // The room is a string a socket joined with `subscribe`. `publish`
+        // with no room reaches every socket this server has open, which is the
+        // `clients` walk without the framing.
+        opt0 publish(Str, _) -> Num =
+            Lower::Custom(crate::build::lower::ws::publish);
     }
 }

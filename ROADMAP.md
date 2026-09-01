@@ -995,6 +995,26 @@ socket's read and write was allocated and freed per operation, which is two a
 message; the socket keeps the last one. Together those took another seven per
 cent off the processor a message costs.
 
+**Rooms, and one message framed once for all of them.** `publish` is not
+node's and is not `ws`'s; bun has it and the reason to is arithmetic.
+`wss.clients.forEach(c => c.send(m))` builds the frame once per socket, and a
+server masks nothing, so those bytes are the same for every recipient.
+`sock.subscribe(room)` and `wss.publish(room, message)` build them once and
+answer how many the message reached, which the loop could not tell anyone.
+
+Uncompressed that is bookkeeping and the measurement says so: four thousand
+broadcasts of a four-kilobyte message to thirty-two clients cost 73 ms of
+processor through `publish` and 72 ms through `send` in a loop. Framing once
+saves the header and the payload is copied per socket either way.
+
+**Compressed it is 9 ms against 256 ms**, twenty-eight times less. A room whose
+sockets reset their window after every message all deflate the same input the
+same way, so one pass serves the room where the loop pays a deflate per socket;
+zlib-ng deflates at 84 MB/s here and copies at gigabytes. A socket that keeps
+its window is framed for itself, because what it compresses against is
+everything it has already been sent. bun's own figures put the same gap at
+twenty-six times, for the same reason.
+
 **1b''. Server-sent events, both ends.** Built. `text/event-stream` is a
 stream of bytes with a framing on it, and both halves of that were already
 here: the stream is the one a `Response` body has been since the server was

@@ -36,13 +36,16 @@ let port = 0;
 
 wss.on("connection", (sock, req) => {
   sink += req.url.length + wss.clients.size;
+  sock.subscribe("room");
   sock.on("message", (data) => {
-    // The broadcast, which walks the set: one socket a turn, so what this
-    // measures is the walk and the send rather than the fan-out.
+    // Both broadcasts, so both paths out of a message are released the same
+    // number of times: the walk of the set a program does, and the frame built
+    // once for a room. One socket a turn, so what this measures is the sending
+    // rather than the fan-out.
     for (const client of wss.clients) {
       client.send(dec.decode(data) + "!");
     }
-    sink += data.length;
+    sink += wss.publish("room", "and again") + data.length;
   });
   sock.on("close", (code) => {
     sink += code;
@@ -64,8 +67,12 @@ function turn(): void {
   ws.on("open", () => {
     ws.send("turn " + String(done));
   });
+  let seen = 0;
   ws.on("message", (data) => {
     sink += data.length;
+    if (++seen < 2) {
+      return;
+    }
     stop(ws);
   });
   ws.on("close", (code) => {

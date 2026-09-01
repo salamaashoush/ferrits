@@ -24,6 +24,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The hang-up, which is the other half of `close`: no handshake, and the
     // peer sees the connection go rather than a close frame.
     rt("ts_ws_terminate", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The rooms a socket has joined, which is what `publish` sends to.
+    rt("ts_ws_subscribe", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_ws_unsubscribe", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_ws_is_subscribed", "i32", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // The four listeners, one helper each, which is what `src/api/event.rs`
     // names rather than a slot number.
     rt("ts_ws_on_open", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
@@ -61,6 +65,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_ws_server_clients", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_ws_server_address", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_ws_server_close", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // One message to a room, framed once for all of it. A server masks
+    // nothing, so what a broadcast sends is the same bytes for every socket.
+    rt("ts_ws_server_publish_text", "double", &["ptr", "ptr", "ptr"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_ws_server_publish_bytes", "double", &["ptr", "ptr", "ptr"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_ws_server_on_connection", "void", &["ptr", "ptr", "double", "ptr"],
        f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_ws_server_on_listening", "void", &["ptr", "ptr", "double", "ptr"],
