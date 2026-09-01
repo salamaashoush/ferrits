@@ -2665,10 +2665,23 @@ impl<'a> Infer<'a> {
                         let ty = match (&p.type_annotation, self.declared_field(declared, p)) {
                             (Some(a), _) => self.resolve(&a.type_annotation),
                             (None, Some(t)) => t,
-                            (None, None) => {
-                                self.err(p.span, "field needs a type annotation");
-                                Ty::Num
-                            }
+                            // A field written with a literal beside it says
+                            // what it holds: `#n = 0` is a `number` and needs
+                            // no annotation to say so. Only a literal, because
+                            // a layout is settled here and typing an arbitrary
+                            // expression would ask about classes and functions
+                            // this pass has not reached yet.
+                            (None, None) => match p.value.as_ref().and_then(literal_ty) {
+                                Some(t) => t,
+                                None => {
+                                    self.err(
+                                        p.span,
+                                        "a field needs a type annotation, or an initialiser \
+                                         simple enough to read one from",
+                                    );
+                                    Ty::Num
+                                }
+                            },
                         };
                         if p.r#static {
                             statics.push(Field { name: fname, ty, repr: Repr::Int });
@@ -2747,6 +2760,29 @@ impl<'a> Infer<'a> {
                                         m.span,
                                         "a constructor cannot take a rest parameter yet",
                                     );
+                                }
+                                // A parameter written `public`, `private`,
+                                // `protected` or `readonly` declares a field
+                                // and assigns it, which is TypeScript's way of
+                                // writing the constructor most classes have.
+                                // The field is declared here and the store is
+                                // emitted with the initialisers.
+                                for (i, prm) in f.params.items.iter().enumerate() {
+                                    if !is_param_property(prm) {
+                                        continue;
+                                    }
+                                    let BindingPattern::BindingIdentifier(id) = &prm.pattern else {
+                                        self.err(
+                                            prm.span,
+                                            "a parameter property has to be a plain name",
+                                        );
+                                        continue;
+                                    };
+                                    let ty = params.get(i).cloned().unwrap_or(Ty::Num);
+                                    let name = id.name.as_str().to_string();
+                                    if !fields.iter().any(|f| f.name == name) {
+                                        fields.push(Field { name, ty, repr: Repr::Int });
+                                    }
                                 }
                                 ctor_repr = vec![Repr::Int; params.len()];
                                 ctor_min = required_args(&f.params);
@@ -3349,6 +3385,44 @@ fn own_slots(c: &ClassInfo) -> Vec<VSlot> {
     names.sort();
     out.extend(names.iter().map(|n| VSlot::Set((*n).clone())));
     out
+}
+
+/// Whether a constructor parameter also declares a field.
+///
+/// `constructor(public n: number)` is TypeScript's shorthand for a field, a
+/// parameter and the store between them, and it is how most classes are
+/// written.
+pub fn is_param_property(p: &FormalParameter<'_>) -> bool {
+    p.accessibility.is_some() || p.readonly || p.r#override
+}
+
+/// The type a literal initialiser says a field holds.
+///
+/// `None` for anything that is not settled by looking at it, which keeps the
+/// answer independent of what this pass has declared so far: a class body is
+/// walked to work out a layout, and a layout cannot wait on an expression that
+/// names a class whose layout is not known yet.
+fn literal_ty(e: &Expression<'_>) -> Option<Ty> {
+    match e {
+        Expression::NumericLiteral(_) => Some(Ty::Num),
+        Expression::StringLiteral(_) => Some(Ty::Str),
+        Expression::BooleanLiteral(_) => Some(Ty::Bool),
+        Expression::BigIntLiteral(_) => Some(Ty::BigInt),
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() => Some(Ty::Str),
+        Expression::ParenthesizedExpression(p) => literal_ty(&p.expression),
+        // `-1` and `+1`, which are a unary operator over a literal rather than
+        // a literal, and are how half the negative constants in any program
+        // are written.
+        Expression::UnaryExpression(u)
+            if matches!(
+                u.operator,
+                UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus
+            ) =>
+        {
+            matches!(literal_ty(&u.argument), Some(Ty::Num)).then_some(Ty::Num)
+        }
+        _ => None,
+    }
 }
 
 fn merge_keys(a: &[String], b: &[String]) -> Option<Vec<String>> {

@@ -1505,6 +1505,42 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// `super.v`, which is the base's accessor and not the base's field.
+    ///
+    /// A class field is an own property of the instance and `super` reaches
+    /// the prototype, so `super.x` for a field is `undefined` in JavaScript
+    /// whatever the field holds. TypeScript refuses it for that reason and so
+    /// does this: a `number` that is actually absent is the divergence the
+    /// contract exists to prevent.
+    fn tc_super_member(&mut self, m: &'a StaticMemberExpression<'a>, prop: &str) -> Ty {
+        let cls = match self.cur_fn.clone() {
+            Some(FnKey::Method(c, _)) | Some(FnKey::Ctor(c)) => c,
+            _ => {
+                self.err(m.span, "`super` is only valid inside a class");
+                return Ty::Num;
+            }
+        };
+        let Some(base) = self.a.classes.get(&cls).and_then(|ci| ci.base.clone()) else {
+            self.err(m.span, format!("`{cls}` has no base class"));
+            return Ty::Num;
+        };
+        if let Some(g) = self.a.classes[&base].getters.get(prop) {
+            return g.ret.clone();
+        }
+        if self.a.classes[&base].fields.iter().any(|f| f.name == prop) {
+            self.err(
+                m.span,
+                format!(
+                    "`super.{prop}` reaches `{base}`'s prototype, and `{prop}` is a field on the \
+                     instance, so it is not there. Write `this.{prop}`, which is the same slot"
+                ),
+            );
+            return Ty::Num;
+        }
+        self.err(m.span, format!("`{base}` has no readable `{prop}`"));
+        Ty::Num
+    }
+
     fn tc_static_member(&mut self, m: &'a StaticMemberExpression<'a>) -> Ty {
         let prop = m.property.name.as_str().to_string();
         if is_import_meta(&m.object) {
@@ -1512,6 +1548,9 @@ impl<'a> Infer<'a> {
                 self.err(m.span, format!("`import.meta.{prop}` is not supported"));
             }
             return Ty::Str;
+        }
+        if matches!(&m.object, Expression::Super(_)) {
+            return self.tc_super_member(m, &prop);
         }
         if let Some(k) = self.member_key(m) {
             if let Some(t) = self.narrowed.get(&k) {

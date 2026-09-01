@@ -196,6 +196,28 @@ impl<'a> Builder<'a> {
         let _ty = self.node_ty(node);
         let _repr = self.node_repr(node);
         let prop = m.property.name.as_str();
+        // `super.v` is the base's accessor called on this instance. It never
+        // goes through the vtable, which is the whole point of writing it:
+        // `super` names the implementation one level up.
+        if matches!(&m.object, Expression::Super(_)) {
+            let Some(cls) = self.body.self_class.clone() else {
+                return err(self.file, m.span, "`super` outside a class");
+            };
+            let Some(base) = self.a.classes.get(&cls).and_then(|i| i.base.clone()) else {
+                return err(self.file, m.span, format!("`{cls}` has no base class"));
+            };
+            let Some(g) = self.a.classes[&base].getters.get(prop).cloned() else {
+                return err(self.file, m.span, format!("`{base}` has no getter `{prop}`"));
+            };
+            let Some(this) = self.this_local else {
+                return err(self.file, m.span, "`super` outside a method");
+            };
+            let recv = Operand::Copy(Place::Local(this));
+            let rv = self.user_call(g.ll_name.clone(), vec![recv], g.ret.clone(), g.ret_repr);
+            let want = self.node_ty(node);
+            let wr = self.node_repr(node);
+            return Ok(self.convert(rv, g.ret, g.ret_repr, &want, wr));
+        }
         if let Some(e) = self.enum_value(&m.object) {
             let Some(v) = self.a.enums[&e].value(prop).cloned() else {
                 return err(self.file, m.span, format!("`{e}` has no member `{prop}`"));

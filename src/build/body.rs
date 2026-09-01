@@ -393,6 +393,40 @@ impl<'a> Builder<'a> {
             let rv = self.user_call(format!("ts.{base}.ctor"), args, Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(rv));
         }
+        // A parameter property stores its parameter into the field it
+        // declared. It happens after the base constructor and before the
+        // initialisers, which is where TypeScript puts it.
+        if let Some((m, _)) = declared {
+            for prm in &m.value.params.items {
+                if !crate::infer::is_param_property(prm) {
+                    continue;
+                }
+                let BindingPattern::BindingIdentifier(id) = &prm.pattern else { continue };
+                let Some(sym) = self.sym_of(id) else { continue };
+                let Some(&from) = self.vars.get(&sym) else { continue };
+                let name = id.name.as_str();
+                let Some(index) = info.fields.iter().position(|f| f.name == name) else {
+                    continue;
+                };
+                let f = info.fields[index].clone();
+                let (rv, _, _) = self.convert(
+                    RValue::Use(Operand::Copy(Place::Local(from))),
+                    self.body.ty_of(from).clone(),
+                    self.body.repr_of(from),
+                    &f.ty,
+                    f.repr,
+                );
+                self.emit(StmtKind::Assign(
+                    Place::Field {
+                        base: this,
+                        index: index as u32,
+                        owner: FieldOwner::Class(cname.to_string()),
+                    },
+                    rv,
+                ));
+            }
+        }
+
         // Field initialisers run before the constructor body, as they do in
         // JavaScript.
         for el in &class.body.body {
