@@ -49,6 +49,28 @@ pub enum LamBody<'a> {
     Expr(&'a Expression<'a>),
 }
 
+/// Whether a lambda body mentions `this`.
+///
+/// A nested arrow inside it counts, because that one takes `this` from here
+/// too; a nested `function` does not, having a receiver of its own, and one is
+/// a compile error here for other reasons anyway.
+fn reads_this(body: &LamBody<'_>) -> bool {
+    struct Seen {
+        found: bool,
+    }
+    impl<'b> Visit<'b> for Seen {
+        fn visit_this_expression(&mut self, _: &ThisExpression) {
+            self.found = true;
+        }
+    }
+    let mut v = Seen { found: false };
+    match body {
+        LamBody::Block(b) => v.visit_function_body(b),
+        LamBody::Expr(e) => v.visit_expression(e),
+    }
+    v.found
+}
+
 impl<'a> Infer<'a> {
     /// Free variables of a lambda, in first-reference order so the env layout
     /// is deterministic. Top-level bindings are excluded: they are reachable as
@@ -265,6 +287,7 @@ impl<'a> Infer<'a> {
                 ret_repr: Repr::F64,
                 nat_ret: Repr::Int,
                 captures: Vec::new(),
+                captures_this: None,
                 is_async,
             },
         );
@@ -291,6 +314,9 @@ impl<'a> Infer<'a> {
         self.ret_hinted = prev_hinted;
         self.narrowed = outer;
 
+        // `this` inside an arrow is the enclosing method's receiver, which is
+        // a value the lifted body cannot otherwise reach.
+        let takes_this = self.this_sym.last().cloned().filter(|_| reads_this(&body));
         let caps = self.free_vars(params, &body);
         // A captured variable that is also assigned must be shared, not copied,
         // so it moves into a heap cell that both frames point at.
@@ -307,6 +333,7 @@ impl<'a> Infer<'a> {
         }
         if let Some(l) = self.a.lambdas.get_mut(&node) {
             l.captures = caps;
+            l.captures_this = takes_this;
         }
         Ty::Fn(Box::new(crate::ty::FnTy { params: ptys, ret: outer_ret }))
     }

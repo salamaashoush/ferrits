@@ -25,7 +25,7 @@ impl<'a> Builder<'a> {
         // The environment layout is one slot per capture, each held in the
         // widest form so the lambda's view does not depend on the frame's.
         let env_shape = self.envs.len() as u32;
-        self.envs.push(
+        let mut slots: Vec<crate::mir::EnvSlot> =
             lam.captures
                 .iter()
                 .map(|sym| {
@@ -40,8 +40,14 @@ impl<'a> Builder<'a> {
                         crate::mir::EnvSlot { ll: ty.ll_repr(Repr::F64), ty, cell: false }
                     }
                 })
-                .collect(),
-        );
+                .collect();
+        // The receiver rides in a slot after the captures, so an arrow written
+        // in a method reads `this` from where it was written rather than from
+        // however it is eventually called.
+        if let Some(t) = &lam.captures_this {
+            slots.push(crate::mir::EnvSlot { ll: "ptr", ty: t.clone(), cell: false });
+        }
+        self.envs.push(slots);
 
         // Read each capture out of the enclosing frame before the state swap.
         let mut env_values = Vec::new();
@@ -66,6 +72,17 @@ impl<'a> Builder<'a> {
                 self.coerce(v, ty, repr, Repr::F64)
             };
             env_values.push(o);
+        }
+        // The receiver, taken from the frame this lambda is written in. A
+        // lifted body cannot reach it any other way, and a method building a
+        // closure is the only place it is there to take.
+        if lam.captures_this.is_some() {
+            match self.this_local {
+                Some(l) => env_values.push(Operand::Copy(Place::Local(l))),
+                None => {
+                    return err(self.file, span, "`this` outside a method");
+                }
+            }
         }
 
         // An `async` lambda is a coroutine like an `async function`: the body
@@ -284,6 +301,22 @@ impl<'a> Builder<'a> {
             );
             self.emit(StmtKind::Assign(Place::Local(held), rv));
             self.vars.insert(sym, held);
+        }
+
+        // The receiver, out of the slot after the captures, into the local
+        // `this` reads from. Set before the captures so a body that reads both
+        // sees them in the order the environment holds them.
+        if let Some(t) = &lam.captures_this {
+            let l = self.body.new_local(t.clone(), Repr::F64, Some("this".into()));
+            self.emit(StmtKind::Assign(
+                Place::Local(l),
+                RValue::Load(Place::Field {
+                    base: env,
+                    index: lam.captures.len() as u32,
+                    owner: FieldOwner::Env(env_shape),
+                }),
+            ));
+            self.this_local = Some(l);
         }
 
         // Captures are read out of the environment into ordinary locals, so

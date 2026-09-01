@@ -832,6 +832,13 @@ pub struct Lambda {
     pub nat_ret: Repr,
     /// Free variables, in env-slot order.
     pub captures: Vec<SymbolId>,
+    /// The receiver, when the body reads `this`.
+    ///
+    /// An arrow takes `this` from where it is written rather than from how it
+    /// is called, so a lifted body needs the receiver carried to it. It is not
+    /// a variable and has no symbol, so it rides in a slot of its own after
+    /// the captures rather than through the machinery above.
+    pub captures_this: Option<Ty>,
     /// Whether the body is a coroutine. An `async` lambda is compiled the way
     /// an `async function` is, as a state machine over a heap frame plus a
     /// spawner, and `ret` above is what the *body* answers with rather than

@@ -235,13 +235,15 @@ impl<'a> Infer<'a> {
                 }
                 None => self.undefined(id.span, &id.name),
             },
-            Expression::ThisExpression(t) => match self.this_sym.last() {
-                Some(t) => t.clone(),
-                None => {
-                    self.err(t.span, "`this` outside a method");
-                    Ty::Num
+            Expression::ThisExpression(t) => {
+                match self.this_sym.last() {
+                    Some(t) => t.clone(),
+                    None => {
+                        self.err(t.span, "`this` outside a method");
+                        Ty::Num
+                    }
                 }
-            },
+            }
             // A chain is a wrapper; each link carries its own `optional`
             // flag. The link's own node needs its type recorded too, because
             // codegen looks the link up directly.
