@@ -185,6 +185,11 @@ fn main() {
     let mut emit_mir = false;
     let mut rc_check = false;
     let mut sanitize = false;
+    // BoringSSL's module is validated as one contiguous image, so a build that
+    // wants to go on to its delocate step must not let the linker take the
+    // module apart. Off by default because per-function sections are worth
+    // 1,520,176 bytes on a program that only hashes.
+    let mut fips_module = false;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -198,6 +203,7 @@ fn main() {
             "--stats" => stats = true,
             "--rc-check" => rc_check = true,
             "--sanitize" => sanitize = true,
+            "--fips-module" => fips_module = true,
             "--no-lto" => lto = false,
             "--emit-mir" => emit_mir = true,
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = a.clone(),
@@ -414,7 +420,7 @@ fn main() {
     if lto {
         cflags.push("-flto".into());
     }
-    let runtime = runtime_objects(&cflags);
+    let runtime = runtime_objects(&cflags, &opt, sanitize, sanitize_flags, fips_module);
 
     let mut cc = Command::new(clang());
     cc.arg(&opt).arg("-Wno-override-module");
@@ -633,10 +639,18 @@ fn clang_path() -> PathBuf {
 /// every flag that reaches the C, and the bytes of every runtime source and
 /// header. Miss one of those and a build links a stale runtime against fresh
 /// IR, which is a wrong answer rather than a slow build.
-fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
+fn runtime_objects(
+    cflags: &[String],
+    opt_level: &str,
+    sanitize: bool,
+    sanitize_flags: &[&str],
+    fips_module: bool,
+) -> Vec<PathBuf> {
     let sources = locate_runtime();
     let vendored = locate_vendor();
     let vendored_cxx = locate_vendor_cxx();
+    let boringssl = locate_boringssl();
+    let boringssl_asm = locate_boringssl_asm();
 
     // The vendored ones are compiled from the same flags with this project's
     // warnings taken back out, which is the only difference between them.
@@ -667,6 +681,71 @@ fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
     let cxx_nothrow_flags: Vec<String> =
         cxx_flags.iter().cloned().chain(["-fno-exceptions".to_string()]).collect();
 
+    // BoringSSL, which takes a set of its own because almost none of the
+    // above applies to it.
+    //
+    // Every flag here was measured against a working TLS client, from the
+    // 2,608,784 bytes a stock cmake `Release` build produces down to
+    // 1,408,104, and `NEXT-TLS.md` carries the ladder:
+    //
+    // - `-ffunction-sections -fdata-sections` is the whole story and worth
+    //   1,551,120 bytes to 30,944 on a program that only hashes. Without it
+    //   `bcm.cc.o`, the module holding every primitive, is one 740 KB
+    //   translation unit the linker must take whole for a single `SHA256`.
+    // - `-fno-exceptions -fno-rtti` leaves two compiler-emitted references to
+    //   the C++ standard library, which `cxxshim.cc` answers, so no program
+    //   here links libstdc++ for crypto any more than for a `throw`.
+    // - `-DOPENSSL_SMALL` drops the P-256 and curve25519 precomputed tables,
+    //   204,800 bytes, and costs nothing symmetric: AES-GCM measured 27,027
+    //   MB/s against 26,771 without it, and SHA-256 2,605 against 2,579.
+    // - `-fvisibility=hidden` and `-DNDEBUG` are what BoringSSL's own build
+    //   passes, and leaving them out cost 24,584 bytes on the same program.
+    //
+    // `-flto` is deliberately not here even when the rest of the build has it.
+    // It is worth 4,112 bytes on a hashing program and costs 176,152 on one
+    // that opens a connection, because inlining across the protocol code grows
+    // it faster than dead stripping shrinks it.
+    let mut bssl_flags: Vec<String> = vec![
+        "-std=gnu++17".into(),
+        opt_level.into(),
+        "-DNDEBUG".into(),
+        "-DOPENSSL_SMALL".into(),
+        "-DBORINGSSL_IMPLEMENTATION".into(),
+        "-fno-exceptions".into(),
+        "-fno-rtti".into(),
+        "-fvisibility=hidden".into(),
+        "-fno-common".into(),
+        "-fno-strict-aliasing".into(),
+        "-fno-asynchronous-unwind-tables".into(),
+        "-Wa,--noexecstack".into(),
+    ];
+    if sanitize {
+        bssl_flags.extend(sanitize_flags.iter().map(|s| (*s).to_string()));
+    }
+    // The assembly takes none of the C++ half of that, and is where the speed
+    // is: SHA on the SHA extensions, AES-GCM on VAES, the bignum cores.
+    let mut bssl_asm_flags: Vec<String> = vec![
+        opt_level.into(),
+        "-DNDEBUG".into(),
+        "-fno-asynchronous-unwind-tables".into(),
+        "-Wa,--noexecstack".into(),
+    ];
+    if sanitize {
+        bssl_asm_flags.extend(sanitize_flags.iter().map(|s| (*s).to_string()));
+    }
+    // Per-function sections are what make a hashing program 30,944 bytes
+    // rather than 1,551,120, and they are also what a FIPS build cannot have:
+    // the module is validated as one contiguous image, so the linker must not
+    // be able to take it apart. `--fips-module` keeps it whole and pays the
+    // size, for a build that wants to go on to BoringSSL's own delocate step.
+    // It is not a validated build on its own and does not claim to be.
+    if !fips_module {
+        bssl_flags.push("-ffunction-sections".into());
+        bssl_flags.push("-fdata-sections".into());
+        bssl_asm_flags.push("-ffunction-sections".into());
+        bssl_asm_flags.push("-fdata-sections".into());
+    }
+
     // Every unit, with the flags it takes and the name its object gets.
     let mut units: Vec<Unit> = Vec::new();
     for (i, p) in sources.iter().enumerate() {
@@ -675,10 +754,29 @@ fn runtime_objects(cflags: &[String]) -> Vec<PathBuf> {
     for (i, p) in vendored.iter().enumerate() {
         units.push(Unit::new(p, VENDOR_UNITS[i], &vendor_flags));
     }
+    // `cxxshim.cc` is the one unit that must not be bitcode. Its
+    // `__throw_out_of_range_fmt` is weak so that libstdc++'s real one wins
+    // wherever `ada` puts that library on the line, and weak resolution
+    // against an archive is something the linker does and the LTO plugin does
+    // not: as bitcode the symbol is claimed before libstdc++ is consulted and
+    // the link fails with a duplicate definition, which is what every URL
+    // program did.
+    let shim_flags: Vec<String> =
+        cxx_nothrow_flags.iter().filter(|f| f.as_str() != "-flto").cloned().collect();
     for (i, p) in vendored_cxx.iter().enumerate() {
         let name = VENDOR_CXX_UNITS[i];
-        let flags = if CXX_THROWS.contains(&name) { &cxx_flags } else { &cxx_nothrow_flags };
+        let flags = match name {
+            "cxxshim.cc" => &shim_flags,
+            n if CXX_THROWS.contains(&n) => &cxx_flags,
+            _ => &cxx_nothrow_flags,
+        };
         units.push(Unit::new(p, name, flags));
+    }
+    for (i, p) in boringssl.iter().enumerate() {
+        units.push(Unit::new(p, BORINGSSL_UNITS[i], &bssl_flags));
+    }
+    for (i, p) in boringssl_asm.iter().enumerate() {
+        units.push(Unit::new(p, BORINGSSL_ASM[i], &bssl_asm_flags));
     }
 
     // Two caches, split by whether anyone here edits the source.
@@ -893,6 +991,284 @@ const RUNTIME_UNITS: [&str; 37] = [
 /// object is the same kind of object every other unit produces.
 const VENDOR_UNITS: [&str; 1] = ["vendor/picohttpparser/picohttpparser.c"];
 
+/// BoringSSL, which is `node:crypto`, `crypto.subtle`, `node:tls` and
+/// `node:https`.
+///
+/// The list is `gen/sources.json`'s, which is BoringSSL's own manifest and is
+/// vendored beside the sources so the next update regenerates this rather than
+/// curating it. Three of its targets are taken: `bcm` (the module holding the
+/// primitives), `crypto` and `ssl`.
+///
+/// Nothing here needs cmake, Go or perl, which is what made it vendorable at
+/// all: `gen/` holds the pre-generated assembly and error tables that
+/// BoringSSL's own build would otherwise produce, so plain clang compiles all
+/// 405 of these.
+const BORINGSSL_UNITS: [&str; 282] = [
+    "vendor/boringssl/crypto/aes/aes.cc", "vendor/boringssl/crypto/asn1/a_bitstr.cc",
+    "vendor/boringssl/crypto/asn1/a_bool.cc", "vendor/boringssl/crypto/asn1/a_d2i_fp.cc",
+    "vendor/boringssl/crypto/asn1/a_dup.cc", "vendor/boringssl/crypto/asn1/a_gentm.cc",
+    "vendor/boringssl/crypto/asn1/a_i2d_fp.cc", "vendor/boringssl/crypto/asn1/a_int.cc",
+    "vendor/boringssl/crypto/asn1/a_mbstr.cc", "vendor/boringssl/crypto/asn1/a_object.cc",
+    "vendor/boringssl/crypto/asn1/a_octet.cc", "vendor/boringssl/crypto/asn1/a_strex.cc",
+    "vendor/boringssl/crypto/asn1/a_strnid.cc", "vendor/boringssl/crypto/asn1/a_time.cc",
+    "vendor/boringssl/crypto/asn1/a_type.cc", "vendor/boringssl/crypto/asn1/a_utctm.cc",
+    "vendor/boringssl/crypto/asn1/asn1_lib.cc", "vendor/boringssl/crypto/asn1/asn1_par.cc",
+    "vendor/boringssl/crypto/asn1/asn_pack.cc", "vendor/boringssl/crypto/asn1/f_int.cc",
+    "vendor/boringssl/crypto/asn1/f_string.cc", "vendor/boringssl/crypto/asn1/posix_time.cc",
+    "vendor/boringssl/crypto/asn1/tasn_dec.cc", "vendor/boringssl/crypto/asn1/tasn_enc.cc",
+    "vendor/boringssl/crypto/asn1/tasn_fre.cc", "vendor/boringssl/crypto/asn1/tasn_new.cc",
+    "vendor/boringssl/crypto/asn1/tasn_typ.cc", "vendor/boringssl/crypto/asn1/tasn_utl.cc",
+    "vendor/boringssl/crypto/base64/base64.cc", "vendor/boringssl/crypto/bio/bio.cc",
+    "vendor/boringssl/crypto/bio/bio_mem.cc", "vendor/boringssl/crypto/bio/connect.cc",
+    "vendor/boringssl/crypto/bio/errno.cc", "vendor/boringssl/crypto/bio/fd.cc",
+    "vendor/boringssl/crypto/bio/file.cc", "vendor/boringssl/crypto/bio/hexdump.cc",
+    "vendor/boringssl/crypto/bio/pair.cc", "vendor/boringssl/crypto/bio/printf.cc",
+    "vendor/boringssl/crypto/bio/socket.cc", "vendor/boringssl/crypto/bio/socket_helper.cc",
+    "vendor/boringssl/crypto/blake2/blake2.cc", "vendor/boringssl/crypto/bn/bn_asn1.cc",
+    "vendor/boringssl/crypto/bn/convert.cc", "vendor/boringssl/crypto/bn/div.cc",
+    "vendor/boringssl/crypto/bn/exponentiation.cc", "vendor/boringssl/crypto/bn/sqrt.cc",
+    "vendor/boringssl/crypto/buf/buf.cc", "vendor/boringssl/crypto/bytestring/asn1_compat.cc",
+    "vendor/boringssl/crypto/bytestring/ber.cc", "vendor/boringssl/crypto/bytestring/cbb.cc",
+    "vendor/boringssl/crypto/bytestring/cbs.cc", "vendor/boringssl/crypto/bytestring/unicode.cc",
+    "vendor/boringssl/crypto/chacha/chacha.cc", "vendor/boringssl/crypto/cipher/derive_key.cc",
+    "vendor/boringssl/crypto/cipher/e_aesctrhmac.cc",
+    "vendor/boringssl/crypto/cipher/e_aeseax.cc",
+    "vendor/boringssl/crypto/cipher/e_aesgcmsiv.cc",
+    "vendor/boringssl/crypto/cipher/e_chacha20poly1305.cc",
+    "vendor/boringssl/crypto/cipher/e_des.cc", "vendor/boringssl/crypto/cipher/e_null.cc",
+    "vendor/boringssl/crypto/cipher/e_rc2.cc", "vendor/boringssl/crypto/cipher/e_rc4.cc",
+    "vendor/boringssl/crypto/cipher/e_tls.cc", "vendor/boringssl/crypto/cipher/get_cipher.cc",
+    "vendor/boringssl/crypto/cipher/tls_cbc.cc", "vendor/boringssl/crypto/cms/cms.cc",
+    "vendor/boringssl/crypto/conf/conf.cc", "vendor/boringssl/crypto/cpu_aarch64_apple.cc",
+    "vendor/boringssl/crypto/cpu_aarch64_fuchsia.cc",
+    "vendor/boringssl/crypto/cpu_aarch64_linux.cc",
+    "vendor/boringssl/crypto/cpu_aarch64_openbsd.cc",
+    "vendor/boringssl/crypto/cpu_aarch64_sysreg.cc",
+    "vendor/boringssl/crypto/cpu_aarch64_win.cc", "vendor/boringssl/crypto/cpu_arm_freebsd.cc",
+    "vendor/boringssl/crypto/cpu_arm_linux.cc", "vendor/boringssl/crypto/cpu_intel.cc",
+    "vendor/boringssl/crypto/crypto.cc", "vendor/boringssl/crypto/curve25519/curve25519.cc",
+    "vendor/boringssl/crypto/curve25519/curve25519_64_adx.cc",
+    "vendor/boringssl/crypto/curve25519/spake25519.cc", "vendor/boringssl/crypto/des/des.cc",
+    "vendor/boringssl/crypto/dh/dh_asn1.cc", "vendor/boringssl/crypto/dh/params.cc",
+    "vendor/boringssl/crypto/digest/digest_extra.cc", "vendor/boringssl/crypto/dsa/dsa.cc",
+    "vendor/boringssl/crypto/dsa/dsa_asn1.cc", "vendor/boringssl/crypto/ec/ec_asn1.cc",
+    "vendor/boringssl/crypto/ec/ec_derive.cc", "vendor/boringssl/crypto/ec/hash_to_curve.cc",
+    "vendor/boringssl/crypto/ecdh/ecdh.cc", "vendor/boringssl/crypto/ecdsa/ecdsa_asn1.cc",
+    "vendor/boringssl/crypto/ecdsa/ecdsa_p1363.cc", "vendor/boringssl/crypto/engine/engine.cc",
+    "vendor/boringssl/crypto/err/err.cc", "vendor/boringssl/crypto/evp/evp.cc",
+    "vendor/boringssl/crypto/evp/evp_asn1.cc", "vendor/boringssl/crypto/evp/evp_ctx.cc",
+    "vendor/boringssl/crypto/evp/evp_kem.cc", "vendor/boringssl/crypto/evp/p_dh.cc",
+    "vendor/boringssl/crypto/evp/p_dsa.cc", "vendor/boringssl/crypto/evp/p_ec.cc",
+    "vendor/boringssl/crypto/evp/p_ed25519.cc", "vendor/boringssl/crypto/evp/p_hkdf.cc",
+    "vendor/boringssl/crypto/evp/p_mldsa.cc", "vendor/boringssl/crypto/evp/p_mlkem.cc",
+    "vendor/boringssl/crypto/evp/p_rsa.cc", "vendor/boringssl/crypto/evp/p_x25519.cc",
+    "vendor/boringssl/crypto/evp/p_xwing.cc", "vendor/boringssl/crypto/evp/pbkdf.cc",
+    "vendor/boringssl/crypto/evp/print.cc", "vendor/boringssl/crypto/evp/scrypt.cc",
+    "vendor/boringssl/crypto/evp/sign.cc", "vendor/boringssl/crypto/ex_data.cc",
+    "vendor/boringssl/crypto/fipsmodule/bcm.cc",
+    "vendor/boringssl/crypto/fipsmodule/fips_shared_support.cc",
+    "vendor/boringssl/crypto/fuzzer_mode.cc", "vendor/boringssl/crypto/hpke/hpke.cc",
+    "vendor/boringssl/crypto/hrss/hrss.cc", "vendor/boringssl/crypto/lhash/lhash.cc",
+    "vendor/boringssl/crypto/md4/md4.cc", "vendor/boringssl/crypto/md5/md5.cc",
+    "vendor/boringssl/crypto/mem.cc", "vendor/boringssl/crypto/mldsa/mldsa.cc",
+    "vendor/boringssl/crypto/mlkem/mlkem.cc", "vendor/boringssl/crypto/obj/obj.cc",
+    "vendor/boringssl/crypto/obj/obj_xref.cc", "vendor/boringssl/crypto/pem/pem_all.cc",
+    "vendor/boringssl/crypto/pem/pem_info.cc", "vendor/boringssl/crypto/pem/pem_lib.cc",
+    "vendor/boringssl/crypto/pem/pem_oth.cc", "vendor/boringssl/crypto/pem/pem_pk8.cc",
+    "vendor/boringssl/crypto/pem/pem_pkey.cc", "vendor/boringssl/crypto/pem/pem_x509.cc",
+    "vendor/boringssl/crypto/pem/pem_xaux.cc", "vendor/boringssl/crypto/pkcs7/pkcs7.cc",
+    "vendor/boringssl/crypto/pkcs7/pkcs7_x509.cc", "vendor/boringssl/crypto/pkcs8/p5_pbev2.cc",
+    "vendor/boringssl/crypto/pkcs8/pkcs8.cc", "vendor/boringssl/crypto/pkcs8/pkcs8_x509.cc",
+    "vendor/boringssl/crypto/poly1305/poly1305.cc",
+    "vendor/boringssl/crypto/poly1305/poly1305_arm.cc",
+    "vendor/boringssl/crypto/poly1305/poly1305_vec.cc", "vendor/boringssl/crypto/pool/pool.cc",
+    "vendor/boringssl/crypto/rand/deterministic.cc",
+    "vendor/boringssl/crypto/rand/fork_detect.cc", "vendor/boringssl/crypto/rand/forkunsafe.cc",
+    "vendor/boringssl/crypto/rand/getentropy.cc", "vendor/boringssl/crypto/rand/ios.cc",
+    "vendor/boringssl/crypto/rand/rand.cc", "vendor/boringssl/crypto/rand/trusty.cc",
+    "vendor/boringssl/crypto/rand/urandom.cc", "vendor/boringssl/crypto/rand/windows.cc",
+    "vendor/boringssl/crypto/rc4/rc4.cc", "vendor/boringssl/crypto/refcount.cc",
+    "vendor/boringssl/crypto/rsa/rsa_asn1.cc", "vendor/boringssl/crypto/rsa/rsa_crypt.cc",
+    "vendor/boringssl/crypto/rsa/rsa_extra.cc", "vendor/boringssl/crypto/rsa/rsa_print.cc",
+    "vendor/boringssl/crypto/sha/sha1.cc", "vendor/boringssl/crypto/sha/sha256.cc",
+    "vendor/boringssl/crypto/sha/sha512.cc", "vendor/boringssl/crypto/siphash/siphash.cc",
+    "vendor/boringssl/crypto/slhdsa/slhdsa.cc",
+    "vendor/boringssl/crypto/spake2plus/spake2plus.cc", "vendor/boringssl/crypto/stack/stack.cc",
+    "vendor/boringssl/crypto/thread.cc", "vendor/boringssl/crypto/thread_none.cc",
+    "vendor/boringssl/crypto/thread_pthread.cc", "vendor/boringssl/crypto/thread_win.cc",
+    "vendor/boringssl/crypto/trust_token/pmbtoken.cc",
+    "vendor/boringssl/crypto/trust_token/trust_token.cc",
+    "vendor/boringssl/crypto/trust_token/voprf.cc", "vendor/boringssl/crypto/x509/a_digest.cc",
+    "vendor/boringssl/crypto/x509/a_sign.cc", "vendor/boringssl/crypto/x509/a_verify.cc",
+    "vendor/boringssl/crypto/x509/algorithm.cc", "vendor/boringssl/crypto/x509/asn1_gen.cc",
+    "vendor/boringssl/crypto/x509/by_dir.cc", "vendor/boringssl/crypto/x509/by_file.cc",
+    "vendor/boringssl/crypto/x509/i2d_pr.cc", "vendor/boringssl/crypto/x509/name_print.cc",
+    "vendor/boringssl/crypto/x509/policy.cc", "vendor/boringssl/crypto/x509/rsa_pss.cc",
+    "vendor/boringssl/crypto/x509/t_crl.cc", "vendor/boringssl/crypto/x509/t_req.cc",
+    "vendor/boringssl/crypto/x509/t_x509.cc", "vendor/boringssl/crypto/x509/t_x509a.cc",
+    "vendor/boringssl/crypto/x509/v3_akey.cc", "vendor/boringssl/crypto/x509/v3_akeya.cc",
+    "vendor/boringssl/crypto/x509/v3_alt.cc", "vendor/boringssl/crypto/x509/v3_bcons.cc",
+    "vendor/boringssl/crypto/x509/v3_bitst.cc", "vendor/boringssl/crypto/x509/v3_conf.cc",
+    "vendor/boringssl/crypto/x509/v3_cpols.cc", "vendor/boringssl/crypto/x509/v3_crld.cc",
+    "vendor/boringssl/crypto/x509/v3_enum.cc", "vendor/boringssl/crypto/x509/v3_extku.cc",
+    "vendor/boringssl/crypto/x509/v3_genn.cc", "vendor/boringssl/crypto/x509/v3_ia5.cc",
+    "vendor/boringssl/crypto/x509/v3_info.cc", "vendor/boringssl/crypto/x509/v3_int.cc",
+    "vendor/boringssl/crypto/x509/v3_lib.cc", "vendor/boringssl/crypto/x509/v3_ncons.cc",
+    "vendor/boringssl/crypto/x509/v3_ocsp.cc", "vendor/boringssl/crypto/x509/v3_pcons.cc",
+    "vendor/boringssl/crypto/x509/v3_pmaps.cc", "vendor/boringssl/crypto/x509/v3_prn.cc",
+    "vendor/boringssl/crypto/x509/v3_purp.cc", "vendor/boringssl/crypto/x509/v3_skey.cc",
+    "vendor/boringssl/crypto/x509/v3_utl.cc", "vendor/boringssl/crypto/x509/x509.cc",
+    "vendor/boringssl/crypto/x509/x509_att.cc", "vendor/boringssl/crypto/x509/x509_cmp.cc",
+    "vendor/boringssl/crypto/x509/x509_d2.cc", "vendor/boringssl/crypto/x509/x509_def.cc",
+    "vendor/boringssl/crypto/x509/x509_ext.cc", "vendor/boringssl/crypto/x509/x509_lu.cc",
+    "vendor/boringssl/crypto/x509/x509_mtc.cc", "vendor/boringssl/crypto/x509/x509_obj.cc",
+    "vendor/boringssl/crypto/x509/x509_req.cc", "vendor/boringssl/crypto/x509/x509_set.cc",
+    "vendor/boringssl/crypto/x509/x509_trs.cc", "vendor/boringssl/crypto/x509/x509_txt.cc",
+    "vendor/boringssl/crypto/x509/x509_v3.cc", "vendor/boringssl/crypto/x509/x509_vfy.cc",
+    "vendor/boringssl/crypto/x509/x509_vpm.cc", "vendor/boringssl/crypto/x509/x509cset.cc",
+    "vendor/boringssl/crypto/x509/x509name.cc", "vendor/boringssl/crypto/x509/x509rset.cc",
+    "vendor/boringssl/crypto/x509/x509spki.cc", "vendor/boringssl/crypto/x509/x_algor.cc",
+    "vendor/boringssl/crypto/x509/x_all.cc", "vendor/boringssl/crypto/x509/x_attrib.cc",
+    "vendor/boringssl/crypto/x509/x_crl.cc", "vendor/boringssl/crypto/x509/x_exten.cc",
+    "vendor/boringssl/crypto/x509/x_name.cc", "vendor/boringssl/crypto/x509/x_pubkey.cc",
+    "vendor/boringssl/crypto/x509/x_req.cc", "vendor/boringssl/crypto/x509/x_sig.cc",
+    "vendor/boringssl/crypto/x509/x_spki.cc", "vendor/boringssl/crypto/x509/x_x509.cc",
+    "vendor/boringssl/crypto/x509/x_x509a.cc", "vendor/boringssl/crypto/xwing/xwing.cc",
+    "vendor/boringssl/gen/crypto/err_data.cc", "vendor/boringssl/ssl/bio_ssl.cc",
+    "vendor/boringssl/ssl/d1_both.cc", "vendor/boringssl/ssl/d1_lib.cc",
+    "vendor/boringssl/ssl/d1_pkt.cc", "vendor/boringssl/ssl/d1_srtp.cc",
+    "vendor/boringssl/ssl/dtls_method.cc", "vendor/boringssl/ssl/dtls_record.cc",
+    "vendor/boringssl/ssl/encrypted_client_hello.cc", "vendor/boringssl/ssl/extensions.cc",
+    "vendor/boringssl/ssl/handoff.cc", "vendor/boringssl/ssl/handshake.cc",
+    "vendor/boringssl/ssl/handshake_client.cc", "vendor/boringssl/ssl/handshake_server.cc",
+    "vendor/boringssl/ssl/s3_both.cc", "vendor/boringssl/ssl/s3_lib.cc",
+    "vendor/boringssl/ssl/s3_pkt.cc", "vendor/boringssl/ssl/ssl_aead_ctx.cc",
+    "vendor/boringssl/ssl/ssl_asn1.cc", "vendor/boringssl/ssl/ssl_buffer.cc",
+    "vendor/boringssl/ssl/ssl_cert.cc", "vendor/boringssl/ssl/ssl_cipher.cc",
+    "vendor/boringssl/ssl/ssl_credential.cc", "vendor/boringssl/ssl/ssl_file.cc",
+    "vendor/boringssl/ssl/ssl_key_share.cc", "vendor/boringssl/ssl/ssl_lib.cc",
+    "vendor/boringssl/ssl/ssl_privkey.cc", "vendor/boringssl/ssl/ssl_session.cc",
+    "vendor/boringssl/ssl/ssl_stat.cc", "vendor/boringssl/ssl/ssl_transcript.cc",
+    "vendor/boringssl/ssl/ssl_versions.cc", "vendor/boringssl/ssl/ssl_x509.cc",
+    "vendor/boringssl/ssl/t1_enc.cc", "vendor/boringssl/ssl/tls13_both.cc",
+    "vendor/boringssl/ssl/tls13_client.cc", "vendor/boringssl/ssl/tls13_enc.cc",
+    "vendor/boringssl/ssl/tls13_server.cc", "vendor/boringssl/ssl/tls_method.cc",
+    "vendor/boringssl/ssl/tls_record.cc"
+];
+
+/// The assembly beside it, which is where the speed is: SHA on the SHA
+/// extensions, AES-GCM on VAES, and the bignum cores.
+///
+/// Every one of these is compiled on every platform, because each guards
+/// itself (`#if !defined(OPENSSL_NO_ASM) && defined(OPENSSL_X86_64) &&
+/// defined(__ELF__)`) and the ones that do not apply produce an empty object.
+/// That is why there is no per-platform list here to rot.
+const BORINGSSL_ASM: [&str; 123] = [
+    "vendor/boringssl/crypto/curve25519/asm/x25519-asm-arm.S",
+    "vendor/boringssl/crypto/hrss/asm/poly_rq_mul.S",
+    "vendor/boringssl/crypto/poly1305/poly1305_arm_asm.S",
+    "vendor/boringssl/gen/bcm/aes-gcm-avx2-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/aes-gcm-avx2-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/aes-gcm-avx512-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/aes-gcm-avx512-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/aesni-gcm-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/aesni-gcm-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/aesni-x86-apple.S", "vendor/boringssl/gen/bcm/aesni-x86-linux.S",
+    "vendor/boringssl/gen/bcm/aesni-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/aesni-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/aesv8-armv7-linux.S",
+    "vendor/boringssl/gen/bcm/aesv8-armv8-apple.S",
+    "vendor/boringssl/gen/bcm/aesv8-armv8-linux.S", "vendor/boringssl/gen/bcm/aesv8-armv8-win.S",
+    "vendor/boringssl/gen/bcm/aesv8-gcm-armv8-apple.S",
+    "vendor/boringssl/gen/bcm/aesv8-gcm-armv8-linux.S",
+    "vendor/boringssl/gen/bcm/aesv8-gcm-armv8-win.S",
+    "vendor/boringssl/gen/bcm/armv4-mont-linux.S", "vendor/boringssl/gen/bcm/armv8-mont-apple.S",
+    "vendor/boringssl/gen/bcm/armv8-mont-linux.S", "vendor/boringssl/gen/bcm/armv8-mont-win.S",
+    "vendor/boringssl/gen/bcm/bn-586-apple.S", "vendor/boringssl/gen/bcm/bn-586-linux.S",
+    "vendor/boringssl/gen/bcm/bn-armv8-apple.S", "vendor/boringssl/gen/bcm/bn-armv8-linux.S",
+    "vendor/boringssl/gen/bcm/bn-armv8-win.S", "vendor/boringssl/gen/bcm/bsaes-armv7-linux.S",
+    "vendor/boringssl/gen/bcm/co-586-apple.S", "vendor/boringssl/gen/bcm/co-586-linux.S",
+    "vendor/boringssl/gen/bcm/ghash-armv4-linux.S",
+    "vendor/boringssl/gen/bcm/ghash-neon-armv8-apple.S",
+    "vendor/boringssl/gen/bcm/ghash-neon-armv8-linux.S",
+    "vendor/boringssl/gen/bcm/ghash-neon-armv8-win.S",
+    "vendor/boringssl/gen/bcm/ghash-ssse3-x86-apple.S",
+    "vendor/boringssl/gen/bcm/ghash-ssse3-x86-linux.S",
+    "vendor/boringssl/gen/bcm/ghash-ssse3-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/ghash-ssse3-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/ghash-x86-apple.S", "vendor/boringssl/gen/bcm/ghash-x86-linux.S",
+    "vendor/boringssl/gen/bcm/ghash-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/ghash-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/ghashv8-armv7-linux.S",
+    "vendor/boringssl/gen/bcm/ghashv8-armv8-apple.S",
+    "vendor/boringssl/gen/bcm/ghashv8-armv8-linux.S",
+    "vendor/boringssl/gen/bcm/ghashv8-armv8-win.S",
+    "vendor/boringssl/gen/bcm/p256-armv8-asm-apple.S",
+    "vendor/boringssl/gen/bcm/p256-armv8-asm-linux.S",
+    "vendor/boringssl/gen/bcm/p256-armv8-asm-win.S",
+    "vendor/boringssl/gen/bcm/p256-x86_64-asm-apple.S",
+    "vendor/boringssl/gen/bcm/p256-x86_64-asm-linux.S",
+    "vendor/boringssl/gen/bcm/p256_beeu-armv8-asm-apple.S",
+    "vendor/boringssl/gen/bcm/p256_beeu-armv8-asm-linux.S",
+    "vendor/boringssl/gen/bcm/p256_beeu-armv8-asm-win.S",
+    "vendor/boringssl/gen/bcm/p256_beeu-x86_64-asm-apple.S",
+    "vendor/boringssl/gen/bcm/p256_beeu-x86_64-asm-linux.S",
+    "vendor/boringssl/gen/bcm/rdrand-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/rdrand-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/rsaz-avx2-apple.S", "vendor/boringssl/gen/bcm/rsaz-avx2-linux.S",
+    "vendor/boringssl/gen/bcm/sha1-586-apple.S", "vendor/boringssl/gen/bcm/sha1-586-linux.S",
+    "vendor/boringssl/gen/bcm/sha1-armv4-large-linux.S",
+    "vendor/boringssl/gen/bcm/sha1-armv8-apple.S", "vendor/boringssl/gen/bcm/sha1-armv8-linux.S",
+    "vendor/boringssl/gen/bcm/sha1-armv8-win.S", "vendor/boringssl/gen/bcm/sha1-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/sha1-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/sha256-586-apple.S", "vendor/boringssl/gen/bcm/sha256-586-linux.S",
+    "vendor/boringssl/gen/bcm/sha256-armv4-linux.S",
+    "vendor/boringssl/gen/bcm/sha256-armv8-apple.S",
+    "vendor/boringssl/gen/bcm/sha256-armv8-linux.S",
+    "vendor/boringssl/gen/bcm/sha256-armv8-win.S",
+    "vendor/boringssl/gen/bcm/sha256-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/sha256-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/sha512-586-apple.S", "vendor/boringssl/gen/bcm/sha512-586-linux.S",
+    "vendor/boringssl/gen/bcm/sha512-armv4-linux.S",
+    "vendor/boringssl/gen/bcm/sha512-armv8-apple.S",
+    "vendor/boringssl/gen/bcm/sha512-armv8-linux.S",
+    "vendor/boringssl/gen/bcm/sha512-armv8-win.S",
+    "vendor/boringssl/gen/bcm/sha512-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/sha512-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/vpaes-armv7-linux.S",
+    "vendor/boringssl/gen/bcm/vpaes-armv8-apple.S",
+    "vendor/boringssl/gen/bcm/vpaes-armv8-linux.S", "vendor/boringssl/gen/bcm/vpaes-armv8-win.S",
+    "vendor/boringssl/gen/bcm/vpaes-x86-apple.S", "vendor/boringssl/gen/bcm/vpaes-x86-linux.S",
+    "vendor/boringssl/gen/bcm/vpaes-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/vpaes-x86_64-linux.S", "vendor/boringssl/gen/bcm/x86-mont-apple.S",
+    "vendor/boringssl/gen/bcm/x86-mont-linux.S", "vendor/boringssl/gen/bcm/x86_64-mont-apple.S",
+    "vendor/boringssl/gen/bcm/x86_64-mont-linux.S",
+    "vendor/boringssl/gen/bcm/x86_64-mont5-apple.S",
+    "vendor/boringssl/gen/bcm/x86_64-mont5-linux.S",
+    "vendor/boringssl/gen/crypto/aes128gcmsiv-x86_64-apple.S",
+    "vendor/boringssl/gen/crypto/aes128gcmsiv-x86_64-linux.S",
+    "vendor/boringssl/gen/crypto/chacha-armv4-linux.S",
+    "vendor/boringssl/gen/crypto/chacha-armv8-apple.S",
+    "vendor/boringssl/gen/crypto/chacha-armv8-linux.S",
+    "vendor/boringssl/gen/crypto/chacha-armv8-win.S",
+    "vendor/boringssl/gen/crypto/chacha-x86-apple.S",
+    "vendor/boringssl/gen/crypto/chacha-x86-linux.S",
+    "vendor/boringssl/gen/crypto/chacha-x86_64-apple.S",
+    "vendor/boringssl/gen/crypto/chacha-x86_64-linux.S",
+    "vendor/boringssl/gen/crypto/chacha20_poly1305_armv8-apple.S",
+    "vendor/boringssl/gen/crypto/chacha20_poly1305_armv8-linux.S",
+    "vendor/boringssl/gen/crypto/chacha20_poly1305_armv8-win.S",
+    "vendor/boringssl/gen/crypto/chacha20_poly1305_x86_64-apple.S",
+    "vendor/boringssl/gen/crypto/chacha20_poly1305_x86_64-linux.S",
+    "vendor/boringssl/gen/crypto/md5-586-apple.S", "vendor/boringssl/gen/crypto/md5-586-linux.S",
+    "vendor/boringssl/gen/crypto/md5-x86_64-apple.S",
+    "vendor/boringssl/gen/crypto/md5-x86_64-linux.S",
+    "vendor/boringssl/third_party/fiat/asm/fiat_curve25519_adx_mul.S",
+    "vendor/boringssl/third_party/fiat/asm/fiat_curve25519_adx_square.S",
+    "vendor/boringssl/third_party/fiat/asm/fiat_p256_adx_mul.S",
+    "vendor/boringssl/third_party/fiat/asm/fiat_p256_adx_sqr.S"
+];
+
 /// The C++ units, which are why the link line asks for the
 /// C++ standard library rather than for the unwinder alone.
 ///
@@ -908,8 +1284,8 @@ const VENDOR_UNITS: [&str; 1] = ["vendor/picohttpparser/picohttpparser.c"];
 ///
 /// Both are compiled with the standard swapped and this project's warning set
 /// off, because the set is C's.
-const VENDOR_CXX_UNITS: [&str; 4] =
-    ["vendor/ada/ada.cpp", "vendor/fdlibm/ieee754.cc", "dtoa.cpp", "math.cpp"];
+const VENDOR_CXX_UNITS: [&str; 5] =
+    ["vendor/ada/ada.cpp", "vendor/fdlibm/ieee754.cc", "dtoa.cpp", "math.cpp", "cxxshim.cc"];
 
 /// The C++ units that can raise, which is the one that allocates.
 ///
@@ -940,12 +1316,24 @@ fn locate_vendor() -> Vec<PathBuf> {
     VENDOR_UNITS.iter().map(|u| dir.join(u)).collect()
 }
 
+fn locate_boringssl() -> Vec<PathBuf> {
+    let dir = runtime_dir();
+    BORINGSSL_UNITS.iter().map(|u| dir.join(u)).collect()
+}
+
+fn locate_boringssl_asm() -> Vec<PathBuf> {
+    let dir = runtime_dir();
+    BORINGSSL_ASM.iter().map(|u| dir.join(u)).collect()
+}
+
 /// Where the vendored headers are, for the units that include them.
 fn vendor_include() -> Vec<String> {
     let dir = runtime_dir();
     vec![
         format!("-I{}", dir.join("vendor/picohttpparser").display()),
         format!("-I{}", dir.join("vendor/ada").display()),
+        format!("-I{}", dir.join("vendor/boringssl/include").display()),
+        format!("-I{}", dir.join("vendor/boringssl").display()),
     ]
 }
 

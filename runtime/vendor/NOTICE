@@ -67,3 +67,41 @@ answers differently from `pow(x, 2.0)` for a value like 24.000000000000004.
 `fdlibm.h` beside it is the six names the file reaches for outside itself, so
 the copy needs no edit. It compiles with this project's warning set off, for
 the reason the other three do.
+
+boringssl/ is BoringSSL at f341ba401f765c8e4b5194e785352d8eea92ba20 (31 August
+2026), Apache-2.0 with some OpenSSL-licensed legacy; the text is beside the
+sources. It is the TLS stack and the crypto primitives: `node:crypto`,
+`crypto.subtle`, `node:tls` and `node:https`.
+
+It is here for speed, and it is the only one of the four candidates that has
+it. Measured in C on the same machine with the same harness, digests and GCM
+tags identical across all four:
+
+                      SHA-256 2M x 64B   SHA-256 bulk   AES-256-GCM
+    BoringSSL                   105 ms     2573 MB/s     27115 MB/s
+    OpenSSL 3.6.3               347 ms     2591 MB/s     26799 MB/s
+    libsodium 1.0.22            451 ms      579 MB/s      2833 MB/s
+    mbedTLS 3.6.7               427 ms      596 MB/s       586 MB/s
+
+mbedTLS is a quarter the size and was the first choice for that reason. It
+loses 4.3x on hashing and 46x on AES-GCM, because it has no x86 SHA-NI path at
+all and its GCM does one sixteen-byte block per call where the other two
+interleave eight. Neither is a configuration mistake and no flag fixes either.
+
+What is vendored is `gen/sources.json`'s own file lists for the `bcm`, `crypto`
+and `ssl` targets, and that manifest is copied in beside them so the next
+update regenerates `BORINGSSL_UNITS` rather than curating it. Nothing here
+needs cmake, Go or perl, which is what made it vendorable: `gen/` already holds
+the assembly and error tables BoringSSL's own build would generate, and every
+assembly file guards itself by architecture and object format, so all 123 are
+compiled on every platform and the ones that do not apply produce an empty
+object.
+
+It is C++, and it does not put the C++ standard library back. Built
+`-fno-exceptions -fno-rtti` it reaches for nothing there by name; what is left
+is two symbols the compiler emits calls to on its own, which `runtime/cxxshim.cc`
+answers. A program that hashes or opens a connection carries no `__cxa_*`
+symbol and no libstdc++, exactly as one that does neither.
+
+`NEXT-TLS.md` carries the size ladder, from the 2,608,784 bytes a stock cmake
+build produces to the 1,408,104 this one does, and what each flag was worth.
