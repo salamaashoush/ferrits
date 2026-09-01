@@ -1916,6 +1916,22 @@ impl<'a> Infer<'a> {
                 }
                 match self.a.classes.get(c).and_then(|ci| ci.field(prop)) {
                     Some((_, f)) => f.ty.clone(),
+                    // A method read rather than called. JavaScript hands back
+                    // a function with no receiver, so calling it reads `this`
+                    // as `undefined` and throws; answering a bound one here
+                    // would be a different program from node's. The two
+                    // spellings that do carry the receiver are named instead.
+                    None if self.a.classes.get(c).is_some_and(|ci| ci.methods.contains_key(prop)) => {
+                        self.err(
+                            m_span,
+                            format!(
+                                "`{prop}` is a method of `{c}`, and a method read as a value \
+                                 loses its receiver: write `.{prop}.bind(...)` or an arrow \
+                                 that calls it"
+                            ),
+                        );
+                        Ty::Never
+                    }
                     None => {
                         self.err(m_span, format!("`{c}` has no property `{prop}`"));
                         Ty::Num

@@ -350,6 +350,13 @@ impl<'a> Builder<'a> {
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
 
+        // Before the member walk below, because the receiver of `bind` is
+        // `c.m`, and a method read on its own is not a place this can load
+        // from: it is the closure this makes.
+        if let Some(v) = self.bind_method(c)? {
+            return Ok(v);
+        }
+
         if let Expression::StaticMemberExpression(m) = &c.callee {
             let prop = m.property.name.as_str().to_string();
             if matches!(&m.object, Expression::Super(_)) {
@@ -714,6 +721,18 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        // A function value reached through anything but a name: an element of
+        // an array of them, a field read out of a record, the answer of
+        // another call. There is nothing to look up, so the callee is the
+        // ordinary expression it is written as and the call is the indirect
+        // one a closure in a variable already gets.
+        if let Ty::Fn(f) = self.node_ty(c.callee.node_id()).inner().clone() {
+            let (rv, t, r) = self.expr(&c.callee)?;
+            let held = self.materialise(rv, t, r);
+            let args = self.args_as(c, &f.params, &vec![Repr::F64; f.params.len()])?;
+            let rv = self.indirect_call(Callee::Closure(held), args, f.ret.clone(), Repr::F64);
+            return Ok((rv, f.ret.clone(), Repr::F64));
+        }
         err(self.file, c.span, "this call form is not supported yet in the MIR builder")
     }
 
@@ -1010,6 +1029,149 @@ impl<'a> Builder<'a> {
     /// pointer and passes every number as a double, which a function with
     /// integer parameters does not, so it is reached through a thunk rather
     /// than directly.
+    /// `c.m.bind(c)`, as a closure over the receiver.
+    ///
+    /// The environment holds the object and the code is a thunk that reads it
+    /// back and calls the method, through the vtable where more than one
+    /// implementation is reachable. It is the shape a lambda already has, so
+    /// the receiver is counted and released with the closure and nothing new
+    /// decides when the object dies.
+    fn bind_method(&mut self, c: &'a CallExpression<'a>) -> R<Option<(RValue, Ty, Repr)>> {
+        let Expression::StaticMemberExpression(outer) = &c.callee else { return Ok(None) };
+        if outer.property.name != "bind" {
+            return Ok(None);
+        }
+        let Expression::StaticMemberExpression(inner) = &outer.object else { return Ok(None) };
+        let Ty::Class(cls) = self.node_ty(inner.object.node_id()).inner().clone() else {
+            return Ok(None);
+        };
+        let name = inner.property.name.as_str().to_string();
+        let Some(sig) = self.a.classes.get(&cls).and_then(|ci| ci.methods.get(&name)).cloned()
+        else {
+            return Ok(None);
+        };
+        let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) else {
+            return Ok(None);
+        };
+        let env_shape = match self.bound_envs.get(&cls) {
+            Some(i) => *i,
+            None => {
+                let i = self.envs.len() as u32;
+                let slot = crate::mir::EnvSlot {
+                    ll: "ptr",
+                    ty: Ty::Class(cls.clone()),
+                    cell: false,
+                };
+                self.envs.push(vec![slot.clone(), slot]);
+                self.bound_envs.insert(cls.clone(), i);
+                i
+            }
+        };
+        // Two objects, because JavaScript looks the method up on the one the
+        // property was read from and then calls it with the one `bind` was
+        // given. They are the same object in every program that writes
+        // `obj.m.bind(obj)`, and where they are not it is the first that
+        // decides which body runs.
+        let (rv, ty, repr) = self.expr(&inner.object)?;
+        let looked_up = self.materialise(rv, ty, repr);
+        let (rv, ty, repr) = self.expr(arg)?;
+        let value = self.materialise(rv, ty, repr);
+        let func = format!("ts.{cls}.{}.bound", crate::infer::symbolic(&name));
+        if self.bound_thunks.insert(func.clone()) {
+            let saved = self.swap_out();
+            let built = self.bound_body(&func, &cls, &name, &sig, env_shape);
+            self.swap_in(saved);
+            self.extra.push(built?);
+        }
+        let out = Ty::Fn(Box::new(crate::ty::FnTy {
+            params: sig.params.clone(),
+            ret: sig.ret.clone(),
+        }));
+        Ok(Some((
+            RValue::Closure { func, env: vec![looked_up, value], env_shape },
+            out,
+            Repr::F64,
+        )))
+    }
+
+    /// The lifted body behind a bound method: the receiver out of the
+    /// environment, the arguments narrowed from the closure ABI, and the call.
+    fn bound_body(
+        &mut self,
+        func: &str,
+        cls: &str,
+        name: &str,
+        sig: &FnSig,
+        env_shape: u32,
+    ) -> R<Body> {
+        self.body = Body::new(func.to_string(), (sig.ret.clone(), Repr::F64));
+        self.body.env_shape = Some(env_shape);
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+        let env = self.body.new_local(Ty::Undef, Repr::F64, Some("env".into()));
+        self.body.params.push(env);
+        let mut given = Vec::new();
+        for (i, t) in sig.params.iter().enumerate() {
+            let l = self.body.new_local(t.clone(), Repr::F64, Some(format!("a{i}")));
+            self.body.params.push(l);
+            given.push(l);
+        }
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+
+        let looked_up = self.into_temp(
+            RValue::Load(Place::Field { base: env, index: 0, owner: FieldOwner::Env(env_shape) }),
+            Ty::Class(cls.to_string()),
+            Repr::F64,
+        );
+        let recv = self.into_temp(
+            RValue::Load(Place::Field { base: env, index: 1, owner: FieldOwner::Env(env_shape) }),
+            Ty::Class(cls.to_string()),
+            Repr::F64,
+        );
+        let mut args = vec![recv];
+        for (i, t) in sig.params.iter().enumerate() {
+            let want = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            let (rv, _, _) = self.convert(
+                RValue::Use(Operand::Copy(Place::Local(given[i]))),
+                t.clone(),
+                Repr::F64,
+                t,
+                want,
+            );
+            let v = self.into_temp(rv, t.clone(), want);
+            args.push(v);
+        }
+        let member = VSlot::Method(name.to_string());
+        let callee = match self.virtual_slot(cls, &member) {
+            Some(slot) => Callee::Virtual { recv: looked_up, class: cls.to_string(), slot },
+            None => Callee::Static(
+                self.exact_impl(cls, &member).unwrap_or_else(|| sig.ll_name.clone()),
+            ),
+        };
+        let rv = self.call_with(callee, args, sig.ret.clone(), sig.ret_repr);
+        if sig.ret == Ty::Void {
+            self.into_temp(rv, Ty::Void, Repr::Int);
+            self.terminate(Term::Return(None));
+        } else {
+            let v = self.into_temp(rv, sig.ret.clone(), sig.ret_repr);
+            let (conv, _, _) = self.convert(
+                RValue::Use(v),
+                sig.ret.clone(),
+                sig.ret_repr,
+                &sig.ret,
+                Repr::F64,
+            );
+            let out = self.into_temp(conv, sig.ret.clone(), Repr::F64);
+            self.terminate(Term::Return(Some(out)));
+        }
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
     pub(in crate::build) fn fn_as_value(&mut self, key: &str, sig: &FnSig) -> (RValue, Ty, Repr) {
         self.fn_thunks.insert(key.to_string());
         let ty = Ty::Fn(Box::new(crate::ty::FnTy {
