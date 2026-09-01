@@ -2811,6 +2811,24 @@ impl<'a> Emitter<'a> {
             // in the eight bytes before the payload, and the answer is the
             // literal that member declares. The literals are a constant table,
             // so this is a load and an index rather than a chain of compares.
+            // The layout number out of the header, which is what `UnionTag`
+            // reads before it looks the literal up.
+            RValue::UnionIndex(value) => {
+                let (obj, _) = self.operand(b, value);
+                let hdr = self.t();
+                self.line(format!("{hdr} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+                let kind = self.t();
+                self.line(format!("{kind} = load i32, ptr {hdr}"));
+                let shifted = self.t();
+                self.line(format!("{shifted} = lshr i32 {kind}, 8"));
+                // The top four bits of the word are the collector's, so the
+                // layout number is masked out of it rather than shifted out.
+                let idx = self.t();
+                self.line(format!("{idx} = and i32 {shifted}, 1048575"));
+                let wide = self.t();
+                self.line(format!("{wide} = zext i32 {idx} to i64"));
+                (wide, "i64".into())
+            }
             RValue::UnionTag { value, union } => {
                 let (obj, _) = self.operand(b, value);
                 let sym = self.union_tag_table(*union);

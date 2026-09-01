@@ -2518,11 +2518,60 @@ impl<'a> Infer<'a> {
                 }
                 Ty::Shape(self.intern_shape(fields))
             }
+            // `v is string` and `asserts v is string`. What the call answers is
+            // a `boolean` and nothing respectively; what it *proves* is read
+            // off the same annotation by `predicate_of`, which has the
+            // parameter list in hand and so can turn the name into a position.
+            TSType::TSTypePredicate(p) => {
+                if p.asserts {
+                    Ty::Void
+                } else {
+                    Ty::Bool
+                }
+            }
             other => {
                 self.err(other.span(), "this type is outside the supported subset");
                 Ty::Num
             }
         }
+    }
+
+    /// What a `true` from this function proves, where its return type says so.
+    ///
+    /// The name in the annotation is resolved against the parameter list here
+    /// and travels as a position, so nothing downstream has to match names
+    /// again: a call site has arguments in order and no names at all.
+    pub(super) fn predicate_of(
+        &mut self,
+        ret: Option<&'a TSTypeAnnotation<'a>>,
+        params: &'a FormalParameters<'a>,
+    ) -> Option<crate::infer::Predicate> {
+        let TSType::TSTypePredicate(p) = &ret?.type_annotation else { return None };
+        let TSTypePredicateName::Identifier(id) = &p.parameter_name else {
+            // `this is T`, which needs a receiver to narrow and there is no
+            // shape here that has one.
+            self.err(p.span, "`this is T` is not supported; name a parameter");
+            return None;
+        };
+        let at = params.items.iter().position(|it| match &it.pattern {
+            BindingPattern::BindingIdentifier(b) => b.name == id.name,
+            _ => false,
+        });
+        let Some(at) = at else {
+            self.err(
+                p.span,
+                format!("`{}` is not a parameter of this function", id.name),
+            );
+            return None;
+        };
+        // `asserts v` with no type is a plain assertion that the value is
+        // there, which is `v != null` and is what that narrows to.
+        let bare = p.type_annotation.is_none();
+        let ty = match &p.type_annotation {
+            Some(a) => self.resolve(&a.type_annotation),
+            None => Ty::Unknown,
+        };
+        Some(crate::infer::Predicate { param: at, ty, asserts: p.asserts, bare })
     }
 
     pub(super) fn param_types(&mut self, params: &'a FormalParameters<'a>) -> Vec<Ty> {
@@ -3059,6 +3108,7 @@ impl<'a> Infer<'a> {
                                 ret,
                                 param_repr: vec![Repr::Int; n],
                                 ret_repr: Repr::Int,
+                    predicate: None,
                             },
                         );
                     }
@@ -3147,6 +3197,8 @@ impl<'a> Infer<'a> {
                                         ret,
                                         param_repr: vec![Repr::Int; n],
                                         ret_repr: Repr::Int,
+                                        predicate: self
+                                            .predicate_of(f.return_type.as_deref(), &f.params),
                                     },
                                 );
                             }
@@ -3183,6 +3235,7 @@ impl<'a> Infer<'a> {
                                     ret,
                                     param_repr: vec![Repr::F64; n],
                                     ret_repr: Repr::F64,
+                                    predicate: None,
                                 };
                                 if is_get {
                                     getters.insert(pname, sig);
@@ -3686,6 +3739,11 @@ impl<'a> Infer<'a> {
                 unwrap_async(declared, f.r#async)
             };
             let n = params.len();
+            // What a `true` from this call proves, where the return type says
+            // so. Read from the same annotation `ret` came from, which is why
+            // it is taken here rather than in `resolve`: the parameter list is
+            // in hand and the name in the annotation becomes a position.
+            let predicate = self.predicate_of(f.return_type.as_deref(), &f.params);
             self.a.fns.insert(
                 name.clone(),
                 FnSig {
@@ -3699,6 +3757,7 @@ impl<'a> Infer<'a> {
                     ret,
                     param_repr: vec![Repr::Int; n],
                     ret_repr: Repr::Int,
+                    predicate,
                 },
             );
         }
@@ -4071,6 +4130,7 @@ impl Infer<'_> {
                                 ret: s.ret,
                                 param_repr: s.param_repr,
                                 ret_repr: s.ret_repr,
+                                predicate: None,
                             },
                         );
                     }

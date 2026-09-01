@@ -230,6 +230,8 @@ fn produces_owned(rv: &RValue) -> bool {
         // reading a field does, and a re-tag hands back the same object under
         // another number.
         | RValue::SumTag(_) | RValue::SumGet { .. } | RValue::SumRetag { .. }
+        // Reading which layout a union holds is a load out of its header.
+        | RValue::UnionIndex(_)
         // The box still owns what it describes, so asking which type that is
         // or what `typeof` calls it takes nothing.
         | RValue::DescIs { .. } | RValue::DescWord(_) | RValue::DescId(_)
@@ -364,6 +366,7 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::Len(o)
         | RValue::IsInstance { value: o, .. }
         | RValue::UnionTag { value: o, .. }
+        | RValue::UnionIndex(o)
         | RValue::SumTag(o)
         | RValue::DescIs { value: o, .. }
         | RValue::DescWord(o)

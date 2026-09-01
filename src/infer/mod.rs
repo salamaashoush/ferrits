@@ -53,6 +53,26 @@ pub struct Error {
     pub msg: String,
 }
 
+/// A user-written type guard: `function isStr(v: unknown): v is string`.
+///
+/// The call answers a `boolean` and the annotation says what a `true` proves,
+/// which is what `typeof` says for the six words it knows and nothing could
+/// say for anything else. `asserts` is the other half of the same annotation:
+/// there the call answers nothing and what it proves holds from the statement
+/// on rather than on a branch.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Predicate {
+    /// Which parameter it is about, by position: the name in the annotation is
+    /// resolved against the parameter list where the signature is built, so
+    /// nothing downstream has to match names.
+    pub param: usize,
+    pub ty: Ty,
+    pub asserts: bool,
+    /// `asserts v` with no type at all, which asserts only that the value is
+    /// there. `ty` says nothing for one of these.
+    pub bare: bool,
+}
+
 #[derive(Clone)]
 pub struct FnSig {
     pub ll_name: String,
@@ -74,6 +94,8 @@ pub struct FnSig {
     pub ret: Ty,
     pub param_repr: Vec<Repr>,
     pub ret_repr: Repr,
+    /// What a `true` from this call proves, where the return type says so.
+    pub predicate: Option<Predicate>,
 }
 
 #[derive(Clone)]
@@ -501,6 +523,14 @@ pub struct Analysis {
     pub ty: HashMap<NodeId, Ty>,
     pub repr: HashMap<NodeId, Repr>,
     pub var_ty: HashMap<SymbolId, Ty>,
+    /// What a `true` from a function held in a variable proves.
+    ///
+    /// `const isStr = (v: string | number): v is string => ...` is a closure
+    /// rather than a declaration, so its guard cannot travel on `FnSig` the
+    /// way a `function`'s does; a `FnTy` carries what a call needs to check
+    /// and nothing that decides a branch. The binding is what names it, so
+    /// this is keyed by the symbol the way its type is.
+    pub var_predicate: HashMap<SymbolId, Predicate>,
     pub var_repr: HashMap<SymbolId, Repr>,
     pub var_mut: HashMap<SymbolId, bool>,
     pub is_global: HashSet<SymbolId>,

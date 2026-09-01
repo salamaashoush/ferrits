@@ -693,6 +693,11 @@ pub enum RValue {
     /// the literals. The members are laid out separately and the discriminant
     /// has no shared offset, which is why this does not read a field.
     UnionTag { value: Operand, union: u32 },
+    /// Which layout a discriminated union holds, as the number its header
+    /// carries. `UnionTag` is the same load with the literal looked up after
+    /// it; this is what a test wants, a comparison against a constant being
+    /// what `"a" in x` and a `switch` over the tag both come down to.
+    UnionIndex(Operand),
     /// Wrapping a value as a member of a sum.
     ///
     /// A sum is a pointer whose low three bits say which member it holds, so a
@@ -1128,6 +1133,7 @@ impl std::fmt::Display for RValue {
                 write!(f, "shape#{shape} {{{}}} present {present:#x}", join(fields))
             }
             RValue::UnionTag { value, union } => write!(f, "tag#{union}({value})"),
+            RValue::UnionIndex(value) => write!(f, "layout {value}"),
             RValue::SumNew { tag, value, desc: Some(d), .. } => {
                 write!(f, "sum {tag} <- {value} : {d}")
             }

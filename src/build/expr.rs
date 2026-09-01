@@ -1297,7 +1297,6 @@ impl<'a> Builder<'a> {
                     Repr::Int,
                 ));
             }
-            let _ = subject;
             let name = match &b.left {
                 Expression::StringLiteral(s) => s.value.as_str().to_string(),
                 _ => return err(self.file, b.span, "`in` over an object needs a literal property name"),
@@ -1310,6 +1309,57 @@ impl<'a> Builder<'a> {
                     .is_some_and(|sh| sh.field(&name).is_some()),
                 Ty::Class(c) => {
                     self.a.classes.get(c).is_some_and(|ci| ci.field(&name).is_some())
+                }
+                // A union does not fold: which layout it holds is in its
+                // header, so this is a comparison against the members that
+                // have the property and not a constant.
+                Ty::Union(u) => {
+                    let info = self.a.unions[*u as usize].clone();
+                    let hits: Vec<u32> = info
+                        .members
+                        .iter()
+                        .filter(|(_, sh)| {
+                            self.a
+                                .shapes
+                                .get(*sh as usize)
+                                .is_some_and(|s| s.field(&name).is_some())
+                        })
+                        .map(|(_, sh)| *sh)
+                        .collect();
+                    if hits.is_empty() {
+                        return Ok((
+                            RValue::Use(Operand::Const(Const::Bool(false))),
+                            Ty::Bool,
+                            Repr::Int,
+                        ));
+                    }
+                    let idx =
+                        self.into_temp(RValue::UnionIndex(subject), Ty::Num, Repr::Int);
+                    let mut acc: Option<Operand> = None;
+                    for sh in hits {
+                        let one = self.into_temp(
+                            RValue::Binary(
+                                BinOp::Eq,
+                                idx.clone(),
+                                Operand::Const(Const::Int(i64::from(sh))),
+                            ),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        acc = Some(match acc {
+                            None => one,
+                            Some(prev) => self.into_temp(
+                                RValue::Binary(BinOp::BitOr, prev, one),
+                                Ty::Bool,
+                                Repr::Int,
+                            ),
+                        });
+                    }
+                    return Ok((
+                        RValue::Use(acc.expect("one member")),
+                        Ty::Bool,
+                        Repr::Int,
+                    ));
                 }
                 _ => return err(self.file, b.span, format!("`in` is not defined for `{ot}`")),
             };

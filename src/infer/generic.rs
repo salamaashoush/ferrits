@@ -533,6 +533,7 @@ impl<'a> Infer<'a> {
                 ret,
                 param_repr: vec![Repr::Int; n],
                 ret_repr: Repr::Int,
+                predicate: None,
             },
         );
         let (body_file, body) = g.code();

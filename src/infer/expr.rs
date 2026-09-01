@@ -1287,6 +1287,18 @@ impl<'a> Infer<'a> {
                             );
                         }
                     }
+                    // A discriminated union answers this from its layout: the
+                    // members that have the property are the ones a `true`
+                    // leaves, which is the same narrowing the discriminant
+                    // gives and is why `in` is a test rather than a constant.
+                    Ty::Union(_) => {
+                        if string_literal(&b.left).is_none() {
+                            self.err(
+                                b.span,
+                                "`in` over an object needs a literal property name",
+                            );
+                        }
+                    }
                     other => self.err(b.span, format!("`in` is not defined for `{}`", self.a.show(other))),
                 }
                 Ty::Bool
@@ -2343,6 +2355,17 @@ impl<'a> Infer<'a> {
         want: &str,
         keep: bool,
     ) -> Option<Vec<(String, Option<Ty>)>> {
+        self.narrow_str_lits(target, std::slice::from_ref(&want.to_string()), keep)
+    }
+
+    /// The same for a set of literals rather than one, which is what a
+    /// `switch` arm names and what its `default` rules out.
+    fn narrow_str_lits(
+        &mut self,
+        target: &'a Expression<'a>,
+        want: &[String],
+        keep: bool,
+    ) -> Option<Vec<(String, Option<Ty>)>> {
         let key = self.path_key(target)?;
         let cur = match self.narrowed.get(&key) {
             Some(t) => t.clone(),
@@ -2353,14 +2376,11 @@ impl<'a> Infer<'a> {
             Ty::StrLit(l) => vec![l.clone()],
             _ => return None,
         };
-        if !members.iter().any(|m| m == want) {
+        if !want.iter().any(|w| members.iter().any(|m| m == w)) {
             return None;
         }
-        let left: Vec<String> = if keep {
-            vec![want.to_string()]
-        } else {
-            members.into_iter().filter(|m| m != want).collect()
-        };
+        let left: Vec<String> =
+            members.into_iter().filter(|m| want.contains(m) == keep).collect();
         let inner = match left.len() {
             0 => return None,
             1 => Ty::StrLit(left.into_iter().next().expect("one member")),
@@ -2534,28 +2554,13 @@ impl<'a> Infer<'a> {
                 let pair = union_tag_test(&b.left, &b.right)
                     .or_else(|| union_tag_test(&b.right, &b.left));
                 if let Some((obj, prop, lit)) = pair {
-                    if let Some(key) = self.path_key(obj) {
-                        let cur = match self.narrowed.get(&key) {
-                            Some(t) => t.clone(),
-                            None => self.path_ty(obj),
-                        };
-                        if let Ty::Union(u) = cur.inner() {
-                            let info = self.a.unions[*u as usize].clone();
-                            if prop == info.tag {
-                                // The branch that took the test keeps the one
-                                // member; the other branch keeps the rest.
-                                let keep: Vec<(String, u32)> = info
-                                    .members
-                                    .iter()
-                                    .filter(|(l, _)| (l == &lit) == (eq == positive))
-                                    .cloned()
-                                    .collect();
-                                if let Some(t) = self.union_of(&info.tag, keep) {
-                                    let prev = self.narrowed.insert(key.clone(), t);
-                                    return vec![(key, prev)];
-                                }
-                            }
-                        }
+                    if let Some(r) = self.narrow_union_tags(
+                        obj,
+                        &prop,
+                        std::slice::from_ref(&lit),
+                        eq == positive,
+                    ) {
+                        return r;
                     }
                 }
             }
@@ -2580,6 +2585,28 @@ impl<'a> Infer<'a> {
                         return r;
                     }
                 }
+            }
+        }
+        // `"a" in x`, which is the test for a union whose members differ by
+        // what they carry rather than by a discriminant they all have. The
+        // branch that took it keeps the members with that property and the
+        // other keeps the rest, so an `else` narrows too.
+        if let Expression::BinaryExpression(b) = test {
+            if b.operator == B::In {
+                if let Some(name) = string_literal(&b.left) {
+                    if let Some(r) = self.narrow_in(&b.right, &name, positive) {
+                        return r;
+                    }
+                }
+            }
+        }
+        // `isThing(x)`, where `isThing` declares `v is T`. What a `true` from
+        // it proves is the annotation's, which is the one thing `typeof`
+        // cannot say: the six words it knows are not every type a program has,
+        // and everything the allocator hands out answers `"object"`.
+        if let Expression::CallExpression(c) = test {
+            if let Some(r) = self.narrow_predicate(c, positive) {
+                return r;
             }
         }
         // `Array.isArray(x)` decides one member the way `typeof` decides the
@@ -2743,6 +2770,260 @@ impl<'a> Infer<'a> {
             _ => Ty::Sum(self.intern_sum(kept)),
         };
         if left.null || left.undef { base.opt_with(left) } else { base }
+    }
+
+    /// Which members of a discriminated union a set of tag literals leaves.
+    ///
+    /// `keep` says whether the branch being typed is the one that matched, so
+    /// the same call types both halves of an `if` and both a `switch` arm and
+    /// its `default`: the arm names one literal and keeps it, and the default
+    /// names every arm's and keeps the rest.
+    fn narrow_union_tags(
+        &mut self,
+        obj: &'a Expression<'a>,
+        prop: &str,
+        lits: &[String],
+        keep: bool,
+    ) -> Option<Vec<(String, Option<Ty>)>> {
+        let key = self.path_key(obj)?;
+        let cur = match self.narrowed.get(&key) {
+            Some(t) => t.clone(),
+            None => self.path_ty(obj),
+        };
+        let Ty::Union(u) = cur.inner() else { return None };
+        let info = self.a.unions.get(*u as usize)?.clone();
+        if prop != info.tag {
+            return None;
+        }
+        let left: Vec<(String, u32)> = info
+            .members
+            .iter()
+            .filter(|(l, _)| lits.contains(l) == keep)
+            .cloned()
+            .collect();
+        let t = self.union_of(&info.tag, left)?;
+        let prev = self.narrowed.insert(key.clone(), t);
+        Some(vec![(key, prev)])
+    }
+
+    /// The members of a discriminated union that carry a named property.
+    ///
+    /// `keep` is whether the branch being typed is the one the test was true
+    /// on, so the same call types both halves of an `if`.
+    fn narrow_in(
+        &mut self,
+        target: &'a Expression<'a>,
+        name: &str,
+        keep: bool,
+    ) -> Option<Vec<(String, Option<Ty>)>> {
+        let key = self.path_key(target)?;
+        let cur = match self.narrowed.get(&key) {
+            Some(t) => t.clone(),
+            None => self.path_ty(target),
+        };
+        let Ty::Union(u) = cur.inner() else { return None };
+        let info = self.a.unions.get(*u as usize)?.clone();
+        let left: Vec<(String, u32)> = info
+            .members
+            .iter()
+            .filter(|(_, sh)| {
+                let has = self
+                    .a
+                    .shapes
+                    .get(*sh as usize)
+                    .is_some_and(|s| s.field(name).is_some());
+                has == keep
+            })
+            .cloned()
+            .collect();
+        let t = self.union_of(&info.tag, left)?;
+        let prev = self.narrowed.insert(key.clone(), t);
+        Some(vec![(key, prev)])
+    }
+
+    /// The narrowing a `switch` arm makes, which is the one a chain of `===`
+    /// against the same discriminant makes.
+    ///
+    /// `lits` is what this arm matches and `keep` whether it is the arm that
+    /// matched, so a `default` is the same call carrying every arm's literal
+    /// with `keep` false. Three discriminants reach it and they are the three
+    /// `===` already narrows on: `typeof x`, a union's tag, and a value whose
+    /// type is a set of string literals.
+    pub(super) fn narrow_case(
+        &mut self,
+        disc: &'a Expression<'a>,
+        lits: &[String],
+        keep: bool,
+    ) -> Vec<(String, Option<Ty>)> {
+        if lits.is_empty() {
+            return Vec::new();
+        }
+        if let Some(target) = typeof_arg(disc) {
+            // One word at a time, because that is what `typeof` decides. An
+            // arm naming one keeps it; a `default` naming several rules out
+            // each in turn, which leaves what no arm asked for.
+            if keep && lits.len() > 1 {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            for w in lits {
+                out.extend(self.narrow_typeof(target, w, keep).unwrap_or_default());
+            }
+            return out;
+        }
+        if let Some((obj, prop)) = union_tag_of(disc) {
+            if let Some(r) = self.narrow_union_tags(obj, &prop, lits, keep) {
+                return r;
+            }
+        }
+        self.narrow_str_lits(disc, lits, keep).unwrap_or_default()
+    }
+
+    /// The narrowing a user-written type guard makes.
+    ///
+    /// The signature carries which parameter it is about and what a `true`
+    /// proves, so this is the argument at that position narrowed to that type.
+    /// An `asserts` guard is not one of these: it proves its answer from the
+    /// statement on rather than on a branch, and `tc_stmt` is where that is.
+    pub(super) fn narrow_predicate(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        keep: bool,
+    ) -> Option<Vec<(String, Option<Ty>)>> {
+        let p = self.callee_predicate(&c.callee)?;
+        if p.asserts {
+            return None;
+        }
+        let arg = c.arguments.get(p.param)?.as_expression()?;
+        // Typed before it is narrowed, because the call is an ordinary one and
+        // its arguments are checked wherever this test appears.
+        self.narrow_to(arg, &p.ty, keep)
+    }
+
+    /// The guard a callee declares, wherever it is written.
+    ///
+    /// Three shapes carry one: a `function` declaration, whose `FnSig` holds
+    /// it; a closure in a variable, where the binding does; and a method,
+    /// where the class's own table does.
+    fn callee_predicate(&mut self, callee: &'a Expression<'a>) -> Option<Predicate> {
+        match callee {
+            Expression::Identifier(id) => {
+                if let Some(p) =
+                    self.fn_sig(id.name.as_str()).and_then(|s| s.predicate.clone())
+                {
+                    return Some(p);
+                }
+                let s = self.sym_of(id)?;
+                self.a.var_predicate.get(&s).cloned()
+            }
+            Expression::StaticMemberExpression(m) => {
+                let recv = self.path_ty(&m.object);
+                let Ty::Class(c) = recv.inner() else { return None };
+                let name = m.property.name.as_str();
+                self.a
+                    .classes
+                    .get(c)
+                    .and_then(|ci| ci.methods.get(name))
+                    .and_then(|sig| sig.predicate.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// The narrowing an assertion function makes, which holds from the call
+    /// on rather than on a branch.
+    ///
+    /// `asserts v` with no type asserts only that the value is there, which is
+    /// the `v != null` narrowing; with one it is the same narrowing a guard
+    /// makes on the branch it proved.
+    pub(super) fn narrow_assertion(
+        &mut self,
+        c: &'a CallExpression<'a>,
+    ) -> Vec<(String, Option<Ty>)> {
+        let Some(p) = self.callee_predicate(&c.callee) else { return Vec::new() };
+        if !p.asserts {
+            return Vec::new();
+        }
+        let Some(arg) = c.arguments.get(p.param).and_then(|a| a.as_expression()) else {
+            return Vec::new();
+        };
+        if p.bare {
+            return self.narrow_present(arg);
+        }
+        self.narrow_to(arg, &p.ty, true).unwrap_or_default()
+    }
+
+    /// A path narrowed to what it is when it is there at all, which is what
+    /// `asserts v` says and what an `if (v == null) return` leaves behind.
+    fn narrow_present(
+        &mut self,
+        target: &'a Expression<'a>,
+    ) -> Vec<(String, Option<Ty>)> {
+        let Some(key) = self.path_key(target) else { return Vec::new() };
+        let cur = match self.narrowed.get(&key) {
+            Some(t) => t.clone(),
+            None => self.path_ty(target),
+        };
+        // A tagged value carries `null` as a member rather than as an option
+        // around it, so what goes is that member and the option both.
+        if matches!(cur.inner(), Ty::Sum(_) | Ty::Unknown) {
+            return self
+                .narrow_shape(target, false, |t| matches!(t, Ty::Null))
+                .unwrap_or_default();
+        }
+        if !cur.is_opt() {
+            return Vec::new();
+        }
+        let prev = self.narrowed.insert(key.clone(), cur.inner().clone());
+        vec![(key, prev)]
+    }
+
+    /// A path narrowed to a named type, which is what a type guard and an
+    /// assertion both come down to.
+    ///
+    /// Three shapes, and they are the three `instanceof` already has: a
+    /// described box proves its type outright and its other branch proves
+    /// nothing; a tagged value keeps the members the type admits and the other
+    /// branch keeps the rest; and anything else is the declared type on the
+    /// branch the guard proved and unchanged on the other.
+    pub(super) fn narrow_to(
+        &mut self,
+        target: &'a Expression<'a>,
+        want: &Ty,
+        keep: bool,
+    ) -> Option<Vec<(String, Option<Ty>)>> {
+        let key = self.path_key(target)?;
+        let cur = match self.narrowed.get(&key) {
+            Some(t) => t.clone(),
+            None => self.path_ty(target),
+        };
+        let of = cur.inner().clone();
+        let members = self.a.tagged_members(&of);
+        let boxed = of == Ty::Unknown
+            || members.as_ref().is_some_and(|m| m.contains(&Ty::Described));
+        if boxed && crate::ty::boxable(want.inner()) {
+            if !keep {
+                return None;
+            }
+            let prev = self.narrowed.insert(key.clone(), want.clone());
+            return Some(vec![(key, prev)]);
+        }
+        if members.is_some() {
+            // The type may itself be a union, in which case every member of it
+            // survives: `v is string | number` keeps both.
+            let wants: Vec<Ty> = match self.a.tagged_members(want.inner()) {
+                Some(ms) => ms,
+                None => vec![want.inner().clone()],
+            };
+            return self.narrow_shape(target, keep, |m| {
+                wants.iter().any(|w| m.assignable_to(w))
+            });
+        }
+        if !keep || cur.inner() == want.inner() {
+            return None;
+        }
+        let prev = self.narrowed.insert(key.clone(), want.clone());
+        Some(vec![(key, prev)])
     }
 
     fn narrow_typeof(
@@ -2989,6 +3270,20 @@ fn union_tag_test<'a>(
         m.property.name.as_str().to_string(),
         sl.value.as_str().to_string(),
     ))
+}
+
+/// The value a `typeof` is asking about, for a `switch` whose discriminant is
+/// one: `switch (typeof x)` decides the same thing a chain of `===` does.
+fn typeof_arg<'x>(e: &'x Expression<'x>) -> Option<&'x Expression<'x>> {
+    let Expression::UnaryExpression(u) = e else { return None };
+    (u.operator == UnaryOperator::Typeof).then(|| &u.argument)
+}
+
+/// `x.kind` on its own, for a `switch` discriminant: the `===` form pairs it
+/// with the literal, and a `switch` has the literals one per arm instead.
+fn union_tag_of<'a>(e: &'a Expression<'a>) -> Option<(&'a Expression<'a>, String)> {
+    let Expression::StaticMemberExpression(m) = e else { return None };
+    Some((&m.object, m.property.name.as_str().to_string()))
 }
 
 /// `[]`, which is a list with nothing in it to read a type from.

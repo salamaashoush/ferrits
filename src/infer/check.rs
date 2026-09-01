@@ -856,6 +856,14 @@ impl<'a> Infer<'a> {
             Statement::VariableDeclaration(decl) => self.tc_var_decl(decl),
             Statement::ExpressionStatement(e) => {
                 self.tc_expr(&e.expression, None);
+                // `assertIsString(v)`, whose annotation says what holds if it
+                // returns at all. It narrows from here to the end of the
+                // block rather than on a branch, which is the difference
+                // between `asserts v is T` and `v is T`, so the undo is
+                // dropped rather than run.
+                if let Expression::CallExpression(c) = &e.expression {
+                    let _ = self.narrow_assertion(c);
+                }
             }
             Statement::ReturnStatement(r) => {
                 let want = self.cur_ret();
@@ -1139,6 +1147,16 @@ impl<'a> Infer<'a> {
                         self.exhaustive.insert((self.file, s.span.start));
                     }
                 }
+                // Every literal an arm names, which is what a `default`
+                // rules out: the arm that runs is the one no other matched.
+                let named: Vec<String> = s
+                    .cases
+                    .iter()
+                    .filter_map(|c| match c.test.as_ref() {
+                        Some(Expression::StringLiteral(l)) => Some(l.value.to_string()),
+                        _ => None,
+                    })
+                    .collect();
                 for case in &s.cases {
                     if let Some(t) = &case.test {
                         let got = self.tc_expr(t, Some(&d));
@@ -1147,6 +1165,18 @@ impl<'a> Infer<'a> {
                             self.err(t.span(), format!("cannot compare `{}` with `{}`", g, dd));
                         }
                     }
+                    // An arm narrows what the switch is on, exactly as the
+                    // chain of `===` it stands for would: the arm keeps the
+                    // member its literal names and the `default` keeps the
+                    // ones no arm did.
+                    let undo = match case.test.as_ref() {
+                        Some(Expression::StringLiteral(l)) => {
+                            let lit = [l.value.to_string()];
+                            self.narrow_case(&s.discriminant, &lit, true)
+                        }
+                        Some(_) => Vec::new(),
+                        None => self.narrow_case(&s.discriminant, &named, false),
+                    };
                     // One arm of several, so what it assigned is not what
                     // holds after the switch.
                     self.tc_maybe(|me| {
@@ -1154,6 +1184,7 @@ impl<'a> Infer<'a> {
                             me.tc_stmt(st);
                         }
                     });
+                    self.unnarrow(undo);
                 }
             }
             Statement::LabeledStatement(l) => self.tc_stmt(&l.body),
@@ -1436,6 +1467,24 @@ impl<'a> Infer<'a> {
             };
             if ty == Ty::Void {
                 self.err(d.span, "cannot declare a variable of type void");
+            }
+            // `const isStr = (v: string | number): v is string => ...`, which
+            // is a closure rather than a declaration and so has no `FnSig` to
+            // carry its guard. The binding names it, exactly as its type is
+            // named by the binding.
+            if let Some(s) = self.binding_sym(id) {
+                let guard = match d.init.as_ref() {
+                    Some(Expression::ArrowFunctionExpression(f)) => {
+                        self.predicate_of(f.return_type.as_deref(), &f.params)
+                    }
+                    Some(Expression::FunctionExpression(f)) => {
+                        self.predicate_of(f.return_type.as_deref(), &f.params)
+                    }
+                    _ => None,
+                };
+                if let Some(g) = guard {
+                    self.a.var_predicate.insert(s, g);
+                }
             }
             if let Some(s) = self.binding_sym(id) {
                 // A pattern has no runtime value, so a name bound to one is
