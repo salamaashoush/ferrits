@@ -580,8 +580,15 @@ impl<'a> Infer<'a> {
         // A class whose own field mentions itself through a parameter that
         // grows never bottoms out, and each round is a whole layout rather
         // than a lookup. The chain is named rather than searched to the end.
-        if self.type_params.len() > 32 {
-            self.err(span, format!("`{}` instantiates itself without end", g.name));
+        if self.class_depth > 32 {
+            self.err(
+                span,
+                format!(
+                    "`{}` instantiates itself without end: each `{}` asks for one \
+                     over a bigger type argument",
+                    g.name, g.name
+                ),
+            );
             return None;
         }
         let mangled = format!(
@@ -603,8 +610,10 @@ impl<'a> Infer<'a> {
         let save_params = std::mem::take(&mut self.type_params);
         self.file = g.file;
         self.type_params.push(args.clone());
+        self.class_depth += 1;
         self.record_base(g.decl, &name);
         self.define_class(g.decl, &g.name, &name);
+        self.class_depth -= 1;
         self.type_params.pop();
         self.type_params = save_params;
         self.file = save_file;

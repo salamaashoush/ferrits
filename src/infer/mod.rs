@@ -1119,6 +1119,14 @@ pub struct Infer<'a> {
     /// The last instantiation scope handed out. Zero is the program's own, so
     /// the first body that needs one of its own gets one.
     scope_n: u32,
+    /// How many generic classes are being made at once.
+    ///
+    /// A class whose own field mentions itself with a bigger argument, which
+    /// `Node<T> { next: Node<T[]> }` is, has no fixpoint: each layout asks for
+    /// a layout that does not exist yet. `type_params` cannot count it, an
+    /// instantiation resolving its members under its own arguments and nobody
+    /// else's, so the depth is kept here.
+    class_depth: usize,
     /// The instantiation each `(file, name, arguments)` already produced, so a
     /// second call with the same arguments calls the first body.
     fn_instances: HashMap<(FileId, String, Vec<Ty>), String>,
@@ -1331,6 +1339,7 @@ fn analyze_once<'a>(
         pending_classes: Vec::new(),
         flattened: HashSet::default(),
         scope_n: 0,
+        class_depth: 0,
         fn_instances: HashMap::default(),
         pending_instances: Vec::new(),
         instantiations: HashMap::default(),
