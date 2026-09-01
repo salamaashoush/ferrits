@@ -159,7 +159,7 @@ impl<'a> Builder<'a> {
         // A property backed by a setter is a call, not a store, so the target
         // is resolved before anything asks for a place it does not have.
         if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
-            let obj_ty = self.a.ty.get(&m.object.node_id()).cloned();
+            let obj_ty = self.node_ty_opt(m.object.node_id());
             if let Some(Ty::Class(cname)) = obj_ty.map(|t| t.inner().clone()) {
                 let prop = m.property.name.as_str();
                 if let Some(st) =
@@ -228,7 +228,7 @@ impl<'a> Builder<'a> {
             // The same shape for a property the table declares a write half
             // for, which is a call rather than a store for the same reason: a
             // `URL`'s components are held by the parser and not as fields.
-            let recv_ty = self.a.ty.get(&m.object.node_id()).cloned();
+            let recv_ty = self.node_ty_opt(m.object.node_id());
             if let Some(t) = recv_ty {
                 let prop = m.property.name.as_str();
                 if let Some(st) = crate::api::setter_on(t.inner(), prop) {

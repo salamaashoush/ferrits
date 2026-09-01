@@ -177,6 +177,7 @@ impl<'a> Infer<'a> {
         e.alias = e.alias.or(t.alias);
         e.generic_alias = e.generic_alias.or_else(|| t.generic_alias.clone());
         e.generic_shape = e.generic_shape.or(t.generic_shape);
+        e.generic_class = e.generic_class.or_else(|| t.generic_class.clone());
         e.enumeration = e.enumeration.or_else(|| t.enumeration.clone());
         e
     }
@@ -284,6 +285,9 @@ impl<'a> Infer<'a> {
         }
         if let Some(g) = e.generic_fn {
             self.generic_fns[file].insert(local.to_string(), g);
+        }
+        if let Some(g) = e.generic_class {
+            self.generic_classes[file].insert(local.to_string(), g);
         }
         if let Some(k) = &e.enumeration {
             self.a.enum_scope[file].insert(local.to_string(), k.clone());
@@ -428,6 +432,7 @@ impl<'a> Infer<'a> {
             generic_alias: self.generic_aliases[file].get(name).cloned(),
             generic_shape: self.generic_shapes[file].get(name).copied(),
             generic_fn: self.generic_fns[file].get(name).cloned(),
+            generic_class: self.generic_classes[file].get(name).cloned(),
             enumeration: self.a.enum_scope[file].get(name).cloned(),
             var: None,
             module: None,
@@ -1322,7 +1327,7 @@ impl<'a> Infer<'a> {
 
     /// The arguments a use gives a generic declaration, filled out with the
     /// defaults it declared.
-    fn bind_type_args(
+    pub(super) fn bind_type_args(
         &mut self,
         span: Span,
         name: &str,
@@ -2086,6 +2091,15 @@ impl<'a> Infer<'a> {
                 if let Some(k) = self.class_key(&n) {
                     return Ty::Class(k.clone());
                 }
+                // `Box<string>`, which is a class of its own: one field list,
+                // one vtable and one set of methods per set of arguments.
+                if self.generic_classes[file].contains_key(&n) {
+                    let written: Vec<&'a TSType<'a>> = match &r.type_arguments {
+                        Some(a) => a.params.iter().collect(),
+                        None => Vec::new(),
+                    };
+                    return self.class_ref(r.span, &n, &written).unwrap_or(Ty::Num);
+                }
                 // An alias written in another file names types in that file's
                 // scope, so it is resolved there rather than here.
                 if let Some((from, body)) = self.aliases[file].get(&n).copied() {
@@ -2687,31 +2701,53 @@ impl<'a> Infer<'a> {
                 continue;
             }
             let local = (*local).to_string();
+            // A `class C<T>` has no layout and no name at run time: what a
+            // program gets is one class per set of arguments it writes, so
+            // the declaration is kept whole and nothing is filed under `C`.
+            if let Some(ps) = &class.type_parameters {
+                // A static is one variable the class owns, and in JavaScript
+                // there is one class however many type arguments a program
+                // writes. Monomorphising gives each instantiation its own, so
+                // `Counter.made` would count one instantiation's objects
+                // rather than all of them: that is a divergence, so it is
+                // refused by name instead.
+                for el in &class.body.body {
+                    let what = match el {
+                        ClassElement::StaticBlock(_) => Some("a static block".to_string()),
+                        ClassElement::PropertyDefinition(p) if p.r#static => {
+                            Some(format!("`{}`", field_name(&p.key).unwrap_or_default()))
+                        }
+                        ClassElement::MethodDefinition(m) if m.r#static => {
+                            Some(format!("`{}`", prop_name(&m.key).unwrap_or_default()))
+                        }
+                        _ => None,
+                    };
+                    if let Some(what) = what {
+                        self.err(
+                            el.span(),
+                            format!(
+                                "{what} is a static on the generic class `{local}`, which is \
+                                 one class per set of type arguments here and one class in \
+                                 JavaScript: a static would not be shared the way node's is"
+                            ),
+                        );
+                    }
+                }
+                self.generic_classes[file].insert(
+                    local.clone(),
+                    crate::infer::GenericClass {
+                        file: self.file,
+                        name: local,
+                        params: type_params_of(ps),
+                        decl: class,
+                    },
+                );
+                continue;
+            }
             let name = self.unique(&local);
             self.a.class_scope[file].insert(local, name.clone());
             self.a.class_order.push(name.clone());
-            self.a.classes.insert(
-                name.clone(),
-                ClassInfo {
-                    name,
-                    base: None,
-                    vslots: vec![],
-                    abstract_members: vec![],
-                    is_abstract: false,
-                    polymorphic: false,
-                    getters: HashMap::default(),
-                    setters: HashMap::default(),
-                    statics: vec![],
-                    static_methods: HashMap::default(),
-                    fields: vec![],
-                    methods: HashMap::default(),
-                    ctor: None,
-                    has_ctor: false,
-                    ctor_repr: vec![],
-                    ctor_min: 0,
-                    size: 0,
-                },
-            );
+            self.a.classes.insert(name.clone(), blank_class(name));
         }
 
     }
@@ -2722,26 +2758,70 @@ impl<'a> Infer<'a> {
         // Bases are recorded before members so a subclass may be declared
         // before the class it extends.
         for (class, local) in &classes {
-            let Some(h) = &class.heritage else { continue };
             let Some(name) = self.class_key(local).cloned() else { continue };
-            let Expression::Identifier(sup) = &h.expression else {
-                self.err(class.span, "a base class must be named directly");
-                continue;
-            };
-            let Some(base) = self.class_key(sup.name.as_str()).cloned() else {
-                self.err(class.span, format!("unknown base class `{}`", sup.name));
-                continue;
-            };
-            if let Some(c) = self.a.classes.get_mut(&name) {
-                c.base = Some(base.clone());
-                c.polymorphic = true;
-            }
-            if let Some(b) = self.a.classes.get_mut(&base) {
-                b.polymorphic = true;
-            }
+            self.record_base(class, &name);
         }
         for (class, local) in &classes {
             let Some(name) = self.class_key(local).cloned() else { continue };
+            self.define_class(class, local, &name);
+        }
+    }
+
+    /// What a class extends, and the two marks that say a vtable is needed.
+    ///
+    /// A base written `Base<string>` is an instantiation like any other, so
+    /// this is also where a generic class first gets built: the arguments are
+    /// resolved in whatever scope the `extends` was written in, which for a
+    /// `class Sub<T> extends Base<T>` is the instantiation being made.
+    pub(super) fn record_base(&mut self, class: &'a Class<'a>, name: &str) {
+        let Some(h) = &class.heritage else { return };
+        let Expression::Identifier(sup) = &h.expression else {
+            self.err(class.span, "a base class must be named directly");
+            return;
+        };
+        let local = sup.name.as_str();
+        let base = match self.class_key(local).cloned() {
+            Some(k) => k,
+            None => {
+                let file = self.file as usize;
+                let Some(g) = self.generic_classes[file].get(local).cloned() else {
+                    self.err(class.span, format!("unknown base class `{local}`"));
+                    return;
+                };
+                let written: Vec<&'a TSType<'a>> = match &h.type_arguments {
+                    Some(a) => a.params.iter().collect(),
+                    None => Vec::new(),
+                };
+                let Some(args) =
+                    self.bind_type_args(class.span, local, g.file, &g.params, &written)
+                else {
+                    return;
+                };
+                let Some(k) = self.instantiate_class(class.span, &g, args) else { return };
+                k
+            }
+        };
+        if let Some(c) = self.a.classes.get_mut(name) {
+            c.base = Some(base.clone());
+            c.polymorphic = true;
+        }
+        // A synthesised class has to mark its base itself: the pass that does
+        // it walks the classes the program declares, and an instantiation is
+        // not one of those.
+        if let Some(b) = self.a.classes.get_mut(&base) {
+            b.polymorphic = true;
+        }
+    }
+
+    /// One class's members, against the name its `ClassInfo` is filed under.
+    ///
+    /// Separate from `define_classes` because an instantiation names a class
+    /// the declaration does not: `Box<string>` and `Box<number>` are one piece
+    /// of syntax and two layouts, so what the members are read into comes from
+    /// the caller.
+    pub(super) fn define_class(&mut self, class: &'a Class<'a>, local: &str, name: &str) {
+        let name = name.to_string();
+        {
             // A JavaScript class carries no annotations, so where one is
             // declared beside it the members take their types from there. It
             // is `typed_by` for a class, and the reason it exists is that a
@@ -3031,20 +3111,25 @@ impl<'a> Infer<'a> {
     /// override keeps the slot its base assigned.
     pub(super) fn resolve_hierarchy(&mut self) {
         let order = self.a.class_order.clone();
-        let mut done: HashSet<String> = HashSet::default();
         for name in &order {
-            self.flatten_class(name, &mut done, &mut Vec::new());
+            self.flatten_class(name, &mut Vec::new());
         }
     }
 
-    fn flatten_class(&mut self, name: &str, done: &mut HashSet<String>, chain: &mut Vec<String>) {
-        if done.contains(name) {
+    /// One class merged with its base.
+    ///
+    /// The set of classes already done is on `self` rather than local to the
+    /// walk above, because an instantiation is flattened where it is made and
+    /// that may be before the walk runs at all. Merging one twice would put
+    /// the base's fields in front of a list that already begins with them.
+    pub(super) fn flatten_class(&mut self, name: &str, chain: &mut Vec<String>) {
+        if self.flattened.contains(name) {
             return;
         }
         if chain.iter().any(|c| c == name) {
             let span = Span::default();
             self.err(span, format!("`{name}` inherits from itself"));
-            done.insert(name.to_string());
+            self.flattened.insert(name.to_string());
             return;
         }
         let Some(base) = self.a.classes.get(name).and_then(|c| c.base.clone()) else {
@@ -3055,11 +3140,11 @@ impl<'a> Infer<'a> {
             if let Some(c) = self.a.classes.get_mut(name) {
                 c.vslots = vslots;
             }
-            done.insert(name.to_string());
+            self.flattened.insert(name.to_string());
             return;
         };
         chain.push(name.to_string());
-        self.flatten_class(&base, done, chain);
+        self.flatten_class(&base, chain);
         chain.pop();
 
         let b = self.a.classes[&base].clone();
@@ -3125,7 +3210,7 @@ impl<'a> Infer<'a> {
         slots.append(&mut extra);
         c.vslots = slots;
         c.polymorphic = true;
-        done.insert(name.to_string());
+        self.flattened.insert(name.to_string());
     }
 
     /// Whether `sub` is `base` or inherits from it.
@@ -3752,6 +3837,30 @@ fn opt_if(ty: Ty, n: Nullish) -> Ty {
 }
 
 /// The parameters a declaration takes, as the checker reads them.
+/// A class with its name and nothing else, for a declaration whose members
+/// have not been read yet.
+pub(super) fn blank_class(name: String) -> ClassInfo {
+    ClassInfo {
+        name,
+        base: None,
+        vslots: vec![],
+        abstract_members: vec![],
+        is_abstract: false,
+        polymorphic: false,
+        getters: HashMap::default(),
+        setters: HashMap::default(),
+        statics: vec![],
+        static_methods: HashMap::default(),
+        fields: vec![],
+        methods: HashMap::default(),
+        ctor: None,
+        has_ctor: false,
+        ctor_repr: vec![],
+        ctor_min: 0,
+        size: 0,
+    }
+}
+
 fn type_params_of<'a>(
     ps: &'a TSTypeParameterDeclaration<'a>,
 ) -> Vec<crate::infer::TypeParam<'a>> {

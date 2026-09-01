@@ -1271,7 +1271,10 @@ impl<'a> Builder<'a> {
         let bound = match binding {
             BindingPattern::BindingIdentifier(id) => {
                 let Some(sym) = self.sym_of(id) else { return Ok(()) };
-                let var_ty = self.a.var_ty.get(&sym).cloned().unwrap_or(elem.clone());
+                let var_ty = match self.var_ty(sym) {
+                    Ty::Void => elem.clone(),
+                    t => t,
+                };
                 let var_repr = self.var_repr(sym);
                 let l = self.body.new_local(var_ty.clone(), var_repr, Some(id.name.to_string()));
                 self.vars.insert(sym, l);

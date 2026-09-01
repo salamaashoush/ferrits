@@ -18,7 +18,7 @@ impl<'a> Infer<'a> {
     ) -> Ty {
         let Some(args) = self.type_args_for(c, g) else { return Ty::Num };
         let over = self.layout_overrides(c, g, &args);
-        let Some(key) = self.instantiate_fn(c.span, g, args, &over) else { return Ty::Num };
+        let Some(key) = self.instantiate_fn(g, args, &over) else { return Ty::Num };
         let scope = self.scope;
         self.a.call_target.insert((scope, c.node_id()), key.clone());
         let Some(sig) = self.a.fns.get(&key).cloned() else { return Ty::Num };
@@ -155,7 +155,7 @@ impl<'a> Infer<'a> {
                 body: None,
             },
         };
-        self.instantiate_fn(c.span, &g, HashMap::default(), &over)
+        self.instantiate_fn(&g, HashMap::default(), &over)
     }
 
     /// Whether every field the wanted layout names is in this one, at the same
@@ -192,24 +192,53 @@ impl<'a> Infer<'a> {
         c: &'a CallExpression<'a>,
         g: &GenericFn<'a>,
     ) -> Option<HashMap<String, Ty>> {
-        let mut out: HashMap<String, Ty> = HashMap::default();
         let written: Vec<&'a TSType<'a>> = match &c.type_arguments {
             Some(a) => a.params.iter().collect(),
             None => Vec::new(),
         };
-        for (p, w) in g.params.iter().zip(&written) {
+        self.read_type_args(
+            c.span,
+            &g.name,
+            &g.params,
+            g.file,
+            &written,
+            &g.decl.params.items,
+            &c.arguments,
+        )
+    }
+
+    /// What each type parameter is, from what was written and what was passed.
+    ///
+    /// One place for a call and for a `new`: a constructor's parameters say
+    /// where a class's arguments appear exactly as a function's do, and a
+    /// class that reads them differently would be a second rule for the same
+    /// question.
+    pub(super) fn read_type_args(
+        &mut self,
+        span: Span,
+        gname: &str,
+        gparams: &[TypeParam<'a>],
+        gfile: FileId,
+        written: &[&'a TSType<'a>],
+        decl_params: &'a [FormalParameter<'a>],
+        arguments: &'a [Argument<'a>],
+    ) -> Option<HashMap<String, Ty>> {
+        let mut out: HashMap<String, Ty> = HashMap::default();
+        for (p, w) in gparams.iter().zip(written) {
             let t = self.resolve(w);
             out.insert(p.name.clone(), t);
         }
-        if out.len() < g.params.len() {
-            let names: Vec<String> = g.params.iter().map(|p| p.name.clone()).collect();
+        let g_params = gparams;
+        let g_name = gname;
+        let g_file = gfile;
+        if out.len() < g_params.len() {
+            let names: Vec<String> = g_params.iter().map(|p| p.name.clone()).collect();
             // `<const T>` asks that what is read here keeps the literal types
             // the value was written with. It is a property of the parameter
             // rather than of the position, and every parameter of one call is
             // read in one pass, so the whole pass is under it where any
             // parameter still to be settled is `const`.
-            let want_const = g
-                .params
+            let want_const = g_params
                 .iter()
                 .any(|p| p.is_const && !out.contains_key(&p.name));
             // Quietly: this pass is working out what `T` is, and `tc_sig_call`
@@ -223,30 +252,30 @@ impl<'a> Infer<'a> {
             // the mapped type over it and an `ArgDef` for the code that walks
             // the record.
             let mut entry: HashMap<String, Ty> = HashMap::default();
-            for p in &g.params {
+            for p in g_params {
                 if !p.is_const || out.contains_key(&p.name) {
                     continue;
                 }
                 let Some(cst) = p.constraint else { continue };
                 let save = self.file;
-                self.file = g.file;
+                self.file = g_file;
                 let t = self.resolve(cst);
                 self.file = save;
                 if matches!(t.inner(), Ty::Dict(_)) {
                     entry.insert(p.name.clone(), t.clone());
                 }
             }
-            for (i, param) in g.decl.params.items.iter().enumerate() {
+            for (i, param) in decl_params.iter().enumerate() {
                 let Some(ann) = param.type_annotation.as_ref() else { continue };
-                let Some(arg) = c.arguments.get(i).and_then(|a| a.as_expression()) else {
+                let Some(arg) = arguments.get(i).and_then(|a| a.as_expression()) else {
                     continue;
                 };
-                self.unify_arg(&ann.type_annotation, arg, &names, g.file, &entry, &mut out);
+                self.unify_arg(&ann.type_annotation, arg, &names, g_file, &entry, &mut out);
             }
             self.const_ctx = saved;
             self.quiet = quiet;
         }
-        for p in &g.params {
+        for p in g_params {
             if out.contains_key(&p.name) {
                 continue;
             }
@@ -254,17 +283,17 @@ impl<'a> Infer<'a> {
             // constraint, which is what the declaration says it may be.
             if let Some(cst) = p.constraint {
                 let save = self.file;
-                self.file = g.file;
+                self.file = g_file;
                 let t = self.resolve(cst);
                 self.file = save;
                 out.insert(p.name.clone(), t);
                 continue;
             }
             self.err(
-                c.span,
+                span,
                 format!(
-                    "`{}` cannot tell what `{}` is here; write it as `{}<...>(...)`",
-                    g.name, p.name, g.name
+                    "`{g_name}` cannot tell what `{}` is here; write it as `{g_name}<...>`",
+                    p.name
                 ),
             );
             return None;
@@ -436,7 +465,6 @@ impl<'a> Infer<'a> {
     /// it emits.
     fn instantiate_fn(
         &mut self,
-        span: Span,
         g: &GenericFn<'a>,
         args: HashMap<String, Ty>,
         over: &[(usize, Ty)],
@@ -447,24 +475,6 @@ impl<'a> Infer<'a> {
         let mut key: Vec<Ty> =
             g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
         key.extend(over.iter().map(|(_, t)| t.clone()));
-        // A type argument decides the layout of everything in the body that
-        // mentions it, and a `number` there would decide how a local is held
-        // as well, which the representation fixpoint has already answered for
-        // the first instantiation. Naming it is the answer until that fixpoint
-        // is per instantiation too.
-        for (p, t) in g.params.iter().zip(key.iter()) {
-            if !t.is_ptr() {
-                self.err(
-                    span,
-                    format!(
-                        "`{}` cannot be instantiated with `{t}` for `{}` yet: a type \
-                         argument has to be one this compiler holds as a pointer",
-                        g.name, p.name
-                    ),
-                );
-                return None;
-            }
-        }
         let id = (g.file, g.name.clone(), key.clone());
         if let Some(k) = self.fn_instances.get(&id) {
             return Some(k.clone());
@@ -473,15 +483,17 @@ impl<'a> Infer<'a> {
         // program's own maps: with one instantiation it is an ordinary
         // function, and everything downstream, the representation fixpoint and
         // the bounds analysis among them, sees it as one. A second set gets a
-        // scope of its own, and its reads fall back to the first, which is
-        // sound because a type argument is a pointer and so cannot change how
-        // a number in the body is held.
+        // scope of its own, and its reads fall back to the first. That
+        // fallback can only make a value wider, `var_repr` holding nothing but
+        // demotions, so an instantiation whose `T` is a `number` is held as a
+        // double where either instantiation needs one and never the other way
+        // round.
         let seen = self
             .fn_instances
             .keys()
             .filter(|(f, n, _)| *f == g.file && *n == g.name)
             .count();
-        let scope = if seen == 0 { 0 } else { self.a.instances.len() as u32 + 1 };
+        let scope = if seen == 0 { 0 } else { self.fresh_scope() };
         let mangled = format!(
             "{}${}",
             g.name,
@@ -534,6 +546,189 @@ impl<'a> Infer<'a> {
         Some(name)
     }
 
+    /// A scope number nothing else is using, for a body whose types cannot
+    /// live in the program's own maps.
+    pub(super) fn fresh_scope(&mut self) -> u32 {
+        self.scope_n += 1;
+        self.scope_n
+    }
+
+    /// The class one set of type arguments produces, by the name everything
+    /// downstream calls it.
+    ///
+    /// `Box<number>` and `Box<string>` are two classes: two field lists at two
+    /// sets of offsets, two vtables where there is a hierarchy, and two of
+    /// every method over them. Nothing is shared and nothing is boxed to fit a
+    /// shape it does not have, which is the whole reason a type parameter is
+    /// resolved here rather than erased.
+    pub(super) fn instantiate_class(
+        &mut self,
+        span: Span,
+        g: &GenericClass<'a>,
+        args: HashMap<String, Ty>,
+    ) -> Option<String> {
+        let key: Vec<Ty> =
+            g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
+        if key.len() != g.params.len() {
+            self.err(span, format!("`{}` needs every type argument here", g.name));
+            return None;
+        }
+        let id = (g.file, g.name.clone(), key.clone());
+        if let Some(k) = self.class_instances.get(&id) {
+            return Some(k.clone());
+        }
+        // A class whose own field mentions itself through a parameter that
+        // grows never bottoms out, and each round is a whole layout rather
+        // than a lookup. The chain is named rather than searched to the end.
+        if self.type_params.len() > 32 {
+            self.err(span, format!("`{}` instantiates itself without end", g.name));
+            return None;
+        }
+        let mangled = format!(
+            "{}${}",
+            g.name,
+            key.iter()
+                .map(|t| sanitise_name(&format!("{}", self.a.show(t))))
+                .collect::<Vec<_>>()
+                .join(".")
+        );
+        let name = self.unique(&mangled);
+        // Filed before the members are read, so a class holding one of itself
+        // finds the name rather than instantiating again.
+        self.class_instances.insert(id, name.clone());
+        self.a.class_order.push(name.clone());
+        self.a.classes.insert(name.clone(), super::decl::blank_class(name.clone()));
+
+        let save_file = self.file;
+        let save_params = std::mem::take(&mut self.type_params);
+        self.file = g.file;
+        self.type_params.push(args.clone());
+        self.record_base(g.decl, &name);
+        self.define_class(g.decl, &g.name, &name);
+        self.type_params.pop();
+        self.type_params = save_params;
+        self.file = save_file;
+
+        // Where the declarations are still being collected this runs before
+        // `resolve_hierarchy` and where a use is being typed it runs long
+        // after, so the merge happens here either way and `flattened` is what
+        // stops it happening twice.
+        self.flatten_class(&name, &mut Vec::new());
+
+        // The first instantiation types into the program's own maps, so a
+        // class with one of them costs nothing extra and everything
+        // downstream sees it as a class the program declared.
+        let seen = self
+            .class_instances
+            .keys()
+            .filter(|(f, n, _)| *f == g.file && *n == g.name)
+            .count();
+        let scope = if seen <= 1 { 0 } else { self.fresh_scope() };
+        self.a.class_instances.push(ClassInstance {
+            file: g.file,
+            node: g.decl.node_id(),
+            scope,
+            key: name.clone(),
+        });
+        self.pending_classes.push((g.clone(), args, scope, name.clone()));
+        Some(name)
+    }
+
+    /// The generic class a name reaches, wherever it was declared.
+    pub(super) fn generic_class(&self, name: &str) -> Option<GenericClass<'a>> {
+        self.generic_classes[self.file as usize].get(name).cloned()
+    }
+
+    /// The generic class a `new` names, if it names one.
+    ///
+    /// A class the program declared without parameters is not one of these
+    /// and goes through `new_target`, which answers a key rather than a
+    /// declaration.
+    fn new_generic(&mut self, callee: &'a Expression<'a>) -> Option<GenericClass<'a>> {
+        match callee {
+            Expression::Identifier(id) => {
+                let local = id.name.as_str();
+                if self.class_key(local).is_some() {
+                    return None;
+                }
+                self.generic_class(local)
+            }
+            Expression::StaticMemberExpression(m) => {
+                let Dep::File(f) = self.module_of(&m.object)? else { return None };
+                let prop = m.property.name.as_str();
+                self.exports[f as usize].get(prop)?.generic_class.clone()
+            }
+            _ => None,
+        }
+    }
+
+    /// The class `new C<...>(...)` builds, from what was written and what the
+    /// constructor was handed.
+    pub(super) fn new_class(&mut self, n: &'a NewExpression<'a>) -> Option<Option<String>> {
+        let g = self.new_generic(&n.callee)?;
+        let written: Vec<&'a TSType<'a>> = match &n.type_arguments {
+            Some(a) => a.params.iter().collect(),
+            None => Vec::new(),
+        };
+        // A constructor's parameters are where the arguments are read from,
+        // exactly as a function's are. A class with none says nothing, so the
+        // arguments have to be written or come from a default.
+        let ctor = g.decl.body.body.iter().find_map(|el| {
+            let ClassElement::MethodDefinition(m) = el else { return None };
+            (m.kind == MethodDefinitionKind::Constructor).then_some(&m.value.params.items)
+        });
+        let empty: &'a [FormalParameter<'a>] = &[];
+        let save = self.file;
+        let args = self.read_type_args(
+            n.span,
+            &g.name,
+            &g.params,
+            g.file,
+            &written,
+            ctor.map(|c| c.as_slice()).unwrap_or(empty),
+            &n.arguments,
+        );
+        self.file = save;
+        let Some(args) = args else { return Some(None) };
+        Some(self.instantiate_class(n.span, &g, args))
+    }
+
+    /// `C<A, B>` in a type position.
+    pub(super) fn class_ref(
+        &mut self,
+        span: Span,
+        name: &str,
+        written: &[&'a TSType<'a>],
+    ) -> Option<Ty> {
+        let g = self.generic_class(name)?;
+        let args = self.bind_type_args(span, name, g.file, &g.params, written)?;
+        Some(Ty::Class(self.instantiate_class(span, &g, args)?))
+    }
+
+    /// Types every class body an instantiation asked for, and every body those
+    /// ask for in turn.
+    pub(super) fn drain_class_instances(&mut self) {
+        let mut guard = 0;
+        while let Some((g, args, scope, name)) = self.pending_classes.pop() {
+            guard += 1;
+            if guard > 4096 {
+                self.err(g.decl.span, format!("`{}` instantiates itself without end", g.name));
+                return;
+            }
+            let save_file = self.file;
+            let save_scope = self.scope;
+            let save_params = std::mem::take(&mut self.type_params);
+            self.file = g.file;
+            self.scope = scope;
+            self.type_params.push(args);
+            self.tc_class_body(g.decl, &name);
+            self.type_params.pop();
+            self.type_params = save_params;
+            self.scope = save_scope;
+            self.file = save_file;
+        }
+    }
+
     /// Types every body a call site asked for, and every body those ask for in
     /// turn. A generic function calling another is why this is a queue.
     pub(super) fn drain_instances(&mut self) {
@@ -581,39 +776,4 @@ fn param_named(t: &TSType<'_>, names: &[String]) -> Option<String> {
     names.iter().any(|p| p == n).then(|| n.to_string())
 }
 
-impl Infer<'_> {
-    /// The representations every instantiation of one declaration shares.
-    ///
-    /// They are the same body and a type argument has to be pointer-shaped, so
-    /// how a number in it is held cannot depend on which instantiation this
-    /// is. The fixpoint walks the first; this is what hands its answer to the
-    /// others, and what stops a caller of the second reading an `i64` as a
-    /// `double`.
-    pub(super) fn unify_instance_reprs(&mut self) {
-        let mut first: HashMap<NodeId, (Vec<Repr>, Repr)> = HashMap::default();
-        for inst in &self.a.instances {
-            if inst.scope != 0 {
-                continue;
-            }
-            if let Some(sig) = self.a.fns.get(&inst.key) {
-                first.insert(inst.node, (sig.param_repr.clone(), sig.ret_repr));
-            }
-        }
-        let rest: Vec<(String, NodeId)> = self
-            .a
-            .instances
-            .iter()
-            .filter(|i| i.scope != 0)
-            .map(|i| (i.key.clone(), i.node))
-            .collect();
-        for (key, node) in rest {
-            let Some((params, ret)) = first.get(&node).cloned() else { continue };
-            let Some(sig) = self.a.fns.get_mut(&key) else { continue };
-            if sig.param_repr != params || sig.ret_repr != ret {
-                sig.param_repr = params;
-                sig.ret_repr = ret;
-                self.changed = true;
-            }
-        }
-    }
-}
+

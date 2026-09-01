@@ -123,12 +123,27 @@ impl<'a> Builder<'a> {
     /// which. The fall-back is what the first set found, which is what
     /// everything outside a generic body has.
     pub(in crate::build) fn node_ty(&self, id: NodeId) -> Ty {
+        self.node_ty_opt(id).unwrap_or(Ty::Void)
+    }
+
+    /// The same question where the absence is the answer: a node nothing
+    /// typed is not a node that turned out to be `void`.
+    pub(in crate::build) fn node_ty_opt(&self, id: NodeId) -> Option<Ty> {
         if self.scope != 0 {
             if let Some(t) = self.a.scoped_ty.get(&(self.scope, id)) {
-                return t.clone();
+                return Some(t.clone());
             }
         }
-        self.a.ty.get(&id).cloned().unwrap_or(Ty::Void)
+        self.a.ty.get(&id).cloned()
+    }
+
+    pub(in crate::build) fn node_repr_opt(&self, id: NodeId) -> Option<Repr> {
+        if self.scope != 0 {
+            if let Some(r) = self.a.scoped_repr.get(&(self.scope, id)) {
+                return Some(*r);
+            }
+        }
+        self.a.repr.get(&id).copied()
     }
 
     /// How a variable is held. One place decides, because a caller defaulting
@@ -141,6 +156,11 @@ impl<'a> Builder<'a> {
     /// form and turns a benchmark that finished instantly into a hundred
     /// million float iterations.
     pub(in crate::build) fn var_repr(&self, sym: SymbolId) -> Repr {
+        if self.scope != 0 {
+            if let Some(r) = self.a.scoped_var_repr.get(&(self.scope, sym)) {
+                return *r;
+            }
+        }
         self.a.var_repr.get(&sym).copied().unwrap_or(Repr::Int)
     }
 

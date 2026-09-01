@@ -18,7 +18,7 @@ impl<'a> Builder<'a> {
         body: LamBody<'a>,
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
-        let Some(lam) = self.a.lambdas.get(&node).cloned() else {
+        let Some(lam) = self.a.lambdas.get(&(self.scope, node)).cloned() else {
             return err(self.file, span, "this function value is not supported yet in the MIR builder");
         };
 

@@ -325,7 +325,32 @@ impl<'a> Infer<'a> {
     }
 
     fn tc_class(&mut self, class: &'a Class<'a>, name: &str) {
+        // A generic one has no members and no layout of its own: each set of
+        // type arguments something wrote is typed separately, from the queue
+        // `drain_class_instances` walks.
+        if class.type_parameters.is_some() {
+            return;
+        }
         let Some(cname) = self.class_key(name).cloned() else { return };
+        self.tc_class_body(class, &cname);
+    }
+
+    /// One class body, against the name its members were read into.
+    ///
+    /// Separate from `tc_class` because an instantiation names a class the
+    /// declaration does not: two of them are one piece of syntax and two sets
+    /// of types, so what the bodies are checked against comes from the caller.
+    pub(super) fn tc_class_body(&mut self, class: &'a Class<'a>, cname: &str) {
+        let cname = cname.to_string();
+        // What one member proved about `this` says nothing about the next: a
+        // method runs when it is called, not after whichever member happens to
+        // be written above it. Without this, `set(x) { this.v = x }` narrowed
+        // `this.v` to a `string` and every member after it read one, so a
+        // sibling returning `this.v` as a `string` was accepted and answered
+        // null. A body of its own clears the slate the same way in
+        // `tc_body_of`; a class member had no such place until there were two
+        // instantiations of one class to walk and the leak crossed them.
+        let outer = std::mem::take(&mut self.narrowed);
         for el in &class.body.body {
             if let ClassElement::PropertyDefinition(p) = el {
                 if let Some(v) = &p.value {
@@ -363,10 +388,20 @@ impl<'a> Infer<'a> {
                 continue;
             }
             let ClassElement::MethodDefinition(m) = el else { continue };
+            let saved = std::mem::take(&mut self.narrowed);
+            self.tc_class_member(m, &cname);
+            self.narrowed = saved;
+        }
+        self.narrowed = outer;
+    }
+
+    fn tc_class_member(&mut self, m: &'a MethodDefinition<'a>, cname: &str) {
+        let cname = cname.to_string();
+        {
             let f = &m.value;
             if m.r#static {
-                let Some(mname) = prop_name(&m.key) else { continue };
-                let Some(key) = self.a.static_key(&cname, &mname) else { continue };
+                let Some(mname) = prop_name(&m.key) else { return };
+                let Some(key) = self.a.static_key(&cname, &mname) else { return };
                 let sig = self.a.fns[&key].clone();
                 self.bind_params(&f.params, &sig.params);
                 let prev = self.cur_fn.replace(FnKey::Free(key));
@@ -381,7 +416,7 @@ impl<'a> Infer<'a> {
                     }
                 }
                 self.cur_fn = prev;
-                continue;
+                return;
             }
             self.this_sym.push(Ty::Class(cname.clone()));
             self.cur_class = Some(cname.clone());
@@ -389,17 +424,17 @@ impl<'a> Infer<'a> {
                 MethodDefinitionKind::Constructor => {
                     let params = self.a.classes[&cname].ctor.clone().unwrap_or_default();
                     self.bind_params(&f.params, &params);
-                    let prev = self.cur_fn.replace(FnKey::Ctor(cname.clone()));
+                    let prev = self.cur_fn.replace(FnKey::Ctor(cname));
                     if let Some(b) = &f.body {
                         self.tc_seq(&b.statements);
                     }
                     self.cur_fn = prev;
                 }
                 MethodDefinitionKind::Method => {
-                    let Some(mname) = field_name(&m.key) else { continue };
+                    let Some(mname) = field_name(&m.key) else { return };
                     let sig = self.a.classes[&cname].methods[&mname].clone();
                     self.bind_params(&f.params, &sig.params);
-                    let prev = self.cur_fn.replace(FnKey::Method(cname.clone(), mname.clone()));
+                    let prev = self.cur_fn.replace(FnKey::Method(cname, mname));
                     if let Some(b) = &f.body {
                         self.tc_seq(&b.statements);
                         let answered = {
@@ -416,7 +451,7 @@ impl<'a> Infer<'a> {
                     let Some(pname) = prop_name(&m.key) else {
                         self.cur_class = None;
                         self.this_sym.pop();
-                        continue;
+                        return;
                     };
                     let table = if m.kind == MethodDefinitionKind::Get {
                         self.a.classes[&cname].getters.get(&pname).cloned()
@@ -426,12 +461,12 @@ impl<'a> Infer<'a> {
                     let Some(sig) = table else {
                         self.cur_class = None;
                         self.this_sym.pop();
-                        continue;
+                        return;
                     };
                     self.bind_params(&f.params, &sig.params);
                     let prev = self
                         .cur_fn
-                        .replace(FnKey::Method(cname.clone(), format!("$acc.{pname}")));
+                        .replace(FnKey::Method(cname, format!("$acc.{pname}")));
                     if let Some(b) = &f.body {
                         self.tc_seq(&b.statements);
                     }
@@ -1157,7 +1192,7 @@ impl<'a> Infer<'a> {
                     .unwrap_or(Ty::Void)
             }
             Some(FnKey::Lambda(n)) => {
-                self.a.lambdas.get(n).map(|l| l.ret.clone()).unwrap_or(Ty::Void)
+                self.lam(*n).map(|l| l.ret.clone()).unwrap_or(Ty::Void)
             }
         }
     }

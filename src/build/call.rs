@@ -203,7 +203,7 @@ impl<'a> Builder<'a> {
                     // written out: the rest array collects it with a loop.
                     // The checker has already refused one that lands anywhere
                     // else.
-                    let at = self.a.ty.get(&sp.argument.node_id()).cloned();
+                    let at = self.node_ty_opt(sp.argument.node_id());
                     if at.as_ref().is_some_and(|t| matches!(t.inner(), Ty::Array(_))) {
                         out.push(ArgSrc::Rest(&sp.argument));
                         continue;
@@ -526,7 +526,7 @@ impl<'a> Builder<'a> {
                             // payload arrives zeroed. `examples/divergent/
                             // array_holes.ts` records what that means for a
                             // slot nothing wrote.
-                            if let Some(Ty::Shape(i)) = self.a.ty.get(&e.node_id()).map(Ty::inner) {
+                            if let Some(Ty::Shape(i)) = self.node_ty_opt(e.node_id()).as_ref().map(Ty::inner) {
                                 let shape = self.a.shapes[*i as usize].clone();
                                 if shape.fields.len() == 1 && shape.fields[0].name == "length" {
                                     let Ty::Array(elem) = ty.inner().clone() else {
@@ -668,7 +668,7 @@ impl<'a> Builder<'a> {
                 // its function half is called through the closure that
                 // narrowing reads out of the tagged word, so the read is the
                 // ordinary one rather than the declaration's.
-                let narrowed = self.a.ty.get(&id.node_id()).cloned();
+                let narrowed = self.node_ty_opt(id.node_id());
                 if !matches!(self.body.ty_of(l).inner(), Ty::Fn(_))
                     && narrowed.as_ref().is_some_and(|t| matches!(t.inner(), Ty::Fn(_)))
                 {

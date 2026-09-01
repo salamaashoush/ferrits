@@ -809,7 +809,16 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn tc_new(&mut self, n: &'a NewExpression<'a>, hint: Option<&Ty>) -> Ty {
-        let Some(cname) = self.new_target(&n.callee, n.span) else { return Ty::Num };
+        // `new Box<string>(...)`, where the class the arguments name is built
+        // here if this is the first time anything asked for it.
+        let cname = match self.new_class(n) {
+            Some(Some(k)) => k,
+            Some(None) => return Ty::Num,
+            None => match self.new_target(&n.callee, n.span) {
+                Some(k) => k,
+                None => return Ty::Num,
+            },
+        };
         // Every construction site, for the analysis that turns a hierarchy
         // with one concrete member into a direct call.
         self.a.instantiated.insert(cname.clone());

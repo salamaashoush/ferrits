@@ -527,8 +527,14 @@ pub struct Analysis {
     pub described: Vec<Ty>,
     /// Unions with no layout in common, indexed by `Ty::Sum`.
     pub sums: Vec<SumInfo>,
-    /// One entry per arrow function or function expression.
-    pub lambdas: HashMap<NodeId, Lambda>,
+    /// One entry per arrow function or function expression, under the
+    /// instantiation it was typed in.
+    ///
+    /// The scope is what a lambda written inside a generic body needs: two
+    /// instantiations are one piece of syntax, so one `NodeId` names two
+    /// lifted functions and the emitter would define the second over the
+    /// first. Scope zero is the program's own.
+    pub lambdas: HashMap<(u32, NodeId), Lambda>,
     /// Captured variables that are also assigned, so they live in a heap cell
     /// shared between the closure and the frame that declared them.
     pub boxed: HashSet<SymbolId>,
@@ -574,9 +580,17 @@ pub struct Analysis {
     pub scoped_ty: HashMap<(u32, NodeId), Ty>,
     pub scoped_repr: HashMap<(u32, NodeId), Repr>,
     pub scoped_var_ty: HashMap<(u32, SymbolId), Ty>,
+    /// How a variable declared inside an instantiated body holds its
+    /// `number`. A module global is not in here: it is one variable whichever
+    /// instantiation reads it, so it keeps its answer in `var_repr`.
+    pub scoped_var_repr: HashMap<(u32, SymbolId), Repr>,
     /// Every instantiation a call site asked for, in the order they were
     /// asked. The builder emits one body each.
     pub instances: Vec<FnInstance>,
+    /// Every instantiation of a generic class the program asked for. The
+    /// builder emits its constructor and its methods, exactly as it does for a
+    /// class the program declared without parameters.
+    pub class_instances: Vec<ClassInstance>,
     /// The instantiation each call to a generic function resolved to, by the
     /// call's node and the scope it was typed in.
     ///
@@ -729,6 +743,35 @@ impl<'a> GenericFn<'a> {
 /// node is the declaration, which is how the builder finds the syntax again.
 #[derive(Clone)]
 pub struct FnInstance {
+    pub file: FileId,
+    pub node: NodeId,
+    pub scope: u32,
+    pub key: String,
+}
+
+/// A `class C<T> { ... }`, kept whole until something says what `T` is.
+///
+/// There is no `C` at run time and no layout for one: `C<number>` and
+/// `C<string>` hold different things at different offsets and have different
+/// methods over them, so what the program gets is one class per set of
+/// arguments it actually wrote.
+#[derive(Clone)]
+pub struct GenericClass<'a> {
+    /// The file the declaration is read and resolved in.
+    pub file: FileId,
+    /// The name before mangling, which is what an error message says.
+    pub name: String,
+    pub params: Vec<TypeParam<'a>>,
+    pub decl: &'a Class<'a>,
+}
+
+/// One instantiation of a generic class.
+///
+/// The same three questions `FnInstance` answers, for the bodies a class
+/// carries: which syntax, under which set of type arguments, and by what name
+/// the emitter defines them.
+#[derive(Clone)]
+pub struct ClassInstance {
     pub file: FileId,
     pub node: NodeId,
     pub scope: u32,
@@ -895,6 +938,7 @@ pub struct Export<'a> {
     generic_alias: Option<GenericAlias<'a>>,
     generic_shape: Option<(FileId, &'a TSInterfaceDeclaration<'a>)>,
     generic_fn: Option<GenericFn<'a>>,
+    generic_class: Option<GenericClass<'a>>,
     var: Option<SymbolId>,
     enumeration: Option<String>,
     /// `export * as ns from "./m"`.
@@ -910,6 +954,7 @@ impl Export<'_> {
             && self.generic_alias.is_none()
             && self.generic_shape.is_none()
             && self.generic_fn.is_none()
+            && self.generic_class.is_none()
             && self.var.is_none()
             && self.enumeration.is_none()
             && self.module.is_none()
@@ -921,6 +966,7 @@ impl Export<'_> {
             || self.class.is_some()
             || self.var.is_some()
             || self.generic_fn.is_some()
+            || self.generic_class.is_some()
     }
 }
 
@@ -1056,6 +1102,23 @@ pub struct Infer<'a> {
     /// A `function f<T>(...)`, by name. It has no signature until a call site
     /// says what `T` is, so what is kept is the declaration.
     generic_fns: Vec<HashMap<String, GenericFn<'a>>>,
+    /// A `class C<T> { ... }`, by name. There is no layout until something
+    /// writes `C<string>`, so what is kept is the declaration.
+    generic_classes: Vec<HashMap<String, GenericClass<'a>>>,
+    /// The class each `(file, name, arguments)` already produced, so a second
+    /// use with the same arguments names the first one.
+    class_instances: HashMap<(FileId, String, Vec<Ty>), String>,
+    /// Class bodies still to be typed, queued because typing one may ask for
+    /// another: a `Node<T>` holding a `Node<T>` is the shape.
+    pending_classes: Vec<(GenericClass<'a>, HashMap<String, Ty>, u32, String)>,
+    /// The classes whose fields have been merged with their base's. A class
+    /// instantiated while the declarations are still being collected is
+    /// flattened where it is made, so `resolve_hierarchy` has to know not to
+    /// do it a second time.
+    flattened: HashSet<String>,
+    /// The last instantiation scope handed out. Zero is the program's own, so
+    /// the first body that needs one of its own gets one.
+    scope_n: u32,
     /// The instantiation each `(file, name, arguments)` already produced, so a
     /// second call with the same arguments calls the first body.
     fn_instances: HashMap<(FileId, String, Vec<Ty>), String>,
@@ -1263,6 +1326,11 @@ fn analyze_once<'a>(
         generic_aliases: vec![HashMap::default(); n],
         generic_shapes: vec![HashMap::default(); n],
         generic_fns: vec![HashMap::default(); n],
+        generic_classes: vec![HashMap::default(); n],
+        class_instances: HashMap::default(),
+        pending_classes: Vec::new(),
+        flattened: HashSet::default(),
+        scope_n: 0,
         fn_instances: HashMap::default(),
         pending_instances: Vec::new(),
         instantiations: HashMap::default(),
@@ -1383,8 +1451,16 @@ fn analyze_once<'a>(
     inf.each_file(|inf, p| inf.typecheck(p));
     // A generic function's body is typed once per set of type arguments a call
     // site asked for, and typing one may ask for another, so this runs until
-    // the queue is empty rather than as part of the walk.
-    inf.drain_instances();
+    // the queue is empty rather than as part of the walk. A class's members
+    // are the same, and each queue may fill the other: a method may call a
+    // generic function and a generic function may build a class.
+    for _ in 0..64 {
+        inf.drain_class_instances();
+        inf.drain_instances();
+        if inf.pending_classes.is_empty() {
+            break;
+        }
+    }
     if !inf.errors.is_empty() {
         *boxed_out = inf.boxed.borrow().iter().cloned().collect();
         return Err(inf.errors);
@@ -1402,10 +1478,12 @@ fn analyze_once<'a>(
             // function pointer, so they must agree on how a `number` is
             // passed and returned.
             inf.unify_virtual_reprs();
-            // Every instantiation of one generic function is the same body, so
-            // they hold a number the same way. The first is the one the
-            // fixpoint walked; the rest take its answer.
-            inf.unify_instance_reprs();
+            // Every instantiation past the first is a body the walk above
+            // never reaches, the declaration having no name in scope. Each is
+            // walked under the scope it was typed in, so two of them may hold
+            // a number differently: which one they are is what decides it.
+            inf.rp_fn_instances();
+            inf.rp_class_instances();
             if !inf.changed {
                 break;
             }
@@ -1414,6 +1492,8 @@ fn analyze_once<'a>(
     // Final pass records the settled representation of every expression.
     inf.recording = true;
     inf.each_file(|inf, p| inf.repr_pass(p));
+    inf.rp_fn_instances();
+    inf.rp_class_instances();
 
     // Literal string types have done their work: every check that needed to
     // know `"pending"` is not a `Status` has run. From here down they are a
