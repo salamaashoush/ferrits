@@ -1,8 +1,9 @@
 # Generics, functions as values, and what a million entities a frame needs
 
-The four items this file used to ask for are built. What is left is the fifth,
-and the measurement it was gated on has been taken: the numbers are below and
-they are the brief for it.
+The four items this file used to ask for are built, and the fifth turned out to
+be two questions rather than one. What a layout is worth is measured and below.
+What the code that walks it costs is measured against C rather than against the
+engines, and three of the four shapes are now at that ceiling.
 
 The target has not changed. It is a program that walks a million entities every
 frame and does not allocate while it does. Every item is scored against that,
@@ -84,17 +85,17 @@ width rather than an error: it showed as a field holding an integer where a
 `ty_at`, `var_ty_of`, `var_r`, `lam`, or the builder's `node_ty` and
 `node_ty_opt`.
 
-## What is left: the array of values
+## What a data-oriented program costs, and where the ceiling is
 
-A million entities a frame is not a language feature, it is a layout. Three
-programs in `benchmarks/objects/` are the same walk over five million
-particles, laid out three ways, and they are what any design here has to beat.
+A million entities a frame is not a language feature, it is a layout and the
+code that walks it. Three programs in `benchmarks/objects/` are the same walk
+over five million particles, laid out three ways:
 
 ```
                        tsllvm    bun   node   peak RSS
-millions   pointers, allocation order    18     19     58     187 MB
-scattered  pointers, any other order     90    157    305     187 MB
-values     one array per field, no ptrs   7     11     12      82 MB
+millions   pointers, allocation order    17     20     56     187 MB
+scattered  pointers, any other order     84    157    303     187 MB
+values     one array per field, no ptrs   8     11     11      82 MB
 ```
 
 `millions` is the best case for an array of pointers: the objects are walked in
@@ -102,35 +103,36 @@ the order they were allocated, so the prefetcher sees every one of them coming.
 `scattered` is the same array after a fixed permutation, which is what an
 entity array is after a few frames of making and dropping. `values` is the same
 walk with no pointers and no headers in it, written by hand as one
-`Float64Array` per field.
+`Float64Array` per field, and it is a program anyone can write today.
 
-**So the layout is worth 2.4x at best and an order of magnitude in the shape a
-game loop is actually in, at 44% of the memory.** That is the number the
-feature was gated on, and it clears the bar.
+So the packed layout is worth 2.4x at best and an order of magnitude in the
+shape a game loop is actually in, at 44% of the memory. What is not settled is
+whether the compiler should reach it on its own, which would cost an escape and
+identity analysis over every array, a second element ABI, and a rule for when
+`a[i]` is a place rather than a copy.
 
-What it does not settle is whether the compiler should reach that layout on its
-own. The `values` row is a program anyone can write today, and this compiler
-already runs it faster than either engine. What the feature would add is
-writing the entities as objects and getting the packed layout anyway, and that
-costs:
+**The other half is what the code costs, and that is measured against C rather
+than against the engines.** `OPTIMIZATIONS.md` has the table and the work that
+closed it:
 
-- an escape and identity analysis over every array, because an object's
-  identity is only unobservable if nothing compares it, nothing aliases it and
-  nothing lets it out of the array. `rc.rs`'s `confined` answers a neighbouring
-  question about containers and the borrow it licenses is the same one an
-  inline element would need
-- a second element ABI. `ts_array_new` already takes an element size, so the
-  payload is representable, but every helper over it, `push`, `pop`, `slice`,
-  `map`, `sort`, and the release path, has to know the elements are structs
-  with fields to drop
-- a rule for when `a[i]` is a place rather than a copy. `const p = ps[i]` would
-  be a borrow into the payload and `ps[i] = q` a copy into it, which is a
-  different thing from what either means today
-- the five exhaustive matches a new element kind costs, and `just rc` and
-  `just sanitize` as the gates rather than `cargo build`
+| | tsllvm | clang C |
+|---|---|---|
+| an entity update loop over two million objects, twenty passes | 57 ms | 57 ms |
+| one array per field, five million elements, four passes | 8 ms | 7 ms |
+| `fib(40)` | 159 ms | 160 ms |
+| `new` in a loop with a ring and a release | 50 ms | 38 ms |
 
-That is the largest single thing left in this compiler, and the numbers above
-are the reason to do it rather than a guess at one.
+Three things were being paid that the machine was not. An assignment written as
+a statement read the place back to answer with, which is a load on the store it
+had just made. A store into a container took a second reference where the one
+the local held was about to be released. And the bump allocator handed out
+one-megabyte chunks, which is a size no kernel can back with a huge page.
+
+The one still open is the fourth row, and what is left in it is the bounds
+check on `ring[i & 63]`: the length and the payload pointer are reloaded every
+turn because the growth path is a call the optimiser cannot rule out.
+`Analysis::loop_guards` already splits a loop in two for the growth question,
+so the shape a versioned bounds check needs is there.
 
 ## What is already paid for
 
