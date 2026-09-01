@@ -70,83 +70,202 @@ impl<'a> Builder<'a> {
             }
     }
 
+    /// The three things a store into a typed array needs: the payload's local,
+    /// the index, and whether that index is inside the array.
+    ///
+    /// A typed array is fixed length, so a store outside it is dropped: it
+    /// neither grows the array the way `Array` does nor traps the way a checked
+    /// read does.
+    fn typed_index_parts(
+        &mut self,
+        m: &'a ComputedMemberExpression<'a>,
+    ) -> R<(crate::mir::LocalId, Operand, Operand)> {
+        let (orv, ot, or_) = self.expr(&m.object)?;
+        let o = self.materialise(orv, ot, or_);
+        let (irv, it, ir) = self.expr(&m.expression)?;
+        let idx = self.materialise(irv, it, ir);
+        let idx = self.to_int(idx);
+        let Some(base) = o.local() else {
+            return err(
+                self.file,
+                m.span,
+                "this assignment target is not supported yet in the MIR builder",
+            );
+        };
+        let len = self.into_temp(RValue::Len(o), Ty::Num, Repr::Int);
+        let nonneg = self.into_temp(
+            RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let below =
+            self.into_temp(RValue::Binary(BinOp::Lt, idx.clone(), len), Ty::Bool, Repr::Int);
+        let in_range = self.into_temp(
+            RValue::Binary(BinOp::BitAnd, nonneg, below),
+            Ty::Bool,
+            Repr::Int,
+        );
+        Ok((base, idx, in_range))
+    }
+
+    /// Read an element, operate on it, store it back: `b[i] += x` and `b[i]++`
+    /// are the same three steps and differ only in what the right hand side is
+    /// and which of the two values the expression answers.
+    ///
+    /// The read is what makes this more than a store. Outside the array it is
+    /// `undefined`, so the arithmetic is on a NaN and the answer is one, which
+    /// is what node prints for `b[9] += 1`. The whole thing runs in doubles for
+    /// that reason and narrows only on the branch that stores.
+    ///
+    /// `rhs` of `None` is the constant one, which is what `++` and `--` add.
+    /// `want_old` is the postfix form, which answers the value from before.
+    pub(in crate::build) fn typed_index_rmw(
+        &mut self,
+        m: &'a ComputedMemberExpression<'a>,
+        prim: crate::ty::Prim,
+        bin: BinOp,
+        rhs: Option<&'a Expression<'a>>,
+        want_old: bool,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (base, idx, in_range) = self.typed_index_parts(m)?;
+        let old = self.temp(Ty::Num, Repr::F64);
+        let have = self.fresh();
+        let missing = self.fresh();
+        let read = self.fresh();
+        self.terminate(Term::If { cond: in_range.clone(), then: have, else_: missing });
+
+        self.start(have);
+        let load = RValue::Load(Place::Index { base, index: Box::new(idx.clone()) });
+        let (widened, _, _) = self.convert(load, Ty::Num, prim.repr(), &Ty::Num, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(old), widened));
+        self.terminate(Term::Goto(read));
+
+        self.start(missing);
+        self.emit(StmtKind::Assign(
+            Place::Local(old),
+            RValue::Use(Operand::Const(Const::F64(f64::NAN.to_bits()))),
+        ));
+        self.terminate(Term::Goto(read));
+
+        self.start(read);
+        // JavaScript reads the element before it evaluates the right hand
+        // side, so this is where the right hand side goes.
+        let rhs = match rhs {
+            Some(e) => {
+                let (rrv, rt, rr) = self.expr_as(e, &Ty::Num, Repr::F64)?;
+                self.materialise(rrv, rt, rr)
+            }
+            None => Operand::Const(Const::F64(1.0f64.to_bits())),
+        };
+        let res = self.into_temp(
+            RValue::Binary(bin, Operand::Copy(Place::Local(old)), rhs),
+            Ty::Num,
+            Repr::F64,
+        );
+        let stored = self.to_elem(prim, res.clone());
+        let store = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond: in_range, then: store, else_: join });
+        self.start(store);
+        self.emit(StmtKind::Assign(
+            Place::Index { base, index: Box::new(idx) },
+            RValue::Use(stored),
+        ));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        let answer = if want_old { Operand::Copy(Place::Local(old)) } else { res };
+        Ok((RValue::Use(answer), Ty::Num, Repr::F64))
+    }
+
+    /// `this.#n` as a place, for every operator that writes one.
+    ///
+    /// Shared by plain assignment, the compound operators and `++`/`--`: they
+    /// used to be three walks and only two of them knew about a private field,
+    /// so `this.#n += 1` compiled and `this.#n++` did not.
+    pub(in crate::build) fn private_place(
+        &mut self,
+        p: &'a PrivateFieldExpression<'a>,
+    ) -> R<(Place, Ty, Repr)> {
+        let prop = format!("#{}", p.field.name);
+        if let Some(cls) = self.class_value(&p.object) {
+            let Some((owner, f)) = self.a.static_field(&cls, &prop) else {
+                return err(self.file, p.span, format!("`{cls}` has no static `{prop}`"));
+            };
+            let g = crate::infer::Analysis::static_global(&owner, &prop);
+            return Ok((Place::Global(g), f.ty, f.repr));
+        }
+        let (orv, ot, or_) = self.expr(&p.object)?;
+        let o = self.materialise(orv, ot.clone(), or_);
+        let Some(base_local) = o.local() else {
+            return err(self.file, p.span, "this assignment target is not supported yet in the MIR builder");
+        };
+        let Ty::Class(cname) = ot.inner().clone() else {
+            return err(self.file, p.span, format!("`{ot}` has no field `{prop}`"));
+        };
+        let Some(ci) = self.a.classes.get(&cname) else {
+            return err(self.file, p.span, format!("unknown class `{cname}`"));
+        };
+        let Some((index, f)) = ci.field(&prop) else {
+            return err(self.file, p.span, format!("`{cname}` has no field `{prop}`"));
+        };
+        let (fty, frepr) = (f.ty.clone(), f.repr);
+        Ok((
+            Place::Field { base: base_local, index: index as u32, owner: FieldOwner::Class(cname) },
+            fty,
+            frepr,
+        ))
+    }
+
+    /// `a[i]` as a place. `node` is the target's own node, which is what
+    /// `unchecked` was recorded against.
+    pub(in crate::build) fn index_place(
+        &mut self,
+        m: &'a ComputedMemberExpression<'a>,
+        node: oxc_syntax::node::NodeId,
+    ) -> R<(Place, Ty, Repr)> {
+        let (orv, ot, or_) = self.expr(&m.object)?;
+        let o = self.materialise(orv, ot.clone(), or_);
+        let (irv, it, ir) = self.expr(&m.expression)?;
+        let idx = self.materialise(irv, it, ir);
+        let Some(base_local) = o.local() else {
+            return err(self.file, m.span, "this assignment target is not supported yet in the MIR builder");
+        };
+        match ot.inner() {
+            Ty::Array(elem) => {
+                let e = (**elem).clone();
+                let repr = self.elem_r(&e);
+                let idx = self.to_int(idx);
+                // A store past the end grows the array, and growing it moves
+                // the payload, so the call has to stay inside the loop and
+                // every element pointer has to be reloaded after it. Where
+                // `infer.rs` already proved the index inside the array, or the
+                // loop was split on a test that says this array is long
+                // enough, there is nothing to grow.
+                let named = match &m.object {
+                    Expression::Identifier(id) => self.sym_of_ref(id),
+                    _ => None,
+                };
+                let guarded = named.is_some_and(|sy| self.no_grow.contains(&sy));
+                if !guarded && !self.a.unchecked.contains(&node) {
+                    self.ensure_capacity(o, idx.clone());
+                }
+                Ok((Place::Index { base: base_local, index: Box::new(idx) }, e, repr))
+            }
+            other => err(
+                self.file,
+                m.span,
+                format!("assigning into {other} is not supported yet in the MIR builder"),
+            ),
+        }
+    }
+
     fn target_place(&mut self, t: &'a AssignmentTarget<'a>) -> R<(Place, Ty, Repr)> {
         match t {
             AssignmentTarget::AssignmentTargetIdentifier(id) => self.ident_place(id),
-            AssignmentTarget::PrivateFieldExpression(p) => {
-                let prop = format!("#{}", p.field.name);
-                if let Some(cls) = self.class_value(&p.object) {
-                    let Some((owner, f)) = self.a.static_field(&cls, &prop) else {
-                        return err(self.file, p.span, format!("`{cls}` has no static `{prop}`"));
-                    };
-                    let g = crate::infer::Analysis::static_global(&owner, &prop);
-                    return Ok((Place::Global(g), f.ty, f.repr));
-                }
-                let (orv, ot, or_) = self.expr(&p.object)?;
-                let o = self.materialise(orv, ot.clone(), or_);
-                let Some(base_local) = o.local() else {
-                    return err(self.file, p.span, "this assignment target is not supported yet in the MIR builder");
-                };
-                let Ty::Class(cname) = ot.inner().clone() else {
-                    return err(self.file, p.span, format!("`{ot}` has no field `{prop}`"));
-                };
-                let Some(ci) = self.a.classes.get(&cname) else {
-                    return err(self.file, p.span, format!("unknown class `{cname}`"));
-                };
-                let Some((index, f)) = ci.field(&prop) else {
-                    return err(self.file, p.span, format!("`{cname}` has no field `{prop}`"));
-                };
-                let (fty, frepr) = (f.ty.clone(), f.repr);
-                Ok((
-                    Place::Field {
-                        base: base_local,
-                        index: index as u32,
-                        owner: FieldOwner::Class(cname),
-                    },
-                    fty,
-                    frepr,
-                ))
-            }
+            AssignmentTarget::PrivateFieldExpression(p) => self.private_place(p),
             AssignmentTarget::StaticMemberExpression(m) => self.member_place(m),
             AssignmentTarget::ComputedMemberExpression(m) => {
-                let (orv, ot, or_) = self.expr(&m.object)?;
-                let o = self.materialise(orv, ot.clone(), or_);
-                let (irv, it, ir) = self.expr(&m.expression)?;
-                let idx = self.materialise(irv, it, ir);
-                let Some(base_local) = o.local() else {
-                    return err(self.file, m.span, "this assignment target is not supported yet in the MIR builder");
-                };
-                match ot.inner() {
-                    Ty::Array(elem) => {
-                        let e = (**elem).clone();
-                        let repr = self.elem_r(&e);
-                        let idx = self.to_int(idx);
-                        // A store past the end grows the array, and growing it
-                        // moves the payload, so the call has to stay inside the
-                        // loop and every element pointer has to be reloaded
-                        // after it. Where `infer.rs` already proved the index
-                        // inside the array, or the loop was split on a test
-                        // that says this array is long enough, there is nothing
-                        // to grow.
-                        let named = match &m.object {
-                            Expression::Identifier(id) => self.sym_of_ref(id),
-                            _ => None,
-                        };
-                        let guarded = named.is_some_and(|sy| self.no_grow.contains(&sy));
-                        if !guarded && !self.a.unchecked.contains(&t.node_id()) {
-                            self.ensure_capacity(o, idx.clone());
-                        }
-                        Ok((
-                            Place::Index { base: base_local, index: Box::new(idx) },
-                            e,
-                            repr,
-                        ))
-                    }
-                    other => err(self.file, 
-                        m.span,
-                        format!("assigning into {other} is not supported yet in the MIR builder"),
-                    ),
-                }
+                self.index_place(m, t.node_id())
             }
             other => err(self.file, 
                 other.span(),
@@ -286,39 +405,11 @@ impl<'a> Builder<'a> {
         if let AssignmentTarget::ComputedMemberExpression(m) = &a.left {
             let obj_ty = self.a.ty.get(&m.object.node_id()).map(|t| t.inner().clone());
             if let Some(Ty::TypedArray(prim)) = obj_ty {
-                let (orv, ot, or_) = self.expr(&m.object)?;
-                let o = self.materialise(orv, ot, or_);
-                let (irv, it, ir) = self.expr(&m.expression)?;
-                let idx = self.materialise(irv, it, ir);
-                let idx = self.to_int(idx);
-                let Some(base) = o.local() else {
-                    return err(
-                        self.file,
-                        m.span,
-                        "this assignment target is not supported yet in the MIR builder",
-                    );
-                };
-                let len = self.into_temp(RValue::Len(o), Ty::Num, Repr::Int);
-                let nonneg = self.into_temp(
-                    RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))),
-                    Ty::Bool,
-                    Repr::Int,
-                );
-                let below = self.into_temp(
-                    RValue::Binary(BinOp::Lt, idx.clone(), len),
-                    Ty::Bool,
-                    Repr::Int,
-                );
-                let in_range = self.into_temp(
-                    RValue::Binary(BinOp::BitAnd, nonneg, below),
-                    Ty::Bool,
-                    Repr::Int,
-                );
                 let node = a.node_id();
                 let want = self.node_ty(node);
                 let wr = self.node_repr(node);
-
                 if a.operator == AssignmentOperator::Assign {
+                    let (base, idx, in_range) = self.typed_index_parts(m)?;
                     // The value is held the way the source wrote it and
                     // narrowed only on its way into the payload, so
                     // `b[0] = 3.7` stores 3 and answers 3.7, which is the
@@ -357,57 +448,8 @@ impl<'a> Builder<'a> {
                         )
                     }
                 };
-                // Read, then operate, then store, and the read is what makes
-                // this more than the plain store: outside the array it is
-                // `undefined`, so the arithmetic is on a NaN and the answer is
-                // one, which is what node prints for `b[9] += 1`. The whole
-                // thing runs in doubles for that reason and narrows only on
-                // the branch that stores.
-                let old = self.temp(Ty::Num, Repr::F64);
-                let have = self.fresh();
-                let missing = self.fresh();
-                let read = self.fresh();
-                self.terminate(Term::If { cond: in_range.clone(), then: have, else_: missing });
-
-                self.start(have);
-                let load = RValue::Load(Place::Index {
-                    base,
-                    index: Box::new(idx.clone()),
-                });
-                let (widened, _, _) =
-                    self.convert(load, Ty::Num, prim.repr(), &Ty::Num, Repr::F64);
-                self.emit(StmtKind::Assign(Place::Local(old), widened));
-                self.terminate(Term::Goto(read));
-
-                self.start(missing);
-                self.emit(StmtKind::Assign(
-                    Place::Local(old),
-                    RValue::Use(Operand::Const(Const::F64(f64::NAN.to_bits()))),
-                ));
-                self.terminate(Term::Goto(read));
-
-                self.start(read);
-                // JavaScript reads the element before it evaluates the right
-                // hand side, so this is where the right hand side goes.
-                let (rrv, rt, rr) = self.expr_as(&a.right, &Ty::Num, Repr::F64)?;
-                let rhs = self.materialise(rrv, rt, rr);
-                let res = self.into_temp(
-                    RValue::Binary(bin, Operand::Copy(Place::Local(old)), rhs),
-                    Ty::Num,
-                    Repr::F64,
-                );
-                let stored = self.to_elem(prim, res.clone());
-                let store = self.fresh();
-                let join = self.fresh();
-                self.terminate(Term::If { cond: in_range, then: store, else_: join });
-                self.start(store);
-                self.emit(StmtKind::Assign(
-                    Place::Index { base, index: Box::new(idx) },
-                    RValue::Use(stored),
-                ));
-                self.terminate(Term::Goto(join));
-                self.start(join);
-                return Ok(self.convert(RValue::Use(res), Ty::Num, Repr::F64, &want, wr));
+                let (rv, t, r) = self.typed_index_rmw(m, prim, bin, Some(&a.right), false)?;
+                return Ok(self.convert(rv, t, r, &want, wr));
             }
         }
         let (place, ty, repr) = self.target_place(&a.left)?;

@@ -402,12 +402,26 @@ impl<'a> Infer<'a> {
                         self.this_sym.pop();
                         continue;
                     };
-                    self.bind_params(&f.params, &sig.params);
+                    // The same walk a method's body gets, and not `tc_seq`.
+                    //
+                    // `tc_seq` is the checker's walk; this is the
+                    // representation pass, and a body walked by the wrong one
+                    // never reaches `demote_ret`. What that produced was
+                    // silent: a `#private` field demoted to a double by a
+                    // fractional store kept a getter over it answering at the
+                    // integer representation, so `get v() { return this.#v }`
+                    // read the bits of a double as an `i64` and answered 0 for
+                    // 0.25. A method reading the same field was right, which is
+                    // what made it look like a getter problem rather than a
+                    // pass that was never run.
+                    self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                     let prev = self
                         .cur_fn
                         .replace(FnKey::Method(cname.clone(), format!("$acc.{pname}")));
                     if let Some(b) = &f.body {
-                        self.tc_seq(&b.statements);
+                        for st in &b.statements {
+                            self.rp_stmt(st);
+                        }
                     }
                     self.cur_fn = prev;
                 }

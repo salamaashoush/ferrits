@@ -2395,6 +2395,30 @@ impl<'a> Builder<'a> {
         let (place, ty, repr) = match &u.argument {
             SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => self.ident_place(id)?,
             SimpleAssignmentTarget::StaticMemberExpression(m) => self.member_place(m)?,
+            // The same two places `x = v` and `x += v` write. They were missing
+            // here and nowhere else, so `this.#n += 1` compiled and
+            // `this.#n++` did not, which is one operator apart.
+            SimpleAssignmentTarget::PrivateFieldExpression(p) => self.private_place(p)?,
+            SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+                // A typed array is not a place the same way an array is: the
+                // store is bounds-checked and dropped outside, and the read is
+                // `undefined` there, so `b[9]++` is NaN and changes nothing.
+                // That is the same three steps `b[9] += 1` takes.
+                let obj = self.a.ty.get(&m.object.node_id()).map(|t| t.inner().clone());
+                if let Some(Ty::TypedArray(prim)) = obj {
+                    let op = if u.operator == oxc_syntax::operator::UpdateOperator::Increment {
+                        BinOp::Add
+                    } else {
+                        BinOp::Sub
+                    };
+                    let (rv, t, r) = self.typed_index_rmw(m, prim, op, None, !u.prefix)?;
+                    let node = u.node_id();
+                    let want = self.node_ty(node);
+                    let wr = self.node_repr(node);
+                    return Ok(self.convert(rv, t, r, &want, wr));
+                }
+                self.index_place(m, u.argument.node_id())?
+            }
             _ => {
                 return err(
                     self.file,

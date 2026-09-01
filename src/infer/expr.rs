@@ -1429,11 +1429,32 @@ impl<'a> Infer<'a> {
                 None => self.undefined(id.span, &id.name),
             },
             SimpleAssignmentTarget::StaticMemberExpression(m) => self.tc_static_member(m),
+            // `this.#n++` and `C.#s++`, which is the same place `this.#n = v`
+            // and `this.#n += v` write. It was missing here and nowhere else,
+            // so the two operators one apart disagreed about whether a private
+            // field is a target at all.
+            SimpleAssignmentTarget::PrivateFieldExpression(p) => {
+                let name = format!("#{}", p.field.name);
+                if let Some(cls) = self.class_value(&p.object) {
+                    return match self.a.static_field(&cls, &name) {
+                        Some((_, f)) => f.ty,
+                        None => {
+                            self.err(p.span, format!("`{cls}` has no static `{name}`"));
+                            Ty::Num
+                        }
+                    };
+                }
+                let obj = self.tc_expr(&p.object, None);
+                self.tc_member_of(obj.inner().clone(), &name, p.span)
+            }
             SimpleAssignmentTarget::ComputedMemberExpression(m) => {
                 let obj = self.tc_expr(&m.object, None);
                 self.tc_expr(&m.expression, Some(&Ty::Num));
-                match obj {
-                    Ty::Array(e) => *e,
+                match obj.inner() {
+                    Ty::Array(e) => (**e).clone(),
+                    // A typed array's element is a `number` whatever its width,
+                    // and the store truncates to it.
+                    Ty::TypedArray(prim) => prim.elem_ty(),
                     _ => Ty::Num,
                 }
             }
