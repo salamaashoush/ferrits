@@ -341,7 +341,7 @@ impl<'a> Infer<'a> {
                 // which is not a value, so it never reaches `tc_expr`.
                 if let Some(cls) = self.class_value(&p.object) {
                     return match self.a.static_field(&cls, &name) {
-                        Some((_, f)) => f.ty.clone(),
+                        Some((_, f)) => f.ty,
                         None => {
                             self.err(p.span, format!("`{cls}` has no static `{name}`"));
                             Ty::Num
@@ -1320,7 +1320,7 @@ impl<'a> Infer<'a> {
                 // `C.#n = v`, the write half of a static private.
                 if let Some(cls) = self.class_value(&p.object) {
                     return match self.a.static_field(&cls, &name) {
-                        Some((_, f)) => f.ty.clone(),
+                        Some((_, f)) => f.ty,
                         None => {
                             self.err(p.span, format!("`{cls}` has no static `{name}`"));
                             Ty::Num

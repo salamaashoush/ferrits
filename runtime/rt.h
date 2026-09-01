@@ -94,6 +94,10 @@ enum {
 // bytes, zero-initialised, and a count of zero already means persistent, so
 // releasing a stack object does nothing rather than freeing the frame.
 #define TS_HDR 8
+// The allocator's size classes, which a caller that frees by a different
+// measure than it allocated by has to round the same way.
+#define TS_GRAIN 8
+#define TS_ROUND(n) (((n) + (size_t)(TS_GRAIN - 1)) & ~(size_t)(TS_GRAIN - 1))
 typedef struct TsHeader {
   int32_t rc;
   int32_t kind;

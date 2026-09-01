@@ -777,6 +777,9 @@ impl<'a> Infer<'a> {
 
     pub(super) fn tc_new(&mut self, n: &'a NewExpression<'a>, hint: Option<&Ty>) -> Ty {
         let Some(cname) = self.new_target(&n.callee, n.span) else { return Ty::Num };
+        // Every construction site, for the analysis that turns a hierarchy
+        // with one concrete member into a direct call.
+        self.a.instantiated.insert(cname.clone());
         // A class with a member nobody wrote a body for has nothing to put in
         // that vtable slot, so it cannot be made. `abstract` is the usual way
         // to arrive here and the message says which member is missing, because

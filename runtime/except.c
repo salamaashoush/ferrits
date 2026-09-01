@@ -4,6 +4,7 @@
 #include "except.h"
 #include "text.h"
 
+#include <stdlib.h>
 #include <unwind.h>
 
 // --------------------------------------------------------------- exceptions
@@ -36,9 +37,19 @@ void *tsi_exc = NULL;
 // value to every `await` of it, and each of those takes ownership of it.
 const TsElemOps *tsi_exc_ops = NULL;
 
+// The Itanium ABI requires `_Unwind_Exception` to be double-word aligned, and
+// the unwinder reads it there. The bump allocator hands out eight-aligned
+// payloads, a block being a header and then the value, so this one comes from
+// `aligned_alloc` instead. A throw is rare enough that a malloc a time costs
+// nothing, and the alternative is a rule every other allocation would have to
+// keep for the sake of this one.
+#define TS_ROUND16(n) (((n) + 15u) & ~(size_t)15u)
+#define TS_EXC_BLOCK TS_ROUND16(sizeof(TsExc))
+
 static void exc_cleanup(_Unwind_Reason_Code r, struct _Unwind_Exception *e) {
   (void)r;
-  tsi_bump_free(e, sizeof(TsExc));
+  tsi_stat_release(TS_EXC_BLOCK);
+  free(e);
 }
 
 void *ts_current_exc(void) { return tsi_exc; }
@@ -174,7 +185,13 @@ void *tsi_error_named(const char *name, const char *message) {
 [[noreturn]] void ts_throw(void *exc, const TsElemOps *ops) {
   tsi_exc = exc;
   tsi_exc_ops = ops;
-  TsExc *e = tsi_bump_k(sizeof(TsExc), TS_K_MISC);
+  TsExc *e = aligned_alloc(16, TS_EXC_BLOCK);
+  if (!e) {
+    fputs("tsllvm: out of memory\n", stderr);
+    exit(1);
+  }
+  tsi_stat_req_k(TS_EXC_BLOCK, TS_K_MISC);
+  tsi_stat_reserve(TS_EXC_BLOCK);
   e->hdr.exception_class = TS_EXC_CLASS;
   e->hdr.exception_cleanup = exc_cleanup;
   _Unwind_RaiseException(&e->hdr);

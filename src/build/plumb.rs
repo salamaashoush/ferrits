@@ -329,8 +329,10 @@ impl<'a> Builder<'a> {
     /// still applies and no index the MIR already names moves.
     pub(in crate::build) fn presence_of(&self, owner: &FieldOwner) -> Option<u32> {
         let FieldOwner::Shape(i) = owner else { return None };
-        let fields = &self.a.shapes.get(*i as usize)?.fields;
-        crate::infer::tracks_presence(fields).then_some(fields.len() as u32)
+        if !crate::infer::shape_tracks_presence(self.a, *i) {
+            return None;
+        }
+        Some(self.a.shapes.get(*i as usize)?.fields.len() as u32)
     }
 
     /// Whether the property at `index` is present, as a boolean.

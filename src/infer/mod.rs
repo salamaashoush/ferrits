@@ -103,6 +103,21 @@ pub fn tracks_presence(fields: &[Field]) -> bool {
     fields.len() <= 32 && fields.iter().any(|f| f.ty.nullish().is_some_and(|n| n.undef))
 }
 
+/// The same question about a layout this analysis holds, which is the one to
+/// ask where the index is to hand.
+///
+/// A tuple is interned in the same table as a structural layout and emitted as
+/// its own type, without the word: a tuple has positions rather than
+/// properties and none of them can be absent. Asking the fields alone said yes
+/// for `[string, number | undefined]`, so `%T.n` was two words and its release
+/// handed back three.
+pub fn shape_tracks_presence(a: &Analysis, i: u32) -> bool {
+    if a.tuple_shape.values().any(|t| *t == i) {
+        return false;
+    }
+    a.shapes.get(i as usize).is_some_and(|sh| tracks_presence(&sh.fields))
+}
+
 /// One entry of a class's vtable, which is a member that a subclass can
 /// replace. A getter and a setter are as replaceable as a method and were
 /// neither in the table nor asked about: `const a: A = new B()` read `a.v`
@@ -605,6 +620,17 @@ pub struct Analysis {
     /// compilation. One fractional array therefore slows every array, which is
     /// the price of never having to ask whether two of them agree.
     pub num_elem: Repr,
+    /// Every class the program constructs.
+    ///
+    /// A receiver can only be a class something made, so a hierarchy with one
+    /// concrete member has one implementation of each of its methods however
+    /// many declare one. That is what makes an eight-deep chain of overrides,
+    /// with a leaf that is the only thing anyone builds, a direct call.
+    ///
+    /// Seeded with the classes the runtime builds without the program writing
+    /// `new`: it is handed `Error`'s layout and vtable and fills one in
+    /// itself, and a cancelled task raises a `CancellationError` the same way.
+    pub instantiated: HashSet<String>,
 }
 
 /// What a loop has to prove outside itself before the stores inside it can

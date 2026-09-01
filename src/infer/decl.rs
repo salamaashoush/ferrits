@@ -2389,6 +2389,12 @@ impl<'a> Infer<'a> {
             },
         );
         self.a.builtin_error = true;
+        // The runtime is handed this layout and its vtable and fills one in
+        // itself, so an `Error` exists whether or not the program writes
+        // `new Error`. The same goes for the two it raises on its own.
+        for n in ["Error", "AggregateError", "CancellationError"] {
+            self.a.instantiated.insert(n.to_string());
+        }
     }
 
     /// `AggregateError`, which is what `Promise.any` rejects with when every
@@ -3001,7 +3007,7 @@ impl<'a> Infer<'a> {
         let mut still: Vec<VSlot> = b
             .abstract_members
             .iter()
-            .filter(|m| sym(&c, m) == sym(&b, m) || c.abstract_members.contains(m))
+            .filter(|m| sym(c, m) == sym(&b, m) || c.abstract_members.contains(m))
             .cloned()
             .collect();
         for m in &c.abstract_members {
@@ -3062,6 +3068,12 @@ impl<'a> Infer<'a> {
             if !Self::derives_from(a, name, class) {
                 continue;
             }
+            // A class nothing constructs cannot be the receiver. Eight levels
+            // of overrides whose leaf is the only thing anyone builds is one
+            // implementation, not eight, and the call inlines.
+            if !a.instantiated.contains(name) {
+                continue;
+            }
             // A member with no body is not an implementation. It cannot be
             // reached either, the class carrying one being impossible to
             // construct, so leaving it out is what makes the set the real one.
@@ -3073,13 +3085,34 @@ impl<'a> Infer<'a> {
                 out.push(sig.ll_name.clone());
             }
         }
+        // Nothing in the hierarchy is constructed, so the call is unreachable.
+        // Answering an empty set would make the caller emit a chain with no
+        // last arm, so it falls back to what the declarations say.
+        if out.is_empty() {
+            for name in &a.class_order {
+                if !Self::derives_from(a, name, class) {
+                    continue;
+                }
+                if a.classes.get(name).is_some_and(|c| c.abstract_members.contains(slot)) {
+                    continue;
+                }
+                let Some(sig) = a.slot_sig(name, slot) else { continue };
+                if !out.contains(&sig.ll_name) {
+                    out.push(sig.ll_name.clone());
+                }
+            }
+        }
         out
     }
 
     /// Struct size depends on field representations, so it is recomputed after
     /// the fixpoint settles.
     pub fn finish_layouts(a: &mut Analysis) {
-        for sh in &mut a.shapes {
+        // A shape a tuple is interned under carries no presence word, so it
+        // is asked before the sizes are settled and by index rather than by
+        // fields.
+        let tuples: HashSet<u32> = a.tuple_shape.values().copied().collect();
+        for (i, sh) in a.shapes.iter_mut().enumerate() {
             // Structural types keep a uniform representation: two shapes that
             // compare equal must also have the same machine layout.
             for f in &mut sh.fields {
@@ -3092,7 +3125,7 @@ impl<'a> Infer<'a> {
                 size = size.div_ceil(fa) * fa + fs;
                 al = al.max(fa);
             }
-            if crate::infer::tracks_presence(&sh.fields) {
+            if !tuples.contains(&(i as u32)) && crate::infer::tracks_presence(&sh.fields) {
                 size = size.div_ceil(4) * 4 + 4;
                 al = al.max(4);
             }

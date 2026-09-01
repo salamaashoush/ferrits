@@ -1430,5 +1430,5 @@ TsString *ts_regexp_escape(TsString *s) {
     }
   }
   out[m] = 0;
-  return tsi_str_known(out, m, m);
+  return tsi_str_from_buf(out, (size_t)n * 4 + 1, m, m);
 }

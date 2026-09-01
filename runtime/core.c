@@ -120,23 +120,31 @@ static size_t bump_left = 0;
 //
 // Sizes above the small limit go straight to malloc so a large buffer can be
 // returned to the OS instead of pinning a chunk forever.
+//
+// The classes are eight bytes apart rather than sixteen. A block is a payload
+// behind an eight-byte header, so the common object sizes land one word past a
+// multiple of sixteen and every one of them used to round up: two numbers is
+// 24 bytes and reserved 32. What that costs is not the memory, which is a
+// chunk either way, but the stride, and a walk over millions of objects is
+// bound by how many of them share a cache line. Eight is the smallest class
+// that can still hold the free list's own next pointer.
 #define TS_SMALL_MAX 1024
-#define TS_NCLASS    (TS_SMALL_MAX / 16 + 1)
+#define TS_NCLASS    (TS_SMALL_MAX / TS_GRAIN + 1)
 static void *ts_free_list[TS_NCLASS];
 
 // The tail of a retired chunk would otherwise be stranded. Cutting it into
 // the free list for its own size class costs one push and reclaims what a
 // large allocation arriving at an awkward moment used to waste.
 static void bump_retire_tail(void) {
-  size_t left = bump_left & ~(size_t)15;
-  if (left < 16 || left >= TS_SMALL_MAX) return;
-  size_t c = left >> 4;
+  size_t left = bump_left & ~(size_t)(TS_GRAIN - 1);
+  if (left < TS_GRAIN || left >= TS_SMALL_MAX) return;
+  size_t c = left / TS_GRAIN;
   ts_store_ptr(bump_ptr, ts_free_list[c]);
   ts_free_list[c] = bump_ptr;
 }
 
-static void *raw_alloc(size_t n) {  // `n` is already a multiple of 16
-  size_t c = n >> 4;
+static void *raw_alloc(size_t n) {  // `n` is already a multiple of TS_GRAIN
+  size_t c = n / TS_GRAIN;
   if (c < TS_NCLASS) {
     void *p = ts_free_list[c];
     if (p) {
@@ -177,11 +185,11 @@ static void *raw_alloc(size_t n) {  // `n` is already a multiple of 16
 // failing test.
 
 static void raw_free(void *p, size_t n) {
-  n = (n + 15) & ~(size_t)15;
+  n = (n + (TS_GRAIN - 1)) & ~(size_t)(TS_GRAIN - 1);
 #ifdef TS_RC_CHECK
   memset(p, TS_POISON, n);
 #endif
-  size_t c = n >> 4;
+  size_t c = n / TS_GRAIN;
   if (c < TS_NCLASS) {
     ts_store_ptr(p, ts_free_list[c]);
     ts_free_list[c] = p;
@@ -191,7 +199,7 @@ static void raw_free(void *p, size_t n) {
 }
 
 void *tsi_bump_k(size_t n, [[maybe_unused]] enum TsAllocKind k) {
-  n = (n + 15) & ~(size_t)15;
+  n = (n + (TS_GRAIN - 1)) & ~(size_t)(TS_GRAIN - 1);
   void *p = raw_alloc(n);
   tsi_stat_req_k(n, k);
   return p;
@@ -199,7 +207,7 @@ void *tsi_bump_k(size_t n, [[maybe_unused]] enum TsAllocKind k) {
 
 // Paired with tsi_bump_k: releases an allocation back to its size class.
 void tsi_bump_free(void *p, size_t n) {
-  n = (n + 15) & ~(size_t)15;
+  n = (n + (TS_GRAIN - 1)) & ~(size_t)(TS_GRAIN - 1);
   tsi_stat_release(n);
   raw_free(p, n);
 }

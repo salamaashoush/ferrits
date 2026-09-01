@@ -1139,7 +1139,7 @@ static TsString *json_string_escaped(JsonR *r, const char *from, const char *quo
     }
   }
   *o = '\0';
-  return tsi_str_known(out, o - out, u16);
+  return tsi_str_from_buf(out, cap, o - out, u16);
 }
 
 // Object names, interned into a table that is never emptied.

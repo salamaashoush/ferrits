@@ -8,6 +8,7 @@ TsString *tsi_str_alloc(char *data, int64_t len);
 // The same, where the caller has already worked out the UTF-16 length; the
 // scan `tsi_str_alloc` does is a pass whose answer is usually arithmetic.
 TsString *tsi_str_known(char *data, int64_t len, int64_t u16len);
+TsString *tsi_str_from_buf(char *buf, size_t cap, int64_t len, int64_t u16len);
 // A string over a buffer that came from `malloc`, with the UTF-16 length
 // already counted. Both halves matter to a file read: the buffer is what a
 // pool thread filled, and the count is what it did while the bytes were still

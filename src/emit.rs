@@ -347,7 +347,7 @@ impl<'a> Emitter<'a> {
             let mut fields: Vec<&str> = sh.fields.iter().map(|f| f.ty.ll_repr(f.repr)).collect();
             // The presence word, after the fields so no index the MIR names
             // moves. `tracks_presence` says which layouts have one and why.
-            if crate::infer::tracks_presence(&sh.fields) {
+            if crate::infer::shape_tracks_presence(self.a, i as u32) {
                 fields.push("i32");
             }
             let _ = writeln!(m, "%S.{i} = type {{ {} }}", fields.join(", "));
@@ -2536,8 +2536,9 @@ impl<'a> Emitter<'a> {
     /// moves when one appears.
     fn presence_slot(&self, owner: &FieldOwner) -> Option<u32> {
         let FieldOwner::Shape(i) = owner else { return None };
-        let fields = &self.a.shapes.get(*i as usize)?.fields;
-        crate::infer::tracks_presence(fields).then_some(fields.len() as u32)
+        crate::infer::shape_tracks_presence(self.a, *i)
+            .then(|| self.a.shapes.get(*i as usize).map(|sh| sh.fields.len() as u32))
+            .flatten()
     }
 
     /// Set the presence bit for a field that was just written.

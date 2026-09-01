@@ -44,6 +44,25 @@ static inline int64_t tsi_build_cap(const char *data) {
 // here the answer is arithmetic on the inputs: changing the case of ASCII
 // leaves it ASCII, a repetition multiplies, and a replacement adds up what it
 // put in and takes away what it took out.
+/// A string over a buffer that may be bigger than what was written into it.
+///
+/// A decoder allocates the worst case, an escape being up to four bytes for
+/// one input byte, and fills less of it. A flat string frees its buffer by its
+/// length, so a block bigger than that goes back to the wrong size class and
+/// the difference is lost for the rest of the run: `examples/leaks/node_buffer.ts`
+/// measured sixteen bytes a turn. Where the block really is a different class,
+/// this copies into an exact one and hands the original back whole.
+TsString *tsi_str_from_buf(char *buf, size_t cap, int64_t len, int64_t u16len) {
+  size_t want = (size_t)len + 1;
+  if (TS_ROUND(cap) != TS_ROUND(want)) {
+    char *exact = tsi_bump_k(want, TS_K_STR_DATA);
+    memcpy(exact, buf, want);
+    tsi_bump_free(buf, cap);
+    buf = exact;
+  }
+  return tsi_str_known(buf, len, u16len);
+}
+
 TsString *tsi_str_known(char *data, int64_t len, int64_t u16len) {
   TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
   s->rc = 1;

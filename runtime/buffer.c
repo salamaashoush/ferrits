@@ -255,7 +255,7 @@ static TsString *byte_decode(const char *d, int64_t n, int mask) {
     u16++;
   }
   *o = 0;
-  return tsi_str_known(buf, (int64_t)(o - buf), u16);
+  return tsi_str_from_buf(buf, (size_t)n * 2 + 1, (int64_t)(o - buf), u16);
 }
 
 // UTF-16 little-endian, with a surrogate pair joined into one code point and a
@@ -281,7 +281,7 @@ static TsString *utf16_decode(const char *d, int64_t n) {
     u16++;
   }
   *o = 0;
-  return tsi_str_known(buf, (int64_t)(o - buf), u16);
+  return tsi_str_from_buf(buf, (size_t)units * 4 + 1, (int64_t)(o - buf), u16);
 }
 
 static TsString *utf8_decode(TsArray *a) {
