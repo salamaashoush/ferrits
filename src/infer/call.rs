@@ -1004,6 +1004,54 @@ impl<'a> Infer<'a> {
             }
             return Ty::AsyncResource;
         }
+        // `new WebSocket(url)` and `new WebSocket(url, protocol)`. Node's
+        // second argument is a string or a list of them; one is taken here and
+        // a list is refused by name, because choosing between offered
+        // subprotocols is a decision this runtime has no way to be told.
+        if cname == "WebSocket" {
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, Some(&Ty::Str));
+                    if !matches!(got.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                        self.err(
+                            e.span(),
+                            format!(
+                                "a `WebSocket` URL is a string; this is a {}",
+                                self.a.show(&got)
+                            ),
+                        );
+                    }
+                }
+                None => self.err(n.span, "`new WebSocket` needs a URL"),
+            }
+            if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                let got = self.tc_expr(e, Some(&Ty::Str));
+                if !matches!(got.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                    self.err(
+                        e.span(),
+                        format!(
+                            "`new WebSocket`'s second argument is one subprotocol, as a                              string; a list of them is not built, because choosing between                              them is a decision this runtime cannot be told, and this is a {}",
+                            self.a.show(&got)
+                        ),
+                    );
+                }
+            }
+            // The third argument is `ws`'s options rather than the Web
+            // standard's, which has none: a `wss` client that has to trust a
+            // certificate it was handed has no other way to say so. Only the
+            // three a connection needs are read, and the lowering is what
+            // refuses a name this does not implement.
+            if let Some(e) = n.arguments.get(2).and_then(|a| a.as_expression()) {
+                self.tc_expr(e, None);
+            }
+            if n.arguments.len() > 3 {
+                self.err(
+                    n.span,
+                    "`new WebSocket` takes a URL, one subprotocol and its options",
+                );
+            }
+            return Ty::WebSocket;
+        }
         // `new Date()` is the clock, `new Date(ms)` an instant, and
         // `new Date(y, mo, ...)` a local civil time. The string form is absent
         // for the reason `Date.parse` is: matching node means V8's own parser,

@@ -25,6 +25,8 @@
 
 #include "rt.h"
 
+#include <stdbool.h>
+
 typedef struct TsListener TsListener;
 
 // Which of the three a registration is. The compiler passes it, so `on`,
@@ -47,6 +49,20 @@ void tsi_emit(TsListener **head, void *const *args, int32_t n);
 // The two shapes that are not worth an array at the call.
 void tsi_emit0(TsListener **head);
 void tsi_emit1(TsListener **head, void *arg);
+
+// The two shapes an argument that is not a pointer needs.
+//
+// `tsi_emit` hands every argument over as a `void *`, which is what every
+// event whose parameters are all objects needs and is wrong for anything else:
+// a `boolean` parameter is an `i1` and a `number` is a `double`, and neither
+// travels in the register a pointer does. A shape per signature is what keeps
+// the call through the pointer the type the callee was compiled as, which is
+// what a control-flow integrity check looks at.
+//
+// `data` is a WebSocket's message, bytes and whether the frame was binary;
+// `close` is its close, a code and a reason.
+void tsi_emit_data(TsListener **head, void *bytes, bool binary);
+void tsi_emit_close(TsListener **head, double code, void *reason);
 
 // Whether anything is listening, which is what an emitter asks before it
 // builds the value it would otherwise hand over.

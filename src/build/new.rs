@@ -28,6 +28,73 @@ impl<'a> Builder<'a> {
         Ok(Operand::Const(Const::Undef))
     }
 
+    /// One named option off a `new WebSocket` options object, or the null
+    /// pointer where it was not written.
+    fn ws_option(&mut self, e: &'a Expression<'a>, want: &str) -> R<Operand> {
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
+            return Ok(Operand::Const(Const::Undef));
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+            if p.key.static_name().is_none_or(|n| n != want) {
+                continue;
+            }
+            let (rv, ty, repr) = self.expr(&p.value)?;
+            return Ok(self.materialise(rv, ty, repr));
+        }
+        Ok(Operand::Const(Const::Undef))
+    }
+
+    /// The record layer a `wss` client verifies with, built from the three
+    /// options a connection needs. A context is only made where one of them
+    /// was written; without it the client trusts the platform's roots, which
+    /// is what node does.
+    fn ws_context(&mut self, e: &'a Expression<'a>, span: Span) -> R<Operand> {
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
+            return err(
+                self.file,
+                span,
+                "`new WebSocket`'s options are written out at the call, as                  `{ ca, servername, rejectUnauthorized }`",
+            );
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                return err(self.file, span, "a WebSocket option is named, not spread");
+            };
+            let Some(name) = p.key.static_name() else {
+                return err(self.file, span, "a WebSocket option's name has to be written out");
+            };
+            if !matches!(name.as_ref(), "ca" | "servername" | "rejectUnauthorized") {
+                return err(
+                    self.file,
+                    span,
+                    format!(
+                        "`new WebSocket` reads `ca`, `servername` and                          `rejectUnauthorized`, and this object has a `{name}`"
+                    ),
+                );
+            }
+        }
+        let ca = self.ws_option(e, "ca")?;
+        let reject = match self.ws_option(e, "rejectUnauthorized")? {
+            Operand::Const(Const::Undef) => Operand::Const(Const::Bool(true)),
+            other => other,
+        };
+        if matches!(ca, Operand::Const(Const::Undef))
+            && matches!(reject, Operand::Const(Const::Bool(true)))
+        {
+            return Ok(Operand::Const(Const::Undef));
+        }
+        let undef = Operand::Const(Const::Undef);
+        let rv = self.rt_call(
+            "ts_tlsctx_new",
+            vec![undef.clone(), undef.clone(), ca, undef, reject,
+                 Operand::Const(Const::Bool(false))],
+            Ty::SecureContext,
+            Repr::F64,
+        );
+        Ok(self.into_temp(rv, Ty::SecureContext, Repr::F64))
+    }
+
     pub(in crate::build) fn new_expr(&mut self, n: &'a NewExpression<'a>) -> R<(RValue, Ty, Repr)> {
         let cname = match &n.callee {
             Expression::Identifier(id) => {
@@ -143,6 +210,46 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call_pure("ts_async_resource_new");
             self.used_rt.insert("ts_async_resource_new");
             return Ok((rv, Ty::AsyncResource, Repr::F64));
+        }
+        // `new WebSocket(url[, protocol])`. The connect is started here and
+        // the socket comes back at once in its connecting state, which is what
+        // makes `open` an event rather than a promise: node's is the same
+        // shape and a program registers its listeners on the line after.
+        if cname == "WebSocket" {
+            let url = match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let (rv, ty, repr) = self.expr(e)?;
+                    self.materialise(rv, ty, repr)
+                }
+                None => return err(self.file, n.span, "`new WebSocket` needs a URL"),
+            };
+            let proto = match n.arguments.get(1).and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let (rv, ty, repr) = self.expr(e)?;
+                    self.materialise(rv, ty, repr)
+                }
+                None => Operand::Const(Const::Undef),
+            };
+            // The third argument is `ws`'s, not the Web standard's: a `wss`
+            // client that has to trust a certificate it was handed has no
+            // other way to say so, and node's own global has no options at
+            // all. Only the three a connection needs are read, and a name
+            // this does not implement is an error rather than one dropped.
+            let ctx = match n.arguments.get(2).and_then(|a| a.as_expression()) {
+                Some(e) => self.ws_context(e, n.span)?,
+                None => Operand::Const(Const::Undef),
+            };
+            let servername = match n.arguments.get(2).and_then(|a| a.as_expression()) {
+                Some(e) => self.ws_option(e, "servername")?,
+                None => Operand::Const(Const::Undef),
+            };
+            let rv = self.rt_call(
+                "ts_ws_connect",
+                vec![url, proto, ctx, servername],
+                Ty::WebSocket,
+                Repr::F64,
+            );
+            return Ok((rv, Ty::WebSocket, Repr::F64));
         }
         // No arguments reads the clock; one is an instant in milliseconds;
         // more is a local civil time, which the runtime turns into an instant

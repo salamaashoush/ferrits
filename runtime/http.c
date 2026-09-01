@@ -719,6 +719,16 @@ typedef struct SrvRes {
 // Defined with the node-shaped server at the end of this file, and needed
 // where a message is released and where a handler is called.
 static void http_events_free(TsHttp *h);
+
+// The upgrade, in `runtime/ws.c`. Declared here rather than in a header
+// because it is the whole of the boundary: this file hands over a descriptor,
+// a record layer and the bytes it read past the request, and never looks at a
+// WebSocket again.
+void *tsi_ws_adopt(int fd, void *tls, const TsTlsOps *ops, const char *key,
+                   size_t key_len, const char *protocol, size_t protocol_len,
+                   const char *rest, size_t rest_len);
+void tsi_ws_start(void *ws);
+void ts_ws_drop(void *ws);
 static SrvRes *srv_of(TsMessage *m);
 static void msg_deliver_body(TsMessage *m);
 
@@ -1353,9 +1363,9 @@ struct TsHttp {
   // a name here is a reference from this file, and `tls.c` reaches BoringSSL's
   // SSL layer. `http_shut` and `listener_readable` are on every HTTP path, so
   // naming either would put 1.2 MB into a program that serves plain HTTP.
-  // `ts_serve_tls` fills both, and it is the only function here that names
-  // anything in `tls.c`; nothing reaches it in a program that never asks for
-  // a certificate.
+  // `ts_serve_tls` and `ts_https_create_server` fill both, and they are the
+  // only two functions here that name anything in `tls.c`; nothing reaches
+  // either in a program that never asks for a certificate.
   void (*ctx_drop)(void *ctx);
   void *(*ctx_wrap)(void *ctx, int fd, const TsTlsOps **ops);
   // Whether the handshake has finished, and which readiness it is waiting for
@@ -1378,6 +1388,11 @@ struct TsHttp {
   TsListener *on_listening;
   TsListener *on_close;
   TsListener *on_error;
+  // A request that stops being one. `Upgrade: websocket` hands the descriptor,
+  // the record layer and whatever was read past the request to `runtime/ws.c`,
+  // and this connection is finished with without closing anything.
+  TsListener *on_upgrade;
+  const TsElemOps *ws_ops;
   // How to release the `ServerResponse` this hands a listener, which is a
   // message and is released through the table the compiler emitted.
   const TsElemOps *msg_ops;
@@ -2636,6 +2651,112 @@ static int dispatch(TsHttp *c, TsMessage *req, int keep, int *parked) {
   return 1;
 }
 
+// Whether a header's value carries a token, comma-separated and folded, which
+// is what `Connection: keep-alive, Upgrade` needs and a whole-value compare
+// answers wrongly.
+static int has_token(const HeaderRow *r, const char *want, size_t wn) {
+  int32_t i = 0;
+  while (i < r->value_len) {
+    while (i < r->value_len && (r->value[i] == ' ' || r->value[i] == ',')) i++;
+    int32_t start = i;
+    while (i < r->value_len && r->value[i] != ',') i++;
+    int32_t end = i;
+    while (end > start && r->value[end - 1] == ' ') end--;
+    if (fold_eq(r->value + start, end - start, want, wn)) return 1;
+  }
+  return 0;
+}
+
+// `Upgrade: websocket`, and the four other things RFC 6455 requires of the
+// request. A request that names the upgrade and gets any of them wrong is
+// answered 400 rather than served as an ordinary request: it asked for
+// something else and nothing here is going to give it.
+//
+// Answers 1 when the connection has been handed over or refused, in either
+// case leaving nothing for the caller to do with it.
+static int try_upgrade(TsHttp *c, TsMessage *req, char *buf, size_t len,
+                       size_t used) {
+  int32_t up = headers_find(req->headers, "upgrade", 7);
+  if (up < 0 || !fold_eq(req->headers->rows[up].value,
+                         req->headers->rows[up].value_len, "websocket", 9)) {
+    return 0;
+  }
+  int32_t conn = headers_find(req->headers, "connection", 10);
+  int32_t key = headers_find(req->headers, "sec-websocket-key", 17);
+  int32_t ver = headers_find(req->headers, "sec-websocket-version", 21);
+  int ok = conn >= 0 && has_token(&req->headers->rows[conn], "upgrade", 7)
+           && key >= 0 && req->headers->rows[key].value_len > 0 && ver >= 0
+           && fold_eq(req->headers->rows[ver].value,
+                      req->headers->rows[ver].value_len, "13", 2)
+           && req->method_len == 3 && fold_eq(req->method, 3, "get", 3);
+  if (!ok) {
+    send_error(c, 400);
+    return 1;
+  }
+  int32_t proto = headers_find(req->headers, "sec-websocket-protocol", 22);
+  const char *pname = NULL;
+  size_t pn = 0;
+  if (proto >= 0) {
+    // One protocol is chosen, and it is the first the client offered: this
+    // runtime has no way to be told which of a list a program wants, so
+    // choosing the first is the rule and it is written down here.
+    const HeaderRow *r = &req->headers->rows[proto];
+    int32_t i = 0;
+    while (i < r->value_len && (r->value[i] == ' ' || r->value[i] == ',')) i++;
+    int32_t start = i;
+    while (i < r->value_len && r->value[i] != ',') i++;
+    int32_t end = i;
+    while (end > start && r->value[end - 1] == ' ') end--;
+    if (end > start) {
+      pname = r->value + start;
+      pn = (size_t)(end - start);
+    }
+  }
+
+  // The headers and the target are borrowed out of the read buffer, which is
+  // about to belong to somebody else.
+  msg_detach(req);
+
+  void *ws = tsi_ws_adopt(c->fd, c->tls, c->tls_ops,
+                          req->headers->rows[key].value,
+                          (size_t)req->headers->rows[key].value_len, pname, pn,
+                          buf + used, len - used);
+
+  // The connection is finished with and must not close what it handed over.
+  // Deregistering first is what keeps the poller from holding a tag whose
+  // owner is about to stop caring; clearing the descriptor and the record
+  // layer is what stops `http_shut` closing and freeing them under the socket
+  // that now owns both.
+  //
+  // The reference is taken across all of it because releasing the poller's
+  // may be the last one: everything below reads this connection, and the
+  // caller is still going to look at what this answered.
+  ts_http_dup(c);
+  if (c->interest) {
+    tsi_loop_watch(c->fd, c->interest, 0, c);
+    c->interest = 0;
+    ts_http_drop(c);
+  }
+  c->fd = -1;
+  c->tls = NULL;
+  c->tls_ops = NULL;
+  c->closing = 1;
+
+  ts_msg_dup(req);
+  void *args[2];
+  args[0] = req;
+  args[1] = ws;
+  tsi_emit(&c->server->on_upgrade, args, 2);
+  ts_msg_drop(req);
+  // After the listener, so that a listener registered on the line after
+  // `upgrade` is already there when the first frame is parsed.
+  tsi_ws_start(ws);
+  ts_ws_drop(ws);
+  http_shut(c);
+  ts_http_drop(c);
+  return 1;
+}
+
 // Answers how many bytes were consumed, zero when the request's headers are
 // incomplete, and -1 when the connection is finished with. `parked` is set
 // when the handler answered a promise rather than a response, and everything
@@ -2673,6 +2794,15 @@ static int serve_one(TsHttp *c, char *buf, size_t len, int *keep_alive,
   for (size_t i = 0; i < nrows; i++) {
     headers_borrow(req->headers, rows[i].name, rows[i].name_len, rows[i].value,
                    rows[i].value_len);
+  }
+
+  // A request that stops being one, which is the only shape in this file where
+  // the connection outlives the parser. Everything the upgrade needs is in the
+  // headers that were just read, and what it takes away is the descriptor, the
+  // record layer and the bytes after this request.
+  if (c->server && c->server->on_upgrade && try_upgrade(c, req, buf, len,
+                                                        (size_t)used)) {
+    return -1;
   }
 
   Framing f;
@@ -3567,6 +3697,7 @@ static void http_events_free(TsHttp *h) {
   tsi_listeners_free(&h->on_listening);
   tsi_listeners_free(&h->on_close);
   tsi_listeners_free(&h->on_error);
+  tsi_listeners_free(&h->on_upgrade);
 }
 
 #define TS_HTTP_ON(fn, slot)                                       \
@@ -3584,6 +3715,7 @@ TS_HTTP_ON(ts_http_on_request, on_request)
 TS_HTTP_ON(ts_http_on_listening, on_listening)
 TS_HTTP_ON(ts_http_on_close, on_close)
 TS_HTTP_ON(ts_http_on_error, on_error)
+TS_HTTP_ON(ts_http_on_upgrade, on_upgrade)
 
 TsHttp *ts_http_create_server(void) {
   // No descriptor yet: `listen` is what opens one, which is the whole reason
@@ -3591,6 +3723,21 @@ TsHttp *ts_http_create_server(void) {
   TsHttp *h = http_new(-1, ROLE_LISTEN);
   h->done = ts_promise_new_of(NULL);
   h->node_shaped = 1;
+  return h;
+}
+
+// `https.createServer`, which is the node-shaped server with the same record
+// layer on it. The second of the two functions in this file that name
+// anything in `tls.c`, and it is only reached by a program that asked for a
+// certificate.
+TsHttp *ts_https_create_server(void *context) {
+  TsHttp *h = ts_http_create_server();
+  if (context) {
+    ts_tlsctx_dup(context);
+    h->tls = context;
+    h->ctx_drop = ts_tlsctx_drop;
+    h->ctx_wrap = tsi_tls_new;
+  }
   return h;
 }
 

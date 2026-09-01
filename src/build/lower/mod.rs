@@ -89,4 +89,5 @@ pub mod tls;
 pub mod url;
 pub mod util;
 pub mod wasm;
+pub mod ws;
 pub mod zlib;

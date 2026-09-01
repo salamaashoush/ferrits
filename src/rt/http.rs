@@ -134,4 +134,5 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_http_on_listening", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
     rt("ts_http_on_close", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
     rt("ts_http_on_error", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_http_on_upgrade", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
 ];

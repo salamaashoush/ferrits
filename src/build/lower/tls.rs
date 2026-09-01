@@ -138,6 +138,32 @@ fn context<'a>(b: &mut Builder<'a>, o: Options) -> Operand {
     b.into_temp(rv, Ty::SecureContext, Repr::F64)
 }
 
+/// `https.createServer({ key, cert })`, which is node's own shape: the
+/// certificate is written at the call rather than made into a context first.
+///
+/// It is the same options `createSecureContext` reads and the same helper
+/// builds them, so a program that has a context already can still reach
+/// `https.serve`; what this adds is the spelling node's documentation uses.
+pub fn https_server<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let o = read_options(b, &cx, 0)?;
+    if matches!(o.cert, Operand::Const(Const::Undef)) {
+        return err(
+            b.file,
+            cx.span,
+            "`https.createServer` needs a `cert` and a `key`: a server with no              certificate has nothing to present",
+        );
+    }
+    let ctx = b.rt_call(
+        "ts_tlsctx_new",
+        vec![o.cert, o.key, o.ca, o.alpn, o.reject, Operand::Const(Const::Bool(true))],
+        Ty::SecureContext,
+        Repr::F64,
+    );
+    let ctx = b.into_temp(ctx, Ty::SecureContext, Repr::F64);
+    let rv = b.rt_call("ts_https_create_server", vec![ctx], Ty::HttpServer, Repr::F64);
+    Ok((rv, Ty::HttpServer, Repr::F64))
+}
+
 pub fn secure_context<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let o = read_options(b, &cx, 0)?;
     // A context carrying a certificate is a server's and one without is a

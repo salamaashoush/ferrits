@@ -380,6 +380,7 @@ macro_rules! t {
     ($r:expr, TextDecoder) => { Ty::TextDecoder };
     ($r:expr, StringDecoder) => { Ty::StringDecoder };
     ($r:expr, AsyncResource) => { Ty::AsyncResource };
+    ($r:expr, WebSocket) => { Ty::WebSocket };
     // A `node:diagnostics_channel` channel of whatever the receiver carries,
     // which is what the five a tracing channel holds are: one line each rather
     // than a rule, the receiver being enough to say it.
@@ -638,6 +639,7 @@ mod tty;
 mod url;
 mod util;
 mod weak;
+mod ws;
 mod worker_threads;
 mod zlib;
 
@@ -704,6 +706,7 @@ static TABLES: &[&[Member]] = &[
     url::MEMBERS,
     util::MEMBERS,
     weak::MEMBERS,
+    ws::MEMBERS,
     worker_threads::MEMBERS,
     zlib::MEMBERS,
 ];

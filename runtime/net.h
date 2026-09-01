@@ -51,6 +51,10 @@ typedef struct TsTlsOps {
 void tsi_watch_set_tls(TsWatch *w, void *tls, const TsTlsOps *ops);
 void *tsi_watch_tls(const TsWatch *w);
 int tsi_watch_fd(const TsWatch *w);
+// A watcher over a descriptor somebody else opened and prepared, which is what
+// an upgraded HTTP connection is: the server accepted it, spoke HTTP on it,
+// and has finished with it. The watcher takes the descriptor and closes it.
+TsWatch *tsi_watch_adopt(int fd);
 // The handshake, as an operation the poller drives. Answers the promise it
 // will settle with the socket itself.
 TsPromise *tsi_watch_handshake(TsWatch *w);

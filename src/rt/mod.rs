@@ -174,6 +174,7 @@ mod text;
 mod tls;
 mod url;
 mod wasm;
+mod ws;
 mod zlib;
 
 /// One table per surface, so a helper's signature sits beside the members
@@ -214,6 +215,7 @@ static TABLES: &[&[Rt]] = &[
     tls::MEMBERS,
     url::MEMBERS,
     wasm::MEMBERS,
+    ws::MEMBERS,
     zlib::MEMBERS,
 ];
 

@@ -101,6 +101,47 @@ static void call_one(void *cb, void *const *args, int32_t n) {
 //
 // `once` is unlinked here rather than after the call, so a listener that makes
 // the same event fire again cannot see itself still registered.
+// The two shapes whose arguments are not all pointers. Each walks the same
+// list with the same rules; what differs is the type the call goes through,
+// which has to be the one the listener was compiled as.
+#define TSI_EMIT_SHAPE(name, params, call)                            \
+  void name params {                                                  \
+    int count = 0;                                                    \
+    for (TsListener *l = *head; l; l = l->next) count++;               \
+    if (!count) return;                                               \
+    void *inline_cbs[4];                                              \
+    void **cbs = count <= 4 ? inline_cbs : malloc((size_t)count * sizeof *cbs); \
+    if (!cbs) trap("out of memory emitting an event");                \
+    int taken = 0;                                                    \
+    TsListener **link = head;                                         \
+    while (*link) {                                                   \
+      TsListener *l = *link;                                          \
+      ts_obj_dup(l->cb);                                              \
+      cbs[taken++] = l->cb;                                           \
+      if (l->once) {                                                  \
+        *link = l->next;                                              \
+        ts_closure_drop(l->cb);                                       \
+        free(l);                                                      \
+        continue;                                                     \
+      }                                                               \
+      link = &l->next;                                                \
+    }                                                                 \
+    for (int i = 0; i < taken; i++) {                                 \
+      TsClosureRef *c = cbs[i];                                       \
+      call;                                                           \
+    }                                                                 \
+    for (int i = 0; i < taken; i++) ts_closure_drop(cbs[i]);          \
+    if (cbs != inline_cbs) free(cbs);                                 \
+  }
+
+TSI_EMIT_SHAPE(tsi_emit_data,
+               (TsListener **head, void *bytes, bool binary),
+               ((void (*)(void *, void *, bool))c->code)(c->env, bytes, binary))
+
+TSI_EMIT_SHAPE(tsi_emit_close,
+               (TsListener **head, double code, void *reason),
+               ((void (*)(void *, double, void *))c->code)(c->env, code, reason))
+
 void tsi_emit(TsListener **head, void *const *args, int32_t n) {
   int count = 0;
   for (TsListener *l = *head; l; l = l->next) count++;

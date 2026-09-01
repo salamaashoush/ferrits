@@ -378,6 +378,10 @@ pub enum Ty {
     /// `AsyncResource`, which is the same context chain under node's other
     /// name: what it holds is the context in force where it was made.
     AsyncResource,
+    /// A WebSocket, RFC 6455, on either side of the connection. One type for
+    /// both because what may be asked of them does not differ: the direction
+    /// decides which frames are masked and nothing above the wire can see it.
+    WebSocket,
     /// A `node:diagnostics_channel` channel, carrying the type of the message
     /// it publishes: node's own declarations are generic in exactly that, and
     /// a subscriber that is handed an `unknown` would have to narrow a value
@@ -977,6 +981,7 @@ impl std::fmt::Display for Ty {
             Ty::StringDecoder => f.write_str("StringDecoder"),
             Ty::AsyncLocalStorage(v) => write!(f, "AsyncLocalStorage<{v}>"),
             Ty::AsyncResource => f.write_str("AsyncResource"),
+            Ty::WebSocket => f.write_str("WebSocket"),
             Ty::Channel(v) => write!(f, "Channel<{v}>"),
             Ty::TracingChannel(v) => write!(f, "TracingChannel<{v}>"),
             Ty::TextEncoder => f.write_str("TextEncoder"),
@@ -1098,6 +1103,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::TextEncoder, Some("TextEncoder.prototype"), ("ts_coder_dup", "ts_coder_drop"), "@ts_elem_coder"),
     b(Ty::StringDecoder, Some("StringDecoder.prototype"), ("ts_coder_dup", "ts_coder_drop"), "@ts_elem_coder"),
     b(Ty::AsyncResource, Some("AsyncResource.prototype"), ("ts_async_resource_dup", "ts_async_resource_drop"), "@ts_elem_alsframe"),
+    b(Ty::WebSocket, Some("WebSocket.prototype"), ("ts_ws_dup", "ts_ws_drop"), "@ts_elem_ws"),
     b(Ty::WritableController, Some("WritableStreamDefaultController.prototype"), ("ts_writable_dup", "ts_writable_drop"), "@ts_elem_writable"),
     b(Ty::TextDecoderStream, Some("TextDecoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),
     b(Ty::TextEncoderStream, Some("TextEncoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),

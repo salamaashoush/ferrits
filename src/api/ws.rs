@@ -1,0 +1,87 @@
+//! WebSockets, RFC 6455, on either side of the connection.
+//!
+//! One type for both ends. What may be asked of a client socket and of a
+//! server's is the same, and the direction only decides which frames are
+//! masked, which is under the wire rather than on the surface.
+//!
+//! **The event set is closed**, which is what `src/api/event.rs` needs and is
+//! what makes a listener's parameter types decidable: `open`, `message`,
+//! `close` and `error`, and nothing a program can add to. That was checked
+//! rather than assumed, exactly as it was for `http.ClientRequest`.
+//!
+//! **A message is bytes and a flag.** That is the shape `ws` has had since
+//! version 8 and it is the one that can be typed here: the Web standard's
+//! `MessageEvent.data` is `string | ArrayBuffer | Blob`, which is a union this
+//! compiler does not have, so `onmessage`, `addEventListener` and the event
+//! object are refused by name rather than answered as one of the three. What
+//! node's own `WebSocket` global shares with this one -- the constructor,
+//! `send`, `close`, `readyState`, `url`, `protocol`, `bufferedAmount` and the
+//! four ready-state constants -- behaves the way node's does.
+
+use super::*;
+
+/// `send` takes a string or bytes, and which it is decides the opcode at the
+/// call rather than at run time. A text frame and a binary frame are different
+/// things on the wire and a receiver can tell them apart, so this is not a
+/// convenience: it is the difference the standard draws.
+fn send_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    match r.args().first().map(Ty::inner) {
+        Some(Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) => Ok(Ty::Void),
+        Some(Ty::TypedArray(_)) => Ok(Ty::Void),
+        Some(other) => Err(format!(
+            "`send` takes a string or bytes, and this is a `{other}`"
+        )),
+        None => Err("`send` needs something to send".into()),
+    }
+}
+
+members! {
+    "WebSocket.prototype" {
+        // The four the standard gives a socket, and node's global has them
+        // with the same numbers: 0 connecting, 1 open, 2 closing, 3 closed.
+        // Five names, two operations, one lowering, exactly as a socket has
+        // them: `addListener` is `on` and `removeListener` is `off`.
+        fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn removeListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+
+        prop readyState() -> Num = Lower::Rt("ts_ws_ready_state", &[Recv]);
+        prop url() -> Str = Lower::Rt("ts_ws_url", &[Recv]);
+        // The subprotocol both ends agreed on, or the empty string.
+        prop protocol() -> Str = Lower::Rt("ts_ws_protocol", &[Recv]);
+        // What is queued here and has not reached the socket, which includes
+        // the write in flight: a program asking whether it is behind means
+        // both.
+        prop bufferedAmount() -> Num = Lower::Rt("ts_ws_buffered", &[Recv]);
+
+        fn send(_) -> Void from send_ty = Lower::Custom(crate::build::lower::ws::send);
+        // The code defaults to 1000, which is the one the standard calls
+        // normal, and the reason to nothing.
+        opt0 close(Num, Str) -> Void =
+            Lower::Rt("ts_ws_close", &[Recv, AtOr(0, F(1000.0)), AtOr(1, Lit::Undef)]);
+
+        // The two control frames a program may send itself. A `ping` is
+        // answered by the peer and a `pong` answers one; an incoming `ping` is
+        // answered here without the program being told, which is what the
+        // standard requires of an endpoint.
+        opt0 ping(Bytes) -> Void =
+            Lower::Rt("ts_ws_ping", &[Recv, AtOr(0, Lit::Undef)]);
+        opt0 pong(Bytes) -> Void =
+            Lower::Rt("ts_ws_pong", &[Recv, AtOr(0, Lit::Undef)]);
+
+        // Declared and refused by name. `MessageEvent` carries a `data` that
+        // is `string | ArrayBuffer | Blob`, and there is no union here that
+        // holds a string beside a typed array; `binaryType` is the property
+        // that would decide between the last two and it decides it for the
+        // socket rather than for a message, so it cannot make one decidable
+        // either. The `message` event above is the same information with the
+        // choice made at compile time.
+        fn addEventListener(Str, _) -> Void = Lower::Todo;
+        fn removeEventListener(Str, _) -> Void = Lower::Todo;
+        prop binaryType() -> Str = Lower::Todo;
+        set binaryType(Str) -> Void = Lower::Todo;
+        prop extensions() -> Str = Lower::Todo;
+    }
+}

@@ -766,6 +766,43 @@ is part of the opening brace rather than a prefix in front of one, because the
 twenty-six characters count towards the width that decides whether the line
 wraps.
 
+**1b. WebSockets, RFC 6455, both ends.** Built, and nothing was vendored for
+it: the handshake is one SHA-1 and one base64, both of which BoringSSL already
+provides for `node:crypto`, and the framing is a two-byte header, a length in
+one of three widths and a four-byte mask.
+
+What the HTTP server did not have is the upgrade. A request carrying
+`Upgrade: websocket` stops being an HTTP request and hands its descriptor, its
+record layer and whatever was read past it to `runtime/ws.c`; the connection is
+then finished with and closes nothing. `tsi_watch_adopt` is the other half of
+that, a watcher over a descriptor somebody else opened.
+
+A socket is driven the way `runtime/http2.c` drives a session: `ts_socket_read`
+and `ts_socket_write` chained with `tsi_promise_continue`, so there is no
+second poller and no second read loop, and `wss` is the same code with a record
+layer under it that no line above the wire knows about. `https.createServer` is
+what makes a `wss` server reachable, and it is `http.createServer` with a
+context on it.
+
+The event set is closed, which was checked rather than assumed: `open`,
+`message`, `close`, `error`, `ping` and `pong`, and `src/api/event.rs` resolves
+every one at compile time. A message is bytes and a flag saying whether the
+frame was binary, which is the shape `ws` has had since version 8 and is the
+one that can be typed here; the Web standard's `MessageEvent.data` is
+`string | ArrayBuffer | Blob`, so `onmessage`, `addEventListener` and
+`binaryType` are refused by name. Everything node's own global shares with this
+one behaves the way node's does.
+
+What the protocol requires and what a naive implementation gets wrong are both
+in `examples/extensions/websocket.ts` and its reference: a client masks and a
+server does not and each refuses the other's, a control frame is never
+fragmented and is answered whether or not anything is listening, a text message
+that is not valid UTF-8 fails the connection rather than being substituted, a
+length written in other than its shortest form is a protocol error, and the end
+that *started* the close handshake is the end that closes the connection while
+the other waits. That last one is what puts the two `close` events in node's
+order rather than the reverse.
+
 **1a. Reading an array out of an `unknown` without asking it first.** The one
 divergence the top type left, and the design is written rather than open. A
 container already carries the word that says what its slots hold, which is what

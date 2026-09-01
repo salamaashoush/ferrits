@@ -22,9 +22,13 @@ members! {
             (Promise<Server>) =
             Lower::Rt("ts_serve_tls", &[AtOr(2, S("127.0.0.1")), At(0), At(1), At(3)]);
 
-        // Declared and not built: node's event-shaped server, and the client
-        // half that `node:http` does not have either.
-        opt0 createServer(Opts, Str) -> _ = Lower::Todo;
+        // Node's event-shaped server, which is `http.createServer` with a
+        // record layer under it: the certificate belongs to the listener and
+        // every connection it accepts negotiates before its first request is
+        // read. The options are node's own, `{ key, cert }`, read at the call
+        // by the same lowering `tls.createSecureContext` uses.
+        fn createServer(Opts) -> HttpServer =
+            Lower::Custom(crate::build::lower::tls::https_server);
         // The same request with the record layer under it, which is the whole
         // of what `node:https`'s client half is: `runtime/httpc.c` drives one
         // implementation and the scheme decides the connector.

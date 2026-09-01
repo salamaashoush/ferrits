@@ -86,6 +86,28 @@ events! {
         error(Error) = "ts_server_on_error";
     }
 
+    // A WebSocket, on either side. The set is closed, which was checked
+    // rather than assumed: what a socket has is these four and nothing a
+    // program can add to, so `on` is a store into a known field and the
+    // listener's parameter types are decidable.
+    //
+    // `message` hands the payload as bytes and says whether the frame was
+    // binary, which is the shape `ws` has had since version 8. The Web
+    // standard's `MessageEvent.data` is `string | ArrayBuffer | Blob` and is
+    // refused by name in `src/api/ws.rs`: there is no union here that holds a
+    // string beside a typed array.
+    "WebSocket.prototype" {
+        open() = "ts_ws_on_open";
+        message(Bytes, Bool) = "ts_ws_on_message";
+        close(Num, Str) = "ts_ws_on_close";
+        error(Error) = "ts_ws_on_error";
+        // The two control frames. An incoming ping is answered whether or not
+        // anything is listening, which is what the standard requires; these
+        // are how a program measuring liveness is told one arrived.
+        ping(Bytes) = "ts_ws_on_ping";
+        pong(Bytes) = "ts_ws_on_pong";
+    }
+
     // `http.Server`. `request` is the one that matters and is the whole of
     // what `createServer` registers: the listener is handed a message to read
     // and a response to fill in, and the promise that finishing the second
@@ -95,6 +117,11 @@ events! {
         listening() = "ts_http_on_listening";
         close() = "ts_http_on_close";
         error(Error) = "ts_http_on_error";
+        // A request that stops being one. The listener is handed the request
+        // that asked and the socket it became, and the connection is finished
+        // with: the descriptor, the record layer and the bytes read past the
+        // request all move to `runtime/ws.c`.
+        upgrade(IncomingMessage, WebSocket) = "ts_http_on_upgrade";
     }
 
     // `dgram.Socket`. `message` is the one event here handed two arguments,

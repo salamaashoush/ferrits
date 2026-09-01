@@ -194,6 +194,14 @@ static TsWatch *watch_new(int fd) {
   return w;
 }
 
+// A descriptor somebody else opened, accepted and prepared, handed over whole.
+//
+// `runtime/ws.c` is the caller: an HTTP connection carrying `Upgrade` stops
+// being an HTTP connection, and what it hands over is exactly this. There is
+// nothing to prepare, the server already having done it, and nothing to
+// connect: the socket is open and the peer is on the other end of it.
+TsWatch *tsi_watch_adopt(int fd) { return watch_new(fd); }
+
 // What the poller should hold for this socket: whichever directions have an
 // operation waiting, and nothing when neither does.
 //

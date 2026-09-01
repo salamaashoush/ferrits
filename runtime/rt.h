@@ -86,6 +86,7 @@ enum {
   TS_OBJ_ALSFRAME = 0x6D,
   TS_OBJ_CHANNEL = 0x6E,
   TS_OBJ_TRACING = 0x6F,
+  TS_OBJ_WS = 0x70,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

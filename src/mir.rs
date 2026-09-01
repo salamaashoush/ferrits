@@ -973,6 +973,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::StringDecoder
         | Ty::AsyncLocalStorage(_)
         | Ty::AsyncResource
+        | Ty::WebSocket
         | Ty::Channel(_)
         | Ty::TracingChannel(_)
         | Ty::ReadableStream(_)

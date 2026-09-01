@@ -4,6 +4,8 @@
 use super::{Flag, Rt, f, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
+    // `https.createServer`, which is `http.createServer` with a context on it.
+    rt("ts_https_create_server", "ptr", &["ptr"], Flag::LOOP),
     // The context, which reads PEM and can refuse it: a certificate that does
     // not parse is an error where it is written rather than a handshake that
     // fails later, so this one is not `NOUNWIND`.
