@@ -176,6 +176,28 @@ export class Event {
     return this.type === "mouse";
   }
 
+  /// A button going down, which is what a click is: `motion` is the drag that
+  /// follows one and `"release"` is the end of it.
+  get isPress(): boolean {
+    return this.isMouse && !this.motion && this.button !== "release" && !this.isWheel;
+  }
+  get isDrag(): boolean {
+    return this.isMouse && this.motion;
+  }
+  get isRelease(): boolean {
+    return this.isMouse && this.button === "release";
+  }
+  get isWheel(): boolean {
+    return this.button === "wheelUp" || this.button === "wheelDown";
+  }
+  /// -1 for a wheel up and 1 for a wheel down, and 0 for anything else, which
+  /// is what a list adds to its selection.
+  get wheel(): number {
+    if (this.button === "wheelUp") return -1;
+    if (this.button === "wheelDown") return 1;
+    return 0;
+  }
+
   /// `"ctrl-c"`, `"alt-x"`, `"up"`, which is what a key binding is written
   /// against: one string compare rather than four fields tested in order.
   get binding(): string {

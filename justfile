@@ -88,6 +88,7 @@ tui: build
 [doc("What one frame costs; needs a quiet machine to mean anything")]
 tui-bench:
     ./benchmarks/tui/bench.sh
+    ./benchmarks/tui/fps.sh
 
 # Slower than the rest put together, and the only thing here that sees
 # undefined behaviour, which is about values rather than the shapes a warning

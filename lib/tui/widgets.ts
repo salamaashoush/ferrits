@@ -11,6 +11,9 @@
 export { Rect, Constraint, Layout, centred } from "./geometry.ts";
 export { Align, Color, Line, Span, Style, rgb } from "./style.ts";
 export { Event, Surface, Terminal } from "./surface.ts";
+export {
+  Clock, Pulse, Tween, Tweens, easeIn, easeInOut, easeOut, lerp, mix,
+} from "./anim.ts";
 
 import { widthOf } from "tsllvm:tui";
 import { Constraint, Layout, Rect } from "./geometry.ts";
@@ -442,6 +445,25 @@ export class List extends Widget {
     return this;
   }
 
+  /// The area this draws its items into, which is what a hit test measures
+  /// against and what `render` draws into.
+  inner(area: Rect): Rect {
+    return this.block === undefined ? area : this.block.inner(area);
+  }
+
+  /// Which item is under a screen position, or -1.
+  ///
+  /// Answered by repeating the arithmetic `render` did rather than from a table
+  /// of rectangles kept since the last frame: a widget here describes a frame
+  /// and does not remember one, so there is nothing to go stale. It reads the
+  /// scroll the last frame settled on, which is what the position was over.
+  rowAt(area: Rect, x: number, y: number): number {
+    const inner = this.inner(area);
+    if (!inner.contains(x, y)) return -1;
+    const i = y - inner.y + this.state.offset;
+    return i < this.items.length ? i : -1;
+  }
+
   render(s: Surface): void {
     let target = s;
     const block = this.block;
@@ -542,6 +564,51 @@ export class Table extends Widget {
   withSpacing(cells: number): Table {
     this.spacing = cells;
     return this;
+  }
+
+  /// The area this draws into, which is what a hit test measures against.
+  inner(area: Rect): Rect {
+    return this.block === undefined ? area : this.block.inner(area);
+  }
+
+  /// The columns, at the widths the last frame gave them, relative to `inner`.
+  columns(area: Rect): Rect[] {
+    const inner = this.inner(area);
+    return Layout.horizontal(this.widths)
+      .spacing(this.spacing)
+      .split(new Rect(0, 0, inner.w, 1));
+  }
+
+  /// Which row is under a screen position, or -1. The header is not a row.
+  rowAt(area: Rect, x: number, y: number): number {
+    const inner = this.inner(area);
+    if (!inner.contains(x, y)) return -1;
+    const top = this.header === undefined ? 0 : 1;
+    const r = y - inner.y - top;
+    if (r < 0) return -1;
+    const i = r + this.state.offset;
+    return i < this.rows.length ? i : -1;
+  }
+
+  /// Which column is under a screen position, or -1. What a click on the
+  /// header means, which is how a table is sorted by the column clicked.
+  columnAt(area: Rect, x: number, y: number): number {
+    const inner = this.inner(area);
+    if (!inner.contains(x, y)) return -1;
+    const at = x - inner.x;
+    const columns = this.columns(area);
+    for (let c = 0; c < columns.length; c++) {
+      const col = columns[c]!;
+      if (at >= col.x && at < col.right) return c;
+    }
+    return -1;
+  }
+
+  /// Whether a position is on the header row at all.
+  onHeader(area: Rect, x: number, y: number): boolean {
+    if (this.header === undefined) return false;
+    const inner = this.inner(area);
+    return inner.contains(x, y) && y === inner.y;
   }
 
   #drawRow(target: Surface, y: number, row: Row, columns: Rect[], style: Style): void {
@@ -718,6 +785,18 @@ export class Scrollbar extends Widget {
     return this;
   }
 
+  /// The offset a click at this position asks for, or -1 where the position is
+  /// not on the bar. What dragging a thumb means: the fraction of the track
+  /// under the pointer, times what there is to scroll.
+  offsetAt(area: Rect, x: number, y: number): number {
+    if (!area.contains(x, y)) return -1;
+    const len = this.horizontal ? area.w : area.h;
+    if (len <= 1 || this.total <= this.visible) return -1;
+    const at = this.horizontal ? x - area.x : y - area.y;
+    const want = Math.round((at * (this.total - this.visible)) / (len - 1));
+    return Math.max(0, Math.min(this.total - this.visible, want));
+  }
+
   render(s: Surface): void {
     const len = this.horizontal ? s.area.w : s.area.h;
     if (len <= 0) return;
@@ -882,6 +961,11 @@ export class BarChart extends Widget {
 /// U+2800 plus a bit per dot, which is why a chart drawn this way has eight
 /// times the vertical resolution of one drawn with blocks and no more cells to
 /// diff. The bit order is the braille one and is not the reading order.
+/// The eight dots of a braille cell, in the order the codepoint numbers them,
+/// which is not the reading order: the first three go down the left column, the
+/// next three down the right, and the last two are the bottom row.
+const BRAILLE = [0x01, 0x08, 0x02, 0x10, 0x04, 0x20, 0x40, 0x80];
+
 export class Canvas {
   readonly w: number;
   readonly h: number;
@@ -900,18 +984,17 @@ export class Canvas {
     const px = Math.round(x);
     const py = Math.round(y);
     if (px < 0 || py < 0 || px >= this.w || py >= this.h) return;
-    const cell = Math.floor(py / 4) * Math.floor(this.w / 2) + Math.floor(px / 2);
-    const row = py % 4;
-    const col = px % 2;
-    const bits = [
-      [0x01, 0x08],
-      [0x02, 0x10],
-      [0x04, 0x20],
-      [0x40, 0x80],
-    ];
-    const bit = bits[row]![col]!;
+    const cell = Math.floor(py / 4) * (this.w >> 1) + (px >> 1);
+    // `BRAILLE` is a module constant, and that is not a style preference: the
+    // table used to be an array literal written inside this method, so plotting
+    // a dot allocated five arrays, and a chart that plots eighty thousand of
+    // them a frame allocated four hundred thousand. Hoisting it took the plasma
+    // benchmark from 361 frames a second to several thousand.
+    const bit = BRAILLE[(py % 4) * 2 + (px % 2)]!;
     const at = this.#dots[cell]!;
-    if (Math.floor(at / bit) % 2 === 0) this.#dots[cell] = at + bit;
+    // A bitwise `or` rather than the divide-and-test: every one of these is
+    // inside eight bits, so the 32-bit operators are exact here.
+    if ((at & bit) === 0) this.#dots[cell] = at | bit;
   }
 
   /// A straight run between two dots, which is what a line series is made of.
@@ -927,7 +1010,7 @@ export class Canvas {
   }
 
   render(s: Surface, style: Style): void {
-    const cw = Math.floor(this.w / 2);
+    const cw = this.w >> 1;
     for (let i = 0; i < this.#dots.length; i++) {
       const bits = this.#dots[i]!;
       if (bits === 0) continue;
@@ -1134,6 +1217,70 @@ export class Chart extends Widget {
   }
 }
 
+// ---------------------------------------------------------------- spinner
+
+/// A turning thing, for work whose end is not known.
+///
+/// Advanced by seconds and not by frames, so it turns at the rate it was given
+/// whatever the loop is doing: a spinner stepped once a frame speeds up when
+/// the machine is idle and stalls when it is not, which is the opposite of what
+/// it is there to say.
+export class Spinner extends Widget {
+  frames: string[];
+  style: Style;
+  /// Turns per second.
+  rate: number;
+  #at: number;
+
+  constructor(frames: string[], rate: number) {
+    super();
+    this.frames = frames;
+    this.style = Style.none();
+    this.rate = rate;
+    this.#at = 0;
+  }
+
+  static dots(): Spinner {
+    return new Spinner(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 1.2);
+  }
+  static line(): Spinner {
+    return new Spinner(["|", "/", "-", "\\"], 1.0);
+  }
+  static bar(): Spinner {
+    return new Spinner(["▁", "▃", "▄", "▅", "▆", "▇", "▆", "▅", "▄", "▃"], 1.0);
+  }
+  static circle(): Spinner {
+    return new Spinner(["◐", "◓", "◑", "◒"], 0.8);
+  }
+  static arrow(): Spinner {
+    return new Spinner(["←", "↖", "↑", "↗", "→", "↘", "↓", "↙"], 0.7);
+  }
+
+  withStyle(style: Style): Spinner {
+    this.style = style;
+    return this;
+  }
+  withRate(turnsPerSecond: number): Spinner {
+    this.rate = turnsPerSecond;
+    return this;
+  }
+
+  advance(dt: number): Spinner {
+    this.#at = (this.#at + dt * this.rate) % 1;
+    return this;
+  }
+
+  get frame(): string {
+    if (this.frames.length === 0) return " ";
+    const i = Math.floor(this.#at * this.frames.length) % this.frames.length;
+    return this.frames[i]!;
+  }
+
+  render(s: Surface): void {
+    s.text(0, 0, this.frame, this.style);
+  }
+}
+
 // ------------------------------------------------------------------- tabs
 
 export class Tabs extends Widget {
@@ -1165,6 +1312,26 @@ export class Tabs extends Widget {
   withHighlight(style: Style): Tabs {
     this.highlight = style;
     return this;
+  }
+
+  inner(area: Rect): Rect {
+    return this.block === undefined ? area : this.block.inner(area);
+  }
+
+  /// Which tab is under a screen position, or -1. The same walk `render` does,
+  /// so a title's width and its hit area cannot come apart.
+  indexAt(area: Rect, x: number, y: number): number {
+    const inner = this.inner(area);
+    if (!inner.contains(x, y) || y !== inner.y) return -1;
+    const at = x - inner.x;
+    let cursor = 0;
+    for (let i = 0; i < this.titles.length; i++) {
+      const w = widthOf(` ${this.titles[i]!} `);
+      if (at >= cursor && at < cursor + w) return i;
+      cursor += w;
+      if (i + 1 < this.titles.length) cursor += widthOf(this.divider);
+    }
+    return -1;
   }
 
   render(s: Surface): void {

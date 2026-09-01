@@ -142,6 +142,19 @@ if [ -n "$mode" ]; then
   exit $fail
 fi
 
+# The benchmark programs are not scenes and have no golden file, their whole
+# point being numbers rather than bytes. They still have to compile, or they rot
+# the first time a widget's signature changes and nobody notices until someone
+# wants a measurement.
+for f in benchmarks/tui/*.ts; do
+  b=$(basename "$f" .ts)
+  if ! $BIN --release "$f" -o "$work/b-$b" >/dev/null 2>"$work/b-err"; then
+    echo "FAIL  $b (compile): $(sed -n 1p "$work/b-err")"; fail=1
+  else
+    echo "ok    $b compiles"
+  fi
+done
+
 # The fifteen grapheme widths, against the vendored header rather than against
 # the compiler: what they measure is the patch `runtime/vendor/NOTICE` describes,
 # and a termbox2 upgrade that dropped it would pass every golden file above.

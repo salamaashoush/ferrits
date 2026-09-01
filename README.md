@@ -280,7 +280,31 @@ full,    wide+emoji         27.3               2048.4
 
 The bare C loop underneath is 9.7 us and 107 bytes for a partial update, so a
 layout solve, three widgets and a paragraph wrap cost eight microseconds and
-six bytes a frame between them. `benchmarks/tui/bench.sh` is
+six bytes a frame between them.
+
+None of that is a frame rate, because a frame rate is a different question.
+Uncapped at 200x50, on a real pty with a reader draining it:
+
+```
+one row changing            37,800 fps
+every cell changing          4,600 fps
+a braille field, 80k dots    1,600 fps
+```
+
+`benchmarks/tui/effects.ts` is TerminalTextEffects' `slide`, ported to the
+parameters `ttfx` published its own number against: the same 46x190 input, the
+same movement speed, group gap, easing and final-gradient frames, and the same
+shrinking active set, so a character that has arrived stops costing anything.
+It runs 336 frames in 31.2 ms, which is 10,800 frames a second against the Rust
+port's 375 frames in 76 ms, or 4,930.
+
+Two things make that less of a victory than it looks and one makes it more.
+Their engine is general, with scenes and waypoints and thirty-seven effects
+over it, and this is the one path this effect needs; their frame count is ten
+per cent higher than this port's, so the animations are not identical. Against
+that, theirs writes to `/dev/null` and this writes to a pty. What the number is
+actually good for is the conclusion it supports: at ten thousand frames a
+second the renderer is not what a port of that library would be waiting on. `benchmarks/tui/bench.sh` is
 that table and `benchmarks/tui/golden.sh` is the gate: node has no
 `tsllvm:tui`, so what stands in for `conformance.sh` is the escape bytes
 themselves, recorded on a pty. A one-row change is 119 bytes, one cursor move

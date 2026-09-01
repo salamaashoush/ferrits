@@ -91,6 +91,27 @@ termbox2's built-in xterm table, so a recording does not depend on which
 terminfo the machine ships, and the fallback path gets exercised at the same
 time.
 
+## What the ceiling is
+
+Uncapped at 200x50 on a pty: 37,800 frames a second when one row changes, 4,600
+when every cell does, 1,600 for a braille field of eighty thousand dots. The
+frame rates a program picks are constants in that program and not limits here;
+`examples/tui/monitor.ts` draws at thirty because it is a system monitor and the
+bytes are what a remote session pays, not because thirty is what this can do.
+
+`benchmarks/tui/effects.ts` is TerminalTextEffects' `slide` at the parameters
+`ttfx` published against, and it runs 2.2x faster per frame than that Rust port
+while writing to a pty rather than to `/dev/null`. The asymmetry runs the other
+way too, and is worth stating: their engine is general and this is one effect's
+path. What the number settles is only that the rendering layer is not what such
+a port would be waiting on, and that no lower-level API is needed for it. The
+two that were needed are already here: `fillRect` and `setCellCode`.
+
+The one library bug that mattered was in `Canvas.plot`, which built its braille
+bit table as an array literal inside the method, so a chart plotting eighty
+thousand dots a frame allocated four hundred thousand arrays. Hoisting it took
+that benchmark from 361 frames a second to 1,600. Look there first.
+
 ## What is left
 
 **Reading keys through the event loop.** `pollEvent` blocks, which is what
