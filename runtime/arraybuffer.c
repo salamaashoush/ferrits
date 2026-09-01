@@ -53,6 +53,12 @@ TsBuffer *ts_buffer_new(double len, double max_len, int32_t resizable) {
   return b;
 }
 
+TsBuffer *tsi_buffer_of(const void *p, int64_t n) {
+  TsBuffer *b = ts_buffer_new((double)n, (double)n, 0);
+  if (n) memcpy(b->data, p, (size_t)n);
+  return b;
+}
+
 void ts_buffer_dup(TsBuffer *b) {
   if (!b || b->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK

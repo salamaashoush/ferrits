@@ -16,6 +16,7 @@
 #include "text.h"
 
 #include <locale.h>
+#include <setjmp.h>
 #include <math.h>
 #include "buf.h"
 
@@ -756,6 +757,16 @@ typedef struct {
   JsonFrame *st;
   int64_t n;
   int64_t cap;
+  // Where to go instead of throwing, for the caller that has to answer rather
+  // than raise: `res.json()` rejects where `JSON.parse` throws, and the two are
+  // the same walk over the same bytes. Null for the throwing entry, which is
+  // every other caller.
+  //
+  // It is safe because `json_fail` releases the reader before it leaves, so
+  // there is nothing half-built for the jump to strand.
+  jmp_buf *bail;
+  char *bail_msg;
+  size_t bail_cap;
   // Nesting that far needs no allocation, which is every document anything
   // sends.
   JsonFrame small[32];
@@ -796,6 +807,10 @@ static const char *json_at_u16(const JsonR *r, int64_t want) {
 
 [[noreturn]] static void json_fail(JsonR *r, const char *msg) {
   json_release(r);
+  if (r->bail) {
+    snprintf(r->bail_msg, r->bail_cap, "%s", msg);
+    longjmp(*r->bail, 1);
+  }
   tsi_throw_named("SyntaxError", msg);
 }
 
@@ -1327,7 +1342,8 @@ static void json_member(JsonR *r, const char *want) {
   r->p++;
 }
 
-void *ts_json_parse(TsString *text) {
+static void *json_parse_with(TsString *text, jmp_buf *bail, char *err,
+                             size_t err_cap) {
   if (!tsi_unknown_ready()) {
     trap("the `unknown` encoding was never handed over: `ts_json_parse` needs "
          "`Flag::UNKNOWN` in `src/rt/json.rs`");
@@ -1340,6 +1356,9 @@ void *ts_json_parse(TsString *text) {
   r.st = r.small;
   r.n = 0;
   r.cap = (int64_t)(sizeof r.small / sizeof r.small[0]);
+  r.bail = bail;
+  r.bail_msg = err;
+  r.bail_cap = err_cap;
 
   // The cursor is a local, and `r.p` is only what it is across a call.
   //
@@ -1506,6 +1525,24 @@ void *ts_json_parse(TsString *text) {
 #undef JSON_ENTER
 #undef JSON_LEAVE
 #undef JSON_SKIP
+}
+
+void *ts_json_parse(TsString *text) {
+  return json_parse_with(text, NULL, NULL, 0);
+}
+
+// The same parse, answering rather than raising.
+//
+// `res.json()` rejects where `JSON.parse` throws, and the two are one walk over
+// one document: what differs is only where the failure goes. Answers NULL and
+// fills `err` with the message node's `SyntaxError` would have carried.
+//
+// The jump is safe because `json_fail` releases the reader before it leaves,
+// which it did already: there is nothing half-built for it to strand.
+void *tsi_json_try(TsString *text, char *err, size_t err_cap) {
+  jmp_buf bail;
+  if (setjmp(bail) != 0) return NULL;
+  return json_parse_with(text, &bail, err, err_cap);
 }
 
 // ------------------------------------------------- JSON.stringify of one

@@ -25,6 +25,7 @@
 #include "except.h"
 #include "http.h"
 #include "net.h"
+#include "stream.h"
 #include "text.h"
 #include "url.h"
 
@@ -162,6 +163,21 @@ typedef struct HcReq {
   void *headers;
   TsString *body_str;
   TsArray *body_bytes;
+  // A body pulled a chunk at a time and framed as it goes, which is what makes
+  // a large upload not a large allocation. One reference, held for as long as
+  // there is more to send.
+  TsStream *body_stream;
+  // Whether the terminating chunk has gone, so the head is followed by reads
+  // rather than by another pull.
+  int32_t upload_done;
+  // Whether the body carried a media type of its own, which only a
+  // `URLSearchParams` does.
+  int32_t form;
+  // The signal that may cancel this, one reference, and whether it is being
+  // watched. A request in flight is a chain of promise continuations rather
+  // than a task, so the signal tells it rather than cancelling a frame.
+  TsSignal *signal;
+  int32_t watching;
   // Where this request went, which is what a relative `location` resolves
   // against.
   TsString *url;
@@ -187,6 +203,42 @@ typedef struct HcReq {
   // `content-encoding`: 1 gzip, 2 deflate, 0 neither.
   int32_t encoding;
 
+  // The response, held for as long as this is still filling its body. It is
+  // handed to the caller when the head parses, which is what node does: a
+  // `fetch` settles on the head and the body arrives afterwards, so a program
+  // that reads `res.body` sees the chunks as they land rather than a stream
+  // over bytes that were all buffered first.
+  //
+  // The message holds this request as its filler, borrowed, and the reference
+  // going the other way is the one that keeps both alive until the body ends.
+  int32_t handed;
+  // Whether the message is still pointing at this request as its filler.
+  //
+  // The hand-over takes a reference for that pointer and this is what says it
+  // is still owed. Without it the request is freed the moment no chained step
+  // holds one, which is exactly what a body the consumer has paused looks
+  // like: nothing is outstanding, the request goes, its reference to the
+  // message goes with it, and freeing the message detaches the stream from the
+  // source that was about to fill it. What that produced was not a crash but a
+  // silence, which is worse: the reads stopped and nothing ever restarted
+  // them.
+  int32_t filling;
+  // The stream the program took, borrowed: the message owns it.
+  TsStream *sink;
+  // Whether the consumer has said it wants no more, and how much of the body
+  // has been delivered.
+  int32_t paused;
+  // Whether a socket read is outstanding, so that one is started and no more.
+  //
+  // The socket layer allows one operation per direction and refuses the second
+  // by name, and there are two places a read starts: after one settles, and
+  // when a consumer that had stopped asks again. The second can fire from
+  // inside the first, a queued chunk being handed straight to a waiting reader
+  // while the settle is still on the stack, so without this the settle would
+  // start a second read and get an error back. `runtime/http2.c` keeps the
+  // same flag for the same reason.
+  int32_t reading;
+  int64_t got;
   // Whether a failure is reported in node's words or in this file's.
   //
   // Node's `fetch` rejects with `TypeError: fetch failed` whatever went wrong
@@ -206,7 +258,15 @@ typedef struct HcReq {
   char *location;
 } HcReq;
 
+static void hc_unwatch(HcReq *r) {
+  if (!r->watching) return;
+  r->watching = 0;
+  tsi_signal_unwatch(r->signal, r);
+}
+
 static void hc_req_free(HcReq *r) {
+  hc_unwatch(r);
+  if (r->signal) ts_signal_drop(r->signal);
   if (r->watch) ts_watch_drop(r->watch);
   if (r->out) ts_promise_drop(r->out);
   if (r->outbuf) ts_array_drop(r->outbuf);
@@ -215,6 +275,7 @@ static void hc_req_free(HcReq *r) {
   if (r->headers) ts_headers_drop(r->headers);
   if (r->body_str) ts_str_drop(r->body_str);
   if (r->body_bytes) ts_array_drop(r->body_bytes);
+  if (r->body_stream) ts_stream_drop(r->body_stream);
   if (r->url) ts_str_drop(r->url);
   if (r->res) ts_msg_drop(r->res);
   free(r->buf);
@@ -255,22 +316,99 @@ static void hc_chain(HcReq *r, TsPromise *p, void (*resume)(void *)) {
   tsi_promise_continue(p, resume, s, hc_step_drop);
 }
 
+// Whether this request still has anywhere to report to.
+//
+// Two answers rather than one, because the response is handed over before its
+// body arrives: until then the caller's promise is what settles, and after it
+// the body is. A request that has done both is finished and every callback
+// still in flight for it returns at once.
+static int hc_live(const HcReq *r) {
+  return r->out != NULL || (r->res != NULL && !r->body_done);
+}
+
 // The failure a caller sees, in the words the surface it was asked through
 // would have used. See `wrapped` above.
-static void hc_fail(HcReq *r, const char *why) {
-  if (!r->out) return;
-  void *err = tsi_error_named("TypeError", r->wrapped ? "fetch failed" : why);
-  if (err) {
-    tsi_promise_reject_owned(r->out, err);
-  } else {
-    tsi_promise_settle_error(r->out, why);
-  }
-  ts_promise_drop(r->out);
-  r->out = NULL;
+//
+// Where the response has already been handed over there is no promise left to
+// reject, and the failure belongs to the body: whatever parked on it rejects
+// and the stream it was feeding is told. A body that simply stopped is not a
+// response that never came.
+static void hc_fail(HcReq *r, const char *why);
+static void hc_stop_filling(HcReq *r);
+
+// The signal fired. Everything in flight fails with the reason the program
+// gave, which is the program's own `Error` rather than a message this file
+// invents: `abort()` here requires a reason, because node's default and bun's
+// disagree and there is no third that matches both.
+static void hc_aborted(void *ctx) {
+  HcReq *r = ctx;
+  r->watching = 0;
   if (r->watch) {
     hc_shut(r->watch);
     r->watch = NULL;
   }
+  void *reason = ts_signal_reason(r->signal);
+  if (r->out) {
+    if (reason) {
+      tsi_promise_reject_owned(r->out, reason);
+    } else {
+      tsi_promise_settle_error(r->out, "This operation was aborted");
+    }
+    ts_promise_drop(r->out);
+    r->out = NULL;
+    return;
+  }
+  // Past the hand-over, so the failure belongs to the body: whatever parked on
+  // it rejects with the same reason, and the stream it was feeding is told.
+  if (!r->res || r->body_done) {
+    if (reason && tsi_error_ops) tsi_error_ops->drop(reason);
+    return;
+  }
+  r->body_done = 1;
+  TsStream *st = r->sink;
+  r->sink = NULL;
+  if (st) tsi_stream_fail(st, "This operation was aborted");
+  TsMessage *res = r->res;
+  r->res = NULL;
+  tsi_msg_set_filler(res, NULL, NULL);
+  if (reason) {
+    tsi_msg_body_rejected(res, reason);
+  } else {
+    tsi_msg_body_failed(res, "This operation was aborted");
+  }
+  ts_msg_drop(res);
+  hc_stop_filling(r);
+}
+
+static void hc_fail(HcReq *r, const char *why) {
+  hc_unwatch(r);
+  if (r->watch) {
+    hc_shut(r->watch);
+    r->watch = NULL;
+  }
+  if (r->out) {
+    void *err = tsi_error_named("TypeError", r->wrapped ? "fetch failed" : why);
+    if (err) {
+      tsi_promise_reject_owned(r->out, err);
+    } else {
+      tsi_promise_settle_error(r->out, why);
+    }
+    ts_promise_drop(r->out);
+    r->out = NULL;
+    return;
+  }
+  if (!r->res || r->body_done) return;
+  r->body_done = 1;
+  TsStream *st = r->sink;
+  r->sink = NULL;
+  if (st) tsi_stream_fail(st, why);
+  TsMessage *res = r->res;
+  r->res = NULL;
+  tsi_msg_set_filler(res, NULL, NULL);
+  tsi_msg_body_failed(res, why);
+  ts_msg_drop(res);
+  // Last, because it may free `r`.
+  hc_stop_filling(r);
 }
 
 // ------------------------------------------------------------- what is sent
@@ -354,6 +492,11 @@ static const char *hc_framing_error(const HcReq *r) {
     if (hc_fold_eq(name, nlen, "transfer-encoding")) {
       return "invalid transfer-encoding header";
     }
+    // A stream declares no length, so one the caller wrote cannot agree with
+    // it: node refuses the pair rather than choosing between them.
+    if (r->body_stream && hc_fold_eq(name, nlen, "content-length")) {
+      return "Request body length does not match content-length header";
+    }
     if (!hc_fold_eq(name, nlen, "content-length")) continue;
     int64_t said = 0;
     for (size_t k = 0; k < vlen; k++) {
@@ -432,11 +575,14 @@ static void hc_render(HcReq *r, const char *path, size_t path_len,
     hc_put(a, value, vlen);
     hc_puts(a, "\r\n");
   }
-  // What the Fetch standard calls extracting a body: a `string` carries a type
-  // and bytes do not, and it goes on the list after whatever the program
-  // wrote, which is where node puts it. A program that wrote its own is
-  // describing the message it wants and keeps it.
-  if (r->body_str && !typed) {
+  // What the Fetch standard calls extracting a body, which gives each kind its
+  // own media type: a string `text/plain;charset=UTF-8`, a `URLSearchParams`
+  // the form encoding, and bytes and a stream none at all. It goes on the list
+  // after whatever the program wrote, which is where node puts it, and a
+  // program that wrote its own is describing the message and keeps it.
+  if (!typed && r->form) {
+    hc_puts(a, "content-type: application/x-www-form-urlencoded;charset=UTF-8\r\n");
+  } else if (!typed && r->body_str) {
     hc_puts(a, "content-type: text/plain;charset=UTF-8\r\n");
   }
 
@@ -447,6 +593,12 @@ static void hc_render(HcReq *r, const char *path, size_t path_len,
           "user-agent: node\r\n"
           "accept-encoding: gzip, deflate\r\n");
 
+  // A stream has no length to declare, so it is framed a chunk at a time and
+  // the head says so. Everything else has one.
+  if (r->body_stream) {
+    hc_puts(a, "transfer-encoding: chunked\r\n\r\n");
+    return;
+  }
   const char *body = NULL;
   int64_t body_len = hc_body_len(r, &body);
   // No field at all where there is no body, which is what node writes: a `GET`
@@ -496,6 +648,8 @@ static void hc_send(HcReq *r) {
 }
 
 static void hc_read(HcReq *r) {
+  if (r->reading || !r->watch) return;
+  r->reading = 1;
   TsPromise *p = ts_socket_read(r->watch, r->inbuf);
   hc_chain(r, p, hc_read_settled);
   ts_promise_drop(p);
@@ -506,6 +660,9 @@ static void hc_read(HcReq *r) {
 // makes it safe: without the retry one request in a burst fails whenever a
 // keep-alive timer runs out between two of them.
 static int hc_retry(HcReq *r) {
+  // A stream is read once, so a body that has already started going out cannot
+  // be sent again. Node's own agent does not retry one either.
+  if (r->body_stream) return 0;
   if (!r->reused) return 0;
   ts_watch_drop(r->watch);
   r->watch = NULL;
@@ -514,13 +671,78 @@ static int hc_retry(HcReq *r) {
   return 1;
 }
 
+// One chunk of a streaming body, framed and written.
+//
+// `<size in hex>\r\n<bytes>\r\n`, which is the framing a length nobody knew in
+// advance needs, and `0\r\n\r\n` for the end. It is the same framing the server
+// writes for a streamed response, from the other side of the wire.
+static void hc_chunk_ready(void *p) {
+  HcStep *s = p;
+  HcReq *r = s->r;
+  if (!hc_live(r)) return;
+  if (tsi_promise_state(s->p) == 2) {
+    // The body failed part way. The head has gone and no length was declared,
+    // so there is nothing left to say on this connection: it is closed without
+    // the terminating chunk, which is what tells a server the body it was
+    // reading is not all there.
+    hc_fail(r, "the request body failed part way");
+    return;
+  }
+  TsArray *a = NULL;
+  int done = ts_stream_read_done(s->p);
+  if (!done) {
+    uint64_t bits = ts_promise_take_value(s->p);
+    memcpy(&a, &bits, sizeof a);
+    if (!a) done = 1;
+  }
+  TsArray *out = r->outbuf;
+  out->len = 0;
+  if (done) {
+    r->upload_done = 1;
+    hc_puts(out, "0\r\n\r\n");
+  } else {
+    char head[24];
+    size_t hn = 0;
+    uint64_t v = (uint64_t)a->len;
+    char digits[16];
+    size_t dn = 0;
+    do {
+      digits[dn++] = "0123456789abcdef"[v & 15];
+      v >>= 4;
+    } while (v);
+    while (dn) head[hn++] = digits[--dn];
+    head[hn++] = '\r';
+    head[hn++] = '\n';
+    hc_put(out, head, hn);
+    hc_put(out, a->data, (size_t)a->len);
+    hc_puts(out, "\r\n");
+    ts_array_drop(a);
+  }
+  hc_send(r);
+}
+
+// The next chunk. Asked for only once the last one has gone, so a server that
+// reads slowly slows the upload rather than filling this process with what it
+// has not taken.
+static void hc_pull(HcReq *r) {
+  TsPromise *p = ts_stream_read(r->body_stream);
+  hc_chain(r, p, hc_chunk_ready);
+  ts_promise_drop(p);
+}
+
 static void hc_written(void *p) {
   HcStep *s = p;
   HcReq *r = s->r;
-  if (!r->out) return;
+  if (!hc_live(r)) return;
   if (tsi_promise_state(s->p) == 2) {
     if (hc_retry(r)) return;
     hc_fail(r, "the connection closed before the request could be sent");
+    return;
+  }
+  // A body still being pulled. The head has gone and the chunks follow it, and
+  // only when the last one has does the answer start being read.
+  if (r->body_stream && !r->upload_done) {
+    hc_pull(r);
     return;
   }
   hc_read(r);
@@ -537,11 +759,12 @@ static void hc_room(HcReq *r, size_t n) {
   r->cap = want;
 }
 
-// Whether everything the framing said would arrive has.
+// Whether everything the framing said would arrive has. `got` rather than what
+// the buffer holds, because the buffer is emptied into the message as it goes.
 static int hc_complete(const HcReq *r) {
   if (r->no_body) return 1;
   if (r->chunked) return r->body_done;
-  if (r->clen >= 0) return (int64_t)r->len >= r->clen;
+  if (r->clen >= 0) return r->got >= r->clen;
   return 0;
 }
 
@@ -560,6 +783,125 @@ static int hc_dechunk(HcReq *r, size_t from) {
   r->len = from + sz;
   if (left >= 0) r->body_done = 1;
   return 1;
+}
+
+// The consumer's appetite, which for a client is whether to keep reading the
+// socket. A stream that has filled its queue says stop, and the read starts
+// again when it drains: that is the whole of the backpressure, and without it
+// a slow consumer is a buffer that grows without bound.
+static void hc_body_want(void *source, int on) {
+  HcReq *r = source;
+  int was = r->paused;
+  r->paused = !on;
+  if (was && on && r->res && !r->body_done && r->watch) hc_read(r);
+}
+
+// The consumer will not read the rest. Unlike a server, a client may simply
+// stop: what is left on the wire belongs to a connection nobody is going to
+// reuse, so it is closed rather than read past.
+static TsPromise *hc_body_cancel(void *source) {
+  HcReq *r = source;
+  r->sink = NULL;
+  r->keep_alive = 0;
+  r->body_done = 1;
+  if (r->watch) {
+    hc_shut(r->watch);
+    r->watch = NULL;
+  }
+  hc_unwatch(r);
+  if (r->res) {
+    TsMessage *res = r->res;
+    r->res = NULL;
+    tsi_msg_set_filler(res, NULL, NULL);
+    ts_msg_drop(res);
+  }
+  hc_stop_filling(r);
+  // Nothing to wait for: the connection is closed rather than read past, which
+  // a client may do and a server may not.
+  return NULL;
+}
+
+static const TsStreamSource hc_body_source = {hc_body_want, hc_body_cancel};
+
+// How much of a body may sit unread before the reads stop, which is the
+// server's own mark: a consumer keeping up never reaches it.
+#define HC_BODY_WATER (64 * 1024)
+
+static void hc_client_await_body(void *owner, TsMessage *m, TsPromise *p,
+                                 int32_t as) {
+  (void)owner;
+  tsi_msg_park_body(m, p, as);
+}
+
+static TsStream *hc_client_body_stream(void *owner, TsMessage *m) {
+  HcReq *r = owner;
+  TsStream *have = tsi_msg_stream(m);
+  if (have) return have;
+  TsStream *st = tsi_stream_new(r, &hc_body_source, HC_BODY_WATER);
+  tsi_msg_set_stream(m, st);
+  r->sink = st;
+  // Whatever the message already accumulated goes in first, so a program that
+  // asks for `res.body` a turn later sees the body from its first byte. The
+  // message gives the bytes up rather than forgetting them: they are the
+  // stream's from here and nobody else would free them.
+  size_t n = 0;
+  const char *had = tsi_msg_body(m, &n);
+  if (n) {
+    tsi_stream_push(st, had, (int64_t)n);
+    tsi_msg_drop_body(m);
+  }
+  return st;
+}
+
+static const TsBodyOps hc_body_ops = {hc_client_await_body,
+                                      hc_client_body_stream};
+
+// The response, handed to whoever called `fetch`. From here the body is still
+// arriving and the message says so, which is what lets `text()` park and
+// `body` stream.
+static void hc_hand_over(HcReq *r) {
+  if (r->handed || !r->out) return;
+  r->handed = 1;
+  // A reference for the pointer the message is about to hold, released by
+  // `hc_stop_filling`. See `filling` above for what its absence cost.
+  r->filling = 1;
+  hc_dup(r);
+  tsi_msg_set_filler(r->res, r, &hc_body_ops);
+  ts_msg_dup(r->res);
+  tsi_promise_settle_ptr(r->out, r->res);
+  ts_promise_drop(r->out);
+  r->out = NULL;
+}
+
+// The reference the hand-over took for the pointer the message was holding.
+//
+// Clearing that pointer is the caller's, and has to happen while it still has
+// the message: this only lets the reference go, and it may free `r`, so
+// nothing may touch it afterwards. The two were one function for a commit and
+// the message was then never told, so a `text()` asked afterwards parked on a
+// body nothing was going to settle.
+static void hc_stop_filling(HcReq *r) {
+  if (!r->filling) return;
+  r->filling = 0;
+  hc_drop(r);
+}
+
+// Whatever the buffer holds, into the message or the stream it is feeding.
+//
+// The buffer is scratch from the head onwards: the chunk decoder rewrites it
+// in place and this empties it, so a body is never held in two places and the
+// message owns every byte of it from the moment it arrives.
+static void hc_deliver(HcReq *r) {
+  if (r->len == 0) return;
+  // A coded body is inflated whole, so it stays here until the end.
+  if (r->encoding) {
+    r->got += (int64_t)r->len;
+    return;
+  }
+  int want = tsi_msg_body_push(r->res, r->buf, (int64_t)r->len);
+  r->got += (int64_t)r->len;
+  r->len = 0;
+  if (!want) r->paused = 1;
 }
 
 // The head, once picohttpparser can see all of it.
@@ -584,6 +926,16 @@ static int hc_take_head(HcReq *r, size_t before) {
   size_t head_len = (size_t)rv;
   r->status = status;
   r->res = tsi_msg_new_response(status);
+  // The reason phrase as it arrived rather than the one the status usually
+  // has: a server is free to send its own and a program can read it back.
+  if (msg_len) tsi_msg_set_status_text(r->res, msg, msg_len);
+  if (r->redirects) tsi_msg_set_redirected(r->res);
+  // `basic`, which is what a response a client fetched is: `default` is one
+  // the program built and `error` is `Response.error()`.
+  tsi_msg_set_type(r->res, 1);
+  // `Response.url` is the one the chain ended at, which is not the one the
+  // program asked for whenever a redirect was followed.
+  tsi_msg_set_line(r->res, "", tsi_cstr(r->url));
   r->clen = -1;
   // HTTP/1.0 has no keep-alive unless the server asks for it; 1.1 has it
   // unless the server declines.
@@ -650,18 +1002,32 @@ static int hc_take_head(HcReq *r, size_t before) {
     r->keep_alive = 0;
   }
   // The head is dropped from the buffer so that what is left is the body
-  // alone: `tsi_msg_take_body` is handed the block itself rather than a copy
-  // of part of it, which is what keeps a body from being copied at all.
+  // alone. From here `buf` is scratch that the decoder rewrites and the body
+  // is delivered out of it, so nothing accumulates twice.
   memmove(r->buf, r->buf + head_len, r->len - head_len);
   r->len -= head_len;
   if (r->chunked && !hc_dechunk(r, 0)) return 0;
+  // The caller gets the response now, which is what node does: a `fetch`
+  // settles on the head and the body arrives afterwards. A redirect being
+  // followed is the one head nobody is handed, because the response the
+  // program asked for is the one at the end of the chain.
+  //
+  // A content coding is the other: the whole body has to be inflated before
+  // any of it means anything, so there is nothing to stream and handing the
+  // response over early would only let a program read an empty one sooner.
+  if (!(r->location && r->follow && r->redirects < HC_MAX_REDIRECTS) &&
+      !r->encoding) {
+    hc_hand_over(r);
+  }
+  hc_deliver(r);
   return 1;
 }
 
 static void hc_read_settled(void *p) {
   HcStep *s = p;
   HcReq *r = s->r;
-  if (!r->out) return;
+  r->reading = 0;
+  if (!hc_live(r)) return;
   if (tsi_promise_state(s->p) == 2) {
     if (!r->res && hc_retry(r)) return;
     hc_fail(r, "the connection closed before the response was complete");
@@ -695,11 +1061,15 @@ static void hc_read_settled(void *p) {
       hc_read(r);
       return;
     }
-  } else if (r->chunked && !r->body_done) {
-    if (!hc_dechunk(r, before)) return;
+  } else {
+    if (r->chunked && !r->body_done && !hc_dechunk(r, before)) return;
+    hc_deliver(r);
   }
   if (!hc_complete(r)) {
-    hc_read(r);
+    // A consumer that has stopped reading stops the reads. `hc_body_want`
+    // starts them again when its queue drains, which is what turns a slow
+    // consumer into a slow reader rather than into a growing list.
+    if (!r->paused) hc_read(r);
     return;
   }
   if (r->location && r->follow && r->redirects < HC_MAX_REDIRECTS) {
@@ -712,11 +1082,13 @@ static void hc_read_settled(void *p) {
 // --------------------------------------------------------------- the answer
 
 static void hc_finish(HcReq *r) {
-  size_t body_len = r->len;
-  if (r->clen >= 0 && !r->chunked && (int64_t)body_len > r->clen) {
-    body_len = (size_t)r->clen;
-  }
-  if (r->encoding && body_len) {
+  // A coded body was held whole, because none of it means anything until all
+  // of it is there. Inflating it here is the one place a body is copied.
+  if (r->encoding && r->len) {
+    size_t body_len = r->len;
+    if (r->clen >= 0 && !r->chunked && (int64_t)body_len > r->clen) {
+      body_len = (size_t)r->clen;
+    }
     void *out = NULL;
     size_t out_len = 0;
     char err[160];
@@ -725,21 +1097,17 @@ static void hc_finish(HcReq *r) {
       hc_fail(r, err);
       return;
     }
-    free(r->buf);
-    r->buf = out;
-    r->cap = out_len;
-    body_len = out_len;
-  }
-  // The block itself, so a body is never copied out of the buffer it arrived
-  // in. A response with nothing in it is handed a null, which is what a 204
-  // has and what `text()` answers the empty string for.
-  if (body_len) {
-    tsi_msg_take_body(r->res, r->buf, (int64_t)body_len);
+    // The block itself, so the inflated bytes are never copied again.
+    tsi_msg_take_body(r->res, out, (int64_t)out_len);
+    r->len = 0;
   } else {
-    free(r->buf);
+    // A `content-length` that undershot what arrived: only what was declared
+    // is the body, and the rest belongs to nothing.
+    if (r->clen >= 0 && !r->chunked && r->got > r->clen) {
+      tsi_msg_trim_body(r->res, r->clen);
+    }
   }
-  r->buf = NULL;
-  r->len = r->cap = 0;
+  r->body_done = 1;
 
   if (r->watch) {
     if (r->keep_alive) {
@@ -750,11 +1118,18 @@ static void hc_finish(HcReq *r) {
     r->watch = NULL;
   }
 
+  // The head may not have been handed over yet: a coded body is held until it
+  // is whole, and so is a response nothing has settled because the head and
+  // the body arrived in one read.
+  hc_unwatch(r);
+  r->sink = NULL;
+  hc_hand_over(r);
   TsMessage *res = r->res;
   r->res = NULL;
-  tsi_promise_settle_ptr(r->out, res);
-  ts_promise_drop(r->out);
-  r->out = NULL;
+  tsi_msg_set_filler(res, NULL, NULL);
+  tsi_msg_body_done(res);
+  ts_msg_drop(res);
+  hc_stop_filling(r);
 }
 
 // --------------------------------------------------------------- a redirect
@@ -834,7 +1209,7 @@ static void hc_redirect(HcReq *r) {
 static void hc_connected(void *p) {
   HcStep *s = p;
   HcReq *r = s->r;
-  if (!r->out) return;
+  if (!hc_live(r)) return;
   if (tsi_promise_state(s->p) == 2) {
     // The socket layer's message is node's for `http.request`, which is what
     // that surface emits: `connect ECONNREFUSED 127.0.0.1:1` says what
@@ -894,7 +1269,8 @@ static TsPromise *hc_open_plain(const char *host, int32_t port, int32_t secure,
 // turns away.
 static TsPromise *hc_request(TsString *url, TsString *method, void *headers,
                              TsString *body_str, TsArray *body_bytes,
-                             int32_t follow, HcOpen open, void *user,
+                             void *body_stream, int32_t form, int32_t follow,
+                             void *signal, HcOpen open, void *user,
                              int32_t allow_tls, int32_t wrapped) {
   TsPromise *out = tsi_promise_for(&ts_elem_msg);
   TsUrlParts parts;
@@ -944,6 +1320,15 @@ static TsPromise *hc_request(TsString *url, TsString *method, void *headers,
     r->body_bytes = body_bytes;
     ts_array_dup(body_bytes);
   }
+  if (body_stream) {
+    r->body_stream = body_stream;
+    ts_stream_dup(body_stream);
+  }
+  r->form = form;
+  if (signal) {
+    r->signal = signal;
+    ts_signal_dup(signal);
+  }
   r->outbuf = ts_array_new(1, 0, NULL);
   r->inbuf = ts_array_new(1, HC_READ, NULL);
   // Before anything is opened, which is where node decides it too: a request
@@ -956,6 +1341,17 @@ static TsPromise *hc_request(TsString *url, TsString *method, void *headers,
     return out;
   }
   hc_adopt(r, &parts, keep);
+  // A signal already aborted is a request that never starts, which is what the
+  // standard says and what node does: the promise rejects and no connection is
+  // opened.
+  if (r->signal) {
+    if (tsi_signal_watch(r->signal, hc_aborted, r)) {
+      hc_aborted(r);
+      hc_drop(r);
+      return out;
+    }
+    r->watching = 1;
+  }
   hc_start(r);
   // The sequence holds what it needs; this reference is the caller's answer.
   hc_drop(r);
@@ -969,8 +1365,8 @@ static TsPromise *hc_request(TsString *url, TsString *method, void *headers,
 TsPromise *ts_http_client_request(TsString *url, TsString *method,
                                   void *headers, TsString *body_str,
                                   TsArray *body_bytes) {
-  return hc_request(url, method, headers, body_str, body_bytes, 0,
-                    hc_open_plain, NULL, 0, 0);
+  return hc_request(url, method, headers, body_str, body_bytes, NULL, 0, 0,
+                    NULL, hc_open_plain, NULL, 0, 0);
 }
 
 // The TLS connector, and **the one function in this file that names anything
@@ -1007,6 +1403,35 @@ static TsPromise *hc_open_tls(const char *host, int32_t port, int32_t secure,
   return p;
 }
 
+// `fetch(request)`, where the program built the request rather than writing an
+// init at the call.
+//
+// Everything is read off the message, which is what makes this one function
+// rather than a second client: a `Request` holds a method, a target, a header
+// set and a body, and those are the four `hc_request` takes. The header set
+// already carries whatever media type extracting the body gave it, so nothing
+// here adds one.
+TsPromise *ts_fetch_request(TsMessage *req, int32_t follow, void *signal) {
+  TsString *url = ts_msg_url(req);
+  TsString *method = ts_msg_method(req);
+  TsHeaders *headers = ts_msg_headers(req);
+  size_t n = 0;
+  const char *b = tsi_msg_body(req, &n);
+  TsArray *bytes = NULL;
+  if (b && n) {
+    bytes = ts_array_new(1, (int64_t)n, NULL);
+    memcpy(bytes->data, b, n);
+  }
+  TsPromise *p =
+      hc_request(url, method, headers, NULL, bytes, NULL, 0, follow, signal,
+                 hc_open_tls, NULL, 1, 1);
+  ts_str_drop(url);
+  ts_str_drop(method);
+  ts_headers_drop(headers);
+  if (bytes) ts_array_drop(bytes);
+  return p;
+}
+
 // `fetch(input, init)`.
 //
 // Either scheme, because the URL says which at run time and a client that
@@ -1014,8 +1439,8 @@ static TsPromise *hc_open_tls(const char *host, int32_t port, int32_t secure,
 // that links the record layer: a program that calls it gets BoringSSL and a
 // program that calls `http.request` does not.
 TsPromise *ts_fetch(TsString *url, TsString *method, void *headers,
-                    TsString *body_str, TsArray *body_bytes,
-                    int32_t follow) {
-  return hc_request(url, method, headers, body_str, body_bytes, follow,
-                    hc_open_tls, NULL, 1, 1);
+                    TsString *body_str, TsArray *body_bytes, void *body_stream,
+                    int32_t follow, int32_t form, void *signal) {
+  return hc_request(url, method, headers, body_str, body_bytes, body_stream,
+                    form, follow, signal, hc_open_tls, NULL, 1, 1);
 }

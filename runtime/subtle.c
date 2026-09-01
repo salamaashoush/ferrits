@@ -406,13 +406,6 @@ static void set_usages(SubtleWork *s, TsString *usages) {
   }
 }
 
-// The bytes as an `ArrayBuffer`, which is what every one of these answers.
-static TsBuffer *buffer_of(const uint8_t *p, size_t n) {
-  TsBuffer *b = ts_buffer_new((double)n, (double)n, 0);
-  if (n) memcpy(b->data, p, n);
-  return b;
-}
-
 // Common tail: settle the promise with whatever `run` left, and let go of
 // everything the work held.
 static void bytes_done(TsWork *w) {
@@ -420,7 +413,7 @@ static void bytes_done(TsWork *w) {
   if (s->err[0]) {
     tsi_promise_settle_error(s->promise, s->err);
   } else {
-    tsi_promise_settle_ptr(s->promise, buffer_of(s->out, s->out_len));
+    tsi_promise_settle_ptr(s->promise, tsi_buffer_of(s->out, (int64_t)s->out_len));
   }
   ts_promise_drop(s->promise);
   if (s->key) ts_cryptokey_drop(s->key);

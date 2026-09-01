@@ -1,3 +1,11 @@
+// bun-diverges: bun's `fetch` writes a different request from node's, which is
+// the whole reason this file is an extension rather than a conformance case:
+// node sends `accept-language`, `sec-fetch-mode` and `user-agent: node`, asks
+// for `gzip, deflate` where bun asks for `br` and `zstd` besides, sets no media
+// type on a string body, refuses neither a mismatched `content-length` nor a
+// `transfer-encoding`, sorts `set-cookie` after the rest, and calls a fetched
+// response `default` where the standard says `basic`. node is the reference the
+// contract names.
 // The reference for `fetch_wire.ts`, and it is the same program.
 //
 // That is unusual here and it is the point. Every other reference in this
@@ -101,5 +109,60 @@ await refused("a length that does not", () =>
   fetch(base + "/p", { method: "POST", headers: { "content-length": "999" }, body: "x" }));
 await refused("an encoding the client decides", () =>
   fetch(base + "/p", { method: "POST", headers: { "transfer-encoding": "chunked" }, body: "x" }));
+
+// The three the media type depends on, of which bun agrees with node about
+// only the last: a string body carries `text/plain;charset=UTF-8`, a stream
+// carries none and is framed as it goes, and `Response.json` sets
+// `application/json` where bun sets a charset beside it.
+await wire(
+  "a string body's media type",
+  await fetch(base + "/p", { method: "POST", body: "plain text" }),
+);
+// `duplex: "half"` is what node asks for beside a streaming body, on the
+// reasoning that a program sending one is saying it will not read the response
+// first. `@types/node` has no name for it, which is the other reason this is
+// not a conformance case.
+await wire(
+  "a body framed as it goes",
+  await fetch(base + "/p", {
+    method: "POST",
+    duplex: "half",
+    body: new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode("one "));
+        c.enqueue(new TextEncoder().encode("two"));
+        c.close();
+      },
+    }),
+  }),
+);
+console.log("--- Response.json's media type");
+console.log("  " + String(Response.json({ a: 1 }).headers.get("content-type")));
+
+// Where `set-cookie` sorts, which is the one name iteration keeps a row at a
+// time rather than joining: bun puts it after the rest and every browser puts
+// it in order.
+const cookies = new Headers();
+cookies.append("z-last", "1");
+cookies.append("set-cookie", "a=1");
+cookies.append("set-cookie", "b=2");
+console.log("--- set-cookie in order");
+for (const [name, value] of cookies.entries()) console.log("  " + name + ": " + value);
+console.log("  getSetCookie " + JSON.stringify(cookies.getSetCookie()));
+
+// A `Request` the program built, whose string body carries the same media type
+// a `fetch` init's would: extracting a body is one rule and it does not depend
+// on which object holds it. bun sets none, which is the same gap it has on the
+// init side.
+const built = new Request(base + "/p", { method: "POST", body: "from a request" });
+console.log("--- a request the program built");
+console.log("  content-type " + String(built.headers.get("content-type")));
+await wire("that request, sent", await fetch(built));
+
+// What a response a client fetched says it is. `basic` is the standard's word
+// for one whose origin the program is allowed to read; bun answers `default`,
+// which is what a response nobody fetched is.
+console.log("--- what a fetched response says it is");
+console.log("  " + (await fetch(base + "/p")).type);
 
 server.close();

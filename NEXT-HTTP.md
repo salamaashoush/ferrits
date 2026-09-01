@@ -235,18 +235,76 @@ precise about why is more useful than a plan that pretends otherwise.
 The honest order is: request body, then `Buffer`, then the general
 `EventEmitter`, then node's streams. Nothing before `JSON.parse`.
 
-### 4. The client half
+### 4. The client half — **built, as `fetch`**
 
-`http.request`, `http.get` and `fetch`. An HTTP/1.1 request writer, a response
-parser (`picohttpparser` does responses too), connection pooling by origin,
-redirects and timeouts. `Response` already exists and is what `fetch` answers.
+`runtime/httpc.c` is the request writer, the response parser and the pool. It
+drives a `TsWatch` one operation at a time the way `runtime/http2.c` drives a
+session, so it has nothing to do with readiness and works over TLS unchanged;
+`ts_fetch` is the one function in it that names `tls.c`, for the reason
+`ts_serve_tls` is the one in `http.c`.
 
-**There is no TLS anywhere in the tree.** `runtime/vendor/` holds ada,
-dragonbox, fdlibm and picohttpparser and nothing else, so `https` and any
-honest `fetch` mean vendoring a TLS stack, which is its own project and larger
-than the client. Say so out loud rather than discovering it at the end.
-`NEXT-TLS.md` is that project: it settles the provider on mbedTLS 3.6 under
-Apache-2.0, and records why wolfSSL cannot be used at all.
+Four things settled it and are worth not re-deciding.
+
+**The wire bytes were read off node through a raw socket.** Not out of its
+documentation, which does not say them. The header set `fetch` adds, the order
+it writes them in, that a string body carries `text/plain;charset=UTF-8` and
+bytes carry none, that a `HEAD` gets `connection: close`, that a
+`content-length` disagreeing with the body is a refusal and a
+`transfer-encoding` is another: every one of those is a line in
+`examples/extensions/fetch_wire.ts` because a server that echoes what it was
+sent is the only way to see them.
+
+**The promise settles on the head.** Node's does, and it is the whole reason
+`res.body` is a stream rather than a view over bytes that were buffered first.
+What it cost was making a message hold a *filler* rather than a connection: a
+table of two functions, `await_body` and `body_stream`, so the server and the
+client answer the same two questions and neither file names the other. That is
+the same split `TsTlsOps` is and for the same size reason.
+
+**A coded body is the exception and is written down.** `content-encoding` has
+to be inflated whole before any of it means anything, so a compressed response
+is held until the body is complete and handed over then. `ROADMAP.md` names it.
+
+**`http.request` and `http.get` are still `Todo`**, and not because the client
+is missing: `ts_http_client_request` is the plaintext entry and is already
+there. What they need is a `ClientRequest`, which is a `Writable` and an
+`EventEmitter`, and those are section 3 above.
+
+What the surface came to, so that a gap is countable rather than a surprise:
+
+- **The init**: `method`, `headers`, `body`, `redirect`, `duplex`, `signal`. A
+  body is a string, a `Uint8Array`, an `ArrayBuffer`, a `URLSearchParams` or a
+  `ReadableStream`, and which it is decides the framing and the media type at
+  the call rather than at run time.
+- **The response**: `status`, `ok`, `statusText`, `url`, `redirected`, `type`,
+  `headers`, `bodyUsed`, `body`, `text`, `bytes`, `json`, `arrayBuffer`,
+  `clone`; and `Response.json`, `Response.redirect`, `Response.error`.
+- **`Headers`**: the constructor, `get`, `set`, `has`, `delete`, `append`,
+  `getSetCookie`, `keys`, `values`, `entries`.
+- **`Request`**: the constructor, and `fetch` of one.
+- **Refused by name**: `blob()` and `formData()`, which need a `Blob` and a
+  `FormData`; `redirect: "error"`, which needs a rejection this cannot tell
+  from a failure; and `Headers.forEach`, which is `entries()` with the pair the
+  other way round.
+
+Three things about the parse are worth keeping.
+
+**`json()` answers rather than raises.** `JSON.parse` throws and a `json()` has
+to reject, and they are one walk over one document: `json.c` grew a `jmp_buf`
+on the reader that `json_fail` takes instead of throwing. It is safe because
+`json_fail` already released the reader before it left, so there is nothing
+half-built for the jump to strand.
+
+**One reason-phrase table.** A server writes it on the status line and a client
+reads it back as `statusText`, and there were two of them for a commit before
+they disagreed about 418. `tsi_status_text` is node's own `http.STATUS_CODES`,
+and `Response.statusText` answers what arrived rather than what the table says,
+because `new Response("x").statusText` is the empty string under node.
+
+**Extracting a body sets the media type at construction.** Not when the
+response is rendered, which is where it used to happen: `res.headers.get(
+"content-type")` can see it, and node answers the type on a `Response` nothing
+has sent.
 
 ## The first thing to build, concretely
 
@@ -312,6 +370,35 @@ than a slow server. Measure `POST /todos` before and after: anything under two
 per cent is not worth that.
 
 ## Traps, all of which have already cost something
+
+**A pointer the runtime stores is a reference or it is a dangling one.** The
+message holds the request that is filling its body, and the hand-over took no
+reference for it. Nothing was wrong until a consumer paused: with no chained
+step outstanding the request was freed, its reference to the message went with
+it, and freeing the message detached the stream from the source that was about
+to fill it. What that produced was not a crash but a silence, the reads stopped
+and nothing restarted them, which is the hardest shape to find.
+`examples/extensions/fetch_stream.ts` reads a body past the watermark for
+exactly this reason, and no gate before it could have.
+
+**Clearing the pointer and releasing the reference are two things.** The fix
+above put both in one function, and it read `r->res` after the caller had
+already nulled it: the message was never told, so a `text()` asked afterwards
+parked on a body nothing was going to settle. Each caller clears the pointer
+while it still holds the message, and the release is separate and last, because
+it may free the thing it is called on.
+
+**An array payload grown with `realloc` is freed with a size the allocator
+never saw.** `ts_array_new` counts what it allocates, so `--stats` reported a
+live count that had underflowed and `examples/leaks/` read it as a leak of
+eighteen quintillion bytes. `tsi_array_reserve` is the accounted grow and
+anything filling an array by hand goes through it.
+
+**A body a filler hands to a stream has to be given up, not forgotten.**
+`take_body(m, NULL, 0)` clears the pointer and leaves the bytes with nobody to
+free them; `tsi_msg_drop_body` is the one that lets go of them.
+
+
 
 **`benchmarks/server/load.c` did not exist and never had.** It does now, and
 the first thing the gate reported when it ran was that node answers

@@ -173,6 +173,13 @@ impl<'a> Builder<'a> {
             return Ok((rv, Ty::TextEncoder, Repr::F64));
         }
         if cname == "Headers" {
+            // An init, which is the same object `fetch` and a response take,
+            // so it goes through the one builder rather than a second copy of
+            // the walk.
+            if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
+                let hs = self.header_set(e, n.span, "new Headers")?;
+                return Ok((RValue::Use(hs), Ty::Headers, Repr::F64));
+            }
             let rv = self.rt_call_pure("ts_headers_new");
             self.used_rt.insert("ts_headers_new");
             return Ok((rv, Ty::Headers, Repr::F64));
@@ -325,6 +332,14 @@ impl<'a> Builder<'a> {
         // the two helpers is called is what decides the media type: a string
         // body gets `text/plain;charset=UTF-8` and a byte body gets none,
         // which is the same rule the standard's body extraction states.
+        // `new Request(url, init)`, which is the same init `fetch` reads and
+        // the same object a `Response` is under the other type. Reading it in
+        // one place is what keeps the two from disagreeing about what a body
+        // is; `redirect`, `duplex` and `signal` belong to a request being made
+        // rather than to one being built, so they are refused by name.
+        if cname == "Request" {
+            return crate::build::lower::httpc::request_new(self, n);
+        }
         if cname == "Response" {
             let mut which = "ts_response_new";
             let body = match n.arguments.first().and_then(|a| a.as_expression()) {

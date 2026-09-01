@@ -25,8 +25,15 @@
 //     dropped rather than handed over, and is the one a `head` request takes.
 //   a redirect, which builds a message and throws it away before building the
 //     one that is answered, and re-resolves the URL each time round.
+//   a body read as a document, which is an `unknown` and everything under it.
+//   a body read as an `ArrayBuffer`, which is the object that owns the bytes
+//     rather than a view of them.
+//   a response cloned, which is two messages and two header sets over one body.
+//   a body read through the stream, which is a counted object per response and
+//     a counted chunk per read, and is also the path where the response is
+//     handed over before its body has arrived.
 //
-// The last one is the interesting case: a chain that is abandoned halfway has
+// The redirect is the interesting case: a chain that is abandoned halfway has
 // a response, a header set and a parsed URL live at the moment it is thrown
 // away, and none of the three has anybody obvious to release it.
 import http from "node:http";
@@ -39,6 +46,17 @@ const server = http.createServer((req, res) => {
     res.statusCode = 302;
     res.setHeader("location", "/");
     res.end();
+    return;
+  }
+  if (url === "/big") {
+    // Past the stream's watermark, so the reads stop and start again and the
+    // request outlives every step that was holding it.
+    res.end("x".repeat(100_000));
+    return;
+  }
+  if (url === "/doc") {
+    res.setHeader("content-type", "application/json");
+    res.end('{"n":3,"s":"x"}');
     return;
   }
   if (url === "/echo") {
@@ -83,6 +101,52 @@ for (let i = 0; i < turns; i++) {
   total += unread.status;
 
   total += (await (await fetch(base + "/moved")).text()).length;
+
+  const doc = await fetch(base + "/doc");
+  const parsed = await doc.json();
+  if (
+    typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) &&
+    "n" in parsed
+  ) {
+    const n = parsed.n;
+    if (typeof n === "number") total += n;
+  }
+
+  total += (await (await fetch(base + "/")).arrayBuffer()).byteLength;
+
+  const twice = await fetch(base + "/");
+  const copied = twice.clone();
+  total += (await copied.text()).length + (await twice.text()).length;
+
+  // Read through the stream, which is the path where the response is handed
+  // over before its body has arrived and a chunk is a counted value per read.
+  const streamed = await fetch(base + "/");
+  const body = streamed.body;
+  if (body !== null) {
+    const reader = body.getReader();
+    for (;;) {
+      const step = await reader.read();
+      const value = step.value;
+      if (step.done || value === undefined) break;
+      total += value.length;
+    }
+    reader.releaseLock();
+  }
+
+  // The same through a body large enough to pause, which is the path where
+  // nothing holds the request between two reads.
+  const bulk = await fetch(base + "/big");
+  const bulkBody = bulk.body;
+  if (bulkBody !== null) {
+    const reader = bulkBody.getReader();
+    for (;;) {
+      const step = await reader.read();
+      const value = step.value;
+      if (step.done || value === undefined) break;
+      total += value.length;
+    }
+    reader.releaseLock();
+  }
 }
 console.log("bytes", total);
 server.close();

@@ -5,6 +5,63 @@ use super::super::*;
 use super::Cx;
 
 impl<'a> Builder<'a> {
+    /// A header set: either a `Headers` the program already has, or an object
+    /// written out at the call, which becomes one `append` per name.
+    ///
+    /// `append` rather than `set`, because it is what makes a repeated name
+    /// one row joined by a comma; an object literal cannot repeat a key, but a
+    /// `Headers` handed in may already hold one.
+    ///
+    /// One of these for `new Headers(init)` and for `fetch`'s, because they
+    /// are one question and a second would be a second answer to it.
+    pub(in crate::build) fn header_set(
+        &mut self,
+        e: &'a Expression<'a>,
+        span: Span,
+        what: &str,
+    ) -> R<Operand> {
+        if let Expression::ObjectExpression(o) = e.without_parentheses() {
+            let rv = self.rt_call("ts_headers_new", vec![], Ty::Headers, Repr::F64);
+            let hs = self.into_temp(rv, Ty::Headers, Repr::F64);
+            for p in &o.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = p else {
+                    return err(self.file, span, format!("`{what}`'s headers are named, not spread"));
+                };
+                let Some(name) = p.key.static_name() else {
+                    return err(self.file, span, "a header's name has to be written out");
+                };
+                let key = Operand::Const(Const::Str(self.intern(&name)));
+                let (rv, t, r) = self.expr_as(&p.value, &Ty::Str, Repr::F64)?;
+                let v = self.materialise(rv, t, r);
+                let call = self.rt_call(
+                    "ts_headers_append",
+                    vec![hs.clone(), key, v],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(call));
+            }
+            return Ok(hs);
+        }
+        let (rv, t, r) = self.expr(e)?;
+        if t.inner() != &Ty::Headers {
+            return err(
+                self.file,
+                span,
+                format!(
+                    "`{what}`'s headers are a `Headers` or an object written out at \
+                     the call, and this is a `{t}`"
+                ),
+            );
+        }
+        // A copy, which is what filling a header list from an init is: a
+        // program that mutated the one it handed over would otherwise change a
+        // request it had already made.
+        let from = self.materialise(rv, t, r);
+        let rv = self.rt_call("ts_headers_copy", vec![from], Ty::Headers, Repr::F64);
+        Ok(self.into_temp(rv, Ty::Headers, Repr::F64))
+    }
+
     /// A boolean field of an options object written out at the call site.
     ///
     /// Every one of these in the standard is a small record of flags, and the

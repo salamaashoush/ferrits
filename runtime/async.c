@@ -1710,6 +1710,15 @@ struct TsSignal {
   // `throwIfAborted`. Bare pointers, so a task leaving takes itself off.
   TsTask **bound;
   int32_t nbound, bcap;
+  // What the runtime itself is waiting on this signal for, which is not a
+  // task: an HTTP request in flight is a chain of promise continuations and
+  // has no frame to cancel. Bare pointers for the same reason the tasks are,
+  // and the watcher takes itself off before it goes.
+  struct SigWatch {
+    void (*on_abort)(void *ctx);
+    void *ctx;
+  } *watchers;
+  int32_t nwatch, wcap;
   struct TsSignal *sig_next;
 };
 
@@ -1764,6 +1773,8 @@ void ts_signal_drop(TsSignal *s) {
   s->reason = NULL;
   free(s->bound);
   s->bound = NULL;
+  free(s->watchers);
+  s->watchers = NULL;
   tsi_bump_free(s, sizeof(TsSignal));
 }
 
@@ -1794,6 +1805,42 @@ void ts_signal_abort(TsSignal *s, void *reason, const TsElemOps *ops) {
   atomic_store_explicit(&s->aborted, 1, memory_order_relaxed);
   for (int32_t i = 0; i < s->nbound; i++) task_cancel(s->bound[i], reason, ops);
   s->nbound = 0;
+  // A watcher may take itself off inside its own callback, which is what a
+  // request that fails does, so the list is emptied before any of them runs.
+  int32_t n = s->nwatch;
+  struct SigWatch *w = s->watchers;
+  s->watchers = NULL;
+  s->nwatch = s->wcap = 0;
+  for (int32_t i = 0; i < n; i++) w[i].on_abort(w[i].ctx);
+  free(w);
+}
+
+// What the runtime waits on a signal for, where the waiter is not a task.
+//
+// `ts_signal_check` binds the running task and cancels it at its next
+// suspension point; a request in flight has no task, so what it needs is to be
+// told. Answers whether it was already aborted, in which case nothing is
+// registered and the caller acts now.
+int32_t tsi_signal_watch(TsSignal *s, void (*on_abort)(void *), void *ctx) {
+  if (atomic_load_explicit(&s->aborted, memory_order_relaxed)) return 1;
+  if (s->nwatch == s->wcap) {
+    s->wcap = s->wcap ? s->wcap * 2 : 2;
+    s->watchers = realloc(s->watchers, sizeof(*s->watchers) * (size_t)s->wcap);
+    if (!s->watchers) trap("out of memory watching a signal");
+  }
+  s->watchers[s->nwatch].on_abort = on_abort;
+  s->watchers[s->nwatch].ctx = ctx;
+  s->nwatch++;
+  return 0;
+}
+
+void tsi_signal_unwatch(TsSignal *s, void *ctx) {
+  for (int32_t i = 0; i < s->nwatch; i++) {
+    if (s->watchers[i].ctx != ctx) continue;
+    s->watchers[i] = s->watchers[s->nwatch - 1];
+    s->nwatch--;
+    return;
+  }
 }
 
 // `signal.throwIfAborted()`. Standard where it throws, and the point at which

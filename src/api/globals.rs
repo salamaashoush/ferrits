@@ -8,17 +8,25 @@ use super::*;
 
 /// What `fetch` answers, and the check on the object it takes.
 ///
-/// The init is `_` rather than `Opts` and the difference is load-bearing.
-/// `Opts` is `unknown`, so every value in the object is checked against
-/// `unknown`'s six shapes, and `body: new Uint8Array(...)` is not one of them:
+/// Both parameters are `_`, and the difference from a written type is
+/// load-bearing. The input is a string, a `URL` or a `Request`, which is a
+/// union the table cannot spell; the init is `_` rather than `Opts` because
+/// `Opts` is `unknown`, so every value in the object would be checked against
+/// `unknown`'s six shapes and `body: new Uint8Array(...)` is not one of them:
 /// the member would refuse a body node takes. `_` says the table has nothing
-/// true to say about that position, which is what this rule and the lowering
+/// true to say about either position, which is what this rule and the lowering
 /// are for. The keys themselves are the lowering's business, that being where
 /// the literal is.
 fn fetch_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     match r.args().first().map(Ty::inner) {
-        Some(Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Url) => {}
-        Some(other) => return Err(format!("`fetch` takes a URL or a string, and this is a `{other}`")),
+        // A `Request` the program built is the third thing node takes, and
+        // what it carries is read off it rather than out of an init.
+        Some(Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Url | Ty::Request) => {}
+        Some(other) => {
+            return Err(format!(
+                "`fetch` takes a URL, a string or a `Request`, and this is a `{other}`"
+            ))
+        }
         None => return Err("`fetch` needs something to fetch".into()),
     }
     if let Some(arg) = r.args().get(1) {
@@ -54,7 +62,7 @@ members! {
         // It is the one entry here that can speak either scheme, the URL
         // saying which at run time, so a program that calls it links the
         // record layer and a program that calls `http.request` does not.
-        opt1 fetch(Str, _) -> (Promise<Response>) from fetch_ty =
+        opt1 fetch(_, _) -> (Promise<Response>) from fetch_ty =
             Lower::Custom(crate::build::lower::httpc::fetch);
 
         opt1 setInterval((Fn() -> Void), Num) -> Num = Lower::Todo;

@@ -71,4 +71,9 @@ void *ts_json_parse(TsString *text);
 // walk has to be a loop at run time and this is it.
 void ts_json_unknown(void *w, void *v);
 
+// `JSON.parse` that answers rather than raises, for `res.json()`, which
+// rejects where the global throws. NULL where the document does not parse,
+// with `err` carrying the message node's `SyntaxError` would have had.
+void *tsi_json_try(TsString *text, char *err, size_t err_cap);
+
 #endif

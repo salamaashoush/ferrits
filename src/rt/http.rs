@@ -1,6 +1,6 @@
 //! The HTTP server, and the `Request`, `Response` and `Headers` around it.
 
-use super::{Flag, Rt, f, rt};
+use super::{Flag, Rt, f, f3, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
     // The HTTP server. The handler is called from the runtime, so `ts_serve`
@@ -30,6 +30,37 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_msg_text", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_bytes", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_body_used", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The other two ways a body leaves. `json` answers an `unknown`, which is
+    // what a document read from outside the program is, so the module has to
+    // hand the runtime that encoding first: `Flag::UNKNOWN` is what says so.
+    rt("ts_msg_json", "ptr", &["ptr"], f3(Flag::NOUNWIND, Flag::LOOP, Flag::UNKNOWN)),
+    rt("ts_msg_array_buffer", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The three a response carries besides its status, none of which can be
+    // derived from it.
+    rt("ts_msg_ok", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_msg_status_text", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_msg_redirected", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_msg_type", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // `new Request(url, init)`, which is the same object a `Response` is under
+    // the other type.
+    rt("ts_request_new", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr", "i32"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+    // Two responses over one body. It throws, because cloning one that has
+    // been read is a `TypeError` rather than a second empty response.
+    rt("ts_msg_clone", "ptr", &["ptr"], Flag::LOOP),
+    // The two statics that build a response rather than answering about one.
+    // `redirect` throws for a status the standard does not name.
+    rt("ts_response_redirect", "ptr", &["ptr", "double"], Flag::LOOP),
+    rt("ts_response_error", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
+    // What `[...headers]`, `keys()` and `values()` answer, in the order the
+    // standard iterates: sorted by name, `set-cookie` a row at a time.
+    // A copy rather than a second name for one set, which is what the
+    // standard's "fill a header list" is: mutating either afterwards leaves
+    // the other alone.
+    rt("ts_headers_copy", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_headers_keys", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_headers_values", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_headers_entries", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_body_stream", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_headers", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_response_new", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

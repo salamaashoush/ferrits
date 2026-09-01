@@ -543,11 +543,18 @@ and the body goes out chunked, one chunk per `write`.
 `examples/extensions/http_server.ts` reads the bytes off a socket rather than
 through a client, because reading it through a client would hide exactly that.
 
+The client half is built, in `runtime/httpc.c`: a request writer, a response
+parser over the picohttpparser the server already reads requests with, and a
+pool keyed on scheme, host and port so a burst is one connection rather than
+one each. `fetch` is the surface, and it is node's whole one bar what needs a
+type this compiler does not have. `node:http`'s own `request` and `get` are
+still `Todo`, because a `ClientRequest` is a `Writable` and an `EventEmitter`
+and those are what item 1 below is about.
+
 What is left is the rest of a socket's own members: `setNoDelay`,
-`setKeepAlive`, `setTimeout`, `pause`, `resume`, `bytesRead` and the flags;
+`setKeepAlive`, `setTimeout`, `pause`, `resume`, `bytesRead` and the flags; and
 `writeHead`'s second argument, which is an object of headers and wants a member
-that can take one; and the client half, `http.request` and `fetch`, which needs
-an HTTP/1.1 request writer, a response parser and pooling. None is blocked.
+that can take one. Neither is blocked.
 
 A general `EventEmitter` still is, and not by any of this: `emitter.c` is
 exactly what a user class would use. What it waits on is the typing. Every
@@ -581,8 +588,30 @@ program actually uses on such a value: the length, the index, `map`, `join` and
 the iteration, each a helper, and a member not on the list a compile error
 naming it.
 
-**2. `fetch`.** Last, because it needs all three: a client, `URL`, streams for
-the body, and connection pooling.
+**2. `fetch`, which is built.** It needed a client, `URL`, streams for the body
+and connection pooling, and all four are here. The surface is node's: `method`,
+`headers`, `body` as a string, bytes, an `ArrayBuffer`, a `URLSearchParams` or
+a stream framed as it goes, `redirect`, `duplex` and `signal`; and on the way
+back `status`, `ok`, `statusText`, `url`, `redirected`, `type`, `headers`,
+`text`, `bytes`, `json`, `arrayBuffer`, `body` and `clone`, with
+`Response.json`, `redirect` and `error` beside them. `new Request(url, init)`
+takes the same init and `fetch` of one reads what it carries, and `Headers`
+grew its constructor and the three ways it is iterated.
+
+The promise settles when the head has parsed and not when the body has, which
+is node's behaviour and the whole reason `res.body` is a stream: a message
+holds a *filler* rather than a connection, as a table of two functions, so the
+server and the client answer the same two questions about a body that is still
+arriving and neither names the other. `examples/extensions/fetch_stream.ts` is
+what says the chunks arrive as they land.
+
+What is not built is what needs a type: `blob()` and `formData()` are declared
+and refused by name, a `Blob` being bytes plus a media type and a slice that
+shares them and `FormData` a multipart encoder over a multi-map. `redirect:
+"error"` is refused for a different reason, that it would need a rejection this
+cannot tell from a failure, and `Headers.forEach` for a third, that it is
+`entries()` with the pair the other way round and would be the only helper here
+that walks a header set through a callback.
 
 **3. `subarray`, and the aliasing decision behind it.** Independent of every
 one of those. Two views over one buffer is the first aliasing this runtime has,
@@ -680,6 +709,25 @@ that nobody wrote down is the failure mode, not the approximation.
   and `examples/conformance/versions.ts` fails if the two drift. Nothing else
   is invented: there is no `openssl`, `v8`, `uv` or `icu` here to report, and
   each becomes a key the day its library is linked.
+- **A failed `fetch` says what went wrong in its message, where node says
+  `fetch failed` and puts the detail on `cause`.** There is one `Error` class
+  here and it has no `cause`, so the two cannot both be node's: matching the
+  message is what a program reading `e.message` sees, and the detail is what a
+  person debugging one needs. The message is node's and the detail is lost,
+  which is the same choice `JSON.parse` made. `name` is `TypeError` either way,
+  and `http.request` emits the real message because node's does too.
+- **A `Response` body that arrived compressed is delivered as one chunk**,
+  where node's decompressor streams it. `content-encoding` has to be inflated
+  whole before any of it means anything, so the response is held until the
+  body is complete and then handed over; everything a program can ask is the
+  same, and what differs is that `res.body` yields once. An uncompressed body
+  streams as it arrives, which `examples/extensions/fetch_stream.ts` pins.
+- **`Headers.entries()`, `keys()` and `values()` answer arrays where node
+  answers iterators.** The order, the folding, the comma-joining and where
+  `set-cookie` sits are all node's, which is what a program can see;
+  `for (const [name, value] of h.entries())` destructures either the same way.
+  An entry is a two-element array rather than a tuple because a tuple is a
+  layout the compiler owns and the runtime has never seen one.
 - **A `WeakMap` and a `WeakSet` retain their keys**, where node's collect them.
   Nothing a program can *ask* differs: a weak table has no `size`, is not
   iterable, and answers `has` only for a key the caller is already holding, so

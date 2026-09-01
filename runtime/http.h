@@ -37,6 +37,57 @@ void tsi_http_listening(void *server, int fd, const char *address, int32_t port,
                         TsPromise *opened);
 
 typedef struct TsMessage TsMessage;
+typedef struct TsStream TsStream;
+typedef struct TsHeaders TsHeaders;
+
+// Which of the four a waiting reader is, so that a body still arriving settles
+// as the one that asked for it. One slot per message, because a body may be
+// read once and there is never a second question outstanding.
+enum {
+  TS_BODY_AS_TEXT = 0,
+  TS_BODY_AS_BYTES = 1,
+  TS_BODY_AS_JSON = 2,
+  TS_BODY_AS_BUFFER = 3,
+};
+
+// Who is still filling a body, as a table the message holds rather than as
+// calls by name.
+//
+// A server connection and a client request both fill a message a program
+// already has, and what the message asks either of them is the same two
+// questions: park a promise for the whole body, or hand over a stream for the
+// pieces. It is a table for the reason `TsTlsOps` is one: `http.c` is on every
+// program's path and `httpc.c` is not, so naming one from the other would put
+// the client into every program that runs a server.
+typedef struct TsBodyOps {
+  void (*await_body)(void *owner, TsMessage *m, TsPromise *p, int32_t as);
+  TsStream *(*body_stream)(void *owner, TsMessage *m);
+} TsBodyOps;
+
+// A filler, which the message holds borrowed: the filler outlives the body it
+// is filling and clears this when there is no more. `NULL` ops means the body
+// is whole, which is every message nothing is still writing to.
+void tsi_msg_set_filler(TsMessage *m, void *owner, const TsBodyOps *ops);
+
+// A reader that asked before the bytes were here, and the two ways it ends.
+// Any filler drives these: the promise belongs to the message whose body it is
+// waiting for, so there is one slot and one settle whichever side filled it.
+void tsi_msg_park_body(TsMessage *m, TsPromise *p, int32_t as);
+void tsi_msg_body_settled(TsMessage *m);
+void tsi_msg_body_failed(TsMessage *m, const char *why);
+void tsi_msg_body_rejected(TsMessage *m, void *err);
+
+// Bytes of a body that is still arriving, and the end of it, for a filler with
+// no buffer of its own. The push answers whether the consumer wants more,
+// which is the backpressure a filler that can stop reading acts on.
+int32_t tsi_msg_body_push(TsMessage *m, const char *p, int64_t n);
+void tsi_msg_body_done(TsMessage *m);
+void tsi_msg_drop_body(TsMessage *m);
+void tsi_msg_trim_body(TsMessage *m, int64_t len);
+// The stream a filler is feeding, which it makes and the message keeps. NULL
+// until the program asks for `res.body`.
+TsStream *tsi_msg_stream(const TsMessage *m);
+void tsi_msg_set_stream(TsMessage *m, TsStream *s);
 
 // A `Response` built by something other than a handler, which is what an HTTP
 // client answers with. `runtime/http2.c` is the caller: the object, its
@@ -64,6 +115,24 @@ void ts_msg_set_status(TsMessage *m, double code);
 // An HTTP/2 request learns both from pseudo-headers rather than from a start
 // line, and they arrive after the object does.
 void tsi_msg_set_line(TsMessage *m, const char *method, const char *url);
+// The reason phrase the wire carried, and whether a redirect was followed to
+// get here. Neither can be derived from the status: node answers the empty
+// string for a code it has no phrase for, and `redirected` is the only thing
+// about a chain that survives it.
+void tsi_msg_set_status_text(TsMessage *m, const char *text, size_t len);
+// The reason phrase for a status, which is node's `http.STATUS_CODES` and is
+// one table because a server writes it on the status line and a client reads
+// it back: two of them would disagree, and did.
+const char *tsi_status_text(int32_t code);
+void tsi_msg_set_redirected(TsMessage *m);
+// `Response.type`: 0 `default`, 1 `basic`, 2 `error`. A client sets the second
+// on everything it fetches.
+void tsi_msg_set_type(TsMessage *m, int32_t which);
+// The method and the target of a message somebody else made, which is what an
+// HTTP client needs of a `Request` it was handed rather than an init.
+TsString *ts_msg_method(TsMessage *m);
+TsString *ts_msg_url(TsMessage *m);
+TsHeaders *ts_msg_headers(TsMessage *m);
 
 // A `Request` built by something other than the HTTP/1.1 parser, which is what
 // an HTTP/2 server hands its handler. The method and the target are copied.
@@ -84,7 +153,6 @@ int32_t tsi_msg_streamed(const TsMessage *m);
 // A `Headers` read row by row, which is what a client writing a request line
 // by line needs and what `get` cannot answer: a name may repeat, and the order
 // is the one the program appended in.
-typedef struct TsHeaders TsHeaders;
 void ts_headers_dup(void *h);
 void ts_headers_drop(void *h);
 int32_t tsi_headers_count(const TsHeaders *h);

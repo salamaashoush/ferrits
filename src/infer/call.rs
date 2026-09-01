@@ -956,11 +956,24 @@ impl<'a> Infer<'a> {
             return Ty::TextEncoder;
         }
         if cname == "Headers" {
-            if !n.arguments.is_empty() {
-                self.err(
-                    n.span,
-                    "`new Headers` takes no arguments here; set the fields you want on it",
-                );
+            // The init is read where it is written, so its names are checked
+            // at compile time and its values typed as strings. An array of
+            // pairs is node's other form and is refused by name: it would be a
+            // walk at run time over a shape this can already spell better.
+            if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
+                let got = self.tc_expr(e, None);
+                if !matches!(got.inner(), Ty::Shape(_) | Ty::Headers) {
+                    self.err(
+                        e.span(),
+                        format!(
+                            "`new Headers` takes an object written out at the call or                              another `Headers`, and this is a {}",
+                            self.a.show(&got)
+                        ),
+                    );
+                }
+            }
+            if n.arguments.len() > 1 {
+                self.err(n.span, "`new Headers` takes one argument");
             }
             return Ty::Headers;
         }
@@ -1172,6 +1185,38 @@ impl<'a> Infer<'a> {
                 self.err(n.span, "`new TextEncoderStream` takes no arguments; it is always UTF-8");
             }
             return Ty::TextEncoderStream;
+        }
+        if cname == "Request" {
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, Some(&Ty::Str));
+                    if !matches!(got.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Url) {
+                        self.err(
+                            e.span(),
+                            format!(
+                                "`new Request` takes a URL or a string, and this is a {}",
+                                self.a.show(&got)
+                            ),
+                        );
+                    }
+                }
+                None => self.err(n.span, "`new Request` needs a URL"),
+            }
+            // The init is read where it is written, exactly as `fetch`'s is,
+            // so its names are checked at compile time.
+            if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                let got = self.tc_expr(e, None);
+                if !matches!(got.inner(), Ty::Shape(_)) {
+                    self.err(
+                        e.span(),
+                        format!(
+                            "`new Request` takes its options as an object written out                              at the call, and this is a {}",
+                            self.a.show(&got)
+                        ),
+                    );
+                }
+            }
+            return Ty::Request;
         }
         if cname == "Response" {
             // A string body or a byte one, which are the two forms the

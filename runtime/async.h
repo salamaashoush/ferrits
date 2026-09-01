@@ -23,6 +23,23 @@ typedef struct TsPromise TsPromise;
 // and would otherwise never be released, so what this buys is the wait rather
 // than the settle. A promise whose timer has already fired is not found, which
 // is the answer rather than an error.
+typedef struct TsSignal TsSignal;
+
+// What the runtime waits on an `AbortSignal` for, where the waiter is not a
+// task: an HTTP request in flight is a chain of promise continuations and has
+// no frame to cancel, so what it needs is to be told. Answers whether the
+// signal had already been aborted, in which case nothing was registered and
+// the caller acts now.
+//
+// The reason is the signal's own, read with `ts_signal_reason`: `abort()` here
+// requires one, because node's default and bun's differ.
+int32_t tsi_signal_watch(TsSignal *s, void (*on_abort)(void *), void *ctx);
+void tsi_signal_unwatch(TsSignal *s, void *ctx);
+int32_t ts_signal_aborted(TsSignal *s);
+void *ts_signal_reason(TsSignal *s);
+void ts_signal_dup(TsSignal *s);
+void ts_signal_drop(TsSignal *s);
+
 void tsi_timer_cancel(TsPromise *p);
 TsPromise *ts_timer(double ms);
 

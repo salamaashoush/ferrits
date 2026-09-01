@@ -125,6 +125,9 @@ members! {
     }
 
     "Request.prototype" {
+        // Two responses over one body, so both may be read. A body that has
+        // been read cannot be cloned.
+        fn clone() -> Request = Lower::Rt("ts_msg_clone", &[Recv]);
         prop method() -> Str = Lower::Rt("ts_msg_method", &[Recv]);
         prop url() -> Str = Lower::Rt("ts_msg_url", &[Recv]);
         prop headers() -> Headers = Lower::Rt("ts_msg_headers", &[Recv]);
@@ -149,15 +152,49 @@ members! {
         // one. A message with no body is never disturbed.
         prop bodyUsed() -> Bool = Lower::Rt("ts_msg_body_used", &[Recv]);
 
-        // Declared and not built: this one answers a value whose type is not
-        // known ahead of time, which is what `JSON.parse` is and what this
-        // compiler refuses to have. It waits on that decision.
-        fn json() -> (Promise<Str>) = Lower::Todo;
+        // The document, which is an `unknown` because that is what a value
+        // that came from outside the program is: the six shapes `ty.rs` names,
+        // narrowed by `typeof`, `Array.isArray` or a comparison with `null`.
+        // A body that will not parse is a rejection carrying node's
+        // `SyntaxError` rather than a throw, which is why the runtime has a
+        // parse that answers instead of raising.
+        fn json() -> (Promise<Unknown>) = Lower::Rt("ts_msg_json", &[Recv]);
+        // The same bytes under the object that owns them rather than under a
+        // view of them, which is the whole difference from `bytes()`.
+        fn arrayBuffer() -> (Promise<ArrayBuffer>) =
+            Lower::Rt("ts_msg_array_buffer", &[Recv]);
+        // Declared and not built: each needs a type this compiler does not
+        // have. A `Blob` is bytes plus a media type and a slice that shares
+        // them; `FormData` is a multipart encoder over a multi-map whose
+        // values are strings or blobs.
+        fn blob() -> _ = Lower::Todo;
+        fn formData() -> _ = Lower::Todo;
     }
 
     "Response.prototype" {
         prop status() -> Num = Lower::Rt("ts_msg_status", &[Recv]);
         prop headers() -> Headers = Lower::Rt("ts_msg_headers", &[Recv]);
+        // Whether the status is in the two hundreds, which is the standard's
+        // range rather than something a program should be writing out.
+        prop ok() -> Bool = Lower::Rt("ts_msg_ok", &[Recv]);
+        // The reason phrase, which is the one the wire carried where a client
+        // read it and the status's own otherwise. It is not derivable: node
+        // answers the empty string for a code it has no phrase for.
+        prop statusText() -> Str = Lower::Rt("ts_msg_status_text", &[Recv]);
+        // Where the response came from, which is the end of the redirect
+        // chain rather than what the program asked for, and whether following
+        // one is how it got here.
+        prop url() -> Str = Lower::Rt("ts_msg_url", &[Recv]);
+        prop redirected() -> Bool = Lower::Rt("ts_msg_redirected", &[Recv]);
+        // `default` for a response the program built, `basic` for one a client
+        // fetched and `error` for `Response.error()`. The other two the
+        // standard names, `cors` and `opaque`, are a browser's answer to a
+        // cross-origin policy that has no meaning outside one.
+        prop type() -> Str = Lower::Rt("ts_msg_type", &[Recv]);
+        // Two responses over one body, so both may be read. A body that has
+        // been read cannot be cloned, which is what stops a program cloning
+        // its way around `bodyUsed`.
+        fn clone() -> Response = Lower::Rt("ts_msg_clone", &[Recv]);
         // The same accessor as a request's, because a body is a body: one
         // built from a string or from bytes is already whole, so the stream it
         // answers has everything in it and is closed. `null` for a response
@@ -171,7 +208,34 @@ members! {
         fn bytes() -> (Promise<Bytes>) = Lower::Rt("ts_msg_bytes", &[Recv]);
         prop bodyUsed() -> Bool = Lower::Rt("ts_msg_body_used", &[Recv]);
 
-        fn json() -> (Promise<Str>) = Lower::Todo;
+        fn json() -> (Promise<Unknown>) = Lower::Rt("ts_msg_json", &[Recv]);
+        fn arrayBuffer() -> (Promise<ArrayBuffer>) =
+            Lower::Rt("ts_msg_array_buffer", &[Recv]);
+        fn blob() -> _ = Lower::Todo;
+        fn formData() -> _ = Lower::Todo;
+    }
+
+    // The statics, which build a response rather than answer about one.
+    "Response" {
+        // A network error, which is what a program tells from a server's own
+        // answer: status zero, so `ok` is false because zero is not in the
+        // range rather than by a second rule.
+        fn error() -> Response = Lower::Rt("ts_response_error", &[]);
+        // One of the five statuses the standard names, and a `RangeError` for
+        // anything else rather than a redirect nobody would follow.
+        opt1 redirect(Str, Num) -> Response =
+            Lower::Rt("ts_response_redirect", &[At(0), AtOr(1, I(302))]);
+        // `Response.json(value)`, which is `JSON.stringify` and a media type.
+        // It is `Custom` because the stringify is emitted where the call is,
+        // walking the argument's type rather than a value, which is what the
+        // writer beside it already does.
+        // `_` for both, because the table has nothing true to say about
+        // either: the value is whatever the program is serialising, and the
+        // init is an object read where it is written. Declaring `Opts` would
+        // check both against `unknown` and refuse every value that is not one
+        // of its six shapes, which is most of what a program serialises.
+        opt1 json(_, _) -> Response =
+            Lower::Custom(crate::build::lower::httpc::response_json);
     }
 
     "Headers.prototype" {
@@ -192,5 +256,25 @@ members! {
         fn append(Str, Str) -> Void =
             Lower::Rt("ts_headers_append", &[Recv, At(0), At(1)]);
         fn getSetCookie() -> ([Str]) = Lower::Rt("ts_headers_set_cookie", &[Recv]);
+
+        // Iteration, in the order the standard puts it: sorted by name, with
+        // the name folded, a repeat joined by a comma and `set-cookie` a row
+        // at a time. That order is not the one rows were added in, so it is a
+        // sort here rather than a walk; `runtime/http.c` carries why it cannot
+        // be the stored order.
+        //
+        // Arrays rather than iterators. An entry is a two-element array
+        // because a tuple is a layout the compiler owns and the runtime has
+        // never seen one, and `for (const [k, v] of h.entries())` destructures
+        // either the same way.
+        // Declared and not built. It is `entries()` with the pair the other
+        // way round and a call per row, and what it would need is a lifted
+        // callback the runtime calls; nothing else here hands a closure to a
+        // helper that walks a header set, and `for ... of` over `entries()` is
+        // what a program writes instead.
+        fn forEach(Str) -> Void = Lower::Todo;
+        fn keys() -> ([Str]) = Lower::Rt("ts_headers_keys", &[Recv]);
+        fn values() -> ([Str]) = Lower::Rt("ts_headers_values", &[Recv]);
+        fn entries() -> ([[Str]]) = Lower::Rt("ts_headers_entries", &[Recv]);
     }
 }

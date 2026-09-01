@@ -759,7 +759,7 @@ impl<'a> Builder<'a> {
                     call: c,
                     recv: None,
                     recv_ty: Ty::Void,
-                    ty: ty.clone(),
+                    ty,
                     repr,
                     span: c.span,
                 };

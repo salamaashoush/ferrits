@@ -56,6 +56,10 @@ struct TsView {
 extern const TsElemOps ts_elem_buffer;
 
 TsBuffer *ts_buffer_new(double len, double max_len, int32_t resizable);
+// A fixed-length buffer holding a copy of these bytes, which is what every
+// helper answering an `ArrayBuffer` needs: `crypto.subtle`'s operations and
+// `res.arrayBuffer()` both. It was written twice before it was written here.
+TsBuffer *tsi_buffer_of(const void *p, int64_t n);
 void ts_buffer_dup(TsBuffer *b);
 void ts_buffer_drop(TsBuffer *b);
 
