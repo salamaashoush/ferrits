@@ -38,7 +38,8 @@ time and counted by distinct source site:
 | | sites |
 |---|---:|
 | when this file was written | 240 |
-| after `object`, the JSON cell, `Ty::Error` and the lambda rest | 229 |
+| after `object`, the JSON cell and the lambda rest | 229 |
+| after `as const`, the record conversion and `Ty::Error` absorbing | 205 |
 
 ```
 for f in $(closure of src/hono.ts); do
@@ -83,11 +84,20 @@ was held in reserve for this is neither built nor needed here.
 
 ## The walls, in the order they cost
 
-Counts are against the 229, and four of the eight have moved since the first
+Counts are against the 205, and most of the eight have moved since the first
 reading. Recount rather than trusting the number beside a wall: removing one
-uncovers what it hid.
+uncovers what it hid, and one of these changes put the total *up* by five
+before the rest of it went in.
 
-**1. A generic interface of call signatures. 25 sites.** `HandlerInterface` is
+Three files hold two thirds of what is left: `utils/url.ts` and `context.ts`
+have 44 each and `utils/html.ts` 41. The third of those is one root, and it is
+a wall rather than a gap: `type HtmlEscapedString = string & HtmlEscaped` is a
+primitive with properties hung on it, built by `new String(value) as
+HtmlEscapedString` and then assigned to, which is README's problem 3 written
+out. Its 41 sites are one refusal and its consequences.
+
+**1. A generic interface of call signatures. 25 sites.** The largest wall
+left, and the only one where the count has not moved at all. `HandlerInterface` is
 `app.get`, and it is 67 call signatures across `types.ts`, each generic and
 each extracting the path parameters from a template literal by conditional
 type. `call_signature` answers an interface that is exactly one call signature
@@ -104,7 +114,7 @@ what parameter two is has to settle on one slot, and a call reaching the wrong
 arity is a miscompile rather than a refusal. That is the question to answer
 before writing any of it.
 
-**2. The cascades. 54 sites of `expected X, found Y`.** Not a wall of their
+**2. The cascades. 48 sites of `expected X, found Y`.** Not a wall of their
 own. `Ty::Error` is the recovery type now, assignable in both directions the
 way `tsc`'s `errorType` is, so a declaration that does not resolve no longer
 reports a `number` at every read of it. What is left is real: an argument that
@@ -124,7 +134,7 @@ says the refusal is a judgement about diagnostics rather than about soundness.
 than surfaces: the first is `string | number | symbol` and the third of those
 does not exist here, and the second is callable with any arguments at all.
 
-**5. Indexing a union. 12 sites.** `cannot index into
+**5. Indexing a union. 10 sites.** `cannot index into
 `Record<string, string> | Record<string, string[]>`` six times and
 `string[] | RegExpMatchArray` three. `tsc` reads `x[k]` on a union as the union
 of what each member answers. Two of the three shapes here are one runtime
@@ -132,8 +142,10 @@ layout apart: an array and a `RegExpMatchArray` are both a `TsArray`, so the
 read is an untag and the index it always was. The record pair is not, and needs
 a tag switch with the answer widened into a sum per member.
 
-**6. `symbol`. 2 sites.** `export const PATH_ERROR: unique symbol = Symbol()`
-in the router. It was 8 and six of those were cascades. A symbol has no
+**6. `symbol`. 2 sites.** `export const PATH_ERROR = Symbol()` in the router.
+It was 8, and the six were the four `throw`s of it and their consequences: a
+callee already refused answered `never` rather than answering itself, so the
+refusal became `cannot throw a never` one line later. A symbol has no
 representation here on purpose: `src/api/symbol.rs` says every property key is
 a string. Nothing to fix, something to decide, and the rule below is that there
 is no answer to give rather than one nobody has written.
@@ -287,6 +299,30 @@ exclusion was reasoning about the wrong thing.
 
 What is left of the table is rows one, two and four, and they are one limit
 said three ways.
+
+Four more gaps were found by asking the same question of the rest of Hono, and
+each is closed:
+
+- **`as const` on an object literal.** Its properties widen without the
+  assertion, here and in `tsc` alike, and were widening with it too. A table of
+  mime types read through `(typeof _t)[keyof typeof _t]` is `string` that way
+  and a union of 49 in `tsc`.
+- **A `typeof` naming a `const` declared below it.** The declaration pass
+  answered nothing for an object literal, so the alias, every annotation naming
+  it and every read of the table came out as the `number` an unknown symbol
+  answers.
+- **A record of a narrower value type read as one of a wider**, and `===`
+  asking whether two types are comparable rather than assignable. Both are what
+  reading a table of literals as `Record<string, string>` needs.
+- **A rest parameter on a lambda**, which the parameter walk never saw because
+  it is a field of its own on the list rather than the last of the items.
+
+And one segfault, which the checker had allowed for as long as the rule
+existed: a laid-out object where a record is wanted. The layout is thrown away
+by that conversion, which is what the checker's own comment says, and nothing
+built the conversion, so the shape pointer went to `ts_map_slot`. A literal
+written straight into the annotation never came through there, `object_lit`
+seeing the record hint, which is why it went unseen.
 
 ## What was built getting here
 
