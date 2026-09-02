@@ -3926,6 +3926,22 @@ impl<'a> Infer<'a> {
         if callee.is_opt() && !c.optional {
             self.err(c.span, "this value may be null; narrow it before calling");
         }
+        // An overload set: the type is the widest of its signatures, which is
+        // the one entry a closure has, and every call any signature accepts
+        // fits it. What the widest does *not* say is which calls those are,
+        // so the set is checked first, in declaration order and first match
+        // wins, which is `tsc`'s rule. Without it `newResponse(data, init,
+        // headers)` fits the widest and matches neither of the two.
+        if let Some(set) = ft.overloads {
+            if !self.overload_call_fits(c, set) {
+                for a in &c.arguments {
+                    if let Some(e) = a.as_expression() {
+                        self.tc_expr(e, None);
+                    }
+                }
+                return ft.ret.clone();
+            }
+        }
         // A function type carries whether its last parameter is a rest, so a
         // call through one packs what is left into it exactly as a call to a
         // named function does. Checking argument against parameter by position
@@ -4058,6 +4074,55 @@ impl<'a> Infer<'a> {
                 shapes.join(" and ")
             ),
         );
+    }
+
+    /// Whether a call matches one of the signatures a function type declares.
+    ///
+    /// Reported once against the call rather than per signature: a failed match
+    /// is not a type error inside an argument, it is the absence of a signature
+    /// for the argument list as a whole. That is the same shape
+    /// `check_overload_set` has for a named set, and the same `overload_fit`
+    /// decides it.
+    fn overload_call_fits(&mut self, c: &'a CallExpression<'a>, set: u32) -> bool {
+        let Some(overloads) = self.a.fn_sets.get(set as usize).cloned() else { return true };
+        let Some(flat) = self.flat_args(c) else { return true };
+        // A spread stands for however many arguments it holds, so there is no
+        // count here to match a signature against.
+        if flat.iter().any(|f| matches!(f, Flat::Rest(..))) {
+            return true;
+        }
+        let args: Vec<&'a Expression<'a>> = flat
+            .iter()
+            .filter_map(|f| match f {
+                Flat::Expr(e) => Some(*e),
+                _ => None,
+            })
+            .collect();
+        if args.len() != flat.len() {
+            return true;
+        }
+        let (fits, got) = self.overload_fit(&args, &overloads);
+        if fits.is_some() {
+            return true;
+        }
+        let shapes: Vec<String> = overloads
+            .iter()
+            .map(|o| {
+                let ps: Vec<String> =
+                    o.params.iter().map(|p| self.a.show(p).to_string()).collect();
+                format!("({})", ps.join(", "))
+            })
+            .collect();
+        let shown: Vec<String> = got.iter().map(|g| self.a.show(g).to_string()).collect();
+        self.err(
+            c.span,
+            format!(
+                "no signature of this function takes ({}); it is declared as {}",
+                shown.join(", "),
+                shapes.join(" and ")
+            ),
+        );
+        false
     }
 
     pub(super) fn tc_sig_call(&mut self, c: &'a CallExpression<'a>, sig: &FnSig, what: &str) -> Ty {

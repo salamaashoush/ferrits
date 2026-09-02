@@ -659,6 +659,14 @@ pub struct Analysis {
     /// `unknown`, which is those six plus the described box and would take a
     /// `Date` where a JSON document will not.
     pub cell_sum: Option<u32>,
+    /// The signatures behind a function type declared as an interface of more
+    /// than one call signature, indexed by `FnTy::overloads`.
+    ///
+    /// The type itself is the widest of them, which is the entry a closure has;
+    /// this is what a call is checked against, in declaration order, which is
+    /// `tsc`'s rule and what stops the widest from accepting a call no
+    /// signature does.
+    pub fn_sets: Vec<Vec<Overload>>,
     /// One entry per arrow function or function expression, under the
     /// instantiation it was typed in.
     ///

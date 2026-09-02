@@ -1064,22 +1064,112 @@ impl<'a> Infer<'a> {
             && members.iter().all(|m| matches!(m, TSSignature::TSMethodSignature(_)))
     }
 
-    /// The function type a members list is, where a call signature is all of
+    /// The function type a members list is, where call signatures are all of
     /// it: `interface Fmt { (v: number): string }` is a way of writing
     /// `(v: number) => string` and nothing a value has fields at.
+    ///
+    /// More than one of them is an overload set, and a closure is one value
+    /// with one entry, so the type is the widest of them: per position the
+    /// union of the parameters, the arity the longest, the minimum the
+    /// shortest, the return the union of the returns. Every call any signature
+    /// accepts fits that, which is the whole of what makes one entry possible.
+    /// The set travels beside it in `Analysis::fn_sets` and is what the call is
+    /// checked against, in declaration order, which is `tsc`'s rule and what
+    /// stops the widest from accepting a call no signature does.
+    ///
+    /// A generic signature is not one of these. What a call picks there depends
+    /// on the type arguments it infers, so the widest says nothing, and the
+    /// member stays refused by name.
     fn call_signature(&mut self, members: &'a [TSSignature<'a>]) -> Option<crate::ty::FnTy> {
-        let [TSSignature::TSCallSignatureDeclaration(c)] = members else { return None };
-        if c.type_parameters.is_some() {
+        let mut sigs: Vec<crate::ty::FnTy> = Vec::new();
+        for m in members {
+            let TSSignature::TSCallSignatureDeclaration(c) = m else { return None };
+            if c.type_parameters.is_some() {
+                return None;
+            }
+            let params = self.param_types(&c.params);
+            let ret = match &c.return_type {
+                Some(a) => self.resolve(&a.type_annotation),
+                None => Ty::Void,
+            };
+            let min = type_min_args(&c.params, params.len());
+            let rest = c.params.rest.is_some();
+            sigs.push(crate::ty::FnTy::with_rest(params, ret, min, rest));
+        }
+        match sigs.len() {
+            0 => None,
+            1 => sigs.pop(),
+            _ => self.widest_signature(sigs),
+        }
+    }
+
+    /// The one entry an overload set has, and the set recorded beside it.
+    ///
+    /// `None` where the widest cannot be built: a rest among them has no
+    /// single arity to widen to, and a union of the parameters at some
+    /// position may be more members than a cell has tags. Either way the
+    /// member stays refused by name, which is the answer it had.
+    fn widest_signature(&mut self, sigs: Vec<crate::ty::FnTy>) -> Option<crate::ty::FnTy> {
+        if sigs.iter().any(|s| s.rest) {
             return None;
         }
-        let params = self.param_types(&c.params);
-        let ret = match &c.return_type {
-            Some(a) => self.resolve(&a.type_annotation),
-            None => Ty::Void,
-        };
-        let min = type_min_args(&c.params, params.len());
-        let rest = c.params.rest.is_some();
-        Some(crate::ty::FnTy::with_rest(params, ret, min, rest))
+        let arity = sigs.iter().map(|s| s.params.len()).max()?;
+        let min = sigs.iter().map(|s| s.min_args).min()?;
+        let mut params: Vec<Ty> = Vec::with_capacity(arity);
+        for i in 0..arity {
+            let mut at: Vec<Ty> = Vec::new();
+            for s in &sigs {
+                match s.params.get(i) {
+                    Some(p) => at.push(p.clone()),
+                    // A signature that stops short leaves the position absent,
+                    // which is what a caller writing fewer arguments passes.
+                    None => at.push(Ty::Undef),
+                }
+            }
+            params.push(self.join_types(at)?);
+        }
+        let ret = self.join_types(sigs.iter().map(|s| s.ret.clone()).collect())?;
+        let overloads: Vec<crate::infer::Overload> = sigs
+            .iter()
+            .map(|s| crate::infer::Overload {
+                params: s.params.clone(),
+                min_args: s.min_args,
+                ret: s.ret.clone(),
+            })
+            .collect();
+        let idx = self.a.fn_sets.len() as u32;
+        self.a.fn_sets.push(overloads);
+        let mut widest = crate::ty::FnTy::with_rest(params, ret, min, false);
+        widest.overloads = Some(idx);
+        Some(widest)
+    }
+
+    /// The one type a set of them widens to, or `None` where there is none a
+    /// value can be held as.
+    fn join_types(&mut self, mut ts: Vec<Ty>) -> Option<Ty> {
+        ts.dedup();
+        if ts.len() == 1 {
+            return ts.pop();
+        }
+        let first = ts[0].clone();
+        if ts.iter().all(|t| *t == first) {
+            return Some(first);
+        }
+        let mut u = UnionParts::default();
+        for t in ts {
+            self.collect_member(t, &mut u);
+        }
+        let joined = self.assemble_union(Span::default(), u);
+        // A union with no cell to hold it is not a type a parameter can have,
+        // and `sum_slots` is what says so: seven tags, and a member that is
+        // neither a pointer nor a number has no slot at all.
+        match joined.inner() {
+            Ty::Sum(i) => {
+                let ms = self.a.sums[*i as usize].members.clone();
+                crate::ty::sum_slots(&ms).map(|_| joined.clone())
+            }
+            _ => Some(joined),
+        }
     }
 
     fn signature_fields(&mut self, members: &'a [TSSignature<'a>]) -> Vec<Field> {

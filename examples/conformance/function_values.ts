@@ -124,3 +124,41 @@ console.log(applyTwo(addAll, 7, 8));
 // A rest that collects nothing still arrives as an array.
 const howMany = (first: string, ...others: string[]): number => others.length;
 console.log(howMany("x"), howMany("x", "y", "z"));
+
+// An interface of more than one call signature, which is an overload set.
+//
+// A closure is one value with one entry, so the type is the widest of the
+// signatures: per position the union of the parameters, the arity the longest,
+// the minimum the shortest. Every call any signature accepts fits that, which
+// is what makes one entry possible, and the body sees the union and narrows.
+//
+// What the widest does not say is which calls those are, so the set is checked
+// first, in declaration order and first match wins, which is `tsc`'s rule.
+// `examples/types/overload_no_signature.ts` is the call that fits the widest
+// and matches no signature, which `tsc` refuses too.
+interface SetHeader {
+  (name: "Content-Type", value?: string, opts?: { append?: boolean }): string;
+  (name: string, value?: string, opts?: { append?: boolean }): string;
+}
+
+const setHeader: SetHeader = (name, value, opts): string =>
+  `${name}=${value ?? "-"}${opts === undefined ? "" : "!"}`;
+
+console.log(setHeader("Content-Type", "text/html"));
+console.log(setHeader("X-Other"), setHeader("X-Other", "v", { append: true }));
+
+// The signatures disagreeing about what a parameter is, which is where the
+// union in the entry comes from and where the body has to narrow.
+interface MakeBody {
+  (data: string, status?: number): string;
+  (data: string, init?: { code: number }): string;
+}
+
+const makeBody: MakeBody = (data, second): string => {
+  if (typeof second === "number") {
+    return `${data}/${second}`;
+  }
+  return `${data}/${second === undefined ? "-" : second.code}`;
+};
+
+console.log(makeBody("a", 204), makeBody("b", { code: 7 }), makeBody("c"));

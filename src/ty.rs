@@ -813,20 +813,31 @@ pub struct FnTy {
     /// value of the other and interning them together would let a call pass
     /// through the wrong arity.
     pub rest: bool,
+    /// The signatures this type was declared with, where it was declared as an
+    /// interface of more than one call signature, as an index into
+    /// `Analysis::fn_sets`.
+    ///
+    /// Outside the comparisons below, where `rest` is inside them. A closure is
+    /// one value with one entry, so what a slot holds and what a call passes are
+    /// decided by the widest signature alone; the set is what the *call* is
+    /// checked against, and two types that agree about the entry have to intern
+    /// as one or every layout they key splits in two. `min_args` is outside
+    /// them for the same reason.
+    pub overloads: Option<u32>,
 }
 
 impl FnTy {
     /// Every parameter required, which is what a type says where nothing has
     /// told it which ones were written with a `?`.
     pub fn new(params: Vec<Ty>, ret: Ty) -> FnTy {
-        FnTy { min_args: params.len(), params, ret, rest: false }
+        FnTy { min_args: params.len(), params, ret, rest: false, overloads: None }
     }
 
     /// For a parameter list read off the source, which is the only place that
     /// knows either of these: how few arguments a call may pass, and whether
     /// the last parameter collects the rest of them.
     pub fn with_rest(params: Vec<Ty>, ret: Ty, min_args: usize, rest: bool) -> FnTy {
-        FnTy { params, ret, min_args, rest }
+        FnTy { params, ret, min_args, rest, overloads: None }
     }
 }
 
