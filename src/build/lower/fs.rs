@@ -263,6 +263,37 @@ pub fn cp<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((rv, Ty::Void, Repr::Int))
 }
 
+/// The same, promised. `2` is `CP_DIR` in `src/api/fs_promises.rs`: which of
+/// node's own errors a directory raises, the syscall having none to give.
+pub fn cp_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let from = path_of(b, &cx, cx.name())?;
+    let Some(te) = arg_at(&cx, 1) else {
+        return err(b.file, cx.span, "`cp` needs somewhere to copy to");
+    };
+    let (rv, t, r) = b.expr_as(te, &Ty::Str, Repr::F64)?;
+    let to = b.materialise(rv, t, r);
+    let opts = arg_at(&cx, 2);
+    only_options(b, opts, CP_OPTIONS, cx.span)?;
+    let recursive = b.literal_flag(opts, "recursive", cx.span)?;
+    let force = b.literal_flag_opt(opts, "force", cx.span)?.unwrap_or(true);
+    let exists = b.literal_flag(opts, "errorOnExist", cx.span)?;
+    let out = Ty::Promise(Box::new(Ty::Void));
+    let rv = b.rt_call(
+        "ts_cp_async",
+        vec![
+            from,
+            to,
+            Operand::Const(Const::Int(2)),
+            Operand::Const(Const::Bool(recursive)),
+            Operand::Const(Const::Bool(force)),
+            Operand::Const(Const::Bool(exists)),
+        ],
+        out.clone(),
+        Repr::F64,
+    );
+    Ok((rv, out, Repr::F64))
+}
+
 /// Refuse an option this member does not read, by name.
 ///
 /// An options bag is `Opts`, which is `unknown` to the checker, so nothing

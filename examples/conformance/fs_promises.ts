@@ -107,6 +107,25 @@ console.log("gone:", (await readdir(dir)).includes("deep"));
 await rm(dir + "/never-was", { force: true });
 console.log("force on a missing path is not an error");
 
+// `cp` with the same three flags as the sync half, and node's own wording for
+// each refusal: the two halves of `cp` word theirs differently and the
+// contract is node's rather than consistency.
+await mkdir(dir + "/tree/a", { recursive: true });
+await writeFile(dir + "/tree/one.txt", "1");
+await writeFile(dir + "/tree/a/two.txt", "2");
+await symlink(dir + "/tree/one.txt", dir + "/tree/link");
+await cp(dir + "/tree", dir + "/copy", { recursive: true });
+console.log("cp walk:", (await readdir(dir + "/copy", { recursive: true })).sort().join(","));
+console.log("cp link:", (await lstat(dir + "/copy/link")).isSymbolicLink());
+await fails("cp a directory without recursive", async () => {
+  await cp(dir + "/tree", dir + "/copy2");
+});
+await fails("cp onto something that exists", async () => {
+  await cp(dir + "/tree", dir + "/copy", { recursive: true, errorOnExist: true, force: false });
+});
+await rm(dir + "/tree", { recursive: true });
+await rm(dir + "/copy", { recursive: true });
+
 // The bytes, which is what node answers where nothing said how to read them,
 // and what it takes where a program has bytes rather than text.
 await writeFile(dir + "/bin", new Uint8Array([0, 64, 200, 255]));

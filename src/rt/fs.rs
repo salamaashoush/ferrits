@@ -62,7 +62,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_copy_file_async", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_readdir_async", "ptr", &["ptr", "i32", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_rm_async", "ptr", &["ptr", "i64", "i32", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_cp_async", "ptr", &["ptr", "ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_cp_async", "ptr", &["ptr", "ptr", "i64", "i32", "i32", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_stat_async", "ptr", &["ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_open_async", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_chmod_async", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),

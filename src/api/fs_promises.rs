@@ -53,8 +53,8 @@ members! {
             Lower::Rt("ts_copy_file_async", &[At(0), At(1)]);
         // `cp` is `copyFile` that stats first, so a directory is refused the
         // way node refuses it rather than however `open` happens to fail.
-        fn cp(Str, Str) -> (Promise<Void>) =
-            Lower::Rt("ts_cp_async", &[At(0), At(1), Const(I(CP_DIR))]);
+        opt2 cp(Str, Str, Opts) -> (Promise<Void>) =
+            Lower::Custom(crate::build::lower::fs::cp_async);
         // Node's order, which is `scandir`'s: the names are sorted with
         // `strcmp` rather than handed back in the order the directory kept
         // them, and the error names `scandir` for the same reason.

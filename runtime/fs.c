@@ -415,6 +415,12 @@ typedef struct {
 static int copy_bytes(int in, int out, off_t size);
 static void rm_tree(const char *p);
 static int mkdir_p(const char *p, mode_t mode);
+static int cp_one(const char *from, const char *to, const struct stat *st,
+                  int force, int eexist, char *bad, size_t bad_n, char *bad2,
+                  size_t bad2_n, enum FsForm *form);
+static int cp_tree(const char *root_from, const char *root_to, int force,
+                   int eexist, char *bad, size_t bad_n, char *bad2,
+                   size_t bad2_n, enum FsForm *form);
 
 // What a `readdir` walked. Defined with the walk further down and named here
 // because the work carries one and `fs_free` gives it back.
@@ -479,18 +485,23 @@ static int fs_rejected(FsWork *f) {
     case FS_CLOSED:
       snprintf(msg, sizeof msg, "file closed");
       break;
+    // **Node words these two differently in its two halves**, and the
+    // contract is node's rather than consistency: `cpSync` says "Recursive
+    // option not enabled" and names the source with a trailing slash, and
+    // `fs/promises`'s `cp` says this. The same is true of the one below, which
+    // names the destination root here and the file that already exists there.
     case FS_CP_DIR:
       snprintf(msg, sizeof msg,
-               "Recursive option not enabled, cannot copy a directory: %s/",
-               f->path);
+               "Path is a directory: cp returned EISDIR (%s is a directory "
+               "(not copied)) %s",
+               f->path, f->path);
       break;
     // `errorOnExist` with `force` off, which is node's own error rather than
     // a syscall's: nothing failed, the caller asked to be told.
     case FS_CP_EXISTS:
       snprintf(msg, sizeof msg,
-               "[ERR_FS_CP_EEXIST]: Target already exists: cp returned EEXIST "
-               "(%s already exists)",
-               f->dest);
+               "Target already exists: cp returned EEXIST (%s already exists) %s",
+               f->dest, f->dest);
       break;
     case FS_CP_CYCLE:
       snprintf(msg, sizeof msg, "cannot overwrite %s with %s", f->path,
@@ -1314,6 +1325,9 @@ TsPromise *ts_mkdtemp_async(TsString *prefix) {
 // `cp` is `copyFile` that stats first, so a directory is refused the way node
 // refuses it rather than however `open` happens to fail, and a missing source
 // is reported against `lstat`.
+// The same tree the sync half copies, on a pool thread. `recursive` travels as
+// `append`, `force` as `nofollow` and `errorOnExist` as `raw`, all being spare
+// flags on the work; the walk itself is `cp_tree` and there is one of it.
 static void cp_run(TsWork *w) {
   FsWork *f = (FsWork *)w;
   struct stat st;
@@ -1321,20 +1335,53 @@ static void cp_run(TsWork *w) {
     fs_fail(f, "lstat", FS_ONE_PATH);
     return;
   }
-  if (S_ISDIR(st.st_mode)) {
+  if (S_ISDIR(st.st_mode) && !f->append) {
     f->err = EISDIR;
     f->call = "cp";
     f->form = FS_CP_DIR;
     return;
   }
-  copy_run(w);
+  if (!f->append) {
+    copy_run(w);
+    return;
+  }
+  char bad[4096] = {0};
+  char bad2[4096] = {0};
+  enum FsForm form = FS_ONE_PATH;
+  int err = S_ISDIR(st.st_mode)
+                ? cp_tree(f->path, f->dest, f->nofollow, f->raw, bad, sizeof bad,
+                          bad2, sizeof bad2, &form)
+                : cp_one(f->path, f->dest, &st, f->nofollow, f->raw, bad,
+                         sizeof bad, bad2, sizeof bad2, &form);
+  if (!err) return;
+  f->err = err;
+  f->call = "cp";
+  f->form = form;
+  // The two forms below print a path each from the work rather than from the
+  // walk, so what the walk found is put where they read it.
+  if (form == FS_CP_EXISTS) {
+    // Node names the destination it was given rather than the file inside it
+    // that already existed, which is the other half of the wording note above.
+  } else if (form == FS_CP_CYCLE) {
+    free(f->dest);
+    f->dest = strdup(bad2);
+    free(f->path);
+    f->path = strdup(bad);
+  } else if (bad[0]) {
+    free(f->path);
+    f->path = strdup(bad);
+  }
 }
 
-TsPromise *ts_cp_async(TsString *from, TsString *to, int64_t on_dir) {
+TsPromise *ts_cp_async(TsString *from, TsString *to, int64_t on_dir,
+                       int32_t recursive, int32_t force, int32_t error_on_exist) {
   FsWork *f = fs_new(tsi_promise_for_void());
   f->path = fs_dup(from);
   f->dest = fs_dup(to);
   f->on_dir = (int32_t)on_dir;
+  f->append = recursive;
+  f->nofollow = force;
+  f->raw = error_on_exist;
   return fs_start(f, cp_run, void_done);
 }
 
