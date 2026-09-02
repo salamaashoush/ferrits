@@ -19,6 +19,7 @@
 // is three lines a frame. So it happens there, behind a small cache, and the
 // tree itself never sees a cluster.
 import { graphemes, widthOf } from "tsllvm:tui";
+import { Rect } from "./geometry.ts";
 
 /// Lines to a leaf. Small enough that copying one is nothing, large enough
 /// that a fifty-thousand-line document is eleven levels deep and not sixteen.
@@ -840,4 +841,113 @@ export function advance(row: number, col: number, text: string): number[] {
   if (nl < 0) return [row, col + countCells(text)];
   const parts = text.split("\n");
   return [row + parts.length - 1, countCells(parts[parts.length - 1]!)];
+}
+
+// ------------------------------------------------------------------- view
+
+/// One window onto a document: where its cursor is, and how far it has
+/// scrolled.
+///
+/// **The document holds a cursor and this holds a remembered one.** Two
+/// windows on one file cannot both be the place an edit happens, so there is
+/// one cursor that edits happen at -- the buffer's -- and `focus` is what makes
+/// it this view's. That is vim's own model, where the buffer is the text and
+/// the window is where you are looking at it, and it is why an edit in one
+/// window does not move the cursor in the other.
+///
+/// A remembered position can be left past the end of a line, or past the end
+/// of the document, by an edit made through another window. `focus` clamps
+/// rather than trusting it, which is the one thing that has to be true before
+/// anything reads it.
+export class View {
+  readonly buffer: TextBuffer;
+  row: number;
+  col: number;
+  anchorRow: number;
+  anchorCol: number;
+  scrollX: number;
+  scrollY: number;
+
+  constructor(buffer: TextBuffer) {
+    this.buffer = buffer;
+    this.row = 0;
+    this.col = 0;
+    this.anchorRow = -1;
+    this.anchorCol = -1;
+    this.scrollX = 0;
+    this.scrollY = 0;
+  }
+
+  /// This view's cursor becomes the document's, which is what a window
+  /// becoming the current one means.
+  focus(): void {
+    const b = this.buffer;
+    const row = Math.max(0, Math.min(b.rows - 1, this.row));
+    const col = Math.max(0, Math.min(b.columns(row), this.col));
+    if (this.anchorRow >= 0) {
+      b.select(this.anchorRow, this.anchorCol, row, col);
+    } else {
+      b.moveTo(row, col, false);
+    }
+    this.row = row;
+    this.col = col;
+  }
+
+  /// And back, after whatever the keystroke did.
+  sync(): void {
+    const b = this.buffer;
+    this.row = b.row;
+    this.col = b.column;
+    this.anchorRow = b.anchorRow;
+    this.anchorCol = b.anchorCol;
+  }
+
+  /// The scroll that keeps the cursor in an area, by the least that does.
+  reveal(area: Rect): void {
+    if (area.h <= 0 || area.w <= 0) return;
+    const b = this.buffer;
+    const row = Math.max(0, Math.min(b.rows - 1, this.row));
+    if (row < this.scrollY) this.scrollY = row;
+    if (row >= this.scrollY + area.h) this.scrollY = row - area.h + 1;
+    const last = Math.max(0, b.rows - area.h);
+    if (this.scrollY > last) this.scrollY = last;
+    if (this.scrollY < 0) this.scrollY = 0;
+    const col = Math.min(b.columns(row), this.col);
+    if (col < this.scrollX) this.scrollX = col;
+    while (b.columnOf(row, col) - b.columnOf(row, this.scrollX) >= area.w) this.scrollX++;
+  }
+
+  /// Where the terminal's own cursor belongs after this view is drawn, or -1
+  /// across where it has scrolled out of sight.
+  cursorAt(area: Rect): number[] {
+    const b = this.buffer;
+    const row = Math.max(0, Math.min(b.rows - 1, this.row));
+    const y = row - this.scrollY;
+    if (y < 0 || y >= area.h) return [-1, -1];
+    const col = Math.min(b.columns(row), this.col);
+    const x = b.columnOf(row, col) - b.columnOf(row, this.scrollX);
+    if (x < 0 || x >= area.w) return [-1, -1];
+    return [area.x + x, area.y + y];
+  }
+
+  /// Which row and column a screen position falls on, which is what a click
+  /// in this window means.
+  positionAt(area: Rect, x: number, y: number): number[] {
+    const b = this.buffer;
+    const row = Math.max(0, Math.min(b.rows - 1, y - area.y + this.scrollY));
+    return [row, b.indexOf(row, x - area.x + b.columnOf(row, this.scrollX))];
+  }
+
+  /// The rows on screen, which is what a renderer walks.
+  lines(area: Rect): string[] {
+    return this.buffer.slice(this.scrollY, Math.min(this.buffer.rows, this.scrollY + area.h));
+  }
+
+  scrollBy(rows: number, area: Rect): void {
+    const last = Math.max(0, this.buffer.rows - area.h);
+    this.scrollY = Math.max(0, Math.min(last, this.scrollY + rows));
+    // The cursor follows the window rather than staying where it was, which is
+    // what a wheel over a pane does and what `ctrl-e` does not.
+    this.row = Math.max(this.scrollY, Math.min(this.scrollY + area.h - 1, this.row));
+  }
 }
