@@ -256,24 +256,40 @@ impl<'a> Builder<'a> {
             Ty::Promise(v) => (**v).clone(),
             other => other.clone(),
         };
-        let raw = self.into_temp(
-            RValue::FromBits(Operand::Copy(Place::Local(bits)), value.clone()),
-            value,
-            Repr::F64,
-        );
+        // A `Promise<void>` has no value, so there is nothing to unpack and
+        // nothing to answer with. Making a local of that type and returning it
+        // emitted `load void`, which is not IR: `p.catch(() => {})` over one
+        // did not build at all.
+        let empty = value == Ty::Void;
+        let raw = if empty {
+            Operand::Const(Const::Undef)
+        } else {
+            self.into_temp(
+                RValue::FromBits(Operand::Copy(Place::Local(bits)), value.clone()),
+                value,
+                Repr::F64,
+            )
+        };
+        let answers = *result != Ty::Void;
         match kind {
             Reaction::Then => {
+                let args = if empty { Vec::new() } else { vec![raw] };
                 let out = self.indirect_call(
                     Callee::Closure(Operand::Copy(Place::Local(cb))),
-                    vec![raw],
+                    args,
                     result.clone(),
                     Repr::F64,
                 );
-                let answer = self.materialise(out, result.clone(), Repr::F64);
-                self.terminate(Term::Return(Some(answer)));
+                if answers {
+                    let answer = self.materialise(out, result.clone(), Repr::F64);
+                    self.terminate(Term::Return(Some(answer)));
+                } else {
+                    self.emit(StmtKind::Eval(out));
+                    self.terminate(Term::Return(None));
+                }
             }
             Reaction::Catch => {
-                self.terminate(Term::Return(Some(raw)));
+                self.terminate(Term::Return(if answers { Some(raw) } else { None }));
             }
             Reaction::Finally => {
                 let call = self.indirect_call(
@@ -283,7 +299,7 @@ impl<'a> Builder<'a> {
                     Repr::Int,
                 );
                 self.emit(StmtKind::Eval(call));
-                self.terminate(Term::Return(Some(raw)));
+                self.terminate(Term::Return(if answers { Some(raw) } else { None }));
             }
         }
 
@@ -303,8 +319,13 @@ impl<'a> Builder<'a> {
                         result.clone(),
                         Repr::F64,
                     );
-                    let answer = self.materialise(out, result.clone(), Repr::F64);
-                    self.terminate(Term::Return(Some(answer)));
+                    if *result == Ty::Void {
+                        self.emit(StmtKind::Eval(out));
+                        self.terminate(Term::Return(None));
+                    } else {
+                        let answer = self.materialise(out, result.clone(), Repr::F64);
+                        self.terminate(Term::Return(Some(answer)));
+                    }
                 }
                 _ => {
                     let call = self.indirect_call(

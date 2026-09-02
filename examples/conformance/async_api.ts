@@ -233,6 +233,22 @@ async function main(): Promise<void> {
 
 await main();
 
+// A promise that settles with nothing. Its callback takes no argument, which
+// is not the same shape the other three take: offering the parameter anyway
+// made a lambda with a `void` one, and `void` is not a value LLVM has a
+// register for. All four reactions over one used to emit a module that did
+// not verify.
+async function nothing(): Promise<void> {}
+async function refusing(): Promise<void> {
+  throw new Error("refused");
+}
+let trail = "";
+await nothing().then((): void => { trail += "then "; });
+await refusing().catch((): void => { trail += "catch "; });
+await nothing().finally((): void => { trail += "finally "; });
+await refusing().catch((): void => { trail += "both "; }).finally((): void => { trail += "after"; });
+console.log("void reactions:", trail);
+
 // Top-level `await` needs the file to be a module, which `tsc --strict`
 // enforces and the engines infer.
 export {};

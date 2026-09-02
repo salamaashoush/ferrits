@@ -2945,10 +2945,14 @@ impl<'a> Infer<'a> {
             if let Ty::Promise(v) = &recv {
                 let value = (**v).clone();
                 if prop == "then" {
-                    let cb = Ty::Fn(Box::new(crate::ty::FnTy {
-                        params: vec![value.clone()],
-                        ret: Ty::Void,
-                    }));
+                    // A promise that settles with nothing hands its callback
+                    // nothing. Offering the parameter anyway made the lambda
+                    // take a `void`, which is not a value and not a parameter
+                    // LLVM has: `p.then(() => {})` over a `Promise<void>`
+                    // emitted a module that did not verify.
+                    let params =
+                        if value == Ty::Void { Vec::new() } else { vec![value.clone()] };
+                    let cb = Ty::Fn(Box::new(crate::ty::FnTy { params, ret: Ty::Void }));
                     let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                         self.err(m.span, "`then` takes a callback");
                         return Ty::Num;
@@ -2967,6 +2971,13 @@ impl<'a> Infer<'a> {
                     };
                     if f.params.len() > 1 {
                         self.err(e.span(), "`then`'s callback takes one argument");
+                    }
+                    if value == Ty::Void && !f.params.is_empty() {
+                        self.err(
+                            e.span(),
+                            "`then`'s callback takes no argument here: the promise \
+                             settles with nothing",
+                        );
                     }
                     if let Some(want) = f.params.first() {
                         if !self.compatible(&value, want) {
