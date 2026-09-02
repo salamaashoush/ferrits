@@ -48,6 +48,10 @@ members! {
         fn isFinite(Num) -> Bool = Lower::Custom(crate::build::lower::globals::call);
         fn String(Num) -> Str = Lower::Custom(crate::build::lower::globals::call);
         fn Number(Str) -> Num = Lower::Custom(crate::build::lower::globals::call);
+        // The truthiness test written as a call, which is the one conversion
+        // that never allocates and never fails: every value here has a truthy
+        // half and `if (x)` already asks for it.
+        fn Boolean(_) -> Bool = Lower::Custom(crate::build::lower::globals::call);
         // The conversion, which refuses a number that is not an integer: there
         // is no rounding here and `BigInt(1.5)` is a `RangeError` in node.
         fn BigInt(Num) -> BigInt = Lower::Rt("ts_bigint_from_f64", &[At(0)]);

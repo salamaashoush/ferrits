@@ -118,3 +118,21 @@ while (counted) {
   counted = undefined;
 }
 console.log("while did not run:", counted === 0);
+
+// The same test written as a call, which is what a program reaches for where
+// the condition has to be a value rather than a branch. It takes whatever it
+// is given: the table writes `_` in that position because there is no type it
+// could name that would be true.
+console.log(Boolean(1), Boolean(0), Boolean(-0), Boolean(NaN));
+console.log(Boolean(""), Boolean("a"), Boolean("0"));
+console.log(Boolean(true), Boolean(false), Boolean(null), Boolean(undefined));
+
+const boxed: unknown = 0;
+const emptyish: string | undefined = undefined;
+const zeroish: number | undefined = 0;
+const falseish: boolean | undefined = false;
+console.log(Boolean(boxed), Boolean(emptyish), Boolean(zeroish), Boolean(falseish));
+
+const bools: (string | number)[] = ["", "a", 0, 1];
+console.log(bools.map((v) => Boolean(v)));
+console.log([1, 0, 2, NaN].filter((n) => Boolean(n)));

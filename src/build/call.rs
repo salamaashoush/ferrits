@@ -987,6 +987,18 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call("ts_str_to_num", args, ty.clone(), repr);
                 Ok(Some((rv, ty, repr)))
             }
+            // The truthiness test `if (x)` already asks for, written as a
+            // call. Every value here has one, so this takes whatever it is
+            // given rather than a declared parameter type.
+            "Boolean" => {
+                let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                    return err(self.file, c.span, "`Boolean` takes one argument");
+                };
+                let (rv, t, r) = self.expr(e)?;
+                let o = self.materialise(rv, t.clone(), r);
+                let out = self.truthy(o, &t);
+                Ok(Some((RValue::Use(out), Ty::Bool, Repr::Int)))
+            }
             "parseFloat" => {
                 let args = self.args_as(c, &sig.params, &[Repr::F64])?;
                 let rv = self.rt_call("ts_parse_float", args, ty.clone(), repr);
