@@ -40,6 +40,7 @@ time and counted by distinct source site:
 | when this file was written | 240 |
 | after `object`, the JSON cell and the lambda rest | 229 |
 | after `as const`, the record conversion and `Ty::Error` absorbing | 205 |
+| after indexing a union, the plain overload sets and three named refusals | 180 |
 
 ```
 for f in $(closure of src/hono.ts); do
@@ -84,7 +85,7 @@ was held in reserve for this is neither built nor needed here.
 
 ## The walls, in the order they cost
 
-Counts are against the 205, and most of the eight have moved since the first
+Counts are against the 180, and most of the eight have moved since the first
 reading. Recount rather than trusting the number beside a wall: removing one
 uncovers what it hid, and one of these changes put the total *up* by five
 before the rest of it went in.
@@ -96,8 +97,12 @@ primitive with properties hung on it, built by `new String(value) as
 HtmlEscapedString` and then assigned to, which is README's problem 3 written
 out. Its 41 sites are one refusal and its consequences.
 
-**1. A generic interface of call signatures. 25 sites.** The largest wall
-left, and the only one where the count has not moved at all. `HandlerInterface` is
+**1. A generic interface of call signatures. 20 sites, and all of them
+generic.** The plain sets are built: an interface of several non-generic call
+signatures is the widest of them, which is the one entry a closure has, with
+the set beside it and the call checked against that in declaration order.
+`SetHeaders` and `NewResponse` compile; `TimingSafeEqual` is the one plain set
+left and it names `Function`. `HandlerInterface` is
 `app.get`, and it is 67 call signatures across `types.ts`, each generic and
 each extracting the path parameters from a template literal by conditional
 type. `call_signature` answers an interface that is exactly one call signature
@@ -149,19 +154,26 @@ the type arguments are answered, and what is left is `any` where a value really
 is one. README's wall \#1 is about these and nothing else, and the rule below
 says the refusal is a judgement about diagnostics rather than about soundness.
 
-**4. The web types. 11 sites.** `FormData` three times, `ArrayBufferView`,
-`PropertyKey` and `Function` twice each, `File` once, and one `R`.
-`NEXT-WEB.md` is the area. `PropertyKey` and `Function` are decisions rather
-than surfaces: the first is `string | number | symbol` and the third of those
-does not exist here, and the second is callable with any arguments at all.
+**4. The web types. 12 sites, of which four are surfaces.** `FormData` three
+times and `File` once, which `NEXT-WEB.md`'s item 1 is and which want the
+multipart encoder and parser behind them.
 
-**5. Indexing a union. 10 sites.** `cannot index into
-`Record<string, string> | Record<string, string[]>`` six times and
-`string[] | RegExpMatchArray` three. `tsc` reads `x[k]` on a union as the union
-of what each member answers. Two of the three shapes here are one runtime
-layout apart: an array and a `RegExpMatchArray` are both a `TsArray`, so the
-read is an untag and the index it always was. The record pair is not, and needs
-a tag switch with the answer widened into a sum per member.
+The other eight are decisions rather than surfaces, and each now says which
+where "unknown type" used to say the opposite. `Function` is callable with any
+arguments and answers `any`. `PropertyKey` is `string | number | symbol`, and a
+symbol has no representation here while a record's key is a string.
+`ArrayBufferView` is every typed array and `DataView`, thirteen shapes and more
+tags than a cell has. None of the three is a gap.
+
+**5. Indexing a union. 3 sites, and only one of the three is this.** Built,
+both shapes: a union of arrays is an untag, an array and a `RegExpMatchArray`
+being one `TsArray`, and a union of records is a tag switch, each member being
+a map whose values come back at a different type. The two left in `utils/url.ts`
+are *writes*, `results[name] = []`, which `tsc` takes by checking the write
+against the union rather than against what the cell turns out to hold. There is
+no store to emit for the half where the value does not fit, and a `string[]`
+into the map of strings is a wrong store rather than a wrong type, which is the
+one direction this cannot follow it.
 
 **6. `symbol`. 2 sites.** `export const PATH_ERROR = Symbol()` in the router.
 It was 8, and the six were the four `throw`s of it and their consequences: a
@@ -337,6 +349,12 @@ each is closed:
   reading a table of literals as `Record<string, string>` needs.
 - **A rest parameter on a lambda**, which the parameter walk never saw because
   it is a field of its own on the list rather than the last of the items.
+
+Three more went in after that, each `tsc` accepts and each measured against it:
+an interface of several plain call signatures, indexing a union, and which
+member of a union of records a literal is going to be. The first two have their
+own entries above; the third is `member_hint` reading the property values,
+because a record has no field list for the rule beside it to compare.
 
 And one segfault, which the checker had allowed for as long as the rule
 existed: a laid-out object where a record is wanted. The layout is thrown away
