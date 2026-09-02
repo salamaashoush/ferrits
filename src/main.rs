@@ -1660,7 +1660,7 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 64] = [
+const RUNTIME_UNITS: [&str; 65] = [
     "core.c", "cycle.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c", "httpc.c", "ws.c", "sse.c", "eventsource.c",
@@ -1672,6 +1672,11 @@ const RUNTIME_UNITS: [&str; 64] = [
     // `fs.c` would pull the whole stream layer into every program that opens a
     // file if it named it.
     "nodestream.c",
+    // `node:child_process`'s synchronous half. Its own unit because it is on
+    // no other program's path: nothing else here spawns, and `posix_spawn`,
+    // `waitpid` and a poll over three descriptors belong nowhere near the
+    // file layer that would otherwise have carried them.
+    "child.c",
     // `tsllvm:gfx`. One unit per capability, all six generated from `raylib.h`
     // by `runtime/vendor/raylib/genshim.py`, with the hand-written half in
     // front of them: 568 wrappers nobody should read and 23 that had to be

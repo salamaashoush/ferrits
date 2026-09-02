@@ -81,6 +81,7 @@ pub mod assert;
 pub mod async_hooks;
 pub mod buffer;
 pub mod bytes;
+pub mod child;
 pub mod collection;
 pub mod dict;
 pub mod reflect;

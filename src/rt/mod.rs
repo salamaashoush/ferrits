@@ -146,6 +146,7 @@ mod bigint;
 mod blob;
 mod buffer;
 mod bytes;
+mod child;
 mod collection;
 mod console;
 mod core;
@@ -195,6 +196,7 @@ static TABLES: &[&[Rt]] = &[
     blob::MEMBERS,
     buffer::MEMBERS,
     bytes::MEMBERS,
+    child::MEMBERS,
     collection::MEMBERS,
     console::MEMBERS,
     core::MEMBERS,

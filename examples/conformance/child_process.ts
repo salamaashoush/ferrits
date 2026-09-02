@@ -1,0 +1,56 @@
+// bun-diverges: bun writes `Executable not found in $PATH: "x"` where node
+// writes `spawnSync x ENOENT`. Node is the reference the contract names and
+// every other line here agrees.
+//
+// `node:child_process`'s synchronous half, which is what a build script uses.
+//
+// `execSync` runs a command line through `/bin/sh`; `execFileSync` runs a file
+// with its arguments and no shell between, so a value from outside the program
+// cannot become a second command. Both answer what the child wrote to its
+// standard output, as a `Buffer` or as a string where an encoding was written,
+// which is the rule `readFileSync` follows and for the same reason.
+//
+// The child's standard error is forwarded as it arrives *and* kept: the `oops`
+// below appears on this program's own error stream, and the message a failure
+// throws carries what the child wrote there.
+import { execFileSync, execSync } from "node:child_process";
+
+const bytes = execSync("echo hello");
+console.log("bytes:", bytes.length, JSON.stringify(bytes.toString()));
+console.log("text:", JSON.stringify(execSync("echo hello", { encoding: "utf8" })));
+
+// The shell is a shell: a pipeline, a redirection and a semicolon all mean
+// what they mean there.
+console.log("shell:", JSON.stringify(execSync("echo oops 1>&2; echo ok", { encoding: "utf8" })));
+console.log("pipeline:", JSON.stringify(execSync("echo abc | tr a-z A-Z", { encoding: "utf8" })));
+
+// Where it runs, and what it reads. Nothing is fed where nothing was given,
+// which is node's answer rather than this program's own input.
+console.log("cwd:", JSON.stringify(execSync("pwd", { encoding: "utf8", cwd: "/tmp" }).trim()));
+console.log("input:", JSON.stringify(execSync("cat", { encoding: "utf8", input: "fed in" })));
+console.log("no input:", JSON.stringify(execSync("cat", { encoding: "utf8" })));
+
+// More than one pipe's worth, which is the case a single read would have
+// truncated and two pipes read in turn would have deadlocked on.
+console.log("big:", execSync("head -c 200000 /dev/zero").length);
+
+// `execFileSync`, whose arguments are arguments: the spaces in the second one
+// are its own and no shell sees them.
+console.log("file:", JSON.stringify(execFileSync("echo", ["a b", "c"], { encoding: "utf8" })));
+console.log("file, no args:", JSON.stringify(execFileSync("pwd", { encoding: "utf8", cwd: "/" })));
+
+// What a failure says. The exit code is not on the error here, there being one
+// `Error` class, so a program reading `e.status` is a compile error naming the
+// property rather than a wrong answer; the message is node's word for word.
+function failing(run: () => void): string {
+  try {
+    run();
+    return "no error";
+  } catch (e) {
+    return (e as Error).message;
+  }
+}
+console.log("nonzero:", JSON.stringify(failing(() => execSync("exit 3"))));
+console.log("with stderr:", JSON.stringify(failing(() => execSync("echo bad 1>&2; exit 5"))));
+console.log("not there:", JSON.stringify(failing(() => execFileSync("no-such-binary-xyz", [] as string[]))));
+console.log("file nonzero:", JSON.stringify(failing(() => execFileSync("sh", ["-c", "exit 2"]))));

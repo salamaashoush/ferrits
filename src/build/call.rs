@@ -1978,12 +1978,30 @@ impl<'a> Builder<'a> {
         key: &str,
         span: Span,
     ) -> R<Option<Operand>> {
+        self.option_as(arg, key, &Ty::Num, Repr::F64, span)
+    }
+
+    /// One option, out of an object written out at the call, as whatever type
+    /// the member wants it at.
+    ///
+    /// The value is an expression rather than a literal, which is the
+    /// difference from `literal_flag` and `literal_str`: those pick between
+    /// behaviours the compiler emits and so have to be known here, and this is
+    /// carried into the call as it stands.
+    pub(in crate::build) fn option_as(
+        &mut self,
+        arg: Option<&'a Expression<'a>>,
+        key: &str,
+        want: &Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<Option<Operand>> {
         let Some(e) = arg else { return Ok(None) };
-        let Expression::ObjectExpression(o) = e else {
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
             return err(
                 self.file,
                 span,
-                format!("the options have to be written out at the call here, as `{{ {key}: 16 }}`"),
+                format!("the options have to be written out at the call here, as `{{ {key}: … }}`"),
             );
         };
         for p in &o.properties {
@@ -1992,7 +2010,7 @@ impl<'a> Builder<'a> {
             if name != key {
                 continue;
             }
-            let (rv, t, r) = self.expr_as(&p.value, &Ty::Num, Repr::F64)?;
+            let (rv, t, r) = self.expr_as(&p.value, want, repr)?;
             return Ok(Some(self.materialise(rv, t, r)));
         }
         Ok(None)
