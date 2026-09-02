@@ -60,10 +60,10 @@ programs against real epoll in a container, and it is part of `just ready`.
 **Two stages above are not finished.** `Uint8Array` has its methods and not
 `subarray`, the ES2026 base64 and hex pairs, or the other widths.
 `node:fs/promises` answers every export it declares or names the gap: what is
-named is `opendir`, `glob`, `watch`, `statfs`, `lchmod`, `constants`,
-`mkdtempDisposable`, the `FileHandle` read and write pair with its streams, and
-the `Date` and `Temporal.Instant` getters on `Stats`. Neither blocks anything
-below.
+named is `glob`, `watch`, `lchmod`, `constants`, `mkdtempDisposable`, the
+`FileHandle` streams, and the `Temporal.Instant` getters on `Stats`. `statfs`,
+`opendir`, the `FileHandle` read and write pair and the `Date` getters have
+since been built. Neither stage blocks anything below.
 
 ## Stage 1: compile the epoll half
 
@@ -203,12 +203,18 @@ call, which is the failure that takes a process down rather than growing it.
 `examples/leaks/fs_promises.ts` opens one per turn and never closes it.
 
 What is left is declared `Todo`, so a program reaching one is told which member
-is missing, by name. `opendir`, `glob` and `watch` answer async iterators over
-objects the compiler would have to lay out. `read` and `write` on a handle
-answer `{ bytesRead, buffer }`, and the runtime cannot build an object type it
-was not given. `statfs` wants a second `Stats`-shaped type. `lchmod` exists on
-macOS alone and node refuses it elsewhere. `constants` is a namespace of
-numbers rather than a function.
+is missing, by name. `glob` and `watch` answer async iterators over objects the
+compiler would have to lay out. `lchmod` exists on macOS alone and node refuses
+it elsewhere. `constants` is a namespace of numbers rather than a function.
+
+Three that were on this list are built, and the reason given for two of them
+was wrong rather than expensive. `read` and `write` on a handle answer
+`{ bytesRead, buffer }`, and this said the runtime cannot build an object type
+it was not given; `src/api/record.rs` exists so that it can, being handed the
+counting operations for a layout it never names, which is how `statfs` answers
+eight numbers. `opendir` answers a `Dir`, which is a builtin type rather than
+an object the compiler lays out, and `for await` over one is the same
+`StepPair` a stream and an async generator answer.
 
 **The message a rejection carries is node's, and node's is libuv's rather than
 `strerror`'s.** They disagree: `EEXIST` is "file already exists" in one and
@@ -800,9 +806,8 @@ first saves doing the harder thing twice.
 
 Two stages above are not finished either, and they are here rather than left
 implied. **Stage 2 has `subarray`, the ES2026 base64 and hex pairs, and the
-other typed array widths.** **Stage 3 has its `Todo` list**: `opendir`, `glob`,
-`watch`, `statfs`, `lchmod`, `constants`, `mkdtempDisposable`, the
-`FileHandle` read and write pair and its streams, and the `Date` and
+other typed array widths.** **Stage 3 has its `Todo` list**: `glob`, `watch`,
+`lchmod`, `constants`, `mkdtempDisposable`, the `FileHandle` streams, and the
 `Temporal.Instant` getters on `Stats`. None of those blocks anything below, so
 they are not in the numbered sequence; `subarray` is the one with a decision in
 it rather than a feature, and it is Stage 11.
