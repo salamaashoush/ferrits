@@ -233,6 +233,28 @@ impl<'a> Builder<'a> {
                 // The rest is what `slice` answers from where the named
                 // elements stopped, which is one call rather than a loop.
                 if let Some(rest) = &a.rest {
+                    // A tuple's rest has a known length, so it is a fixed set
+                    // of reads into a tuple of its own rather than a slice:
+                    // each element keeps the type it had, which is the whole
+                    // reason a tuple is not an array.
+                    if let Ty::Tuple(items) = src_ty.inner().clone() {
+                        let at = a.elements.len().min(items.len());
+                        let parts: Vec<Ty> = items[at..].to_vec();
+                        let Some(&shape) = self.a.tuple_shape.get(&parts) else {
+                            return err(self.file, rest.span, "unknown tuple layout for a rest binding");
+                        };
+                        let mut fields = Vec::new();
+                        for (k, _) in parts.iter().enumerate() {
+                            let (rv, ety, er) =
+                                self.element_of(src.clone(), src_ty, at + k, a.span)?;
+                            fields.push(self.materialise(rv, ety, er));
+                        }
+                        let tup_ty = Ty::Tuple(parts);
+                        let rv = RValue::Tuple { shape, items: fields };
+                        let v = self.into_temp(rv, tup_ty.clone(), Repr::F64);
+                        self.bind_pattern(&rest.argument, v, &tup_ty, Repr::F64)?;
+                        return Ok(());
+                    }
                     let Ty::Array(elem) = src_ty.inner().clone() else {
                         return err(self.file, rest.span, format!("a rest element of `{src_ty}` is not supported"));
                     };

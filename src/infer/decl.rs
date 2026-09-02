@@ -782,6 +782,13 @@ impl<'a> Infer<'a> {
             if d.type_parameters.is_some() {
                 continue;
             }
+            // A call signature is the whole of some interfaces, and that is a
+            // function type rather than a layout: the reserved shape stays
+            // empty and the name answers the signature.
+            if let Some(f) = self.call_signature(&d.body.body) {
+                self.call_ifaces[file].insert(d.id.name.as_str().to_string(), f);
+                continue;
+            }
             let idx = self.shape_by_name[file][d.id.name.as_str()];
             let methods = Self::all_methods(&d.body.body);
             let mut fields = self.signature_fields(&d.body.body);
@@ -896,6 +903,22 @@ impl<'a> Infer<'a> {
     fn all_methods(members: &[TSSignature<'_>]) -> bool {
         !members.is_empty()
             && members.iter().all(|m| matches!(m, TSSignature::TSMethodSignature(_)))
+    }
+
+    /// The function type a members list is, where a call signature is all of
+    /// it: `interface Fmt { (v: number): string }` is a way of writing
+    /// `(v: number) => string` and nothing a value has fields at.
+    fn call_signature(&mut self, members: &'a [TSSignature<'a>]) -> Option<crate::ty::FnTy> {
+        let [TSSignature::TSCallSignatureDeclaration(c)] = members else { return None };
+        if c.type_parameters.is_some() {
+            return None;
+        }
+        let params = self.param_types(&c.params);
+        let ret = match &c.return_type {
+            Some(a) => self.resolve(&a.type_annotation),
+            None => Ty::Void,
+        };
+        Some(crate::ty::FnTy { params, ret })
     }
 
     fn signature_fields(&mut self, members: &'a [TSSignature<'a>]) -> Vec<Field> {
@@ -1618,7 +1641,7 @@ impl<'a> Infer<'a> {
                     };
                     self.type_params.pop();
                     self.file = save;
-                    return built.unwrap_or(Ty::Shape(idx));
+                    return built.unwrap_or_else(|| self.a.shape_ty(idx));
                 }
             }
             if self.alias_depth + 1 >= ALIAS_DEPTH {
@@ -1663,7 +1686,15 @@ impl<'a> Infer<'a> {
             return Ty::Num;
         }
         let idx = self.a.shapes.len() as u32;
-        self.a.shapes.push(Shape { name: Some(name.to_string()), ..Default::default() });
+        // Declared as an interface, so it is one however many arguments it
+        // was given: a generic interface whose members are all methods is what
+        // a value satisfies rather than a layout it has. Reserving it without
+        // the flag made `Mapper<number>` a layout, and no class was one.
+        self.a.shapes.push(Shape {
+            name: Some(name.to_string()),
+            iface: true,
+            ..Default::default()
+        });
         self.instantiations.insert(id.clone(), idx);
         self.a.shape_origin.insert(idx, (name.to_string(), id.2));
         if !d.extends.is_empty() {
@@ -1689,7 +1720,7 @@ impl<'a> Infer<'a> {
         };
         self.type_params.pop();
         self.file = save;
-        built.unwrap_or(Ty::Shape(idx))
+        built.unwrap_or_else(|| self.a.shape_ty(idx))
     }
 
     /// The arguments a use gives a generic declaration, filled out with the
@@ -2312,6 +2343,9 @@ impl<'a> Infer<'a> {
                 if m.optional { inner.opt() } else { inner }
             }
             TSType::TSTypeLiteral(l) => {
+                if let Some(f) = self.call_signature(&l.members) {
+                    return Ty::Fn(Box::new(f));
+                }
                 if let Some(v) = self.index_value(&l.members) {
                     return Ty::Dict(Box::new(v));
                 }
@@ -2377,6 +2411,9 @@ impl<'a> Infer<'a> {
                 }
                 if let Some(k) = self.a.enum_scope[file].get(&n) {
                     return self.a.enums[k].ty();
+                }
+                if let Some(f) = self.call_ifaces[file].get(&n).cloned() {
+                    return Ty::Fn(Box::new(f));
                 }
                 if let Some(i) = self.shape_by_name[file].get(&n) {
                     return self.a.shape_ty(*i);

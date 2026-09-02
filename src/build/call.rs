@@ -2409,6 +2409,23 @@ impl<'a> Builder<'a> {
                 else {
                     return err(self.file, m_span, format!("`{base}` has no method `{prop}`"));
                 };
+                // A witness slot is a function pointer and nothing else, so
+                // an absent optional member is a null in it. Calling one would
+                // jump through that null, and there is no place here to test
+                // it first: a witness is not a `FieldOwner`, so `?.()` has
+                // nothing to load the slot as a value. Refused rather than
+                // jumped through.
+                if f.ty.is_opt() {
+                    return err(
+                        self.file,
+                        m_span,
+                        format!(
+                            "`{base}.{prop}` is an optional method on an interface, and \
+                             a witness slot has no absent case to test; declare it \
+                             required, or hold it as a field of function type"
+                        ),
+                    );
+                }
                 let Ty::Fn(sig) = f.ty.inner().clone() else {
                     return err(self.file, m_span, format!("`{base}.{prop}` is not a method"));
                 };

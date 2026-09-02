@@ -739,10 +739,12 @@ impl<'a> Infer<'a> {
     fn satisfies(&self, got: &Ty, i: u32) -> bool {
         let Some(sh) = self.a.shapes.get(i as usize) else { return false };
         sh.fields.clone().iter().all(|f| {
-            let Ty::Fn(_) = &f.ty else { return false };
+            let Ty::Fn(_) = f.ty.inner() else { return false };
             match self.bound_method(got, &f.name) {
-                Some(sig) => self.compatible(&Ty::Fn(Box::new(sig)), &f.ty),
-                None => false,
+                Some(sig) => self.compatible(&Ty::Fn(Box::new(sig)), f.ty.inner()),
+                // A member the interface declared optional need not be there,
+                // which is the whole of what `flush?(): void` says.
+                None => f.ty.is_opt(),
             }
         })
     }
@@ -1352,6 +1354,16 @@ impl<'a> Infer<'a> {
                     match ty.inner() {
                         Ty::Array(e) => {
                             let t = Ty::Array(e.clone());
+                            self.bind_pattern(&rest.argument, t, mutable);
+                        }
+                        // `const [head, ...tail] = t` over a tuple: the rest
+                        // is the elements it did not name, which is a tuple of
+                        // its own and has somewhere to put each type. The
+                        // length is known, so this is a fixed set of reads and
+                        // not a slice.
+                        Ty::Tuple(items) => {
+                            let at = ap.elements.len().min(items.len());
+                            let t = Ty::Tuple(items[at..].to_vec());
                             self.bind_pattern(&rest.argument, t, mutable);
                         }
                         other => self.err(

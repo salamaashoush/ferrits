@@ -345,7 +345,13 @@ impl Analysis {
     /// value as well, and what it carries is code.
     pub fn is_method_shape(&self, i: u32) -> bool {
         let Some(sh) = self.shapes.get(i as usize) else { return false };
-        sh.iface && !sh.fields.is_empty() && sh.fields.iter().all(|f| matches!(f.ty, Ty::Fn(_)))
+        // An optional method is still a method: `flush?(): void` says a value
+        // may have one, and what a witness carries for the ones it does not is
+        // a null slot. Requiring `Ty::Fn` exactly made an interface with one
+        // of them a layout, and then no class was it.
+        sh.iface
+            && !sh.fields.is_empty()
+            && sh.fields.iter().all(|f| matches!(f.ty.inner(), Ty::Fn(_)))
     }
 
     /// The type a named or written-out layout is.
@@ -1305,6 +1311,10 @@ pub struct Infer<'a> {
     /// thing and reports TS2589 for it; this bounds it and names the alias.
     alias_depth: usize,
     shape_by_name: Vec<HashMap<String, u32>>,
+    /// An interface whose whole body is a call signature, which is a function
+    /// type written the long way. It has no layout, so the name answers the
+    /// signature and never the shape reserved for it.
+    call_ifaces: Vec<HashMap<String, crate::ty::FnTy>>,
     exports: Vec<HashMap<String, Export<'a>>>,
     /// Every global key handed out, so a second `Point` gets a second key
     /// rather than overwriting the first.
@@ -1506,6 +1516,7 @@ fn analyze_once<'a>(
         type_params: Vec::new(),
         alias_depth: 0,
         shape_by_name: vec![HashMap::default(); n],
+        call_ifaces: vec![HashMap::default(); n],
         exports: vec![HashMap::default(); n],
         taken: HashSet::default(),
         shape_intern: HashMap::default(),
