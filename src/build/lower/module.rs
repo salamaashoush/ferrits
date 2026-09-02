@@ -21,8 +21,14 @@ pub fn is_builtin<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> 
         // The name a program asks about is almost always written out, and node
         // takes it with or without the `node:` prefix.
         if let Expression::StringLiteral(s) = e {
-            let bare = s.value.as_str().trim_start_matches("node:");
-            let known = names.contains(&bare);
+            let written = s.value.as_str();
+            let bare = written.trim_start_matches("node:");
+            // A module whose only spelling is the prefixed one is a builtin
+            // under that spelling and nothing at all under the bare one, which
+            // is what node answers for `node:test`.
+            let prefixed = written.starts_with("node:")
+                && crate::api::PREFIX_ONLY.contains(&bare);
+            let known = prefixed || names.contains(&bare);
             return Ok((
                 RValue::Use(Operand::Const(Const::Bool(known))),
                 Ty::Bool,

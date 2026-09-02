@@ -1430,8 +1430,16 @@ pub fn normalise(spec: &str) -> Option<&'static str> {
 /// does not exist from a specifier that was never meant to be one.
 pub const TSLLVM_NS: &str = "tsllvm:";
 
-/// The surfaces in this namespace that are TypeScript rather than a table, and
-/// where each one's source is in the tree the compiler unpacks.
+/// The node modules whose only spelling is the prefixed one.
+///
+/// `require("test")` is `MODULE_NOT_FOUND` in node and `require("node:test")`
+/// is the test runner, so `module.builtinModules` leaves it out while
+/// `module.isBuiltin` answers true for the prefixed spelling. That asymmetry
+/// is node's own and was read off `node -e` rather than out of a list.
+pub static PREFIX_ONLY: &[&str] = &["test"];
+
+/// The surfaces that are TypeScript rather than a table, and where each one's
+/// source is in the tree the compiler unpacks.
 ///
 /// The widget layer is compiled with the program that draws with it, which is
 /// the decision the whole of `tsllvm:tui` turns on: a widget tree is
@@ -1441,6 +1449,17 @@ pub const TSLLVM_NS: &str = "tsllvm:";
 /// the same reason: a path into the tree the compiler was built from exists on
 /// no other machine.
 pub static LIBRARIES: &[(&str, &str)] = &[
+    // node's test runner, and the one entry here that is not this project's
+    // own name. It belongs with the widgets and not with the tables for the
+    // reason written above them: a suite is a tree of closures and a run is a
+    // walk over it, which is a data structure rather than a syscall, and as a
+    // table it would have been a line per method and a call boundary in the
+    // middle of every assertion.
+    //
+    // The specifier carries the prefix because node's does: `require("test")`
+    // is `MODULE_NOT_FOUND` there, so the bare name stays a program's own to
+    // use and this entry cannot shadow a `./test.ts`.
+    ("node:test", "lib/test/index.ts"),
     ("tsllvm:tui/widgets", "lib/tui/widgets.ts"),
     // Modal editing and the pane that draws it. A surface of its own rather
     // than more of `widgets`, because a program that wants a form should not
