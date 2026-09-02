@@ -20,13 +20,22 @@
 //! a self-loop.
 //!
 //! **Only what the collector can walk is in the graph.** A field of a type the
-//! traversal cannot follow is not an edge: a cycle running through a `Map`, a
-//! promise or a closure is not collected, and leaving it out of the graph is
-//! what stops the objects on either side of it being buffered for a collection
-//! that could never free them. Nothing is unsafe about the omission. The
-//! reference the untraceable value holds is never trial-decremented, so
-//! everything behind it looks externally referenced and survives, which is the
-//! direction a conservative collector has to err in.
+//! traversal cannot follow is not an edge: a cycle running through a `Map` or a
+//! promise is not collected, and leaving it out of the graph is what stops the
+//! objects on either side of it being buffered for a collection that could
+//! never free them. Nothing is unsafe about the omission. The reference the
+//! untraceable value holds is never trial-decremented, so everything behind it
+//! looks externally referenced and survives, which is the direction a
+//! conservative collector has to err in.
+//!
+//! **A closure is an edge, and it is the one whose far end is a whole-program
+//! question.** A slot of function type says nothing about which lambda is in
+//! it, so there is one node for every closure and its edges are every captured
+//! environment there is. That is what a listener capturing the object it was
+//! registered on needs, which is the shape every emitter makes. What is still
+//! out of reach through one is a captured variable something *assigns* to:
+//! that is a heap cell, an allocation of its own with no layout number, so its
+//! slot is not an edge either.
 //!
 //! Two sets come out of it. A layout that reaches itself is a **candidate**:
 //! its release buffers it, because a release that does not reach zero is the
@@ -95,6 +104,16 @@ impl Cyclic {
                 self.tagged_all_traced(ty).then_some(CHILD_OBJECT)
             }
             Ty::Array(e) => self.traced_child(e).map(|_| CHILD_HEAD),
+            // A closure is a block the compiler laid out too, and the walk
+            // goes through it to the environment behind it. Which closure a
+            // slot of function type holds is not a type question, so this is
+            // the one child whose header the trace has to ask about rather
+            // than assume: a closure the runtime made owns no environment and
+            // carries no number, and the release is what still has to let go
+            // of one of those.
+            Ty::Fn(_) => {
+                self.id.contains_key(&FieldOwner::Closure).then_some(CHILD_OBJECT)
+            }
             _ => None,
         }
     }
@@ -125,9 +144,10 @@ pub const CHILD_HEAD: u32 = 2;
 /// The layout graph, then the layouts that reach themselves in it, then
 /// everything the walk has to pass through to get from one to the next.
 pub fn analyse(a: &Analysis, envs: &[Vec<EnvSlot>], frames: &[Vec<FrameSlot>]) -> Cyclic {
-    let _ = (envs, frames);
-    let mut g = Graph { a, edges: HashMap::default(), nodes: Vec::new() };
-    g.build();
+    let _ = frames;
+    let mut g =
+        Graph { a, edges: HashMap::default(), nodes: Vec::new(), has_closures: false };
+    g.build(envs);
     let candidate = g.self_reaching();
     if candidate.is_empty() {
         return Cyclic::default();
@@ -192,6 +212,7 @@ fn owner_key(o: &FieldOwner) -> (u8, u32, String) {
         FieldOwner::Shape(i) => (1, *i, String::new()),
         FieldOwner::Tuple(i) => (2, *i, String::new()),
         FieldOwner::Env(i) => (3, *i, String::new()),
+        FieldOwner::Closure => (8, 0, String::new()),
         FieldOwner::Frame(i) => (4, *i, String::new()),
         FieldOwner::Union(i) => (5, *i, String::new()),
         FieldOwner::Sum(i) => (6, *i, String::new()),
@@ -203,6 +224,10 @@ struct Graph<'a> {
     a: &'a Analysis,
     edges: HashMap<FieldOwner, Vec<FieldOwner>>,
     nodes: Vec<FieldOwner>,
+    /// Whether the program has a lambda at all. A slot of function type in one
+    /// that has none holds a closure the runtime made, which owns no
+    /// environment and is nothing the walk can go through.
+    has_closures: bool,
 }
 
 impl Graph<'_> {
@@ -213,7 +238,31 @@ impl Graph<'_> {
         self.edges.insert(o, out);
     }
 
-    fn build(&mut self) {
+    fn build(&mut self, envs: &[Vec<EnvSlot>]) {
+        self.has_closures = !envs.is_empty();
+        // A captured environment is a layout like any other. A slot holding a
+        // cell is not an edge: the cell is an allocation of its own that the
+        // walk cannot name, the same way a map's contents are out of reach.
+        for (i, slots) in envs.iter().enumerate() {
+            let tys: Vec<Ty> =
+                slots.iter().filter(|s| !s.cell).map(|s| s.ty.clone()).collect();
+            let out = self.reach_all(&tys);
+            self.node(FieldOwner::Env(i as u32), out);
+        }
+        // One node for every closure a program makes, because a slot of
+        // function type says nothing about which lambda is in it, and an edge
+        // to every environment there is for the same reason.
+        //
+        // The edge list is deliberately not pruned. A closure the walk can
+        // follow must have an environment the walk can follow, or its release
+        // would have to let go of one the trial decrement had already taken,
+        // and which of the two it is could only be asked at run time. Keeping
+        // every environment behind the one node is what makes that release
+        // nothing at all.
+        if self.has_closures {
+            let all = (0..envs.len() as u32).map(FieldOwner::Env).collect();
+            self.node(FieldOwner::Closure, all);
+        }
         let classes: Vec<String> = self.a.class_order.clone();
         for c in &classes {
             let Some(info) = self.a.classes.get(c) else { continue };
@@ -283,6 +332,11 @@ impl Graph<'_> {
             // An array owns its elements, and its payload is a run of pointers
             // the collector can walk.
             Ty::Array(e) => self.reach(e, out, seen, depth + 1),
+            // Which lambda a slot of function type holds is a question about
+            // the whole program rather than about the type, so the edge goes
+            // to the one closure node and its edges are every environment
+            // worth walking.
+            Ty::Fn(_) if self.has_closures => push(FieldOwner::Closure, out),
             Ty::Union(u) => {
                 if let Some(info) = self.a.unions.get(*u as usize) {
                     for (_, sh) in &info.members {

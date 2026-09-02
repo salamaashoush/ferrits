@@ -515,6 +515,11 @@ pub enum FieldOwner {
     Tuple(u32),
     /// A closure's captured environment, by layout index.
     Env(u32),
+    /// The pair a lambda becomes: its code, the environment it captured, and
+    /// that environment's release. One layout however many environments a
+    /// program has, the traversal from it being the same in every case: the
+    /// environment, which carries its own layout number.
+    Closure,
     /// An async function's argument frame, by layout index.
     Frame(u32),
     /// A discriminated union, by union index. It has no fields of its own: the

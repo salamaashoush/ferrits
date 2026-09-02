@@ -462,6 +462,7 @@ static inline TsCounted *tsi_child_of(void *p, int32_t child) {
 
 void tsi_cycle_candidate(TsCounted *h);
 void tsi_cycle_free(TsCounted *h);
+int32_t tsi_traceable(TsCounted *h);
 void tsi_collect_cycles(void);
 void tsi_cycle_finish(void);
 void tsi_mark_gray_child(TsCounted *c);

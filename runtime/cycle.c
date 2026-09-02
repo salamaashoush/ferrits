@@ -24,10 +24,20 @@
 // goes in bits the word already had spare.
 //
 // **What cannot be walked is not walked through.** A cycle running through a
-// `Map`, a promise or a closure is not collected. That is a leak and not a
-// mistake: the reference such a value holds is never trial-decremented, so
-// everything behind it looks externally referenced and survives, which is the
-// direction a conservative collector has to err in.
+// `Map` or a promise is not collected. That is a leak and not a mistake: the
+// reference such a value holds is never trial-decremented, so everything
+// behind it looks externally referenced and survives, which is the direction a
+// conservative collector has to err in.
+//
+// A closure *is* walked through, and it is the one value here whose traversal
+// the compiler does not write: its three words are the runtime's layout, so
+// `ts.trace.Closure` reads the environment out of `%TsClosure` by name. A
+// closure the runtime built rather than the compiler carries no layout number
+// and is not followed, which is why the release of a slot of function type
+// asks `tsi_traceable` rather than assuming either answer. What is still out
+// of reach is a captured variable something assigns to: that is a cell, an
+// allocation of its own with no layout number, exactly as a map's contents
+// are.
 //
 // **The invariant the whole file rests on: a traceable value is never
 // persistent.** It cannot be tested for, because the trial decrement takes a
@@ -110,6 +120,13 @@ static int traceable(const TsCounted *h) {
   }
   return entry_of(h) != NULL;
 }
+
+// Whether the walk followed a particular value, asked from outside.
+//
+// The one caller is the release of a doomed object over a slot of function
+// type: which closure is in one is not a type question, so what the trial
+// decrement did with it can only be asked of the value.
+int32_t tsi_traceable(TsCounted *h) { return traceable(h); }
 
 // Only a value the collector offered itself should ever be a root, which is
 // what says the layout analysis and the emitted release agree.

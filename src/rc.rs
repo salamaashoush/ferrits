@@ -622,8 +622,13 @@ impl Slots {
                     // Nothing stores through a union: a field is written on
                     // the member layout, which is what narrowing produces.
                     // Neither carries fields: a union's members are their
-                    // own layouts and a sum's member is the whole cell.
-                    FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => None,
+                    // own layouts and a sum's member is the whole cell. A
+                    // closure's three words are written once where it is
+                    // built and never again.
+                    FieldOwner::Union(_)
+                    | FieldOwner::Sum(_)
+                    | FieldOwner::Unknown
+                    | FieldOwner::Closure => None,
                 }
             }
             // Only an array is stored into by index; a map goes through a slot

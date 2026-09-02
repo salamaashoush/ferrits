@@ -685,6 +685,7 @@ impl<'a> Emitter<'a> {
             m.push_str("\ndeclare void @tsi_cycle_candidate(ptr)\n");
             m.push_str("declare void @tsi_cycle_finish()\n");
             m.push_str("declare void @tsi_cycle_free(ptr)\n");
+            m.push_str("declare i32 @tsi_traceable(ptr)\n");
         }
         m.push_str("\nattributes #0 = { nounwind mustprogress }\n");
         // The two a wasm function takes. Neither claims `mustprogress`: a
@@ -1312,8 +1313,13 @@ impl<'a> Emitter<'a> {
             FieldOwner::Env(i) => format!("ts.env.{i}.{index}"),
             FieldOwner::Frame(i) => format!("ts.frame.{i}.{index}"),
             // A union has no fields of its own: its release dispatches on the
-            // tag and runs a member's, so nothing asks it for a layout.
-            FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => {
+            // tag and runs a member's, so nothing asks it for a layout. A
+            // closure's three are the runtime's, and its traversal reads them
+            // through `%TsClosure` rather than through a field index.
+            FieldOwner::Union(_)
+            | FieldOwner::Sum(_)
+            | FieldOwner::Unknown
+            | FieldOwner::Closure => {
                 unreachable!("a union has no field layout")
             }
         };
@@ -1815,6 +1821,9 @@ impl<'a> Emitter<'a> {
     /// field's type: a value it laid out keeps its count in the eight bytes in
     /// front, and an array keeps it in its first field.
     fn layout_trace_body(&mut self, owner: &FieldOwner) -> String {
+        if matches!(owner, FieldOwner::Closure) {
+            return self.closure_trace_body();
+        }
         let sym = trace_symbol(owner);
         let (fields, _) = self.layout_fields(owner);
         let saved = std::mem::take(&mut self.body);
@@ -1856,6 +1865,52 @@ impl<'a> Emitter<'a> {
         format!("\ndefine internal void @{sym}(ptr %h, ptr %visit) #0 {{\nentry:\n{body}}}\n")
     }
 
+    /// A closure's one traced child: the environment it captured.
+    ///
+    /// Read through `%TsClosure` rather than from a field list, because the
+    /// other two words are its code and its environment's release and neither
+    /// is a reference. A closure the runtime made carries no layout number at
+    /// all, so nothing reaches this for one of those.
+    fn closure_trace_body(&mut self) -> String {
+        let sym = trace_symbol(&FieldOwner::Closure);
+        let saved = std::mem::take(&mut self.body);
+        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+
+        let obj = self.t();
+        self.line(format!("{obj} = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}"));
+        let pe = self.t();
+        self.line(format!(
+            "{pe} = getelementptr inbounds %TsClosure, ptr {obj}, i32 0, i32 1"
+        ));
+        let env = self.t();
+        self.line(format!("{env} = load ptr, ptr {pe}"));
+        let null = self.t();
+        self.line(format!("{null} = icmp eq ptr {env}, null"));
+        self.line(format!("br i1 {null}, label %done, label %go"));
+        self.body.push_str("go:\n");
+        let hdr = self.t();
+        self.line(format!("{hdr} = getelementptr inbounds i8, ptr {env}, i64 -{TS_HDR}"));
+        self.line(format!("call void %visit(ptr {hdr})"));
+        self.line("br label %done");
+        self.body.push_str("done:\n");
+        self.line("ret void");
+
+        let body = std::mem::replace(&mut self.body, saved);
+        self.tmp = saved_tmp;
+        format!("\ndefine internal void @{sym}(ptr %h, ptr %visit) #0 {{\nentry:\n{body}}}\n")
+    }
+
+    /// What a doomed closure still has to let go of, which is nothing.
+    ///
+    /// Its environment is the reference the trial decrement already took, and
+    /// that holds however the environment was laid out: `src/cycle.rs` puts
+    /// every one of them behind the single closure node, so a closure the walk
+    /// can follow never has an environment it cannot.
+    fn closure_crelease_body(&mut self) -> String {
+        let sym = crelease_symbol(&FieldOwner::Closure);
+        format!("\ndefine internal void @{sym}(ptr %h) #0 {{\nentry:\n  ret void\n}}\n")
+    }
+
     /// What a value the collector proved unreachable still has to let go of.
     ///
     /// The children the traversal followed are already accounted for: the trial
@@ -1869,6 +1924,9 @@ impl<'a> Emitter<'a> {
     /// means reading its elements, and a value freed earlier in the same sweep
     /// is one of the things it would be reading.
     fn layout_cyclic_release_body(&mut self, owner: &FieldOwner) -> String {
+        if matches!(owner, FieldOwner::Closure) {
+            return self.closure_crelease_body();
+        }
         let sym = crelease_symbol(owner);
         let (fields, size) = self.layout_fields(owner);
         let saved = std::mem::take(&mut self.body);
@@ -1879,6 +1937,19 @@ impl<'a> Emitter<'a> {
         self.line(format!("{obj} = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}"));
         for (i, ty, cell) in fields {
             if !cell && self.cyclic.traced_child(&ty).is_some() {
+                // The one slot whose value decides rather than its type. A
+                // closure the compiler made carries a layout number and the
+                // trial decrement took its reference; one the runtime made,
+                // which is what `new Promise` hands its `resolve`, carries
+                // none and it did not. That is the same question an array
+                // already asks of each element, asked here for the same
+                // reason.
+                if matches!(ty.inner(), Ty::Fn(_)) {
+                    let fp = self.field_ptr(&obj, i, owner);
+                    let v = self.t();
+                    self.line(format!("{v} = load ptr, ptr {fp}"));
+                    self.release_if_untraced(&v);
+                }
                 continue;
             }
             let fp = self.field_ptr(&obj, i, owner);
@@ -1896,6 +1967,27 @@ impl<'a> Emitter<'a> {
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
         format!("\ndefine internal void @{sym}(ptr %h) #0 {{\nentry:\n{body}}}\n")
+    }
+
+    /// A closure the walk did not follow, released; one it did, left alone.
+    fn release_if_untraced(&mut self, v: &str) {
+        self.rt_used("ts_closure_drop");
+        let null = self.t();
+        self.line(format!("{null} = icmp eq ptr {v}, null"));
+        let n = self.tmp;
+        self.line(format!("br i1 {null}, label %cs{n}, label %ca{n}"));
+        let _ = writeln!(self.body, "ca{n}:");
+        let hdr = self.t();
+        self.line(format!("{hdr} = getelementptr inbounds i8, ptr {v}, i64 -{TS_HDR}"));
+        let ans = self.t();
+        self.line(format!("{ans} = call i32 @tsi_traceable(ptr {hdr})"));
+        let no = self.t();
+        self.line(format!("{no} = icmp eq i32 {ans}, 0"));
+        self.line(format!("br i1 {no}, label %cr{n}, label %cs{n}"));
+        let _ = writeln!(self.body, "cr{n}:");
+        self.line(format!("call void @ts_closure_drop(ptr {v})"));
+        self.line(format!("br label %cs{n}"));
+        let _ = writeln!(self.body, "cs{n}:");
     }
 
     /// The table the collector indexes by the number in a value's `kind` word.
@@ -2267,6 +2359,10 @@ impl<'a> Emitter<'a> {
                     .unwrap_or_default();
                 (fields, (fs.map_or(1, |f| f.len().max(1)) * 8) as u64)
             }
+            // Three pointers the runtime lays out, and only one of them is a
+            // reference: the traversal reads it by name rather than from a
+            // field list, so what this answers is the block's size alone.
+            FieldOwner::Closure => (Vec::new(), 24),
             // A union has no fields of its own: its release dispatches on the
             // tag and runs a member's, so nothing asks it for a layout.
             FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => {
@@ -2795,6 +2891,7 @@ impl<'a> Emitter<'a> {
             FieldOwner::Tuple(i) => format!("%T.{i}"),
             FieldOwner::Env(i) => format!("%Env.{i}"),
             FieldOwner::Frame(i) => format!("%AFrame.{i}"),
+            FieldOwner::Closure => "%TsClosure".to_string(),
             // A union has no fields of its own: its release dispatches on the
             // tag and runs a member's, so nothing asks it for a layout.
             FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => {
@@ -2947,6 +3044,11 @@ impl<'a> Emitter<'a> {
                 let envp = self.t();
                 let n = env.len().max(1) * 8;
                 self.line(format!("{envp} = call ptr @ts_alloc(i64 {n})"));
+                if let Some(k) = self.kind_word(&FieldOwner::Env(*env_shape)) {
+                    let kp = self.t();
+                    self.line(format!("{kp} = getelementptr inbounds i8, ptr {envp}, i64 -4"));
+                    self.line(format!("store i32 {k}, ptr {kp}"));
+                }
                 for (i, e) in env.iter().enumerate() {
                     let (v, ll) = self.operand(b, e);
                     let want = self.field_ll(&FieldOwner::Env(*env_shape), i as u32);
@@ -2959,6 +3061,15 @@ impl<'a> Emitter<'a> {
                 }
                 let clo = self.t();
                 self.line(format!("{clo} = call ptr @ts_alloc(i64 24)"));
+                // What tells the collector this block is one it may walk, and
+                // what tells `ts_closure_drop` to offer it rather than free
+                // it. A closure the runtime builds carries neither, which is
+                // what makes it the case the release above has to ask about.
+                if let Some(k) = self.kind_word(&FieldOwner::Closure) {
+                    let kp = self.t();
+                    self.line(format!("{kp} = getelementptr inbounds i8, ptr {clo}, i64 -4"));
+                    self.line(format!("store i32 {k}, ptr {kp}"));
+                }
                 let sym = func.trim_start_matches('@');
                 self.line(format!("store ptr @{sym}, ptr {clo}"));
                 let pe = self.t();
@@ -3416,6 +3527,7 @@ impl<'a> Emitter<'a> {
                 .and_then(|fs| fs.get(index as usize))
                 .map(|f| f.ll.to_string())
                 .unwrap_or_else(|| "ptr".into()),
+            FieldOwner::Closure => "ptr".into(),
             // A union has no fields of its own: its release dispatches on the
             // tag and runs a member's, so nothing asks it for a layout.
             FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => {
@@ -4229,6 +4341,9 @@ fn drop_symbol(owner: &FieldOwner) -> String {
         FieldOwner::Tuple(i) => format!("ts.drop.T.{i}"),
         FieldOwner::Env(i) => format!("ts.drop.Env.{i}"),
         FieldOwner::Frame(i) => format!("ts.drop.Frame.{i}"),
+        // Only for the two names the trace table is written under: a closure's
+        // own release is `ts_closure_drop`, which the runtime owns.
+        FieldOwner::Closure => "ts.drop.Closure".to_string(),
         FieldOwner::Union(i) => format!("ts.drop.U.{i}"),
         FieldOwner::Sum(i) => format!("ts.drop.Sum.{i}"),
         FieldOwner::Unknown => "ts.drop.Unknown".to_string(),

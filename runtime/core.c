@@ -594,14 +594,30 @@ void ts_free(void *p, int64_t size) {
 
 // Closure environments and boxed cells are counted like any other object; the
 // compiler emits their layout and only the count lives here.
+//
+// The two extra arms are the collector's, and only a closure the compiler
+// marked takes either: a release that did not reach zero is the only way a
+// cycle running through a captured environment becomes garbage, and a block
+// the collector may be holding goes back through it rather than here.
 void ts_closure_drop(void *p) {
-  if (!ts_obj_release(p)) return;
+  if (!p) return;
+  int traced = ((uint32_t)ts_header(p)->kind & TS_TRACED) != 0;
+  if (!ts_obj_release(p)) {
+    if (traced) tsi_cycle_candidate(tsi_child_of(p, TS_CHILD_OBJECT));
+    return;
+  }
   TsClosureRef *c = p;
   if (c->edrop) c->edrop(c->env);
-  ts_free(p, (int64_t)sizeof(TsClosureRef));
+  if (traced) tsi_cycle_free(tsi_child_of(p, TS_CHILD_OBJECT));
+  else ts_free(p, (int64_t)sizeof(TsClosureRef));
 }
 
-TS_ELEM_OPS(ts_elem_closure, void, ts_obj_dup, ts_closure_drop);
+// An array of functions is one the collector can walk: a closure is a block
+// the compiler allocated, so its count is the eight bytes in front of it.
+// Whether the walk follows a particular one is the closure's own to say, and
+// `release_white` asks each element exactly that.
+TS_ELEM_OPS_CHILD(ts_elem_closure, void, ts_obj_dup, ts_closure_drop, TSI_ANY_NONE,
+                  TS_CHILD_OBJECT);
 
 /// `number | undefined` is a pointer to a boxed double. There is nothing
 /// inside it to release, but the block itself is an allocation like any other.

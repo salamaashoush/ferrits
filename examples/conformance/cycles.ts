@@ -103,3 +103,54 @@ for (let i = 0; i < 20000; i++) {
 const alive = new Derived("alive");
 alive.link = alive;
 console.log(alive.link.tag, alive.extra);
+
+// A cycle that runs through a closure, which is the shape every listener that
+// captures its own emitter makes. The array holds the closure, the closure
+// holds the environment it captured, and the environment holds the object the
+// array belongs to.
+class Emitter {
+  handlers: (() => number)[] = [];
+  count: number = 0;
+}
+function registered(i: number): number {
+  const e = new Emitter();
+  e.handlers.push(() => { e.count += i; return e.count; });
+  let sum = 0;
+  for (const h of e.handlers) sum += h();
+  return sum;
+}
+let fired = 0;
+for (let i = 0; i < 20000; i++) fired += registered(1);
+console.log(fired);
+
+// The same through a field rather than an array, and with a second object in
+// the group so the walk has somewhere to go before it comes back.
+class Cell2 {
+  run: () => number = () => 0;
+  peer: Cell2 | null = null;
+  hits: number = 0;
+}
+for (let i = 0; i < 20000; i++) {
+  const a = new Cell2();
+  const b = new Cell2();
+  a.peer = b;
+  b.peer = a;
+  a.run = () => { b.hits += 1; return b.hits; };
+  b.run = () => { a.hits += 1; return a.hits; };
+  a.run();
+  b.run();
+}
+
+// One that stays reachable while collections are running, so the trial
+// decrement has to put back what it took from a closure exactly as it does
+// for a field. It is inside a function because a module-level binding is
+// never released, and a group nothing lets go of is not a group the collector
+// was ever going to take.
+function survives(): void {
+  const live = new Emitter();
+  live.handlers.push(() => { live.count += 7; return live.count; });
+  for (const h of live.handlers) h();
+  for (let i = 0; i < 20000; i++) registered(2);
+  console.log(live.count, live.handlers.length);
+}
+survives();
