@@ -39,10 +39,48 @@ members! {
         // rather than read to the end.
         fn destroy() -> Void = Lower::Rt("ts_readable_destroy", &[Recv]);
 
+        // `pipe` is `pipeTo` on the two web halves: the reads and the writes
+        // are already paced against each other there, and the destination is
+        // ended when the source runs out, which is node's default. It answers
+        // the destination, which is what makes `a.pipe(b).pipe(c)` a chain.
+        fn pipe((Writable<Buffer>)) -> _ from pipe_ty =
+            Lower::Custom(crate::build::lower::stream::node_pipe);
+
         fn setEncoding(Str) -> Void = Lower::Refused(
             "this changes what a chunk is, from a `Buffer` to a string, after \
              the type of one has been decided; read the stream as bytes and \
              decode them, or ask `fs.readFile` for a string",
         );
+    }
+
+    "stream.Writable.prototype" {
+        fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn removeListener(Str, Str) -> Self =
+            Lower::Custom(crate::build::lower::event::on);
+
+        // Whether the caller may keep writing without waiting for `drain`,
+        // which is node's answer and `net.Socket.write`'s rather than whether
+        // the bytes have gone. The mark is 16384 because node's is, and it is
+        // what decides this.
+        fn write(Buffer) -> Bool =
+            Lower::Rt("ts_node_writable_write", &[Recv, At(0)]);
+        // Nothing more is coming. `finish` fires once what was asked for has
+        // gone, and `close` after it, which is node's order.
+        fn end() -> Void = Lower::Rt("ts_node_writable_end", &[Recv]);
+        fn destroy() -> Void = Lower::Rt("ts_node_writable_destroy", &[Recv]);
+    }
+}
+
+/// `rs.pipe(ws)`, which answers the destination rather than the source: that
+/// is what makes `a.pipe(b).pipe(c)` a chain, and it is not a type the
+/// receiver can say.
+fn pipe_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    match r.args().first() {
+        Some(t) if matches!(t.inner(), Ty::Writable(_)) => Ok(t.clone()),
+        Some(t) => Err(format!("`pipe` needs a writable stream, got `{t}`")),
+        None => Err("`pipe` needs somewhere to write".into()),
     }
 }

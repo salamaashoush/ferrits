@@ -843,6 +843,14 @@ TsWritable *tsi_writable_new(void *sink, const TsWritableSink *ops,
   return w;
 }
 
+// The sink is the writable's to free, which is what a sink nobody else holds
+// needs: `tsi_stream_hold` is the same seam on the readable side, and until
+// this existed only a transform set the field and it did that from inside this
+// file.
+void tsi_writable_hold(TsWritable *w, void (*sink_drop)(void *sink)) {
+  if (w) w->sink_drop = sink_drop;
+}
+
 int tsi_writable_wants(TsWritable *w) {
   if (!w || w->state != WRITABLE_OPEN) return 0;
   if (w->sops && w->sops->wants) return w->sops->wants(w->sink);
@@ -856,6 +864,11 @@ static void writable_room(TsWritable *w) {
   writable_flush(w);
   if (w->on_room) w->on_room(w->room_ctx);
 }
+
+// The sink has room again, said from outside. A sink whose writes finish on
+// another thread is the case: nothing inside this file knows when one lands,
+// and what is waiting on it is a parked write and a `pipeTo`.
+void tsi_writable_room(TsWritable *w) { writable_room(w); }
 
 // Hand the sink as much of what is parked as it will take, then settle
 // whatever that unblocked.

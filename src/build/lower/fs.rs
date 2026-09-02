@@ -798,3 +798,15 @@ pub fn create_read_stream<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty,
     let rv = b.rt_call("ts_create_read_stream", vec![path], out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
 }
+
+/// `createWriteStream(path, options)`, whose options are refused the way
+/// `createReadStream`'s are.
+pub fn create_write_stream<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path_of(b, &cx, "createWriteStream")?;
+    if let Some(e) = arg_at(&cx, 1) {
+        b.reject_unknown_options(e, &[], "createWriteStream", cx.span)?;
+    }
+    let out = Ty::Writable(Box::new(Ty::TypedArray(crate::ty::Prim::U8B)));
+    let rv = b.rt_call("ts_create_write_stream", vec![path], out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}

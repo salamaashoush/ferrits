@@ -313,6 +313,7 @@ pub fn elem_of(t: &Ty) -> Ty {
         | Ty::Promise(e)
         | Ty::ReadableStream(e)
         | Ty::Readable(e)
+        | Ty::Writable(e)
         | Ty::StreamReader(e)
         | Ty::StreamController(e)
         | Ty::WritableStream(e)
@@ -521,6 +522,7 @@ macro_rules! t {
     // Node's own shape over that stream, which carries its chunk type for the
     // same reason.
     ($r:expr, Readable<$inner:tt>) => { Ty::Readable(Box::new(t!($r, $inner))) };
+    ($r:expr, Writable<$inner:tt>) => { Ty::Writable(Box::new(t!($r, $inner))) };
     ($r:expr, Reader<$inner:tt>) => { Ty::StreamReader(Box::new(t!($r, $inner))) };
     ($r:expr, Controller<$inner:tt>) => {
         Ty::StreamController(Box::new(t!($r, $inner)))
@@ -967,7 +969,7 @@ pub static MODULES: &[&str] = &[
 /// `ws` is the one entry that is not node's, node having no WebSocket server;
 /// its two are the package's own.
 pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
-    ("stream", &["Readable"]),
+    ("stream", &["Readable", "Writable"]),
     ("async_hooks", &["AsyncLocalStorage", "AsyncResource"]),
     ("buffer", &["Blob", "Buffer", "File"]),
     ("console", &["Console"]),
@@ -1200,6 +1202,7 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         Ty::Promise(_) => Some("Promise.prototype"),
         Ty::ReadableStream(_) => Some("ReadableStream.prototype"),
         Ty::Readable(_) => Some("stream.Readable.prototype"),
+        Ty::Writable(_) => Some("stream.Writable.prototype"),
         Ty::StreamReader(_) => Some("ReadableStreamDefaultReader.prototype"),
         Ty::StreamController(_) => Some("ReadableStreamDefaultController.prototype"),
         Ty::WritableStream(_) => Some("WritableStream.prototype"),

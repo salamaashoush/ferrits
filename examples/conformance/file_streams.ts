@@ -1,12 +1,20 @@
-// `fs.createReadStream`, which is `node:stream`'s own shape over the web
-// stream underneath it.
+// `fs.createReadStream` and `createWriteStream`, which are `node:stream`'s own
+// shapes over the web streams underneath them.
 //
 // The difference between the two shapes is what this pins. A web stream is
 // read when a reader asks; a `Readable` is read as soon as somebody is
 // listening, which is what makes `rs.on("data", ...)` work at all and what
 // `pause` and `resume` turn off and on. Underneath they are the same queue
 // over the same source, and `for await` steps that queue directly.
-import { createReadStream, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  createReadStream,
+  createWriteStream,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -103,5 +111,70 @@ function missing(): Promise<string> {
   });
 }
 console.log("missing:", await missing());
+
+// ------------------------------------------------------------ the write half
+//
+// The same shape from the other end. `write` answers whether the caller may
+// keep going rather than whether the bytes have gone, `drain` says when it may
+// go on, and `finish` fires once what was asked for has gone.
+const out = join(base, "out.txt");
+function events(): Promise<string> {
+  return new Promise<string>((resolve) => {
+    const ws = createWriteStream(out);
+    const order: string[] = [];
+    ws.on("finish", () => order.push("finish"));
+    ws.on("close", () => {
+      order.push("close");
+      resolve(order.join(" ") + " " + readFileSync(out, "utf8"));
+    });
+    ws.write(Buffer.from("one "));
+    ws.write(Buffer.from("two"));
+    ws.end();
+  });
+}
+console.log("wrote:", await events());
+
+// The mark is 16384 because node's is, and it is what decides the answer: each
+// of these is four times that, so every one of them says stop.
+const many = join(base, "many.bin");
+function told(): Promise<number> {
+  return new Promise<number>((resolve) => {
+    const ws = createWriteStream(many);
+    let stops = 0;
+    for (let i = 0; i < 8; i++) if (!ws.write(Buffer.alloc(65536))) stops++;
+    ws.on("finish", () => resolve(stops));
+    ws.end();
+  });
+}
+console.log("told to stop:", await told());
+
+// `pipe`, which is the two halves against each other: the reads are paced by
+// what the writes have taken, and the destination is ended when the source
+// runs out.
+const copy = join(base, "copy.bin");
+function piped(): Promise<number> {
+  return new Promise<number>((resolve) => {
+    const rs = createReadStream(big);
+    const ws = createWriteStream(copy);
+    ws.on("finish", () => resolve(statSync(copy).size));
+    rs.pipe(ws);
+  });
+}
+console.log("piped:", await piped());
+
+// A path whose directory is not there is reported through the stream, on a
+// later tick, exactly as the read half reports a missing file.
+function unwritable(): Promise<string> {
+  return new Promise<string>((resolve) => {
+    const ws = createWriteStream(join(base, "no-such-dir", "x.txt"));
+    const seen: string[] = [];
+    ws.on("error", (e) => seen.push("error:" + e.message.replaceAll(base, "<dir>")));
+    ws.on("close", () => {
+      seen.push("close");
+      resolve(seen.join(" "));
+    });
+  });
+}
+console.log("unwritable:", await unwritable());
 
 rmSync(base, { recursive: true, force: true });

@@ -23,6 +23,20 @@ pub(super) static MEMBERS: &[Rt] = &[
     // What `for await` steps, which is the stream's own pair.
     rt("ts_readable_step", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_readable_step_done", "i32", &["ptr"], Flag::NOUNWIND),
+    // The other half. `write` answers whether the caller may keep going,
+    // which is node's answer rather than whether the bytes have gone.
+    rt("ts_node_writable_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_node_writable_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_writable_on_drain", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_writable_on_finish", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_writable_on_error", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_writable_on_close", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_node_writable_write", "i32", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_node_writable_end", "void", &["ptr"], Flag::LOOP),
+    rt("ts_node_writable_destroy", "void", &["ptr"], Flag::LOOP),
+    rt("ts_create_write_stream", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // `pipe`, which is `pipeTo` on the two web halves.
+    rt("ts_readable_pipe", "void", &["ptr", "ptr"], Flag::LOOP),
     // A file, read a chunk at a time, behind that shape. The open is
     // synchronous because node's own is, and a missing file is reported
     // through the stream rather than thrown.

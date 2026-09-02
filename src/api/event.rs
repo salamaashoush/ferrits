@@ -232,6 +232,15 @@ events! {
         close() = "ts_readable_on_close";
     }
 
+    // The writable half, and the same closed set. `drain` is the one the shape
+    // exists for: a caller that was told to stop is told when it may go on.
+    args "stream.Writable.prototype" {
+        drain() = "ts_writable_on_drain";
+        finish() = "ts_writable_on_finish";
+        error(Error) = "ts_writable_on_error";
+        close() = "ts_writable_on_close";
+    }
+
     args "net.Socket.prototype" {
         data(Bytes) = "ts_socket_on_data";
         end() = "ts_socket_on_end";

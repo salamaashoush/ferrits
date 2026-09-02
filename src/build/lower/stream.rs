@@ -48,3 +48,20 @@ pub fn pipe_through<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
             let rv = b.rt_call("ts_stream_pipe_through", vec![recv, t], ty.clone(), Repr::F64);
             Ok((rv, ty, repr))
 }
+
+/// `rs.pipe(ws)`, which answers the destination rather than the source.
+///
+/// The pipe itself is `pipeTo` on the two web halves, so what this adds is
+/// node's answer: `a.pipe(b).pipe(c)` is a chain, and the value it chains on
+/// is the one that was written into.
+pub fn node_pipe<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let source = cx.receiver(b)?;
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`pipe` needs somewhere to write");
+    };
+    let (rv, t, r) = b.expr(e)?;
+    let dest = b.materialise(rv, t, r);
+    let call = b.rt_call("ts_readable_pipe", vec![source, dest.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(dest), cx.ty, Repr::F64))
+}

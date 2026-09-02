@@ -403,3 +403,423 @@ TsReadable *ts_create_read_stream(TsString *path) {
   }
   return r;
 }
+
+// ------------------------------------------------------------- the file sink
+//
+// The other direction, and the same argument from the other end: a sink is
+// asked for one chunk at a time and what it has room for is what `write`
+// answers with. Node's mark is 16384 for a write stream, which is what decides
+// whether `ws.write(...)` says the caller may keep going.
+#define TS_FS_WRITE_MARK 16384
+
+typedef struct ChunkNode {
+  struct ChunkNode *next;
+  TsArray *chunk;
+  int64_t off;
+} ChunkNode;
+
+typedef struct FileSink {
+  int fd;
+  TsWritable *inner;
+  // The node-shaped writable this belongs to, borrowed: it holds the writable,
+  // which holds this, so counting the other way would be a cycle neither end
+  // could break. Cleared before the owner goes.
+  struct TsNodeWritable *owner;
+  ChunkNode *head, *tail;
+  int64_t queued;
+  int64_t pos;
+  int writing;
+  int closing;
+  int failed;
+  // Whether the sink is holding its owner up. Nothing outside keeps a
+  // `Writable` alive while its bytes are still going out, so the sink does:
+  // it takes a reference when there is work and gives it back at the terminal
+  // state, which is the same point the listeners go and the same reason. A
+  // reference held for the whole life of the sink would be a cycle, the owner
+  // holding the writable and the writable holding this.
+  int holding;
+  char *path;
+} FileSink;
+
+typedef struct TsNodeWritable {
+  int32_t rc;
+  int32_t kind;
+  TsWritable *inner;
+  FileSink *sink;
+  TsListener *on_drain;
+  TsListener *on_finish;
+  TsListener *on_error;
+  TsListener *on_close;
+  int32_t finished;
+  // Whether a `write` was told to stop, which is the only case node emits
+  // `drain` for: a caller that never asked is not told it may go on.
+  int32_t told_full;
+  // An open that failed, reported a turn later for the reason the readable's
+  // is: the listeners a program registers after the call are the ones that
+  // hear it.
+  char *open_error;
+} TsNodeWritable;
+
+static void writable_room_again(TsNodeWritable *w);
+static void writable_done(TsNodeWritable *w, const char *why);
+static void sink_pump(FileSink *s);
+void ts_node_writable_dup(void *p);
+void ts_node_writable_drop(void *p);
+
+static void sink_hold(FileSink *s) {
+  if (s->holding || !s->owner) return;
+  ts_node_writable_dup(s->owner);
+  s->holding = 1;
+}
+
+static void sink_let_go(FileSink *s) {
+  if (!s->holding) return;
+  s->holding = 0;
+  if (s->owner) ts_node_writable_drop(s->owner);
+}
+
+typedef struct {
+  TsWork w;
+  FileSink *sink;
+  ChunkNode *node;
+  int64_t put;
+  int err;
+} SinkWrite;
+
+static void sink_write_run(TsWork *k) {
+  SinkWrite *q = (SinkWrite *)k;
+  FileSink *s = q->sink;
+  TsArray *a = q->node->chunk;
+  int64_t want = a->len - q->node->off;
+  for (;;) {
+    ssize_t n = write(s->fd, a->data + q->node->off, (size_t)want);
+    if (n >= 0) {
+      q->put = n;
+      return;
+    }
+    if (errno == EINTR) continue;
+    q->err = errno;
+    return;
+  }
+}
+
+static void sink_write_done(TsWork *k) {
+  SinkWrite *q = (SinkWrite *)k;
+  FileSink *s = q->sink;
+  s->writing = 0;
+  if (q->err) {
+    const char *code;
+    const char *text;
+    tsi_uv_error(q->err, &code, &text);
+    char msg[4300];
+    snprintf(msg, sizeof msg, "%s: %s, write", code, text);
+    s->failed = 1;
+    tsi_writable_fail(s->inner, msg);
+    if (s->owner) writable_done(s->owner, msg);
+  } else {
+    // A short write leaves the rest of the chunk where it is, which is what
+    // makes this a loop over one chunk rather than one write per chunk.
+    q->node->off += q->put;
+    s->queued -= q->put;
+    if (q->node->off >= q->node->chunk->len) {
+      ChunkNode *n = s->head;
+      s->head = n->next;
+      if (!s->head) s->tail = NULL;
+      ts_array_drop(n->chunk);
+      free(n);
+    }
+    // Both halves are told: the stream, so a parked write or a `pipeTo` goes
+    // on, and the owner, so a caller that was told to stop hears `drain`.
+    tsi_writable_room(s->inner);
+    if (s->owner) writable_room_again(s->owner);
+    sink_pump(s);
+  }
+  ts_writable_drop(s->inner);
+  free(q);
+}
+
+static void sink_pump(FileSink *s) {
+  if (s->failed || s->writing) return;
+  if (!s->head) {
+    // Everything asked for has gone. A close that was waiting for that is what
+    // `finish` is, and the descriptor goes back with it.
+    if (s->closing && s->fd >= 0) {
+      close(s->fd);
+      s->fd = -1;
+      if (s->owner) writable_done(s->owner, NULL);
+    }
+    return;
+  }
+  SinkWrite *q = calloc(1, sizeof *q);
+  if (!q) {
+    s->failed = 1;
+    tsi_writable_fail(s->inner, "out of memory writing a file");
+    return;
+  }
+  q->sink = s;
+  q->node = s->head;
+  q->w.run = sink_write_run;
+  q->w.done = sink_write_done;
+  s->writing = 1;
+  ts_writable_dup(s->inner);
+  if (!tsi_loop_submit(&q->w)) {
+    s->writing = 0;
+    s->failed = 1;
+    ts_writable_drop(s->inner);
+    free(q);
+    tsi_writable_fail(s->inner, "could not start a file write");
+  }
+}
+
+// The chunk is **borrowed**: `tsi_writable_write` drops it as soon as this
+// returns, whatever the header above it says, so a sink that keeps one past
+// the call has to take a reference of its own. This one keeps every chunk
+// until a pool thread has written it.
+static int file_sink_write(void *sink, void *chunk) {
+  FileSink *s = sink;
+  TsArray *a = chunk;
+  if (s->failed || s->fd < 0 || !a) return 0;
+  ChunkNode *n = calloc(1, sizeof *n);
+  if (!n) return 0;
+  ts_array_dup(a);
+  n->chunk = a;
+  sink_hold(s);
+  if (s->tail) s->tail->next = n;
+  else s->head = n;
+  s->tail = n;
+  s->queued += a->len;
+  sink_pump(s);
+  return 1;
+}
+
+static void file_sink_close(void *sink) {
+  FileSink *s = sink;
+  s->closing = 1;
+  sink_hold(s);
+  sink_pump(s);
+}
+
+static void file_sink_abort(void *sink, const char *why) {
+  FileSink *s = sink;
+  (void)why;
+  s->failed = 1;
+  if (s->fd >= 0 && !s->writing) {
+    close(s->fd);
+    s->fd = -1;
+  }
+}
+
+static int file_sink_wants(void *sink) {
+  FileSink *s = sink;
+  return !s->failed && s->queued < TS_FS_WRITE_MARK;
+}
+
+static const TsWritableSink file_sink_ops = {file_sink_write, file_sink_close,
+                                             file_sink_abort, file_sink_wants};
+
+static void file_sink_drop(void *p) {
+  FileSink *s = p;
+  while (s->head) {
+    ChunkNode *n = s->head;
+    s->head = n->next;
+    ts_array_drop(n->chunk);
+    free(n);
+  }
+  if (s->fd >= 0) close(s->fd);
+  free(s->path);
+  free(s);
+}
+
+// ---------------------------------------------------- the node-shaped writer
+//
+// The mirror of `TsReadable`: the web writable does the queueing and the
+// appetite, and what this adds is node's events. `drain` is the one the shape
+// exists for -- a caller that was told to stop is told when it may go on --
+// and it is the sink saying so rather than the stream, because `pipeTo` uses
+// the stream's own room hook and two users of one field is a fight.
+void ts_node_writable_dup(void *p) {
+  TsNodeWritable *w = p;
+  if (!w || w->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (w->rc < 0) rc_fail("dup of a Writable whose count is already negative", w);
+  if (w->kind != TS_OBJ_NODE_WRITABLE)
+    rc_fail("dup of a Writable with a corrupt kind, probably already freed", w);
+#endif
+  w->rc++;
+}
+
+// The listeners, released at the terminal state for the reason
+// `readable_release` gives: a listener that captured the stream it is on is a
+// cycle nothing here collects.
+static void node_writable_release(TsNodeWritable *w) {
+  tsi_listeners_free(&w->on_drain);
+  tsi_listeners_free(&w->on_finish);
+  tsi_listeners_free(&w->on_error);
+  tsi_listeners_free(&w->on_close);
+}
+
+void ts_node_writable_drop(void *p) {
+  TsNodeWritable *w = p;
+  if (!w || w->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (w->rc < 0) rc_fail("drop of a Writable whose count is already negative", w);
+  if (w->kind != TS_OBJ_NODE_WRITABLE)
+    rc_fail("drop of a Writable with a corrupt kind, probably already freed", w);
+#endif
+  if (--w->rc > 0) return;
+  node_writable_release(w);
+  free(w->open_error);
+  // The sink outlives this where a write is still on a pool thread, so it is
+  // told the owner has gone rather than left with a pointer to it.
+  if (w->sink) w->sink->owner = NULL;
+  if (w->inner) ts_writable_drop(w->inner);
+  ts_free(w, (int64_t)sizeof(TsNodeWritable));
+}
+
+TS_ELEM_OPS(ts_elem_node_writable, void, ts_node_writable_dup,
+            ts_node_writable_drop);
+
+// The sink has room again. Node emits `drain` only where a `write` was told to
+// stop, which is what `told_full` records.
+static void writable_room_again(TsNodeWritable *w) {
+  if (!w || w->finished) return;
+  if (!w->sink || w->sink->queued >= TS_FS_WRITE_MARK) return;
+  if (!w->told_full) return;
+  w->told_full = 0;
+  tsi_emit0(&w->on_drain);
+}
+
+// The end, once: `finish` and then `close`, which is node's order, or an error
+// and then `close` where the write failed.
+static void writable_done(TsNodeWritable *w, const char *why) {
+  if (!w || w->finished) return;
+  w->finished = 1;
+  if (why) {
+    void *err = tsi_error_new(why);
+    tsi_emit1(&w->on_error, err);
+    if (err) ts_obj_release(err);
+  } else {
+    tsi_emit0(&w->on_finish);
+  }
+  tsi_emit0(&w->on_close);
+  node_writable_release(w);
+  // Last, because it may be the reference that was keeping `w` alive.
+  if (w->sink) sink_let_go(w->sink);
+}
+
+#define TS_WRITABLE_ON(fn, slot)                                              \
+  void fn(TsNodeWritable *w, void *cb, double mode, const TsElemOps *ops) {    \
+    (void)ops;                                                                 \
+    tsi_listen(&w->slot, cb, (int32_t)mode);                                   \
+  }
+
+TS_WRITABLE_ON(ts_writable_on_drain, on_drain)
+TS_WRITABLE_ON(ts_writable_on_finish, on_finish)
+TS_WRITABLE_ON(ts_writable_on_error, on_error)
+TS_WRITABLE_ON(ts_writable_on_close, on_close)
+
+// Whether the caller may keep writing without waiting for `drain`, which is
+// node's answer rather than whether the bytes have gone.
+int32_t ts_node_writable_write(TsNodeWritable *w, TsArray *chunk) {
+  if (!w->inner || w->finished) return 0;
+  if (chunk) ts_array_dup(chunk);
+  tsi_writable_write(w->inner, chunk);
+  int room = tsi_writable_wants(w->inner);
+  if (!room) w->told_full = 1;
+  return room;
+}
+
+void ts_node_writable_end(TsNodeWritable *w) {
+  if (!w->inner || w->finished) return;
+  tsi_writable_finish(w->inner);
+}
+
+void ts_node_writable_destroy(TsNodeWritable *w) {
+  if (w->finished) return;
+  if (w->inner) tsi_writable_fail(w->inner, "the stream was destroyed");
+  w->finished = 1;
+  tsi_emit0(&w->on_close);
+  node_writable_release(w);
+  // Last, because it may be the reference that was keeping this alive: a
+  // stream destroyed with bytes still queued is holding itself up for a write
+  // that will never happen.
+  if (w->sink) sink_let_go(w->sink);
+}
+
+static void writable_failed_drop(void *ctx) { ts_node_writable_drop(ctx); }
+
+static void writable_open_failed(void *ctx) {
+  TsNodeWritable *w = ctx;
+  writable_done(w, w->open_error);
+}
+
+TsNodeWritable *ts_create_write_stream(TsString *path) {
+  TsNodeWritable *w = ts_alloc((int64_t)sizeof(TsNodeWritable));
+  memset(w, 0, sizeof *w);
+  w->rc = 1;
+  w->kind = TS_OBJ_NODE_WRITABLE;
+  FileSink *s = calloc(1, sizeof *s);
+  if (!s) trap("out of memory opening a write stream");
+  s->fd = open(tsi_cstr(path), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+  s->path = strdup(tsi_cstr(path));
+  s->owner = w;
+  w->sink = s;
+  w->inner = tsi_writable_new(s, &file_sink_ops, &ts_elem_array);
+  s->inner = w->inner;
+  tsi_writable_hold(w->inner, file_sink_drop);
+  if (s->fd < 0) {
+    const char *code;
+    const char *text;
+    tsi_uv_error(errno, &code, &text);
+    char msg[4300];
+    snprintf(msg, sizeof msg, "%s: %s, open '%s'", code, text, s->path);
+    s->failed = 1;
+    tsi_writable_fail(w->inner, msg);
+    w->open_error = strdup(msg);
+    ts_node_writable_dup(w);
+    tsi_defer(writable_open_failed, w, writable_failed_drop);
+  }
+  return w;
+}
+
+// `rs.pipe(ws)`, which is `pipeTo` on the two web halves: the reads and the
+// writes are already paced against each other there, and the destination is
+// ended when the source runs out, which is node's default.
+//
+// The promise it answers is nobody's to await, so this one takes it: a
+// rejection let go unhandled is fatal, and what a program can see instead is
+// the `error` node puts on the destination.
+typedef struct {
+  TsNodeWritable *dst;
+  TsPromise *p;
+} PipeWatch;
+
+static void pipe_watch_drop(void *ctx) {
+  PipeWatch *w = ctx;
+  ts_promise_drop(w->p);
+  ts_node_writable_drop(w->dst);
+  free(w);
+}
+
+static void pipe_settled(void *ctx) {
+  PipeWatch *w = ctx;
+  if (ts_promise_settled(w->p) != 2) return;
+  void *err = ts_promise_take_error(w->p);
+  if (!w->dst->finished) {
+    w->dst->finished = 1;
+    tsi_emit1(&w->dst->on_error, err);
+    tsi_emit0(&w->dst->on_close);
+    node_writable_release(w->dst);
+  }
+  if (err) ts_obj_release(err);
+}
+
+void ts_readable_pipe(TsReadable *r, TsNodeWritable *dst) {
+  if (!r->inner || !dst->inner) return;
+  PipeWatch *w = calloc(1, sizeof *w);
+  if (!w) return;
+  w->p = ts_stream_pipe_to(r->inner, dst->inner);
+  w->dst = dst;
+  ts_node_writable_dup(dst);
+  tsi_promise_continue(w->p, pipe_settled, w, pipe_watch_drop);
+}

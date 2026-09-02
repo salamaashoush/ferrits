@@ -164,7 +164,11 @@ members! {
         // have separately from the stream's own.
         opt1 createReadStream(Str, Opts) -> (Readable<Buffer>) =
             Lower::Custom(crate::build::lower::fs::create_read_stream);
-        fn createWriteStream(Str) -> Void = Lower::Todo;
+        // The other direction, and the same refusals: the options describe a
+        // range, a mark, a flag set and a close this writer does not have
+        // separately from the stream's own.
+        opt1 createWriteStream(Str, Opts) -> (Writable<Buffer>) =
+            Lower::Custom(crate::build::lower::fs::create_write_stream);
         // The callback forms of everything above, which node keeps for
         // compatibility and documents as the ones not to use. `fs/promises`
         // is the same surface and is built.

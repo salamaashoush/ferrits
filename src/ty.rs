@@ -343,6 +343,11 @@ pub enum Ty {
     /// source. It carries its chunk type for the reason the web one does: a
     /// file's chunks are `Buffer`s and a program's own may not be.
     Readable(Box<Ty>),
+    /// `node:stream`'s own `Writable`, which is a `WritableStream` and a set
+    /// of listeners. The web one is asked for one chunk at a time and this one
+    /// says so through `write`'s answer and a `drain` event, which is the
+    /// whole difference between the two shapes.
+    Writable(Box<Ty>),
     /// An open descriptor with an owner. `open` answers one, `close` gives the
     /// descriptor back, and dropping the last reference closes it too, so a
     /// handle cannot outlive its file the way a bare number can.
@@ -950,6 +955,7 @@ impl Ty {
                 | Ty::AsyncGen(_)
                 | Ty::ReadableStream(_)
                 | Ty::Readable(_)
+                | Ty::Writable(_)
                 | Ty::StreamReader(_)
                 | Ty::StreamController(_)
                 | Ty::WritableStream(_)
@@ -1137,6 +1143,7 @@ impl Ty {
             | Ty::TracingChannel(t)
             | Ty::ReadableStream(t)
             | Ty::Readable(t)
+            | Ty::Writable(t)
             | Ty::StreamReader(t)
             | Ty::StreamController(t)
             | Ty::WritableStream(t)
@@ -1354,6 +1361,7 @@ impl std::fmt::Display for Ty {
             Ty::Response => f.write_str("Response"),
             Ty::ReadableStream(e) => write!(f, "ReadableStream<{e}>"),
             Ty::Readable(e) => write!(f, "Readable<{e}>"),
+            Ty::Writable(e) => write!(f, "Writable<{e}>"),
             Ty::StreamReader(e) => write!(f, "ReadableStreamDefaultReader<{e}>"),
             Ty::StreamController(e) => write!(f, "ReadableStreamDefaultController<{e}>"),
             Ty::WritableStream(e) => write!(f, "WritableStream<{e}>"),

@@ -130,8 +130,10 @@ int tsi_stream_wants(TsStream *s);
 // program wrote. A transform is the only one today: its writable half writes
 // into its readable half.
 //
-// `write` borrows the chunk. Answering zero fails the stream, which is what a
-// transform whose readable has been cancelled does.
+// `write` borrows the chunk: `tsi_writable_write` drops it as soon as the sink
+// returns, so a sink that keeps one past the call takes a reference of its
+// own. Answering zero fails the stream, which is what a transform whose
+// readable has been cancelled does.
 typedef struct {
   int (*write)(void *sink, void *chunk);
   void (*close)(void *sink);
@@ -144,12 +146,26 @@ typedef struct {
 TsWritable *tsi_writable_new(void *sink, const TsWritableSink *ops,
                              const TsElemOps *chunk_ops);
 
+// The sink has room again, said from outside: a sink whose writes finish on
+// another thread is what needs it, nothing inside `stream.c` knowing when one
+// lands. A parked write and a `pipeTo` are what it restarts.
+void tsi_writable_room(TsWritable *w);
+
+// The sink is the writable's to free, which is the same seam
+// `tsi_stream_hold` is on the readable side.
+void tsi_writable_hold(TsWritable *w, void (*sink_drop)(void *sink));
+
 // One chunk into a writable, the reference handed over. Answers zero when the
 // stream would not take it, which is one that is closed, errored or aborted.
 int tsi_writable_write(TsWritable *w, void *chunk);
 void tsi_writable_finish(TsWritable *w);
 void tsi_writable_fail(TsWritable *w, const char *why);
 int tsi_writable_wants(TsWritable *w);
+
+// `pipeTo`, which paces the reads against the writes: the next chunk is read
+// only once the sink has taken the last one. Answers the promise that settles
+// when the source runs out or either end fails.
+TsPromise *ts_stream_pipe_to(TsStream *s, TsWritable *w);
 
 // The two halves of a transform, borrowed. `pipeThrough` hands the readable
 // back and pipes into the writable, which is the whole of what it is.
