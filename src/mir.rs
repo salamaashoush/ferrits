@@ -298,6 +298,199 @@ pub fn unwinding_bodies(
     unwinds
 }
 
+/// The bodies the program can reach, from the symbols the module names outside
+/// any body.
+///
+/// The builder emits every declaration every loaded file wrote, which for a
+/// program importing `node:test` or `tsllvm:tui` is the whole library whether
+/// it calls one member of it or forty. Nothing downstream removes them: they
+/// are external symbols, so `--gc-sections` keeps them and the backend has to
+/// codegen each one first. What that costs is the assembly, which is where
+/// almost all of a build's time is.
+///
+/// The walk is over operands rather than over syntax, because a reference can
+/// be an argument as easily as a callee: a lifted lambda is a `Const::FnRef`
+/// inside a `Closure`, a coroutine body is one inside the call its spawner
+/// makes to `ts_spawn`, and a matcher is one handed to the runtime. The MIR
+/// has every one of those as an operand and the syntax has some of them
+/// nowhere.
+///
+/// Being wrong in the direction of keeping too much costs assembly time.
+/// Being wrong the other way is a symbol the module names and does not define,
+/// which is a link error rather than a wrong answer, and that asymmetry is
+/// what makes the conservative choices below the right ones.
+pub fn reachable_bodies(
+    bodies: &[Body],
+    roots: &std::collections::BTreeSet<String>,
+    impls: &dyn Fn(&str, u32) -> Vec<String>,
+) -> HashSet<String> {
+    let mut edges: HashMap<&str, Vec<String>> = HashMap::default();
+    for body in bodies {
+        let mut names = Vec::new();
+        for blk in &body.blocks {
+            for s in &blk.stmts {
+                match &s.kind {
+                    StmtKind::Assign(p, rv) => {
+                        place_names(p, &mut names);
+                        rvalue_names(rv, impls, &mut names);
+                    }
+                    StmtKind::Eval(rv) => rvalue_names(rv, impls, &mut names),
+                    StmtKind::Dup(o) | StmtKind::Drop(o) => operand_names(o, &mut names),
+                    StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+                }
+            }
+            match &blk.term {
+                Term::Call { func, args, dest, .. } => {
+                    callee_names(func, impls, &mut names);
+                    for a in args {
+                        operand_names(a, &mut names);
+                    }
+                    if let Some(p) = dest {
+                        place_names(p, &mut names);
+                    }
+                }
+                Term::Await { promise, dest, .. } => {
+                    operand_names(promise, &mut names);
+                    if let Some(p) = dest {
+                        place_names(p, &mut names);
+                    }
+                }
+                Term::If { cond, .. } => operand_names(cond, &mut names),
+                Term::Switch { scrutinee, arms, .. } => {
+                    operand_names(scrutinee, &mut names);
+                    for (c, _) in arms {
+                        const_names(c, &mut names);
+                    }
+                }
+                Term::Return(Some(o)) | Term::Yield { value: o, .. }
+                | Term::Throw { value: o, .. } => operand_names(o, &mut names),
+                Term::Return(None) | Term::Goto(_) | Term::Park | Term::Resume
+                | Term::Unreachable => {}
+            }
+        }
+        edges.insert(body.name.trim_start_matches('@'), names);
+    }
+
+    let mut live: HashSet<String> = HashSet::default();
+    let mut queue: Vec<String> = Vec::new();
+    for r in roots {
+        if live.insert(r.clone()) {
+            queue.push(r.clone());
+        }
+    }
+    while let Some(name) = queue.pop() {
+        let Some(names) = edges.get(name.as_str()) else { continue };
+        for n in names {
+            if live.insert(n.clone()) {
+                queue.push(n.clone());
+            }
+        }
+    }
+    live
+}
+
+fn place_names(p: &Place, out: &mut Vec<String>) {
+    if let Place::Index { index, .. } = p {
+        operand_names(index, out);
+    }
+}
+
+fn operand_names(o: &Operand, out: &mut Vec<String>) {
+    match o {
+        Operand::Copy(p) | Operand::Move(p) => place_names(p, out),
+        Operand::Const(c) => const_names(c, out),
+    }
+}
+
+fn const_names(c: &Const, out: &mut Vec<String>) {
+    if let Const::FnRef(n) = c {
+        out.push(n.trim_start_matches('@').to_string());
+    }
+}
+
+fn callee_names(c: &Callee, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut Vec<String>) {
+    match c {
+        Callee::Static(n) => out.push(n.trim_start_matches('@').to_string()),
+        Callee::Lambda { func, closure } => {
+            out.push(func.trim_start_matches('@').to_string());
+            operand_names(closure, out);
+        }
+        // Every implementation the slot can reach, which is the same answer
+        // `unwinding_bodies` takes for the same question. The vtable itself
+        // names them all anyway, so this only matters for a call the
+        // devirtualiser left virtual on a class the table below missed.
+        Callee::Virtual { recv, class, slot } => {
+            operand_names(recv, out);
+            out.extend(impls(class, *slot).iter().map(|n| n.trim_start_matches('@').to_string()));
+        }
+        Callee::Bound { witness, .. } => operand_names(witness, out),
+        Callee::Closure(o) => operand_names(o, out),
+        Callee::Runtime(_) | Callee::Intrinsic(..) => {}
+    }
+}
+
+fn rvalue_names(rv: &RValue, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut Vec<String>) {
+    match rv {
+        RValue::Use(o) | RValue::Unary(_, o) | RValue::Cast { val: o, .. }
+        | RValue::Len(o) | RValue::NewCell(o) | RValue::Box(o, _) | RValue::Unbox(o, _)
+        | RValue::ToBits(o) | RValue::FromBits(o, _) | RValue::UnionIndex(o)
+        | RValue::SumTag(o) | RValue::DescWord(o) | RValue::DescId(o)
+        | RValue::IfaceData(o) => operand_names(o, out),
+        RValue::Binary(_, a, b) => {
+            operand_names(a, out);
+            operand_names(b, out);
+        }
+        // The constructor, whether the call is written here or emitted from
+        // this node: a class the program never builds keeps neither.
+        RValue::New { class, args, .. } => {
+            out.push(format!("ts.{class}.ctor"));
+            for a in args {
+                operand_names(a, out);
+            }
+        }
+        RValue::Array { items, .. } | RValue::Tuple { items, .. } => {
+            for i in items {
+                operand_names(i, out);
+            }
+        }
+        RValue::Object { fields, spread, .. } => {
+            for f in fields {
+                operand_names(f, out);
+            }
+            for (o, _) in spread {
+                operand_names(o, out);
+            }
+        }
+        RValue::Load(p) => place_names(p, out),
+        // The lifted body, which nothing else names: a closure is the only
+        // thing that reaches it.
+        RValue::Closure { func, env, .. } => {
+            out.push(func.trim_start_matches('@').to_string());
+            for e in env {
+                operand_names(e, out);
+            }
+        }
+        RValue::IsInstance { value, .. } | RValue::UnionTag { value, .. }
+        | RValue::DescIs { value, .. } | RValue::SumGet { value, .. }
+        | RValue::SumRetag { value, .. } | RValue::IfaceNew { value, .. } => {
+            operand_names(value, out);
+        }
+        RValue::SumNew { value, .. } => operand_names(value, out),
+        RValue::IfaceSlot { witness, .. } => operand_names(witness, out),
+        RValue::Call { func, args } => {
+            callee_names(func, impls, out);
+            for a in args {
+                operand_names(a, out);
+            }
+        }
+        RValue::ConcatN(parts) | RValue::AppendN(parts) => {
+            for p in parts {
+                operand_names(p, out);
+            }
+        }
+    }
+}
+
 /// Every block some terminator names as its unwind edge.
 ///
 /// These are the landing pads: control arrives from the unwinder rather than

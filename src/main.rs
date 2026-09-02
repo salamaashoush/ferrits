@@ -2196,6 +2196,78 @@ fn build_via_mir(
     if phase {
         eprintln!("  rc+verify: {} ms", tr.elapsed().as_millis());
     }
+
+    // What nothing can reach is not emitted. `build_functions` and
+    // `classes_of` walk declarations rather than call sites, so a program
+    // importing one member of `node:test` gets the runner, the four reporters
+    // and the snapshot store as well, and pays to have every one of them
+    // assembled on every build.
+    //
+    // The roots are the whole of the correctness argument: they are the
+    // symbols the module names from outside a body, and the module is what the
+    // linker resolves. Everything else is found from them by the walk.
+    let tp = std::time::Instant::now();
+    let mut roots: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for body in &bodies {
+        if body.is_entry {
+            roots.insert(body.name.trim_start_matches('@').to_string());
+        }
+    }
+    // Every entry of every vtable, because `emit::module` writes the table for
+    // each polymorphic class whether the program instantiates it or not. A
+    // slot naming a body this dropped is a module that does not assemble.
+    for name in &analysis.class_order {
+        let Some(ci) = analysis.classes.get(name) else { continue };
+        if !ci.polymorphic {
+            continue;
+        }
+        for slot in &ci.vslots {
+            if ci.abstract_members.contains(slot) {
+                continue;
+            }
+            if let Some(sig) = analysis.slot_sig(name, slot) {
+                roots.insert(sig.ll_name.trim_start_matches('@').to_string());
+            }
+        }
+    }
+    // The thunk that presents a named function as a closure calls it by name,
+    // and the thunk is written from `fn_thunks` rather than from a body.
+    for name in &b.fn_thunks {
+        if let Some(sig) = analysis.fns.get(name) {
+            roots.insert(sig.ll_name.trim_start_matches('@').to_string());
+        }
+    }
+    // A witness table over a class calls that class's members, through the
+    // vtable where it dispatches and by name where it does not. Every method
+    // rather than the ones the interface declares: the table is written from
+    // the shape and the receiver, and duplicating which of the two decides
+    // each slot would be a second copy of `bound_entry` to keep in step.
+    for (recv, _) in b.witnesses.values() {
+        let crate::ty::Ty::Class(c) = recv.inner() else { continue };
+        let Some(ci) = analysis.classes.get(c) else { continue };
+        for sig in ci.methods.values() {
+            roots.insert(sig.ll_name.trim_start_matches('@').to_string());
+        }
+    }
+    let virt = |class: &str, slot: u32| -> Vec<String> {
+        let Some(ci) = analysis.classes.get(class) else { return Vec::new() };
+        let Some(m) = slot.checked_sub(2).and_then(|i| ci.vslots.get(i as usize)) else {
+            return Vec::new();
+        };
+        crate::infer::Infer::method_impls(analysis, class, m)
+    };
+    let live = mir::reachable_bodies(&bodies, &roots, &virt);
+    let before = bodies.len();
+    bodies.retain(|b| live.contains(b.name.trim_start_matches('@')));
+    if phase {
+        eprintln!(
+            "  reach: {} ms ({} of {} bodies kept)",
+            tp.elapsed().as_millis(),
+            bodies.len(),
+            before
+        );
+    }
+
     let te = std::time::Instant::now();
     let strings = b.strings.clone();
     let mut e = emit::Emitter::new(analysis, &strings);
