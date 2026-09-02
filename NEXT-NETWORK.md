@@ -340,6 +340,19 @@ Do not re-derive these. They are in `runtime/vendor/NOTICE`, `ROADMAP.md`'s
   over now, and for the same reason: a `Readable` and a `Writable` each have a
   closed event set, and both are built with no emitter under them at all.
   Section 6 used to say otherwise.
+- **`Transform` and `Duplex`, until `this` works in an object literal.** The
+  type is not the problem: `api::own_surfaces_of` already answers a *list*, so
+  one type can carry `stream.Readable.prototype` and
+  `stream.Writable.prototype` at once without either being written twice, which
+  is what the four `Event` subclasses already do. What blocks it is the shape a
+  program writes. Node takes two forms, `cb(null, value)` and
+  `this.push(value); cb()`, and the second is the only one that emits more than
+  one chunk per input, which is the reason anyone writes a `Transform` at all.
+  `this` inside a method of an object literal is `this outside a method` here,
+  so that form cannot be written. What would land is a one-in-one-out mapper,
+  which `TransformStream` already does in full and with a controller that can
+  enqueue as often as it likes. Build `this` in an object literal first, or
+  build neither.
 - **"Hono first, it is Web-standard."** Measured and backwards. Being
   Web-standard decides what a framework asks the *runtime* for, and none of the
   three got far enough to ask. Fastify has the shortest list.

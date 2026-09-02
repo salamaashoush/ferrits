@@ -109,10 +109,20 @@ members! {
         // grow something to remove. A program reaching one is told which
         // member is missing, by name.
         //
-        // `opendir` and `watch` answer async iterators over objects the
-        // compiler would have to lay out. `glob` answers one too, over
-        // strings: `globSync` in `fs` is built and this is the same walk
-        // behind a shape the runtime has no way to hand back yet.
+        // `watch` needs the platform's own notification interface, `inotify`
+        // here and `kqueue` on Darwin, behind a surface nothing here has.
+        //
+        // `glob` answers an async iterator over strings, and the shape is no
+        // longer what stops it: `opendir` used to be refused beside it for the
+        // same reason and is built, so a counted handle a `for await` steps is
+        // a thing the runtime hands back now. What stops it is the walk.
+        // `ts_glob` keeps its queue, its compiled patterns and the buffer
+        // those patterns point into as locals of one call, and stepping it
+        // means lifting every one of them onto the heap and through the pool.
+        // That is the function `ROADMAP.md` records a use-after-free in when
+        // its queue reallocated, and `globSync` is 4 ms against node's 45, so
+        // the async form is worth having and is not worth having by accident.
+        //
         // `lchmod` exists on macOS alone and node itself refuses it elsewhere.
         // `constants` is a namespace of numbers rather than a function.
         // Node 26's addition. It answers `{ path, remove }` with an
