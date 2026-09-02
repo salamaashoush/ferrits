@@ -22,7 +22,7 @@ import {
   window, draw, Canvas, Image, Texture, Camera, Font, TextBuffer,
   Camera3D, Model, Mesh, Material, Animation, Shader, VrStereo, gl, draw3d,
   collide3d,
-  audio, Stream, Wave, Music, Sound,
+  audio, Stream, Wave, Music,
   Vector2, Rectangle, Color, Matrix, Vector3, Ray, BoundingBox,
   RED, GREEN, BLUE, WHITE, BLACK, BLANK, MaterialMapIndex,
 } from "tsllvm:gfx";

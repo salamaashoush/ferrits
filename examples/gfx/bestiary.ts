@@ -39,9 +39,8 @@ import {
   window, draw, frame, fps, gui, gl, input, mouse, Key,
   audio, Sound, Music, Wave,
   Camera3D, Model, Mesh, Material, Animation, Shader, Canvas, Image, Texture,
-  draw3d, Matrix, Rectangle, Vector2, Vector3, Color,
-  BLACK, WHITE, RAYWHITE, DARKGRAY, LIGHTGRAY, GOLD, SKYBLUE, LIME, ORANGE,
-  MaterialMapIndex,
+  Matrix, Rectangle, Vector2, Vector3, Color,
+  RAYWHITE, LIGHTGRAY, GOLD, LIME, ORANGE, MaterialMapIndex,
 } from "tsllvm:gfx";
 import { iqm, worm } from "./rig.ts";
 import { wav } from "./wav.ts";
