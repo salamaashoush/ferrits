@@ -216,6 +216,28 @@ impl<'a> Infer<'a> {
                     }
                 }
             }
+            // `function area({ x, y }: Point)` binds each name to a field, so
+            // each takes that field's representation. Without this the
+            // parameter pattern was skipped and every name in it kept the
+            // integer it defaults to: `area(new Point(1.5, 2))` answered 2.
+            // The same rule as a destructuring `const`, in the other place a
+            // pattern can be written.
+            if let BindingPattern::ObjectPattern(o) = &p.pattern {
+                for prop in &o.properties {
+                    let Some(name) = crate::infer::field_name(&prop.key) else { continue };
+                    let BindingPattern::BindingIdentifier(id) = &prop.value else {
+                        continue;
+                    };
+                    let Some(s) = self.binding_sym(id) else { continue };
+                    if !self.var_ty_of(s).is_some_and(|t| t.inner().is_num()) {
+                        continue;
+                    }
+                    if self.member_repr(Some(ty), &name) == Repr::F64 {
+                        self.demote_var(s);
+                    }
+                }
+                continue;
+            }
             let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
             let Some(s) = self.binding_sym(id) else { continue };
             if ty.is_num() && *r == Repr::F64 && !abi_free {
@@ -752,14 +774,64 @@ impl<'a> Infer<'a> {
 
     fn rp_var_decl(&mut self, decl: &'a VariableDeclaration<'a>) {
         for d in &decl.declarations {
-            let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
             let Some(init) = &d.init else { continue };
             let r = self.rp_expr(init);
-            if let Some(s) = self.binding_sym(id) {
-                if self.var_ty_of(s).is_some_and(|t| t.is_num()) && r == Repr::F64 {
-                    self.demote_var(s);
+            match &d.id {
+                BindingPattern::BindingIdentifier(id) => {
+                    if let Some(s) = self.binding_sym(id) {
+                        if self.var_ty_of(s).is_some_and(|t| t.is_num()) && r == Repr::F64 {
+                            self.demote_var(s);
+                        }
+                    }
                 }
+                // `const { x, y } = p` binds each name to a field, so each
+                // takes that field's representation and not the pattern's.
+                //
+                // This arm did not exist: the loop matched a plain identifier
+                // and skipped everything else, so a destructured name kept the
+                // default `Int` and every fraction read out of one was
+                // truncated. `const { x, y } = new Vector2(0.5, 1.5)` answered
+                // `0 1`, in a class, in an object literal and in a function
+                // alike, and nothing said so. It hid because the obvious test
+                // of it uses whole numbers.
+                BindingPattern::ObjectPattern(o) => {
+                    let obj = self.ty_at_opt(init.node_id());
+                    for prop in &o.properties {
+                        let Some(name) = crate::infer::field_name(&prop.key) else {
+                            continue;
+                        };
+                        let BindingPattern::BindingIdentifier(id) = &prop.value else {
+                            continue;
+                        };
+                        let Some(s) = self.binding_sym(id) else { continue };
+                        if !self.var_ty_of(s).is_some_and(|t| t.inner().is_num()) {
+                            continue;
+                        }
+                        if self.member_repr(obj.as_ref(), &name) == Repr::F64 {
+                            self.demote_var(s);
+                        }
+                    }
+                }
+                _ => {}
             }
+        }
+    }
+
+    /// What reading `prop` off a value of this type answers as.
+    ///
+    /// `F64` where the type does not say, which is the safe direction: an
+    /// integer held as a double is slower and right, a double held as an
+    /// integer is a wrong number.
+    fn member_repr(&self, obj: Option<&Ty>, prop: &str) -> Repr {
+        match obj.map(Ty::inner) {
+            Some(Ty::Class(c)) => self
+                .a
+                .classes
+                .get(c)
+                .and_then(|ci| ci.field(prop))
+                .map_or(Repr::F64, |(_, f)| f.repr),
+            Some(Ty::Shape(i)) => self.shape_field_repr(*i, prop),
+            _ => Repr::F64,
         }
     }
 

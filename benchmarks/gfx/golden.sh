@@ -43,6 +43,18 @@ if [ "$chain" != "$base" ]; then
 fi
 echo "ok    chaining Vector2 and Color allocates nothing ($base at module load, 0 in the loop)"
 
+# And the maths, which needs no screen either. `lib/gfx/math.ts` is a port of
+# raymath rather than a binding to it -- raymath is `static inline` in C, so
+# there is nothing to call -- and a port is what needs checking. A transposed
+# matrix still renders, just wrongly.
+out=$("$BIN" run "$@" benchmarks/gfx/math.ts 2>&1) || {
+  echo "$out"
+  exit 1
+}
+echo "$out" | grep -vE '^ok  ' | grep -vE '^$'
+echo "$out" | grep -q '^math: ok$'
+echo "ok    $(echo "$out" | grep -c '^ok  ') maths identities hold"
+
 if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
   echo "gfx: no display, skipping the pixel gate"
   exit 0
