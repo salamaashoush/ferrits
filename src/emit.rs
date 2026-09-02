@@ -3617,6 +3617,23 @@ impl<'a> Emitter<'a> {
         (t, "ptr".into())
     }
 
+    /// An operand rendered as a double, whatever it arrived as.
+    ///
+    /// A literal is written out as one; anything else is converted. Only asked
+    /// where the other side of an operation is already a double, so a value
+    /// that is one comes back untouched and costs nothing.
+    fn as_double(&mut self, v: String, ll: &str) -> String {
+        if ll == "double" {
+            return v;
+        }
+        if let Ok(n) = v.parse::<i64>() {
+            return format!("0x{:016X}", (n as f64).to_bits());
+        }
+        let t = self.t();
+        self.line(format!("{t} = sitofp {ll} {v} to double"));
+        t
+    }
+
     fn binary(&mut self, b: &Body, op: BinOp, x: &Operand, y: &Operand) -> (String, String) {
         if op == BinOp::Concat {
             let (a, _) = self.operand(b, x);
@@ -3659,6 +3676,17 @@ impl<'a> Emitter<'a> {
         }
         let f = all == "double" || cll == "double";
         let ptr = all == "ptr" || cll == "ptr";
+        // One side a double makes the whole operation one, and LLVM will not
+        // take an `i64` operand in it: `fcmp oge double %x, 0` does not
+        // assemble. It is reached wherever a value the checker knows is a
+        // number is held as a double while the constant beside it stayed
+        // integral, which is what `const at = m.get(k); if (at !== undefined)
+        // xs[at]` produces -- the bounds check compares the index with zero.
+        let (a, c) = if f {
+            (self.as_double(a, &all), self.as_double(c, &cll))
+        } else {
+            (a, c)
+        };
         let t = self.t();
         let ll = if f {
             "double"
