@@ -532,8 +532,19 @@ fn main() {
     // Everything that reaches the program's own module, which is the key of
     // the object cache as well as the command that fills it.
     let mut asm_flags: Vec<String> = vec![opt, "-Wno-override-module".into()];
+    // A section per function and per constant, which is what lets
+    // `--gc-sections` take the program's own object apart the way it already
+    // takes the runtime archive apart.
+    //
+    // Not under the sanitisers, for the reason `runtime_objects` gives: ASan's
+    // module constructor lands in a section of its own while `.init_array`
+    // still points at it, and the link fails with "defined in discarded
+    // section". `--gc-sections` is off there anyway.
     if sanitize {
         asm_flags.extend(sanitize_flags.iter().map(|s| (*s).to_string()));
+    } else {
+        asm_flags.push("-ffunction-sections".into());
+        asm_flags.push("-fdata-sections".into());
     }
     if lto {
         asm_flags.push("-flto".into());
@@ -604,6 +615,20 @@ fn main() {
             (_, true) => &[][..],
             (true, false) => &["-Wl,-dead_strip", "-Wl,-dead_strip_dylibs"][..],
             (false, false) => &["-Wl,--gc-sections", "-Wl,--as-needed"][..],
+        })
+        // The symbol table, which is a tenth to a fifth of every binary here
+        // and which nothing at run time reads. The one thing that would is
+        // `backtrace_symbols_fd` in `core.c`, and that sits inside
+        // `#ifdef TS_RC_CHECK`; a sanitiser report wants them too. So both of
+        // those keep their symbols and everything else loses them:
+        // `examples/conformance/url.ts` is 1,069,312 bytes with them and
+        // 871,816 without.
+        //
+        // ELF only. macOS strips with `strip -x` after the fact rather than a
+        // linker flag, and nothing here can test that.
+        .args(match (!tc.cross() && cfg!(target_os = "macos"), sanitize || rc_check) {
+            (false, false) => &["-Wl,--strip-all"][..],
+            _ => &[][..],
         })
         .arg("-o")
         .arg(&exe)
@@ -2499,21 +2524,14 @@ fn build_via_mir(
             roots.insert(body.name.trim_start_matches('@').to_string());
         }
     }
-    // Every entry of every vtable, because `emit::module` writes the table for
-    // each polymorphic class whether the program instantiates it or not. A
-    // slot naming a body this dropped is a module that does not assemble.
-    for name in &analysis.class_order {
-        let Some(ci) = analysis.classes.get(name) else { continue };
-        if !ci.polymorphic {
-            continue;
-        }
-        for slot in &ci.vslots {
-            if ci.abstract_members.contains(slot) {
-                continue;
-            }
-            if let Some(sig) = analysis.slot_sig(name, slot) {
-                roots.insert(sig.ll_name.trim_start_matches('@').to_string());
-            }
+    // `Error` and `CancellationError`, whose instances the runtime builds
+    // rather than the program: `ts_set_error_layout` is handed their vtable so
+    // that a `throw` from C answers as one of them. No `New` names those, so
+    // nothing else here would.
+    let mut class_roots: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for name in ["Error", "CancellationError"] {
+        if analysis.classes.contains_key(name) {
+            class_roots.insert(name.to_string());
         }
     }
     // The thunk that presents a named function as a closure calls it by name,
@@ -2542,15 +2560,30 @@ fn build_via_mir(
         };
         crate::infer::Infer::method_impls(analysis, class, m)
     };
-    let live = mir::reachable_bodies(&bodies, &roots, &virt);
+    // What one class's table names, which is what makes it live.
+    let vtable = |class: &str| -> Vec<String> {
+        let Some(ci) = analysis.classes.get(class) else { return Vec::new() };
+        if !ci.polymorphic {
+            return Vec::new();
+        }
+        ci.vslots
+            .iter()
+            .filter(|slot| !ci.abstract_members.contains(slot))
+            .filter_map(|slot| analysis.slot_sig(class, slot))
+            .map(|sig| sig.ll_name.clone())
+            .collect()
+    };
+    let live = mir::reachable_bodies(&bodies, &roots, &class_roots, &virt, &vtable);
     let before = bodies.len();
-    bodies.retain(|b| live.contains(b.name.trim_start_matches('@')));
+    bodies.retain(|b| live.bodies.contains(b.name.trim_start_matches('@')));
     if phase {
         eprintln!(
-            "  reach: {} ms ({} of {} bodies kept)",
+            "  reach: {} ms ({} of {} bodies, {} of {} classes kept)",
             tp.elapsed().as_millis(),
             bodies.len(),
-            before
+            before,
+            live.classes.len(),
+            analysis.class_order.len()
         );
     }
 
@@ -2607,6 +2640,7 @@ fn build_via_mir(
             eprintln!("  candidate {n}");
         }
     }
+    e.live_classes = live.classes;
     e.globals_of(&b.global_defs());
     let ir = e.module(&bodies, module_name);
     if phase {

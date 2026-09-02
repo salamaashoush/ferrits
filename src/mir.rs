@@ -322,9 +322,12 @@ pub fn unwinding_bodies(
 pub fn reachable_bodies(
     bodies: &[Body],
     roots: &std::collections::BTreeSet<String>,
+    class_roots: &std::collections::BTreeSet<String>,
     impls: &dyn Fn(&str, u32) -> Vec<String>,
-) -> HashSet<String> {
+    vtable: &dyn Fn(&str) -> Vec<String>,
+) -> Reached {
     let mut edges: HashMap<&str, Vec<String>> = HashMap::default();
+    let mut builds: HashMap<&str, Vec<String>> = HashMap::default();
     for body in bodies {
         let mut names = Vec::new();
         for blk in &body.blocks {
@@ -368,25 +371,90 @@ pub fn reachable_bodies(
                 | Term::Unreachable => {}
             }
         }
-        edges.insert(body.name.trim_start_matches('@'), names);
+        let key = body.name.trim_start_matches('@');
+        builds.insert(key, built_classes(body));
+        edges.insert(key, names);
     }
 
+    // One fixpoint over both, because they feed each other: a live body builds
+    // a class, that class's table makes its methods live, and one of those
+    // methods builds another class.
     let mut live: HashSet<String> = HashSet::default();
+    let mut classes: HashSet<String> = HashSet::default();
     let mut queue: Vec<String> = Vec::new();
+    let mut pending: Vec<String> = Vec::new();
     for r in roots {
         if live.insert(r.clone()) {
             queue.push(r.clone());
         }
     }
-    while let Some(name) = queue.pop() {
-        let Some(names) = edges.get(name.as_str()) else { continue };
-        for n in names {
+    for c in class_roots {
+        if classes.insert(c.clone()) {
+            pending.push(c.clone());
+        }
+    }
+    loop {
+        if let Some(name) = queue.pop() {
+            if let Some(built) = builds.get(name.as_str()) {
+                for c in built {
+                    if classes.insert(c.clone()) {
+                        pending.push(c.clone());
+                    }
+                }
+            }
+            let Some(names) = edges.get(name.as_str()) else { continue };
+            for n in names {
+                if live.insert(n.clone()) {
+                    queue.push(n.clone());
+                }
+            }
+            continue;
+        }
+        let Some(class) = pending.pop() else { break };
+        // A class the program can build has a vtable, and a vtable names every
+        // one of its slots however unreachable the call through it is.
+        for n in vtable(&class) {
+            let n = n.trim_start_matches('@').to_string();
             if live.insert(n.clone()) {
-                queue.push(n.clone());
+                queue.push(n);
             }
         }
     }
-    live
+    Reached { bodies: live, classes }
+}
+
+/// What a program can reach: the bodies it can enter and the classes it can
+/// build.
+///
+/// The second is what decides which vtables the module carries. A class
+/// nothing constructs can be the dynamic type of no value, so its table is
+/// stored nowhere, compared against nothing, and every method under it is
+/// dead however many other classes derive from it.
+pub struct Reached {
+    pub bodies: HashSet<String>,
+    pub classes: HashSet<String>,
+}
+
+/// The classes one body allocates.
+///
+/// `New` is the whole of it: a vtable pointer is written where the object is
+/// made and nowhere else, so a class no `New` names is one no value carries.
+/// `IsInstance` reads those pointers and creates none, which is why a
+/// comparison does not keep a class alive.
+fn built_classes(body: &Body) -> Vec<String> {
+    let mut out = Vec::new();
+    for blk in &body.blocks {
+        for s in &blk.stmts {
+            let rv = match &s.kind {
+                StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rv,
+                _ => continue,
+            };
+            if let RValue::New { class, .. } = rv {
+                out.push(class.clone());
+            }
+        }
+    }
+    out
 }
 
 fn place_names(p: &Place, out: &mut Vec<String>) {

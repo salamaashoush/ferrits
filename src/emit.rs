@@ -100,6 +100,15 @@ pub struct Emitter<'a> {
     pub cyclic: crate::cycle::Cyclic,
     /// The witness tables the program needs. See `Builder::witness`.
     pub witnesses: std::collections::BTreeMap<String, (Ty, u32)>,
+    /// The classes the program can build, from `mir::reachable_bodies`.
+    ///
+    /// A vtable is written for one of these and for nothing else, and every
+    /// identity test against a vtable compares only these: a class no `New`
+    /// names is stored in no object, so it answers `instanceof` for no value
+    /// and its release runs for none. Empty until the walk has said, which is
+    /// what `--emit-mir` and anything else that skips the walk leave it as;
+    /// `live` reads that as "everything".
+    pub live_classes: rustc_hash::FxHashSet<String>,
     /// The types a described `unknown` box holds anywhere in this program, in
     /// the order their ids are handed out.
     ///
@@ -216,6 +225,7 @@ impl<'a> Emitter<'a> {
             fn_thunks: BTreeSet::new(),
             cyclic: crate::cycle::Cyclic::default(),
             witnesses: std::collections::BTreeMap::new(),
+            live_classes: rustc_hash::FxHashSet::default(),
             desc_types: Vec::new(),
             desc_tests: BTreeSet::new(),
             static_strings: std::collections::BTreeMap::new(),
@@ -387,7 +397,7 @@ impl<'a> Emitter<'a> {
         }
         for name in self.a.class_order.clone() {
             let c = self.a.classes[&name].clone();
-            if !c.polymorphic {
+            if !c.polymorphic || !self.live(&name) {
                 continue;
             }
             // Slot zero is the release and slot one the finaliser, which is
@@ -1417,10 +1427,19 @@ impl<'a> Emitter<'a> {
 
     /// A class and everything that derives from it, in declaration order so the
     /// emitted test does not depend on hash iteration.
+    /// Whether the program can build one of these.
+    ///
+    /// An empty set is every class, which is what the paths that do not run
+    /// the reachability walk leave behind: they emit what they always did.
+    fn live(&self, class: &str) -> bool {
+        self.live_classes.is_empty() || self.live_classes.contains(class)
+    }
+
     fn descendants(&self, class: &str) -> Vec<String> {
         self.a
             .class_order
             .iter()
+            .filter(|name| self.live(name))
             .filter(|name| {
                 let mut cur = Some((*name).clone());
                 while let Some(k) = cur {
