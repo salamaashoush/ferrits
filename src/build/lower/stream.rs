@@ -65,3 +65,36 @@ pub fn node_pipe<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.emit(StmtKind::Eval(call));
     Ok((RValue::Use(dest), cx.ty, Repr::F64))
 }
+
+/// `Readable.from(xs)`, whose chunk type the rule read off the array.
+///
+/// The array carries its own element operations, so the runtime needs nothing
+/// from the call but the array itself: one helper serves a stream of buffers
+/// and one of strings alike.
+pub fn readable_from<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let items = one_arg(b, &cx, "`Readable.from` needs something to read")?;
+    let rv = b.rt_call("ts_readable_from", vec![items], cx.ty.clone(), Repr::F64);
+    Ok((rv, cx.ty, Repr::F64))
+}
+
+/// `Readable.toWeb(rs)` and `Writable.toWeb(ws)`, each of which hands over the
+/// web stream that was underneath rather than wrapping it in a second one.
+pub fn readable_to_web<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let s = one_arg(b, &cx, "`Readable.toWeb` needs a stream")?;
+    let rv = b.rt_call("ts_readable_to_web", vec![s], cx.ty.clone(), Repr::F64);
+    Ok((rv, cx.ty, Repr::F64))
+}
+
+pub fn writable_to_web<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let s = one_arg(b, &cx, "`Writable.toWeb` needs a stream")?;
+    let rv = b.rt_call("ts_node_writable_to_web", vec![s], cx.ty.clone(), Repr::F64);
+    Ok((rv, cx.ty, Repr::F64))
+}
+
+fn one_arg<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, missing: &str) -> R<Operand> {
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, missing);
+    };
+    let (rv, t, r) = b.expr(e)?;
+    Ok(b.materialise(rv, t, r))
+}

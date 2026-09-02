@@ -136,7 +136,13 @@ int tsi_stream_wants(TsStream *s);
 // readable has been cancelled does.
 typedef struct {
   int (*write)(void *sink, void *chunk);
-  void (*close)(void *sink);
+  // Whether the close is finished. A sink whose writes land on a pool thread
+  // has not written the last of them when it is asked, and says so by
+  // answering zero and calling `tsi_writable_closed` once it has: the standard
+  // settles `writer.close()` when the sink's close algorithm completes, and a
+  // file sink that answered before its bytes were on disk made an awaited
+  // `close()` followed by a `readFileSync` read nothing.
+  int (*close)(void *sink);
   void (*abort)(void *sink, const char *why);
   // How much the sink has room for, which is what `desiredSize` and the pause
   // between two reads of a `pipeTo` both read.
@@ -159,6 +165,11 @@ void tsi_writable_hold(TsWritable *w, void (*sink_drop)(void *sink));
 // stream would not take it, which is one that is closed, errored or aborted.
 int tsi_writable_write(TsWritable *w, void *chunk);
 void tsi_writable_finish(TsWritable *w);
+
+// The sink's close has finished, for one that answered zero above. `why` is
+// what it failed with, or NULL where it did not. Idempotent, so a sink that
+// finished inside the call that asked it to may say so twice.
+void tsi_writable_closed(TsWritable *w, const char *why);
 void tsi_writable_fail(TsWritable *w, const char *why);
 int tsi_writable_wants(TsWritable *w);
 

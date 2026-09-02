@@ -920,13 +920,10 @@ static void writable_flush(TsWritable *w) {
   }
   if (w->closing && !w->wq_head) {
     w->closing = 0;
+    // The close settles when the *sink*'s close has finished, which
+    // `tsi_writable_closed` is what says: a file sink is still writing on a
+    // pool thread when it is asked.
     tsi_writable_finish(w);
-    if (w->close_p) {
-      TsPromise *p = w->close_p;
-      w->close_p = NULL;
-      tsi_promise_settle_void(p);
-      ts_promise_drop(p);
-    }
   }
   w->flushing = 0;
 }
@@ -953,9 +950,24 @@ int tsi_writable_write(TsWritable *w, void *chunk) {
 void tsi_writable_finish(TsWritable *w) {
   if (!w || w->state != WRITABLE_OPEN) return;
   w->state = WRITABLE_CLOSED;
-  if (w->sops && w->sops->close) w->sops->close(w->sink);
+  // A sink whose close is not finished when it returns says so, and calls
+  // `tsi_writable_closed` when it is. Everything else here has always been
+  // synchronous and answers one.
+  int done = 1;
+  if (w->sops && w->sops->close) done = w->sops->close(w->sink);
   else if (w->on_close) call0(w->on_close);
-  writable_settle_closed(w, NULL);
+  if (done) tsi_writable_closed(w, NULL);
+}
+
+void tsi_writable_closed(TsWritable *w, const char *why) {
+  if (!w) return;
+  writable_settle_closed(w, why);
+  if (!w->close_p) return;
+  TsPromise *p = w->close_p;
+  w->close_p = NULL;
+  if (why) tsi_promise_settle_error(p, why);
+  else tsi_promise_settle_void(p);
+  ts_promise_drop(p);
 }
 
 void tsi_writable_fail(TsWritable *w, const char *why) {
@@ -964,7 +976,7 @@ void tsi_writable_fail(TsWritable *w, const char *why) {
   w->failure = why;
   if (w->sops && w->sops->abort) w->sops->abort(w->sink, why);
   else if (w->on_abort) call0(w->on_abort);
-  writable_settle_closed(w, why);
+  tsi_writable_closed(w, why);
   writable_flush(w);
 }
 
@@ -1006,15 +1018,35 @@ void ts_writable_unlock(TsWritable *w) {
   if (w) w->locked = 0;
 }
 
+// What both spellings of a close settle on: whatever the sink has not taken
+// yet, and then the sink's own close. A close behind parked writes waits for
+// them, which is what the standard says and what makes closing a transform
+// nobody is reading yet mean the same here as it does there; a close in front
+// of a sink still writing waits for that, which is what a file needs.
+static TsPromise *writable_close_with(TsWritable *s, TsPromise *p) {
+  if (s && s->state == WRITABLE_OPEN) {
+    if (s->close_p) {
+      tsi_promise_settle_error(p, "Cannot close a stream that is already closing");
+      return p;
+    }
+    s->closing = 1;
+    s->close_p = p;
+    ts_promise_dup(p);
+    writable_flush(s);
+    return p;
+  }
+  tsi_writable_finish(s);
+  tsi_promise_settle_void(p);
+  return p;
+}
+
 TsPromise *ts_writable_close(TsWritable *w) {
   TsPromise *p = tsi_promise_for_void();
   if (w && w->locked) {
     tsi_promise_settle_error(p, "Cannot close a locked stream");
     return p;
   }
-  tsi_writable_finish(w);
-  tsi_promise_settle_void(p);
-  return p;
+  return writable_close_with(w, p);
 }
 
 TsPromise *ts_writable_abort(TsWritable *w) {
@@ -1128,21 +1160,7 @@ TsPromise *ts_writer_close(TsWriter *w) {
   if (!w || w->released) {
     return writer_released("Cannot close a stream using a released writer");
   }
-  TsPromise *p = tsi_promise_for_void();
-  TsWritable *s = w->stream;
-  // A close behind writes the sink has not taken waits for them, which is what
-  // the standard says and what makes closing a transform nobody is reading
-  // yet mean the same here as it does there.
-  if (s && s->wq_head && s->state == WRITABLE_OPEN) {
-    s->closing = 1;
-    s->close_p = p;
-    ts_promise_dup(p);
-    writable_flush(s);
-    return p;
-  }
-  tsi_writable_finish(s);
-  tsi_promise_settle_void(p);
-  return p;
+  return writable_close_with(w->stream, tsi_promise_for_void());
 }
 
 TsPromise *ts_writer_abort(TsWriter *w) {
@@ -1314,7 +1332,7 @@ static int transform_write(void *sink, void *chunk) {
   }
 }
 
-static void transform_close(void *sink) {
+static int transform_close(void *sink) {
   TransformSink *t = sink;
   if (t->mode == TRANSFORM_DECODE) {
     // The final call, which is what turns an incomplete sequence held back
@@ -1327,13 +1345,16 @@ static void transform_close(void *sink) {
     TsArray *a = t->codec->finish(t->codec_ctx, &why);
     if (!a) {
       tsi_stream_fail(t->out, why ? why : "the codec failed");
-      return;
+      return 1;
     }
     codec_push(t, a);
   } else if (t->on_flush) {
     call1(t->on_flush, t->out);
   }
   tsi_stream_close(t->out);
+  // Nothing of a transform's close outlives the call: pushing into its
+  // readable half is the whole of it.
+  return 1;
 }
 
 static void transform_abort(void *sink, const char *why) {

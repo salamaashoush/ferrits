@@ -41,4 +41,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     // synchronous because node's own is, and a missing file is reported
     // through the stream rather than thrown.
     rt("ts_create_read_stream", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // An array already in memory behind the same shape. Nothing is read and
+    // nothing waits, so this one reaches neither the loop nor an exception.
+    rt("ts_readable_from", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The stream that was underneath either half all along, handed over with a
+    // reference of its own.
+    rt("ts_readable_to_web", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_node_writable_to_web", "ptr", &["ptr"], Flag::NOUNWIND),
 ];

@@ -167,6 +167,11 @@ typedef struct TsReadable {
   int32_t rc;
   int32_t kind;
   TsStream *inner;
+  // What one chunk is, which a file decides and `Readable.from` is told. The
+  // stream underneath already carries this pair for the promise a read
+  // settles with; the listeners are the other consumer of a chunk and need
+  // the same one, or a `Readable<string>` releases its chunks as arrays.
+  const TsElemOps *chunk_ops;
   TsListener *on_data;
   TsListener *on_end;
   TsListener *on_error;
@@ -282,14 +287,14 @@ static void readable_chunk(void *ctx) {
     return;
   }
   uint64_t bits = ts_promise_take_value(p);
-  TsArray *chunk = NULL;
+  void *chunk = NULL;
   memcpy(&chunk, &bits, sizeof chunk);
   if (!chunk) {
     readable_finish(r);
     return;
   }
   tsi_emit1(&r->on_data, chunk);
-  ts_array_drop(chunk);
+  r->chunk_ops->drop(chunk);
   readable_pump(r);
 }
 
@@ -379,6 +384,7 @@ TsReadable *ts_create_read_stream(TsString *path) {
   memset(r, 0, sizeof *r);
   r->rc = 1;
   r->kind = TS_OBJ_READABLE;
+  r->chunk_ops = &ts_elem_array;
   FileSource *s = calloc(1, sizeof *s);
   if (!s) trap("out of memory opening a read stream");
   s->fd = open(tsi_cstr(path), O_RDONLY | O_CLOEXEC);
@@ -402,6 +408,48 @@ TsReadable *ts_create_read_stream(TsString *path) {
     tsi_defer(readable_open_failed, r, readable_failed_drop);
   }
   return r;
+}
+
+// `Readable.from(xs)`, which is node's shape over an array that is already in
+// memory. There is nothing to pace against: every chunk exists before the
+// stream does, so they are pushed and the stream closed, and what a consumer
+// sees is what node's iterator hands it one at a time.
+//
+// The chunk operations are the array's own, which is what makes this the same
+// helper for a stream of buffers and one of strings. Every element is a
+// pointer, which the lowering is what refuses anything else for: a listener is
+// reached through `tsi_emit1`, whose argument travels in the register a
+// pointer does and not the one a double does.
+TsReadable *ts_readable_from(TsArray *items) {
+  TsReadable *r = ts_alloc((int64_t)sizeof(TsReadable));
+  memset(r, 0, sizeof *r);
+  r->rc = 1;
+  r->kind = TS_OBJ_READABLE;
+  r->chunk_ops = items && items->eops ? items->eops : &ts_elem_array;
+  r->inner = tsi_stream_new_of(NULL, NULL, 1, r->chunk_ops);
+  if (items) {
+    for (int64_t i = 0; i < items->len; i++) {
+      void *v = NULL;
+      memcpy(&v, items->data + i * items->elem_size, sizeof v);
+      if (!v) continue;
+      r->chunk_ops->dup(v);
+      tsi_stream_push_value(r->inner, v, 1);
+    }
+  }
+  tsi_stream_close(r->inner);
+  return r;
+}
+
+// `Readable.toWeb(rs)`, which is the stream that was underneath all along.
+//
+// Not a second object wrapping the first: the queue, the appetite reaching the
+// source and the cancel are one mechanism here, and node's shape is the
+// adapter over it. So a reader takes chunks from the same queue the listeners
+// would have, which is the rule `for await` over a `Readable` already follows:
+// a chunk arrives in one place or the other and never both.
+TsStream *ts_readable_to_web(TsReadable *r) {
+  ts_stream_dup(r->inner);
+  return r->inner;
 }
 
 // ------------------------------------------------------------- the file sink
@@ -514,7 +562,11 @@ static void sink_write_done(TsWork *k) {
     char msg[4300];
     snprintf(msg, sizeof msg, "%s: %s, write", code, text);
     s->failed = 1;
+    // Both, because the close is already past: a write that fails after the
+    // sink was told to close leaves `tsi_writable_fail` nothing to do, and
+    // what is waiting is the promise `close()` answered.
     tsi_writable_fail(s->inner, msg);
+    tsi_writable_closed(s->inner, msg);
     if (s->owner) writable_done(s->owner, msg);
   } else {
     // A short write leaves the rest of the chunk where it is, which is what
@@ -547,6 +599,11 @@ static void sink_pump(FileSink *s) {
       close(s->fd);
       s->fd = -1;
       if (s->owner) writable_done(s->owner, NULL);
+      // And the web half, whose `close()` settles when the sink's close has
+      // finished rather than when it was asked for. `Writable.toWeb` is what
+      // reaches this: an awaited close followed by a `readFileSync` read
+      // nothing before it did.
+      tsi_writable_closed(s->inner, NULL);
     }
     return;
   }
@@ -592,11 +649,14 @@ static int file_sink_write(void *sink, void *chunk) {
   return 1;
 }
 
-static void file_sink_close(void *sink) {
+static int file_sink_close(void *sink) {
   FileSink *s = sink;
   s->closing = 1;
   sink_hold(s);
   sink_pump(s);
+  // Zero says the close is not finished. Whatever is queued may still be on a
+  // pool thread, and `sink_pump` is what says so when the last of it lands.
+  return s->failed || !s->head;
 }
 
 static void file_sink_abort(void *sink, const char *why) {
@@ -780,6 +840,14 @@ TsNodeWritable *ts_create_write_stream(TsString *path) {
     tsi_defer(writable_open_failed, w, writable_failed_drop);
   }
   return w;
+}
+
+// `Writable.toWeb(ws)`, the mirror of the read half's and the same argument:
+// the web writable is the one doing the queueing, and node's shape is the
+// events over it.
+TsWritable *ts_node_writable_to_web(TsNodeWritable *w) {
+  ts_writable_dup(w->inner);
+  return w->inner;
 }
 
 // `rs.pipe(ws)`, which is `pipeTo` on the two web halves: the reads and the
