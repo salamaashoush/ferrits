@@ -150,50 +150,84 @@ class Gl {
   get transform(): Matrix { return raw.rlGetMatrixTransform(); }
 
   // ----------------------------------------------------------------- the state
+  //
+  // **Every setter here submits the batch first**, and that is not an
+  // optimisation to remove.
+  //
+  // rlgl holds described-but-not-yet-drawn geometry, and the driver applies
+  // whatever state is current when the batch finally goes out. So turning the
+  // depth test off for one object and on again afterwards, without a
+  // submission between, turns it off for *everything* described in that frame
+  // and then on again before any of it is drawn. What that produces is a scene
+  // where the sorting is wrong and nothing in the program says so.
+  //
+  // raylib's own `BeginBlendMode` and `BeginScissorMode` submit for the same
+  // reason. A pass sets these once and draws many things, so the cost is per
+  // pass and not per draw.
 
   /// Whether a nearer fragment hides a further one. Off is what a HUD drawn
   /// over a 3D scene wants, and what a transparent surface sorted by hand
   /// wants.
   set depthTest(on: boolean) {
+    raw.rlDrawRenderBatchActive();
     if (on) raw.rlEnableDepthTest(); else raw.rlDisableDepthTest();
   }
   /// Whether drawing *writes* depth. Off with the test still on is how
   /// transparent geometry is drawn without occluding what comes after it.
   set depthMask(on: boolean) {
+    raw.rlDrawRenderBatchActive();
     if (on) raw.rlEnableDepthMask(); else raw.rlDisableDepthMask();
   }
   /// Whether a face pointing away from the camera is skipped. Off is what a
   /// mesh with inconsistent winding, or one meant to be seen from inside,
   /// needs.
   set backfaceCulling(on: boolean) {
+    raw.rlDrawRenderBatchActive();
     if (on) raw.rlEnableBackfaceCulling(); else raw.rlDisableBackfaceCulling();
   }
   /// Which face is the back one. `0` front, `1` back, and back is the default.
-  set cullFace(mode: number) { raw.rlSetCullFace(mode); }
+  set cullFace(mode: number) {
+    raw.rlDrawRenderBatchActive();
+    raw.rlSetCullFace(mode);
+  }
   /// Whether alpha blends. Off makes every draw opaque whatever its alpha.
   set blending(on: boolean) {
+    raw.rlDrawRenderBatchActive();
     if (on) raw.rlEnableColorBlend(); else raw.rlDisableColorBlend();
   }
   /// How it blends. `BlendMode` in `tsllvm:gfx/raylib` names them: alpha,
   /// additive, multiplied, add colours, subtract colours.
-  set blendMode(mode: number) { raw.rlSetBlendMode(mode); }
+  set blendMode(mode: number) {
+    raw.rlDrawRenderBatchActive();
+    raw.rlSetBlendMode(mode);
+  }
   /// Which channels are written at all, for a pass that only wants depth or
   /// only wants alpha.
   colourMask(r: boolean, g: boolean, b: boolean, a: boolean): void {
+    raw.rlDrawRenderBatchActive();
     raw.rlColorMask(r, g, b, a);
   }
   /// Triangles as their edges. What a debug view of a mesh is.
   set wireframe(on: boolean) {
+    raw.rlDrawRenderBatchActive();
     if (on) raw.rlEnableWireMode(); else raw.rlDisableWireMode();
   }
   set pointMode(on: boolean) {
+    raw.rlDrawRenderBatchActive();
     if (on) raw.rlEnablePointMode(); else raw.rlDisablePointMode();
   }
-  set lineWidth(px: number) { raw.rlSetLineWidth(px); }
+  set lineWidth(px: number) {
+    raw.rlDrawRenderBatchActive();
+    raw.rlSetLineWidth(px);
+  }
   get lineWidth(): number { return raw.rlGetLineWidth(); }
-  set pointSize(px: number) { raw.rlSetPointSize(px); }
+  set pointSize(px: number) {
+    raw.rlDrawRenderBatchActive();
+    raw.rlSetPointSize(px);
+  }
   get pointSize(): number { return raw.rlGetPointSize(); }
   set smoothLines(on: boolean) {
+    raw.rlDrawRenderBatchActive();
     if (on) raw.rlEnableSmoothLines(); else raw.rlDisableSmoothLines();
   }
 
@@ -201,8 +235,8 @@ class Gl {
   /// left of the window. What a panel that scrolls its contents is drawn
   /// inside.
   clip(area: Rectangle, fn: () => void): void {
-    // The batch has to go out first: rlgl would otherwise submit the shapes
-    // written before this call under the scissor set by it.
+    // For the reason above: rlgl would otherwise submit the shapes written
+    // before this call under the scissor set by it.
     raw.rlDrawRenderBatchActive();
     raw.rlEnableScissorTest();
     raw.rlScissor(area.x, area.y, area.width, area.height);
