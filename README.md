@@ -79,8 +79,27 @@ tsllvm app.ts                  # same as `build`
 tsllvm run wc.ts -- -o out.txt # `--` separates the program's own flags
 ```
 
-Options: `--release`, `--fast-math`, `--strict-f64`, `--unchecked-index`,
-`--show-repr`, `-O0..-O3`.
+Options: `--release`, `--target`, `--fast-math`, `--strict-f64`,
+`--unchecked-index`, `--show-repr`, `-O0..-O3`.
+
+`--target <triple>` builds for another platform. The emitted module carries no
+target triple and nothing architecture-specific, so it assembles for aarch64,
+riscv64, Mach-O and COFF as it stands; what it cannot do on its own is link,
+because clang carries one platform's headers and libc. So a target selects
+`zig cc`, which carries every platform it knows, and needs zig on the path.
+`aarch64-linux-gnu.2.39 examples/conformance/url.ts` is 5.2 seconds from an
+x86_64 machine, C++ and all. Pin the glibc where the machine it will run on is
+older than this one.
+
+Only `<arch>-linux-gnu` is built. musl is refused by name because it declares
+neither `arc4random_buf` nor `mallinfo2`, which `math.c`, `wasi.c` and `sys.c`
+call; macOS because the raylib units want that SDK's frameworks, which no
+compiler bundles; Windows because `statx`, `arc4random_buf` and the poller are
+POSIX and there is no win32 arm behind them. `tsllvm:gfx` is refused for every
+target for the same reason macOS is, before anything is compiled. Without
+`--target` nothing changes: the same clang on the same command line, which is
+what the gates measure and is the faster of the two, zig's clang being a
+version behind and a third slower at the same codegen.
 
 The default is a development build: `-O1`, and the runtime linked as objects
 rather than bitcode. `--release` is `-O3` with cross-module inlining and is
@@ -106,6 +125,13 @@ just sanitize          # every example under the address and UB sanitisers
 just bench             # the timing table; needs a quiet machine
 just memory            # peak RSS and bytes live at exit, against bun and node
 ```
+
+`just build` is `cargo build --release` and nothing else. It used to run
+`tsllvm warm` after it, which compiles the runtime so the first real build does
+not; that is still a command, for a container layer that would rather pay in
+advance, and it is no longer a step. Twelve builds from an empty cache measure
+22.4 seconds without it and 31.9 with, because it builds the two archives one
+after the other where parallel builds asking for both overlap them.
 
 Every one of those is a shell script that still runs on its own; `just --list`
 shows the lot. The compiler is built with `unsafe_code` forbidden and every
@@ -179,26 +205,46 @@ of LLVM IR, and 250 for clang to turn it into an object. The link after it is
 take. `-O0`, `-O1` and `-O2` all measure within noise of each other, so what
 that 250 buys is not optimisation; it is volume.
 
-So volume is what is worth removing, and two things do. Nothing unreachable is
-emitted: `node:test` is a runner and four reporters, and a suite that uses one
-of them used to carry all five. And the object is cached on the module it came
-from, under `~/.cache/tsllvm/modules`, so an edit that leaves the emitted
-module identical (a comment, a type annotation, a body nothing calls) links
-what it built last time.
+So volume is what is worth removing, and three things do. Nothing unreachable
+is emitted: `node:test` is a runner and four reporters, and a suite that uses
+one of them used to carry all five. No class the program cannot build is
+emitted either, which is a separate question because a vtable is written for
+every polymorphic class whether anything constructs one or not. And the object
+is cached on the module it came from, under `~/.cache/tsllvm/modules`, so an
+edit that leaves the emitted module identical (a comment, a type annotation, a
+body nothing calls) links what it built last time.
 
 ```
-                                   before    after
-tsllvm test, warm                    3 ms     3 ms
-tsllvm test, after an edit         452 ms   302 ms
-tsllvm test, edit that emits the same    -    71 ms
-examples/gfx/tetris.ts            1118 ms   311 ms
-benchmarks/tui/vt.ts              1535 ms   490 ms
+                                          before    after
+tsllvm test, warm                           3 ms     3 ms
+tsllvm test, after an edit                452 ms   302 ms
+tsllvm test, edit that emits the same          -    71 ms
+examples/gfx/tetris.ts                   1118 ms   311 ms
+benchmarks/tui/scenes/vt.ts              1535 ms   344 ms
+benchmarks/tui/scenes/one_frame.ts        927 ms   239 ms
 ```
 
-The two graphics numbers are the point: those programs import a library of
-several thousand lines and reach a fraction of it. Their binaries shrink with
-their build times, `tetris` from 2,791,632 bytes to 1,290,632, because the
-program's own object is one section and the linker takes it whole.
+The library numbers are the point: those programs import several thousand lines
+and reach a fraction of them. `one_frame.ts` draws four of thirteen widgets,
+and ten of the thirteen were in its module because something might have
+constructed them. That is 10,223 of its 25,552 lines of IR.
+
+Binaries shrink with them, for two more reasons of their own. The program's own
+object is compiled with a section per function, so `--gc-sections` takes it
+apart the way it already takes the runtime archive apart; and an ordinary build
+is linked `--strip-all`, the symbol table being a tenth to a fifth of a binary
+here and nothing at run time reading it. `--rc-check` and `--sanitize` keep
+their symbols, the first because `core.c` walks a backtrace under
+`TS_RC_CHECK` and the second because a sanitiser report wants them.
+
+```
+                                          before      after
+examples/hello.ts                         82,304     72,304
+examples/conformance/url.ts            1,069,312    871,816
+benchmarks/tui/scenes/one_frame.ts       234,440    172,688
+benchmarks/tui/scenes/widgets.ts         284,192    250,528
+examples/gfx/tetris.ts                 1,290,632  1,137,968
+```
 
 Discovery is node's own pattern, out of `lib/internal/test_runner/utils.js`
 rather than invented, so a project that runs under both finds the same files:

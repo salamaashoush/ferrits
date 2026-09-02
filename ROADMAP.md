@@ -1703,12 +1703,56 @@ and the unpacked runtime trees are swept too, on a week rather than an hour and
 touched when used, because they are what a build answers from; unswept they had
 reached 64 GB and 12 GB.
 
+**A class nothing builds is not emitted.** The walk above prunes bodies and had
+to keep every vtable entry of every polymorphic class, because `emit::module`
+writes a table for each one whether the program can construct it or not and a
+table names every slot. So a class is live where a reachable body has a `New`
+on it, which is the only place a vtable pointer is stored: a table nothing
+stores is compared against nothing, answers `instanceof` for no value, and
+every method under it is dead however many other classes derive from it.
+`descendants` filters to the live ones for the same reason, which also makes
+the identity tests shorter. `Error` and `CancellationError` are live whenever
+they exist, their instances being built by the runtime rather than by any
+`New`. `one_frame.ts` draws four of thirteen widgets and carried all thirteen:
+10,223 of 25,552 lines, and 31% of its build.
+
+**Two link flags say the same thing for the binary.** The program's own object
+is compiled with a section per function and per constant, so `--gc-sections`
+takes it apart the way it already takes the runtime archive apart; that costs
+1 to 2% of the build and is what removes a class the walk had to keep. And an
+ordinary link is `--strip-all`: the symbol table is a tenth to a fifth of every
+binary here and the only thing that reads one at run time is
+`backtrace_symbols_fd` in `core.c`, which sits inside `#ifdef TS_RC_CHECK`.
+`--rc-check` and `--sanitize` keep their symbols; everything else loses them.
+
+**`warm` is a command and not a step.** It was on the critical path so a cold
+gate would not have every process compiling the same units. The lock already
+stopped that, and the archive is now asked for before the objects, so a build
+that has one never reaches the lock. What was left was the cost of going first:
+`warm` builds the -O1 archive and then the -O3 one, while parallel builds
+asking for both overlap them. Twelve builds from an empty cache, six rounds:
+22.4 seconds without it against 31.9 with.
+
 **Optimisation is not where the time is.** `-O0`, `-O1` and `-O2` all build
 within noise of each other, so the 250 ms clang spends on 891 KB of IR is
 volume rather than passes. That is what rules out the two obvious answers:
 choosing the reporter at compile time is 7% of the module for a change to the
 public surface, and dropping `--gc-sections` gives back the whole reason a
 program that imports `node:fs` is 80 bytes larger than one that does not.
+
+**Emitting bitcode rather than text is not worth an LLVM linkage.** clang's own
+`-ftime-report` on the test module puts the front end, which is the whole of
+parsing the 891 KB of `.ll`, at 5.8%. Machine code generation is 61.4% and the
+optimiser 32.8%; instruction selection alone is 19.8%. So the text costs about
+15 ms of 250, and what would replace it is a dependency on LLVM's own API.
+
+**What that report says is worth doing instead is compiling the pieces at
+once.** The 61.4% is per-function work: the test module is 360 functions and
+the largest is 11% of it, so eight chunks on a machine with cores would be
+several times faster. The passes have all run by then, so the split is textual
+rather than analytical, and the emitter knows which globals it made internal.
+`scriptc` does exactly this, its `programShards`, which is worth reading before
+starting.
 
 **Splitting the module in two, so `lib/` compiles once, is a design change and
 not a patch.** The library half is 744 KB of the 891 and does not change when a
@@ -1725,6 +1769,37 @@ that was already compiled, which is a miscompile rather than a slow path.
 Underneath both, `Ty::Shape(u32)` is an index into a vector filled by walking
 the whole program, so the two halves would have to agree about numbering before
 they could agree about anything else.
+
+## Cross-compilation
+
+**`--target` selects the compiler, because only one of the two can answer for
+another platform.** The emitted module carries no target triple and no
+datalayout, so it assembles for aarch64, riscv64, Mach-O and COFF without
+touching anything here; BoringSSL's 123 assembly files cross-compile too,
+guarding themselves and producing empty objects where they do not apply. What
+clang cannot do is link, carrying one platform's headers and libc. `zig cc`
+carries every platform it knows, so a target selects it and no target keeps
+clang. It is not the default and is not faster: measured on the same module at
+`-O1`, clang 22 assembles it in 249 ms and zig's clang 21 in 330.
+
+**Two drivers, because `zig cc` has no C++ headers.** `ada.cpp` fails on
+`#include <memory>` under it; `zig c++` is the one that has them, so a unit's
+suffix picks the driver. Under a target the C++ library is libc++, which zig
+carries for every platform, rather than the machine's libstdc++.
+
+**What is built is `<arch>-linux-gnu`, and the rest is refused by name.** musl
+declares neither `arc4random_buf` nor `mallinfo2`, which `math.c`, `wasi.c` and
+`sys.c` call, and exposes no macro to identify itself by; macOS wants that
+SDK's frameworks for the raylib units; Windows has no win32 arm behind `statx`,
+`arc4random_buf` and the poller. Pin the glibc in the triple where the machine
+it will run on is older, as in `aarch64-linux-gnu.2.39`: the default is older
+than `arc4random_buf`.
+
+**`tsllvm:gfx` is refused for every target**, its raylib units reaching the
+window system's own headers, which belong to a machine rather than to a
+compiler. They leave a cross build's archive entirely, and a program that
+reaches one is stopped where it is still the subject rather than by a link
+several hundred symbols later.
 
 ## Divergences, named
 
@@ -1924,6 +1999,15 @@ that nobody wrote down is the failure mode, not the approximation.
 
 ## Traps that have already cost a day
 
+- The unit lists in `src/main.rs` are read by `sed` from two shell scripts,
+  `runtime/tests/run.sh` and `runtime/tests/linux/run.sh`, and the second is
+  skipped where the host is already Linux on glibc. Moving or renaming one of
+  those arrays fails the first loudly and the second not at all.
+- A vtable is emitted for a class the program can build and for no other, so
+  anything that names `@vt.X` has to agree about which those are.
+  `emit::module`, `descendants` and the roots the walk starts from are the
+  three, and a fourth added without the others is a module that does not
+  assemble.
 - A reachability walk keeps only what the module names from outside a body, so
   a new thing the emitter writes by name is a new root. `emit.rs` reads
   `sig.ll_name` in three places and nowhere else: the vtable, `bound_entry`
