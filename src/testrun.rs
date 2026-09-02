@@ -307,6 +307,10 @@ fn run_single(plan: &Plan) -> i32 {
             return 1;
         }
     };
+    if plan.reporter == "junit" {
+        println!("<?xml version=\"1.0\" encoding=\"utf-8\"?>");
+        println!("<testsuites>");
+    }
     let Some(out) = child.stdout.take() else { return 1 };
     let mut counts: Option<Shard> = None;
     let mut last_file = String::new();
@@ -364,18 +368,36 @@ fn run_single(plan: &Plan) -> i32 {
         return 1;
     };
     summary(plan, &c, c.plan);
-    if !failures.is_empty() {
-        if plan.reporter == "spec" {
-            println!();
-            println!("✖ failing tests:");
-        }
+    // The block under the summary is the spec reporter's. TAP carries its
+    // failures inside each result and JUnit inside each `<testcase>`, so
+    // printing it there would be a second copy outside the document.
+    if !failures.is_empty() && plan.reporter == "spec" {
+        println!();
+        println!("✖ failing tests:");
         print!("{failures}");
     }
     i32::from(c.fail > 0 || c.cancelled > 0)
 }
 
+/// The comments node closes a JUnit document with, and the close itself.
+fn junit_tail(t: &Shard) {
+    println!("\t<!-- tests {} -->", t.tests);
+    println!("\t<!-- suites {} -->", t.suites);
+    println!("\t<!-- pass {} -->", t.pass);
+    println!("\t<!-- fail {} -->", t.fail);
+    println!("\t<!-- cancelled {} -->", t.cancelled);
+    println!("\t<!-- skipped {} -->", t.skipped);
+    println!("\t<!-- todo {} -->", t.todo);
+    println!("\t<!-- duration_ms {} -->", ms(t.duration));
+    println!("</testsuites>");
+}
+
 /// The counts, in whichever reporter's spelling.
 fn summary(plan: &Plan, t: &Shard, tap_plan: u64) {
+    if plan.reporter == "junit" {
+        junit_tail(t);
+        return;
+    }
     if plan.reporter == "tap" {
         println!("1..{tap_plan}");
         println!("# tests {}", t.tests);
@@ -508,6 +530,10 @@ pub fn run(plan: &Plan) -> i32 {
     if tap {
         println!("TAP version 13");
     }
+    if plan.reporter == "junit" {
+        println!("<?xml version=\"1.0\" encoding=\"utf-8\"?>");
+        println!("<testsuites>");
+    }
     let mut n = 0u64;
     for s in &shards {
         if tap {
@@ -555,6 +581,8 @@ pub fn run(plan: &Plan) -> i32 {
         println!("# skipped {}", total.skipped);
         println!("# todo {}", total.todo);
         println!("# duration_ms {}", ms(total.duration));
+    } else if plan.reporter == "junit" {
+        junit_tail(&total);
     } else if plan.reporter == "spec" {
         println!("ℹ tests {}", total.tests);
         println!("ℹ suites {}", total.suites);
@@ -596,8 +624,6 @@ pub fn run(plan: &Plan) -> i32 {
         println!();
         println!("✖ failing tests:");
         print!("{any}");
-    } else if !any.is_empty() {
-        print!("{any}");
     }
     i32::from(total.fail > 0 || total.cancelled > 0 || !died.is_empty())
 }
@@ -634,6 +660,115 @@ pub fn cached(sources: &[(PathBuf, u64)], root: &Path) -> PathBuf {
     // what the binary is: a change under `runtime/` moves this key.
     env!("TSLLVM_PACK_KEY").hash(&mut h);
     root.join(format!("t-{:016x}", h.finish()))
+}
+
+/// Every source the build reached, kept beside the binary so a watch knows
+/// what to watch without loading the graph again.
+pub fn deps_path(exe: &Path) -> PathBuf {
+    exe.with_extension("deps")
+}
+
+pub fn write_deps(exe: &Path, sources: &[(PathBuf, u64)]) {
+    let mut out = String::new();
+    for (p, _) in sources {
+        out.push_str(&p.to_string_lossy());
+        out.push('\n');
+    }
+    let _ = std::fs::write(deps_path(exe), out);
+}
+
+/// What the watch compares between passes: every source the build reached and
+/// what the discovery answers now.
+///
+/// Both halves are needed. A file that changed is the ordinary case; a file
+/// that appeared is the one a stamp over the last graph cannot see, and a
+/// suite that never notices a new test is worse than one that rebuilds too
+/// often.
+fn watch_stamp(exe: &Path, paths: &[String]) -> Vec<(PathBuf, std::time::SystemTime)> {
+    let mut watched: Vec<PathBuf> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(deps_path(exe)) {
+        watched.extend(text.lines().map(PathBuf::from));
+    }
+    if let Ok(found) = discover(paths) {
+        for f in found {
+            if !watched.contains(&f) {
+                watched.push(f);
+            }
+        }
+    }
+    watched.sort();
+    watched.dedup();
+    watched
+        .into_iter()
+        .map(|p| {
+            let t = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            (p, t)
+        })
+        .collect()
+}
+
+/// Re-run whenever anything the last build read changes.
+///
+/// Each pass is this binary run again rather than the work done in process:
+/// the cache is keyed on the graph, so a pass that changed nothing pays the
+/// load and stops, and one that changed a file pays the build it has to. It
+/// also means a pass cannot leave the next one holding anything.
+pub fn watch(paths: &[String], args: &[String]) -> ! {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("tsllvm: --watch cannot find this binary: {e}");
+            std::process::exit(1);
+        }
+    };
+    loop {
+        let mut cmd = Command::new(&exe);
+        cmd.arg("test").args(paths).args(args);
+        let code = cmd.status().ok().and_then(|s| s.code()).unwrap_or(1);
+        eprintln!("tsllvm: waiting for a change (exit {code})");
+        // The stamp is taken after the run, so a file edited while the tests
+        // were running is a change the next pass sees rather than one it
+        // misses.
+        let last = current(&exe, paths);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            if current(&exe, paths) != last {
+                break;
+            }
+        }
+    }
+}
+
+/// The stamp for this pass, over whatever binary the last build wrote.
+fn current(exe: &Path, paths: &[String]) -> Vec<(PathBuf, std::time::SystemTime)> {
+    // The binary a run built is named for its graph, so the watch reads the
+    // dependency list of whichever one is newest rather than of one name.
+    let mut newest: Option<PathBuf> = None;
+    if let Some(dir) = cache_test_dir() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut best = std::time::UNIX_EPOCH;
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) != Some("deps") {
+                    continue;
+                }
+                if let Ok(t) = e.metadata().and_then(|m| m.modified()) {
+                    if t >= best {
+                        best = t;
+                        newest = Some(p.with_extension(""));
+                    }
+                }
+            }
+        }
+    }
+    watch_stamp(newest.as_deref().unwrap_or(exe), paths)
+}
+
+fn cache_test_dir() -> Option<PathBuf> {
+    let d = crate::cache_root().join("test");
+    d.is_dir().then_some(d)
 }
 
 /// Where the last run's per-file timings are kept, beside the binary they

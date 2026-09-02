@@ -21,8 +21,8 @@ import {
   TestContext, setWorker,
 } from "./tree.ts";
 import {
-  Totals, collectFailures, dotGroup, dotSummary, specFailures, specGroup,
-  specSummary, tally, tapGroup, tapSummary,
+  Totals, collectFailures, dotGroup, dotSummary, junitGroup, junitSummary,
+  specFailures, specGroup, specSummary, tally, tapGroup, tapSummary,
 } from "./report.ts";
 import { flushAll, setResolve } from "./snapshot.ts";
 
@@ -576,6 +576,9 @@ async function start(): Promise<void> {
   const began = performance.now();
   const write = (parts: string[]): void => { process.stdout.write(parts.join("")); };
   if (o.reporter === "tap" && !o.child) { write(["TAP version 13\n"]); }
+  if (o.reporter === "junit" && !o.child) {
+    write(['<?xml version="1.0" encoding="utf-8"?>\n<testsuites>\n']);
+  }
 
   // One file at a time, reported as soon as it finishes. Node runs each file
   // in a process of its own and prints what it said before starting the next,
@@ -616,6 +619,7 @@ async function start(): Promise<void> {
     const lines: string[] = [];
     if (o.reporter === "tap") { plan = tapGroup(holder.children, plan, lines); }
     else if (o.reporter === "dot") { dotGroup(holder.children, lines); }
+    else if (o.reporter === "junit") { junitGroup(holder.children, lines); }
     else { specGroup(holder.children, lines); }
     write(lines);
     for (const c of holder.children) { done.push(c); }
@@ -651,6 +655,7 @@ async function start(): Promise<void> {
     const tail: string[] = [];
     if (o.reporter === "tap") { tapSummary(totals, plan, tail); }
     else if (o.reporter === "dot") { dotSummary(totals, tail); }
+    else if (o.reporter === "junit") { junitSummary(totals, tail); }
     else { specSummary(totals, tail); }
     if (o.reporter === "spec" && failed.length > 0) {
       tail.push("\n");

@@ -216,7 +216,7 @@ parameter one as an object in one overload and a function in another, and
 where a function here is not an object. The top-level `skip`, `todo` and
 `only`, which node also has, are the same three registrations.
 
-The `spec`, `tap` and `dot` reporters write what node writes: `testrunner.sh`
+The `spec`, `tap`, `dot` and `junit` reporters write what node writes: `testrunner.sh`
 compares them line by line against `node --test` on the same files and
 normalises exactly two things, the durations and the block node prints under a
 failure. That block is a stack trace and the assertion's own `actual`,

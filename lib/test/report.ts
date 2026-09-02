@@ -8,6 +8,7 @@
 // from node and every snapshot of a suite would see it.
 
 import { CANCELLED, Node, RAN, SKIPPED, SUITE, TODO } from "./tree.ts";
+import os from "node:os";
 
 /// What a finished run counted, which is the summary and the exit status.
 export class Totals {
@@ -248,6 +249,124 @@ function tapNode(c: Node, i: number, level: number, out: string[]): void {
   out.push(`${indent}  ...\n`);
   for (const l of c.logs) { out.push(`${indent}# ${l}\n`); }
   for (const d of c.diagnostics) { out.push(`${indent}# ${d}\n`); }
+}
+
+// ------------------------------------------------------------------ junit
+//
+// What a CI reads. Node's own shape, read off `--test-reporter=junit`: tabs,
+// `time` in seconds rather than milliseconds, a `<testsuite>` per `describe`
+// and a bare `<testcase>` for anything at the top level. The `<failure>` body
+// is node's whole inspected error there and the message here, which is the
+// stack this compiler does not have and `ROADMAP.md` names.
+
+/// The five characters an attribute may not carry, and the newline a message
+/// often does.
+function xml(text: string): string {
+  let out = "";
+  for (const ch of text) {
+    // `>` is left alone, which is what node does: it is only special inside a
+    // `]]>` and an attribute may carry one.
+    if (ch === "&") { out += "&amp;"; }
+    else if (ch === "<") { out += "&lt;"; }
+    else if (ch === '"') { out += "&quot;"; }
+    else if (ch === "\n") { out += "&#10;"; }
+    else { out += ch; }
+  }
+  return out;
+}
+
+/// Node writes seconds here where every other reporter writes milliseconds.
+function secs(d: number): string {
+  return `${Math.round(d * 1000) / 1000000}`;
+}
+
+export function junitGroup(children: Node[], out: string[]): void {
+  for (const c of children) { junitNode(c, 1, out); }
+}
+
+function junitNode(c: Node, level: number, out: string[]): void {
+  const tab = "\t".repeat(level);
+  for (const l of c.logs) { out.push(`${tab}<!-- ${xml(l)} -->\n`); }
+  // Node's `classname` is every enclosing suite joined by a dot, and `test`
+  // for anything at the top level.
+  const cls = classOf(c);
+  if (c.branch()) {
+    // Node counts this suite's own children and not what is under them: a
+    // suite holding one nested suite reports `tests="1"`, whatever that
+    // nested one holds.
+    let failures = 0;
+    let skipped = 0;
+    for (const g of c.children) {
+      if (g.mark === SKIPPED) { skipped += 1; }
+      else if (!g.passed && (g.mark === RAN || g.mark === CANCELLED)) { failures += 1; }
+    }
+    out.push(
+      `${tab}<testsuite name="${xml(c.name)}" time="${secs(c.duration)}" disabled="0" ` +
+        `errors="0" tests="${c.children.length}" failures="${failures}" ` +
+        `skipped="${skipped}" timestamp="${new Date().toISOString()}" ` +
+        `hostname="${xml(os.hostname())}">\n`,
+    );
+    for (const g of c.children) { junitNode(g, level + 1, out); }
+    out.push(`${tab}</testsuite>\n`);
+    return;
+  }
+  const head =
+    `${tab}<testcase name="${xml(c.name)}" time="${secs(c.duration)}" ` +
+    `classname="${xml(cls)}" file="${xml(c.file)}"`;
+  // Node writes a `<skipped>` for a todo as well, under its own type.
+  if (c.mark === SKIPPED || c.mark === TODO) {
+    const kind = c.mark === TODO ? "todo" : "skipped";
+    out.push(`${head}>\n`);
+    out.push(`${tab}\t<skipped type="${kind}" message="true"/>\n`);
+    out.push(`${tab}</testcase>\n`);
+    return;
+  }
+  if (!c.passed && (c.mark === RAN || c.mark === CANCELLED)) {
+    out.push(`${head} failure="${xml(c.failure)}">\n`);
+    // Node keeps the trailing newline in the `failure` attribute above and
+    // trims it here. Two spellings of one string, and both are its.
+    let trimmed = c.failure;
+    while (trimmed.endsWith("\n")) { trimmed = trimmed.slice(0, trimmed.length - 1); }
+    out.push(
+      `${tab}\t<failure type="testCodeFailure" message="${xml(trimmed)}">\n`,
+    );
+    out.push(`${tab}\t</failure>\n`);
+    out.push(`${tab}</testcase>\n`);
+    return;
+  }
+  out.push(`${head}/>\n`);
+  // A log or a diagnostic is a comment here, which is the only place a JUnit
+  // document has for one.
+  for (const d of c.diagnostics) { out.push(`${tab}<!-- ${xml(d)} -->\n`); }
+}
+
+/// Every enclosing suite joined by a dot, and `test` where there are none.
+function classOf(n: Node): string {
+  const parts: string[] = [];
+  let at: Node | null = n.parent;
+  while (at !== null && at.name !== "") {
+    parts.push(at.name);
+    at = at.parent;
+  }
+  if (parts.length === 0) { return "test"; }
+  let out = "";
+  for (let i = parts.length - 1; i >= 0; i--) {
+    out = out === "" ? parts[i]! : out + "." + parts[i]!;
+  }
+  return out;
+}
+
+/// The counts, as the comments node closes the document with.
+export function junitSummary(totals: Totals, out: string[]): void {
+  out.push(`\t<!-- tests ${totals.tests} -->\n`);
+  out.push(`\t<!-- suites ${totals.suites} -->\n`);
+  out.push(`\t<!-- pass ${totals.pass} -->\n`);
+  out.push(`\t<!-- fail ${totals.fail} -->\n`);
+  out.push(`\t<!-- cancelled ${totals.cancelled} -->\n`);
+  out.push(`\t<!-- skipped ${totals.skipped} -->\n`);
+  out.push(`\t<!-- todo ${totals.todo} -->\n`);
+  out.push(`\t<!-- duration_ms ${ms(totals.duration)} -->\n`);
+  out.push("</testsuites>\n");
 }
 
 // -------------------------------------------------------------------- dot

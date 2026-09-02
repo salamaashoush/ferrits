@@ -146,6 +146,14 @@ fn main() {
         Some("test") => {
             args.remove(0);
             let (paths, forward, want_shards, reporter) = testrun::split_args(&args);
+            // Re-running on a change is this binary run again, so it is
+            // handled before anything is loaded: what a pass does is exactly
+            // what one `tsllvm test` does.
+            if args.iter().any(|a| a == "--watch" || a == "-w") {
+                let rest: Vec<String> =
+                    forward.iter().filter(|a| *a != "--watch" && *a != "-w").cloned().collect();
+                testrun::watch(&paths, &rest);
+            }
             let files = match testrun::discover(&paths) {
                 Ok(f) => f,
                 Err(e) => fail(&e),
@@ -355,6 +363,7 @@ fn main() {
             let measured: f64 = costs.iter().filter(|c| **c >= 0.0).sum();
             p.shards = testrun::default_shards(p.files.len(), measured);
         }
+        testrun::write_deps(&p.exe, &testrun::graph_stamp(&graph));
         if p.exe.is_file() {
             std::process::exit(testrun::run(p));
         }
@@ -2053,6 +2062,7 @@ USAGE
     tsllvm check <file.ts>              type check only, emit nothing
     tsllvm test  [<path>...]            compile every test found into one
                                         binary and run it, in shards
+    tsllvm test --watch                 the same, again on every change
     tsllvm wasm  <file.wasm>            print a module as text and stop
     tsllvm emit  <file.ts>              print LLVM IR to stdout
     tsllvm abi-check                    check the runtime's C surface against
@@ -2072,10 +2082,14 @@ USAGE
 OPTIONS
     -o <path>     output path for `build`
     --shards <n>  written `--shards=<n>`: how many processes `test` divides
-                  the files between (default one per core, capped by the file
-                  count). Everything else after `test` goes to each of them,
-                  including node's own --test-reporter, --test-name-pattern,
-                  --test-only, --test-concurrency and --test-shard
+                  the files between. The default comes from what the last run
+                  measured: one per core while there is work to divide, and
+                  one process for a suite too small to be worth splitting
+    --watch       re-run whenever anything the build read changes
+                  Everything else after `test` goes to each shard, including
+                  node's own --test-reporter (spec, tap, dot or junit),
+                  --test-name-pattern, --test-only, --test-concurrency,
+                  --test-timeout, --test-shard and --test-update-snapshots
     --release     build for shipping: -O3 and cross-module inlining. The
                   default is -O1 without either, which builds 7.8x faster and
                   measures the same at run time

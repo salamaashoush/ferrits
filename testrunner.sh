@@ -105,6 +105,30 @@ else
   echo "ok    tap: every result line and the plan are node's"
 fi
 
+# ------------------------------------------------------------------ junit
+#
+# What a CI reads. The elements and their attributes are compared; the body of
+# a `<failure>` is not, that being node's whole inspected error and a stack.
+njunit() {
+  sed -E 's/ time="[0-9.]+"/ time="T"/g
+          s/ timestamp="[^"]*"/ timestamp="TS"/g
+          s/ hostname="[^"]*"/ hostname="H"/g
+          s#( file=")[^"]*(")#\1F\2#g
+          s/ failure="[^"]*"/ failure="M"/g
+          s/ message="[^"]*"/ message="M"/g
+          s/duration_ms [0-9.]+/duration_ms N/' |
+    grep -E '^\s*(<\?xml|<testsuites|</testsuites|<testsuite |</testsuite|<testcase|</testcase|<skipped|<failure|</failure|<!--)' || true
+}
+"$NODE" --no-warnings --test $SERIAL --test-reporter=junit "$DIR" 2>&1 | njunit > "$work/node.xml"
+"$TSLLVM" test "$DIR" --test-reporter=junit 2>&1 | njunit > "$work/ours.xml"
+if ! diff -u "$work/node.xml" "$work/ours.xml" > "$work/d"; then
+  echo "FAIL  junit reporter differs from node"
+  head -30 "$work/d"
+  fail=1
+else
+  echo "ok    junit: every element and attribute is node's"
+fi
+
 # ----------------------------------------------------------------- shards
 #
 # The report is the same however many processes wrote it. That is the whole
