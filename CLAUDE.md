@@ -3,9 +3,11 @@
 `README.md` has the pipeline and `ROADMAP.md` what is done. The `NEXT-*.md`
 files are per-area prompts carrying decisions already made and traps already
 paid for: read the one covering what you are changing before designing against
-it. `NEXT-CRYPTO.md` is the current one: the rest of `node:crypto`, `crypto.subtle`,
-`node:tls`, `node:https`, `node:http2` and `node:zlib`, over the BoringSSL that
-is already vendored and measured. `NEXT-TUI.md` introduced the `tsllvm:`
+it. `NEXT-NETWORK.md` is the current one: HTTP/3, `node:stream`'s own classes over
+a general `EventEmitter`, and the type-system frontier Hono's source reaches.
+Crypto and the protocols over it had a file and no longer need one: what it
+decided is in `ROADMAP.md` under "The crypto and protocol decisions" and its
+traps are in that file's trap list. `NEXT-TUI.md` introduced the `tsllvm:`
 namespace below, and `NEXT-GFX.md` is the newest area: raylib, rlgl and raygui
 bound whole, where the binding is **generated** from the C headers rather than
 written, and where the generator is the file to change.

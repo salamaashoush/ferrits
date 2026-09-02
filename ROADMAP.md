@@ -1390,7 +1390,10 @@ framing rather than a chunked one.
 
 What is left of HTTP/2 itself is the cleartext server and node's event-shaped
 one, whose `stream` event carries a duplex and so waits on node's own stream
-classes. `NEXT-CRYPTO.md` carries the list.
+classes. Both are `Lower::Refused` in `src/api/http2.rs` carrying that reason,
+which is where the list lives now: `grep -rn "Lower::Refused" src/api/` is the
+inventory of what this project has decided not to build and why, and
+`Lower::Todo` beside it is what nobody has got to yet.
 
 **5. Parallelism.** The decision was yes, so this is the one that needs the rc
 encoding's negative half. Shared values get atomic counts and the positive path
@@ -1403,11 +1406,97 @@ re-entrant: `Promise.all`, `race` and `any` drive a nested loop today only
 because they can. Measure it against a parallel map over a large array, against
 rayon and against bun, not a microbenchmark.
 
+## The crypto and protocol decisions
+
+These settled `node:crypto`, `crypto.subtle`, `node:tls`, `node:https`,
+`node:http2` and `node:zlib`, and each cost a measurement. They are here rather
+than in a comment because the next change to any of those areas starts from
+them.
+
+**Trust anchors are the platform's.** Node bundles Mozilla's list at 69,632
+bytes in every binary and a list that goes stale between releases;
+`runtime/tls.c` reads the store the platform keeps up to date, in the order
+every other native toolchain looks. It is a divergence and it is named below;
+`ca` overrides it and then the two engines agree by construction.
+
+**One entry point per algorithm family, not one dispatcher.** A switch on which
+algorithm it is, is a branch the linker cannot resolve, and one arm of it
+reached `EVP_parse_public_key`, which walks every key method BoringSSL has: an
+AES-GCM program linked ML-KEM and ML-DSA at 929,512 bytes and links 229,448
+now. The algorithm is written out at every call, so the choice belongs where
+the rest of the compile-time decisions are.
+
+**Splitting a key generator by family saves nothing, and the rest of those
+splits do.** An Ed25519 program is 778,096 bytes and an RSA one 778,288,
+against 61,320 for one whose only key is a secret. What costs is `EVP_PKEY` at
+all: constructing one goes through the method table, and that table names every
+key method BoringSSL has, which is the mechanism above arriving by another
+door. The generators are still one per family, because the algorithm belongs
+where every other algorithm choice is, but do not expect the 717 KB back
+without an Ed25519 key that is 32 bytes rather than an `EVP_PKEY`, and then it
+is not the key the other API hands out.
+
+**Which algorithms are a run of bytes is one predicate.** `crypto::is_secret`
+exists because that list was written out in three places that disagreed. A name
+in two of the three was answered as a key pair by the checker and as one key by
+the runtime, and the program then released a record's two pointers out of a
+single key. It segfaulted where the key was dropped, several statements after
+the call that was wrong. A new algorithm goes in that one predicate.
+
+**A key is one struct under two surfaces.** `KeyObject` is a second `Ty` over
+the same `TsCryptoKey` rather than a second key, the way `Hash`/`Hmac` and
+`Cipher`/`Decipher` already share one: a key is an `EVP_PKEY` or a run of
+bytes whichever API produced it. What differs is the surface and the names the
+two APIs give an algorithm, `ed25519` against the `Ed25519` a `CryptoKey`
+answers.
+
+**A wrap is an export and an encrypt.** Both halves run in one work item rather
+than as two chained promises, because nothing between them is observable and
+the second would otherwise queue behind whatever the first settled in front of.
+AES-KW is `AES_wrap_key` and its inverse, which is not a cipher over a message:
+no iv, a whole number of eight-byte blocks in, eight bytes more out.
+
+**Every `crypto.subtle` operation goes to the threadpool**, because node
+settles a digest after the microtask queue has drained and a program that
+interleaves the two can see the difference. What does not is
+`createHash(a).update(b).digest()` written as one expression, which never
+builds the object: `Builder::one_shot_digest` reads the chain before the
+receiver is lowered and emits `EVP_Digest` instead, and two million 64-byte
+digests are 153 ms against node's 713.
+
+**zlib-ng over zlib, and its portable half over its vector one**, and neither
+brotli nor zstd. The first two are measured in `runtime/vendor/NOTICE`. The
+second pair were built here to be refused rather than waved off: brotli's
+encoder and decoder are 963,824 bytes over 35 translation units and zstd's
+583,296 over 26 plus a file of x86-64 assembly, against the 65,000 bytes
+zlib-ng costs a program. Fifteen zlib-ngs and nine, for formats nothing in this
+project's own path speaks.
+
+**nghttp2 over writing HTTP/2.** MIT with no linking condition, twenty-six
+plain C files, and 151,976 bytes linked. `runtime/vendor/NOTICE` again.
+
+**A name bound twice at a module's top level is a `SyntaxError` everywhere and
+was accepted here**, which is the direction the contract calls a bug: a program
+that does not run in node at all compiled and ran. `var` is the exception and
+only against another `var`. An overload set is not one: its signatures have no
+body, node never sees them, and counting them made every overload in the corpus
+an error.
+
 ## Divergences, named
 
 Every one of these is a place where the observable result is not node's. They
 are here rather than in a comment because the contract says an approximation
 that nobody wrote down is the failure mode, not the approximation.
+
+- **`getPackedSettings` does not warn where `maxHeaderSize` overwrites
+  `maxHeaderListSize`.** The two are one setting on the wire, id 6, and node
+  packs `maxHeaderSize` over the other, which this does too: the bytes are
+  identical. What node also does, and only where the two values differ, is
+  print `settings.maxHeaderSize overwrite settings.maxHeaderListSize` to
+  stderr through `process.emitWarning`. Reproducing that is a process warning
+  channel this compiler does not have, and refusing the call instead would have
+  refused `getPackedSettings(getDefaultSettings())`, which writes both with the
+  same value and is node's own first example.
 
 - **TLS trust anchors are the platform's, where node bundles Mozilla's.**
   Node ships the root list inside its binary, which is 69,632 bytes in every
@@ -1533,6 +1622,45 @@ that nobody wrote down is the failure mode, not the approximation.
 
 ## Traps that have already cost a day
 
+- A crypto helper answering its receiver must take a reference. `ts_hash_update`
+  and `ts_crypto_random_fill` both answer what they were given, and without the
+  dup the caller's release frees what the caller still holds.
+- BoringSSL and `cxxshim.cc` are not instrumented under `--sanitize`. A new C++
+  unit goes on the same footing.
+- A weak definition in an archive member does not pull that member in.
+  `cxxshim.cc`'s third symbol had to be strong, and the comment there says why.
+- `http.c` and `net.c` must not name anything in `tls.c`. Both are on every
+  program's path and `tls.c` reaches 1.2 MB of SSL layer. `http_shut` named
+  `ts_tlsctx_drop` for one commit, and a `node:zlib` program was 1,377,784
+  bytes rather than 242,808. The tables of function pointers in `net.h` and on
+  `TsHttp` are what keep the two apart.
+- `SSL_set1_host` on an address literal matches nothing. RFC 6066 says SNI
+  carries a name and never an address, and the certificate check is against the
+  `iPAddress` entries: `X509_VERIFY_PARAM_set1_ip_asc` is the other call.
+- A digest name BoringSSL lacks must not be approximated. No SHA-3, no BLAKE2.
+  Node has them; adding one is a divergence rather than a gap.
+- The compiler carries its runtime inside it. A new file under `runtime/` is
+  picked up by `build.rs`; a new *kind* of file needs its extension in the
+  filter. And a stale packed runtime is what a mysterious hang usually is:
+  `cargo build` is what repacks it.
+- A header name comparison has to fold both sides. `fold_eq` folded the stored
+  name against a `want` its comment promised was lower case, which was true of
+  every caller inside `http.c` and not of `Headers.get`, whose `want` is
+  whatever the program wrote: `h.get("CONTENT-TYPE")` answered null.
+- `process.versions` gets a key the day a library is linked and not before. A
+  program reads them to decide whether a codec or a cipher is there. Node
+  reports `nghttp3` and `ngtcp2` as the empty string whether or not its build
+  has them, which is the same mistake the other way round.
+- The C test scripts read the unit lists from `src/main.rs`. Both of them do,
+  and the include list and the vendored defines with them; the one that kept
+  its own copy stopped every runtime test linking the day zlib-ng arrived.
+- Ask what node *answers*, not what its documentation says, before deciding a
+  shape cannot be built. `getPeerCertificate` was written off as an object
+  whose field set varied per algorithm; every one of its nineteen keys is an
+  own key on every certificate and only the values differ, so one interned
+  shape is exact. `getUnpackedSettings` went the other way: the field set is
+  answerable and the key *order* is not, node assigning as it walks the
+  payload. Both took one `node -e` to settle and neither was guessable.
 - Build with `Copy` and let `rc.rs` prove the moves. Hand-writing
   `Operand::Move` leaves the source dropped as well.
 - `RValue::ToBits` on a counted value makes the conversion its last read, so

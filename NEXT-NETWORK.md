@@ -34,8 +34,10 @@ structural refusal away, and neither of those two is a network problem.
 3. `NEXT-IO.md`. The socket layer, the poller and the readiness contract. Stage
    4 is the watcher and its lifetime, stage 5 the HTTP server. HTTP/3 needs a
    UDP path through the same poller.
-4. `NEXT-CRYPTO.md`. What BoringSSL is already used for, and the rule about one
-   entry point per algorithm family rather than a dispatcher.
+4. `ROADMAP.md`, "The crypto and protocol decisions". What BoringSSL is already
+   used for, and the rule about one entry point per algorithm family rather than
+   a dispatcher. That section replaced `NEXT-CRYPTO.md`, whose list is now the
+   `Lower::Refused` lines in `src/api/`.
 5. `runtime/vendor/NOTICE`. Every vendored library, why it rather than the
    alternatives, and the measurement behind each. Read this before proposing a
    sixth.
@@ -295,8 +297,8 @@ by being `http.serve` with a record layer under it.
 
 ## The measurements that already exist
 
-Do not re-derive these. They are in `runtime/vendor/NOTICE`, `NEXT-CRYPTO.md`
-and `NEXT-HTTP.md` with their methods.
+Do not re-derive these. They are in `runtime/vendor/NOTICE`, `ROADMAP.md`'s
+"The crypto and protocol decisions" and `NEXT-HTTP.md` with their methods.
 
 - HTTP/2, 50,000 requests over loopback TLS, one client against three servers:
   tsllvm 100,705 / 219,058 / 238,663 req/s at depth 1 / 8 / 64; node 86,393 /
