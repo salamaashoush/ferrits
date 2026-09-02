@@ -321,8 +321,18 @@ pub fn set<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             return Ok((rv, Ty::Void, Repr::Int));
         }
         Ty::TypedArray(p) => p.tag(),
-        // A `number[]` is doubles, which is what the `F64` width reads.
-        Ty::Array(elem) if elem.is_num() => crate::ty::Prim::F64.tag(),
+        // A `number[]` holds its elements at whichever width the analysis
+        // chose for a numeric array, and that is not always the double this
+        // read `F64` for: under the integer representation the payload is
+        // eight-byte integers, so every element read as a double came back a
+        // denormal and `set([1, 2, 3])` wrote three zeroes.
+        Ty::Array(elem) if elem.is_num() => {
+            if b.a.elem_repr(elem) == Repr::Int {
+                crate::ty::Prim::I64.tag()
+            } else {
+                crate::ty::Prim::F64.tag()
+            }
+        }
         other => {
             return err(
                 b.file,

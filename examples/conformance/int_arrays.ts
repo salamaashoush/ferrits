@@ -75,3 +75,24 @@ console.log(a.find((x) => x > 0), a.findIndex((x) => x > 0));
 // An accumulator that is not the element type, and one that is.
 console.log(a.reduce((p, q) => p + q % 3, 0));
 console.log(a.map((x) => x + 1).reduce((p, q) => p > q ? p : q, -999));
+
+// `set` from a `number[]`, which is not the same payload the target has: a
+// numeric array holds its elements at whichever width the representation
+// chose, and reading eight-byte integers as doubles gave a denormal per
+// element and wrote zeroes. From another typed array it is a copy at one
+// width or a conversion at two.
+const target = new Uint8Array(6);
+target.set([1, 2, 3], 0);
+console.log(target.join(","));
+target.set([9, 8], 3);
+console.log(target.join(","));
+// Out of range wraps modulo the width, exactly as a store does.
+const wrapped = new Uint8Array(4);
+wrapped.set([255, 256, -1, 1.9], 0);
+console.log(wrapped.join(","));
+const wide = new Int32Array(4);
+wide.set([70000, -70000], 1);
+console.log(wide.join(","));
+const narrowed = new Uint8Array(4);
+narrowed.set(new Int32Array([300, 2]), 0);
+console.log(narrowed.join(","));
