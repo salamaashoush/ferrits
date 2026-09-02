@@ -176,6 +176,75 @@ const NODE_BUILTINS: &[&str] = &[
     "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib",
 ];
 
+/// Gives `export default <expression>` a name, before anything reads the file.
+///
+/// A default export is recorded by the name of the thing it exports, because
+/// what crosses a module boundary is a binding: `Export::var` is a `SymbolId`
+/// and an expression has none. So `export default { s: padStart }` was refused
+/// by name, which is two of the four things between this compiler and
+/// `dayjs/esm` and is one of the commonest shapes in published ES modules.
+///
+/// The rewrite is the one the program could have written:
+///
+/// ```js
+/// const <name> = { s: padStart };
+/// export default <name>;
+/// ```
+///
+/// Here rather than in a later pass, and this is the whole reason it is cheap:
+/// `SemanticBuilder` has not run yet, so it declares a real binding for the
+/// name and hands out a real `SymbolId`, and every pass downstream sees an
+/// ordinary named default export. Nothing else in the compiler learns a new
+/// shape. It is the same move `.json` already makes one level up, where a
+/// document becomes `const json = ...; export default json;` as text.
+///
+/// A function, a class or an identifier is left alone: each already names
+/// something, which is why those worked.
+fn name_default_exports<'a>(program: &mut Program<'a>, alloc: &'a Allocator) {
+    use oxc_ast::builder::AstBuilder;
+    let has_expr = program.body.iter().any(|s| {
+        matches!(s, Statement::ExportDefaultDeclaration(d) if d.declaration.is_expression())
+    });
+    if !has_expr {
+        return;
+    }
+    let ast = AstBuilder::new(alloc);
+    let mut out = oxc_allocator::Vec::with_capacity_in(program.body.len() + 1, &ast);
+    let mut n = 0usize;
+    for stmt in program.body.drain(..) {
+        let Statement::ExportDefaultDeclaration(d) = stmt else {
+            out.push(stmt);
+            continue;
+        };
+        let span = d.span;
+        let kind = d.unbox().declaration;
+        if !kind.is_expression() {
+            continue;
+        }
+        let expr = kind.into_expression();
+        // A name no source can collide with by accident, and one that reads as
+        // what it is where a diagnostic prints it.
+        let text: &'a str = alloc.alloc_str(&format!("default#{n}"));
+        let name = Ident::from_str_in(text, &ast);
+        n += 1;
+        let target = BindingPattern::new_binding_identifier(span, name, &ast);
+        let declarator =
+            VariableDeclarator::new(span, target, None, Some(expr), false, &ast);
+        let mut one = oxc_allocator::Vec::with_capacity_in(1, &ast);
+        one.push(declarator);
+        out.push(Statement::new_variable_declaration(
+            span,
+            VariableDeclarationKind::Const,
+            one,
+            false,
+            &ast,
+        ));
+        let read = Expression::new_identifier(span, name, &ast);
+        out.push(Statement::new_export_default_declaration(span, read.into(), &ast));
+    }
+    program.body = out;
+}
+
 /// A file's name with every extension taken off, so that `index.js` and
 /// `index.d.ts` are the same name and `router.js` and `index.d.ts` are not.
 fn stem(p: &Path) -> String {
@@ -1012,7 +1081,8 @@ impl<'a> Loader<'a> {
             source_type = source_type.with_module(true);
         }
         let t = Instant::now();
-        let parsed = Parser::new(self.alloc, source, source_type).parse();
+        let mut parsed = Parser::new(self.alloc, source, source_type).parse();
+        name_default_exports(&mut parsed.program, self.alloc);
         self.timing.parse += t.elapsed();
         let id = self.units.len() as FileId;
         if !parsed.diagnostics.is_empty() {
