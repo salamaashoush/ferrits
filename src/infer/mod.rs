@@ -1284,6 +1284,19 @@ pub struct Infer<'a> {
     /// A body is resolved in the file that wrote it, which is why the file it
     /// came from travels with it.
     aliases: Vec<HashMap<String, (FileId, &'a TSType<'a>)>>,
+    /// A namespace member's bare name, and the qualified one it stands for.
+    ///
+    /// `declare namespace dayjs { type ConfigType = ...; class Dayjs {} }`
+    /// puts those at `dayjs.ConfigType` and `dayjs.Dayjs`, and the bodies
+    /// inside the namespace write `Dayjs` unqualified, which is what its own
+    /// scope means. Resolution here is lazy and out of context, so the scope
+    /// cannot travel with the body; this is the rewrite instead.
+    ///
+    /// Only where the bare name is unambiguous: one namespace in the file
+    /// declaring it and no top-level type of that name. Two namespaces with a
+    /// member of the same name put nothing here, so the reference is refused
+    /// rather than answered with whichever was seen first.
+    ns_bare: Vec<HashMap<String, String>>,
     /// A `type X<T> = ...`, by name: which file declared it, its parameter
     /// list and its body. A generic alias is not resolved where it is written
     /// but where it is used, once per set of arguments.
@@ -1569,6 +1582,7 @@ fn analyze_once<'a>(
         file: 0,
         code: Vec::new(),
         aliases: vec![HashMap::default(); n],
+        ns_bare: vec![HashMap::default(); n],
         generic_aliases: vec![HashMap::default(); n],
         generic_shapes: vec![HashMap::default(); n],
         generic_fns: vec![HashMap::default(); n],

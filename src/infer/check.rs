@@ -1446,6 +1446,13 @@ impl<'a> Infer<'a> {
                 }
             }
             Statement::LabeledStatement(l) => self.tc_stmt(&l.body),
+            // A namespace holding only types is the declaration syntax that
+            // predates ES modules, and it contributes what an `interface`
+            // beside it does: `declare_types` has already registered its
+            // members under the name each is reachable by. One that is not
+            // `declare` has statements that run and is not this.
+            Statement::TSNamespaceDeclaration(m) if m.declare || self.graph.unit(self.file).declaration => {}
+            Statement::TSGlobalDeclaration(g) if g.declare || self.graph.unit(self.file).declaration => {}
             Statement::BreakStatement(_)
             | Statement::ContinueStatement(_)
             | Statement::EmptyStatement(_)

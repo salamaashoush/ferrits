@@ -774,19 +774,111 @@ impl<'a> Infer<'a> {
         crate::api::surface_name(&format!("{base}.{}", m.property.name))
     }
 
+    /// Every type declaration a file's top level holds, under the name it is
+    /// reachable by.
+    ///
+    /// A namespace is a prefix and nothing else here. `declare namespace N {
+    /// interface I {} }` puts `I` at `N.I`, and a dot is a character no
+    /// identifier has, so the tables below need no scope of their own and the
+    /// qualified name resolves through the same eight lookups a bare one does.
+    /// Nesting composes: `N.M.I` is the name after two prefixes.
+    ///
+    /// `declare global` carries no prefix, because that is what it means: the
+    /// members are the ones a program writes without qualifying them.
+    ///
+    /// Half of DefinitelyTyped is written this way, and `dayjs`'s own
+    /// `index.d.ts` is, which is why it reported `names no module this file
+    /// imported as a namespace` eight times.
+    fn type_decls(body: &'a [Statement<'a>]) -> Vec<(String, &'a Statement<'a>)> {
+        let mut out = Vec::new();
+        Self::collect_type_decls(body, "", &mut out);
+        out
+    }
+
+    /// `namespace Foo { ... }`, and `namespace Foo.Bar { ... }`, which is the
+    /// same declaration with the prefixes elided and arrives as one namespace
+    /// inside another.
+    fn collect_namespace(
+        m: &'a TSNamespaceDeclaration<'a>,
+        prefix: &str,
+        out: &mut Vec<(String, &'a Statement<'a>)>,
+    ) {
+        let inside = format!("{prefix}{}.", m.id.name);
+        match &m.body {
+            TSNamespaceDeclarationBody::TSModuleBlock(b) => {
+                Self::collect_type_decls(&b.body, &inside, out);
+            }
+            TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => {
+                Self::collect_namespace(inner, &inside, out);
+            }
+        }
+    }
+
+    fn collect_type_decls(
+        body: &'a [Statement<'a>],
+        prefix: &str,
+        out: &mut Vec<(String, &'a Statement<'a>)>,
+    ) {
+        for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
+            match stmt {
+                Statement::TSInterfaceDeclaration(d) => {
+                    out.push((format!("{prefix}{}", d.id.name), stmt));
+                }
+                Statement::TSTypeAliasDeclaration(d) => {
+                    out.push((format!("{prefix}{}", d.id.name), stmt));
+                }
+                Statement::TSNamespaceDeclaration(m) => {
+                    Self::collect_namespace(m, prefix, out);
+                }
+                // `declare global { interface Window {} }` carries no prefix,
+                // because that is what it means: the members are the ones a
+                // program writes without qualifying them.
+                Statement::TSGlobalDeclaration(g) => {
+                    Self::collect_type_decls(&g.body.body, prefix, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Registers every `interface` and `type` name before any body is
     /// resolved, so a type may refer to itself or to one declared later.
     pub(super) fn declare_types(&mut self, body: &'a [Statement<'a>]) {
         let file = self.file as usize;
         let cyclic = Self::cyclic_layout_aliases(body);
-        for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
+        let decls = Self::type_decls(body);
+        // The bare name each namespace member is reachable by from inside its
+        // own namespace, where that name means one thing. `ns_bare` says why
+        // this is a rewrite rather than a second registration: two names for
+        // one interface would be two layouts, and a layout compared by index
+        // has to be one.
+        let mut seen: HashMap<String, Option<String>> = HashMap::default();
+        for (name, _) in &decls {
+            match name.rsplit_once('.') {
+                Some((_, bare)) => {
+                    let e = seen.entry(bare.to_string()).or_insert_with(|| Some(name.clone()));
+                    if e.as_deref() != Some(name.as_str()) {
+                        *e = None;
+                    }
+                }
+                // A top-level name of its own wins the bare spelling outright.
+                None => {
+                    seen.insert(name.clone(), None);
+                }
+            }
+        }
+        for (bare, full) in seen {
+            if let Some(full) = full {
+                self.ns_bare[file].insert(bare, full);
+            }
+        }
+        for (name, stmt) in decls {
             match stmt {
                 // A generic declaration has no layout and no type of its own:
                 // `I<string>` and `I<number>` are two answers, and neither
                 // exists until something asks. So it is kept whole and
                 // instantiated where it is used.
                 Statement::TSInterfaceDeclaration(d) => {
-                    let name = d.id.name.as_str().to_string();
                     if d.type_parameters.is_some() {
                         self.generic_shapes[file].insert(name, (self.file, d));
                         continue;
@@ -796,7 +888,6 @@ impl<'a> Infer<'a> {
                     self.shape_by_name[file].insert(name, idx);
                 }
                 Statement::TSTypeAliasDeclaration(d) => {
-                    let name = d.id.name.as_str().to_string();
                     if let Some(ps) = &d.type_parameters {
                         let params = type_params_of(ps);
                         self.generic_aliases[file].insert(
@@ -852,12 +943,12 @@ impl<'a> Infer<'a> {
     fn cyclic_layout_aliases(body: &'a [Statement<'a>]) -> HashSet<String> {
         let mut names: Vec<String> = Vec::new();
         let mut bodies: Vec<&'a TSType<'a>> = Vec::new();
-        for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
+        for (name, stmt) in Self::type_decls(body) {
             let Statement::TSTypeAliasDeclaration(d) = stmt else { continue };
             if d.type_parameters.is_some() || !is_named_layout(&d.type_annotation) {
                 continue;
             }
-            names.push(d.id.name.as_str().to_string());
+            names.push(name);
             bodies.push(&d.type_annotation);
         }
         let edges: Vec<Vec<usize>> = bodies
@@ -895,12 +986,12 @@ impl<'a> Infer<'a> {
         // and resolved afterwards: a base may be declared below the interface
         // that extends it, so nothing here can assume an order.
         let mut bases: Vec<(u32, Vec<&'a TSInterfaceHeritage<'a>>, Span)> = Vec::new();
-        for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
+        for (name, stmt) in Self::type_decls(body) {
+            let name = name.as_str();
             // The reservation `declare_types` made for an alias that names
             // itself. It has no `extends` and no merging to do, both of which
             // belong to the interface below.
             if let Statement::TSTypeAliasDeclaration(d) = stmt {
-                let name = d.id.name.as_str();
                 let TSType::TSTypeLiteral(lit) = &d.type_annotation else { continue };
                 if !is_named_layout(&d.type_annotation) {
                     continue;
@@ -926,10 +1017,10 @@ impl<'a> Infer<'a> {
             // function type rather than a layout: the reserved shape stays
             // empty and the name answers the signature.
             if let Some(f) = self.call_signature(&d.body.body) {
-                self.call_ifaces[file].insert(d.id.name.as_str().to_string(), f);
+                self.call_ifaces[file].insert(name.to_string(), f);
                 continue;
             }
-            let idx = self.shape_by_name[file][d.id.name.as_str()];
+            let Some(&idx) = self.shape_by_name[file].get(name) else { continue };
             let methods = Self::all_methods(&d.body.body);
             let mut fields = self.signature_fields(&d.body.body);
             let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
@@ -2844,6 +2935,23 @@ impl<'a> Infer<'a> {
     }
 
 
+    /// Whether a name is one of this file's type declarations.
+    ///
+    /// Asked before a qualified name is resolved as one, so that a namespace
+    /// this file declares wins over the message about a namespace import, and
+    /// a name that is neither still gets that message.
+    fn knows_type(&self, name: &str, home: FileId) -> bool {
+        let file = home as usize;
+        self.generic_aliases[file].contains_key(name)
+            || self.generic_shapes[file].contains_key(name)
+            || self.a.enum_scope[file].contains_key(name)
+            || self.call_ifaces[file].contains_key(name)
+            || self.shape_by_name[file].contains_key(name)
+            || self.generic_classes[file].contains_key(name)
+            || self.aliases[file].contains_key(name)
+            || self.class_key_in(name, home).is_some()
+    }
+
     /// A type reference resolved against the file that is current.
     ///
     /// The name is a parameter rather than read off the node, because a
@@ -3295,6 +3403,12 @@ impl<'a> Infer<'a> {
                 self.err(r.span, why);
                 return Ty::Error;
             }
+            // A namespace member written the way its own namespace writes it,
+            // which is unqualified. `ns_bare` carries the rewrite and holds
+            // only the names exactly one namespace declares.
+            if let Some(full) = self.ns_bare[home as usize].get(&n).cloned() {
+                return self.type_ref(r, &full, home);
+            }
             self.err(r.span, format!("unknown type `{n}`"));
             Ty::Error
     }
@@ -3451,6 +3565,15 @@ impl<'a> Infer<'a> {
                 // names are not supported here" in a file that had them.
                 // zod's core reports that 220 times.
                 TSTypeName::QualifiedName(q) => {
+                    // `N.M.I`, where a namespace holds a namespace, is the
+                    // same name with two prefixes. Flattened whole, so the
+                    // depth is the declaration's rather than this compiler's.
+                    if let Some(flat) = dotted(&r.type_name) {
+                        if self.knows_type(&flat, self.file) {
+                            let here = self.file;
+                            return self.type_ref(r, &flat, here);
+                        }
+                    }
                     let TSTypeName::IdentifierReference(ns) = &q.left else {
                         self.err(r.span, "a qualified type name is one namespace deep here");
                         return Ty::Error;
@@ -6280,5 +6403,18 @@ impl Infer<'_> {
                 Ty::Error
             }
         }
+    }
+}
+
+/// A qualified type name as one dotted string, or nothing where a part of it
+/// is not a name. `N.M.I` is what a namespace inside a namespace declares its
+/// member under, and a dot is a character no identifier has.
+fn dotted(t: &TSTypeName<'_>) -> Option<String> {
+    match t {
+        TSTypeName::IdentifierReference(id) => Some(id.name.as_str().to_string()),
+        TSTypeName::QualifiedName(q) => {
+            Some(format!("{}.{}", dotted(&q.left)?, q.right.name))
+        }
+        _ => None,
     }
 }
