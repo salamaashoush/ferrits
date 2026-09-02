@@ -70,10 +70,12 @@ export type { DrawTextureOptions, FontOptions } from "./assets";
 export { audio, Sound, Music, Wave, Stream } from "./sound";
 export type { PlayOptions } from "./sound";
 
-export { Camera, Camera3D, Model, Mesh, draw3d, Projection } from "./scene";
+export { Camera, Camera3D, Model, Mesh, draw3d, collide3d, Projection } from "./scene";
 export type { DrawModelOptions } from "./scene";
 
 export { gui, TextBuffer, Result } from "./gui";
+
+export { files } from "./files";
 export type { TextResult, DropdownResult, ListResult } from "./gui";
 
 // The plain structs raylib carries that this layer does not wrap in a class of

@@ -201,6 +201,45 @@ class Draw {
   /// is keeping up and red where it is not.
   fps(at: Vector2): void { textmod.drawFPS(at.x, at.y); }
 
+  // ------------------------------------------------------------- splines
+
+  /// A smooth curve through a `Float32Array` of `x, y` pairs. `kind` picks
+  /// which curve: `"linear"` joins them, `"basis"` is a B-spline that stays
+  /// inside the hull, `"catmull"` passes through every point, and the two
+  /// Bezier forms read control points out of the run.
+  ///
+  /// The flat array is the point: a `Vector2[]` would be an object per control
+  /// point, and this is already exactly what raylib's `Vector2 *` is.
+  spline(points: Float32Array, color: Color, thickness = 2,
+         kind: "linear" | "basis" | "catmull" | "bezierQuad" | "bezierCubic"
+           = "catmull"): void {
+    const n = points.length / 2;
+    if (kind === "linear") shapes.drawSplineLinear(points, n, thickness, color);
+    else if (kind === "basis") shapes.drawSplineBasis(points, n, thickness, color);
+    else if (kind === "bezierQuad") shapes.drawSplineBezierQuadratic(points, n, thickness, color);
+    else if (kind === "bezierCubic") shapes.drawSplineBezierCubic(points, n, thickness, color);
+    else shapes.drawSplineCatmullRom(points, n, thickness, color);
+  }
+
+  // -------------------------------------------------------- the modes
+
+  /// Draw into a rectangle and nowhere else. What a scrolling panel needs, and
+  /// what an immediate-mode UI clips its contents with.
+  clip(area: Rectangle, fn: () => void): void {
+    core.beginScissorMode(area.x, area.y, area.width, area.height);
+    fn();
+    core.endScissorMode();
+  }
+
+  /// Draw with a different blend. `BlendMode` in `tsllvm:gfx/raylib` names
+  /// them: `BLEND_ADDITIVE` is what makes a particle glow, `BLEND_MULTIPLIED`
+  /// what makes a shadow.
+  blend(mode: number, fn: () => void): void {
+    core.beginBlendMode(mode);
+    fn();
+    core.endBlendMode();
+  }
+
   // -------------------------------------------------------------- collision
 
   /// Whether a point is inside a shape. Here rather than on `Rectangle`

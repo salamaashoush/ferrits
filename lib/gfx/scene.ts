@@ -276,3 +276,36 @@ class Draw3D {
 }
 
 export const draw3d = new Draw3D();
+
+/// Collision in three dimensions: what a click picks and what a bullet hits.
+///
+/// A `RayCollision` says whether it hit, how far along the ray, and the point
+/// and normal there, which is everything a response needs.
+class Collide3D {
+  spheres(a: Vector3, ra: number, b: Vector3, rb: number): boolean {
+    return models.checkCollisionSpheres(a, ra, b, rb);
+  }
+  boxes(a: T.BoundingBox, b: T.BoundingBox): boolean {
+    return models.checkCollisionBoxes(a, b);
+  }
+  boxSphere(box: T.BoundingBox, at: Vector3, radius: number): boolean {
+    return models.checkCollisionBoxSphere(box, at, radius);
+  }
+  raySphere(ray: T.Ray, at: Vector3, radius: number): T.RayCollision {
+    return models.getRayCollisionSphere(ray, at, radius);
+  }
+  rayBox(ray: T.Ray, box: T.BoundingBox): T.RayCollision {
+    return models.getRayCollisionBox(ray, box);
+  }
+  rayMesh(ray: T.Ray, mesh: Mesh, transform: Matrix): T.RayCollision {
+    return models.getRayCollisionMesh(ray, mesh.raw, transform);
+  }
+  rayTriangle(ray: T.Ray, a: Vector3, b: Vector3, c: Vector3): T.RayCollision {
+    return models.getRayCollisionTriangle(ray, a, b, c);
+  }
+  rayQuad(ray: T.Ray, a: Vector3, b: Vector3, c: Vector3, d: Vector3): T.RayCollision {
+    return models.getRayCollisionQuad(ray, a, b, c, d);
+  }
+}
+
+export const collide3d = new Collide3D();

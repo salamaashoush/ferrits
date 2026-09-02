@@ -4439,7 +4439,29 @@ impl<'a> Infer<'a> {
                     continue;
                 }
                 let t = match &d.type_annotation {
-                    Some(a) => Some(self.resolve(&a.type_annotation)),
+                    // Quietly, and only where nothing was reported. This runs
+                    // before the file is walked, so an annotation naming
+                    // something the file has not reached yet -- `typeof label`
+                    // above its own `const label`, an intersection of two
+                    // interfaces not yet defined -- resolves to a recovery
+                    // type and an error nobody can act on. What it is for is
+                    // the ordinary annotation; the rest waits for
+                    // `tc_var_decl`, which is where it was always answered.
+                    Some(a) => {
+                        let before = self.errors.len();
+                        let t = self.resolve(&a.type_annotation);
+                        if self.errors.len() == before {
+                            Some(t)
+                        } else {
+                            // Whatever it could not resolve, `tc_var_decl`
+                            // will resolve when the file is walked, and will
+                            // report it there if it still cannot. Recording
+                            // the recovery type here would be a wrong answer
+                            // and reporting from here a duplicate.
+                            self.errors.truncate(before);
+                            None
+                        }
+                    }
                     None => match &d.init {
                         Some(Expression::NewExpression(n)) => match &n.callee {
                             Expression::Identifier(c) => {
