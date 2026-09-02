@@ -1323,6 +1323,10 @@ pub struct Infer<'a> {
     /// rewrites into itself has no fixed point. TypeScript bounds the same
     /// thing and reports TS2589 for it; this bounds it and names the alias.
     alias_depth: usize,
+    /// The aliases whose bodies are being rewritten right now, by the file
+    /// that wrote each. An alias reached while it is already in here names
+    /// itself, which is the refusal rather than the depth bound.
+    expanding: HashSet<(FileId, String)>,
     shape_by_name: Vec<HashMap<String, u32>>,
     /// An interface whose whole body is a call signature, which is a function
     /// type written the long way. It has no layout, so the name answers the
@@ -1534,6 +1538,7 @@ fn analyze_once<'a>(
         instantiations: HashMap::default(),
         type_params: Vec::new(),
         alias_depth: 0,
+        expanding: HashSet::default(),
         shape_by_name: vec![HashMap::default(); n],
         call_ifaces: vec![HashMap::default(); n],
         exports: vec![HashMap::default(); n],

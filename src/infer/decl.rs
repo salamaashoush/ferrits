@@ -811,7 +811,7 @@ impl<'a> Infer<'a> {
                     // interned by its fields, so `type A = { x: number }` and
                     // `type B = { x: number }` are one layout and one offset,
                     // which is what makes them assignable to each other.
-                    if is_named_layout(&d.type_annotation) && names_itself(&d.type_annotation, &name)
+                    if is_named_layout(&d.type_annotation) && mentions_name(&d.type_annotation, &name)
                     {
                         let idx = self.a.shapes.len() as u32;
                         self.a
@@ -2660,10 +2660,29 @@ impl<'a> Infer<'a> {
                 // An alias written in another file names types in that file's
                 // scope, so it is resolved there rather than here.
                 if let Some((from, body)) = self.aliases[file].get(&n).copied() {
+                    // An alias is a rewrite, so one that rewrites into itself
+                    // has no fixed point. Caught by name, because the depth
+                    // bound in `resolve` catches it 64 rewrites later and
+                    // blames whatever type is standing there: Hono's
+                    // `JSONPrimitive` is `string | boolean | number | null`
+                    // and was reported four times for the recursion in
+                    // `JSONArray` beside it.
+                    if !self.expanding.insert((from, n.clone())) {
+                        self.err(
+                            r.span,
+                            format!(
+                                "`{n}` expands into itself: an alias is a rewrite \
+                                 rather than a layout, so one that names itself has \
+                                 no answer to settle on"
+                            ),
+                        );
+                        return Ty::Void;
+                    }
                     let save = self.file;
                     self.file = from;
                     let t = self.resolve(body);
                     self.file = save;
+                    self.expanding.remove(&(from, n));
                     return t;
                 }
                 // The names this compiler gives types of its own, after every
@@ -4958,39 +4977,32 @@ fn has_field_inits(class: &Class<'_>) -> bool {
 /// Whether this type names `want` anywhere inside it.
 ///
 /// What it decides is whether an alias for an object type has to reserve its
-/// layout before resolving its body. Deliberately syntactic and over the
-/// shapes an alias body is written in: a name it does not reach is one more
-/// rewrite, which is what the alias already was.
+/// layout before resolving its body, generic or not. Deliberately syntactic:
+/// a name this does not reach is one more rewrite, which is what the alias
+/// already was.
+///
+/// The walk is the generated visitor rather than a hand-written match, so a
+/// type position nobody thought of is covered rather than answered `false`. A
+/// method signature and a function type were two it used to miss, and missing
+/// one is a depth-bound error at every node the expansion reached by then.
 fn mentions_name(t: &TSType<'_>, want: &str) -> bool {
-    match t {
-        TSType::TSTypeReference(r) => {
-            if let TSTypeName::IdentifierReference(id) = &r.type_name {
-                if id.name == want {
-                    return true;
+    struct Finder<'n> {
+        want: &'n str,
+        found: bool,
+    }
+    impl<'a> oxc_ast_visit::Visit<'a> for Finder<'_> {
+        fn visit_ts_type_reference(&mut self, it: &TSTypeReference<'a>) {
+            if let TSTypeName::IdentifierReference(id) = &it.type_name {
+                if id.name == self.want {
+                    self.found = true;
                 }
             }
-            r.type_arguments
-                .as_ref()
-                .is_some_and(|a| a.params.iter().any(|p| mentions_name(p, want)))
+            oxc_ast_visit::walk::walk_ts_type_reference(self, it);
         }
-        TSType::TSArrayType(a) => mentions_name(&a.element_type, want),
-        TSType::TSParenthesizedType(p) => mentions_name(&p.type_annotation, want),
-        TSType::TSUnionType(u) => u.types.iter().any(|x| mentions_name(x, want)),
-        TSType::TSIntersectionType(i) => i.types.iter().any(|x| mentions_name(x, want)),
-        TSType::TSTupleType(tp) => tp.element_types.iter().any(|e| match e {
-            TSTupleElement::TSRestType(r) => mentions_name(&r.type_annotation, want),
-            TSTupleElement::TSOptionalType(o) => mentions_name(&o.type_annotation, want),
-            other => other.as_ts_type().is_some_and(|x| mentions_name(x, want)),
-        }),
-        TSType::TSTypeLiteral(l) => l.members.iter().any(|m| match m {
-            TSSignature::TSPropertySignature(p) => p
-                .type_annotation
-                .as_ref()
-                .is_some_and(|a| mentions_name(&a.type_annotation, want)),
-            _ => false,
-        }),
-        _ => false,
     }
+    let mut f = Finder { want, found: false };
+    oxc_ast_visit::Visit::visit_ts_type(&mut f, t);
+    f.found
 }
 
 fn js_key_order(names: Vec<String>) -> Vec<String> {
@@ -5253,28 +5265,6 @@ fn is_named_layout(t: &TSType<'_>) -> bool {
                 TSSignature::TSPropertySignature(_) | TSSignature::TSMethodSignature(_)
             )
         })
-}
-
-/// Whether a type's body names one particular type, which for an alias's own
-/// name means the alias is recursive.
-fn names_itself(t: &TSType<'_>, name: &str) -> bool {
-    struct Finder<'n> {
-        name: &'n str,
-        found: bool,
-    }
-    impl<'a> oxc_ast_visit::Visit<'a> for Finder<'_> {
-        fn visit_ts_type_reference(&mut self, it: &TSTypeReference<'a>) {
-            if let TSTypeName::IdentifierReference(id) = &it.type_name {
-                if id.name == self.name {
-                    self.found = true;
-                }
-            }
-            oxc_ast_visit::walk::walk_ts_type_reference(self, it);
-        }
-    }
-    let mut f = Finder { name, found: false };
-    oxc_ast_visit::Visit::visit_ts_type(&mut f, t);
-    f.found
 }
 
 pub(super) fn type_params_of<'a>(
