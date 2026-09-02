@@ -443,6 +443,7 @@ macro_rules! t {
     ($r:expr, Void) => { Ty::Void };
     ($r:expr, Never) => { Ty::Never };
     ($r:expr, Stats) => { Ty::Stats };
+    ($r:expr, Dirent) => { Ty::Dirent };
     ($r:expr, Stdio) => { Ty::Stdio };
     ($r:expr, Console) => { Ty::Console };
     ($r:expr, Date) => { Ty::Date };
@@ -736,6 +737,7 @@ mod proxy;
 mod reflect;
 mod regexp;
 mod set;
+mod dirent;
 mod stats;
 mod stdio;
 mod stream;
@@ -809,6 +811,7 @@ static TABLES: &[&[Member]] = &[
     regexp::MEMBERS,
     set::MEMBERS,
     stats::MEMBERS,
+    dirent::MEMBERS,
     stdio::MEMBERS,
     stream::MEMBERS,
     string::MEMBERS,
@@ -951,7 +954,7 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     ("dgram", &["Socket"]),
     ("diagnostics_channel", &["Channel"]),
     ("events", &["EventEmitter"]),
-    ("fs", &["Stats", "WriteStream"]),
+    ("fs", &["Dirent", "Stats", "WriteStream"]),
     ("http", &["CloseEvent", "MessageEvent", "Server", "WebSocket"]),
     ("https", &["Server"]),
     ("net", &["Server", "Socket"]),

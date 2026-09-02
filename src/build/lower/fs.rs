@@ -182,9 +182,10 @@ pub fn readdir<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let path = path_of(b, &cx, cx.name())?;
     let opts = arg_at(&cx, 1);
     let recursive = b.literal_flag(opts, "recursive", cx.span)?;
-    let out = Ty::Array(Box::new(Ty::Str));
+    let typed = b.literal_flag(opts, "withFileTypes", cx.span)?;
+    let out = cx.ty.clone();
     let rv = b.rt_call(
-        "ts_readdir",
+        if typed { "ts_readdir_types" } else { "ts_readdir" },
         vec![path, Operand::Const(Const::Bool(recursive))],
         out.clone(),
         Repr::F64,

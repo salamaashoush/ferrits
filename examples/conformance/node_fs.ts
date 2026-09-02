@@ -12,6 +12,7 @@
 // half of `fs` a program used, and the messages below are what holds the two
 // together.
 import * as fs from "node:fs";
+import type { Dirent } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -124,6 +125,22 @@ fs.writeFileSync(join(base, "w/x/two.txt"), "");
 fs.writeFileSync(join(base, "w/x/y/three.txt"), "");
 console.log(fs.readdirSync(join(base, "w"), { recursive: true }).join(","));
 console.log(fs.readdirSync(join(base, "w/x/y"), { recursive: true }).join(","));
+
+// `{ withFileTypes: true }`, which answers a `Dirent` each rather than a name.
+// The kind comes back with the entry, so asking one costs nothing beyond the
+// name; a `Stats` for each would be a syscall per entry.
+const kind = (e: Dirent): string =>
+  e.isDirectory() ? "d" : e.isSymbolicLink() ? "l" : e.isFile() ? "f" : "?";
+const typed = fs.readdirSync(join(base, "w"), { withFileTypes: true });
+console.log(typed.map((e) => `${e.name}:${kind(e)}`).join(","));
+console.log(typed.every((e) => e.parentPath === join(base, "w")));
+// Both together: the name stays bare and the directory it was found in goes on
+// `parentPath`, which under a walk is that directory and not the root.
+const both = fs.readdirSync(join(base, "w"), { withFileTypes: true, recursive: true });
+console.log(both.map((e) => e.name).join(","));
+console.log(both.map((e) => e.parentPath.replaceAll(base, "<dir>")).join(","));
+console.log(both.filter((e) => e.isFIFO() || e.isSocket()
+                        || e.isBlockDevice() || e.isCharacterDevice()).length);
 
 // `statSync` asked as a question rather than as an answer. Only a missing
 // path answers nothing; everything else still throws.

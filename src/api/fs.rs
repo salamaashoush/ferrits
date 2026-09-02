@@ -28,9 +28,10 @@ members! {
         opt2 appendFileSync(Str, _, _) -> _ from write_file_ty =
             Lower::Custom(crate::build::lower::fs::append_file);
         fn existsSync(Str) -> Bool = Lower::Rt("ts_exists", &[At(0)]);
-        // `{ recursive: true }` is read at the call, because it decides which of
-        // two walks this is rather than being carried into one.
-        opt1 readdirSync(Str, Opts) -> [Str] =
+        // Both options are read at the call. `recursive` decides which of two
+        // walks this is, and `withFileTypes` decides what the walk answers, so
+        // neither can be carried into one helper as a value.
+        opt1 readdirSync(Str, Opts) -> _ from readdir_ty =
             Lower::Custom(crate::build::lower::fs::readdir);
 
         // `{ recursive: true }` is read at the call, because it decides which
@@ -355,4 +356,17 @@ fn stat_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         Some("false") => stats.opt(),
         _ => stats,
     })
+}
+
+/// What `readdirSync` answers: the names, or a `Dirent` each where the call
+/// asked for the types.
+fn readdir_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    if r.args().is_empty() {
+        return Err("`readdirSync` needs a path".into());
+    }
+    let elem = match r.written_opt(1, "withFileTypes").as_deref() {
+        Some("true") => Ty::Dirent,
+        _ => Ty::Str,
+    };
+    Ok(Ty::Array(Box::new(elem)))
 }

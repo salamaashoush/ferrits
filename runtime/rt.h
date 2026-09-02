@@ -115,6 +115,7 @@ enum {
   TS_OBJ_TIMEOUT = 0x72,
   TS_OBJ_EVENT = 0x76,
   TS_OBJ_TARGET = 0x77,
+  TS_OBJ_DIRENT = 0x78,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

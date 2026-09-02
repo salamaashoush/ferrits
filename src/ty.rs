@@ -322,6 +322,14 @@ pub enum Ty {
     /// completion on the loop thread like any other value a pool thread's work
     /// produces.
     Stats,
+    /// One entry of a directory: its name, the directory it was found in, and
+    /// the kind `readdir` reported with it. What `readdirSync` answers under
+    /// `withFileTypes`.
+    ///
+    /// Not a `Stats`. `readdir` hands back the kind with the entry, so a
+    /// `Dirent` costs nothing beyond the name, where a `Stats` for each would
+    /// be a syscall per entry for something the directory already said.
+    Dirent,
     /// An open descriptor with an owner. `open` answers one, `close` gives the
     /// descriptor back, and dropping the last reference closes it too, so a
     /// handle cannot outlive its file the way a bare number can.
@@ -1118,6 +1126,7 @@ impl std::fmt::Display for Ty {
             Ty::Controller => f.write_str("AbortController"),
             Ty::Signal => f.write_str("AbortSignal"),
             Ty::Stats => f.write_str("Stats"),
+            Ty::Dirent => f.write_str("Dirent"),
             Ty::Date => f.write_str("Date"),
             Ty::Stdio => f.write_str("WriteStream"),
             Ty::Console => f.write_str("Console"),
@@ -1281,6 +1290,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Stdio, Some("WriteStream.prototype"), ("ts_stdio_dup", "ts_stdio_drop"), "@ts_elem_stdio"),
     b(Ty::Date, Some("Date.prototype"), ("ts_date_dup", "ts_date_drop"), "@ts_elem_date"),
     b(Ty::Stats, Some("Stats.prototype"), ("ts_stats_dup", "ts_stats_drop"), "@ts_elem_stats"),
+    b(Ty::Dirent, Some("Dirent.prototype"), ("ts_dirent_dup", "ts_dirent_drop"), "@ts_elem_dirent"),
     b(Ty::FileHandle, Some("FileHandle.prototype"), ("ts_fh_dup", "ts_fh_drop"), "@ts_elem_fh"),
     b(Ty::Socket, Some("Socket.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
     b(Ty::Listener, Some("Listener.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),

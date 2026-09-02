@@ -2735,6 +2735,10 @@ impl<'a> Infer<'a> {
                     // constructor, so naming one in an annotation is all a
                     // program can do with the name.
                     "Stats" | "BigIntStats" => return Ty::Stats,
+                    // The same: `readdir` under `withFileTypes` is where one
+                    // comes from, so naming it in an annotation is all a
+                    // program can do with the name.
+                    "Dirent" => return Ty::Dirent,
                     "Date" => return Ty::Date,
                     "WriteStream" | "ReadStream" => return Ty::Stdio,
                     "Console" => return Ty::Console,

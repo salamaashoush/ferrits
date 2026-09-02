@@ -214,6 +214,76 @@ void ts_stats_drop(TsStats *s) {
 
 TS_ELEM_OPS(ts_elem_stats, TsStats, ts_stats_dup, ts_stats_drop);
 
+// ------------------------------------------------------------------ Dirent
+//
+// What `readdir` answers under `withFileTypes`. Three things: the name, the
+// directory it was found in, and its kind.
+//
+// The kind is the `S_IFMT` bits rather than a `Stats`, because that is all
+// `readdir` itself reports: `d_type` comes back with the entry and costs
+// nothing, where a `Stats` for each name would be a `stat` per entry. Where
+// the filesystem does not fill it in -- some do not, and answer `DT_UNKNOWN`
+// -- one `lstat` for that entry is what fills the gap.
+typedef struct TsDirent {
+  int32_t rc;
+  int32_t kind;
+  // The `S_IFMT` bits, which is what every `isX()` question reads.
+  int32_t mode;
+  int32_t pad;
+  TsString *name;
+  TsString *parent;
+} TsDirent;
+
+static TsDirent *dirent_new(const char *name, const char *parent, int mode) {
+  TsDirent *d = ts_alloc((int64_t)sizeof(TsDirent));
+  d->rc = 1;
+  d->kind = TS_OBJ_DIRENT;
+  d->mode = mode;
+  d->pad = 0;
+  d->name = ts_str_new_lit(name);
+  d->parent = ts_str_new_lit(parent);
+  return d;
+}
+
+void ts_dirent_dup(TsDirent *d) {
+  if (!d || d->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (d->rc < 0) rc_fail("dup of a Dirent whose count is already negative", d);
+  if (d->kind != TS_OBJ_DIRENT)
+    rc_fail("dup of a Dirent with a corrupt kind, probably already freed", d);
+#endif
+  d->rc++;
+}
+
+void ts_dirent_drop(TsDirent *d) {
+  if (!d || d->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (d->rc < 0) rc_fail("drop of a Dirent whose count is already negative", d);
+  if (d->kind != TS_OBJ_DIRENT)
+    rc_fail("drop of a Dirent with a corrupt kind, probably already freed", d);
+#endif
+  if (--d->rc > 0) return;
+  ts_str_drop(d->name);
+  ts_str_drop(d->parent);
+  ts_free(d, (int64_t)sizeof(TsDirent));
+}
+
+TS_ELEM_OPS(ts_elem_dirent, TsDirent, ts_dirent_dup, ts_dirent_drop);
+
+TsString *ts_dirent_name(TsDirent *d) {
+  ts_str_dup(d->name);
+  return d->name;
+}
+
+TsString *ts_dirent_parent(TsDirent *d) {
+  ts_str_dup(d->parent);
+  return d->parent;
+}
+
+int32_t ts_dirent_mode_is(TsDirent *d, int64_t ifmt) {
+  return (d->mode & S_IFMT) == (int)ifmt;
+}
+
 // -------------------------------------------------------------- FileHandle
 
 typedef struct TsFileHandle {
@@ -1736,12 +1806,36 @@ void ts_write_file(TsString *path, TsString *data, int32_t append) {
 
 int32_t ts_exists(TsString *path) { return access(tsi_cstr(path), F_OK) == 0; }
 
-// One directory's names, sorted, as a `char **` the caller frees. `*out_n` is
-// how many; a failure answers NULL having set `*err` to the reason.
+// One entry: the name, and the kind `readdir` reported with it.
 //
-// Split out of `ts_readdir` because the recursive form reads a directory per
-// level and needs the same sort and the same error each time.
-static char **dir_names(const char *p, size_t *out_n, int *err) {
+// The kind is carried because `withFileTypes` wants it and it arrives free:
+// asking `lstat` per entry afterwards is a syscall per name for something the
+// directory already said. `DT_UNKNOWN` is what a filesystem that does not fill
+// it in answers, and that is the one case that pays for a `lstat`.
+typedef struct {
+  char *name;
+  unsigned char type;
+} DirEntry;
+
+static int entry_cmp(const void *a, const void *b) {
+  const DirEntry *x = a;
+  const DirEntry *y = b;
+  return strcmp(x->name, y->name);
+}
+
+static void entries_free(DirEntry *e, size_t n) {
+  for (size_t i = 0; i < n; i++) free(e[i].name);
+  free(e);
+}
+
+// The kind of one entry, defined with the `Dirent` walk below and used by both.
+static int entry_mode(const char *dir, const char *name, int d_type);
+
+// One directory's entries, sorted. A failure answers NULL having set `*err`.
+//
+// Split out because both walks below read a directory per level and need the
+// same sort and the same error each time.
+static DirEntry *dir_entries(const char *p, size_t *out_n, int *err) {
   *err = 0;
   DIR *d = opendir(p);
   if (!d) {
@@ -1749,8 +1843,8 @@ static char **dir_names(const char *p, size_t *out_n, int *err) {
     return NULL;
   }
   size_t cap = 16, n = 0;
-  char **names = malloc(cap * sizeof *names);
-  if (!names) {
+  DirEntry *out = malloc(cap * sizeof *out);
+  if (!out) {
     closedir(d);
     *err = ENOMEM;
     return NULL;
@@ -1760,29 +1854,33 @@ static char **dir_names(const char *p, size_t *out_n, int *err) {
   while ((e = readdir(d))) {
     if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
     if (n == cap) {
-      char **bigger = realloc(names, cap * 2 * sizeof *names);
+      DirEntry *bigger = realloc(out, cap * 2 * sizeof *out);
       if (!bigger) break;
-      names = bigger;
+      out = bigger;
       cap *= 2;
     }
-    names[n] = strdup(e->d_name);
-    if (!names[n]) break;
+    out[n].name = strdup(e->d_name);
+    if (!out[n].name) break;
+#ifdef DT_UNKNOWN
+    out[n].type = e->d_type;
+#else
+    out[n].type = 0;
+#endif
     n++;
     errno = 0;
   }
   *err = errno;
   closedir(d);
   if (*err) {
-    for (size_t i = 0; i < n; i++) free(names[i]);
-    free(names);
+    entries_free(out, n);
     return NULL;
   }
   // Node's order, which is not the directory's: libuv sorts the names with
   // `strcmp`, so handing back the order the filesystem stored them in is a
   // different line on another machine.
-  qsort(names, n, sizeof *names, name_cmp);
+  qsort(out, n, sizeof *out, entry_cmp);
   *out_n = n;
-  return names;
+  return out;
 }
 
 // `{ recursive: true }`, which node walks **breadth first**: the whole of one
@@ -1795,7 +1893,7 @@ static void readdir_deep(TsArray *out, const char *root, const char *prefix,
   if (prefix[0]) snprintf(here, sizeof here, "%s/%s", root, prefix);
   else snprintf(here, sizeof here, "%s", root);
   size_t n = 0;
-  char **names = dir_names(here, &n, err);
+  DirEntry *names = dir_entries(here, &n, err);
   if (!names) return;
   // The directories at this level, kept for the next pass so that the whole of
   // this one is answered first.
@@ -1803,27 +1901,96 @@ static void readdir_deep(TsArray *out, const char *root, const char *prefix,
   size_t deep = 0;
   for (size_t i = 0; i < n; i++) {
     char rel[4096];
-    if (prefix[0]) snprintf(rel, sizeof rel, "%s/%s", prefix, names[i]);
-    else snprintf(rel, sizeof rel, "%s", names[i]);
+    if (prefix[0]) snprintf(rel, sizeof rel, "%s/%s", prefix, names[i].name);
+    else snprintf(rel, sizeof rel, "%s", names[i].name);
     TsString *str = ts_str_new_lit(rel);
     memcpy(ts_array_push_slot(out), &str, 8);
-    char full[4096];
-    snprintf(full, sizeof full, "%s/%s", here, names[i]);
-    struct stat st;
-    // `lstat`, so a symbolic link to a directory is a name and not a level:
-    // following one is how a walk finds a cycle.
-    if (deeper && lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+    // A symbolic link to a directory is a name and not a level: following one
+    // is how a walk finds a cycle. `entry_mode` reports the link itself for
+    // the same reason `lstat` would.
+    if (deeper && S_ISDIR(entry_mode(here, names[i].name, names[i].type))) {
       deeper[deep] = strdup(rel);
       if (deeper[deep]) deep++;
     }
-    free(names[i]);
   }
-  free(names);
+  entries_free(names, n);
   for (size_t i = 0; i < deep; i++) {
     if (!*err) readdir_deep(out, root, deeper[i], err);
     free(deeper[i]);
   }
   free(deeper);
+}
+
+// The kind of one entry, from `readdir` where the filesystem filled it in and
+// from `lstat` where it did not. `DT_UNKNOWN` is not rare enough to ignore:
+// some filesystems answer it for everything.
+static int entry_mode(const char *dir, const char *name, int d_type) {
+  switch (d_type) {
+#ifdef DT_DIR
+    case DT_DIR: return S_IFDIR;
+    case DT_REG: return S_IFREG;
+    case DT_LNK: return S_IFLNK;
+    case DT_FIFO: return S_IFIFO;
+    case DT_SOCK: return S_IFSOCK;
+    case DT_CHR: return S_IFCHR;
+    case DT_BLK: return S_IFBLK;
+#endif
+    default: break;
+  }
+  char full[4096];
+  snprintf(full, sizeof full, "%s/%s", dir, name);
+  struct stat st;
+  if (lstat(full, &st) != 0) return 0;
+  return st.st_mode & S_IFMT;
+}
+
+// One directory's entries as `Dirent`s, sorted the way the names are. The two
+// walks below share it, and the recursive one carries the directory each entry
+// was found in rather than folding it into the name: node puts the path on
+// `parentPath` and leaves `name` bare.
+static void dirent_level(TsArray *out, const char *dir, char ***dirs,
+                         size_t *dirs_n, int *err) {
+  size_t n = 0;
+  DirEntry *names = dir_entries(dir, &n, err);
+  if (!names) return;
+  for (size_t i = 0; i < n; i++) {
+    int mode = entry_mode(dir, names[i].name, names[i].type);
+    TsDirent *d = dirent_new(names[i].name, dir, mode);
+    memcpy(ts_array_push_slot(out), &d, 8);
+    if (dirs && S_ISDIR(mode)) {
+      char full[4096];
+      snprintf(full, sizeof full, "%s/%s", dir, names[i].name);
+      char **bigger = realloc(*dirs, (*dirs_n + 1) * sizeof **dirs);
+      if (bigger) {
+        *dirs = bigger;
+        (*dirs)[*dirs_n] = strdup(full);
+        if ((*dirs)[*dirs_n]) (*dirs_n)++;
+      }
+    }
+  }
+  entries_free(names, n);
+}
+
+TsArray *ts_readdir_types(TsString *path, int32_t recursive) {
+  const char *p = tsi_cstr(path);
+  TsArray *out = ts_array_new(8, 0, &ts_elem_dirent);
+  int err = 0;
+  char **dirs = NULL;
+  size_t dirs_n = 0, at = 0;
+  dirent_level(out, p, recursive ? &dirs : NULL, &dirs_n, &err);
+  // Breadth first, which is node's order: the queue is walked in the order it
+  // was filled, and each level appends the next.
+  while (!err && at < dirs_n) {
+    char *dir = dirs[at++];
+    dirent_level(out, dir, &dirs, &dirs_n, &err);
+  }
+  for (size_t i = 0; i < dirs_n; i++) free(dirs[i]);
+  free(dirs);
+  if (err) {
+    ts_array_drop(out);
+    fs_throw(err, "scandir", FS_ONE_PATH, p, NULL);
+  }
+  return out;
 }
 
 TsArray *ts_readdir(TsString *path, int32_t recursive) {

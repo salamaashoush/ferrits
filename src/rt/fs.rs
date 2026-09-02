@@ -80,6 +80,14 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_stats_mode_is", "i32", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_stats_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_stats_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // `Dirent`, which `readdir` answers under `withFileTypes`. The kind comes
+    // back with the entry, so the questions read bits rather than a `stat`.
+    rt("ts_dirent_name", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_dirent_parent", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_dirent_mode_is", "i32", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_dirent_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_dirent_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_readdir_types", "ptr", &["ptr", "i32"], Flag::NONE),
     // What `open` answers. The drop closes the descriptor if `close` did not.
     rt("ts_fh_fd", "double", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_fh_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
