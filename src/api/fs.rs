@@ -51,8 +51,10 @@ members! {
         opt1 accessSync(Str, Num) -> Void =
             Lower::Rt("ts_access", &[At(0), AtOr(1, F(0.0))]);
         fn renameSync(Str, Str) -> Void = Lower::Rt("ts_rename", &[At(0), At(1)]);
-        fn copyFileSync(Str, Str) -> Void =
-            Lower::Rt("ts_copy_file", &[At(0), At(1)]);
+        // `mode` is the `COPYFILE_*` set: refuse an existing destination, or ask
+        // for a reflink so that no bytes move at all.
+        opt2 copyFileSync(Str, Str, Num) -> Void =
+            Lower::Rt("ts_copy_file", &[At(0), At(1), AtOr(2, F(0.0))]);
         fn cpSync(Str, Str) -> Void = Lower::Rt("ts_cp", &[At(0), At(1)]);
         fn chmodSync(Str, Num) -> Void = Lower::Rt("ts_chmod", &[At(0), At(1)]);
         fn chownSync(Str, Num, Num) -> Void =
@@ -77,12 +79,19 @@ members! {
 
         // The descriptor half. `openSync` answers a number, which is what
         // node's sync surface is written against.
-        opt1 openSync(Str, Str) -> Num =
-            Lower::Rt("ts_open_sync", &[At(0), AtOr(1, S("r"))]);
+        opt1 openSync(Str, Str, Num) -> Num =
+            Lower::Rt("ts_open_sync", &[At(0), AtOr(1, S("r")), AtOr(2, F(438.0))]);
         fn closeSync(Num) -> Void = Lower::Rt("ts_close_sync", &[At(0)]);
         fn fstatSync(Num) -> Stats = Lower::Rt("ts_fstat_sync", &[At(0)]);
         opt1 ftruncateSync(Num, Num) -> Void =
             Lower::Rt("ts_ftruncate_sync", &[At(0), AtOr(1, F(0.0))]);
+        // The three node has for a descriptor and had here only for a path.
+        fn fchmodSync(Num, Num) -> Void =
+            Lower::Rt("ts_fchmod_sync", &[At(0), At(1)]);
+        fn fchownSync(Num, Num, Num) -> Void =
+            Lower::Rt("ts_fchown_sync", &[At(0), At(1), At(2)]);
+        fn futimesSync(Num, Num, Num) -> Void =
+            Lower::Rt("ts_futimes_sync", &[At(0), At(1), At(2)]);
         fn fsyncSync(Num) -> Void =
             Lower::Rt("ts_fsync_sync", &[At(0), Const(B(false))]);
         fn fdatasyncSync(Num) -> Void =
@@ -207,9 +216,10 @@ members! {
         prop S_IWOTH() -> Num = Lower::Const(I(0o2));
         prop S_IXOTH() -> Num = Lower::Const(I(0o1));
 
-        // What `copyFile` takes, which this does not read yet: the copy is
-        // always the plain one. Declared so the name resolves to the number
-        // node gives it rather than to nothing.
+        // What `copyFileSync` takes. `EXCL` refuses a destination that is
+        // already there, and the two `FICLONE` bits ask the filesystem for a
+        // reflink: the forced one fails where it cannot and the plain one
+        // copies instead.
         prop COPYFILE_EXCL() -> Num = Lower::Const(I(1));
         prop COPYFILE_FICLONE() -> Num = Lower::Const(I(2));
         prop COPYFILE_FICLONE_FORCE() -> Num = Lower::Const(I(4));

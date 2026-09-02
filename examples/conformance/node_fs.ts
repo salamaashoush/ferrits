@@ -87,6 +87,31 @@ console.log(st.isFile(), st.isDirectory(), st.isSymbolicLink(), st.size);
 
 fs.copyFileSync(join(base, "f.txt"), join(base, "g.txt"));
 fs.renameSync(join(base, "g.txt"), join(base, "h.txt"));
+
+// `copyFileSync`'s third argument. `EXCL` refuses a destination that is there,
+// and the two `FICLONE` bits ask the filesystem for a reflink: the plain one
+// falls back to a copy where there is none, so it succeeds everywhere.
+try {
+  fs.copyFileSync(join(base, "f.txt"), join(base, "h.txt"),
+                  fs.constants.COPYFILE_EXCL);
+} catch (e) {
+  console.log((e as Error).message.replaceAll(base, "<dir>"));
+}
+fs.copyFileSync(join(base, "f.txt"), join(base, "clone.txt"),
+                fs.constants.COPYFILE_FICLONE);
+console.log(JSON.stringify(fs.readFileSync(join(base, "clone.txt"), "utf8")));
+// Every failure of it names `copyfile`, whichever syscall inside it failed:
+// one operation to a caller is one name in the message.
+try {
+  fs.copyFileSync(join(base, "missing"), join(base, "z.txt"));
+} catch (e) {
+  console.log((e as Error).message.replaceAll(base, "<dir>"));
+}
+// And a copy keeps the source's mode rather than taking a default.
+fs.chmodSync(join(base, "f.txt"), 0o751);
+fs.copyFileSync(join(base, "f.txt"), join(base, "moded.txt"));
+console.log((fs.statSync(join(base, "moded.txt")).mode & 0o777).toString(8));
+fs.chmodSync(join(base, "f.txt"), 0o644);
 // Node's order, which is `scandir`'s and not the directory's.
 console.log(fs.readdirSync(base).join(","));
 
@@ -98,6 +123,21 @@ console.log(fs.realpathSync(join(base, "link")).endsWith("f.txt"));
 
 fs.chmodSync(join(base, "f.txt"), 0o600);
 console.log((fs.statSync(join(base, "f.txt")).mode & 0o777).toString(8));
+
+// The mode arguments node takes and this used to drop: on a directory, on a
+// descriptor, and on the three descriptor calls that had only a path form.
+fs.mkdirSync(join(base, "moded"), { mode: 0o700 });
+console.log((fs.statSync(join(base, "moded")).mode & 0o777).toString(8));
+const mfd = fs.openSync(join(base, "moded.bin"), "w", 0o640);
+fs.closeSync(mfd);
+console.log((fs.statSync(join(base, "moded.bin")).mode & 0o777).toString(8));
+const dfd = fs.openSync(join(base, "moded.bin"), "r+");
+fs.fchmodSync(dfd, 0o604);
+fs.futimesSync(dfd, 5000, 6000);
+const dst = fs.fstatSync(dfd);
+console.log((dst.mode & 0o777).toString(8), dst.mtimeMs, dst.atimeMs);
+fs.fchownSync(dfd, dst.uid, dst.gid);
+fs.closeSync(dfd);
 fs.accessSync(join(base, "f.txt"), fs.constants.R_OK | fs.constants.W_OK);
 console.log("access ok");
 

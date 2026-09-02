@@ -158,9 +158,15 @@ pub fn mkdir<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let path = b.materialise(rv, t, r);
     let opts = cx.call.arguments.get(1).and_then(|a| a.as_expression());
     let recursive = b.literal_flag(opts, "recursive", cx.span)?;
+    // `0o777` where nothing said, which is node's own default and is a default
+    // rather than the mode: `mkdir` puts it through the umask either way, so it
+    // is `0o755` on a usual login.
+    let mode = b
+        .option_num(opts, "mode", cx.span)?
+        .unwrap_or(Operand::Const(Const::F64(511f64.to_bits())));
     let rv = b.rt_call(
         "ts_mkdir",
-        vec![path, Operand::Const(Const::Bool(recursive))],
+        vec![path, Operand::Const(Const::Bool(recursive)), mode],
         Ty::Void,
         Repr::Int,
     );

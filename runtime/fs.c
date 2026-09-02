@@ -22,7 +22,11 @@
 
 #include <dirent.h>
 #if defined(__linux__)
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
+#if defined(__linux__)
+#include <linux/fs.h>
+#endif
 #endif
 #include <errno.h>
 #include <fcntl.h>
@@ -812,6 +816,14 @@ TsPromise *ts_rename_async(TsString *from, TsString *to) {
   return fs_start(f, rename_run, void_done);
 }
 
+// The same copy the sync half does, and for the same two reasons it was not:
+// the destination takes the **source's** mode rather than a fixed `0666`,
+// which is what node's `copyFile` promises, and the bytes go through
+// `copy_bytes` so that the in-kernel copy is tried here too. This used to be
+// its own read and write loop at `0666`.
+// Defined with the sync half below, and used by both.
+static int copy_bytes(int in, int out, off_t size);
+
 static void copy_run(TsWork *w) {
   FsWork *f = (FsWork *)w;
   int in = open(f->path, O_RDONLY | O_CLOEXEC);
@@ -819,35 +831,20 @@ static void copy_run(TsWork *w) {
     fs_fail(f, "copyfile", FS_TWO_PATHS);
     return;
   }
-  int out = open(f->dest, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+  struct stat st;
+  if (fstat(in, &st) != 0) {
+    fs_fail(f, "copyfile", FS_TWO_PATHS);
+    close(in);
+    return;
+  }
+  int out = open(f->dest, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+                 st.st_mode & 0777);
   if (out < 0) {
     fs_fail(f, "copyfile", FS_TWO_PATHS);
     close(in);
     return;
   }
-  char buf[65536];
-  for (;;) {
-    ssize_t n = read(in, buf, sizeof buf);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      fs_fail(f, "copyfile", FS_TWO_PATHS);
-      break;
-    }
-    if (n == 0) break;
-    ssize_t off = 0;
-    while (off < n) {
-      ssize_t k = write(out, buf + off, (size_t)(n - off));
-      if (k < 0) {
-        if (errno == EINTR) continue;
-        fs_fail(f, "copyfile", FS_TWO_PATHS);
-        off = n;
-        n = 0;
-        break;
-      }
-      off += k;
-    }
-    if (f->err) break;
-  }
+  if (copy_bytes(in, out, st.st_size) != 0) fs_fail(f, "copyfile", FS_TWO_PATHS);
   close(in);
   close(out);
 }
@@ -1788,10 +1785,14 @@ TsArray *ts_readdir(TsString *path) {
 
 // `mkdirSync(path, { recursive })`. Without the flag node reports EEXIST
 // rather than swallowing it, which is what this used to do unconditionally.
-void ts_mkdir(TsString *path, int32_t recursive) {
+void ts_mkdir(TsString *path, int32_t recursive, double mode) {
   const char *p = tsi_cstr(path);
+  // Node's own default, and it is a default rather than the mode: `mkdir`
+  // takes it through the umask either way, so `0o777` here is `0o755` on a
+  // usual login.
+  mode_t m = (mode_t)mode;
   if (!recursive) {
-    if (mkdir(p, 0777) != 0) FS_FAIL("mkdir", p);
+    if (mkdir(p, m) != 0) FS_FAIL("mkdir", p);
     return;
   }
   char buf[4096];
@@ -1800,10 +1801,10 @@ void ts_mkdir(TsString *path, int32_t recursive) {
   for (char *c = buf + 1; *c; c++) {
     if (*c != '/') continue;
     *c = 0;
-    if (mkdir(buf, 0777) != 0 && errno != EEXIST) FS_FAIL("mkdir", p);
+    if (mkdir(buf, m) != 0 && errno != EEXIST) FS_FAIL("mkdir", p);
     *c = '/';
   }
-  if (mkdir(buf, 0777) != 0 && errno != EEXIST) FS_FAIL("mkdir", p);
+  if (mkdir(buf, m) != 0 && errno != EEXIST) FS_FAIL("mkdir", p);
 }
 
 void ts_unlink(TsString *path) {
@@ -1923,23 +1924,58 @@ static int copy_bytes(int in, int out, off_t size) {
   }
 }
 
-void ts_copy_file(TsString *from, TsString *to) {
+// `mode` is node's `COPYFILE_*` set: `EXCL` refuses an existing destination,
+// and the two `FICLONE` bits ask for a reflink. Linux spells that `FICLONE`,
+// and the difference between the two is what happens when the filesystem
+// cannot: the plain one falls back to a copy and the forced one fails, which
+// is what `uv_fs_copyfile` does with them too.
+#define TS_COPYFILE_EXCL 1
+#define TS_COPYFILE_FICLONE 2
+#define TS_COPYFILE_FICLONE_FORCE 4
+
+// Every failure here reports against `copyfile`, whichever syscall actually
+// failed, because that is what node reports: `uv_fs_copyfile` is one operation
+// to a caller and naming the `open` inside it would say where this
+// implementation put its steps rather than what the program asked for.
+void ts_copy_file(TsString *from, TsString *to, double mode) {
   const char *a = tsi_cstr(from);
   char b[4096];
   snprintf(b, sizeof b, "%s", tsi_cstr(to));
+  int flags = (int)mode;
   int in = open(a, O_RDONLY | O_CLOEXEC);
-  if (in < 0) fs_throw(errno, "open", FS_TWO_PATHS, a, b);
+  if (in < 0) fs_throw(errno, "copyfile", FS_TWO_PATHS, a, b);
   struct stat st;
   if (fstat(in, &st) != 0) {
     int e = errno;
     close(in);
-    fs_throw(e, "fstat", FS_TWO_PATHS, a, b);
+    fs_throw(e, "copyfile", FS_TWO_PATHS, a, b);
   }
-  int out = open(b, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, st.st_mode & 0777);
+  int excl = (flags & TS_COPYFILE_EXCL) ? O_EXCL : 0;
+  int out = open(b, O_WRONLY | O_CREAT | O_TRUNC | excl | O_CLOEXEC,
+                 st.st_mode & 0777);
   if (out < 0) {
     int e = errno;
     close(in);
-    fs_throw(e, "open", FS_TWO_PATHS, a, b);
+    fs_throw(e, "copyfile", FS_TWO_PATHS, a, b);
+  }
+  // The reflink, where it was asked for and the filesystem has it: no bytes
+  // move at all, the two files sharing their extents until one is written to.
+  if (flags & (TS_COPYFILE_FICLONE | TS_COPYFILE_FICLONE_FORCE)) {
+    int cloned = -1;
+#if defined(__linux__) && defined(FICLONE)
+    cloned = ioctl(out, FICLONE, in);
+#endif
+    if (cloned == 0) {
+      close(in);
+      close(out);
+      return;
+    }
+    if (flags & TS_COPYFILE_FICLONE_FORCE) {
+      int e = errno ? errno : ENOTSUP;
+      close(in);
+      close(out);
+      fs_throw(e, "copyfile", FS_TWO_PATHS, a, b);
+    }
   }
   if (copy_bytes(in, out, st.st_size) != 0) {
     int e = errno;
@@ -1958,7 +1994,7 @@ void ts_cp(TsString *from, TsString *to) {
   struct stat st;
   if (lstat(a, &st) != 0) FS_FAIL("lstat", a);
   if (S_ISDIR(st.st_mode)) fs_throw(EISDIR, "cp", FS_CP_DIR, a, NULL);
-  ts_copy_file(from, to);
+  ts_copy_file(from, to, 0);
 }
 
 TsStats *ts_stat(TsString *path, int32_t nofollow) {
@@ -2043,7 +2079,7 @@ TsString *ts_mkdtemp(TsString *prefix) {
 // is written against raw descriptors and its promise surface against handles,
 // and a program that mixes them is using two different APIs.
 
-double ts_open_sync(TsString *path, TsString *flag) {
+double ts_open_sync(TsString *path, TsString *flag, double mode) {
   const char *p = tsi_cstr(path);
   const char *spelling = flag ? tsi_cstr(flag) : "r";
   int flags = 0;
@@ -2052,9 +2088,32 @@ double ts_open_sync(TsString *path, TsString *flag) {
     snprintf(msg, sizeof msg, "Unknown file open flag: %s", spelling ? spelling : "");
     tsi_throw_named("TypeError", msg);
   }
-  int fd = open(p, flags | O_CLOEXEC, 0666);
+  int fd = open(p, flags | O_CLOEXEC, (mode_t)mode);
   if (fd < 0) FS_FAIL("open", p);
   return (double)fd;
+}
+
+// The three node has for a descriptor that this had only for a path. Each is
+// the `f` form of the syscall beside it, and each reports against its own name
+// the way node does: `fchmod` and not `chmod`.
+void ts_fchmod_sync(double fd, double mode) {
+  if (fchmod((int)fd, (mode_t)mode) != 0)
+    fs_throw(errno, "fchmod", FS_BARE, "", NULL);
+}
+
+void ts_fchown_sync(double fd, double uid, double gid) {
+  if (fchown((int)fd, (uid_t)uid, (gid_t)gid) != 0)
+    fs_throw(errno, "fchown", FS_BARE, "", NULL);
+}
+
+void ts_futimes_sync(double fd, double atime, double mtime) {
+  struct timespec times[2];
+  times[0].tv_sec = (time_t)atime;
+  times[0].tv_nsec = (long)((atime - (double)(time_t)atime) * 1e9);
+  times[1].tv_sec = (time_t)mtime;
+  times[1].tv_nsec = (long)((mtime - (double)(time_t)mtime) * 1e9);
+  if (futimens((int)fd, times) != 0)
+    fs_throw(errno, "futime", FS_BARE, "", NULL);
 }
 
 void ts_close_sync(double fd) {
