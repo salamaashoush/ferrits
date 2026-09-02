@@ -18,6 +18,7 @@ import { Rect } from "./geometry.ts";
 import { Align, Color, Line, Span, Style } from "./style.ts";
 import { Surface } from "./surface.ts";
 import { Event } from "./surface.ts";
+import { TextBuffer } from "./rope.ts";
 
 function cells(s: string): string[] {
   return graphemes(s);
@@ -519,27 +520,32 @@ export class RadioGroup {
   }
 }
 
+
 /// Several lines of editable text, with a cursor, a selection and its own
 /// scroll.
 ///
-/// The lines are grapheme clusters like `Input`'s, one array each, because a
-/// single flat string would make every edit a split and a join of the whole
-/// document. A cursor is a line and an offset into it, and a selection is two
-/// of those.
+/// **A view of a `TextBuffer` and not a document of its own.** It used to hold
+/// `string[][]` and rebuild it on every edit, which is right for the paragraph
+/// a form asks for and wrong for anything larger: the array is copied whole
+/// whenever an edit crosses a line end, so a fifty-thousand-line file cost
+/// 212 us a keystroke wherever in it the keystroke was. What is underneath now
+/// is `rope.ts`, and what is left here is the part a form needs: the styles,
+/// the scroll, the default key map and the drawing.
 export class TextArea {
-  #lines: string[][];
-  #row: number;
-  #col: number;
-  /// The other end of the selection, as a row and a column, or -1 for none.
-  #anchorRow: number;
-  #anchorCol: number;
+  #buf: TextBuffer;
   #scrollY: number;
   #scrollX: number;
-  /// The column an up or down arrow tries to land on, remembered across short
-  /// lines: walking down through a short line and out the other side puts the
-  /// cursor back where it was, which is what every editor does and what
-  /// recomputing it from the current column would lose.
-  #wanted: number;
+  /// The clusters of the rows on screen, split once per change rather than
+  /// once per frame.
+  ///
+  /// The buffer splits a line where a *cursor* is, which is three lines and is
+  /// all an editor drawing runs of text needs. This draws a cell at a time, so
+  /// it needs every visible line, and asking the buffer for each of them would
+  /// be a grapheme walk per row per frame. Keyed on the document's version, so
+  /// a frame in which nothing changed costs nothing.
+  #view: string[][];
+  #viewFrom: number;
+  #viewVersion: number;
 
   style: Style;
   selectionStyle: Style;
@@ -552,16 +558,12 @@ export class TextArea {
   tabWidth: number;
 
   constructor(text: string) {
-    this.#lines = [];
-    for (const line of text.split("\n")) this.#lines.push(cells(line));
-    if (this.#lines.length === 0) this.#lines.push([]);
-    this.#row = 0;
-    this.#col = 0;
-    this.#anchorRow = -1;
-    this.#anchorCol = -1;
+    this.#buf = new TextBuffer(text);
     this.#scrollY = 0;
     this.#scrollX = 0;
-    this.#wanted = 0;
+    this.#view = [];
+    this.#viewFrom = -1;
+    this.#viewVersion = -1;
     this.style = Style.none();
     this.selectionStyle = Style.fore(Color.black).on(Color.cyan);
     this.cursorStyle = Style.none().reverse();
@@ -571,252 +573,112 @@ export class TextArea {
     this.tabWidth = 2;
   }
 
+  /// The document itself, for a caller that wants the whole of what a buffer
+  /// can do: a second view onto it, the undo stack, a `Rope` to walk.
+  get buffer(): TextBuffer {
+    return this.#buf;
+  }
+
   get value(): string {
-    const out: string[] = [];
-    for (const line of this.#lines) out.push(line.join(""));
-    return out.join("\n");
+    return this.#buf.value;
   }
   set value(next: string) {
-    this.#lines = [];
-    for (const line of next.split("\n")) this.#lines.push(cells(line));
-    if (this.#lines.length === 0) this.#lines.push([]);
-    this.#row = Math.min(this.#row, this.#lines.length - 1);
-    this.#col = Math.min(this.#col, this.#lines[this.#row]!.length);
-    this.#anchorRow = -1;
+    this.#buf.value = next;
   }
 
   get rows(): number {
-    return this.#lines.length;
+    return this.#buf.rows;
   }
   get row(): number {
-    return this.#row;
+    return this.#buf.row;
   }
   get column(): number {
-    return this.#col;
+    return this.#buf.column;
   }
   line(i: number): string {
-    return (this.#lines[i] ?? []).join("");
+    return this.#buf.line(i);
   }
 
   get hasSelection(): boolean {
-    return this.#anchorRow >= 0 && (this.#anchorRow !== this.#row || this.#anchorCol !== this.#col);
+    return this.#buf.hasSelection;
   }
 
   /// The selection as `[startRow, startCol, endRow, endCol]`, in document
   /// order whichever way round it was made.
   get range(): number[] {
-    if (!this.hasSelection) return [this.#row, this.#col, this.#row, this.#col];
-    const a = [this.#anchorRow, this.#anchorCol];
-    const b = [this.#row, this.#col];
-    const first = a[0]! < b[0]! || (a[0] === b[0] && a[1]! <= b[1]!) ? a : b;
-    const last = first === a ? b : a;
-    return [first[0]!, first[1]!, last[0]!, last[1]!];
+    return this.#buf.range;
   }
 
   get selection(): string {
-    if (!this.hasSelection) return "";
-    const at = this.range;
-    const r0 = at[0]!;
-    const c0 = at[1]!;
-    const r1 = at[2]!;
-    const c1 = at[3]!;
-    if (r0 === r1) return this.#lines[r0]!.slice(c0, c1).join("");
-    const out: string[] = [this.#lines[r0]!.slice(c0).join("")];
-    for (let r = r0 + 1; r < r1; r++) out.push(this.#lines[r]!.join(""));
-    out.push(this.#lines[r1]!.slice(0, c1).join(""));
-    return out.join("\n");
+    return this.#buf.selection;
   }
 
   // ------------------------------------------------------- moving about
 
-  #mark(extend: boolean): void {
-    if (extend) {
-      if (this.#anchorRow < 0) {
-        this.#anchorRow = this.#row;
-        this.#anchorCol = this.#col;
-      }
-    } else {
-      this.#anchorRow = -1;
-    }
-  }
-
   moveTo(row: number, col: number, extend: boolean): void {
-    this.#mark(extend);
-    this.#row = Math.max(0, Math.min(this.#lines.length - 1, row));
-    this.#col = Math.max(0, Math.min(this.#lines[this.#row]!.length, col));
-    this.#wanted = this.#col;
+    this.#buf.moveTo(row, col, extend);
   }
-
-  /// Left and right, wrapping over the line ends, which is what makes a
-  /// document one stream rather than a stack of independent lines.
   moveBy(by: number, extend: boolean): void {
-    this.#mark(extend);
-    let r = this.#row;
-    let c = this.#col + by;
-    while (c < 0 && r > 0) {
-      r--;
-      c += this.#lines[r]!.length + 1;
-    }
-    while (c > this.#lines[r]!.length && r + 1 < this.#lines.length) {
-      c -= this.#lines[r]!.length + 1;
-      r++;
-    }
-    this.#row = r;
-    this.#col = Math.max(0, Math.min(this.#lines[r]!.length, c));
-    this.#wanted = this.#col;
+    this.#buf.moveBy(by, extend);
   }
-
-  /// Up and down, keeping the column it was aiming for.
   moveLine(by: number, extend: boolean): void {
-    this.#mark(extend);
-    const want = this.#wanted;
-    this.#row = Math.max(0, Math.min(this.#lines.length - 1, this.#row + by));
-    this.#col = Math.min(want, this.#lines[this.#row]!.length);
-    this.#wanted = want;
+    this.#buf.moveLine(by, extend);
   }
-
   home(extend: boolean): void {
-    this.#mark(extend);
-    this.#col = 0;
-    this.#wanted = 0;
+    this.#buf.home(extend);
   }
   end(extend: boolean): void {
-    this.#mark(extend);
-    this.#col = this.#lines[this.#row]!.length;
-    this.#wanted = this.#col;
+    this.#buf.end(extend);
   }
   top(extend: boolean): void {
-    this.moveTo(0, 0, extend);
+    this.#buf.top(extend);
   }
   bottom(extend: boolean): void {
-    this.moveTo(this.#lines.length - 1, this.#lines[this.#lines.length - 1]!.length, extend);
+    this.#buf.bottom(extend);
   }
   selectAll(): void {
-    this.#anchorRow = 0;
-    this.#anchorCol = 0;
-    this.#row = this.#lines.length - 1;
-    this.#col = this.#lines[this.#row]!.length;
+    this.#buf.selectAll();
   }
   clearSelection(): void {
-    this.#anchorRow = -1;
+    this.#buf.clearSelection();
   }
 
   // -------------------------------------------------------- changing it
 
   deleteSelection(): boolean {
-    if (!this.hasSelection) return false;
-    const r0 = this.range[0]!;
-    const c0 = this.range[1]!;
-    const r1 = this.range[2]!;
-    const c1 = this.range[3]!;
-    const head = this.#lines[r0]!.slice(0, c0);
-    const tail = this.#lines[r1]!.slice(c1);
-    const rest: string[][] = [];
-    for (let r = 0; r < r0; r++) rest.push(this.#lines[r]!);
-    rest.push(head.concat(tail));
-    for (let r = r1 + 1; r < this.#lines.length; r++) rest.push(this.#lines[r]!);
-    this.#lines = rest;
-    this.#row = r0;
-    this.#col = c0;
-    this.#anchorRow = -1;
-    this.#wanted = c0;
-    return true;
+    return this.#buf.deleteSelection();
   }
-
   insert(text: string): void {
-    this.deleteSelection();
-    const parts = text.split("\n");
-    const line = this.#lines[this.#row]!;
-    const head = line.slice(0, this.#col);
-    const tail = line.slice(this.#col);
-    if (parts.length === 1) {
-      const add = cells(parts[0]!);
-      this.#lines[this.#row] = head.concat(add).concat(tail);
-      this.#col += add.length;
-      this.#wanted = this.#col;
-      return;
-    }
-    const built: string[][] = [];
-    for (let r = 0; r < this.#row; r++) built.push(this.#lines[r]!);
-    built.push(head.concat(cells(parts[0]!)));
-    for (let i = 1; i < parts.length - 1; i++) built.push(cells(parts[i]!));
-    const last = cells(parts[parts.length - 1]!);
-    built.push(last.concat(tail));
-    for (let r = this.#row + 1; r < this.#lines.length; r++) built.push(this.#lines[r]!);
-    this.#lines = built;
-    this.#row += parts.length - 1;
-    this.#col = last.length;
-    this.#wanted = this.#col;
+    this.#buf.insert(text);
   }
-
   newline(): void {
-    this.insert("\n");
+    this.#buf.newline();
   }
-
   backspace(): void {
-    if (this.deleteSelection()) return;
-    if (this.#col > 0) {
-      const line = this.#lines[this.#row]!;
-      this.#lines[this.#row] = line.slice(0, this.#col - 1).concat(line.slice(this.#col));
-      this.#col--;
-      this.#wanted = this.#col;
-      return;
-    }
-    // At the front of a line, backspace joins it to the one above.
-    if (this.#row === 0) return;
-    const above = this.#lines[this.#row - 1]!;
-    const here = this.#lines[this.#row]!;
-    const at = above.length;
-    const merged: string[][] = [];
-    for (let r = 0; r < this.#row - 1; r++) merged.push(this.#lines[r]!);
-    merged.push(above.concat(here));
-    for (let r = this.#row + 1; r < this.#lines.length; r++) merged.push(this.#lines[r]!);
-    this.#lines = merged;
-    this.#row--;
-    this.#col = at;
-    this.#wanted = at;
+    this.#buf.backspace();
   }
-
   deleteForward(): void {
-    if (this.deleteSelection()) return;
-    const line = this.#lines[this.#row]!;
-    if (this.#col < line.length) {
-      this.#lines[this.#row] = line.slice(0, this.#col).concat(line.slice(this.#col + 1));
-      return;
-    }
-    if (this.#row + 1 >= this.#lines.length) return;
-    const merged: string[][] = [];
-    for (let r = 0; r < this.#row; r++) merged.push(this.#lines[r]!);
-    merged.push(line.concat(this.#lines[this.#row + 1]!));
-    for (let r = this.#row + 2; r < this.#lines.length; r++) merged.push(this.#lines[r]!);
-    this.#lines = merged;
+    this.#buf.deleteForward();
   }
-
   deleteLine(): void {
-    if (this.#lines.length === 1) {
-      this.#lines[0] = [];
-      this.#col = 0;
-      return;
-    }
-    const rest: string[][] = [];
-    for (let r = 0; r < this.#lines.length; r++) {
-      if (r !== this.#row) rest.push(this.#lines[r]!);
-    }
-    this.#lines = rest;
-    this.#row = Math.min(this.#row, this.#lines.length - 1);
-    this.#col = Math.min(this.#col, this.#lines[this.#row]!.length);
+    this.#buf.deleteLine();
   }
-
   cut(): string {
-    const s = this.selection;
-    this.deleteSelection();
-    return s;
+    return this.#buf.cut();
   }
   copy(): string {
-    return this.selection;
+    return this.#buf.copy();
   }
   paste(text: string): void {
-    this.insert(text);
+    this.#buf.paste(text);
+  }
+  /// One step of history. A step is an insert-mode run or a whole operator and
+  /// not a keystroke, which is what `UndoStack` groups.
+  undo(): boolean {
+    return this.#buf.undoStep();
+  }
+  redo(): boolean {
+    return this.#buf.redoStep();
   }
 
   // ------------------------------------------------------------ events
@@ -875,6 +737,14 @@ export class TextArea {
       this.deleteLine();
       return true;
     }
+    if (b === "ctrl-z") {
+      this.undo();
+      return true;
+    }
+    if (b === "ctrl-y") {
+      this.redo();
+      return true;
+    }
     if (k === "space") {
       this.insert(" ");
       return true;
@@ -892,21 +762,15 @@ export class TextArea {
 
   /// Where a position falls in the document, as a row and a column.
   positionAt(area: Rect, x: number, y: number): number[] {
-    const row = Math.max(
-      0,
-      Math.min(this.#lines.length - 1, y - area.y + this.#scrollY),
-    );
-    const line = this.#lines[row]!;
-    let col = x - area.x + this.#scrollX;
-    let i = 0;
-    let at = 0;
-    while (i < line.length) {
-      const w = widthOf(line[i]!);
-      if (at + w > col) break;
-      at += w;
-      i++;
-    }
-    return [row, i];
+    const row = Math.max(0, Math.min(this.#buf.rows - 1, y - area.y + this.#scrollY));
+    return [row, this.#buf.indexOf(row, x - area.x + this.#colWidth(row))];
+  }
+
+  /// The screen column the horizontal scroll starts at on a given row. The
+  /// scroll is counted in clusters, so what it is worth in columns depends on
+  /// which line is being asked about.
+  #colWidth(row: number): number {
+    return this.#buf.columnOf(row, this.#scrollX);
   }
 
   onMouse(e: Event, area: Rect): boolean {
@@ -914,7 +778,7 @@ export class TextArea {
     if (e.isWheel) {
       this.#scrollY = Math.max(
         0,
-        Math.min(this.#lines.length - 1, this.#scrollY + e.wheel * 3),
+        Math.min(this.#buf.rows - 1, this.#scrollY + e.wheel * 3),
       );
       return true;
     }
@@ -929,19 +793,25 @@ export class TextArea {
   /// Where the terminal's cursor should sit, or -1 across when it is off view.
   cursorAt(area: Rect): number[] {
     this.#reveal(area);
-    const y = this.#row - this.#scrollY;
+    const y = this.#buf.row - this.#scrollY;
     if (y < 0 || y >= area.h) return [-1, -1];
-    const x = widthOfAll(this.#lines[this.#row]!, this.#scrollX, this.#col);
+    const x =
+      this.#buf.columnOf(this.#buf.row, this.#buf.column) -
+      this.#buf.columnOf(this.#buf.row, this.#scrollX);
     if (x >= area.w) return [-1, -1];
     return [area.x + x, area.y + y];
   }
 
   #reveal(area: Rect): void {
     if (area.h <= 0 || area.w <= 0) return;
-    if (this.#row < this.#scrollY) this.#scrollY = this.#row;
-    if (this.#row >= this.#scrollY + area.h) this.#scrollY = this.#row - area.h + 1;
-    if (this.#col < this.#scrollX) this.#scrollX = this.#col;
-    while (widthOfAll(this.#lines[this.#row]!, this.#scrollX, this.#col) >= area.w) {
+    const row = this.#buf.row;
+    const col = this.#buf.column;
+    if (row < this.#scrollY) this.#scrollY = row;
+    if (row >= this.#scrollY + area.h) this.#scrollY = row - area.h + 1;
+    if (col < this.#scrollX) this.#scrollX = col;
+    while (
+      this.#buf.columnOf(row, col) - this.#buf.columnOf(row, this.#scrollX) >= area.w
+    ) {
       this.#scrollX++;
     }
   }
@@ -950,34 +820,64 @@ export class TextArea {
     return this.#scrollY;
   }
 
+  /// The visible rows, split into clusters, if the last split is no longer the
+  /// one on screen.
+  #window(h: number): void {
+    const from = this.#scrollY;
+    const to = Math.min(this.#buf.rows, from + h);
+    const want = to - from;
+    if (
+      this.#viewVersion === this.#buf.version &&
+      this.#viewFrom === from &&
+      this.#view.length === want
+    ) {
+      return;
+    }
+    const raw = this.#buf.slice(from, to);
+    const out: string[][] = [];
+    for (let i = 0; i < raw.length; i++) out.push(graphemes(raw[i]!));
+    this.#view = out;
+    this.#viewFrom = from;
+    this.#viewVersion = this.#buf.version;
+  }
+
   render(s: Surface): void {
     const area = s.area;
     if (area.empty) return;
     this.#reveal(area);
+    this.#window(area.h);
 
-    if (this.#lines.length === 1 && this.#lines[0]!.length === 0 && this.placeholder !== "") {
+    const cursorRow = this.#buf.row;
+    const cursorCol = this.#buf.column;
+    if (
+      this.#buf.rows === 1 &&
+      this.#view.length === 1 &&
+      this.#view[0]!.length === 0 &&
+      this.placeholder !== ""
+    ) {
       s.text(0, 0, this.placeholder, this.placeholderStyle);
       if (!this.hasSelection) s.cell(0, 0, " ", this.cursorStyle);
       return;
     }
 
-    const r0 = this.range[0]!;
-    const c0 = this.range[1]!;
-    const r1 = this.range[2]!;
-    const c1 = this.range[3]!;
+    const at = this.range;
+    const r0 = at[0]!;
+    const c0 = at[1]!;
+    const r1 = at[2]!;
+    const c1 = at[3]!;
     const selecting = this.hasSelection;
 
     for (let y = 0; y < area.h; y++) {
       const r = y + this.#scrollY;
-      if (r >= this.#lines.length) break;
-      const line = this.#lines[r]!;
+      if (r >= this.#buf.rows) break;
+      const line = this.#view[y]!;
       let x = 0;
       for (let i = this.#scrollX; i < line.length && x < area.w; i++) {
         const inSelection =
           selecting &&
           (r > r0 || (r === r0 && i >= c0)) &&
           (r < r1 || (r === r1 && i < c1));
-        const onCursor = !selecting && r === this.#row && i === this.#col;
+        const onCursor = !selecting && r === cursorRow && i === cursorCol;
         const style = inSelection
           ? this.selectionStyle
           : onCursor
@@ -988,7 +888,7 @@ export class TextArea {
       }
       // The cursor past the end of its line, and a selection that runs through
       // a line end, both need a cell that has no character in it.
-      if (!selecting && r === this.#row && this.#col >= line.length && x < area.w) {
+      if (!selecting && r === cursorRow && cursorCol >= line.length && x < area.w) {
         s.cell(x, y, " ", this.cursorStyle);
       } else if (selecting && r >= r0 && r < r1 && x < area.w) {
         s.cell(x, y, " ", this.selectionStyle);

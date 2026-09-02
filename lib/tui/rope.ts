@@ -727,6 +727,8 @@ export class TextBuffer {
   deleteLines(from: number, to: number): string {
     const first = Math.max(0, from);
     const last = Math.min(this.rows - 1, to);
+    // Read before the replacement, which moves the cursor to the join it made.
+    const want = this.#col;
     const text = this.#rope.slice(first, last + 1).join("\n") + "\n";
     if (last + 1 >= this.rows) {
       // The last line of the document has no newline after it to take, so what
@@ -737,7 +739,8 @@ export class TextBuffer {
       this.replace(first, 0, last + 1, 0, "");
     }
     this.#row = Math.min(first, this.rows - 1);
-    this.#col = Math.min(this.#wanted, this.columns(this.#row));
+    this.#col = Math.min(want, this.columns(this.#row));
+    this.#wanted = this.#col;
     return text;
   }
 

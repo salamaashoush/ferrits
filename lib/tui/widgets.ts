@@ -20,6 +20,7 @@ export { Menu, MenuItem, Select } from "./menu.ts";
 export { Clear, Dialog } from "./dialog.ts";
 export { Block, BorderSet, Borders, Widget, wrap } from "./block.ts";
 export { Edit, Rope, TextBuffer, UndoStack, advance, countCells } from "./rope.ts";
+export { Dir, Splits } from "./split.ts";
 
 import { widthOf } from "tsllvm:tui";
 import { Constraint, Layout, Rect } from "./geometry.ts";
