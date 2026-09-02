@@ -216,6 +216,34 @@ console.log(fs.readSync(fd, buf, 0, 5, 0), new TextDecoder().decode(buf));
 console.log(fs.fstatSync(fd).size);
 fs.closeSync(fd);
 
+// `globSync`, which is the walk above with a matcher over it. The order is the
+// walk's: the whole of one level sorted, then the next.
+fs.mkdirSync(join(base, "g/a/b"), { recursive: true });
+fs.writeFileSync(join(base, "g/one.txt"), "");
+fs.writeFileSync(join(base, "g/two.md"), "");
+fs.writeFileSync(join(base, "g/a/three.txt"), "");
+fs.writeFileSync(join(base, "g/a/b/four.txt"), "");
+fs.writeFileSync(join(base, "g/.hidden"), "");
+const g = (p: string): string => JSON.stringify(fs.globSync(p, { cwd: join(base, "g") }));
+console.log(g("*.txt"));
+console.log(g("**/*.txt"));
+console.log(g("a/*"));
+console.log(g("?ne.txt"));
+console.log(JSON.stringify(fs.globSync("*.{txt,md}", { cwd: join(base, "g") }).sort()));
+console.log(JSON.stringify(fs.globSync("[ot]*", { cwd: join(base, "g") }).sort()));
+// A wildcard never matches a leading dot; a written one does.
+console.log(g("*"));
+console.log(JSON.stringify(fs.globSync(".*", { cwd: join(base, "g") }).sort()));
+// `**` names the directory the walk started in, because it may consume
+// nothing. A trailing slash asks for directories alone.
+console.log(JSON.stringify(fs.globSync("**", { cwd: join(base, "g") }).sort()));
+console.log(JSON.stringify(fs.globSync("**/", { cwd: join(base, "g") }).sort()));
+console.log(JSON.stringify(fs.globSync("a/**", { cwd: join(base, "g") }).sort()));
+console.log(g("nothing/*"));
+// And with the types, which is the same walk answering `Dirent`s.
+console.log(fs.globSync("**/*.txt", { cwd: join(base, "g"), withFileTypes: true })
+  .map((e) => e.name).join(","));
+
 // One descriptor's bytes into and out of several buffers in one syscall.
 // `position` is where in the file rather than where in the buffers, and `-1`
 // is node's `null`: wherever the descriptor happens to be.

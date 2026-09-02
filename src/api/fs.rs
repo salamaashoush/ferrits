@@ -94,6 +94,11 @@ members! {
         // What filesystem a path is on. `bigint: true` answers the same eight
         // numbers as `BigInt`, which is a second record rather than a flag on
         // this one, and is refused by name.
+        // Every path under `cwd` matching the pattern, in the order a walk
+        // finds them: the whole of one level sorted, then the next.
+        opt1 globSync(Str, Opts) -> _ from glob_ty =
+            Lower::Custom(crate::build::lower::fs::glob);
+
         opt1 statfsSync(Str, Opts) -> _ from statfs_ty =
             Lower::Rt("ts_statfs", &[At(0), Ops]);
 
@@ -139,7 +144,6 @@ members! {
         // the platform's own notification interface behind a surface nothing
         // here has yet.
         fn opendirSync(Str) -> Void = Lower::Todo;
-        fn globSync(Str) -> [Str] = Lower::Todo;
         fn watch(Str) -> Void = Lower::Todo;
         fn watchFile(Str) -> Void = Lower::Todo;
         fn unwatchFile(Str) -> Void = Lower::Todo;
@@ -398,4 +402,22 @@ fn statfs_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         );
     }
     record::ty(r, "StatFs")
+}
+
+/// What `globSync` answers: the paths, or a `Dirent` each where the call asked
+/// for the types.
+///
+/// `exclude` is refused by name. Node takes a function there and calls it per
+/// path, which would be the runtime re-entering TypeScript from inside a walk;
+/// filtering the answer is the same thing written where the program can see
+/// it.
+fn glob_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    if r.args().is_empty() {
+        return Err("`globSync` needs a pattern".into());
+    }
+    let elem = match r.written_opt(1, "withFileTypes").as_deref() {
+        Some("true") => Ty::Dirent,
+        _ => Ty::Str,
+    };
+    Ok(Ty::Array(Box::new(elem)))
 }

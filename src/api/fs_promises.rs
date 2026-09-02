@@ -109,8 +109,10 @@ members! {
         // grow something to remove. A program reaching one is told which
         // member is missing, by name.
         //
-        // `opendir`, `glob` and `watch` answer async iterators over objects
-        // the compiler would have to lay out.
+        // `opendir` and `watch` answer async iterators over objects the
+        // compiler would have to lay out. `glob` answers one too, over
+        // strings: `globSync` in `fs` is built and this is the same walk
+        // behind a shape the runtime has no way to hand back yet.
         // `lchmod` exists on macOS alone and node itself refuses it elsewhere.
         // `constants` is a namespace of numbers rather than a function.
         // Node 26's addition. It answers `{ path, remove }` with an

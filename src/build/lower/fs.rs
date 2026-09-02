@@ -228,6 +228,49 @@ fn stat_or_lstat<'a>(
     Ok((rv, out, cx.repr))
 }
 
+/// The keys `globSync` reads. `exclude` is node's own and is a function, which
+/// the runtime would have to re-enter TypeScript for from inside a walk.
+const GLOB_OPTIONS: &[&str] = &["cwd", "withFileTypes"];
+
+/// `globSync(pattern, { cwd, withFileTypes })`.
+pub fn glob<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(pe) = arg_at(&cx, 0) else {
+        return err(b.file, cx.span, "`globSync` needs a pattern");
+    };
+    let (rv, t, r) = b.expr_as(pe, &Ty::Str, Repr::F64)?;
+    let pattern = b.materialise(rv, t, r);
+    let opts = arg_at(&cx, 1);
+    only_options(b, opts, GLOB_OPTIONS, cx.span)?;
+    // The empty string is "where the process is", which the runtime reads as
+    // `.` rather than being handed a null.
+    let cwd = b.literal_string(opts, "cwd", cx.span)?;
+    let cwd = match cwd {
+        Operand::Const(Const::Undef) => Operand::Const(Const::Str(b.intern("."))),
+        other => other,
+    };
+    let typed = b.literal_flag(opts, "withFileTypes", cx.span)?;
+    let out = cx.ty.clone();
+    // The array's element operations, which the runtime is handed rather than
+    // knowing: what it builds is a list of strings or a list of `Dirent`s and
+    // the counting differs.
+    let elem = match out.inner() {
+        Ty::Array(inner) => (**inner).clone(),
+        other => other.clone(),
+    };
+    let rv = b.rt_call(
+        "ts_glob",
+        vec![
+            pattern,
+            cwd,
+            Operand::Const(Const::Bool(typed)),
+            Operand::Const(Const::ElemOps(elem)),
+        ],
+        out.clone(),
+        Repr::F64,
+    );
+    Ok((rv, out, Repr::F64))
+}
+
 /// The keys `cpSync` reads. An options object naming anything else is refused,
 /// because the alternative is an option written and silently dropped: `filter`
 /// is a callback the runtime would have to call back into TypeScript for, and

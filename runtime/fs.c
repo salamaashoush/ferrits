@@ -2139,6 +2139,260 @@ static TsArray *dirlist_dirents(const DirList *l) {
   return out;
 }
 
+// ---------------------------------------------------------------- glob
+//
+// The matcher node's `glob` is written against: `*` and `?` inside one
+// segment, `**` across any number of them, `[...]` a class, `{a,b}` an
+// alternation, and everything else a literal.
+//
+// **A wildcard never matches a leading dot.** `*` answers `plain` and not
+// `.hidden`, and `.*` answers the second, because the dot there is written
+// rather than matched. That is the rule every glob has and it is why `**`
+// does not descend into a dotted directory.
+
+// One `[...]`, answering the character after it or NULL where the class does
+// not close. `[!...]` and `[^...]` are both the negation, and a `]` first is a
+// literal.
+static const char *class_match(const char *p, char c, int *hit) {
+  int negate = 0;
+  p++;
+  if (*p == '!' || *p == '^') {
+    negate = 1;
+    p++;
+  }
+  int found = 0;
+  int first = 1;
+  for (; *p && (*p != ']' || first); p++, first = 0) {
+    if (p[1] == '-' && p[2] && p[2] != ']') {
+      if (c >= p[0] && c <= p[2]) found = 1;
+      p += 2;
+      continue;
+    }
+    if (*p == c) found = 1;
+  }
+  if (*p != ']') return NULL;
+  *hit = negate ? !found : found;
+  return p + 1;
+}
+
+// Whether every segment left is one a wildcard may enter, which is every
+// segment that does not begin with a dot.
+static int open_segments(const char *s) {
+  for (int start = 1; *s; s++) {
+    if (start && *s == '.') return 0;
+    start = *s == '/';
+  }
+  return 1;
+}
+
+// `start` says whether the string is at the beginning of a segment, which is
+// where the leading-dot rule applies.
+static int glob_here(const char *p, const char *s, int start) {
+  while (*p) {
+    // `/**` at the end of the pattern also matches the path that stops before
+    // it: `a/**` answers `a` as well as everything under it, which is what
+    // makes `**` alone answer the directory the walk started in.
+    // The trailing `/` a directories-only pattern carries, which the path it
+    // is matched against does not.
+    if (p[0] == '/' && !p[1] && !*s) return 1;
+    if (p[0] == '/' && p[1] == '*' && p[2] == '*' && !*s) {
+      const char *tail = p + 3;
+      while (*tail == '/') tail++;
+      if (!*tail) return 1;
+    }
+    if (p[0] == '*' && p[1] == '*') {
+      const char *rest = p + 2;
+      while (*rest == '/') rest++;
+      // A trailing `**` takes whatever is left, so long as a wildcard may
+      // enter every segment of it.
+      if (!*rest) return open_segments(s);
+      for (const char *q = s;; q++) {
+        // Only at a segment boundary: `**` spans segments and not their parts.
+        if (q == s || q[-1] == '/') {
+          if (*q != '.' && glob_here(rest, q, 1)) return 1;
+        }
+        if (!*q) return 0;
+      }
+    }
+    if (start && *s == '.' && *p != '.') return 0;
+    switch (*p) {
+      case '?':
+        if (!*s || *s == '/') return 0;
+        s++;
+        p++;
+        start = 0;
+        break;
+      case '*': {
+        p++;
+        for (const char *q = s;; q++) {
+          if (glob_here(p, q, 0)) return 1;
+          if (!*q || *q == '/') return 0;
+        }
+      }
+      case '[': {
+        if (!*s || *s == '/') return 0;
+        int hit = 0;
+        const char *next = class_match(p, *s, &hit);
+        // An unclosed class is a literal bracket, which is what a shell does.
+        if (!next) {
+          if (*s != '[') return 0;
+          s++;
+          p++;
+          start = 0;
+          break;
+        }
+        if (!hit) return 0;
+        p = next;
+        s++;
+        start = 0;
+        break;
+      }
+      default:
+        if (*s != *p) return 0;
+        start = *p == '/';
+        s++;
+        p++;
+        break;
+    }
+  }
+  return !*s;
+}
+
+// `{a,b}` as the patterns it stands for. One level at a time and recursive, so
+// `{a,b}{c,d}` is four. Answers how many were written, and stops at `max`.
+static int glob_expand(const char *p, char **out, int n, int max) {
+  const char *open = NULL;
+  int depth = 0;
+  for (const char *c = p; *c; c++) {
+    if (*c == '{') {
+      if (!depth) open = c;
+      depth++;
+    } else if (*c == '}') {
+      depth--;
+      if (depth == 0) {
+        // One alternation, split on the commas at this depth.
+        size_t head = (size_t)(open - p);
+        const char *tail = c + 1;
+        const char *from = open + 1;
+        int inner = 0;
+        for (const char *q = from;; q++) {
+          if (*q == '{') inner++;
+          if (*q == '}' && inner) inner--;
+          else if ((*q == ',' && !inner) || q == c) {
+            char buf[4096];
+            size_t mid = (size_t)(q - from);
+            if (head + mid + strlen(tail) + 1 < sizeof buf) {
+              memcpy(buf, p, head);
+              memcpy(buf + head, from, mid);
+              snprintf(buf + head + mid, sizeof buf - head - mid, "%s", tail);
+              n = glob_expand(buf, out, n, max);
+            }
+            if (q == c) break;
+            from = q + 1;
+          }
+        }
+        return n;
+      }
+    }
+  }
+  if (n < max) {
+    out[n] = strdup(p);
+    if (out[n]) n++;
+  }
+  return n;
+}
+
+// Where a walk starts: the longest leading run of the pattern with no magic in
+// it. `/tmp/x/*.txt` is walked from `/tmp/x`, and a relative pattern from the
+// directory the call named.
+static void glob_base(const char *pattern, const char *cwd, char *base,
+                      size_t base_n, const char **rest) {
+  const char *last = NULL;
+  for (const char *c = pattern; *c; c++) {
+    if (*c == '*' || *c == '?' || *c == '[' || *c == '{') break;
+    if (*c == '/') last = c;
+  }
+  if (pattern[0] == '/') {
+    if (last) {
+      size_t n = (size_t)(last - pattern);
+      snprintf(base, base_n, "%.*s", (int)(n ? n : 1), pattern);
+      *rest = last + 1;
+    } else {
+      snprintf(base, base_n, "/");
+      *rest = pattern + 1;
+    }
+    return;
+  }
+  snprintf(base, base_n, "%s", cwd);
+  *rest = pattern;
+}
+
+TsArray *ts_glob(TsString *pattern, TsString *cwd, int32_t types,
+                 const TsElemOps *ops) {
+  (void)ops;
+  const char *pat = tsi_cstr(pattern);
+  char here[4096];
+  const char *dir = cwd && cwd->len ? tsi_cstr(cwd) : ".";
+  const char *rest = pat;
+  glob_base(pat, dir, here, sizeof here, &rest);
+  // `./x` and `x` are the same pattern, which is what node answers for both.
+  while (rest[0] == '.' && rest[1] == '/') rest += 2;
+
+  char *pats[64];
+  int np = glob_expand(rest, pats, 0, 64);
+  int absolute = pat[0] == '/';
+
+  DirList l = {NULL, 0, 0};
+  int err = walk_dir(here, 1, &l);
+  if (err) {
+    dirlist_free(&l);
+    for (int i = 0; i < np; i++) free(pats[i]);
+    fs_throw(err, "scandir", FS_ONE_PATH, here, NULL);
+  }
+
+  TsArray *out = types ? ts_array_new(8, 0, &ts_elem_dirent)
+                       : ts_array_new(8, 0, &ts_elem_str);
+  // The directory the walk started in, which is a path no entry answers to.
+  // `**` names it because `**` may consume nothing, and nothing else does:
+  // `**/*` and `.*` both want a segment and there is none here.
+  for (int i = 0; i < np && !types; i++) {
+    const char *q = pats[i];
+    size_t n = strlen(q);
+    while (n && q[n - 1] == '/') n--;
+    if (n == 2 && q[0] == '*' && q[1] == '*') {
+      TsString *str = ts_str_new_lit(absolute ? here : ".");
+      memcpy(ts_array_push_slot(out), &str, 8);
+      break;
+    }
+  }
+  for (size_t j = 0; j < l.n; j++) {
+    int hit = 0;
+    for (int i = 0; i < np && !hit; i++) {
+      // A pattern ending in `/` wants directories alone, which is what the
+      // slash means in every glob: `**/` answers the tree's directories and
+      // `**` answers everything in it.
+      size_t n = strlen(pats[i]);
+      int dirs_only = n > 0 && pats[i][n - 1] == '/';
+      if (dirs_only && !S_ISDIR(l.at[j].mode)) continue;
+      hit = glob_here(pats[i], l.at[j].rel, 1);
+    }
+    if (!hit) continue;
+    if (types) {
+      TsDirent *d = dirent_new(l.at[j].name, l.at[j].parent, l.at[j].mode);
+      memcpy(ts_array_push_slot(out), &d, 8);
+      continue;
+    }
+    char full[4096];
+    if (absolute) snprintf(full, sizeof full, "%s/%s", here, l.at[j].rel);
+    else snprintf(full, sizeof full, "%s", l.at[j].rel);
+    TsString *str = ts_str_new_lit(full);
+    memcpy(ts_array_push_slot(out), &str, 8);
+  }
+  dirlist_free(&l);
+  for (int i = 0; i < np; i++) free(pats[i]);
+  return out;
+}
+
 TsArray *ts_readdir_types(TsString *path, int32_t recursive) {
   const char *p = tsi_cstr(path);
   DirList l = {NULL, 0, 0};
