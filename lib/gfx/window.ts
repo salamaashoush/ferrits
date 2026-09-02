@@ -9,6 +9,7 @@
 import * as raw from "./raw/core";
 import { rlDrawRenderBatchActive } from "./raw/gl";
 import { Vector2 } from "./math";
+import { setFps } from "./loop";
 import { Image } from "./raw/types";
 
 /// What a window can be asked for before it exists. Every flag here has to be
@@ -63,6 +64,7 @@ class WindowApi {
     if (opts.fullscreen === true) flags |= FLAG_FULLSCREEN;
     if (flags !== 0) raw.setConfigFlags(flags);
     raw.initWindow(width, height, title);
+    if (opts.fps !== undefined) setFps(opts.fps);
   }
 
   close(): void { raw.closeWindow(); }

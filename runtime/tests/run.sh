@@ -68,6 +68,14 @@ INC=(-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada
 # one beside its sources is written down rather than generated. `vendor_flags`
 # in `src/main.rs` passes the same define.
 VDEF=(-DHAVE_CONFIG_H)
+# raylib takes four defines of its own, the same four `raylib_flags` in
+# `src/main.rs` passes: without the first two it compiles to a library with no
+# platform at all, and `rglfw.c` refuses outright with "Cannot disable Wayland
+# and X11 at the same time".
+RAYDEF=(-DPLATFORM_DESKTOP_GLFW -DGRAPHICS_API_OPENGL_33 -D_GLFW_X11
+        -D_GNU_SOURCE -fno-strict-aliasing -w)
+RAYINC=(-Iruntime/vendor/raylib -Iruntime/vendor/raylib/external/glfw/include
+        -Iruntime/vendor/raygui)
 # `crypto.c` calls into BoringSSL, so these have to link it. Rather than
 # compile 405 more translation units here, ask the compiler for the archive it
 # already built: every `ts_` symbol is defined by the objects above, so the
@@ -79,14 +87,44 @@ fail=0
 
 # One object each rather than one for all of them: `-o` takes a single output,
 # and this was one source file until zlib-ng arrived.
+# raylib is compiled and not linked, and `runtime/gfx*.c` with it.
+#
+# What these tests are is the runtime's memory operations, and linking raylib
+# would put `libGL` and `libX11` on the line: a driver and a display server,
+# which every machine running this gate would then have to have installed to
+# check that a reference count is released. The compile still happens here,
+# because it is cheap and it catches the thing that actually breaks -- a raylib
+# update that no longer builds -- and the link is covered where it belongs, by
+# `benchmarks/gfx/golden.sh`, which builds a real program and draws with it.
+# `abi-check` covers the other half: it compiles every runtime unit to IR and
+# holds its symbols against the table.
 VOBJ=()
 for f in "${VENDOR[@]}"; do
   o="$out/$(echo "$f" | tr / _).o"
-  if ! $CC -O2 -std=c23 "${FEATURES[@]}" "${INC[@]}" "${VDEF[@]}" -c "$f" -o "$o" 2>"$out/verr"; then
+  case "$f" in
+    runtime/vendor/raylib/*|runtime/vendor/raygui/*) DEF=("${VDEF[@]}" "${RAYDEF[@]}") ;;
+    *) DEF=("${VDEF[@]}") ;;
+  esac
+  if ! $CC -O2 -std=c23 "${FEATURES[@]}" "${INC[@]}" "${RAYINC[@]}" "${DEF[@]}" \
+        -c "$f" -o "$o" 2>"$out/verr"; then
     echo "FAIL  $f"; sed -n 1,3p "$out/verr"; exit 1
   fi
-  VOBJ+=("$o")
+  case "$f" in
+    runtime/vendor/raylib/*|runtime/vendor/raygui/*) ;;
+    *) VOBJ+=("$o") ;;
+  esac
 done
+# The shim over it, compiled the same way and for the same reason.
+GFXOBJ=()
+for f in "${UNITS[@]}"; do
+  case "$f" in runtime/gfx*.c) ;; *) GFXOBJ+=("$f"); continue ;; esac
+  o="$out/$(basename "$f").o"
+  if ! $CC -O2 -std=c23 "${FEATURES[@]}" "${INC[@]}" "${RAYINC[@]}" -c "$f" -o "$o" \
+        2>"$out/verr"; then
+    echo "FAIL  $f"; sed -n 1,3p "$out/verr"; exit 1
+  fi
+done
+UNITS=("${GFXOBJ[@]}")
 CXXOBJ=()
 for f in "${VENDOR_CXX[@]}"; do
   o="$out/$(basename "$f").o"
