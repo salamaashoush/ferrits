@@ -154,9 +154,13 @@ export class Image {
       ? tex.genImageGradientLinear(width, height, 0, from, to)
       : tex.genImageGradientLinear(width, height, 90, from, to));
   }
-  static checked(width: number, height: number, checksX: number, checksY: number,
-                 a: Color, b: Color): Image {
-    return new Image(tex.genImageChecked(width, height, checksX, checksY, a, b));
+  /// A checkerboard. The two sizes are **one square in pixels**, not how many
+  /// squares there are: `Image.checked(64, 64, 8, 8, a, b)` is eight squares
+  /// across, and `(64, 64, 2, 2)` is thirty-two.
+  static checked(width: number, height: number, squareWidth: number,
+                 squareHeight: number, a: Color, b: Color): Image {
+    return new Image(tex.genImageChecked(width, height, squareWidth, squareHeight,
+                                         a, b));
   }
   static noise(width: number, height: number, factor: number): Image {
     return new Image(tex.genImageWhiteNoise(width, height, factor));
@@ -213,10 +217,16 @@ export class Image {
   /// `GRAYSCALE` is one.
   toFormat(format: number): this { tex.imageFormat(this.raw, format); return this; }
   alphaMask(mask: Image): this { tex.imageAlphaMask(this.raw, mask.raw); return this; }
-  /// Everything within `threshold` of `color` becomes transparent, which is
-  /// how a sprite sheet with a magenta background is made usable.
-  alphaClear(color: Color, threshold = 0.1): this {
-    tex.imageAlphaClear(this.raw, color, threshold);
+  /// Every pixel whose **alpha** is at or below `threshold` becomes `colour`,
+  /// which is the other way round from what the name suggests: it does not
+  /// clear anything to transparent, it fills in what already is.
+  ///
+  /// What it is for is the halo. A sprite cut out of a dark background keeps
+  /// dark pixels at its transparent edges, and every filtered sample near the
+  /// edge picks them up; `alphaClear(WHITE, 0)` replaces them so the fringe is
+  /// the sprite's colour rather than the background's.
+  alphaClear(colour: Color, threshold = 0.1): this {
+    tex.imageAlphaClear(this.raw, colour, threshold);
     return this;
   }
 
@@ -377,13 +387,18 @@ export class Shader {
   constructor(raw: T.Shader) { this.raw = raw; }
 
   static load(vertexPath: string, fragmentPath: string): Shader {
-    return new Shader(core.loadShader(vertexPath, fragmentPath));
+    return mine(core.loadShader(vertexPath, fragmentPath));
   }
+  /// A fragment shader with raylib's own vertex shader under it, which is what
+  /// a post-processing pass and a recolour want.
   static fragment(path: string): Shader {
-    return new Shader(core.loadShader("", path));
+    return mine(core.loadShader("", path));
   }
+  /// From source rather than from files. An empty half is raylib's own, so
+  /// `Shader.fromSource("", frag)` is a fragment-only effect.
   static fromSource(vertex: string, fragment: string): Shader {
-    return new Shader(core.loadShaderFromMemory(vertex, fragment));
+    return mine(core.loadShaderFromMemory(vertex === "" ? DEFAULT_VERTEX : vertex,
+                                          fragment === "" ? DEFAULT_FRAGMENT : fragment));
   }
 
   /// The one an animated model needs.
@@ -406,7 +421,7 @@ export class Shader {
   /// The material takes it over, so it must not also be unloaded. 128 bones
   /// is the limit, which is raylib's own.
   static skinning(fragment = DEFAULT_FRAGMENT): Shader {
-    return new Shader(core.loadShaderFromMemory(SKINNING_VERTEX, fragment));
+    return mine(core.loadShaderFromMemory(SKINNING_VERTEX, fragment));
   }
 
   /// The program's id on the GPU, which is what rlgl's own calls take.
@@ -527,6 +542,48 @@ export class Shader {
   unload(): void { core.unloadShader(this.raw); }
 }
 
+/// A shader that is the caller's, or a throw naming what happened.
+///
+/// raylib answers **rlgl's default shader** when a program does not compile or
+/// link -- not a zero id, which is what every other loader here fails with, and
+/// not an error. What that produces is a scene that draws, unlit and
+/// unaffected, with the whole effect missing and nothing to say why. The link
+/// error goes to the trace log and a program that is not reading its own
+/// stderr never sees it.
+///
+/// The same is true of an empty half. `LoadShaderFromMemory("", frag)` does
+/// not mean "use the default vertex shader": it compiles an empty vertex
+/// shader, fails on `must write to gl_Position`, and falls back. That is what
+/// `fromSource` substitutes for above.
+function mine(s: T.Shader): Shader {
+  if (mdl.getShaderId(s) === gl.rlGetShaderIdDefault()) {
+    throw new Error("the shader did not compile or link, and raylib answered "
+                    + "its own default; the reason is in the trace log");
+  }
+  return new Shader(s);
+}
+
+/// raylib's own vertex shader, spelled out so that a program replacing half of
+/// one has the other half to start from.
+export const DEFAULT_VERTEX = `#version 330
+
+in vec3 vertexPosition;
+in vec2 vertexTexCoord;
+in vec4 vertexColor;
+
+uniform mat4 mvp;
+
+out vec2 fragTexCoord;
+out vec4 fragColor;
+
+void main()
+{
+    fragTexCoord = vertexTexCoord;
+    fragColor = vertexColor;
+    gl_Position = mvp*vec4(vertexPosition, 1.0);
+}
+`;
+
 // raylib's own vertex shader, with skinning. The attribute and uniform names
 // are raylib's -- `LoadShader` looks each of them up by name and fills in the
 // location table, so a shader that spells one differently silently loses that
@@ -559,7 +616,10 @@ void main()
 
     fragTexCoord = vertexTexCoord;
     fragColor = vertexColor;
-    fragNormal = normalize(vec3(matNormal*vec4(mat3(skin)*vertexNormal, 1.0)));
+    // 0.0 and not 1.0: matNormal is the inverse transpose, whose last column
+    // is not zero, and a normal that picks up the model's own translation is
+    // a surface lit as though it were somewhere else.
+    fragNormal = normalize(vec3(matNormal*vec4(mat3(skin)*vertexNormal, 0.0)));
     gl_Position = mvp*(skin*vec4(vertexPosition, 1.0));
 }
 `;

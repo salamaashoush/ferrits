@@ -64,7 +64,9 @@ export type { StrokeOptions, RectOptions, TextOptions } from "./draw";
 export { input, mouse, touch, pad, Gamepad } from "./input";
 export { Key, Mouse, Pad, PadAxis } from "./keys";
 
-export { Texture, Image, Canvas, Font, Shader, DEFAULT_FRAGMENT } from "./assets";
+export {
+  Texture, Image, Canvas, Font, Shader, DEFAULT_VERTEX, DEFAULT_FRAGMENT,
+} from "./assets";
 export type { DrawTextureOptions, FontOptions } from "./assets";
 
 export { audio, Sound, Music, Wave, Stream } from "./sound";
