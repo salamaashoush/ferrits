@@ -4034,6 +4034,32 @@ impl<'a> Emitter<'a> {
             ));
             self.line(format!("store ptr @vt.{class}, ptr {vp}"));
         }
+        // Zero is `absent` for a pointer and for the cell a boxed optional
+        // holds, which is why the allocation above states most of them. An
+        // optional number is neither: it is a double whose absent value is a
+        // payload no arithmetic produces, so zero there is an ordinary `0`.
+        // `n?: number` nobody assigned therefore read as `0` where node prints
+        // `undefined`. Written before the constructor runs, so whatever it
+        // does assign still wins.
+        let absent: Vec<(u32, u64)> = info
+            .as_ref()
+            .map(|i| {
+                i.fields
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, f)| match &f.ty {
+                        Ty::Opt(inner, n) if **inner == Ty::Num => {
+                            Some((idx as u32, crate::ty::opt_num_absent(*n)))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (idx, bits) in absent {
+            let p = self.field_ptr(&obj, idx, &FieldOwner::Class(class.to_string()));
+            self.line(format!("store double 0x{bits:X}, ptr {p}"));
+        }
         if ctor && info.as_ref().is_some_and(|i| i.has_ctor) {
             let mut parts = vec![format!("ptr {obj}")];
             for a in args {

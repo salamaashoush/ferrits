@@ -3929,7 +3929,7 @@ impl<'a> Infer<'a> {
                             self.err(p.span, "computed field names are not supported");
                             continue;
                         };
-                        let ty = match (&p.type_annotation, self.declared_field(declared, p)) {
+                        let mut ty = match (&p.type_annotation, self.declared_field(declared, p)) {
                             (Some(a), _) => self.resolve(&a.type_annotation),
                             (None, Some(t)) => t,
                             // A field written with a literal beside it says
@@ -3950,6 +3950,21 @@ impl<'a> Infer<'a> {
                                 }
                             },
                         };
+                        // `label?: string` on a class is `string | undefined`,
+                        // the same as it is on the interface beside it, and
+                        // only the interface said so. A field nobody assigns
+                        // is `undefined` at run time, so reading one typed
+                        // `string` handed `console.log` whatever the slot held
+                        // and the program died in the runtime rather than
+                        // here. `count?: number` was the quieter half: it read
+                        // `0` where node prints `undefined`.
+                        //
+                        // `label!: string` is the opposite promise, that a
+                        // path this compiler cannot see does the assigning,
+                        // and it stays what it says.
+                        if p.optional && !p.definite {
+                            ty = ty.opt_with(Nullish::UNDEF);
+                        }
                         if p.r#static {
                             statics.push(Field { name: fname, ty, repr: Repr::Int });
                         } else {
