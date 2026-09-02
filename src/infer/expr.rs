@@ -2193,6 +2193,37 @@ impl<'a> Infer<'a> {
             }
             return v.opt();
         }
+        // The same over a union of records, which `tsc` reads as the union of
+        // what each member answers. Every one of them is a map at run time and
+        // the lookup is the same call, so what the tag decides is only the type
+        // the value comes back at; the answer is those joined, and the builder
+        // switches on the tag to apply the right one.
+        if let Ty::Sum(u) = obj.inner() {
+            let members = self.a.sums[*u as usize].members.clone();
+            let vals: Option<Vec<Ty>> = members
+                .iter()
+                .map(|mem| match mem {
+                    Ty::Dict(v) => Some((**v).clone()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(vals) = vals.filter(|v| !v.is_empty()) {
+                let k = self.tc_expr(&m.expression, Some(&Ty::Str));
+                if !matches!(k.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                    self.err(
+                        m.expression.span(),
+                        format!("a record's key is a string, found `{k}`"),
+                    );
+                }
+                let first = vals[0].clone();
+                let joined = if vals.iter().all(|v| *v == first) {
+                    first
+                } else {
+                    Ty::Sum(self.intern_sum(vals))
+                };
+                return joined.opt();
+            }
+        }
         // `o[k]` where `k` is a key known at compile time: the same field a
         // dot would have named. This is what makes
         // `get<T, K extends keyof T>(o: T, k: K): T[K]` answer one field's

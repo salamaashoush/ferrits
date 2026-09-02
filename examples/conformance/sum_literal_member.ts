@@ -57,4 +57,25 @@ console.log(pick("x,y,z", true, 2), pick("x,y,z", true, 9));
 console.log(pick("cab", false, 0), pick("cab", false, 1), pick("cab", false, 9));
 console.log(pick("zz", false, 0), pick("zz", false, 1));
 
+// A union of records is the same question with a different answer: each member
+// is a map at run time so the lookup is the same call, and what the tag decides
+// is the type the value comes back at, which makes it a switch where the arrays
+// above are an untag. The result is the union of what each member holds.
+const singles: Record<string, string> = { a: "x", b: "z" };
+const lists: Record<string, string[]> = { a: ["x", "y"], b: ["z"] };
+
+function lookup(multi: boolean, k: string): string {
+  const table: Record<string, string> | Record<string, string[]> = multi
+    ? lists
+    : singles;
+  const got = table[k];
+  if (got === undefined) {
+    return "none";
+  }
+  return Array.isArray(got) ? "list:" + got.join("+") : "one:" + got;
+}
+
+console.log(lookup(false, "a"), lookup(true, "a"));
+console.log(lookup(false, "zz"), lookup(true, "zz"), lookup(true, "b"));
+
 export {};

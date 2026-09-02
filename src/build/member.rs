@@ -761,6 +761,63 @@ impl<'a> Builder<'a> {
                 return self.index_on((v, t, Repr::F64), index, node, span);
             }
         }
+        // A union whose members are all records. Each is a map at run time so
+        // the lookup is the same call, and what the tag decides is only the
+        // type the value comes back at: that is why this is a switch where the
+        // array union above is an untag. The arms agree on the result, which
+        // the checker made the union of what each member answers.
+        if let Ty::Sum(u) = ot.inner() {
+            let of = ot.inner().clone();
+            let members = self.a.sums[*u as usize].members.clone();
+            let vals: Option<Vec<Ty>> = members
+                .iter()
+                .map(|m| match m {
+                    Ty::Dict(v) => Some((**v).clone()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(vals) = vals.filter(|v| !v.is_empty()) {
+                let (krv, kt, kr) = self.expr_as(index, &Ty::Str, Repr::F64)?;
+                let key = self.materialise(krv, kt, kr);
+                let out = self.temp(ty.clone(), repr);
+                let join = self.fresh();
+                let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
+                let mut arms: Vec<(Const, BlockId)> = Vec::new();
+                let mut plan: Vec<(BlockId, Ty, Ty)> = Vec::new();
+                for (m, v) in members.iter().zip(vals) {
+                    let Some((_, t)) = self.a.slot_of(&of, m) else { continue };
+                    let b = self.fresh();
+                    arms.push((Const::Int(i64::from(t)), b));
+                    plan.push((b, m.clone(), v));
+                }
+                let default = self.fresh();
+                self.terminate(Term::Switch { scrutinee: tag, arms, default });
+                for (b, m, vty) in plan {
+                    self.start(b);
+                    let read = self.sum_get(&of, &m, o.clone());
+                    let d = self.into_temp(read, m.clone(), Repr::F64);
+                    let want = vty.clone().opt();
+                    let got = self.dict_get(d, key.clone(), &vty, want.clone(), Repr::F64);
+                    let (crv, ct, cr) =
+                        self.convert(got, want, Repr::F64, &ty, repr);
+                    let v = self.materialise(crv, ct, cr);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
+                    self.terminate(Term::Goto(join));
+                }
+                // Every tag in the cell was written by a widening into this
+                // sum, so nothing reaches here; it answers the absence rather
+                // than trapping, an unreachable block still having to be well
+                // formed.
+                self.start(default);
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(Operand::Const(Const::Undef)),
+                ));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr));
+            }
+        }
         // A record is keyed by strings, so the index goes in as one rather
         // than through the integer path every other indexable type takes.
         if let Ty::Dict(v) = ot.inner() {
