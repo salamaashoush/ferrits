@@ -1730,6 +1730,17 @@ that nobody wrote down is the failure mode, not the approximation.
   the ones that look like array indices first and in numeric order. That is
   V8's ordinary property order and it is observable through `console.log`,
   `Object.keys` and `JSON.stringify`.
+- **A layout enumerates in its declared order, where node enumerates in the
+  order the properties were actually put there.** A shape's key order is fixed
+  when the layout is interned, and an optional property has a slot whether or
+  not this object was given one, so `{ x?: number; y: number }` answers
+  `["x", "y"]` for an object built as `{ y: 2 }` and then written to, where
+  node answers `["y", "x"]`. The same shows through a spread whose sources
+  disagree about which optional properties they carry. Answering node's order
+  would mean each object recording the order its own properties arrived in,
+  which is a second word beside the presence one and a write on every store;
+  the set of names is exact either way, and so is the order for every object
+  whose properties were all written where it was built.
 - **An entry added while a collection is being walked is not visited**, where
   node visits it. `for...of` and `forEach` both read a snapshot of the keys and
   the values, which is one answer for both rather than two.

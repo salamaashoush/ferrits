@@ -53,14 +53,10 @@ impl<'a> Builder<'a> {
                         continue;
                     };
                     carried.push((j as u32, at as u32));
-                    let load = RValue::Load(Place::Field {
-                        base,
-                        index: j as u32,
-                        owner: FieldOwner::Shape(si),
-                    });
                     let want = shape.fields[at].clone();
-                    let (rv, t, r) = self.convert(load, f.ty.clone(), f.repr, &want.ty, want.repr);
-                    values[at] = Some(self.materialise(rv, t, r));
+                    let prev = values[at].clone();
+                    values[at] =
+                        Some(self.spread_field(base, si, j as u32, f, &want, prev, sp.span)?);
                 }
                 // A field carried over by a spread is present here exactly
                 // where it was present there. A source that records nothing
@@ -106,6 +102,57 @@ impl<'a> Builder<'a> {
             });
         }
         Ok((RValue::Object { shape: idx, fields, present: written, spread }, ty, Repr::F64))
+    }
+
+    /// One field carried over by a spread, or by `Object.assign`.
+    ///
+    /// A property the source records as absent is not an own property there,
+    /// so it contributes nothing and whatever an earlier source put in the
+    /// slot stays: `{ ...a, ...b }` with `b.x` absent answers `a.x`, which is
+    /// what node does. This used to be an unconditional load, so the slot took
+    /// `b`'s `undefined` while the presence word, which is ORed across the
+    /// sources, went on claiming the property was there.
+    fn spread_field(
+        &mut self,
+        base: LocalId,
+        si: u32,
+        j: u32,
+        f: &crate::infer::Field,
+        want: &crate::infer::Field,
+        prev: Option<Operand>,
+        span: Span,
+    ) -> R<Operand> {
+        let owner = FieldOwner::Shape(si);
+        let optional = f.ty.nullish().is_some_and(|n| n.undef);
+        let read = |b: &mut Self| {
+            let load = RValue::Load(Place::Field { base, index: j, owner: FieldOwner::Shape(si) });
+            let (rv, t, r) = b.convert(load, f.ty.clone(), f.repr, &want.ty, want.repr);
+            b.materialise(rv, t, r)
+        };
+        if !optional || self.presence_of(&owner).is_none() {
+            return Ok(read(self));
+        }
+        let Some(cond) = self.is_present(base, &owner, j) else {
+            return err(self.file, span, "this layout records no presence".to_string());
+        };
+        let out = self.temp(want.ty.clone(), want.repr);
+        let there = self.fresh();
+        let gone = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond, then: there, else_: gone });
+
+        self.start(there);
+        let v = read(self);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
+        self.terminate(Term::Goto(join));
+
+        self.start(gone);
+        let keep = prev.unwrap_or_else(|| zero_of(&want.ty, want.repr));
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(keep)));
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        Ok(Operand::Copy(Place::Local(out)))
     }
 
     pub(in crate::build) fn array_lit(&mut self, a: &'a ArrayExpression<'a>) -> R<(RValue, Ty, Repr)> {

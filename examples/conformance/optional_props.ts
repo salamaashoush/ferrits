@@ -118,3 +118,14 @@ class Holder {
   }
 }
 console.log(new Holder(0.75).value ?? 0, new Holder().value ?? 0.5);
+
+// A property the source records as absent is not an own property there, so a
+// spread carries nothing for it and whatever an earlier source put in the slot
+// stays. The presence word is ORed across the sources, so the property is
+// still there; what used to happen is that the value was overwritten with the
+// later source's `undefined` while the word went on saying it was present.
+const bothParts: Fractional = { scale: 0.5, bias: 0.25 };
+const biasOnly: Fractional = { bias: 4 };
+const merged = { ...bothParts, ...biasOnly };
+console.log(merged, Object.keys(merged));
+console.log({ ...biasOnly, ...({} as Fractional) }, { ...({} as Fractional), ...biasOnly });
