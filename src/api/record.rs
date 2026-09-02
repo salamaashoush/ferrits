@@ -69,6 +69,13 @@ macro_rules! records {
 }
 
 records! {
+    // What `setFromBase64` and `setFromHex` answer: how much of the input was
+    // consumed and how many bytes reached the receiver. The two orders agree
+    // here, node enumerating it as `read, written` and the layout sorting to
+    // the same, which is not something to rely on and is why `abi-check`
+    // compares them anyway.
+    Transcoded { read: Num, written: Num }
+
     // What `dns.lookup` answers: one address and which family it is in. Node's
     // `family` is 4 or 6 rather than the platform's `AF_INET`, and 0 where the
     // request did not constrain it.

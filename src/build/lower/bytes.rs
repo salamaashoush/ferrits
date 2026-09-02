@@ -188,6 +188,45 @@ impl<'a> Builder<'a> {
 /// do with a group that is not four characters long, and it decides which
 /// refusals the decode makes rather than anything it produces, so it is a
 /// constant here like the alphabet beside it.
+/// `{ alphabet, lastChunkHandling }`, as the two constants the runtime takes.
+///
+/// Both base64 members read the same options object, and each is a literal at
+/// the call site rather than anything the program computes, so what reaches the
+/// runtime is a pair of constants. Written once because two copies would be two
+/// places for `base64url` to be spelled.
+fn base64_options<'a>(
+    b: &mut Builder<'a>,
+    opts: Option<&'a Expression<'a>>,
+    span: Span,
+) -> R<(i64, i64)> {
+    let url = match b.literal_str(opts, "alphabet", span)?.as_deref() {
+        None | Some("base64") => 0,
+        Some("base64url") => 1,
+        Some(other) => {
+            return err(
+                b.file,
+                span,
+                format!("`{other}` is not an alphabet; it is `base64` or `base64url`"),
+            )
+        }
+    };
+    let chunk = match b.literal_str(opts, "lastChunkHandling", span)?.as_deref() {
+        None | Some("loose") => 0,
+        Some("strict") => 1,
+        Some("stop-before-partial") => 2,
+        Some(other) => {
+            return err(
+                b.file,
+                span,
+                format!(
+                    "`{other}` is not a last-chunk handling; it is `loose`, `strict` or `stop-before-partial`"
+                ),
+            )
+        }
+    };
+    Ok((url, chunk))
+}
+
 pub fn from_base64<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let Some(text) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`Uint8Array.fromBase64` needs a string");
@@ -195,34 +234,38 @@ pub fn from_base64<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)>
     let (rv, t, r) = b.expr_as(text, &Ty::Str, Repr::F64)?;
     let text = b.materialise(rv, t, r);
     let opts = cx.call.arguments.get(1).and_then(|a| a.as_expression());
-    let url = match b.literal_str(opts, "alphabet", cx.span)?.as_deref() {
-        None | Some("base64") => 0,
-        Some("base64url") => 1,
-        Some(other) => {
-            return err(
-                b.file,
-                cx.span,
-                format!("`{other}` is not an alphabet; it is `base64` or `base64url`"),
-            )
-        }
-    };
-    let chunk = match b.literal_str(opts, "lastChunkHandling", cx.span)?.as_deref() {
-        None | Some("loose") => 0,
-        Some("strict") => 1,
-        Some("stop-before-partial") => 2,
-        Some(other) => {
-            return err(
-                b.file,
-                cx.span,
-                format!(
-                    "`{other}` is not a last-chunk handling; it is `loose`, `strict` or `stop-before-partial`"
-                ),
-            )
-        }
-    };
+    let (url, chunk) = base64_options(b, opts, cx.span)?;
     let rv = b.rt_call(
         "ts_bytes_from_base64",
         vec![
+            text,
+            Operand::Const(Const::Int(url)),
+            Operand::Const(Const::Int(chunk)),
+        ],
+        cx.ty.clone(),
+        cx.repr,
+    );
+    Ok((rv, cx.ty, cx.repr))
+}
+
+/// `bytes.setFromBase64(text, opts)`, which decodes into the receiver.
+///
+/// The receiver is what makes this a lowering rather than a table line: the
+/// options are read at the call site the way `fromBase64`'s are, and the two
+/// constants they become cannot be spelled by `Arg`.
+pub fn set_from_base64<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(text) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`setFromBase64` needs a string");
+    };
+    let (rv, t, r) = b.expr_as(text, &Ty::Str, Repr::F64)?;
+    let text = b.materialise(rv, t, r);
+    let opts = cx.call.arguments.get(1).and_then(|a| a.as_expression());
+    let (url, chunk) = base64_options(b, opts, cx.span)?;
+    let rv = b.rt_call(
+        "ts_bytes_set_from_base64",
+        vec![
+            recv,
             text,
             Operand::Const(Const::Int(url)),
             Operand::Const(Const::Int(chunk)),

@@ -11,6 +11,12 @@
 
 use super::*;
 
+/// What the two `setFrom` members answer: how much of the input was consumed
+/// and how many bytes reached the receiver.
+fn transcoded_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    record::ty(r, "Transcoded")
+}
+
 members! {
     // `Uint8Array`'s own, ahead of what it shares. The ES2026 base64 and hex
     // pairs are a byte array's and not every width's: `%TypedArray%.prototype`
@@ -89,6 +95,16 @@ members! {
         // `omitPadding` says otherwise. Both select behaviour rather than
         // being carried into it, so both are read at the call.
         opt0 toBase64(Opts) -> Str = Lower::Custom(crate::build::lower::bytes::method);
+        // The other direction of the same pair, decoding into the receiver
+        // rather than answering a new array. Bounded, so each answers how much
+        // of the input it consumed and how many bytes it wrote.
+        fn setFromHex(Str) -> _ from transcoded_ty =
+            Lower::Rt("ts_bytes_set_from_hex", &[Recv, At(0)]);
+        // `Ops` cannot carry this one: the options are read at the call the
+        // way `fromBase64`'s are, so the lowering is where the two constants
+        // they become are made.
+        opt1 setFromBase64(Str, Opts) -> _ from transcoded_ty =
+            Lower::Custom(crate::build::lower::bytes::set_from_base64);
     }
 
     // What the `BigInt64Array` pair answers ahead of the shared surface. Only

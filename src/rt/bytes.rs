@@ -32,6 +32,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_bytes_from_hex", "ptr", &["ptr"], Flag::NONE),
     rt("ts_bytes_to_base64", "ptr", &["ptr", "i32", "i32"], Flag::NOUNWIND),
     rt("ts_bytes_from_base64", "ptr", &["ptr", "i32", "i32"], Flag::NONE),
+    // The bounded halves, which write into a receiver the caller already has
+    // and answer a `Transcoded` saying how far they got. Both may throw, so
+    // neither is `NOUNWIND`.
+    rt("ts_bytes_set_from_hex", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_bytes_set_from_base64", "ptr", &["ptr", "ptr", "i32", "i32"], Flag::NONE),
     // The `BigInt64Array` pair's forms of the members that take or answer an
     // element: the value is a counted pointer rather than a double, and eight
     // bytes of payload do not fit one exactly.

@@ -615,7 +615,12 @@ TsArray *ts_bytes_from_base64(TsString *s, int32_t url, int32_t chunk) {
       tsi_throw_named("SyntaxError", "Invalid character");
     }
   }
-  if (have == 1) {
+  // A single trailing character carries no whole byte, so it is an error under
+  // `loose` and `strict` alike. Under `stop-before-partial` it is the partial
+  // chunk the caller asked to be left alone, which is the whole point of that
+  // mode: `fromBase64("AQIDA", { lastChunkHandling: "stop-before-partial" })`
+  // answers the three bytes before it rather than throwing.
+  if (have == 1 && chunk != 2) {
     ts_array_drop(out);
     tsi_throw_named("SyntaxError", "Invalid character");
   }
@@ -642,6 +647,120 @@ TsArray *ts_bytes_from_base64(TsString *s, int32_t url, int32_t chunk) {
   }
   ts_bytes_truncate(out, written);
   return out;
+}
+
+// --------------------------------------------------- decoding into a receiver
+//
+// `setFromBase64` and `setFromHex` are the two ES2026 members that write into
+// an array the caller already has rather than answering a new one. That makes
+// them bounded, and bounded is the whole of the difference: where `fromBase64`
+// sizes its output to the input, these stop once the receiver is full and
+// report how far they got.
+//
+// The order of the capacity test against the validity test is observable and
+// is not the same for the two, which is the specification's doing and is
+// measured against node rather than assumed. `fromHex` checks capacity at the
+// top of each pair, so `setFromHex("010203zz")` into three bytes answers
+// `{ read: 6, written: 3 }` and never looks at the `zz`. `fromBase64` checks
+// it only once a four-character chunk completes, so `setFromBase64("AQID!!!!")`
+// into three bytes fills them and *then* throws on the `!`.
+//
+// The fields in layout order, which is alphabetical and here is also node's
+// enumeration order. `abi-check` holds this against the compiler's layout.
+typedef struct {
+  double read;
+  double written;
+} TsRecTranscoded;
+
+static TsRecTranscoded *transcoded(int64_t read, int64_t written) {
+  TsRecTranscoded *r = ts_alloc((int64_t)sizeof(TsRecTranscoded));
+  r->read = (double)read;
+  r->written = (double)written;
+  return r;
+}
+
+void *ts_bytes_set_from_hex(TsArray *dst, TsString *s) {
+  const char *d = ts_str_flatten(s);
+  // The length is checked before anything is written, which is why an odd
+  // string leaves the receiver untouched where an invalid pair does not.
+  if (s->len % 2 != 0)
+    tsi_throw_named("SyntaxError", "String should have an even number of characters");
+  int64_t written = 0, i = 0;
+  for (; i + 1 < s->len && written < dst->len; i += 2) {
+    int hi = tsi_hex_ord((unsigned char)d[i]);
+    int lo = tsi_hex_ord((unsigned char)d[i + 1]);
+    if (hi < 0 || lo < 0)
+      tsi_throw_named("SyntaxError", "String contains an invalid character");
+    dst->data[written++] = (char)(hi << 4 | lo);
+  }
+  return transcoded(i, written);
+}
+
+void *ts_bytes_set_from_base64(TsArray *dst, TsString *s, int32_t url,
+                               int32_t chunk) {
+  const char *d = ts_str_flatten(s);
+  int64_t n = s->len, written = 0, read = 0, i = 0;
+  uint32_t acc = 0;
+  int have = 0, padded = 0, full = 0;
+  for (; i < n && !full; i++) {
+    unsigned char c = (unsigned char)d[i];
+    if (b64_ws(c)) continue;
+    if (c == '=') {
+      padded = 1;
+      break;
+    }
+    int v = b64_index(c, url);
+    if (v < 0) tsi_throw_named("SyntaxError", "Invalid character");
+    acc = acc << 6 | (uint32_t)v;
+    if (++have == 4) {
+      // The capacity test lives here rather than at the top of the loop, so a
+      // chunk that cannot fit stops the walk without the characters after it
+      // ever being validated.
+      if (written + 3 > dst->len) {
+        full = 1;
+        break;
+      }
+      dst->data[written++] = (char)(acc >> 16 & 0xFF);
+      dst->data[written++] = (char)(acc >> 8 & 0xFF);
+      dst->data[written++] = (char)(acc & 0xFF);
+      acc = 0;
+      have = 0;
+      read = i + 1;
+    }
+  }
+  if (full) return transcoded(read, written);
+  if (padded) {
+    int want = have == 2 ? 2 : have == 3 ? 1 : -1;
+    int seen = 0;
+    for (; i < n; i++) {
+      unsigned char c = (unsigned char)d[i];
+      if (b64_ws(c)) continue;
+      if (c != '=') want = -1;
+      seen++;
+    }
+    if (want < 0 || seen != want)
+      tsi_throw_named("SyntaxError", "Invalid character");
+  }
+  // The same rule the unbounded half follows: a lone trailing character is the
+  // partial chunk `stop-before-partial` exists to leave.
+  if (have == 1 && chunk != 2) tsi_throw_named("SyntaxError", "Invalid character");
+  if (have > 1) {
+    int bits = have * 6 - (have == 2 ? 4 : 2);
+    uint32_t value = acc >> (have == 2 ? 4 : 2);
+    if (chunk == 1 && !padded) tsi_throw_named("SyntaxError", "Missing padding");
+    if (chunk == 1 && (acc & (uint32_t)((1u << (have == 2 ? 4 : 2)) - 1)) != 0)
+      tsi_throw_named("SyntaxError", "Extra bits");
+    if ((chunk != 2 || padded) && written + bits / 8 <= dst->len) {
+      for (int k = bits / 8 - 1; k >= 0; k--)
+        dst->data[written++] = (char)(value >> (8 * k) & 0xFF);
+      read = n;
+    }
+  } else if (chunk == 1 && padded) {
+    tsi_throw_named("SyntaxError", "Invalid character");
+  } else if (have == 0 && !padded) {
+    read = n;
+  }
+  return transcoded(read, written);
 }
 
 // --------------------------------------------------- the bigint widths
