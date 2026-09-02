@@ -35,8 +35,18 @@ const held: (a: number, b?: string) => string = (a, b = "z") => {
 };
 console.log(held(1), held(2, "q"));
 
-const twice: (n?: number) => Promise<number> = async (n = 5) => (n ?? 0) * 2;
+const twice: (n?: number) => Promise<number> = async (n = 5) => n * 2;
+// A default is what a parameter has instead of the absence, so the body sees
+// the type without it: `n * 2` rather than `(n ?? 0) * 2`. The slot still
+// carries the absence, because that is what the call site pads with and what
+// the test reads, and a coroutine's has to be tested before the binding
+// converts it: the binding narrows, and narrowing a NaN is `fptosi` over the
+// very value the test is looking for.
+const grow: (n?: number, by?: number) => number = (n = 2, by = 3) => n * by;
+const from: (n?: number) => number = (n = STEP) => n + 1;
+const STEP = 9;
 async function main(): Promise<void> {
   console.log(await twice(), await twice(3));
+  console.log(grow(), grow(5), grow(5, 2), from(), from(1));
 }
 main();

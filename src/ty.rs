@@ -1018,6 +1018,20 @@ impl Ty {
         self.nullish().is_some()
     }
 
+    /// The same type with `undefined` taken out of it, `null` left where it
+    /// was. What a default on a parameter proves: the value that arrives may
+    /// be absent and the default is what replaces it, so inside the body it
+    /// is not.
+    pub fn without_undef(self) -> Ty {
+        match self {
+            Ty::Undef => Ty::Never,
+            Ty::Opt(t, n) if n.undef => {
+                if n.null { Ty::Opt(t, Nullish::NULL) } else { *t }
+            }
+            other => other,
+        }
+    }
+
     /// Whether a value of type `self` can be used where `want` is expected.
     /// Deliberately narrow: no structural subtyping, no numeric widening.
     pub fn assignable_to(&self, want: &Ty) -> bool {

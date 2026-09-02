@@ -3413,9 +3413,9 @@ impl<'a> Infer<'a> {
     /// and not a slot in `main`'s frame -- otherwise the function has no way
     /// to reach it and the MIR builder says so. Signatures are resolved before
     /// any body is walked, so `cur_fn` is not set here and cannot stand in.
-    fn in_param_default(&mut self, e: &'a Expression<'a>) -> Ty {
+    pub(super) fn in_param_default(&mut self, e: &'a Expression<'a>, hint: Option<&Ty>) -> Ty {
         let was = std::mem::replace(&mut self.param_default, true);
-        let t = self.tc_expr(e, None);
+        let t = self.tc_expr(e, hint);
         self.param_default = was;
         t
     }
@@ -3454,7 +3454,7 @@ impl<'a> Infer<'a> {
                     Some(a) => self.resolve(&a.type_annotation),
                     None => match &p.initializer {
                         // `function f(n = 1)` gives `n` the initialiser's type.
-                        Some(e) => self.in_param_default(e),
+                        Some(e) => self.in_param_default(e, None),
                         None => {
                             missing.push((i, p.span));
                             PENDING

@@ -215,6 +215,14 @@ impl<'a> Infer<'a> {
             _ => None,
         };
         let mut ptys: Vec<Ty> = Vec::new();
+        // What the body sees, which differs from what the ABI carries only
+        // where a parameter has a default. The slot may hold the absence,
+        // because that is what the caller pads with and what the test reads;
+        // by the time any of the body runs the default has replaced it, so
+        // inside the body the parameter is not `undefined`. That is
+        // TypeScript's own rule for a default, and `lambda_defaults` in the
+        // builder is what makes it true here.
+        let mut binds: Vec<Ty> = Vec::new();
         for (i, p) in params.items.iter().enumerate() {
             let t = match &p.type_annotation {
                 Some(a) => self.resolve(&a.type_annotation),
@@ -226,6 +234,22 @@ impl<'a> Infer<'a> {
                     }
                 },
             };
+            match &p.initializer {
+                Some(init) => {
+                    // The default has to fit the parameter, which nothing
+                    // checked: `(n: number = "x") => n` was accepted and the
+                    // store went in as a string.
+                    //
+                    // `in_param_default`, because the expression is written
+                    // outside the body and built inside it: a module-scope
+                    // name it reads is read from a lifted body and so needs a
+                    // global slot, exactly as a named function's default does.
+                    let got = self.in_param_default(init, Some(&t));
+                    self.check_assign(init.span(), &got, &t);
+                    binds.push(t.clone().without_undef());
+                }
+                None => binds.push(t.clone()),
+            }
             ptys.push(t);
         }
         // JavaScript callbacks routinely ignore trailing parameters. The
@@ -236,7 +260,7 @@ impl<'a> Infer<'a> {
                 ptys.push(extra.clone());
             }
         }
-        self.bind_params(params, &ptys);
+        self.bind_params(params, &binds);
 
         let declared_ret = match ret_ann {
             Some(a) => Some(self.resolve(&a.type_annotation)),

@@ -249,6 +249,16 @@ impl<'a> Builder<'a> {
                         owner: FieldOwner::Frame(f),
                     });
                     let v = self.into_temp(read, ty.clone(), repr);
+                    // Before the binding rather than after it. A coroutine's
+                    // parameter is bound at the type the body sees, which for
+                    // one with a default is the type without the absence in
+                    // it, so the conversion that binding does is `fptosi` over
+                    // the very NaN the test is looking for. Testing the value
+                    // as it arrives is the only place it is still there.
+                    let v = match &p.initializer {
+                        Some(init) => self.default_applied(v, init, &ty, repr)?,
+                        None => v,
+                    };
                     self.bind_pattern(&p.pattern, v, &ty, repr)?;
                 }
             }
@@ -290,7 +300,9 @@ impl<'a> Builder<'a> {
                 self.unpack_params()?;
             }
         }
-        self.lambda_defaults(lam, params)?;
+        if frame.is_none() {
+            self.lambda_defaults(lam, params)?;
+        }
 
         // A closure's ABI passes every number as a double. Where the fixpoint
         // settled on holding one of them as an integer, the narrowing happens
@@ -705,6 +717,36 @@ impl<'a> Builder<'a> {
 
     /// Declare the cells captured parameters need, now that every parameter is
     /// a local and none of them can move.
+    /// A value with the default put in where it arrived absent.
+    ///
+    /// The coroutine half of `lambda_defaults`, which runs before the binding
+    /// rather than after it and so works on the incoming value rather than on
+    /// a local. The test folds away where the type admits no absence, and then
+    /// nothing is emitted at all.
+    fn default_applied(
+        &mut self,
+        v: Operand,
+        init: &'a Expression<'a>,
+        ty: &Ty,
+        repr: Repr,
+    ) -> R<Operand> {
+        let absent = self.is_nullish(v.clone(), ty);
+        if matches!(absent, Operand::Const(Const::Bool(false))) {
+            return Ok(v);
+        }
+        let out = self.temp(ty.clone(), repr);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
+        let use_default = self.fresh();
+        let done = self.fresh();
+        self.terminate(Term::If { cond: absent, then: use_default, else_: done });
+        self.start(use_default);
+        let (rv, _, _) = self.expr_as(init, ty, repr)?;
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(done));
+        self.start(done);
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+
     /// The defaults a lambda's parameters were written with.
     ///
     /// A named function reads a count the call site appends and fills in from
