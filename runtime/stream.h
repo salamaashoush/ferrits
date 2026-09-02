@@ -151,4 +151,28 @@ int tsi_writable_wants(TsWritable *w);
 TsStream *tsi_transform_readable(TsTransform *t);
 TsWritable *tsi_transform_writable(TsTransform *t);
 
+// A transform whose steps are somebody else's, for a codec that is bytes in
+// and bytes out.
+//
+// `CompressionStream` is the one, and this is what keeps zlib off the path of
+// every program that touches a stream: `stream.c` names nothing in `zlib.c`
+// and `zlib.c` builds the transform through here, which is the same rule
+// `net.h`'s tables keep for the record layer.
+//
+// `step` and `finish` answer a `TsArray` of bytes the transform then owns, or
+// null having set `why`; either may answer an empty array, which is enqueued
+// as nothing at all.
+//
+// `why` has to outlive the stream, which is what makes it a static string
+// rather than a buffer the codec fills: a failed stream keeps the pointer and
+// a reader may still be holding the readable half after the writable half,
+// and the sink with it, has gone.
+typedef struct TsCodecOps {
+  TsArray *(*step)(void *ctx, const TsArray *in, const char **why);
+  TsArray *(*finish)(void *ctx, const char **why);
+  void (*drop)(void *ctx);
+} TsCodecOps;
+
+TsTransform *tsi_transform_new_codec(const TsCodecOps *ops, void *ctx);
+
 #endif

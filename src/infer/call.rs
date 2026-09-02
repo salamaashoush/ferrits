@@ -25,7 +25,7 @@ struct RetCtx<'x, 'a> {
 /// Written out is the whole of it. A name that arrives as a value has nothing
 /// behind it for the lowering to read, and the lowering is what turns an
 /// algorithm's own options into the arguments its helper takes.
-fn written_name(e: &Expression<'_>) -> Option<String> {
+pub(super) fn written_name(e: &Expression<'_>) -> Option<String> {
     match e.without_parentheses() {
         Expression::StringLiteral(s) => Some(s.value.as_str().to_string()),
         Expression::ObjectExpression(o) => o.properties.iter().find_map(|p| {
@@ -1222,6 +1222,39 @@ impl<'a> Infer<'a> {
                 self.err(n.span, "`new Blob` takes its parts and its options");
             }
             return Ty::Blob;
+        }
+        // `new CompressionStream(format)` and its inverse, whose three format
+        // names are the three framings a one-shot already takes: `gzip` is the
+        // member with its header and trailer, `deflate` is the zlib wrapper
+        // that node's name for it hides, and `deflate-raw` is neither.
+        //
+        // Both answer the `TransformStream<Uint8Array, Uint8Array>` this
+        // compiler already has, so `readable`, `writable` and `pipeThrough`
+        // are the members they already were. The format has to be written out:
+        // a computed one has no decidable class here and would be a throw at
+        // run time where this is a compile error naming it.
+        if cname == "CompressionStream" || cname == "DecompressionStream" {
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, Some(&Ty::Str));
+                    self.check_assign(e.span(), &got, &Ty::Str);
+                    if compression_format(e).is_none() {
+                        self.err(
+                            e.span(),
+                            format!(
+                                "`new {cname}` takes \"gzip\", \"deflate\" or \
+                                 \"deflate-raw\" written out here"
+                            ),
+                        );
+                    }
+                }
+                None => self.err(n.span, format!("`new {cname}` needs its format")),
+            }
+            if n.arguments.len() > 1 {
+                self.err(n.span, format!("`new {cname}` takes a format and nothing else"));
+            }
+            let bytes = Ty::TypedArray(crate::ty::Prim::U8);
+            return Ty::TransformStream(Box::new(bytes.clone()), Box::new(bytes));
         }
         // `new EventTarget()`, `new Event(type, { bubbles, cancelable })` and
         // `new CustomEvent(type, { detail, ... })`.
@@ -3915,6 +3948,24 @@ impl<'a> Infer<'a> {
 /// The body returns `T` and the caller gets `Promise<T>`. Doing it here rather
 /// than at each kind of call site is what makes an `async` method behave like
 /// an `async` function, which it did not.
+/// Which framing a `CompressionStream`'s format names, in the order
+/// `runtime/zlib.h` numbers them.
+///
+/// The three the standard has, and node has no fourth. `None` is a format
+/// written as anything else, which is the compile error rather than a throw:
+/// what class the stream is has to be settled here, the runtime being handed a
+/// number rather than a name. Read off the expression rather than its type
+/// for the reason every written-out option here is: a literal in a position
+/// that wants a `string` has already widened by the time the type is asked.
+pub fn compression_format(e: &Expression<'_>) -> Option<i64> {
+    match written_name(e)?.as_str() {
+        "deflate" => Some(0),
+        "gzip" => Some(1),
+        "deflate-raw" => Some(2),
+        _ => None,
+    }
+}
+
 fn sig_result(sig: &FnSig) -> Ty {
     if sig.is_generator {
         return if sig.is_async {
@@ -3950,9 +4001,6 @@ fn stream_not_built(name: &str) -> Option<&'static str> {
         }
         "ByteLengthQueuingStrategy" => {
             "`ByteLengthQueuingStrategy` is not built yet: a chunk counts as one here, and counting its bytes instead is the `size` a strategy would carry"
-        }
-        "CompressionStream" | "DecompressionStream" => {
-            "the compression streams are not built yet; they need a deflate implementation this runtime does not have"
         }
         _ => return None,
     })

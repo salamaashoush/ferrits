@@ -1141,7 +1141,7 @@ static int ws_one_frame(TsWs *w, size_t off, size_t *used) {
   // wire and whatever the sender chose once inflated.
   if (w->frag_deflated) {
     if (!w->inflate) {
-      w->inflate = tsi_zraw_new(0, w->pmd_bits_in);
+      w->inflate = tsi_zraw_new(0, TSI_ZWRAP_RAW, w->pmd_bits_in);
       if (!w->inflate) trap("out of memory inflating a WebSocket message");
     }
     ws_put(&w->frag, &w->frag_len, &w->frag_cap, WS_PMD_TAIL, 4);
@@ -1149,7 +1149,8 @@ static int ws_one_frame(TsWs *w, size_t off, size_t *used) {
     size_t out_len = 0;
     char err[160];
     if (!tsi_zraw_run(w->inflate, w->frag, w->frag_len,
-                      (size_t)w->max_payload, &out, &out_len, err, sizeof err)) {
+                      (size_t)w->max_payload, TSI_ZFLUSH_SYNC, &out, &out_len, err,
+                      sizeof err)) {
       ws_fail(w, 1009, err);
       return -1;
     }
@@ -1867,13 +1868,14 @@ static void ws_send_message(TsWs *w, int op, const unsigned char *p, size_t n) {
   // refusing the case the extension is best at.
   if (w->pmd && (!w->pmd_reset_out || (int64_t)n >= w->pmd_threshold)) {
     if (!w->deflate) {
-      w->deflate = tsi_zraw_new(1, w->pmd_bits_out);
+      w->deflate = tsi_zraw_new(1, TSI_ZWRAP_RAW, w->pmd_bits_out);
       if (!w->deflate) trap("out of memory compressing a WebSocket message");
     }
     const unsigned char *out = NULL;
     size_t out_len = 0;
     char err[160];
-    if (tsi_zraw_run(w->deflate, p, n, 0, &out, &out_len, err, sizeof err)) {
+    if (tsi_zraw_run(w->deflate, p, n, 0, TSI_ZFLUSH_SYNC, &out, &out_len, err,
+                     sizeof err)) {
       // The empty stored block a flush ends with, which the wire does not
       // carry. A message that deflated to nothing but that block is the empty
       // one, and its payload is the single zero byte the specification says.
@@ -2784,7 +2786,7 @@ static double ws_server_publish(TsWsServer *s, TsString *topic, int op,
       if (!shared || shared_bits != w->pmd_bits_out) {
         if (!s->pub_deflate || s->pub_bits != w->pmd_bits_out) {
           tsi_zraw_free(s->pub_deflate);
-          s->pub_deflate = tsi_zraw_new(1, w->pmd_bits_out);
+          s->pub_deflate = tsi_zraw_new(1, TSI_ZWRAP_RAW, w->pmd_bits_out);
           s->pub_bits = w->pmd_bits_out;
           if (!s->pub_deflate) {
             ws_send_message(w, op, p, n);
@@ -2794,8 +2796,8 @@ static double ws_server_publish(TsWsServer *s, TsString *topic, int op,
         const unsigned char *out = NULL;
         size_t out_len = 0;
         char err[160];
-        if (!tsi_zraw_run(s->pub_deflate, p, n, 0, &out, &out_len, err,
-                          sizeof err)) {
+        if (!tsi_zraw_run(s->pub_deflate, p, n, 0, TSI_ZFLUSH_SYNC, &out,
+                          &out_len, err, sizeof err)) {
           ws_send_message(w, op, p, n);
           continue;
         }

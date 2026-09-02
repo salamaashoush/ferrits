@@ -43,6 +43,7 @@ use fill::Empty;
 
 // The pass files are where these live now; the crate has always named them
 // `infer::x`, so the module tree is not what callers see.
+pub use call::compression_format;
 pub use closure::LamBody;
 pub use decl::{field_name, is_integral, is_param_property, prop_name, symbolic};
 pub use expr::MATH_INTEGRAL;

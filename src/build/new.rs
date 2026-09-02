@@ -745,6 +745,35 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call(helper, vec![s], ty.clone(), Repr::F64);
             return Ok((rv, ty, Repr::F64));
         }
+        // `new CompressionStream(format)` and its inverse. Both arguments the
+        // runtime takes are settled here: which of the two classes it is comes
+        // from the name, and which of the three framings from the literal the
+        // checker already read.
+        if cname == "CompressionStream" || cname == "DecompressionStream" {
+            let deflating = cname == "CompressionStream";
+            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(self.file, n.span, format!("`new {cname}` needs its format"));
+            };
+            let Some(wrap) = crate::infer::compression_format(e) else {
+                return err(
+                    self.file,
+                    n.span,
+                    format!("`new {cname}` takes its format written out here"),
+                );
+            };
+            let bytes = Ty::TypedArray(crate::ty::Prim::U8);
+            let out = Ty::TransformStream(Box::new(bytes.clone()), Box::new(bytes));
+            let rv = self.rt_call(
+                "ts_compression_stream_new",
+                vec![
+                    Operand::Const(Const::Bool(deflating)),
+                    Operand::Const(Const::Int(wrap)),
+                ],
+                out.clone(),
+                Repr::F64,
+            );
+            return Ok((rv, out, Repr::F64));
+        }
         if cname == "TextDecoderStream" {
             let label = match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {

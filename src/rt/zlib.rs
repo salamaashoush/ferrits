@@ -30,4 +30,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // member by hand needs.
     rt("ts_zlib_crc32", "double", &["double", "ptr"], Flag::NOUNWIND),
     rt("ts_zlib_adler32", "double", &["double", "ptr"], Flag::NOUNWIND),
+    // The Compression Streams standard, which is this file's persistent
+    // stream behind the transform `runtime/stream.c` already has. Both
+    // arguments are settled at the call: the format is a string literal there,
+    // so a name neither class has is a compile error naming it.
+    rt("ts_compression_stream_new", "ptr", &["i32", "i32"], Flag::NOUNWIND),
 ];

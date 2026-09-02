@@ -21,6 +21,7 @@
 #include "collections.h"
 #include "except.h"
 #include "pool.h"
+#include "stream.h"
 #include "text.h"
 
 #include "zlib-ng.h"
@@ -32,6 +33,13 @@
 // Which framing the stream carries, which is the whole difference between
 // node's three names for one algorithm.
 enum { WRAP_ZLIB = 0, WRAP_GZIP = 1, WRAP_RAW = 2, WRAP_ANY = 3 };
+
+// `zlib.h` spells the three flushes a persistent stream may be run under, so
+// that a caller on every WebSocket program's path does not have to include
+// the library's own header. These are what say the two spellings agree.
+static_assert(TSI_ZFLUSH_NONE == Z_NO_FLUSH, "the flush spellings must agree");
+static_assert(TSI_ZFLUSH_SYNC == Z_SYNC_FLUSH, "the flush spellings must agree");
+static_assert(TSI_ZFLUSH_FINISH == Z_FINISH, "the flush spellings must agree");
 
 // The window bits each framing asks for. Raw deflate is the negative form and
 // gzip is the base plus sixteen, which is zlib's own encoding.
@@ -428,22 +436,31 @@ double ts_zlib_bytes_read(TsZlib *z) { return (double)z->s.total_out; }
 struct TsZRaw {
   zng_stream s;
   int deflating;
+  // Whether inflating reached the trailer, for the caller that has to refuse
+  // an input that stopped short of one.
+  int ended;
   unsigned char *out;
   size_t out_cap;
 };
 
-TsZRaw *tsi_zraw_new(int deflating, int bits) {
+TsZRaw *tsi_zraw_new(int deflating, int wrap, int bits) {
   if (bits < 8 || bits > 15) bits = 15;
   // Eight is not a window a raw deflate stream can be opened at: zlib maps it
   // onto nine and then writes a stream a peer reading at eight cannot follow,
   // which is why RFC 7692 implementations use nine as the floor.
   if (bits == 8) bits = 9;
+  // The same three offsets `window_of` applies to a one-shot, over a window
+  // the caller chose rather than the fixed fifteen: a negotiated
+  // `permessage-deflate` window is the reason this takes one at all.
+  int window = bits;
+  if (wrap == TSI_ZWRAP_RAW) window = -bits;
+  else if (wrap == TSI_ZWRAP_GZIP) window = bits + 16;
   TsZRaw *z = calloc(1, sizeof *z);
   if (!z) return NULL;
   z->deflating = deflating;
   int rc = deflating ? zng_deflateInit2(&z->s, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
-                                        -bits, 8, Z_DEFAULT_STRATEGY)
-                     : zng_inflateInit2(&z->s, -bits);
+                                        window, 8, Z_DEFAULT_STRATEGY)
+                     : zng_inflateInit2(&z->s, window);
   if (rc != Z_OK) {
     free(z);
     return NULL;
@@ -466,11 +483,15 @@ void tsi_zraw_reset(TsZRaw *z) {
 }
 
 int tsi_zraw_run(TsZRaw *z, const unsigned char *in, size_t n, size_t cap,
-                 const unsigned char **out, size_t *out_len, char *err,
-                 size_t err_cap) {
+                 int flush, const unsigned char **out, size_t *out_len,
+                 char *err, size_t err_cap) {
   size_t len = 0;
   z->s.next_in = (const uint8_t *)in;
   z->s.avail_in = (uint32_t)n;
+  // Inflating never takes `Z_FINISH`: the trailer is what ends the stream and
+  // the loop below is what notices it. Passing it would ask the library to
+  // finish into whatever room the last grow happened to leave.
+  int mode = z->deflating ? flush : Z_NO_FLUSH;
   for (;;) {
     if (!z_grow((uint8_t **)&z->out, &z->out_cap, len + Z_CHUNK)) {
       snprintf(err, err_cap, "out of memory");
@@ -478,8 +499,7 @@ int tsi_zraw_run(TsZRaw *z, const unsigned char *in, size_t n, size_t cap,
     }
     z->s.next_out = z->out + len;
     z->s.avail_out = (uint32_t)(z->out_cap - len);
-    int rc = z->deflating ? zng_deflate(&z->s, Z_SYNC_FLUSH)
-                          : zng_inflate(&z->s, Z_SYNC_FLUSH);
+    int rc = z->deflating ? zng_deflate(&z->s, mode) : zng_inflate(&z->s, mode);
     len = z->out_cap - z->s.avail_out;
     // What a peer can make this process allocate, which is the whole reason a
     // bound is passed in: a kilobyte of zeroes deflates to a few dozen bytes
@@ -488,17 +508,29 @@ int tsi_zraw_run(TsZRaw *z, const unsigned char *in, size_t n, size_t cap,
       snprintf(err, err_cap, "the message inflated past what this socket will assemble");
       return 0;
     }
-    if (rc == Z_STREAM_END) break;
+    if (rc == Z_STREAM_END) {
+      z->ended = 1;
+      break;
+    }
     if (rc == Z_BUF_ERROR && z->s.avail_out > 0) break;
     if (rc != Z_OK) {
       snprintf(err, err_cap, "%s", zerror(rc, z->s.msg));
       return 0;
     }
-    if (z->s.avail_out > 0 && z->s.avail_in == 0) break;
+    if (z->s.avail_out > 0 && z->s.avail_in == 0 && mode != Z_FINISH) break;
   }
   *out = z->out;
   *out_len = len;
   return 1;
+}
+
+// Whether an inflating stream has seen the end of what it was reading.
+//
+// A `DecompressionStream` whose input stopped short is an error rather than a
+// short answer, which is what node does: the bytes it gave back are a prefix
+// of something and saying nothing about that is the divergence.
+int tsi_zraw_ended(const TsZRaw *z) {
+  return z && !z->deflating && z->ended;
 }
 
 // ------------------------------------------------------------- the checksums
@@ -516,4 +548,98 @@ double ts_zlib_crc32(double seed, TsArray *data) {
 double ts_zlib_adler32(double seed, TsArray *data) {
   return (double)zng_adler32_z((uint32_t)seed, (const uint8_t *)data->data,
                                (size_t)data->len);
+}
+
+// --------------------------------------- `CompressionStream` and its inverse
+
+// The Compression Streams standard, which is this file's persistent stream
+// behind the transform `runtime/stream.c` already has. The three format names
+// are the same three framings a one-shot takes, so nothing new is decided
+// here: `gzip` is the member with its header and trailer, `deflate` is the
+// zlib wrapper node's own name for it hides, and `deflate-raw` is neither.
+//
+// It is built through `tsi_transform_new_codec` rather than by naming the
+// transform's insides, which is what keeps `stream.c` from naming this file:
+// zlib-ng is 150 KB and every program that touches a stream would link it.
+typedef struct {
+  TsZRaw *z;
+  int deflating;
+} ZStream;
+
+// The bytes a step produced, copied out of the stream's own buffer, which the
+// next call overwrites.
+static TsArray *zstream_take(const unsigned char *out, size_t len) {
+  TsArray *a = ts_array_new(1, (int64_t)len, NULL);
+  if (len) memcpy(a->data, out, len);
+  return a;
+}
+
+// The three a stream can fail with, as literals: a failed stream keeps the
+// pointer it was given and a reader may hold the readable half after the sink
+// has gone, so what zlib wrote into a buffer cannot travel.
+static const char *const Z_STREAM_BROKEN =
+    "the compression stream failed";
+static const char *const Z_INPUT_BROKEN =
+    "the compressed input could not be read";
+static const char *const Z_INPUT_SHORT =
+    "the compressed input ended before the stream did";
+
+static TsArray *zstream_step(void *ctx, const TsArray *in, const char **why) {
+  ZStream *z = ctx;
+  const unsigned char *out = NULL;
+  size_t out_len = 0;
+  char err[160] = {0};
+  const unsigned char *bytes = in ? (const unsigned char *)in->data : NULL;
+  size_t n = in ? (size_t)in->len : 0;
+  // No flush between chunks: the whole stream is the unit here, and a sync
+  // flush per chunk costs five bytes each and a worse ratio. That is the one
+  // thing this wants differently from `permessage-deflate`, where a message
+  // has to be readable on its own.
+  if (!tsi_zraw_run(z->z, bytes, n, 0, TSI_ZFLUSH_NONE, &out, &out_len, err,
+                    sizeof err)) {
+    *why = z->deflating ? Z_STREAM_BROKEN : Z_INPUT_BROKEN;
+    return NULL;
+  }
+  return zstream_take(out, out_len);
+}
+
+static TsArray *zstream_finish(void *ctx, const char **why) {
+  ZStream *z = ctx;
+  const unsigned char *out = NULL;
+  size_t out_len = 0;
+  char err[160] = {0};
+  if (!tsi_zraw_run(z->z, NULL, 0, 0,
+                    z->deflating ? TSI_ZFLUSH_FINISH : TSI_ZFLUSH_NONE, &out,
+                    &out_len, err, sizeof err)) {
+    *why = z->deflating ? Z_STREAM_BROKEN : Z_INPUT_BROKEN;
+    return NULL;
+  }
+  // Input that stopped short of the trailer is an error rather than a short
+  // answer: what came back is a prefix of something, and node refuses it too.
+  if (!z->deflating && !tsi_zraw_ended(z->z)) {
+    *why = Z_INPUT_SHORT;
+    return NULL;
+  }
+  return zstream_take(out, out_len);
+}
+
+static void zstream_drop(void *ctx) {
+  ZStream *z = ctx;
+  tsi_zraw_free(z->z);
+  free(z);
+}
+
+static const TsCodecOps zstream_ops = {zstream_step, zstream_finish,
+                                       zstream_drop};
+
+// `deflating` is which of the two classes this is, and `wrap` which of the
+// three formats. Both are settled at the call: the format is a string literal
+// there, so a name neither class has is a compile error rather than a throw.
+TsTransform *ts_compression_stream_new(int32_t deflating, int32_t wrap) {
+  ZStream *z = calloc(1, sizeof *z);
+  if (!z) trap("out of memory building a CompressionStream");
+  z->deflating = deflating ? 1 : 0;
+  z->z = tsi_zraw_new(z->deflating, (int)wrap, 15);
+  if (!z->z) trap("zlib refused a compression stream");
+  return tsi_transform_new_codec(&zstream_ops, z);
 }

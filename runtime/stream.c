@@ -1208,7 +1208,15 @@ TsPromise *ts_writer_closed(TsWriter *w) {
 // program kept working on its own. The readable's own `source` is that sink,
 // borrowed, and the sink detaches it before it goes.
 
-enum { TRANSFORM_FN = 0, TRANSFORM_DECODE = 1, TRANSFORM_ENCODE = 2 };
+enum {
+  TRANSFORM_FN = 0,
+  TRANSFORM_DECODE = 1,
+  TRANSFORM_ENCODE = 2,
+  // A codec somebody else owns: bytes in, bytes out, and three function
+  // pointers. `CompressionStream` is the one, and the indirection is what
+  // keeps zlib off the path of every program that touches a stream.
+  TRANSFORM_CODEC = 3,
+};
 
 typedef struct {
   int32_t mode;
@@ -1222,7 +1230,23 @@ typedef struct {
   // chunked decode needs between calls: an incomplete sequence at the end of
   // one chunk is held back until the next one brings the rest.
   void *coder;
+  // The same for a codec this file knows nothing about: its state and the
+  // three steps over it.
+  const TsCodecOps *codec;
+  void *codec_ctx;
 } TransformSink;
+
+// A codec's answer, enqueued. An empty array is nothing at all, which is what
+// a chunk that compressed to nothing is: `Z_NO_FLUSH` holds bytes back until
+// there is a block worth writing.
+static int codec_push(TransformSink *t, TsArray *a) {
+  if (!a) return 1;
+  if (a->len == 0) {
+    ts_array_drop(a);
+    return 1;
+  }
+  return tsi_stream_push_value(t->out, a, a->len);
+}
 
 static int transform_write(void *sink, void *chunk) {
   TransformSink *t = sink;
@@ -1245,6 +1269,17 @@ static int transform_write(void *sink, void *chunk) {
       }
       return tsi_stream_push_value(t->out, a, a ? a->len : 0);
     }
+    case TRANSFORM_CODEC: {
+      // The chunk is borrowed, as it is in every arm here: the writable drops
+      // it after this returns.
+      const char *why = NULL;
+      TsArray *a = t->codec->step(t->codec_ctx, chunk, &why);
+      if (!a) {
+        tsi_stream_fail(t->out, why ? why : "the codec failed");
+        return 0;
+      }
+      return codec_push(t, a);
+    }
     default:
       if (t->on_transform) call2(t->on_transform, chunk, t->out);
       // A transformer that terminated or errored its readable half has ended
@@ -1262,6 +1297,14 @@ static void transform_close(void *sink) {
     TsString *s = ts_decoder_decode(t->coder, NULL, 0);
     if (s && s->len > 0) tsi_stream_push_value(t->out, s, 1);
     else if (s) ts_str_drop(s);
+  } else if (t->mode == TRANSFORM_CODEC) {
+    const char *why = NULL;
+    TsArray *a = t->codec->finish(t->codec_ctx, &why);
+    if (!a) {
+      tsi_stream_fail(t->out, why ? why : "the codec failed");
+      return;
+    }
+    codec_push(t, a);
   } else if (t->on_flush) {
     call1(t->on_flush, t->out);
   }
@@ -1308,6 +1351,7 @@ static void transform_sink_drop(void *sink) {
   if (t->on_transform) ts_closure_drop(t->on_transform);
   if (t->on_flush) ts_closure_drop(t->on_flush);
   if (t->coder) ts_coder_drop(t->coder);
+  if (t->codec) t->codec->drop(t->codec_ctx);
   free(t);
 }
 
@@ -1397,6 +1441,15 @@ TsTransform *ts_encoder_stream_new(void) {
   void *coder = ts_encoder_new();
   return transform_make(TRANSFORM_ENCODE, NULL, NULL, coder, &ts_elem_array,
                         &ts_elem_str, 1);
+}
+
+TsTransform *tsi_transform_new_codec(const TsCodecOps *ops, void *ctx) {
+  TsTransform *t = transform_make(TRANSFORM_CODEC, NULL, NULL, NULL,
+                                  &ts_elem_array, &ts_elem_array, 1);
+  TransformSink *sink = (TransformSink *)t->writable->sink;
+  sink->codec = ops;
+  sink->codec_ctx = ctx;
+  return t;
 }
 
 TsStream *tsi_transform_readable(TsTransform *t) { return t ? t->readable : NULL; }
