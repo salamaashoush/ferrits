@@ -795,6 +795,53 @@ impl<'a> Infer<'a> {
         out
     }
 
+    /// Every class a file's top level holds, under the name it is reachable
+    /// by, which inside a namespace carries its prefix. The class half of
+    /// `type_decls`, and flattened for the same reason: `dayjs.Dayjs` is one
+    /// name and `class_scope` is keyed by one.
+    fn class_decls(body: &'a [Statement<'a>]) -> Vec<(&'a Class<'a>, String)> {
+        let mut out = Vec::new();
+        Self::collect_class_decls(body, "", &mut out);
+        out
+    }
+
+    fn collect_class_decls(
+        body: &'a [Statement<'a>],
+        prefix: &str,
+        out: &mut Vec<(&'a Class<'a>, String)>,
+    ) {
+        for top in crate::loader::top_level(body) {
+            match top {
+                crate::loader::Top::Class(c, name) => {
+                    out.push((c, format!("{prefix}{name}")));
+                }
+                crate::loader::Top::Stmt(Statement::TSNamespaceDeclaration(m)) => {
+                    Self::collect_namespace_classes(m, prefix, out);
+                }
+                crate::loader::Top::Stmt(Statement::TSGlobalDeclaration(g)) => {
+                    Self::collect_class_decls(&g.body.body, prefix, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_namespace_classes(
+        m: &'a TSNamespaceDeclaration<'a>,
+        prefix: &str,
+        out: &mut Vec<(&'a Class<'a>, String)>,
+    ) {
+        let inside = format!("{prefix}{}.", m.id.name);
+        match &m.body {
+            TSNamespaceDeclarationBody::TSModuleBlock(b) => {
+                Self::collect_class_decls(&b.body, &inside, out);
+            }
+            TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => {
+                Self::collect_namespace_classes(inner, &inside, out);
+            }
+        }
+    }
+
     /// `namespace Foo { ... }`, and `namespace Foo.Bar { ... }`, which is the
     /// same declaration with the prefixes elided and arrives as one namespace
     /// inside another.
@@ -853,7 +900,14 @@ impl<'a> Infer<'a> {
         // one interface would be two layouts, and a layout compared by index
         // has to be one.
         let mut seen: HashMap<String, Option<String>> = HashMap::default();
-        for (name, _) in &decls {
+        // Classes take part, because a namespace holds those too and a body
+        // inside it names one unqualified exactly as it names an interface.
+        let names = decls
+            .iter()
+            .map(|(n, _)| n.clone())
+            .chain(Self::class_decls(body).into_iter().map(|(_, n)| n));
+        for name in names {
+            let name = &name;
             match name.rsplit_once('.') {
                 Some((_, bare)) => {
                     let e = seen.entry(bare.to_string()).or_insert_with(|| Some(name.clone()));
@@ -4541,14 +4595,13 @@ impl<'a> Infer<'a> {
     /// interface, and neither has to be written first.
     pub(super) fn declare_classes(&mut self, body: &'a [Statement<'a>]) {
         let file = self.file as usize;
-        let classes: Vec<(&'a Class<'a>, &'a str)> =
-            crate::loader::top_level(body).iter().filter_map(|t| t.as_class()).collect();
+        let classes = Self::class_decls(body);
         for (class, local) in &classes {
             if local.is_empty() {
                 self.err(class.span, "anonymous classes are not supported");
                 continue;
             }
-            let local = (*local).to_string();
+            let local = local.clone();
             // A `class C<T>` has no layout and no name at run time: what a
             // program gets is one class per set of arguments it writes, so
             // the declaration is kept whole and nothing is filed under `C`.
@@ -4601,8 +4654,7 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn define_classes(&mut self, body: &'a [Statement<'a>]) {
-        let classes: Vec<(&'a Class<'a>, &'a str)> =
-            crate::loader::top_level(body).iter().filter_map(|t| t.as_class()).collect();
+        let classes = Self::class_decls(body);
         // Bases are recorded before members so a subclass may be declared
         // before the class it extends.
         for (class, local) in &classes {

@@ -20,6 +20,14 @@ declare namespace cfg {
   // Unqualified, which is what its own scope means.
   export type Pair = { opts: Opts; name: Name };
 
+  // A class is a member like any other, and a body inside the namespace
+  // names it unqualified.
+  export class Held {
+    n: number;
+    constructor(n: number);
+  }
+  export type Holder = { held: Held };
+
   export namespace deep {
     export interface Inner {
       n: number;
@@ -35,4 +43,10 @@ function describe(c: cfg.Opts, n: cfg.Name): string {
   return n + ":" + c.depth + ":" + c.label;
 }
 
-console.log(describe(o, p.name), i.n);
+// The class type is used where a signature names it, which is what a
+// declaration is for; `declare class` has no constructor to call here.
+function held(h: cfg.Holder): number {
+  return h.held.n;
+}
+
+console.log(describe(o, p.name), i.n, typeof held);
