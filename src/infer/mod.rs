@@ -1583,15 +1583,40 @@ fn analyze_once<'a>(
     // way an import of a source file's function does, and the call is direct.
     inf.a.wasm = graph.wasm.clone();
     inf.declare_wasm();
+    // What a declaration introduces is local to the file that writes it, so
+    // every name in the graph is registered before any import is bound. A
+    // cycle closing through `import type` is allowed and has no order that
+    // puts both of its files after the other, so without this the file at the
+    // head of one binds a type import against a file nothing has read yet.
+    for f in graph.order.clone() {
+        inf.file = f;
+        let body = &graph.unit(f).program.body;
+        inf.collect_enums(body);
+        inf.declare_types(body);
+        inf.declare_classes(body);
+        inf.declare_exports(body);
+    }
+    // Bound for the whole graph before anything is resolved, and quietly.
+    //
+    // An alias keeps its body unresolved and is read under the scope of the
+    // file that wrote it, which for a cycle is not the file being walked and
+    // may be one no import has been bound for yet. `type Handler = (c:
+    // Context) => string` in the middle of one read as `unknown type
+    // `Context`` for exactly that reason. A value has nothing to find here,
+    // `collect_fns` not having run, so what fails is bound and reported by the
+    // pass below instead.
+    let quiet = inf.errors.len();
+    for f in graph.order.clone() {
+        inf.file = f;
+        inf.collect_imports(&graph.unit(f).program.body);
+    }
+    inf.errors.truncate(quiet);
     // Dependency-first, so that by the time a file's imports are bound the
     // file they name has had its declarations collected.
     for f in graph.order.clone() {
         inf.file = f;
         let body = &graph.unit(f).program.body;
         inf.collect_imports(body);
-        inf.collect_enums(body);
-        inf.declare_types(body);
-        inf.declare_classes(body);
         // Before any signature is resolved, and after the classes are named so
         // that a `new X()` initialiser has an `X` to find. A parameter's
         // default is an expression that `define_classes` and `collect_fns`

@@ -342,6 +342,46 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// The half of `collect_exports` a file can answer before any import is
+    /// bound: the names its own declarations introduce, which is every type
+    /// name it has.
+    ///
+    /// A cycle closing through `import type` is allowed, and `order` resolves
+    /// it by putting one file of the cycle ahead of a file it takes a type
+    /// from. That edge then binds an import against a file nothing has looked
+    /// at yet, which read as `X is not exported by Y` on every such pair:
+    /// Hono's `context.ts`, `types.ts` and `request.ts` are three of them.
+    /// Registering the whole graph's declared names first is what makes the
+    /// edge resolvable, and it costs nothing, because none of the three passes
+    /// feeding it reads another file.
+    ///
+    /// Silent by design. A name here whose declaration is a function or a
+    /// variable has nothing yet and is not missing; `collect_exports` runs
+    /// afterwards over the same statements and reports what is still absent.
+    /// A re-export is left to it entirely, that one needing another file.
+    pub(super) fn declare_exports(&mut self, body: &'a [Statement<'a>]) {
+        for stmt in body {
+            let pairs: Vec<(String, String)> = match stmt {
+                Statement::ExportDeclaration(d) => declared_names(&d.declaration)
+                    .into_iter()
+                    .map(|n| (n.clone(), n))
+                    .collect(),
+                Statement::ExportNamedDeclaration(d) => d
+                    .specifiers
+                    .iter()
+                    .map(|sp| (export_name(&sp.local), export_name(&sp.exported)))
+                    .collect(),
+                _ => continue,
+            };
+            for (local, exported) in pairs {
+                let e = self.local_export(&local);
+                if !e.is_empty() {
+                    self.exports[self.file as usize].insert(exported, e);
+                }
+            }
+        }
+    }
+
     /// Records what this file exports, for the files that import it. Runs
     /// after its own declarations are collected, and after the files it
     /// re-exports from, which dependency-first order guarantees.
