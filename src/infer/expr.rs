@@ -1548,7 +1548,11 @@ impl<'a> Infer<'a> {
                 // it is a set of. Asking about the outer types instead refused
                 // `stored === mimeType` for a value the line above had read.
                 let (li, ri) = (l.inner().clone(), r.inner().clone());
-                if !null_cmp && !self.compatible(&li, &ri) && !self.compatible(&ri, &li) {
+                let overlaps = self.compatible(&l, &r)
+                    || self.compatible(&r, &l)
+                    || self.compatible(&li, &ri)
+                    || self.compatible(&ri, &li);
+                if !null_cmp && !overlaps {
                     self.err(b.span, format!("cannot compare `{}` with `{}`", self.a.show(&l), self.a.show(&r)));
                 }
                 Ty::Bool
