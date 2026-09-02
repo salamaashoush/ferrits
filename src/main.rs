@@ -72,6 +72,13 @@ const C_FEATURE_MACROS: &[&str] = &[
     "-D_POSIX_C_SOURCE=200809L",
     "-D_DARWIN_C_SOURCE",
     "-D_DEFAULT_SOURCE",
+    // The XSI half, which POSIX 2008 does not imply: `posix_openpt`,
+    // `grantpt`, `unlockpt` and `ptsname` are all behind it, and `pty.c` is
+    // four undeclared identifiers without it. Here rather than at the top of
+    // that one file for the reason the list exists at all -- a feature macro
+    // the build path knows and `abi-check` does not is how `poll.c` came to
+    // compile in one and not the other.
+    "-D_XOPEN_SOURCE=700",
 ];
 
 /// What `process.version` and `process.versions` answer, from the one place
@@ -1170,12 +1177,12 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 52] = [
+const RUNTIME_UNITS: [&str; 53] = [
     "core.c", "cycle.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c", "httpc.c", "ws.c", "sse.c", "eventsource.c",
     "url.c", "querystring.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
-    "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c", "tui.c",
+    "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c", "tui.c", "pty.c",
 ];
 
 /// The vendored ones, which are somebody else's code and are compiled without

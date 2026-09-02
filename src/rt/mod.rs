@@ -167,6 +167,7 @@ mod os;
 mod path;
 mod process;
 mod promise;
+mod pty;
 mod querystring;
 mod readline;
 mod stream;
@@ -212,6 +213,7 @@ static TABLES: &[&[Rt]] = &[
     path::MEMBERS,
     process::MEMBERS,
     promise::MEMBERS,
+    pty::MEMBERS,
     querystring::MEMBERS,
     readline::MEMBERS,
     stream::MEMBERS,

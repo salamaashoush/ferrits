@@ -684,6 +684,7 @@ mod path;
 mod perf_hooks;
 mod process;
 mod promise;
+mod pty;
 mod querystring;
 mod readline;
 pub mod record;
@@ -756,6 +757,7 @@ static TABLES: &[&[Member]] = &[
     perf_hooks::MEMBERS,
     process::MEMBERS,
     promise::MEMBERS,
+    pty::MEMBERS,
     querystring::MEMBERS,
     readline::MEMBERS,
     proxy::MEMBERS,
@@ -841,6 +843,10 @@ pub static MODULES: &[&str] = &[
     // package called that. node's half gets the bare spelling because node
     // gives it one.
     "tsllvm:tui",
+    // A pseudoterminal and a child on the far end of it, which node has no
+    // surface for at all: a terminal pane in a TUI needs one, and
+    // `child_process` cannot give a child a controlling terminal.
+    "tsllvm:pty",
 ];
 
 /// Which classes each builtin module exports by name.

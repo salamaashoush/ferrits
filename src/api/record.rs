@@ -130,6 +130,12 @@ records! {
     // V8 holds beside its own, and every byte here is in the one number.
     MemoryUsage { rss: Num, heapTotal: Num, heapUsed: Num, external: Num, arrayBuffers: Num }
 
+    // What `tsllvm:pty`'s `open` answers: the descriptor to read and write,
+    // and the child to watch. Two numbers rather than a type of its own, which
+    // would be a row in `ty::BUILTINS` and five exhaustive matches to carry a
+    // pair a record already holds.
+    PtySession { fd: Num, pid: Num }
+
     // `process.cpuUsage()`, in microseconds, which is node's unit and not the
     // seconds `getrusage` reports.
     CpuUsage { user: Num, system: Num }
