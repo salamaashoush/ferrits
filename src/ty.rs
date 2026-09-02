@@ -829,11 +829,32 @@ impl Ty {
             Ty::Num | Ty::NumSet(_) => "double",
             Ty::Bool | Ty::BoolLit(_) => "i1",
             Ty::Void => "void",
-            Ty::Never => "void",
+            // A `never` is pointer-shaped where a value of it is *held*, and
+            // nothing where a function *answers* it. The two are different
+            // questions and this is the first: `assertNever(x: never)` has a
+            // parameter to take and `const n: never = k` has a slot to write,
+            // and neither has a width if this says `void`. What a function
+            // returning `never` declares is `ll_ret`'s to say.
+            //
+            // No value of the type exists, so the slot is never meaningfully
+            // read. What it buys is that the code around it is well formed,
+            // which is what an exhaustiveness check needs: the branch is
+            // unreachable and still has to compile.
+            Ty::Never => "ptr",
             // An optional number is a double with two of its NaNs spoken for,
             // so it is held exactly as a number is. See `opt_boxed`.
             Ty::Opt(inner, _) if **inner == Ty::Num => "double",
             _ => "ptr",
+        }
+    }
+
+    /// LLVM type in return position, where `never` is nothing rather than a
+    /// pointer: a function of that type does not return, so there is no value
+    /// for the caller to read and `ret void` is what its blocks end with.
+    pub fn ll_ret(&self) -> &'static str {
+        match self {
+            Ty::Never => "void",
+            other => other.ll(),
         }
     }
 

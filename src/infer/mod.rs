@@ -106,7 +106,6 @@ pub struct Overload {
     /// this signature accepts.
     pub min_args: usize,
     pub ret: Ty,
-    pub span: Span,
 }
 
 #[derive(Clone)]

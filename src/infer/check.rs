@@ -1473,22 +1473,6 @@ impl<'a> Infer<'a> {
             if ty == Ty::Void {
                 self.err(d.span, "cannot declare a variable of type void");
             }
-            // `const n: never = k`, the shape an exhaustiveness check is
-            // usually written in. The narrowing that makes `k` a `never` in an
-            // exhausted `default` works, and what does not is the binding: a
-            // `never` is `void` in every machine sense here, so a slot for one
-            // has no width and an LLVM function taking one has no parameter.
-            //
-            // Refused rather than approximated, and the alternative is
-            // cheaper anyway: a `switch` that names every member of a union
-            // needs no `default` at all, which this compiler already proves.
-            if ty == Ty::Never {
-                self.err(
-                    d.span,
-                    "a `never` has no value to bind; a `switch` naming every member \
-                     needs no `default` for this compiler to see it is exhaustive",
-                );
-            }
             // `const isStr = (v: string | number): v is string => ...`, which
             // is a closure rather than a declaration and so has no `FnSig` to
             // carry its guard. The binding names it, exactly as its type is

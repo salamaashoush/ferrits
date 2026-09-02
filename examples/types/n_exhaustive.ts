@@ -1,4 +1,3 @@
-// tsllvm-refuses: a `never` has no value to bind
 type K = "a" | "b";
 function f(k: K): number {
   switch (k) {

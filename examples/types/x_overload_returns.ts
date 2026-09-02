@@ -1,4 +1,3 @@
-// tsllvm-refuses: one body cannot return both
 // Overloads whose return types differ. TypeScript never checks the
 // implementation against them, so `k(1)` answering a `number` is a promise
 // nothing verifies. One body here returns one type, and narrowing the result

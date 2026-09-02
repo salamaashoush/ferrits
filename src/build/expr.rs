@@ -332,6 +332,13 @@ impl<'a> Builder<'a> {
         // only happens on a branch the condition already excluded, but the
         // value still has to be well typed.
         match ty {
+            // A value of type `never` is one no branch that runs produces, so
+            // this is reached only where the narrowing already ruled the path
+            // out: the `default` of a switch that named every member, and the
+            // `assertNever` such a branch calls. The value still has to be
+            // well typed, which is the same reason an excluded `null` below
+            // becomes the wanted type's zero rather than staying a null.
+            Ty::Never => return (RValue::Use(zero_of(want, wr)), want.clone(), wr),
             Ty::Null if !want.is_opt() && !want.is_ptr() => {
                 return (RValue::Use(zero_of(want, wr)), want.clone(), wr)
             }

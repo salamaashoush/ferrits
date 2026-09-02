@@ -151,6 +151,27 @@ impl<'a> Builder<'a> {
         if !sig.rest {
             return Ok(out);
         }
+        // A rest whose type is a tuple has a fixed length, so the arguments
+        // are packed into one rather than appended to an array. It is the
+        // same value a literal `[1, "s"]` builds, so the callee binds an
+        // ordinary tuple and nothing downstream knows a rest was written.
+        if let Some(Ty::Tuple(parts)) = sig.params.last().cloned() {
+            let Some(&shape) = self.a.tuple_shape.get(&parts) else {
+                return err(self.file, c.span, "unknown tuple layout for a rest parameter");
+            };
+            let mut items = Vec::new();
+            for (i, src) in flat.iter().enumerate().skip(fixed) {
+                let want = parts.get(i - fixed).cloned().unwrap_or(Ty::Void);
+                items.push(self.arg_value(src, &want, Repr::F64, i + 1 < impure_from)?);
+            }
+            let tup = self.into_temp(
+                RValue::Tuple { shape, items },
+                Ty::Tuple(parts),
+                Repr::F64,
+            );
+            out.push(tup);
+            return Ok(out);
+        }
         let Some(Ty::Array(elem)) = sig.params.last().cloned() else {
             return err(self.file, c.span, "a rest parameter should be an array");
         };

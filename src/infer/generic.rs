@@ -8,6 +8,7 @@
 //! shape it does not have.
 
 use super::*;
+use crate::infer::decl::Flat;
 
 impl<'a> Infer<'a> {
     /// A call to a generic function: infer the arguments, instantiate, check.
@@ -18,7 +19,7 @@ impl<'a> Infer<'a> {
     ) -> Ty {
         let Some(args) = self.type_args_for(c, g) else { return Ty::Num };
         let over = self.layout_overrides(c, g, &args);
-        let Some(key) = self.instantiate_fn(g, args, &over) else { return Ty::Num };
+        let Some(key) = self.instantiate_fn(g, args, &over, None) else { return Ty::Num };
         let scope = self.scope;
         self.a.call_target.insert((scope, c.node_id()), key.clone());
         let Some(sig) = self.a.fns.get(&key).cloned() else { return Ty::Num };
@@ -155,7 +156,89 @@ impl<'a> Infer<'a> {
                 body: None,
             },
         };
-        self.instantiate_fn(&g, HashMap::default(), &over)
+        self.instantiate_fn(&g, HashMap::default(), &over, None)
+    }
+
+    /// The body compiled for the overload signature this call matched.
+    ///
+    /// `tsc` never checks an implementation against its overloads: `f(1)`
+    /// answering a `number` where the body is declared `number | string` is a
+    /// promise nothing verifies, and a compiler that believed it would hand
+    /// the call site a layout the callee never returned. Monomorphisation is
+    /// what makes the promise checkable instead, and it is the answer this
+    /// compiler already gives for a type argument: the body is typed again
+    /// with the parameters and the return the signature names, so a signature
+    /// its own implementation cannot satisfy is a compile error rather than a
+    /// wrong answer at run time.
+    ///
+    /// `None` where the matched signature is the implementation's own, which
+    /// is every overload set that varies only in arity.
+    pub(super) fn specialise_overload(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        name: &str,
+        sig: &FnSig,
+    ) -> Option<String> {
+        let key = self.fn_key(name)?.clone();
+        let overloads = self.a.overloads.get(&key)?.clone();
+        let flat = self.flat_args(c)?;
+        if flat.iter().any(|f| matches!(f, Flat::Rest(..))) {
+            return None;
+        }
+        let args: Vec<&'a Expression<'a>> = flat
+            .iter()
+            .filter_map(|f| match f {
+                Flat::Expr(e) => Some(*e),
+                _ => None,
+            })
+            .collect();
+        if args.len() != flat.len() {
+            return None;
+        }
+        // Quietly and at no hint: this is asking which signature the values
+        // fit, and `tc_sig_call` types every argument again against the one
+        // that is picked.
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let got: Vec<Ty> = args.iter().map(|e| self.tc_expr(e, None)).collect();
+        self.quiet = quiet;
+        let picked = overloads.iter().find(|o| {
+            got.len() >= o.min_args
+                && got.len() <= o.params.len()
+                && o.params.iter().zip(&got).all(|(w, g)| self.compatible(g, w))
+        })?;
+        // Nothing to specialise where the signature is what the body already
+        // compiles to.
+        let same_ret = picked.ret == sig.ret;
+        // Every overload shares one body and so one `min_args`: a parameter
+        // the implementation declared optional may still be absent whichever
+        // signature was matched. Narrowing `b?: number` to `number` because
+        // one overload names it left the body storing the absent case into a
+        // slot that no longer had room for it, which is a store of `null`
+        // into an `i64`. An override that changes optionality is therefore
+        // not one this can make.
+        let over: Vec<(usize, Ty)> = picked
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| match sig.params.get(*i) {
+                Some(w) => w != *p && w.is_opt() == p.is_opt(),
+                None => false,
+            })
+            .map(|(i, p)| (i, p.clone()))
+            .collect();
+        if same_ret && over.is_empty() {
+            return None;
+        }
+        let (decl, decl_file) = *self.plain_fns.get(&key)?;
+        let g = GenericFn {
+            file: decl_file,
+            name: key.clone(),
+            params: Vec::new(),
+            decl,
+            body: None,
+        };
+        let ret = (!same_ret).then(|| picked.ret.clone());
+        self.instantiate_fn(&g, HashMap::default(), &over, ret)
     }
 
     /// Whether every field the wanted layout names is in this one, at the same
@@ -580,6 +663,7 @@ impl<'a> Infer<'a> {
         g: &GenericFn<'a>,
         args: HashMap<String, Ty>,
         over: &[(usize, Ty)],
+        ret_over: Option<Ty>,
     ) -> Option<String> {
         // The layout a parameter was handed is part of what picks a body, the
         // same way a type argument is: two call sites passing different
@@ -587,6 +671,11 @@ impl<'a> Infer<'a> {
         let mut key: Vec<Ty> =
             g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
         key.extend(over.iter().map(|(_, t)| t.clone()));
+        // Two overloads may differ only in what they answer, and each needs
+        // its own body: the one compiled for `(a: number): number` returns a
+        // number and the one for `(a: string): string` returns a string, from
+        // the same syntax.
+        key.extend(ret_over.iter().cloned());
         let id = (g.file, g.name.clone(), key.clone());
         if let Some(k) = self.fn_instances.get(&id) {
             return Some(k.clone());
@@ -623,9 +712,14 @@ impl<'a> Infer<'a> {
                 *slot = t.clone();
             }
         }
-        let declared = match &g.decl.return_type {
-            Some(a) => self.resolve(&a.type_annotation),
-            None => Ty::Void,
+        let declared = match (&ret_over, &g.decl.return_type) {
+            // What an overload signature answers, rather than what the
+            // implementation declared. The body is typed against it, so the
+            // promise is checked here rather than trusted the way `tsc`
+            // trusts it.
+            (Some(t), _) => t.clone(),
+            (None, Some(a)) => self.resolve(&a.type_annotation),
+            (None, None) => Ty::Void,
         };
         self.type_params.pop();
         self.file = save_file;

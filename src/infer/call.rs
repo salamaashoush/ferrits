@@ -3453,6 +3453,14 @@ impl<'a> Infer<'a> {
                 }
                 let what = format!("`{name}`");
                 self.check_overloads(c, &name);
+                // An overload whose signature is narrower than the body's gets
+                // a body of its own, compiled against what it promises.
+                if let Some(key) = self.specialise_overload(c, &name, &sig) {
+                    if let Some(sig) = self.a.fns.get(&key).cloned() {
+                        self.a.call_target.insert((self.scope, c.node_id()), key);
+                        return self.tc_sig_call(c, &sig, &what);
+                    }
+                }
                 return self.tc_sig_call(c, &sig, &what);
             }
         }
@@ -3561,7 +3569,23 @@ impl<'a> Infer<'a> {
         // the count is not known and only the rule about where it may land is
         // worth reporting.
         let unknown_len = flat.iter().any(|f| matches!(f, Flat::Rest(..)));
-        if unknown_len {
+        // A rest whose type is a tuple has a length, so the call has an exact
+        // arity rather than an open one: `(...args: [number, string])` takes
+        // two and nothing else. Reported here because `sig.rest` otherwise
+        // means there is no upper bound at all.
+        let tuple_rest = match sig.params.last() {
+            Some(Ty::Tuple(parts)) if sig.rest => Some(parts.len()),
+            _ => None,
+        };
+        if let (Some(len), false) = (tuple_rest, unknown_len) {
+            let want = fixed + len;
+            if n != want {
+                self.err(
+                    c.span,
+                    format!("{what} expects {want} argument(s), got {n}"),
+                );
+            }
+        } else if unknown_len {
             // fall through to the per-argument checks below
         } else if n < sig.min_args {
             self.err(
@@ -3582,8 +3606,21 @@ impl<'a> Infer<'a> {
             Some(Ty::Array(e)) if sig.rest => Some((**e).clone()),
             _ => None,
         };
+        // Past the fixed parameters a tuple rest wants its element at that
+        // position, where an array rest wants its element type for all of
+        // them.
+        let rest_parts = match sig.params.last() {
+            Some(Ty::Tuple(parts)) if sig.rest => Some(parts.clone()),
+            _ => None,
+        };
         for (i, arg) in flat.iter().enumerate() {
-            let want = if i < fixed { sig.params.get(i).cloned() } else { rest_elem.clone() };
+            let want = if i < fixed {
+                sig.params.get(i).cloned()
+            } else if let Some(parts) = &rest_parts {
+                parts.get(i - fixed).cloned()
+            } else {
+                rest_elem.clone()
+            };
             match arg {
                 Flat::Expr(e) => match want {
                     Some(w) => {
@@ -3700,7 +3737,7 @@ impl<'a> Infer<'a> {
     /// has a length this compiler knows, so spreading one keeps the call the
     /// fixed-arity call it was; an array does not, and names itself instead of
     /// becoming a variadic ABI.
-    fn flat_args(&mut self, c: &'a CallExpression<'a>) -> Option<Vec<Flat<'a>>> {
+    pub(super) fn flat_args(&mut self, c: &'a CallExpression<'a>) -> Option<Vec<Flat<'a>>> {
         self.flat_arguments(&c.arguments, c.span)
     }
 

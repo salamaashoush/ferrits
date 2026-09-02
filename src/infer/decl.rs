@@ -1551,11 +1551,57 @@ impl<'a> Infer<'a> {
             // and has no layout to reserve, so one that rewrites into itself
             // has no fixed point. A generic *interface* does have one, which
             // is what `instantiations` below reserves.
+            // An alias for an object type does have a layout, so one that
+            // names itself can reserve it and fill it afterwards, exactly as a
+            // generic interface does below. That is the whole of what stopped
+            // `type Tree<T> = { value: T; kids: Tree<T>[] }` from resolving:
+            // the rewrite had no fixed point, and the layout is one.
+            //
+            // Only where it does name itself. A plain alias keeps rewriting
+            // and keeps interning its result, so two spellings of one object
+            // type stay one shape and nothing else here changes.
+            if let TSType::TSTypeLiteral(lit) = g.body {
+                if mentions_name(g.body, name) {
+                    let key: Vec<Ty> =
+                        g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
+                    let id = (g.file, name.to_string(), key);
+                    if let Some(i) = self.instantiations.get(&id) {
+                        return self.a.shape_ty(*i);
+                    }
+                    let idx = self.a.shapes.len() as u32;
+                    self.a
+                        .shapes
+                        .push(Shape { name: Some(name.to_string()), ..Default::default() });
+                    self.instantiations.insert(id.clone(), idx);
+                    self.a.shape_origin.insert(idx, (name.to_string(), id.2));
+                    let save = self.file;
+                    self.file = g.file;
+                    self.type_params.push(args);
+                    let built = match self.index_value(&lit.members) {
+                        Some(v) => Some(Ty::Dict(Box::new(v))),
+                        None => {
+                            let mut fields = self.signature_fields(&lit.members);
+                            let keys =
+                                js_key_order(fields.iter().map(|f| f.name.clone()).collect());
+                            fields.sort_by(layout_cmp);
+                            let sh = &mut self.a.shapes[idx as usize];
+                            sh.fields = fields;
+                            sh.keys = keys;
+                            None
+                        }
+                    };
+                    self.type_params.pop();
+                    self.file = save;
+                    return built.unwrap_or(Ty::Shape(idx));
+                }
+            }
             if self.alias_depth + 1 >= ALIAS_DEPTH {
                 self.err(
                     r.span,
                     format!(
-                        "`{name}` expands into itself: a generic alias is a rewrite                          rather than a layout, so one that names itself has no                          answer to settle on"
+                        "`{name}` expands into itself: a generic alias is a rewrite \
+                         rather than a layout, so one that names itself has no answer \
+                         to settle on"
                     ),
                 );
                 return Ty::Void;
@@ -3016,23 +3062,6 @@ impl<'a> Infer<'a> {
                         }
                     },
                 };
-                // A `never` parameter, which is how `assertNever` is written.
-                // There is no value of that type to pass and no width to pass
-                // it in, so the LLVM function had a parameter of type `void`
-                // and did not verify. Refused where it is declared, for the
-                // reason a `never` binding is.
-                //
-                // Only where it was written: `PENDING` is `Ty::Never` too, and
-                // that is what an unannotated parameter carries until its
-                // calls settle it.
-                if t == Ty::Never && p.type_annotation.is_some() {
-                    self.err(
-                        p.span,
-                        "a `never` parameter has no value to take; a `switch` naming \
-                         every member needs no `default` for this compiler to see it \
-                         is exhaustive",
-                    );
-                }
                 // `x?: T` is `T | undefined`, as it is in TypeScript.
                 if p.optional { t.opt() } else { t }
             })
@@ -3051,21 +3080,16 @@ impl<'a> Infer<'a> {
                     Ty::Array(Box::new(Ty::Num))
                 }
             };
-            if !matches!(t, Ty::Array(_)) {
-                // A tuple rest is a fixed arity wearing a rest's syntax:
-                // `(...args: [number, string])` takes two arguments and binds
-                // one tuple. What it needs is a parameter list built from the
-                // tuple and a tuple assembled in the body, which is a second
-                // way to pass arguments; writing the two parameters is the
-                // first way and reaches the same place.
+            // A tuple rest is a fixed arity wearing a rest's syntax:
+            // `(...args: [number, string])` takes exactly two arguments and
+            // binds one tuple. The callee still sees one parameter, so what
+            // changes is only what the call site packs into it, and that is
+            // the same tuple a literal `[1, "s"]` builds.
+            if !matches!(t, Ty::Array(_) | Ty::Tuple(_)) {
                 let shown = self.a.show(&t).to_string();
-                let hint = match &t {
-                    Ty::Tuple(_) => ", so write its elements as parameters",
-                    _ => "",
-                };
                 self.err(
                     rest.span,
-                    format!("a rest parameter is an array, not `{shown}`{hint}"),
+                    format!("a rest parameter is an array or a tuple, not `{shown}`"),
                 );
             }
             out.push(t);
@@ -4108,7 +4132,6 @@ impl<'a> Infer<'a> {
                     params,
                     min_args: required_args(&f.params),
                     ret,
-                    span: f.span,
                 };
                 let key = self.fn_key(&local).cloned().unwrap_or(local);
                 self.a.overloads.entry(key).or_default().push(over);
@@ -4247,29 +4270,6 @@ impl<'a> Infer<'a> {
                     predicate,
                 },
             );
-            // The implementation is the only body, so what a call answers is
-            // its return type. A signature promising a narrower one is asking
-            // for the value to be narrowed where the call is, which is a test
-            // nothing here emits, and trusting the promise instead would hand
-            // the call site a layout the callee never returned.
-            let overloads = self.a.overloads.get(&name).cloned().unwrap_or_default();
-            for o in &overloads {
-                if o.ret == self.a.fns[&name].ret {
-                    continue;
-                }
-                let (want, got) = (
-                    self.a.show(&o.ret).to_string(),
-                    self.a.show(&self.a.fns[&name].ret.clone()).to_string(),
-                );
-                self.err(
-                    o.span,
-                    format!(
-                        "this overload of `{local}` answers `{want}` and its \
-                         implementation answers `{got}`; one body cannot return both, \
-                         and narrowing the result at the call is a test nothing emits"
-                    ),
-                );
-            }
         }
     }
 }
@@ -4394,6 +4394,44 @@ fn has_field_inits(class: &Class<'_>) -> bool {
     class.body.body.iter().any(|el| {
         matches!(el, ClassElement::PropertyDefinition(pd) if pd.value.is_some())
     })
+}
+
+/// Whether this type names `want` anywhere inside it.
+///
+/// What it decides is whether an alias for an object type has to reserve its
+/// layout before resolving its body. Deliberately syntactic and over the
+/// shapes an alias body is written in: a name it does not reach is one more
+/// rewrite, which is what the alias already was.
+fn mentions_name(t: &TSType<'_>, want: &str) -> bool {
+    match t {
+        TSType::TSTypeReference(r) => {
+            if let TSTypeName::IdentifierReference(id) = &r.type_name {
+                if id.name == want {
+                    return true;
+                }
+            }
+            r.type_arguments
+                .as_ref()
+                .is_some_and(|a| a.params.iter().any(|p| mentions_name(p, want)))
+        }
+        TSType::TSArrayType(a) => mentions_name(&a.element_type, want),
+        TSType::TSParenthesizedType(p) => mentions_name(&p.type_annotation, want),
+        TSType::TSUnionType(u) => u.types.iter().any(|x| mentions_name(x, want)),
+        TSType::TSIntersectionType(i) => i.types.iter().any(|x| mentions_name(x, want)),
+        TSType::TSTupleType(tp) => tp.element_types.iter().any(|e| match e {
+            TSTupleElement::TSRestType(r) => mentions_name(&r.type_annotation, want),
+            TSTupleElement::TSOptionalType(o) => mentions_name(&o.type_annotation, want),
+            other => other.as_ts_type().is_some_and(|x| mentions_name(x, want)),
+        }),
+        TSType::TSTypeLiteral(l) => l.members.iter().any(|m| match m {
+            TSSignature::TSPropertySignature(p) => p
+                .type_annotation
+                .as_ref()
+                .is_some_and(|a| mentions_name(&a.type_annotation, want)),
+            _ => false,
+        }),
+        _ => false,
+    }
 }
 
 fn js_key_order(names: Vec<String>) -> Vec<String> {

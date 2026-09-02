@@ -779,7 +779,11 @@ impl<'a> Emitter<'a> {
         // use, which is what mem2reg requires.
         let mut entry = String::new();
         for (i, d) in b.locals.iter().enumerate() {
-            if d.ty == Ty::Void || d.ty == Ty::Never {
+            // A `void` local is no value at all. A `never` one is a value
+            // that cannot exist, which still needs somewhere to be written:
+            // the branch binding it is unreachable and has to be well formed,
+            // and skipping the alloca left a `load` with no slot under it.
+            if d.ty == Ty::Void {
                 continue;
             }
             let ll = if d.boxed { "ptr" } else { d.ty.ll_repr(d.repr) };
@@ -1103,7 +1107,7 @@ impl<'a> Emitter<'a> {
     ) -> String {
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
-        let ret_outer = if sig.ret.is_num() { "double" } else { sig.ret.ll() };
+        let ret_outer = if sig.ret.is_num() { "double" } else { sig.ret.ll_ret() };
         let mut done = false;
 
         if let Ty::Shape(s) = recv.inner() {
@@ -1202,7 +1206,7 @@ impl<'a> Emitter<'a> {
                 args.push(format!("{outer} %p{i}"));
             }
         }
-        let ret_outer = if sig.ret.is_num() { "double" } else { sig.ret.ll() };
+        let ret_outer = if sig.ret.is_num() { "double" } else { sig.ret.ll_ret() };
         let mut b = String::new();
         let _ = writeln!(
             b,
@@ -3891,7 +3895,7 @@ impl<'a> Emitter<'a> {
                 }
                 let ret_ll = want
                     .as_ref()
-                    .map(|(t, _)| if t.is_num() { "double" } else { t.ll() })
+                    .map(|(t, _)| if t.is_num() { "double" } else { t.ll_ret() })
                     .unwrap_or("void");
                 if ret_ll == "void" {
                     self.call_line("", &format!("void {code}({})", parts.join(", ")));

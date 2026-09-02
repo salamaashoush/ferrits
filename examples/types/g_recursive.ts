@@ -1,4 +1,3 @@
-// tsllvm-refuses: expands into itself
 type Tree<T> = { value: T; kids: Tree<T>[] };
 function count<T>(t: Tree<T>): number {
   let n = 1;
