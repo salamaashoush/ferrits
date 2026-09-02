@@ -14,7 +14,7 @@
 // the entry resolved to says where the other tree is, and every file inside
 // differs by the same one directory. Of the thirteen files behind Hono's
 // published surface, nine are internals it does not export at all.
-import { greet, width, Counter } from "acme";
+import { greet, width, Counter, Tag } from "acme";
 
 console.log(greet("world"));
 console.log(width("abcd"));
@@ -27,3 +27,10 @@ console.log(c.bump(5), c.n);
 // `unused` in `dist/inner.js` is exported and never called, so no call site
 // says what its parameter is. Only the declaration does, and reaching it is
 // the whole of what this fixture is for.
+
+// A declaration reaching another declaration is the mirror of the same
+// problem: inside `dist/types` every relative specifier lands on a `.d.ts`, so
+// a value read across one of those edges had no code behind it and was
+// "declared here but its implementation is not compiled". The code is the same
+// path under the other root.
+console.log(new Tag("release").name);

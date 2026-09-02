@@ -496,6 +496,13 @@ impl<'a> Loader<'a> {
             );
             return None;
         }
+        // A declaration inside a package whose declarations are a tree of
+        // their own, where the code is the same path under the other root.
+        // `client.d.ts` writes `import { Hono } from "../hono.js"`, which from
+        // inside `dist/types` is `dist/types/hono.d.ts` and really is what is
+        // next door; the implementation is one tree over, and reading `Hono`
+        // as a value out of the declaration is the refusal that says so.
+        let path = self.code_for_dts(&path).unwrap_or(path);
         let id = self.add(&path, Some((from, span)))?;
         self.pair_types(id, file, spec, from, span);
         Some(Dep::File(id))
@@ -572,6 +579,32 @@ impl<'a> Loader<'a> {
         if !self.dts_roots.contains(&pair) {
             self.dts_roots.push(pair);
         }
+    }
+
+    /// The implementation for a declaration in a package whose declarations
+    /// are a tree of their own, at the same path under the other root.
+    ///
+    /// The mirror of `parallel_dts`, and needed for the same reason one level
+    /// over: inside `dist/types` every relative specifier lands on another
+    /// declaration, so a value read across one of those edges has no code
+    /// behind it. Only where the mirror exists, which is what makes this a
+    /// package's own layout rather than a guess.
+    fn code_for_dts(&self, decl: &Path) -> Option<PathBuf> {
+        if !declaration_file(decl) {
+            return None;
+        }
+        for (code_root, decl_root) in &self.dts_roots {
+            let Ok(rel) = decl.strip_prefix(decl_root) else { continue };
+            let stem = stem(decl);
+            let dir = code_root.join(rel).parent()?.to_path_buf();
+            for ext in ["js", "mjs", "cjs", "jsx"] {
+                let at = dir.join(format!("{stem}.{ext}"));
+                if at.is_file() {
+                    return Some(at);
+                }
+            }
+        }
+        None
     }
 
     /// The declaration for a file in a package whose declarations are a tree of
