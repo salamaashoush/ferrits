@@ -863,6 +863,20 @@ impl<'a> Infer<'a> {
 
     pub(super) fn check_assign(&mut self, span: Span, got: &Ty, want: &Ty) {
         if !self.compatible(got, want) {
+            // The two regular expressions both print `RegExp` and only one of
+            // them is a value. A pattern written down compiles to the matcher
+            // emitted for it, which is the whole point of seeing it, and there
+            // is nothing to put in a slot; the object `new RegExp` builds is
+            // what a slot can hold. Without this the message read "expected
+            // `RegExp`, found another `RegExp`".
+            if *got.inner() == Ty::Regex && *want.inner() == Ty::RegExp {
+                self.err(
+                    span,
+                    "a pattern written down is compiled where it is written and has no \
+                     value to store; `new RegExp(...)` builds one that has",
+                );
+                return;
+            }
             let (w, g) = (self.a.show(want).to_string(), self.a.show(got).to_string());
             // Two layouts can render the same and be different: an interface
             // with a type parameter is a layout per instantiation, and both

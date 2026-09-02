@@ -2759,6 +2759,15 @@ impl<'a> Infer<'a> {
                     }
                     "TextDecoderStream" => return Ty::TextDecoderStream,
                     "TextEncoderStream" => return Ty::TextEncoderStream,
+                    // The one built at run time, because it is the only one
+                    // of the two that is a value. A pattern written down is
+                    // `Ty::Regex`, which is a note that the literal is in
+                    // sight rather than something a slot can hold: read one
+                    // out of an array and it is already "this pattern is not
+                    // one written down". So an annotation naming `RegExp` can
+                    // only mean the object, which is what `new RegExp` builds
+                    // and what Hono's routers pass around.
+                    "RegExp" => return Ty::RegExp,
                     "URL" => return Ty::Url,
                     "URLSearchParams" => return Ty::SearchParams,
                     "Headers" => return Ty::Headers,
