@@ -675,13 +675,36 @@ impl Slots {
 /// read once pays an increment and two releases for nothing. The pass that
 /// follows cancels those, which is where Perceus gets its speed. Correctness
 /// comes first so the cancellation has something to be checked against.
+/// Whether the body stores into a slot that holds a counted value.
+///
+/// Only asked where the body owns no counted local, so it walks a body that
+/// was about to be skipped rather than one that was going to be rewritten.
+fn overwrites_a_counted_slot(body: &Body, slots: &Slots) -> bool {
+    body.blocks.iter().any(|blk| {
+        blk.stmts.iter().any(|st| match &st.kind {
+            StmtKind::Assign(place, _) => {
+                !matches!(place, Place::Local(_)) && slots.overwritten(body, place).is_some()
+            }
+            _ => false,
+        })
+    })
+}
+
 pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     mark_frame_locals(body);
     mark_borrowed_params(body);
     mark_element_borrows(body);
     mark_retag_borrows(body);
     let mut report = Report { dups: 0, drops: 0, cancelled: 0 };
-    if !(0..body.locals.len() as LocalId).any(|l| counted(body, l)) {
+    // A body that owns nothing counted usually has nothing to do, and skipping
+    // it is most of what makes this pass cheap. It is not enough on its own: a
+    // body can own nothing and still *overwrite* something, and `n.kids = []`
+    // is that shape exactly -- one statement, no local of its own, and whatever
+    // the field held is dropped on the floor. Leaving on the locals alone
+    // leaked precisely the value that was replaced.
+    if !(0..body.locals.len() as LocalId).any(|l| counted(body, l))
+        && !overwrites_a_counted_slot(body, slots)
+    {
         return report;
     }
 
