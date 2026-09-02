@@ -834,8 +834,11 @@ void main()
   // however far the skeleton has moved, which is the trap `Shader.skinning`
   // exists for, so this checks the shader is doing the moving.
   const skin = Shader.skinning();
-  model.setTexture(0, MaterialMapIndex.MATERIAL_MAP_ALBEDO,
-                   Texture.fromImage(Image.colour(4, 4, WHITE)));
+  // The image is this side's and the texture is the model's from here on, so
+  // one is given back now and the other with the model.
+  const white = Image.colour(4, 4, WHITE);
+  model.setTexture(0, MaterialMapIndex.MATERIAL_MAP_ALBEDO, Texture.fromImage(white));
+  white.unload();
   model.material(0).shader = skin;
   const far = Camera3D.lookingAt(new Vector3(0, 1.5, 7), new Vector3(0, 1.5, 0), 45);
 
