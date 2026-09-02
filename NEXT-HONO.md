@@ -35,9 +35,10 @@ graph hides everything behind it, so removing one uncovers the next and the
 total sits still. What moves is the whole reachable set, checked a file at a
 time and counted by distinct source site:
 
-| | sites | kinds |
-|---|---:|---:|
-| after | 240 | 50 |
+| | sites |
+|---|---:|
+| when this file was written | 240 |
+| after `object`, the JSON cell, `Ty::Error` and the lambda rest | 229 |
 
 ```
 for f in $(closure of src/hono.ts); do
@@ -80,9 +81,13 @@ So the `any` behind Hono is type-level plumbing rather than values, nothing in
 the reachable set needs a tag at run time, and the bounded-`any` design that
 was held in reserve for this is neither built nor needed here.
 
-## The five walls, in the order they cost
+## The walls, in the order they cost
 
-**1. A generic interface of call signatures. 23 sites.** `HandlerInterface` is
+Counts are against the 229, and four of the eight have moved since the first
+reading. Recount rather than trusting the number beside a wall: removing one
+uncovers what it hid.
+
+**1. A generic interface of call signatures. 25 sites.** `HandlerInterface` is
 `app.get`, and it is 67 call signatures across `types.ts`, each generic and
 each extracting the path parameters from a template literal by conditional
 type. `call_signature` answers an interface that is exactly one call signature
@@ -90,53 +95,67 @@ and not generic; everything else is `this member is outside the supported
 subset`. This is the largest single feature between here and Hono, and it is
 Hono's entire public API rather than a corner of it.
 
-**2. The cascades. 58 sites of `expected X, found Y`.** Not a wall of their
-own: `Ty::Num` is the recovery type after a failed resolution, so a
-declaration that does not resolve makes every read of it report a `number`
-that is not one. They answer themselves as the roots above them go, and they
-are why the total is a poor progress metric.
+Seven of the 25 are **plain overload sets**, not generic: `NewResponse` twice,
+`SetHeaders` three times and `TimingSafeEqual` twice. `tsc` resolves a call
+against a set by trying each signature in declaration order and taking the
+first that matches, and that half is copyable. The half with no `tsc` analogue
+is the ABI: the value is one closure, so a set whose signatures disagree about
+what parameter two is has to settle on one slot, and a call reaching the wrong
+arity is a miscompile rather than a refusal. That is the question to answer
+before writing any of it.
+
+**2. The cascades. 54 sites of `expected X, found Y`.** Not a wall of their
+own. `Ty::Error` is the recovery type now, assignable in both directions the
+way `tsc`'s `errorType` is, so a declaration that does not resolve no longer
+reports a `number` at every read of it. What is left is real: an argument that
+does not fit, a return that does not, a narrowing that answers something the
+position will not take.
 
 **3. `: any` on a value. 11 sites.** `props: any`, `json: any`,
 `Record<PropertyKey, any>`, `#getParamValue(paramKey: any)`. This is the
-category the rules above deliberately do not touch, and it is 4.6% of the
-total: the 58 generic defaults and the type arguments are answered, and what
-is left is `any` where a value really is one. README's wall \#1 is about these
-and nothing else.
+category the rules above deliberately do not touch: the generic defaults and
+the type arguments are answered, and what is left is `any` where a value really
+is one. README's wall \#1 is about these and nothing else, and the rule below
+says the refusal is a judgement about diagnostics rather than about soundness.
 
 **4. The web types. 11 sites.** `FormData` three times, `ArrayBufferView`,
-`PropertyKey` and `Function` twice each, `File` once. `NEXT-WEB.md` is the
-area.
+`PropertyKey` and `Function` twice each, `File` once, and one `R`.
+`NEXT-WEB.md` is the area. `PropertyKey` and `Function` are decisions rather
+than surfaces: the first is `string | number | symbol` and the third of those
+does not exist here, and the second is callable with any arguments at all.
 
-**5. `symbol`. 8 sites.** `export const PATH_ERROR = Symbol()` in the router,
-thrown four times, and `InvalidJSONValue` names the type. A symbol has no
+**5. Indexing a union. 12 sites.** `cannot index into
+`Record<string, string> | Record<string, string[]>`` six times and
+`string[] | RegExpMatchArray` three. `tsc` reads `x[k]` on a union as the union
+of what each member answers. Two of the three shapes here are one runtime
+layout apart: an array and a `RegExpMatchArray` are both a `TsArray`, so the
+read is an untag and the index it always was. The record pair is not, and needs
+a tag switch with the answer widened into a sum per member.
+
+**6. `symbol`. 2 sites.** `export const PATH_ERROR: unique symbol = Symbol()`
+in the router. It was 8 and six of those were cascades. A symbol has no
 representation here on purpose: `src/api/symbol.rs` says every property key is
-a string. Nothing to fix, something to decide.
+a string. Nothing to fix, something to decide, and the rule below is that there
+is no answer to give rather than one nobody has written.
 
-**6. `object`. 5 sites.** `type Bindings = object` and `type Variables =
-object` are the two halves of `Env`, and they are phantoms: nothing reads a
-field off either. Mapping it to `unknown` would accept `const x: object = 5`,
-which `tsc` rejects, so a correct answer needs a type that is non-primitive and
-says nothing else.
-
-**7. A type that expands into itself and is not a layout. 4 sites.** The
-literal case is built: `type Tree = { v: number; kids: Tree[] }` reserves a
-shape the way the interface beside it always did. What is left is
-`JSONArray = (JSONPrimitive | JSONObject | JSONArray)[]`, a union of a
-primitive set, a record and an array of itself, which is a JSON document and
-has no layout by construction. `JSON.parse` already answers `unknown` for the
-same reason, so the shape of the answer exists; what does not exist is a rule
-saying when an alias may take it.
+**7. A type that expands into itself. 3 sites, and they are `symbol`'s.**
+Built: an alias whose expansion holds the shapes the tagged cell holds settles
+on that cell, so a JSON document compiles. Hono's own does not, and not because
+of the recursion: its `JSONObject` value union names `object`, `symbol` and a
+function type, so the cycle is wider than the six shapes and the refusal is
+right. What blocks these three is wall 6.
 
 **8. Regex backtracking. 4 sites.** A count over a group and a lookahead, both
 already refused by name in `src/regex/`, both in the router. Nothing new.
 
 ## What a sound answer is
 
-Walls 3, 5, 6 and 7 are one question in four sets of clothes: what type does
-this compiler answer for a construct whose values it cannot lay out? Three
-answers are already in the code, `unknown`, a refusal, and `Ty::Num`, and
-nothing said which was right where, so each fix picked one by accident. This is
-the rule they should have been picked by.
+Walls 3, 6 and 7 are one question in three sets of clothes, and `object` was a
+fourth before it was built: what type does this compiler answer for a construct
+whose values it cannot lay out? Three answers were in the code, `unknown`, a
+refusal, and `Ty::Num`, and nothing said which was right where, so each fix
+picked one by accident. This is the rule they should have been picked by, and
+everything below the test has now been built under it.
 
 **The test.** An answer `A` stands in for a written type `T` when no type a
 program can write can tell the two apart. That is two conditions, and both are
@@ -187,31 +206,79 @@ not `check`.
    annotation. Refuse where the construct has a name, which is its declaration.
 3. *What is answered after a refusal?* A recovery type, which no program ever
    observes, since it is refused either way. Its only job is to not manufacture
-   a second error naming a type nobody wrote. `Ty::Num` fails that and wall 2's
-   58 sites are the bill; `Ty::Never` is the one that absorbs, which is why
-   `undefined` already answers it.
+   a second error naming a type nobody wrote. `Ty::Num` failed that and wall
+   2's 58 sites were the bill. `Ty::Error` is the answer, assignable in both
+   directions and every operation on it answering itself, which is what
+   `tsc`'s `c.errorType = c.newIntrinsicType(TypeFlagsAny, "error")` is.
+   `Ty::Never` is not a substitute: it is a type a program writes, and it
+   absorbs only the direction a value flows out of, so `cannot throw a never`
+   and `never is not usable as a condition` are the cascade under another
+   name.
 
-**What the test gives for each wall.**
+**What the test gives for each wall, and what was built from it.**
 
 `object` is the tagged cell `unknown` already is with its four primitive
 members removed, so arrays, records and the described box and nothing else. Not
 a new `Ty`: those members are tags in the space `unknown` hands out, so `object`
-crossing into `unknown` moves nothing. A typed array has no tag in that space
-and is refused, which is the In direction and allowed.
+crossing into `unknown` moves nothing, and the box in a member list is what
+identifies the type, nothing a program can write putting one there.
+`examples/conformance/object_type.ts` runs it and
+`examples/types/object_primitive.ts` is the refusal `tsc` agrees with.
 
-A recursive alias may take that same cell when the shapes its expansion holds,
-each recursive occurrence standing for the alias itself, are the ones the cell
-tags. `JSONValue` is exactly the six, so it is answered; the rule is that
-coincidence and not a resemblance to JSON. The one place `unknown` itself is
-too wide for it is the described box, which admits a `Date` where `tsc` does
-not, and that is the whole of why the answer is the member list rather than
-`Ty::Unknown`.
+A recursive alias may take a cell of the same kind when the shapes its
+expansion holds, each occurrence in the cycle standing for the shape its own
+body has, are the ones the cell tags. `JSONValue` is exactly the six, so it is
+answered; the rule is that coincidence and not a resemblance to JSON, and
+`type Loop = Loop[]` and `type Weird = string | Weird[]` are refused as they
+were. The answer is its own sum rather than `Ty::Unknown`, because `unknown` is
+those six plus the described box: answering `unknown` compiles
+`const j: JSONValue = new Date()`, which `tsc` rejects.
+`examples/conformance/recursive_json.ts` and `examples/types/json_value_date.ts`
+are the pair.
 
-`: any` on a value stays refused, by question 2 rather than by the test.
+`: any` on a value stays refused, by question 2 rather than by the test. It
+would pass the test as `unknown`, and the annotation is where the construct has
+a name; the alternative is one error per use of a value the program meant to
+use without narrowing.
 
 `symbol` has no answer at all: every property key here is a string, so there is
 no `A` whose values are symbols, and the refusal is the answer rather than a
-gap in it.
+gap in it. That is the decision wall 6 asked for, and it should stop being
+counted as work.
+
+## Where `tsc` accepts and this does not, measured
+
+Everything here was run against the vendored `tsc` rather than recalled. The
+acceptance direction is the one that matters and `types.sh` now tests both
+halves of it: a `tsc-rejects:` line says the probe is a program `tsc` refuses
+and that this compiler has to refuse it too, which nothing in that file could
+ask before, every other probe in it being a program `tsc` is clean on.
+
+| written | `tsc` | here |
+|---|---|---|
+| `type Nested = string \| Nested[]` | accepts | refuses |
+| `type Loop = Loop[]` | accepts | refuses |
+| `type A = {next: B\|null}` / `type B = {back: A\|null}` | accepts | refuses, and the two `interface`s spelling it do not |
+| `type Bad = string \| Bad` | TS2456 | refuses |
+| `const b: object = new Uint8Array(3)` | accepts | refuses |
+
+The mechanism behind the first four is `getDeclaredTypeOfTypeAlias` in
+`internal/checker/checker.go`: it pushes a resolution marker, resolves the body
+and errors only where `popTypeResolution` fails. An array type or a reference
+to an object type builds a node whose members are computed on demand, so a
+cycle through one of those never re-enters eagerly; `type Bad = string | Bad`
+has no such node between the two occurrences, which is why it is the one `tsc`
+refuses. That laziness costs `tsc` nothing because a `Type` is a graph node it
+never lays out. Here the same question is how many bytes and which tag, so a
+rewrite naming itself has nothing to settle on, and the cell above is the one
+shape that answers it.
+
+Row three is not that limit and is a gap: `declare_types` reserves a layout for
+an alias only where its body `mentions_name` *itself*, so a cycle of two never
+gets one, and an `interface` beside it works because interfaces are always
+reserved. Row five is a tag question: `boxable` excludes a typed array, so
+nothing puts one in the described box, and `Array.isArray` of one is false in
+node, which is what the box would answer.
 
 ## What was built getting here
 
@@ -246,6 +313,19 @@ by a probe in `examples/types/` or `examples/modules/`.
 - `decodeURI` read as a value, which answered "`decodeURI` is not defined. Did
   you mean `decodeURI`?": the near-miss search runs over the table the name is
   already in.
+- `object`, as the cell `unknown` is without its primitives, and the three
+  places the described box was reached by naming `Ty::Unknown` rather than by
+  asking whether the type carries one.
+- A recursive alias that settles on a cell of the same kind, and the rule for
+  which may: the shapes it holds are the ones the cell tags, each occurrence in
+  the cycle standing for the shape its own body has.
+- `Ty::Error`, so a construct already refused answers nothing further.
+- A rest parameter on a lambda, which the parameter walk never saw because it
+  is a field of its own, and the packing at a call through a function type
+  that had to follow it.
+- Two divergences in `unknown` that `object` reached first: the box's tag being
+  per-sum, and a comparison re-boxing the other side.
+- A use after free in `throw`, where the local was read again after the catch.
 
 ## A divergence found on the way, and fixed
 
@@ -312,5 +392,31 @@ fixture whose second file does not check on its own is a sweep failure even
 when the program runs. A cycle with a value edge has no order at all when the
 entry is inside it, which is the case `NEXT-MODULES.md` still lists as not
 designed.
+
+**A tagged type's box tag is its own, not the program's.** `sum_slots` numbers
+members by what a reference to each costs and in the order they are given, so
+`unknown` numbers its described box 6 and the `object` beside it numbers the
+same box 3. The test `instanceof` compiles was one function per question with
+one of those baked in, and it answered false for every value of the other,
+which is a divergence rather than a refusal. `DescIs` carries the tag now.
+
+**A comparison against a tagged value re-boxed the other side.** For a member
+that is a pointer that is free, the sum's word being the pointer; for the
+described box it is a second allocation and two addresses that are never the
+same. `const u: unknown = e; u === e` answered false for the `e` on the line
+above, which is the opposite of what `Ty::Described` says the box is for. The
+comparison reads the box now, under the tag test.
+
+**A `throw` hands its reference to whoever catches it.** So a local read again
+after the throw was reading freed memory: `const e = new Error(""); try { throw
+e } catch {} e.message` is the two-line shape, and `--rc-check` calls it a drop
+of an object whose count is already negative. The dup goes before the
+terminator, which is the mirror of the `term_last` rule beside it.
+
+**The checker outran the builder once and the symptom was a plausible answer.**
+Binding a lambda's rest parameter made `join("-", "a", "b")` type, and nothing
+packed, so the closure was handed a string where the array goes. Three
+arguments segfaulted and two printed the right answer by reading a string's
+length word. Run the program.
 
 **The stale binary.** Every number here needs `cargo build --release` first.
