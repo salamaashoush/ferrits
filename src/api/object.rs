@@ -25,32 +25,64 @@ members! {
         fn hasOwn(_, Str) -> Bool from has_own_ty =
             Lower::Custom(crate::build::lower::object::statik);
 
-        fn assign(Str, Str) -> Str = Lower::Todo;
-        // Declared and not built, each for the same reason: a layout here is
-        // fixed at compile time and carries no per-object flag, so `seal` has
-        // nothing to record and `isSealed` would have to answer `true` for an
-        // object nobody sealed. Node answers `false` there, and a wrong answer
-        // is worse than a refusal naming the member.
-        fn seal(Str) -> Str = Lower::Todo;
-        fn isSealed(Str) -> Bool = Lower::Todo;
-        fn preventExtensions(Str) -> Str = Lower::Todo;
-        fn isExtensible(Str) -> Bool = Lower::Todo;
-        // An object has no prototype to set or to describe.
-        fn setPrototypeOf(Str, Str) -> Str = Lower::Todo;
-        fn getOwnPropertyDescriptor(Str, Str) -> Str = Lower::Todo;
-        fn defineProperties(Str, Str) -> Str = Lower::Todo;
-        // Node's answer is an object with a null prototype, which `console.log`
-        // prints as `[Object: null prototype] { ... }`. Nothing here has a
-        // prototype to leave off, so the printing would differ.
-        fn groupBy(Str, Str) -> Str = Lower::Todo;
-        fn freeze(Str) -> Str = Lower::Todo;
-        fn isFrozen(Str) -> Bool = Lower::Todo;
-        fn fromEntries([(Tuple<Str, Str>)]) -> Str = Lower::Todo;
-        fn create(Str) -> Str = Lower::Todo;
-        fn getPrototypeOf(Str) -> Str = Lower::Todo;
-        fn defineProperty(Str, Str, Str) -> Str = Lower::Todo;
+        // Two forms, and which of the two it is comes out of the types. Where
+        // every source property is already on the target at the same type,
+        // node's mutation is what a program can see and this answers the
+        // target itself; otherwise the result is the merged layout and the
+        // target has to be written at the call, there being nobody else
+        // holding it then. Anything else is a compile error saying so.
+        rest assign() -> _ from assign_ty =
+            Lower::Custom(crate::build::lower::object::assign);
+
+        // Declared and not going to be built, each for the same reason: a
+        // layout here is fixed at compile time and carries no per-object flag.
+        // `seal` has nothing to record and `isSealed` would have to answer
+        // `true` for an object nobody sealed, where node answers `false`.
+        fn seal(Str) -> Str = Lower::Refused(SEAL);
+        fn isSealed(Str) -> Bool = Lower::Refused(SEAL);
+        fn preventExtensions(Str) -> Str = Lower::Refused(SEAL);
+        fn isExtensible(Str) -> Bool = Lower::Refused(SEAL);
+        // The same flag, and one more thing it decides: a write to a frozen
+        // property throws in a module, and a write here is a store the
+        // emitter has already chosen. Making it conditional would be a branch
+        // on every field store in every program, for a question almost none of
+        // them ask.
+        fn freeze(Str) -> Str = Lower::Refused(FREEZE);
+        fn isFrozen(Str) -> Bool = Lower::Refused(FREEZE);
+        // An object has no prototype to read, to set, or to leave off.
+        fn setPrototypeOf(Str, Str) -> Str = Lower::Refused(PROTO);
+        fn getPrototypeOf(Str) -> Str = Lower::Refused(PROTO);
+        fn create(Str) -> Str = Lower::Refused(PROTO);
+        // Node's answer is an object with a null prototype, which
+        // `console.log` prints as `[Object: null prototype] { ... }`.
+        fn groupBy(Str, Str) -> Str = Lower::Refused(PROTO);
+        // A descriptor describes a property that may be non-enumerable,
+        // non-writable or an accessor, and a layout has none of those to
+        // describe or to be given.
+        fn getOwnPropertyDescriptor(Str, Str) -> Str = Lower::Refused(DESCRIPTOR);
+        fn defineProperty(Str, Str, Str) -> Str = Lower::Refused(DESCRIPTOR);
+        fn defineProperties(Str, Str) -> Str = Lower::Refused(DESCRIPTOR);
+        // The keys are whatever the array holds, which is not known until the
+        // program runs, so the answer is a record and not a layout.
+        // The parameter is `_` because the table has no spelling for "an
+        // array of pairs whose halves differ": a tuple's two members are what
+        // this answers in terms of, and the rule is what reads them.
+        fn fromEntries(_) -> _ from from_entries_ty =
+            Lower::Custom(crate::build::lower::object::from_entries);
     }
 }
+
+const SEAL: &str = "a layout here is fixed at compile time and carries no \
+                   per-object flag, so there is nothing to record and nothing \
+                   to answer for an object nobody sealed";
+const FREEZE: &str = "a layout here is fixed at compile time and carries no \
+                      per-object flag, and a write is a store the emitter has \
+                      already chosen rather than a check it could make";
+const PROTO: &str = "an object here has no prototype to read, to set, or to \
+                     leave off";
+const DESCRIPTOR: &str = "every property of a layout here is a writable, \
+                          enumerable, configurable data property, so a \
+                          descriptor has nothing to say and nothing to change";
 
 /// The layout the argument is, or the message saying it is not one.
 fn shape_of(r: &dyn Ret, what: &str) -> Result<Vec<crate::infer::Field>, String> {
@@ -114,4 +146,94 @@ fn values_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 fn entries_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let ft = one_field_ty(r, "entries")?;
     Ok(Ty::Array(Box::new(Ty::Tuple(vec![Ty::Str, ft]))))
+}
+
+/// `Object.assign(target, ...sources)`.
+///
+/// The mutating form is the one node's semantics are visible in, and it is
+/// exactly the one where every source property is already on the target: the
+/// stores land in the object the caller is holding and the answer is that same
+/// object. Where a source brings a property the target has not got, the answer
+/// is the merged layout, and the lowering is what insists the target was
+/// written at the call, since a new object where node mutated the caller's is
+/// the divergence this pair of forms exists to avoid.
+fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let args = r.args().to_vec();
+    let Some(target) = args.first() else {
+        return Err("`Object.assign` needs a target".into());
+    };
+    // A class's layout is declared and cannot grow a property, so the merged
+    // form does not arise for one: either every source fits, and this is the
+    // mutating form, or the lowering names the property that does not. Its
+    // fields are not something a rule can reach for either, `Ret` answering
+    // for structural layouts alone.
+    if matches!(target.inner(), Ty::Class(_))
+        || args[1..].iter().any(|s| matches!(s.inner(), Ty::Class(_)))
+    {
+        return Ok(target.clone());
+    }
+    let Ty::Shape(ti) = target.inner() else {
+        return Err(format!("`Object.assign` needs an object with a declared layout, got `{target}`"));
+    };
+    let ti = *ti;
+    let mut sources = Vec::new();
+    for (n, s) in args.iter().enumerate().skip(1) {
+        let Ty::Shape(si) = s.inner() else {
+            return Err(format!(
+                "`Object.assign`'s argument {n} needs an object with a declared layout, got `{s}`"
+            ));
+        };
+        sources.push(*si);
+    }
+    let tfields = r.fields_of(ti);
+    let fits = |r: &dyn Ret, si: u32| {
+        r.fields_of(si)
+            .iter()
+            .all(|f| tfields.iter().any(|g| g.name == f.name && g.ty == f.ty))
+    };
+    if sources.iter().all(|si| fits(r, *si)) {
+        return Ok(target.clone());
+    }
+    let mut fields: Vec<crate::infer::Field> = Vec::new();
+    for sh in std::iter::once(ti).chain(sources) {
+        for f in ordered(r, sh) {
+            match fields.iter_mut().find(|g| g.name == f.name) {
+                Some(g) => *g = f,
+                None => fields.push(f),
+            }
+        }
+    }
+    Ok(Ty::Shape(r.intern_shape(fields)))
+}
+
+/// A layout's fields in the order it enumerates them, which is the order the
+/// merged one has to be interned in.
+fn ordered(r: &dyn Ret, shape: u32) -> Vec<crate::infer::Field> {
+    let fields = r.fields_of(shape);
+    let keys = r.keys_of(shape);
+    if keys.is_empty() {
+        return fields;
+    }
+    keys.iter().filter_map(|k| fields.iter().find(|f| &f.name == k).cloned()).collect()
+}
+
+/// `Object.fromEntries(entries)`, which answers a record and not a layout: the
+/// keys are whatever the array holds and nothing knows them until it runs.
+fn from_entries_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Some(t) = r.args().first() else {
+        return Err("`Object.fromEntries` needs an array of pairs".into());
+    };
+    let Ty::Array(e) = t.inner() else {
+        return Err(format!("`Object.fromEntries` needs an array of pairs, got `{t}`"));
+    };
+    let Ty::Tuple(pair) = e.inner() else {
+        return Err(format!("`Object.fromEntries` needs an array of pairs, got `{t}`"));
+    };
+    let [k, v] = pair.as_slice() else {
+        return Err(format!("`Object.fromEntries` needs an array of pairs, got `{t}`"));
+    };
+    if !matches!(k.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+        return Err(format!("`Object.fromEntries` needs string keys, got `{k}`"));
+    }
+    Ok(Ty::Dict(Box::new(v.clone())))
 }

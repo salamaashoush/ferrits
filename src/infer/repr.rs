@@ -100,6 +100,38 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// The same question `demote_for_snapshot` asks, of everything a value
+    /// reaches: `JSON.stringify` walks the whole document, so a record of
+    /// numbers three fields down is a snapshot the runtime fills just as much
+    /// as one passed in directly.
+    ///
+    /// `seen` is the layouts already walked, a field being allowed to hold the
+    /// layout it is declared in.
+    fn demote_for_written(&mut self, t: &Ty, seen: &mut Vec<u32>) {
+        self.demote_for_snapshot(t);
+        match t.inner() {
+            Ty::Array(e) | Ty::Promise(e) | Ty::Set(e) | Ty::Iter(e) => {
+                self.demote_for_written(&e.clone(), seen)
+            }
+            Ty::Map(_, v) | Ty::Dict(v) => self.demote_for_written(&v.clone(), seen),
+            Ty::Tuple(parts) => {
+                for p in parts.clone() {
+                    self.demote_for_written(&p, seen);
+                }
+            }
+            Ty::Shape(i) => {
+                if seen.contains(i) {
+                    return;
+                }
+                seen.push(*i);
+                for f in self.a.shapes[*i as usize].fields.clone() {
+                    self.demote_for_written(&f.ty, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Mark an inline callback and say what the loop feeds each parameter.
     ///
     /// The narrowing happens in the callee's prologue, so the only thing that
@@ -1440,6 +1472,21 @@ impl<'a> Infer<'a> {
             }
             if let Some(g) = self.global_name(&m.object) {
                 match g.as_str() {
+                    // A map, a set and a record are written out of the dense
+                    // snapshot the runtime builds, at whatever depth in the
+                    // value they sit, and the runtime fills one with doubles.
+                    // `console` demotes for the same reason one level up.
+                    "JSON" if prop == "stringify" => {
+                        for arg in &c.arguments {
+                            if let Some(e) = arg.as_expression() {
+                                self.rp_expr(e);
+                                if let Some(t) = self.ty_at_opt(e.node_id()) {
+                                    self.demote_for_written(&t, &mut Vec::new());
+                                }
+                            }
+                        }
+                        return Repr::F64;
+                    }
                     "console" => {
                         for arg in &c.arguments {
                             if let Some(e) = arg.as_expression() {

@@ -379,8 +379,267 @@ impl<'a> Builder<'a> {
         Ok(RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items })
     }
 
+    /// `Object.assign(target, ...sources)`, in whichever of its two forms the
+    /// checker settled on.
+    ///
+    /// The mutating one stores into the object the caller is holding and hands
+    /// it back, which is what node does and the only form in which the
+    /// identity is observable. The merging one is `{ ...target, ...sources }`
+    /// and is allowed only where the target was written at the call, so there
+    /// is nobody else holding the object a new one would fail to be.
+    fn object_assign(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        ty: Ty,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let mut args: Vec<&'a Expression<'a>> = Vec::new();
+        for a in &c.arguments {
+            let Some(e) = a.as_expression() else {
+                return err(self.file, span, "`Object.assign` takes objects, and a spread argument is not one");
+            };
+            args.push(e);
+        }
+        let Some(first) = args.first().copied() else {
+            return err(self.file, span, "`Object.assign` needs a target");
+        };
+        let mut lowered: Vec<(Operand, Ty, FieldOwner)> = Vec::new();
+        for e in &args {
+            let (rv, at, ar) = self.expr(e)?;
+            let Some(owner) = self.layout_owner(&at) else {
+                return err(self.file, span, format!("`Object.assign` needs an object with a declared layout, got `{at}`"));
+            };
+            let o = self.materialise(rv, at.clone(), ar);
+            if o.local().is_none() {
+                return err(self.file, span, "an `Object.assign` argument has to be in a local");
+            }
+            lowered.push((o, at, owner));
+        }
+        let (target, tty, towner) = lowered[0].clone();
+        if ty.inner() == tty.inner() {
+            for (src, _, sowner) in &lowered[1..] {
+                self.assign_into(&target, &towner, src, sowner, span)?;
+            }
+            return Ok((RValue::Use(target), ty, Repr::F64));
+        }
+        if !matches!(first.without_parentheses(), Expression::ObjectExpression(_)) {
+            return err(
+                self.file,
+                span,
+                "`Object.assign` here would answer a new object where node writes into \
+                 yours: a source brings a property the target has not got, so the target \
+                 has to be an object literal written at the call",
+            );
+        }
+        let Ty::Shape(oi) = ty.inner().clone() else {
+            return err(self.file, span, "`Object.assign` should answer a layout");
+        };
+        let Some(out) = self.a.shapes.get(oi as usize).cloned() else {
+            return err(self.file, span, "unknown object layout");
+        };
+        let mut values: Vec<Option<Operand>> = vec![None; out.fields.len()];
+        let mut written: u32 = 0;
+        let mut spread: Vec<(Operand, Vec<(u32, u32)>)> = Vec::new();
+        for (src, sty, sowner) in &lowered {
+            let FieldOwner::Shape(si) = sowner else {
+                return err(self.file, span, format!("`Object.assign` cannot merge a `{sty}` into a new object: only a structural layout is spread here"));
+            };
+            let si = *si;
+            let Some(sshape) = self.a.shapes.get(si as usize).cloned() else {
+                return err(self.file, span, "unknown object layout");
+            };
+            let Some(base) = src.local() else {
+                return err(self.file, span, "an `Object.assign` source has to be in a local");
+            };
+            let mut carried: Vec<(u32, u32)> = Vec::new();
+            for (j, f) in sshape.fields.iter().enumerate() {
+                let Some(at) = out.fields.iter().position(|g| g.name == f.name) else { continue };
+                carried.push((j as u32, at as u32));
+                let want = out.fields[at].clone();
+                let prev = values[at].clone();
+                values[at] = Some(self.spread_field(base, si, j as u32, f, &want, prev, span)?);
+            }
+            match self.presence_of(&FieldOwner::Shape(si)) {
+                Some(at) => {
+                    let bits = self.into_temp(
+                        RValue::Load(Place::Field { base, index: at, owner: FieldOwner::Shape(si) }),
+                        Ty::Num,
+                        Repr::Int,
+                    );
+                    spread.push((bits, carried));
+                }
+                None => {
+                    for (_, at) in carried {
+                        written |= 1u32 << at;
+                    }
+                }
+            }
+        }
+        let fields: Vec<Operand> = values
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| v.unwrap_or_else(|| zero_of(&out.fields[i].ty, out.fields[i].repr)))
+            .collect();
+        Ok((RValue::Object { shape: oi, fields, present: written, spread }, ty, Repr::F64))
+    }
+
+    /// One source written into the target, property by property.
+    ///
+    /// A property the source records as absent is not an own property there,
+    /// so it is not copied and the target keeps what it had; the store itself
+    /// is what marks the target's own presence bit, the same way `o.x = v`
+    /// does.
+    fn assign_into(
+        &mut self,
+        target: &Operand,
+        towner: &FieldOwner,
+        src: &Operand,
+        sowner: &FieldOwner,
+        span: Span,
+    ) -> R<()> {
+        let (Some(tfields), Some(sfields)) = (self.layout_fields(towner), self.layout_fields(sowner))
+        else {
+            return err(self.file, span, "unknown object layout");
+        };
+        let (Some(tbase), Some(sbase)) = (target.local(), src.local()) else {
+            return err(self.file, span, "an `Object.assign` argument has to be in a local");
+        };
+        for (j, f) in sfields.iter().enumerate() {
+            let Some(at) = tfields.iter().position(|g| g.name == f.name) else {
+                return err(self.file, span, format!("`Object.assign`'s target has no property `{}`", f.name));
+            };
+            let want = tfields[at].clone();
+            let store = |b: &mut Self| -> R<()> {
+                let load =
+                    RValue::Load(Place::Field { base: sbase, index: j as u32, owner: sowner.clone() });
+                let (rv, t, r) = b.convert(load, f.ty.clone(), f.repr, &want.ty, want.repr);
+                let v = b.materialise(rv, t, r);
+                b.emit(StmtKind::Assign(
+                    Place::Field { base: tbase, index: at as u32, owner: towner.clone() },
+                    RValue::Use(v),
+                ));
+                Ok(())
+            };
+            let optional = f.ty.nullish().is_some_and(|n| n.undef);
+            let cond = optional.then(|| self.is_present(sbase, sowner, j as u32)).flatten();
+            match cond {
+                None => store(self)?,
+                Some(cond) => {
+                    let there = self.fresh();
+                    let join = self.fresh();
+                    self.terminate(Term::If { cond, then: there, else_: join });
+                    self.start(there);
+                    store(self)?;
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Which layout a value has, for the two kinds `Object.assign` writes
+    /// into: a structural one and a class's declared one.
+    fn layout_owner(&self, t: &Ty) -> Option<FieldOwner> {
+        match t.inner() {
+            Ty::Shape(i) => Some(FieldOwner::Shape(*i)),
+            Ty::Class(c) if self.a.classes.contains_key(c.as_str()) => {
+                Some(FieldOwner::Class(c.to_string()))
+            }
+            _ => None,
+        }
+    }
+
+    fn layout_fields(&self, owner: &FieldOwner) -> Option<Vec<crate::infer::Field>> {
+        match owner {
+            FieldOwner::Shape(i) => self.a.shapes.get(*i as usize).map(|sh| sh.fields.clone()),
+            FieldOwner::Class(c) => self.a.classes.get(c.as_str()).map(|ci| ci.fields.clone()),
+            _ => None,
+        }
+    }
 }
 
 pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.object_static(cx.call, cx.name(), cx.ty, cx.repr)
+}
+
+pub fn assign<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    b.object_assign(cx.call, cx.ty, cx.span)
+}
+
+/// `Object.fromEntries(entries)`, which builds the same table a record literal
+/// does: the keys are the array's and nothing here knows them until it runs.
+///
+/// A walk rather than a helper. The pairs are tuples, which are a layout this
+/// compiler owns and the runtime has never seen, so reading one is two field
+/// loads here and would be an ABI there.
+pub fn from_entries<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`Object.fromEntries` needs an array of pairs");
+    };
+    let Ty::Dict(vty) = cx.ty.inner().clone() else {
+        return err(b.file, cx.span, "`Object.fromEntries` should answer a record");
+    };
+    let vty = *vty;
+    let (rv, at, ar) = b.expr(e)?;
+    let Ty::Array(pair) = at.inner().clone() else {
+        return err(b.file, cx.span, format!("`Object.fromEntries` needs an array of pairs, got `{at}`"));
+    };
+    let Ty::Tuple(parts) = pair.inner().clone() else {
+        return err(b.file, cx.span, format!("`Object.fromEntries` needs an array of pairs, got `{at}`"));
+    };
+    let Some(&ti) = b.a.tuple_shape.get(&parts) else {
+        return err(b.file, cx.span, "this pair has no layout");
+    };
+    let pairs = b.materialise(rv, at, ar);
+    let Some(base) = pairs.local() else {
+        return err(b.file, cx.span, "an `Object.fromEntries` argument has to be in a local");
+    };
+    let rv = b.dict_new(&vty, cx.ty.clone());
+    let d = b.into_temp(rv, cx.ty.clone(), Repr::F64);
+
+    let idx = b.body.new_temp(Ty::Num, Repr::Int);
+    b.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(Operand::Const(Const::Int(0)))));
+    let head = b.fresh();
+    let body = b.fresh();
+    let exit = b.fresh();
+    b.terminate(Term::Goto(head));
+
+    b.start(head);
+    let len = b.into_temp(RValue::Len(pairs.clone()), Ty::Num, Repr::Int);
+    let more = b.into_temp(
+        RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+        Ty::Bool,
+        Repr::Int,
+    );
+    b.terminate(Term::If { cond: more, then: body, else_: exit });
+
+    b.start(body);
+    let item = b.into_temp(
+        RValue::Load(Place::Index { base, index: Box::new(Operand::Copy(Place::Local(idx))) }),
+        Ty::Tuple(parts.clone()),
+        Repr::F64,
+    );
+    let Some(pbase) = item.local() else {
+        return err(b.file, cx.span, "a pair has to be in a local");
+    };
+    let key = b.into_temp(
+        RValue::Load(Place::Field { base: pbase, index: 0, owner: FieldOwner::Tuple(ti) }),
+        Ty::Str,
+        Repr::F64,
+    );
+    let load = RValue::Load(Place::Field { base: pbase, index: 1, owner: FieldOwner::Tuple(ti) });
+    let (rv, t, r) = b.convert(load, parts[1].clone(), Repr::F64, &vty, Repr::F64);
+    let value = b.materialise(rv, t, r);
+    b.dict_set(d.clone(), key, value, &vty);
+    let next = b.into_temp(
+        RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(idx)), Operand::Const(Const::Int(1))),
+        Ty::Num,
+        Repr::Int,
+    );
+    b.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(next)));
+    b.terminate(Term::Goto(head));
+
+    b.start(exit);
+    Ok((RValue::Use(d), cx.ty, Repr::F64))
 }

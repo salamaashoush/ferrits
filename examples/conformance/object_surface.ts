@@ -52,3 +52,46 @@ console.log(Object.hasOwn(partial, key), Object.hasOwn(whole, key));
 // A record's entries are its properties, so it answers from its table.
 const table: Record<string, number> = { one: 1, two: 2 };
 console.log(Object.hasOwn(table, "one"), Object.hasOwn(table, "three"));
+
+// `Object.assign`, in the two forms this compiler builds. Where every source
+// property is already on the target the stores land in the object the caller
+// is holding, which is what node does and the only form the identity shows in;
+// where a source brings a property the target has not got, the answer is the
+// merged layout and the target has to be written at the call.
+//
+// The results go through `JSON.stringify` rather than being printed: bun has
+// its own object formatting and this file is exact on all three engines.
+const base = { x: 1, y: 2 };
+const over = { y: 5, z: 7 };
+console.log(JSON.stringify(Object.assign({}, base, over)));
+console.log(JSON.stringify(Object.assign({ w: 0 }, base)));
+console.log(Object.keys(Object.assign({}, base, over)).join(","));
+
+type Conf = { host: string; port?: number };
+const conf: Conf = { host: "a", port: 1 };
+const answered = Object.assign(conf, { host: "b" });
+console.log(JSON.stringify(answered), JSON.stringify(conf), answered === conf);
+// A property the source records as absent is not an own property there, so it
+// is not copied and the target keeps the port it had.
+const hostOnly: Conf = { host: "c" };
+console.log(JSON.stringify(Object.assign(conf, hostOnly)), conf.port);
+
+// A class instance is a layout that cannot grow a property either, so the
+// mutating form is the only one, and a source property the class has not got
+// is a compile error naming it.
+class Endpoint {
+  host = "";
+  port?: number;
+  constructor(o: Conf) {
+    Object.assign(this, o);
+  }
+}
+const one = new Endpoint({ host: "h", port: 8080 });
+const two = new Endpoint({ host: "j" });
+console.log(one.host, one.port, two.host, two.port);
+
+// `Object.fromEntries` answers a record: the keys are the array's, and nothing
+// knows them until it runs.
+const pairs: [string, number][] = [["k", 1], ["j", 2], ["k", 3]];
+console.log(JSON.stringify(Object.fromEntries(pairs)));
+console.log(JSON.stringify(Object.fromEntries(Object.entries(base))));

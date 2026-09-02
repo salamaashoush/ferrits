@@ -271,6 +271,7 @@ pub fn listener_ty_built(a: &crate::infer::Analysis, e: &Event) -> Ty {
         fn written_name(&self, _: usize) -> Option<String> { None }
         fn written_opt(&self, _: usize, _: &str) -> Option<String> { None }
         fn fields_of(&self, _: u32) -> Vec<crate::infer::Field> { Vec::new() }
+        fn keys_of(&self, _: u32) -> Vec<String> { Vec::new() }
         fn has_class(&self, _: &str) -> bool { false }
         fn intern_shape(&mut self, fields: Vec<crate::infer::Field>) -> u32 {
             // Not an interning at all: the checker made this shape and the id

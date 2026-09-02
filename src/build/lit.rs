@@ -112,7 +112,7 @@ impl<'a> Builder<'a> {
     /// what node does. This used to be an unconditional load, so the slot took
     /// `b`'s `undefined` while the presence word, which is ORed across the
     /// sources, went on claiming the property was there.
-    fn spread_field(
+    pub(in crate::build) fn spread_field(
         &mut self,
         base: LocalId,
         si: u32,

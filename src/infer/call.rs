@@ -106,6 +106,9 @@ impl crate::api::Ret for RetCtx<'_, '_> {
     fn fields_of(&self, shape: u32) -> Vec<Field> {
         self.inf.a.shapes[shape as usize].fields.clone()
     }
+    fn keys_of(&self, shape: u32) -> Vec<String> {
+        self.inf.a.shapes[shape as usize].keys.clone()
+    }
     fn has_class(&self, name: &str) -> bool {
         self.inf.a.classes.contains_key(name)
     }
