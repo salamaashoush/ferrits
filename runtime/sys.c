@@ -1136,11 +1136,16 @@ TsRecMemoryUsage *ts_memory_usage(const TsElemOps *ops) {
   r->rss = ts_rss();
   r->heapTotal = 0;
   r->heapUsed = 0;
-#if !defined(__APPLE__)
+#if defined(__GLIBC__)
   // What the allocator holds, which is what a heap is here: node reports
   // V8's, and there is no V8. `arena` plus `hblkhd` is what has been asked of
   // the kernel and `uordblks` is what is handed out of it, which is as close
   // as the two names get.
+  //
+  // glibc only. macOS has no `mallinfo2` and musl has no malloc introspection
+  // at all, so both answer the zero above; counting it here instead would put
+  // an add on every allocation, which is what `--stats` is for and what an
+  // ordinary build is deliberately without.
   struct mallinfo2 mi = mallinfo2();
   r->heapTotal = (double)(mi.arena + mi.hblkhd);
   r->heapUsed = (double)mi.uordblks;

@@ -544,6 +544,10 @@ typedef struct {
 } TsClosureRef;
 
 [[noreturn]] void ts_oob(int64_t index, int64_t len);
+// Bytes from the operating system's generator, through whichever name the
+// platform has for it. `core.c` says why it is not in `crypto.c`.
+void tsi_random_bytes(void *p, size_t n);
+
 [[noreturn]] static inline void trap(const char *msg) {
   fprintf(stderr, "tsllvm: %s\n", msg);
   exit(1);

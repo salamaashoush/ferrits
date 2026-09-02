@@ -910,15 +910,13 @@ impl Toolchain {
         // Only what has been built and run. `NEXT-CLI.md` and `README.md`
         // carry what each of the others is missing; the messages here say it
         // where a person asking for one will read it.
-        if !t.contains("-linux-gnu") {
-            let why = if t.contains("musl") {
-                "musl declares neither `arc4random_buf` nor `mallinfo2`, which `math.c`, `wasi.c` and `sys.c` call"
-            } else if t.contains("macos") || t.contains("darwin") || t.contains("ios") {
+        if !t.contains("-linux-gnu") && !t.contains("-linux-musl") {
+            let why = if t.contains("macos") || t.contains("darwin") || t.contains("ios") {
                 "the raylib units need the macOS SDK's frameworks, which no compiler bundles"
             } else if t.contains("windows") {
                 "`statx`, `arc4random_buf` and the poller are POSIX, and there is no win32 arm behind them"
             } else {
-                "this compiler builds `<arch>-linux-gnu` and nothing else yet"
+                "this compiler builds `<arch>-linux-gnu` and `<arch>-linux-musl`, and nothing else yet"
             };
             fail(&format!("--target {t}: {why}"));
         }

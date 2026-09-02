@@ -1107,8 +1107,8 @@ int32_t ts_wasi_random_get(TsWasmMemory *m, int32_t buf, int32_t len) {
   char *p = guest(m, buf, len);
   if (!p && len) return WASI_EFAULT;
   // The same source `Math.random` seeds itself from, which is the operating
-  // system's on both platforms this builds for.
-  if (len) arc4random_buf(p, (size_t)len);
+  // system's through whichever name it has for it.
+  if (len) tsi_random_bytes(p, (size_t)len);
   return WASI_ESUCCESS;
 }
 

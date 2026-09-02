@@ -5,10 +5,43 @@
 #include "except.h"
 #include "text.h"
 
+#include <errno.h>
 #include <pthread.h>
 #if defined(__linux__)
 #include <sys/mman.h>
+#include <sys/random.h>
 #endif
+
+// Bytes from the operating system's generator.
+//
+// One helper because there were two callers of `arc4random_buf`, and that is a
+// BSD name: macOS has it, glibc has had it since 2.36, and musl does not
+// declare it at all. `getrandom` is the Linux call underneath it either way,
+// so this is the same source through the name each platform has for it rather
+// than a second source for one of them.
+//
+// Here rather than in `crypto.c` because `Math.random` seeds itself from it
+// and `crypto.c` reaches BoringSSL: naming one symbol there would put 1.2 MB
+// of SSL layer into every program that calls `Math.random`, which is what the
+// note about `http.c` and `net.c` is for.
+void tsi_random_bytes(void *p, size_t n) {
+#if defined(__linux__)
+  // A short read and `EINTR` are both allowed, which is the whole difference
+  // from the BSD name: that one cannot fail and this one can.
+  unsigned char *at = p;
+  while (n) {
+    ssize_t got = getrandom(at, n, 0);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      trap("the operating system would not give us random bytes");
+    }
+    at += (size_t)got;
+    n -= (size_t)got;
+  }
+#else
+  arc4random_buf(p, n);
+#endif
+}
 
 [[noreturn]] void ts_oob(int64_t index, int64_t len) {
   fprintf(stderr, "tsllvm: array index %lld out of range (length %lld)\n",

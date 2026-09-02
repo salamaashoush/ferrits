@@ -91,11 +91,10 @@ because clang carries one platform's headers and libc. So a target selects
 x86_64 machine, C++ and all. Pin the glibc where the machine it will run on is
 older than this one.
 
-Only `<arch>-linux-gnu` is built. musl is refused by name because it declares
-neither `arc4random_buf` nor `mallinfo2`, which `math.c`, `wasi.c` and `sys.c`
-call; macOS because the raylib units want that SDK's frameworks, which no
-compiler bundles; Windows because `statx`, `arc4random_buf` and the poller are
-POSIX and there is no win32 arm behind them. `tsllvm:gfx` is refused for every
+`<arch>-linux-gnu` and `<arch>-linux-musl` are built; a musl binary is static
+and runs wherever the architecture does. macOS is refused by name because the
+raylib units want that SDK's frameworks, which no compiler bundles, and Windows
+because the poller is POSIX and there is no win32 arm behind it. `tsllvm:gfx` is refused for every
 target for the same reason macOS is, before anything is compiled. Without
 `--target` nothing changes: the same clang on the same command line, which is
 what the gates measure and is the faster of the two, zig's clang being a

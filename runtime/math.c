@@ -222,9 +222,9 @@ static int rng_ready;
 
 double ts_math_random(void) {
   if (!rng_ready) {
-    // Two words from the OS. `arc4random_buf` is on both platforms this
-    // builds for and needs no file descriptor and no error path.
-    arc4random_buf(rng_state, sizeof rng_state);
+    // Two words from the OS, through whichever name it has for the
+    // generator: `core.c` carries the one helper both callers use.
+    tsi_random_bytes(rng_state, sizeof rng_state);
     // An all-zero state is a fixed point of the generator, and the odds are
     // negligible rather than zero.
     if (rng_state[0] == 0 && rng_state[1] == 0) rng_state[0] = 0x9E3779B97F4A7C15ull;

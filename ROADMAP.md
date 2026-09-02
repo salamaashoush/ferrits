@@ -1787,13 +1787,23 @@ clang. It is not the default and is not faster: measured on the same module at
 suffix picks the driver. Under a target the C++ library is libc++, which zig
 carries for every platform, rather than the machine's libstdc++.
 
-**What is built is `<arch>-linux-gnu`, and the rest is refused by name.** musl
-declares neither `arc4random_buf` nor `mallinfo2`, which `math.c`, `wasi.c` and
-`sys.c` call, and exposes no macro to identify itself by; macOS wants that
-SDK's frameworks for the raylib units; Windows has no win32 arm behind `statx`,
-`arc4random_buf` and the poller. Pin the glibc in the triple where the machine
-it will run on is older, as in `aarch64-linux-gnu.2.39`: the default is older
-than `arc4random_buf`.
+**What is built is `<arch>-linux-gnu` and `<arch>-linux-musl`, and the rest is
+refused by name.** macOS wants that SDK's frameworks for the raylib units, and
+Windows has no win32 arm behind the poller. Pin the glibc in a GNU triple where
+the machine it will run on is older, as in `aarch64-linux-gnu.2.39`.
+
+**musl cost two changes and neither is a musl arm.** `arc4random_buf` is a BSD
+name that macOS has, glibc has had since 2.36 and musl does not declare, so
+`core.c` grew `tsi_random_bytes` and its two callers lost their own copy: one
+source through whichever name a platform has for it, which is `getrandom` on
+every Linux either way. And `mallinfo2` is glibc's, so `process.memoryUsage`
+answers `heapTotal` and `heapUsed` of zero there, which is what macOS has
+always answered for the same reason. `statx` needed nothing, musl having it.
+
+**Nothing identifies musl, and nothing needs to.** It defines no macro of its
+own, which is deliberate on its part and is why `scriptc` passes itself a
+define. What the two sites above ask is whether this is glibc, and `__GLIBC__`
+answers that; a define naming musl would be a second way to ask one question.
 
 **`tsllvm:gfx` is refused for every target**, its raylib units reaching the
 window system's own headers, which belong to a machine rather than to a
