@@ -55,11 +55,17 @@ members! {
         opt1 randomInt(Num, Num) -> Num =
             Lower::Custom(crate::build::lower::crypto::random_int);
 
-        // Declared and not built. `generateKeyPairSync` answers a pair of
-        // `KeyObject`s, which is node's own key type and is not `CryptoKey`:
-        // it carries a PEM or DER encoding and the encoding options that
-        // produced it, and nothing here has one.
-        fn generateKeyPairSync(Str, Opts) -> _ = Lower::Todo;
+        // node's own key API, which is `crypto.subtle`'s under other names: a
+        // key is an `EVP_PKEY` or a run of bytes whichever produced it, so
+        // `KeyObject` is a second type over the same `TsCryptoKey` rather than
+        // a second key.
+        //
+        // The type is written out at the call and the lowering picks the
+        // generator from it, which is where every algorithm here is chosen.
+        opt1 generateKeyPairSync(Str, Opts) -> _ from key_pair_ty =
+            Lower::Custom(crate::build::lower::crypto::generate_key_pair);
+        fn createSecretKey(Bytes) -> KeyObject =
+            Lower::Rt("ts_keyobject_secret", &[At(0)]);
     }
 
     // The cipher's two halves. They share every helper, being one object;
@@ -169,6 +175,54 @@ members! {
         // per algorithm, which no one record can be. The three questions that
         // are the same everywhere are the properties above.
         prop algorithm() -> _ = Lower::Todo;
+    }
+
+    // node's key, which `crypto` hands out where `crypto.subtle` hands out a
+    // `CryptoKey`. The same object underneath; what differs is the surface and
+    // the names the two APIs give an algorithm.
+    "KeyObject.prototype" {
+        // Shared with `CryptoKey`, the question and the answer being the same
+        // one: which of the three kinds of key this is.
+        prop type() -> Str = Lower::Rt("ts_cryptokey_type", &[Recv]);
+        // node's name for the family, which is not WebCrypto's: `rsa` where
+        // `CryptoKey.algorithmName` answers `RSA-OAEP`. The empty string for a
+        // secret key, which node reports as `undefined`.
+        prop asymmetricKeyType() -> Str = Lower::Rt("ts_keyobject_asym_type", &[Recv]);
+        // The bytes a secret key holds, and zero for a key that has none.
+        prop symmetricKeySize() -> Num = Lower::Rt("ts_keyobject_size", &[Recv]);
+        fn equals(KeyObject) -> Bool = Lower::Rt("ts_keyobject_equals", &[Recv, At(0)]);
+        // `format: "pem"` answers a string and `format: "der"` a `Buffer`, so
+        // what this answers is a question about what the call wrote rather
+        // than about a type. `written_opt` is what reads it, and a format that
+        // is not written out has nothing to read: the lowering says so by
+        // name.
+        fn export(Opts) -> _ from export_ty =
+            Lower::Custom(crate::build::lower::crypto::key_export);
+    }
+}
+
+/// The pair `generateKeyPairSync` answers, interned into this program's shape
+/// table like every other record.
+fn key_pair_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    record::ty(r, "KeyObjectPair")
+}
+
+/// What `KeyObject.export` answers, which the `format` option decides.
+///
+/// Read rather than typed, for the reason `written_name` is: an option that
+/// arrives as a value has nothing behind it to read, and there is no one type
+/// covering both answers that a program would not immediately have to narrow.
+fn export_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    match r.written_opt(0, "format").as_deref() {
+        Some("pem") => Ok(Ty::Str),
+        Some("der") => Ok(Ty::TypedArray(crate::ty::Prim::U8B)),
+        Some(other) => Err(format!(
+            "`KeyObject.export` takes `format: \"pem\"` or `format: \"der\"`, not `{other}`"
+        )),
+        None => Err("`KeyObject.export` needs its `format` written out, as \
+                     `export({ format: \"pem\" })`: a string and a `Buffer` are \
+                     two types, and which one this answers is what the format says"
+            .into()),
     }
 }
 

@@ -17,6 +17,11 @@ struct RetCtx<'x, 'a> {
     /// rather than from the types, because a literal is typed `string` unless
     /// something asked for the narrower type.
     names: Vec<Option<String>>,
+    /// Every string-valued option each argument wrote, for a rule whose
+    /// *result type* depends on one. `KeyObject.export` is why: `format:
+    /// "pem"` answers a string and `format: "der"` answers a `Buffer`, and
+    /// that is a question about what was written rather than about a type.
+    opts: Vec<Vec<(String, String)>>,
     /// What the method was called on. `void` where nothing was: a static and a
     /// module function have no receiver, and a rule that needs one says so.
     recv: Ty,
@@ -27,24 +32,50 @@ struct RetCtx<'x, 'a> {
     proves: Vec<Option<Ty>>,
 }
 
+/// The string an object literal writes at `key`, where it writes a literal one.
+///
+/// Written out is the whole of it: an option that arrives as a value has
+/// nothing behind it to read, and reading is the point. This is what both
+/// `written_name` and a rule asking about any other option go through, so
+/// there is one answer to "what did the call write here".
+pub fn written_prop(e: &Expression<'_>, key: &str) -> Option<String> {
+    let Expression::ObjectExpression(o) = e.without_parentheses() else { return None };
+    o.properties.iter().find_map(|p| {
+        let ObjectPropertyKind::ObjectProperty(p) = p else { return None };
+        if p.key.static_name()? != key {
+            return None;
+        }
+        let Expression::StringLiteral(s) = p.value.without_parentheses() else { return None };
+        Some(s.value.as_str().to_string())
+    })
+}
+
+/// Every string-valued option an object literal wrote, in the order written.
+///
+/// Collected once per argument rather than looked up per question, because a
+/// rule may ask about any of them and the expression is not in hand by then.
+pub(super) fn written_opts(e: &Expression<'_>) -> Vec<(String, String)> {
+    let Expression::ObjectExpression(o) = e.without_parentheses() else { return Vec::new() };
+    o.properties
+        .iter()
+        .filter_map(|p| {
+            let ObjectPropertyKind::ObjectProperty(p) = p else { return None };
+            let key = p.key.static_name()?.to_string();
+            let Expression::StringLiteral(s) = p.value.without_parentheses() else { return None };
+            Some((key, s.value.as_str().to_string()))
+        })
+        .collect()
+}
+
 /// The name an expression writes: itself where it is a string, or its `name`
 /// property where it is an object literal carrying one.
 ///
-/// Written out is the whole of it. A name that arrives as a value has nothing
-/// behind it for the lowering to read, and the lowering is what turns an
-/// algorithm's own options into the arguments its helper takes.
-pub(super) fn written_name(e: &Expression<'_>) -> Option<String> {
+/// The lowering is what turns an algorithm's own options into the arguments
+/// its helper takes, and this is the name it dispatches on.
+pub fn written_name(e: &Expression<'_>) -> Option<String> {
     match e.without_parentheses() {
         Expression::StringLiteral(s) => Some(s.value.as_str().to_string()),
-        Expression::ObjectExpression(o) => o.properties.iter().find_map(|p| {
-            let ObjectPropertyKind::ObjectProperty(p) = p else { return None };
-            if p.key.static_name()? != "name" {
-                return None;
-            }
-            let Expression::StringLiteral(s) = p.value.without_parentheses() else { return None };
-            Some(s.value.as_str().to_string())
-        }),
-        _ => None,
+        other => written_prop(other, "name"),
     }
 }
 
@@ -57,6 +88,10 @@ impl crate::api::Ret for RetCtx<'_, '_> {
     }
     fn written_name(&self, n: usize) -> Option<String> {
         self.names.get(n).cloned().flatten()
+    }
+    fn written_opt(&self, n: usize, key: &str) -> Option<String> {
+        let found = self.opts.get(n)?.iter().find(|(k, _)| k == key)?;
+        Some(found.1.clone())
     }
     fn fields_of(&self, shape: u32) -> Vec<Field> {
         self.inf.a.shapes[shape as usize].fields.clone()
@@ -760,6 +795,7 @@ impl<'a> Infer<'a> {
                     args: Vec::new(),
                     type_args: Vec::new(),
                     names: Vec::new(),
+                    opts: Vec::new(),
                     recv: Ty::Void,
                     proves: Vec::new(),
                 };
@@ -2377,6 +2413,12 @@ impl<'a> Infer<'a> {
             .filter_map(|a| a.as_expression())
             .map(written_name)
             .collect();
+        let opts: Vec<Vec<(String, String)>> = c
+            .arguments
+            .iter()
+            .filter_map(|a| a.as_expression())
+            .map(written_opts)
+            .collect();
         let proves: Vec<Option<Ty>> = c
             .arguments
             .iter()
@@ -2389,7 +2431,7 @@ impl<'a> Infer<'a> {
             .collect();
         let answer = {
             let mut cx =
-                RetCtx { inf: self, args, type_args, names, recv: recv.clone(), proves };
+                RetCtx { inf: self, args, type_args, names, opts, recv: recv.clone(), proves };
             rule(&mut cx)
         };
         Some(match answer {
@@ -2415,6 +2457,7 @@ impl<'a> Infer<'a> {
                 args: Vec::new(),
                 type_args: Vec::new(),
                 names: Vec::new(),
+                opts: Vec::new(),
                 recv: Ty::Void,
                 proves: Vec::new(),
             };

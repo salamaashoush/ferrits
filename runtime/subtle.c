@@ -1033,7 +1033,95 @@ static void run_gen_secret(SubtleWork *s) {
   if (n && !RAND_bytes(s->secret, n)) fail(s, "random bytes are not available");
 }
 
+// One family each. Each answers non-zero and fills both halves, or answers
+// zero having freed whatever it made; `crypto.subtle` reaches them through the
+// switch below and `crypto.generateKeyPairSync` reaches one directly.
+//
+// **The split buys no size here, which is worth writing down because the rest
+// of this file's splits do.** An Ed25519 program is 778,096 bytes and an RSA
+// one 778,288, against 61,320 for a program whose only key is a secret one:
+// what costs is `EVP_PKEY` at all. Constructing one goes through the method
+// table, and that table names every key method BoringSSL has, which is the
+// same mechanism the note about `EVP_parse_public_key` describes. Getting the
+// 717 KB back would mean an Ed25519 key that is 32 bytes rather than an
+// `EVP_PKEY`, and then it is not the key the other API hands out.
+//
+// What the split is still for is that the algorithm is chosen where every
+// other algorithm here is chosen: at the call, by the name written there.
+
+// The public half is a key of its own rather than a second reference to the
+// private one. Sharing an `EVP_PKEY` would let a key of type `public` sign,
+// which is the whole of what the split is for.
+static int gen_rsa(double bits, double exponent, EVP_PKEY **pub, EVP_PKEY **priv) {
+  RSA *rsa = RSA_new();
+  BIGNUM *e = BN_new();
+  // `publicExponent` arrives as the number the caller wrote, which is 65537 in
+  // every program anybody has written and 3 in the rest.
+  int ok = rsa && e && BN_set_word(e, (BN_ULONG)(exponent > 0 ? exponent : 65537))
+           && RSA_generate_key_ex(rsa, (int)bits, e, NULL);
+  BN_free(e);
+  if (!ok) {
+    RSA_free(rsa);
+    return 0;
+  }
+  EVP_PKEY *sk = EVP_PKEY_new();
+  EVP_PKEY_assign_RSA(sk, rsa);
+  EVP_PKEY *pk = pkey_public_half(sk);
+  if (!pk) {
+    EVP_PKEY_free(sk);
+    return 0;
+  }
+  *pub = pk;
+  *priv = sk;
+  return 1;
+}
+
+static int gen_ec(int curve, EVP_PKEY **pub, EVP_PKEY **priv) {
+  EC_KEY *ec = EC_KEY_new_by_curve_name(curve);
+  if (!ec || !EC_KEY_generate_key(ec)) {
+    EC_KEY_free(ec);
+    return 0;
+  }
+  EVP_PKEY *sk = EVP_PKEY_new();
+  EVP_PKEY_assign_EC_KEY(sk, ec);
+  EC_KEY *pubec = EC_KEY_new_by_curve_name(curve);
+  EVP_PKEY *pk = EVP_PKEY_new();
+  if (!pubec || !pk || !EC_KEY_set_public_key(pubec, EC_KEY_get0_public_key(ec))) {
+    EC_KEY_free(pubec);
+    EVP_PKEY_free(pk);
+    EVP_PKEY_free(sk);
+    return 0;
+  }
+  EVP_PKEY_assign_EC_KEY(pk, pubec);
+  *pub = pk;
+  *priv = sk;
+  return 1;
+}
+
+static int gen_25519(int ed, EVP_PKEY **pub, EVP_PKEY **priv) {
+  uint8_t pubk[32], privk[64];
+  int type = ed ? EVP_PKEY_ED25519 : EVP_PKEY_X25519;
+  if (ed) {
+    ED25519_keypair(pubk, privk);
+  } else {
+    X25519_keypair(pubk, privk);
+  }
+  EVP_PKEY *sk = EVP_PKEY_new_raw_private_key(type, NULL, privk, 32);
+  EVP_PKEY *pk = EVP_PKEY_new_raw_public_key(type, NULL, pubk, 32);
+  OPENSSL_cleanse(privk, sizeof privk);
+  if (!sk || !pk) {
+    EVP_PKEY_free(sk);
+    EVP_PKEY_free(pk);
+    return 0;
+  }
+  *pub = pk;
+  *priv = sk;
+  return 1;
+}
+
 static void run_gen_pair(SubtleWork *s) {
+  EVP_PKEY *pub = NULL, *priv = NULL;
+  int ok;
   switch (s->alg) {
     case ALG_AES_GCM:
     case ALG_AES_CBC:
@@ -1041,89 +1129,21 @@ static void run_gen_pair(SubtleWork *s) {
     case ALG_HMAC: fail(s, "this algorithm has one key, not a pair"); return;
     case ALG_RSA_OAEP:
     case ALG_RSA_PKCS1:
-    case ALG_RSA_PSS: {
-      RSA *rsa = RSA_new();
-      BIGNUM *e = BN_new();
-      // `publicExponent` arrives as the number the caller wrote, which is
-      // 65537 in every program anybody has written and 3 in the rest.
-      int ok = rsa && e && BN_set_word(e, (BN_ULONG)(s->n1 > 0 ? s->n1 : 65537))
-               && RSA_generate_key_ex(rsa, (int)s->n0, e, NULL);
-      BN_free(e);
-      if (!ok) {
-        RSA_free(rsa);
-        fail(s, "key generation failed");
-        return;
-      }
-      EVP_PKEY *priv = EVP_PKEY_new();
-      EVP_PKEY_assign_RSA(priv, rsa);
-      // The public half as a key of its own. Sharing one `EVP_PKEY` would let
-      // a `CryptoKey` of type `public` sign, which is the whole of what the
-      // split is for.
-      EVP_PKEY *pub = pkey_public_half(priv);
-      if (!pub) {
-        EVP_PKEY_free(priv);
-        fail(s, "key generation failed");
-        return;
-      }
-      s->pkey[0] = pub;
-      s->pkey_type[0] = KEY_PUBLIC;
-      s->pkey[1] = priv;
-      s->pkey_type[1] = KEY_PRIVATE;
-      return;
-    }
+    case ALG_RSA_PSS: ok = gen_rsa(s->n0, s->n1, &pub, &priv); break;
     case ALG_ECDSA:
-    case ALG_ECDH: {
-      EC_KEY *ec = EC_KEY_new_by_curve_name(s->curve);
-      if (!ec || !EC_KEY_generate_key(ec)) {
-        EC_KEY_free(ec);
-        fail(s, "key generation failed");
-        return;
-      }
-      EVP_PKEY *priv = EVP_PKEY_new();
-      EVP_PKEY_assign_EC_KEY(priv, ec);
-      EC_KEY *pubec = EC_KEY_new_by_curve_name(s->curve);
-      EVP_PKEY *pub = EVP_PKEY_new();
-      if (!pubec || !pub || !EC_KEY_set_public_key(pubec, EC_KEY_get0_public_key(ec))) {
-        EC_KEY_free(pubec);
-        EVP_PKEY_free(pub);
-        EVP_PKEY_free(priv);
-        fail(s, "key generation failed");
-        return;
-      }
-      EVP_PKEY_assign_EC_KEY(pub, pubec);
-      s->pkey[0] = pub;
-      s->pkey_type[0] = KEY_PUBLIC;
-      s->pkey[1] = priv;
-      s->pkey_type[1] = KEY_PRIVATE;
-      return;
-    }
+    case ALG_ECDH: ok = gen_ec(s->curve, &pub, &priv); break;
     case ALG_ED25519:
-    case ALG_X25519: {
-      uint8_t pubk[32], privk[64];
-      int ed = s->alg == ALG_ED25519;
-      int type = ed ? EVP_PKEY_ED25519 : EVP_PKEY_X25519;
-      if (ed) {
-        ED25519_keypair(pubk, privk);
-      } else {
-        X25519_keypair(pubk, privk);
-      }
-      EVP_PKEY *priv = EVP_PKEY_new_raw_private_key(type, NULL, privk, 32);
-      EVP_PKEY *pub = EVP_PKEY_new_raw_public_key(type, NULL, pubk, 32);
-      OPENSSL_cleanse(privk, sizeof privk);
-      if (!priv || !pub) {
-        EVP_PKEY_free(priv);
-        EVP_PKEY_free(pub);
-        fail(s, "key generation failed");
-        return;
-      }
-      s->pkey[0] = pub;
-      s->pkey_type[0] = KEY_PUBLIC;
-      s->pkey[1] = priv;
-      s->pkey_type[1] = KEY_PRIVATE;
-      return;
-    }
+    case ALG_X25519: ok = gen_25519(s->alg == ALG_ED25519, &pub, &priv); break;
     default: fail(s, "this algorithm has no key to generate"); return;
   }
+  if (!ok) {
+    fail(s, "key generation failed");
+    return;
+  }
+  s->pkey[0] = pub;
+  s->pkey_type[0] = KEY_PUBLIC;
+  s->pkey[1] = priv;
+  s->pkey_type[1] = KEY_PRIVATE;
 }
 
 // -------------------------------------------------------- import and export
@@ -1538,4 +1558,195 @@ TsPromise *ts_subtle_export(double format, TsCryptoKey *key) {
   s->key = key;
   ts_cryptokey_dup(key);
   return start_bytes(s, s->format == FMT_RAW ? run_export_raw_w : run_export_der_w);
+}
+
+// ------------------------------------------------- node's own key objects
+//
+// `crypto.generateKeyPairSync` and what it hands out. The same `TsCryptoKey`
+// `crypto.subtle` uses, because a key is an `EVP_PKEY` or a run of bytes
+// whichever API produced it; what differs is the surface over it and the names
+// the two APIs give an algorithm. `Hash` and `Hmac` share a struct for the
+// same reason.
+//
+// One entry per family, so a program generating an Ed25519 pair does not link
+// RSA and EC: the type is written out at the call and the builder picks the
+// entry from it, which is what every other algorithm choice here does.
+
+// The two halves the table declares, in the alphabetical order a layout is in.
+// `src/api/record.rs` carries why that is not the order they enumerate in.
+typedef struct {
+  TsCryptoKey *privateKey;
+  TsCryptoKey *publicKey;
+} TsRecKeyObjectPair;
+
+// A generated pair as the record, taking both `EVP_PKEY`s.
+//
+// `extractable` is set because node's `KeyObject` has no such concept: every
+// key it hands out can be exported, and the flag is `CryptoKey`'s half of the
+// struct.
+static TsRecKeyObjectPair *pair_rec(EVP_PKEY *pub, EVP_PKEY *priv, int alg, int curve) {
+  TsCryptoKey *a = key_alloc(KEY_PUBLIC, alg);
+  TsCryptoKey *b = key_alloc(KEY_PRIVATE, alg);
+  a->pkey = pub;
+  a->curve = curve;
+  a->extractable = 1;
+  b->pkey = priv;
+  b->curve = curve;
+  b->extractable = 1;
+  TsRecKeyObjectPair *r = ts_alloc((int64_t)sizeof *r);
+  r->publicKey = a;
+  r->privateKey = b;
+  return r;
+}
+
+TsRecKeyObjectPair *ts_keyobject_gen_rsa(double bits, double exponent,
+                                         const TsElemOps *ops) {
+  (void)ops;
+  if (!(bits >= 512) || bits > 16384) {
+    tsi_throw_named("RangeError", "The value of \"modulusLength\" is out of range");
+  }
+  EVP_PKEY *pub = NULL, *priv = NULL;
+  if (!gen_rsa(bits, exponent, &pub, &priv)) tsi_throw_named("Error", "key generation failed");
+  return pair_rec(pub, priv, ALG_RSA_PKCS1, NID_undef);
+}
+
+TsRecKeyObjectPair *ts_keyobject_gen_ec(TsString *curve, const TsElemOps *ops) {
+  (void)ops;
+  int nid = curve_of(curve);
+  if (nid == NID_undef) tsi_throw_named("Error", "Unrecognized namedCurve");
+  EVP_PKEY *pub = NULL, *priv = NULL;
+  if (!gen_ec(nid, &pub, &priv)) tsi_throw_named("Error", "key generation failed");
+  return pair_rec(pub, priv, ALG_ECDSA, nid);
+}
+
+TsRecKeyObjectPair *ts_keyobject_gen_ed25519(const TsElemOps *ops) {
+  (void)ops;
+  EVP_PKEY *pub = NULL, *priv = NULL;
+  if (!gen_25519(1, &pub, &priv)) tsi_throw_named("Error", "key generation failed");
+  return pair_rec(pub, priv, ALG_ED25519, NID_undef);
+}
+
+TsRecKeyObjectPair *ts_keyobject_gen_x25519(const TsElemOps *ops) {
+  (void)ops;
+  EVP_PKEY *pub = NULL, *priv = NULL;
+  if (!gen_25519(0, &pub, &priv)) tsi_throw_named("Error", "key generation failed");
+  return pair_rec(pub, priv, ALG_X25519, NID_undef);
+}
+
+// `createSecretKey`, which is the bytes and nothing else: no algorithm is
+// named, because what a secret key is for is decided where it is used.
+TsCryptoKey *ts_keyobject_secret(TsArray *bytes) {
+  TsCryptoKey *k = key_alloc(KEY_SECRET, ALG_NONE);
+  k->extractable = 1;
+  k->raw_len = (size_t)bytes->len;
+  k->raw = malloc(k->raw_len ? k->raw_len : 1);
+  if (!k->raw) trap("out of memory making a key");
+  memcpy(k->raw, bytes->data, k->raw_len);
+  return k;
+}
+
+// node's name for the family, which is not WebCrypto's: `ts_cryptokey_algorithm`
+// answers `RSA-OAEP` where this answers `rsa`. Read from the `EVP_PKEY` rather
+// than from the algorithm the key was made under, because the two APIs disagree
+// about the name and the key itself does not.
+TsString *ts_keyobject_asym_type(TsCryptoKey *k) {
+  if (!k->pkey) return ts_str_new_lit("");
+  switch (EVP_PKEY_id(k->pkey)) {
+    case EVP_PKEY_RSA: return ts_str_new_lit("rsa");
+    case EVP_PKEY_EC: return ts_str_new_lit("ec");
+    case EVP_PKEY_ED25519: return ts_str_new_lit("ed25519");
+    case EVP_PKEY_X25519: return ts_str_new_lit("x25519");
+    default: return ts_str_new_lit("");
+  }
+}
+
+// Zero for an asymmetric key, which is what node reports as `undefined`. The
+// surface says `number`, so a program asking a public key its symmetric size
+// gets the answer that it has none rather than a type it has to narrow.
+double ts_keyobject_size(TsCryptoKey *k) {
+  return k->pkey ? 0 : (double)k->raw_len;
+}
+
+int32_t ts_keyobject_equals(TsCryptoKey *a, TsCryptoKey *b) {
+  if (a == b) return 1;
+  if (a->type != b->type) return 0;
+  if (a->pkey && b->pkey) return EVP_PKEY_cmp(a->pkey, b->pkey) == 1;
+  if (a->pkey || b->pkey) return 0;
+  if (a->raw_len != b->raw_len) return 0;
+  return CRYPTO_memcmp(a->raw, b->raw, a->raw_len) == 0;
+}
+
+// The DER of a key, in the encoding its own half implies: SPKI for a public
+// key and PKCS#8 for a private one, which are the two node names `spki` and
+// `pkcs8`. The lowering holds the written `type` to that, so a mismatch is a
+// compile error naming it rather than an encoding nobody asked for.
+static uint8_t *key_der(TsCryptoKey *k, size_t *len) {
+  if (!k->pkey) tsi_throw_named("Error", "a secret key has no DER encoding");
+  CBB cbb;
+  uint8_t *der = NULL;
+  size_t n = 0;
+  int ok = CBB_init(&cbb, 512)
+           && (k->type == KEY_PUBLIC ? EVP_marshal_public_key(&cbb, k->pkey)
+                                     : EVP_marshal_private_key(&cbb, k->pkey))
+           && CBB_finish(&cbb, &der, &n);
+  if (!ok) {
+    CBB_cleanup(&cbb);
+    tsi_throw_named("Error", "export failed");
+  }
+  *len = n;
+  return der;
+}
+
+// A `Buffer` is the byte array `ts_crypto_pbkdf2` answers and not the
+// `TsBuffer` an `ArrayBuffer` is: `crypto.subtle` exports the second and
+// `node:crypto` the first, which is the two APIs disagreeing rather than one
+// of them being wrong.
+TsArray *ts_keyobject_export_der(TsCryptoKey *k) {
+  size_t n = 0;
+  uint8_t *der = key_der(k, &n);
+  TsArray *out = ts_array_new(1, (int64_t)n, NULL);
+  memcpy(out->data, der, n);
+  OPENSSL_free(der);
+  return out;
+}
+
+// PEM is the same DER, base64 in lines of 64, between the two labels the
+// encoding implies. Written here rather than through BoringSSL's PEM layer,
+// which brings its BIO machinery with it for what is a base64 and two strings.
+TsString *ts_keyobject_export_pem(TsCryptoKey *k) {
+  size_t n = 0;
+  uint8_t *der = key_der(k, &n);
+  const char *label = k->type == KEY_PUBLIC ? "PUBLIC KEY" : "PRIVATE KEY";
+  size_t b64_cap = ((n + 2) / 3) * 4 + 1;
+  uint8_t *b64 = malloc(b64_cap);
+  if (!b64) trap("out of memory exporting a key");
+  size_t b64_len = EVP_EncodeBlock(b64, der, n);
+  OPENSSL_free(der);
+  size_t label_len = strlen(label);
+  // The base64 and one newline per line of it, the two labels twice over, and
+  // room to spare for the dashes and the terminator. Counted loosely on
+  // purpose: `snprintf` truncates rather than overruns, and a PEM three bytes
+  // short of its own end line is a wrong answer that reads like a right one.
+  size_t lines = (b64_len + 63) / 64;
+  size_t cap = b64_len + lines + 2 * label_len + 64;
+  char *out = malloc(cap);
+  if (!out) trap("out of memory exporting a key");
+  size_t at = 0;
+  at += (size_t)snprintf(out + at, cap - at, "-----BEGIN %s-----\n", label);
+  for (size_t i = 0; i < b64_len; i += 64) {
+    size_t take = b64_len - i < 64 ? b64_len - i : 64;
+    memcpy(out + at, b64 + i, take);
+    at += take;
+    out[at++] = '\n';
+  }
+  at += (size_t)snprintf(out + at, cap - at, "-----END %s-----\n", label);
+  free(b64);
+  // `tsi_str_own` and not `tsi_str_alloc`: the buffer came from `malloc`, and
+  // the release for a string over one is what frees it that way. Handing a
+  // `malloc` block to `tsi_str_alloc` had `--rc-check` reading an allocation
+  // header that was never written.
+  //
+  // PEM is base64, dashes and newlines, so its UTF-16 length is its byte
+  // length and the scan `tsi_str_alloc` would do has a known answer.
+  return tsi_str_own(out, (int64_t)at, (int64_t)at);
 }

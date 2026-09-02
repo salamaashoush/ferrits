@@ -45,6 +45,22 @@ multiplexes; the server takes `http.serve`'s handler unchanged.
 `--release` is `-O3` with it. Every gate and every benchmark script passes
 `--release`.
 
+**`KeyObject`, and node's key API over it.** `generateKeyPairSync` for the four
+families BoringSSL has, `createSecretKey`, and `type`, `asymmetricKeyType`,
+`symmetricKeySize`, `equals` and `export` on the key. It is a second `Ty` over
+the same `TsCryptoKey` rather than a second key: a key is an `EVP_PKEY` or a
+run of bytes whichever API produced it, and `Hash` and `Hmac` already share a
+struct for that reason. What differs is the surface and the names the two APIs
+give an algorithm, `ed25519` here against the `Ed25519` `CryptoKey` answers.
+
+`export` is the member worth reading twice. `format: "pem"` answers a string
+and `format: "der"` a `Buffer`, so its *result type* is a question about what
+the call wrote. `Ret::written_opt` is what reads it, and it is the same read
+`written_name` already did, generalised from `name` to any option rather than
+added beside it. A format that is not written out has nothing to read and says
+so; PEM is written here as base64 and two labels rather than through
+BoringSSL's PEM layer, which brings its BIO machinery for what is a base64.
+
 **Then the gaps that were gaps.** `createCipheriv` and `createDecipheriv` as a
 `Cipher`/`Decipher` pair over one `EVP_CIPHER_CTX`; `pbkdf2Sync` and
 `randomInt`; `CryptoKey.usages`, partitioned per half of a pair as the
@@ -57,9 +73,6 @@ reporting each linked library under its own version.
 Everything here needs a type this compiler does not have, a second library, or
 a record that cannot hold what node's object holds.
 
-- `crypto.generateKeyPairSync`, which answers a pair of `KeyObject`s. That is
-  node's own key type and is not `CryptoKey`: it carries a PEM or DER encoding
-  and the options that produced it, and nothing here has one.
 - `subtle.wrapKey` and `unwrapKey`, which are `encrypt` and `decrypt` over an
   exported key, and AES-KW, which is the wrapping algorithm neither reaches.
 - `CryptoKey.algorithm`: an object whose fields are a different set per
@@ -106,6 +119,16 @@ and the one place the two libraries disagree are in `runtime/vendor/NOTICE`.
 
 **nghttp2 over writing HTTP/2.** MIT with no linking condition, twenty-six
 plain C files, and 151,976 bytes linked. `runtime/vendor/NOTICE` again.
+
+**Splitting a key generator by family saves nothing, and the rest of this
+file's splits do.** An Ed25519 program is 778,096 bytes and an RSA one 778,288,
+against 61,320 for one whose only key is a secret. What costs is `EVP_PKEY` at
+all: constructing one goes through the method table and that table names every
+key method BoringSSL has, which is the mechanism the `EVP_parse_public_key`
+note below describes arriving by another door. The generators are still one per
+family, because the algorithm belongs where every other algorithm choice here
+is, but do not expect the 717 KB back without an Ed25519 key that is 32 bytes
+rather than an `EVP_PKEY` -- and then it is not the key the other API hands out.
 
 ## The traps, which are still traps
 

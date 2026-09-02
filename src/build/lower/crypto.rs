@@ -216,3 +216,131 @@ impl<'a> Builder<'a> {
         }
     }
 }
+
+/// `generateKeyPairSync(type, options)`, whose type picks the generator.
+///
+/// One entry per family rather than one taking the name, which is where every
+/// algorithm here is chosen. Measured, it saves nothing: `runtime/subtle.c`
+/// carries the numbers and why `EVP_PKEY` rather than the family is what a
+/// keypair program pays for.
+pub fn generate_key_pair<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(kind) = arg_at(&cx, 0).and_then(crate::infer::written_name) else {
+        return err(
+            b.file,
+            cx.span,
+            "`generateKeyPairSync` needs its key type written out, as \
+             `generateKeyPairSync(\"ed25519\")`: which one it is decides which \
+             generator the program links",
+        );
+    };
+    let ops = Operand::Const(Const::ElemOps(cx.ty.inner().clone()));
+    let opts = arg_at(&cx, 1);
+    let mut args = Vec::new();
+    let helper = match kind.as_str() {
+        "rsa" => {
+            let bits = num_option(b, opts, "modulusLength", &cx)?;
+            let exp = opts.and_then(|o| written_num(o, "publicExponent")).unwrap_or(65537.0);
+            args.push(Operand::Const(Const::F64(bits.to_bits())));
+            args.push(Operand::Const(Const::F64(exp.to_bits())));
+            "ts_keyobject_gen_rsa"
+        }
+        "ec" => {
+            let Some(curve) = opts.and_then(|o| crate::infer::written_prop(o, "namedCurve")) else {
+                return err(
+                    b.file,
+                    cx.span,
+                    "`generateKeyPairSync(\"ec\")` needs its `namedCurve` written out, as \
+                     `{ namedCurve: \"P-256\" }`",
+                );
+            };
+            let s = b.intern(&curve);
+            args.push(Operand::Const(Const::Str(s)));
+            "ts_keyobject_gen_ec"
+        }
+        "ed25519" => "ts_keyobject_gen_ed25519",
+        "x25519" => "ts_keyobject_gen_x25519",
+        other => {
+            return err(
+                b.file,
+                cx.span,
+                format!(
+                    "`generateKeyPairSync` builds `rsa`, `ec`, `ed25519` and `x25519`, \
+                     not `{other}`: BoringSSL is what is linked here and a key type it \
+                     lacks is a gap rather than something to approximate"
+                ),
+            )
+        }
+    };
+    args.push(ops);
+    let rv = b.rt_call(helper, args, cx.ty.clone(), cx.repr);
+    Ok((rv, cx.ty.clone(), cx.repr))
+}
+
+/// The number an option was written with, which a key size has to be.
+fn num_option<'a>(
+    b: &mut Builder<'a>,
+    opts: Option<&'a Expression<'a>>,
+    key: &str,
+    cx: &Cx<'a>,
+) -> R<f64> {
+    match opts.and_then(|o| written_num(o, key)) {
+        Some(n) => Ok(n),
+        None => err(
+            b.file,
+            cx.span,
+            format!("`generateKeyPairSync` needs `{key}` written out as a number"),
+        ),
+    }
+}
+
+/// The number an object literal writes at `key`, where it writes a literal one.
+///
+/// The numeric half of `written_prop`, which reads strings: a key size is
+/// written out at the call in every program that has one, and reading it here
+/// is what lets the generator take it as a constant.
+fn written_num(e: &Expression<'_>, key: &str) -> Option<f64> {
+    let Expression::ObjectExpression(o) = e.without_parentheses() else { return None };
+    o.properties.iter().find_map(|p| {
+        let ObjectPropertyKind::ObjectProperty(p) = p else { return None };
+        if p.key.static_name()? != key {
+            return None;
+        }
+        match p.value.without_parentheses() {
+            Expression::NumericLiteral(n) => Some(n.value),
+            _ => None,
+        }
+    })
+}
+
+/// `key.export({ format })`, whose format decides both the helper and the type.
+///
+/// The encoding is the key's own half: SPKI for a public key and PKCS#8 for a
+/// private one, which are node's `spki` and `pkcs8`. A `type` written at the
+/// call has to agree with that, so a mismatch is a compile error naming it
+/// rather than an encoding nobody asked for.
+pub fn key_export<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let opts = arg_at(&cx, 0);
+    let format = opts.and_then(|o| crate::infer::written_prop(o, "format"));
+    let helper = match format.as_deref() {
+        Some("pem") => "ts_keyobject_export_pem",
+        Some("der") => "ts_keyobject_export_der",
+        // The checker answered the type from the same option, so anything
+        // else stopped there and this cannot be reached with one.
+        _ => return err(b.file, cx.span, "`export` needs `format: \"pem\"` or `format: \"der\"`"),
+    };
+    if let Some(kind) = opts.and_then(|o| crate::infer::written_prop(o, "type")) {
+        if !matches!(kind.as_str(), "spki" | "pkcs8") {
+            return err(
+                b.file,
+                cx.span,
+                format!(
+                    "`export` writes a public key as `spki` and a private one as `pkcs8`, \
+                     not `{kind}`: the older encodings are per algorithm and this is not"
+                ),
+            );
+        }
+    }
+    let rv = b.rt_call(helper, vec![recv], cx.ty.clone(), cx.repr);
+    Ok((rv, cx.ty.clone(), cx.repr))
+}

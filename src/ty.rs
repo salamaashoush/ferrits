@@ -271,6 +271,14 @@ pub enum Ty {
     /// call names, and the key carries which algorithm it was made for, so a
     /// key used with the wrong one is refused where it is used.
     CryptoKey,
+    /// node's own key type, which `crypto` hands out where `crypto.subtle`
+    /// hands out a `CryptoKey`.
+    ///
+    /// The same `TsCryptoKey` underneath, so the same counting pair: a key is
+    /// an `EVP_PKEY` or a run of bytes whichever API produced it, and which
+    /// surface a program reaches it through is not something the run time has
+    /// to know. `Hash` and `Hmac` share a struct for the same reason.
+    KeyObject,
     /// A wasm module's linear memory, as the object node hands out for one.
     ///
     /// Not an `ArrayBuffer`, though that is what the bytes are. `memory.grow`
@@ -1179,6 +1187,7 @@ impl std::fmt::Display for Ty {
             Ty::Cipher => f.write_str("Cipher"),
             Ty::Decipher => f.write_str("Decipher"),
             Ty::CryptoKey => f.write_str("CryptoKey"),
+            Ty::KeyObject => f.write_str("KeyObject"),
             Ty::Zlib => f.write_str("Zlib"),
             Ty::ClientRequest => f.write_str("http.ClientRequest"),
             Ty::Http2Session => f.write_str("ClientHttp2Session"),
@@ -1330,6 +1339,9 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Cipher, Some("Cipher.prototype"), ("ts_cipher_dup", "ts_cipher_drop"), "@ts_elem_cipher"),
     b(Ty::Decipher, Some("Decipher.prototype"), ("ts_cipher_dup", "ts_cipher_drop"), "@ts_elem_cipher"),
     b(Ty::CryptoKey, Some("CryptoKey.prototype"), ("ts_cryptokey_dup", "ts_cryptokey_drop"), "@ts_elem_cryptokey"),
+    // One `TsCryptoKey` under both, so one counting pair: which of node's two
+    // key APIs handed it over is the surface's business and not the type's.
+    b(Ty::KeyObject, Some("KeyObject.prototype"), ("ts_cryptokey_dup", "ts_cryptokey_drop"), "@ts_elem_cryptokey"),
     // The same `TsWatch` a socket and a listener are, so the same pair.
     b(Ty::TlsSocket, Some("TLSSocket.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
     b(Ty::TlsServer, Some("tls.Server.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),

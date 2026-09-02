@@ -1,7 +1,8 @@
 // `node:crypto`, the part that is built: one-shot digests, random bytes and a
 // constant-time comparison. Everything here has to be byte-identical to node.
 import { hash, randomUUID, randomBytes, timingSafeEqual, getRandomValues, createHash, createHmac,
-         createCipheriv, createDecipheriv, pbkdf2Sync, randomInt } from "node:crypto";
+         createCipheriv, createDecipheriv, pbkdf2Sync, randomInt,
+         generateKeyPairSync, createSecretKey } from "node:crypto";
 
 const enc = new TextEncoder();
 
@@ -233,3 +234,37 @@ try {
 } catch (e) {
   console.log("wrong key length:", e instanceof Error);
 }
+
+// node's own key type, which `crypto.subtle` calls a `CryptoKey` and this API
+// calls a `KeyObject`. The same key underneath; what differs is the surface
+// and the name each API gives an algorithm, `ed25519` here against the
+// `Ed25519` the other one answers.
+const ed = generateKeyPairSync("ed25519");
+console.log("kinds:", ed.publicKey.type, ed.privateKey.type);
+console.log("family:", ed.publicKey.asymmetricKeyType, ed.privateKey.asymmetricKeyType);
+console.log("same:", ed.publicKey.equals(ed.publicKey), ed.publicKey.equals(ed.privateKey));
+
+// A public key is SPKI and a private one PKCS#8, which is what each half of
+// the pair implies. PEM is that DER in base64 between the two labels; the
+// bytes are the same either way, so the two encodings agree by construction.
+const pem = ed.publicKey.export({ format: "pem", type: "spki" });
+const der = ed.publicKey.export({ format: "der", type: "spki" });
+console.log("pem:", pem.startsWith("-----BEGIN PUBLIC KEY-----"),
+            pem.trimEnd().endsWith("-----END PUBLIC KEY-----"));
+console.log("der:", der.length, der[0]);
+console.log("private pem:", ed.privateKey.export({ format: "pem", type: "pkcs8" })
+                              .startsWith("-----BEGIN PRIVATE KEY-----"));
+
+// The other three families BoringSSL has. A key type it lacks is refused by
+// name rather than approximated, which is why `dsa` and `ed448` are not here.
+const ec = generateKeyPairSync("ec", { namedCurve: "P-256" });
+const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const x = generateKeyPairSync("x25519");
+console.log("families:", ec.publicKey.asymmetricKeyType, rsa.publicKey.asymmetricKeyType,
+            x.publicKey.asymmetricKeyType);
+console.log("rsa spki:", rsa.publicKey.export({ format: "der", type: "spki" }).length);
+
+// A secret key is its bytes and names no algorithm: what it is for is decided
+// where it is used rather than where it is made.
+const secret = createSecretKey(new Uint8Array(32));
+console.log("secret:", secret.type, secret.symmetricKeySize);

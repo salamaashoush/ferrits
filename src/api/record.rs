@@ -124,6 +124,12 @@ records! {
     // is the order kept.
     CryptoKeyPair { publicKey: CryptoKey, privateKey: CryptoKey }
 
+    // The same two pointers as `CryptoKeyPair` and a different pair of types:
+    // `crypto.generateKeyPairSync` hands out node's `KeyObject` where
+    // `subtle.generateKey` hands out a `CryptoKey`. One layout each, because a
+    // record is found by its name and the surface over the two differs.
+    KeyObjectPair { publicKey: KeyObject, privateKey: KeyObject }
+
     // `process.memoryUsage()`. `heapTotal` and `heapUsed` are the allocator's
     // rather than an engine's, and `external` and `arrayBuffers` are zero
     // because there is nothing outside that heap to count: node reports what

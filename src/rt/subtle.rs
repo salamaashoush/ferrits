@@ -82,5 +82,19 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_cryptokey_usages", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_cryptokey_length", "i64", &["ptr"], Flag::NOUNWIND),
     rt("ts_cryptokey_dup", "void", &["ptr"], Flag::NOUNWIND),
+    // node's own key API over the same `TsCryptoKey`. One generator per family
+    // rather than one taking the name, so the algorithm is chosen at the call
+    // like every other one here. It saves no size: `runtime/subtle.c` has the
+    // measurement and why `EVP_PKEY` is what costs.
+    rt("ts_keyobject_gen_rsa", "ptr", &["double", "double", "ptr"], Flag::NONE),
+    rt("ts_keyobject_gen_ec", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_keyobject_gen_ed25519", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_keyobject_gen_x25519", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_keyobject_secret", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_keyobject_asym_type", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_keyobject_size", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_keyobject_equals", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_keyobject_export_pem", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_keyobject_export_der", "ptr", &["ptr"], Flag::NONE),
     rt("ts_cryptokey_drop", "void", &["ptr"], Flag::NOUNWIND),
 ];
