@@ -1,10 +1,12 @@
 # Finish the network stack: HTTP/3, node's streams, and the last of three frameworks
 
 Items 1, 2, 4 and most of 5 below are done and the measurements are redone.
-What is left is HTTP/3, `node:stream`'s own classes with the general
-`EventEmitter` under them, and the type-system frontier that Hono's source now
-reaches. The rest of this file is the original brief with what changed marked,
-because the decisions and the traps in it are still the ones this work hits.
+What is left is HTTP/3, the general `EventEmitter` over a class a program
+wrote, and the type-system frontier that Hono's source now reaches.
+`node:stream`'s own classes are built and did not need the emitter, which is
+what section 6 now says rather than the opposite. The rest of this file is the
+original brief with what changed marked, because the decisions and the traps in
+it are still the ones this work hits.
 
 **Where the three frameworks stop now**, at hono 4.13.5, express 5.2.1 and
 fastify 5.12.1, one four-line program each:
@@ -271,29 +273,27 @@ comment before deciding a member is merely missing.
 `https.createServer` and node's event-shaped `http2` server are the two here
 that are plain work rather than a type problem.
 
-### 6. `node:stream`'s own classes, and the general `EventEmitter`
+### 6. The general `EventEmitter`, which the stream classes did not need
 
-**Read this before starting it.** A general emitter over a *user* class brings
-back the cycle problem with no answer. `socket.on("data", c => socket.write(c))`
-is a reference from the object to itself, and what handles it for the four
-builtin emitters is the terminal state: `runtime/emitter.c`'s lists are
-released when the socket closes rather than when its count falls. A user class
-has no terminal state, so the same shape is a cycle nothing breaks, and cycle
-detection is a compile error this compiler does not have yet.
+`Readable` and `Writable` are **built**, and they were built without one. This
+section used to say the general emitter blocked them; it did not. Their event
+sets are *closed*, `data`, `end`, `error`, `close`, `drain` and `finish`, which
+is the case `src/api/event.rs` resolves at compile time by naming a helper per
+event, and `runtime/nodestream.c` is the adapter over the web streams that
+`node:https` is over `http.serve`. `http.ClientRequest` at `2e093cf` showed the
+same thing first.
 
-That is a design question rather than an effort one and it is the first thing
-to settle. The typing half below is the easy half.
-
-Still the two that `NEXT-HTTP.md` section 3 says Express needs after its
-imports resolve. `http.ClientRequest` at `2e093cf` showed that a *closed* event
-set needs no general emitter; what a general one waits on is an open set of
-names, and the shape that works is declaring the events in the type, which is
-how `@types/node` has modelled it since node 20:
+What is left is an emitter over a *user* class, and that one is still a design
+question rather than an effort one. **Read this before starting it.**
+`socket.on("data", c => socket.write(c))` is a reference from the object to
+itself, and what handles it for the builtin emitters is the terminal state:
+`runtime/emitter.c`'s lists are released when the socket closes rather than
+when its count falls. A user class has no terminal state, so the same shape is
+a cycle nothing breaks, and cycle detection is a compile error this compiler
+does not have yet. Settle that before the typing half, which is the easy half:
+what an open set of names needs is the events declared in the type, which is
+how `@types/node` has modelled it since node 20,
 `class S extends EventEmitter<{ data: [Uint8Array]; close: [] }>`.
-
-Web streams are built and are the primitive. Node's classes are the adapter
-over them, not a second machinery: that is the same rule `node:https` follows
-by being `http.serve` with a record layer under it.
 
 ## The measurements that already exist
 
@@ -336,6 +336,10 @@ Do not re-derive these. They are in `runtime/vendor/NOTICE`, `ROADMAP.md`'s
   `src/api/event.rs` resolves them at compile time. Do not assume the same of
   `WebSocket`; check whether its event set is closed before reaching for the
   general one. It is.
+- **The same, as a prerequisite for `node:stream`'s classes.** Wrong twice
+  over now, and for the same reason: a `Readable` and a `Writable` each have a
+  closed event set, and both are built with no emitter under them at all.
+  Section 6 used to say otherwise.
 - **"Hono first, it is Web-standard."** Measured and backwards. Being
   Web-standard decides what a framework asks the *runtime* for, and none of the
   three got far enough to ask. Fastify has the shortest list.
