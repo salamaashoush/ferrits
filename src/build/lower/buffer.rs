@@ -24,3 +24,128 @@ pub fn is_buffer<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let _ = b.into_temp(rv, t, r);
     Ok((RValue::Use(Operand::Const(Const::Bool(is))), Ty::Bool, Repr::Int))
 }
+
+/// `Buffer.from(...)`, whose four sources are four argument lists.
+///
+/// A string at an encoding, a list of numbers each taken modulo 256, another
+/// view whose elements are converted the same way, and an `ArrayBuffer`, which
+/// is the one that shares rather than copies: node's `Buffer.from(ab).buffer`
+/// is `ab` itself, and a write through either is visible through the other.
+pub fn from<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let out = Ty::TypedArray(crate::ty::Prim::U8B);
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`Buffer.from` needs something to read");
+    };
+    let src_ty = b.node_ty(e.node_id()).inner().clone();
+    match src_ty {
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+            let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
+            let text = b.materialise(rv, t, r);
+            let enc = match cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
+                Some(x) => {
+                    let want = crate::api::buffer::enc_ty();
+                    let (rv, t, r) = b.expr_as(x, &want, Repr::F64)?;
+                    b.materialise(rv, t, r)
+                }
+                None => {
+                    let i = b.intern("utf8");
+                    Operand::Const(Const::Str(i))
+                }
+            };
+            let rv = b.rt_call("ts_buf_from_str", vec![text, enc], out.clone(), Repr::F64);
+            Ok((rv, out, Repr::F64))
+        }
+        // The bytes themselves, shared. Node answers a view over the buffer it
+        // was handed rather than a copy of it, so `b.buffer === ab`.
+        Ty::ArrayBuffer => {
+            let (rv, t, r) = b.expr(e)?;
+            let buf = b.materialise(rv, t, r);
+            let offset = match cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
+                Some(x) => {
+                    let (rv, t, r) = b.expr_as(x, &Ty::Num, Repr::F64)?;
+                    b.materialise(rv, t, r)
+                }
+                None => Operand::Const(Const::F64(0f64.to_bits())),
+            };
+            let given = cx.call.arguments.len() > 2;
+            let length = match cx.call.arguments.get(2).and_then(|a| a.as_expression()) {
+                Some(x) => {
+                    let (rv, t, r) = b.expr_as(x, &Ty::Num, Repr::F64)?;
+                    b.materialise(rv, t, r)
+                }
+                None => Operand::Const(Const::F64(0f64.to_bits())),
+            };
+            let rv = b.rt_call(
+                "ts_buffer_view",
+                vec![
+                    buf,
+                    Operand::Const(Const::Int(1)),
+                    offset,
+                    length,
+                    Operand::Const(Const::Bool(given)),
+                ],
+                out.clone(),
+                Repr::F64,
+            );
+            Ok((rv, out, Repr::F64))
+        }
+        // A list of numbers, each stored the way a `Uint8Array` stores one:
+        // `Buffer.from([300, -1])` is `<Buffer 2c ff>`.
+        Ty::Array(_) => {
+            let want = Ty::Array(Box::new(Ty::Num));
+            let (rv, t, r) = b.expr_as(e, &want, Repr::F64)?;
+            let src = b.materialise(rv, t, r);
+            let src_int = b.a.elem_repr(&Ty::Num) == Repr::Int;
+            let rv = b.rt_call(
+                "ts_bytes_from_array",
+                vec![
+                    src,
+                    Operand::Const(Const::Int(1)),
+                    Operand::Const(Const::Int(crate::ty::Prim::U8B.tag())),
+                    Operand::Const(Const::Bool(src_int)),
+                ],
+                out.clone(),
+                Repr::F64,
+            );
+            Ok((rv, out, Repr::F64))
+        }
+        // Another view, copied. A one-byte width is the same bytes either way
+        // and is a `memmove`; anything wider converts each element the way a
+        // store at this width converts, which is what node does.
+        Ty::TypedArray(p) => {
+            let (rv, t, r) = b.expr(e)?;
+            let src = b.materialise(rv, t, r);
+            let len = b.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
+            let len = b.coerce(len, Ty::Num, Repr::Int, Repr::F64);
+            let rv = b.rt_call("ts_buf_alloc_unsafe", vec![len], out.clone(), Repr::F64);
+            let dst = b.into_temp(rv, out.clone(), Repr::F64);
+            let zero = Operand::Const(Const::F64(0f64.to_bits()));
+            let call = if p.size() == 1 {
+                b.rt_call("ts_bytes_set", vec![dst.clone(), src, zero], Ty::Void, Repr::Int)
+            } else {
+                b.rt_call(
+                    "ts_bytes_set_wide",
+                    vec![
+                        dst.clone(),
+                        src,
+                        zero,
+                        Operand::Const(Const::Int(crate::ty::Prim::U8B.tag())),
+                        Operand::Const(Const::Int(p.tag())),
+                    ],
+                    Ty::Void,
+                    Repr::Int,
+                )
+            };
+            b.emit(StmtKind::Eval(call));
+            Ok((RValue::Use(dst), out, Repr::F64))
+        }
+        other => err(
+            b.file,
+            cx.span,
+            format!(
+                "`Buffer.from` takes a string, a list of numbers, another view or an \
+                 `ArrayBuffer`, and this is a `{other}`"
+            ),
+        ),
+    }
+}

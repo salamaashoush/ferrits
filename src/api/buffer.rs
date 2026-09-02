@@ -44,8 +44,13 @@ members! {
         // the same bytes.
         opt1 alloc(Num, Num) -> Buffer = Lower::Rt("ts_buf_alloc", &[At(0), AtOr(1, I(0))]);
         fn allocUnsafe(Num) -> Buffer = Lower::Rt("ts_buf_alloc_unsafe", &[At(0)]);
-        opt1 from(Str, BufEnc) -> Buffer =
-            Lower::Rt("ts_buf_from_str", &[At(0), AtOr(1, S("utf8"))]);
+        // Four sources, and which of them it is comes from the argument's
+        // type rather than from a flag: a string at an encoding, a list of
+        // numbers each taken modulo 256, another view whose elements are
+        // converted the same way, and an `ArrayBuffer`, which is the one that
+        // shares rather than copies. The parameters are `_` because one line
+        // cannot say four argument lists; the lowering is what checks each.
+        opt1 from(_, _, _) -> Buffer = Lower::Custom(crate::build::lower::buffer::from);
         opt1 concat([Buffer], Num) -> Buffer =
             Lower::Rt("ts_buf_concat", &[At(0), AtOr(1, I(0)), Have(1)]);
         // Answered from the argument's type rather than from the value: a
@@ -172,4 +177,13 @@ members! {
         fn swap32() -> Self = Lower::Rt("ts_buf_swap", &[Recv, Const(I(4))]);
         fn swap64() -> Self = Lower::Rt("ts_buf_swap", &[Recv, Const(I(8))]);
     }
+}
+
+/// The encodings node's `Buffer` takes, which the table spells `BufEnc`.
+///
+/// Exposed because `Buffer.from` is a `Custom` lowering and still has to check
+/// its second argument against the same list: two copies of it is how an
+/// encoding gets accepted in one place and refused in the other.
+pub fn enc_ty() -> Ty {
+    t!(&Ty::Void, BufEnc)
 }

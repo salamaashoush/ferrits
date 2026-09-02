@@ -134,3 +134,23 @@ marked[2] = 0xbf;
 marked[3] = 0x68;
 marked[4] = 0x69;
 console.log(JSON.stringify(marked.toString("utf8")), marked.toString("utf8").length);
+
+// `Buffer.from`'s four sources, which are four argument lists rather than one.
+// A list of numbers takes each modulo 256, another view converts each element
+// the way a store at this width converts, and an `ArrayBuffer` is the one that
+// shares rather than copies: node answers a view over the buffer it was handed.
+console.log(Buffer.from([1, 2, 300, -1]));
+console.log(Buffer.from(new Uint16Array([256, 257])), Buffer.from(new Int8Array([-1, 2])));
+const backing = new ArrayBuffer(4);
+const through = new Uint8Array(backing);
+through[0] = 9;
+const over = Buffer.from(backing);
+console.log(over, over.buffer === backing);
+through[1] = 7;
+console.log(over, Buffer.from(backing, 1, 2));
+// A view is copied, so writing through the copy leaves the original alone.
+const original = Buffer.from("hi");
+const copied = Buffer.from(original);
+copied[0] = 65;
+console.log(original.toString(), copied.toString());
+console.log(Buffer.from("aGk=", "base64").toString(), Buffer.from("6869", "hex").toString());

@@ -703,7 +703,7 @@ mod assert;
 mod async_hooks;
 mod bigint;
 mod blob;
-mod buffer;
+pub mod buffer;
 mod bytes;
 mod child_process;
 mod console;
