@@ -39,3 +39,26 @@ function readDef(d: Def): string {
 console.log(readDef(lt), lt.check);
 console.log(s.value, s.tag, s.size);
 console.log(named.value, named.tag, named.label);
+
+// A base that is an object type alias rather than an interface, which
+// TypeScript takes as readily, and a generic interface named without
+// arguments, whose fields do not exist until its defaults are bound. Neither
+// is in this file's interface table under that name.
+type Doc = { kind: string; body: string };
+
+interface ObjectDoc extends Doc {
+  kind: "object";
+  keys: number;
+}
+
+interface Wrapped<T = string> {
+  held: T;
+}
+
+interface Bare extends Wrapped {
+  extra: number;
+}
+
+const doc: ObjectDoc = { kind: "object", body: "b", keys: 2 };
+const bare: Bare = { held: "h", extra: 1 };
+console.log(doc.kind, doc.body, doc.keys, bare.held, bare.extra);

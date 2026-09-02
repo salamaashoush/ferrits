@@ -1016,6 +1016,16 @@ impl<'a> Infer<'a> {
                 continue;
             }
             let Some(&base) = self.shape_by_name[file].get(name.as_str()) else {
+                // A generic interface named without arguments, or an object
+                // type alias. `interface ObjectSchema extends JSONSchema` is
+                // the second, where `JSONSchema` is a `type`, and TypeScript
+                // takes any object type as a base rather than an interface
+                // alone.
+                if let Some(base) = self.base_shape(name, h.span, file as FileId) {
+                    let inherited = self.a.shapes[base as usize].clone();
+                    Self::merge_base(self, &mut fields, &mut keys, &inherited, name, span);
+                    continue;
+                }
                 self.err(span, format!("`{name}` is not an interface in this file"));
                 continue;
             };
@@ -1043,6 +1053,35 @@ impl<'a> Infer<'a> {
         let sh = &mut self.a.shapes[idx as usize];
         sh.fields = fields;
         sh.keys = keys;
+    }
+
+    /// The layout a base names, where this file's interface table does not
+    /// have it under that name.
+    ///
+    /// Two shapes reach here: a generic interface written without arguments,
+    /// whose fields do not exist until the defaults are bound, and an object
+    /// type alias, which TypeScript takes as a base exactly as it takes an
+    /// interface. Neither is in `shape_by_name`, and both are a layout.
+    fn base_shape(&mut self, name: &str, span: Span, home: FileId) -> Option<u32> {
+        let none: Vec<&'a TSType<'a>> = Vec::new();
+        let file = home as usize;
+        if self.generic_aliases[file].contains_key(name)
+            || self.generic_shapes[file].contains_key(name)
+        {
+            if let Ty::Shape(i) = *self.instantiate(name, span, &none, home).inner() {
+                return Some(i);
+            }
+            return None;
+        }
+        let (from, body) = *self.aliases[file].get(name)?;
+        let save = self.file;
+        self.file = from;
+        let t = self.resolve(body);
+        self.file = save;
+        match *t.inner() {
+            Ty::Shape(i) => Some(i),
+            _ => None,
+        }
     }
 
     /// One base's fields and keys folded into what the interface has so far.
@@ -2111,7 +2150,10 @@ impl<'a> Infer<'a> {
             let base = if written.is_empty() {
                 match self.shape_by_name[home as usize].get(id.name.as_str()) {
                     Some(i) => self.a.shape_ty(*i),
-                    None => self.instantiate(id.name.as_str(), h.span, &written, home),
+                    None => match self.base_shape(id.name.as_str(), h.span, home) {
+                        Some(i) => self.a.shape_ty(i),
+                        None => Ty::Error,
+                    },
                 }
             } else {
                 self.instantiate(id.name.as_str(), h.span, &written, home)
