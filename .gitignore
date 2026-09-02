@@ -39,3 +39,7 @@ benchmarks/**
 # directory under here, and `serde` generates a `.rs` into its own build
 # directory.
 **/target/
+
+# `es/ledger.py` imports the four modules beside it, so python writes bytecode
+# next to them. `runtime/vendor/raylib/genshim.py` does the same.
+**/__pycache__/

@@ -12,6 +12,13 @@ namespace below, and `NEXT-GFX.md` is the newest area: raylib, rlgl and raygui
 bound whole, where the binding is **generated** from the C headers rather than
 written, and where the generator is the file to change.
 
+`NEXT-ES2027.md` is the standard library rather than an area: which of the
+current edition is built, which is declared and refused by name, and which the
+compiler has never heard of. Its counts come from `es/LEDGER.md`, which
+`just ledger` regenerates by compiling a probe per member, so read the ledger
+rather than trusting a number in prose. A grep over `src/api/` is not the same
+question and gets it wrong in both directions.
+
 ## The compatibility contract
 
 The observable result is node's. How it is produced is ours.

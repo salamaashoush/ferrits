@@ -723,6 +723,28 @@ These are compile errors with a specific message, never silent divergence:
 
 Written here rather than in a file of its own. One tracker.
 
+**The standard library, counted.** `just ledger` probes every member the engines
+have by compiling a program that reaches it, and writes `es/LEDGER.md`. It is
+generated rather than grepped because `src/api/` is not the whole surface:
+`Array.prototype.map` and `flat` are built with no row, `Math.PI` is a constant
+in `src/build/`, and a diff against the table reports all of them missing. As of
+2026-09-03, of 808 members enumerated from node 26.8.1 and bun 1.4.0:
+
+```
+263  built
+ 29  declared and refused by name
+169  refused, and not in the API table at all
+295  on a type that does not exist here
+ 52  known to the checker, no probe could call them
+
+ES2026     5 of 16 built
+ES2027     0 of 258 built     (243 of those are Temporal)
+```
+
+Every one of those is a compile error naming the member, so nothing measured is
+silently absent. `NEXT-ES2027.md` is the brief for the eleven proposals the
+current edition is made of and the order to close them in.
+
 `NEXT-GENERICS.md` is the current brief: generic classes and the one design
 question under them, a type parameter that can be a number, a method as a
 value, and the array-of-values layout a program walking a million entities a

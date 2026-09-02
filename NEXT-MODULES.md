@@ -509,8 +509,8 @@ pub struct Module {
 
 `infer` reads the declaration for signatures and `build` compiles the
 implementation. What is refused now stays refused, narrowed to the case the message was
-written for: a declaration with no implementation anywhere. The rule from
-`NEXT-ES2026.md` stage 2 stands and gets sharper, because now there is
+written for: a declaration with no implementation anywhere. The rule the module
+work was written against stands and gets sharper, because now there is
 something to hold the assertion against: **a `.d.ts` beside a `.js` is an
 assertion, not a proof**, and every value crossing that boundary is trusted for
 calling and unproven for layout.

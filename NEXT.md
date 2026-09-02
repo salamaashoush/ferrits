@@ -80,8 +80,9 @@ a lambda captured.
 
 ## What has landed since this was written
 
-Two rounds of work against `NEXT-ES2026.md`, neither of which touched counting.
-Both are recorded here because they moved what the rest of this file describes.
+Two rounds of work against the prompt that became `NEXT-ES2027.md`, neither of
+which touched counting. Both are recorded here because they moved what the rest
+of this file describes.
 
 Modules, in commit `f512516`. `import` and `export` in every form, relative
 paths, `node_modules` with `package.json` `exports`/`module`/`main`, `require`
