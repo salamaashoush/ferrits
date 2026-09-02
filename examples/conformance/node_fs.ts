@@ -32,6 +32,38 @@ fs.writeFileSync(join(base, "f.txt"), "hello\n");
 fs.appendFileSync(join(base, "f.txt"), "world\n");
 console.log(JSON.stringify(fs.readFileSync(join(base, "f.txt"), "utf8")));
 
+// The bytes, which is what node answers where nothing said how to read them.
+// A `Buffer` is a `Uint8Array` at run time, so this is the same object the
+// rest of the surface takes, and the length is bytes rather than characters.
+const raw = fs.readFileSync(join(base, "f.txt"));
+console.log(raw.length, raw[0], raw[raw.length - 1], raw instanceof Uint8Array);
+
+// And the other way: bytes a program has, written without going through a
+// string, which is the shape anything that is not text has.
+const bin = join(base, "bin");
+fs.writeFileSync(bin, new Uint8Array([0, 1, 127, 128, 255]));
+const back = fs.readFileSync(bin);
+console.log(back.length, back[0], back[3], back[4]);
+// Appending them, and a typed array whose elements are not bytes: node writes
+// what is underneath, so four bytes and not one.
+fs.appendFileSync(bin, new Uint8Array([7]));
+console.log(fs.readFileSync(bin).length);
+fs.writeFileSync(bin, new Uint32Array([1]));
+console.log(fs.readFileSync(bin).length);
+
+// The encodings, which are `Buffer`'s own and so are all of node's.
+fs.writeFileSync(bin, "hé");
+console.log(fs.readFileSync(bin, "hex"));
+console.log(fs.readFileSync(bin, "base64"));
+console.log(fs.readFileSync(bin, "latin1"));
+console.log(JSON.stringify(fs.readFileSync(bin, { encoding: "utf8" })));
+// A string spelled in one, which node decodes before it writes.
+fs.writeFileSync(bin, "48656c6c6f", "hex");
+console.log(fs.readFileSync(bin, "utf8"));
+fs.appendFileSync(bin, "IQ==", "base64");
+console.log(fs.readFileSync(bin, "utf8"));
+fs.unlinkSync(bin);
+
 const st = fs.statSync(join(base, "f.txt"));
 console.log(st.isFile(), st.isDirectory(), st.isSymbolicLink(), st.size);
 

@@ -90,6 +90,20 @@ await mkdir(dir + "/nested");
 await writeFile(dir + "/nested/inner.txt", "in");
 console.log("nested:", await readFile(dir + "/nested/inner.txt", "utf8"));
 
+// The bytes, which is what node answers where nothing said how to read them,
+// and what it takes where a program has bytes rather than text.
+await writeFile(dir + "/bin", new Uint8Array([0, 64, 200, 255]));
+const raw = await readFile(dir + "/bin");
+console.log("bytes:", raw.length, raw[0], raw[2], raw instanceof Uint8Array);
+await appendFile(dir + "/bin", new Uint8Array([1]));
+console.log("appended bytes:", (await readFile(dir + "/bin")).length);
+await writeFile(dir + "/bin", "hé");
+console.log("hex:", await readFile(dir + "/bin", "hex"));
+console.log("opts:", await readFile(dir + "/bin", { encoding: "utf8" }));
+await writeFile(dir + "/bin", "4869", "hex");
+console.log("from hex:", await readFile(dir + "/bin", "utf8"));
+await rm(dir + "/bin");
+
 // Node reads a directory through `scandir`, which sorts the names, and bun
 // hands back the order the filesystem kept them in. Sorting here is what makes
 // the line the same under all three rather than the same under two.
@@ -251,6 +265,20 @@ console.log("handle mode:", after.mode.toString(8), after.mtimeMs);
 const reader = await open(dir + "/handle.txt", "r");
 console.log("handle read:", await reader.readFile("utf8"));
 await reader.close();
+// The same three answers from a descriptor: a `Buffer` where no encoding was
+// asked for, and any of node's spellings where one was.
+const rawReader = await open(dir + "/handle.txt", "r");
+const handleBytes = await rawReader.readFile();
+console.log("handle bytes:", handleBytes.length, handleBytes[0]);
+await rawReader.close();
+const hexReader = await open(dir + "/handle.txt", "r");
+console.log("handle hex:", await hexReader.readFile("hex"));
+await hexReader.close();
+const binWriter = await open(dir + "/handle.bin", "w");
+await binWriter.writeFile(new Uint8Array([5, 6, 7]));
+await binWriter.close();
+console.log("handle wrote bytes:", (await readFile(dir + "/handle.bin")).length);
+await rm(dir + "/handle.bin");
 await rm(dir + "/handle.txt");
 
 await fails("stat missing", async () => {
