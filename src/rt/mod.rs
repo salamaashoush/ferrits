@@ -155,7 +155,7 @@ mod diagnostics;
 mod dns;
 mod event;
 mod fs;
-mod ray;
+mod gfx;
 mod http;
 mod http2;
 mod httpc;
@@ -222,12 +222,14 @@ static TABLES: &[&[Rt]] = &[
     subtle::MEMBERS,
     text::MEMBERS,
     tls::MEMBERS,
-    ray::core::MEMBERS,
-    ray::shapes::MEMBERS,
-    ray::textures::MEMBERS,
-    ray::text::MEMBERS,
-    ray::models::MEMBERS,
-    ray::audio::MEMBERS,
+    gfx::core::MEMBERS,
+    gfx::shapes::MEMBERS,
+    gfx::textures::MEMBERS,
+    gfx::text::MEMBERS,
+    gfx::models::MEMBERS,
+    gfx::audio::MEMBERS,
+    gfx::gl::MEMBERS,
+    gfx::gui::MEMBERS,
     tui::MEMBERS,
     url::MEMBERS,
     wasm::MEMBERS,

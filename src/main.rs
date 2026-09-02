@@ -453,13 +453,13 @@ fn main() {
         .arg(&ll)
         .args(&runtime)
         .arg("-lm")
-        // The display and the driver, for a program that reached `tsllvm:ray`.
+        // The display and the driver, for a program that reached `tsllvm:gfx`.
         //
         // Asked for by what the module emitted rather than by what it imported:
         // these libraries are the X server's and the GPU vendor's, they cannot
         // be vendored, and requiring them on a machine that is compiling a
         // command-line program would make every build depend on a display. A
-        // program with no `ts_ray_` call in it therefore links exactly what it
+        // program with no `ts_gfx_` call in it therefore links exactly what it
         // did before this existed.
         .args(gl_libraries(&ir))
         // `ada` is the only thing left asking for this, and it asks for the
@@ -902,7 +902,11 @@ fn runtime_objects(
         .collect();
     for (i, p) in vendored.iter().enumerate() {
         let name = VENDOR_UNITS[i];
-        let flags = if name.starts_with("vendor/raylib/") { &raylib_flags } else { &vendor_flags };
+        let flags = if name.starts_with("vendor/raylib/") || name.starts_with("vendor/raygui/") {
+            &raylib_flags
+        } else {
+            &vendor_flags
+        };
         units.push(Unit::new(p, name, flags));
     }
     // `cxxshim.cc` is the one unit that must not be bitcode. Its
@@ -1211,18 +1215,22 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 60] = [
+const RUNTIME_UNITS: [&str; 62] = [
     "core.c", "cycle.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c", "httpc.c", "ws.c", "sse.c", "eventsource.c",
     "url.c", "querystring.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
     "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c", "tui.c", "pty.c",
-    // `tsllvm:ray`. One unit per capability, all six generated from `raylib.h`
+    // `tsllvm:gfx`. One unit per capability, all six generated from `raylib.h`
     // by `runtime/vendor/raylib/genshim.py`, with the hand-written half in
     // front of them: 568 wrappers nobody should read and 23 that had to be
     // written.
-    "ray.c", "ray_core.c", "ray_shapes.c", "ray_textures.c", "ray_text.c",
-    "ray_models.c", "ray_audio.c",
+    "gfx.c", "gfx_core.c", "gfx_shapes.c", "gfx_textures.c", "gfx_text.c",
+    "gfx_models.c", "gfx_audio.c",
+    // rlgl, raylib's own OpenGL abstraction, and raygui, its immediate-mode
+    // UI. Both are libraries raylib ships beside itself and both are bound by
+    // the same generator from the same parse.
+    "gfx_gl.c", "gfx_gui.c",
 ];
 
 /// The vendored ones, which are somebody else's code and are compiled without
@@ -1232,7 +1240,7 @@ const RUNTIME_UNITS: [&str; 60] = [
 /// turning a single warning off for everyone to accommodate it would be worse.
 /// The standard, the optimisation level and `-flto` are still the same, so the
 /// object is the same kind of object every other unit produces.
-const VENDOR_UNITS: [&str; 62] = [
+const VENDOR_UNITS: [&str; 63] = [
     "vendor/picohttpparser/picohttpparser.c",
     // zlib-ng, which is `node:zlib` and HTTP content encoding.
     //
@@ -1275,7 +1283,7 @@ const VENDOR_UNITS: [&str; 62] = [
     // the one unit that asks it for the implementation; see the NOTICE beside
     // it for the two patches the vendored copy carries.
     "vendor/termbox2/termbox2.c",
-    // raylib, which is `tsllvm:ray`. Seven units, zlib licence, pure C: no
+    // raylib, which is `tsllvm:gfx`. Seven units, zlib licence, pure C: no
     // libstdc++, which is what makes it compatible with a runtime that goes
     // out of its way not to link one.
     //
@@ -1292,6 +1300,11 @@ const VENDOR_UNITS: [&str; 62] = [
     "vendor/raylib/rtextures.c", "vendor/raylib/rtext.c",
     "vendor/raylib/rmodels.c", "vendor/raylib/raudio.c",
     "vendor/raylib/rglfw.c",
+    // raygui, which is `tsllvm:gfx/gui`. One header, 61 controls, and the
+    // reason a tool with a properties panel is a hundred lines of TypeScript.
+    // A vendored unit rather than one of ours, so raygui's own warnings are
+    // not this project's to answer.
+    "vendor/raygui/raygui.c",
 ];
 
 /// BoringSSL, which is `node:crypto`, `crypto.subtle`, `node:tls` and
@@ -1897,8 +1910,8 @@ fn locate_boringssl_asm() -> Vec<PathBuf> {
 /// Where the vendored headers are, for the units that include them.
 /// What linking raylib needs, and only where the program reached it.
 ///
-/// `@ts_ray_` in the module is the question: a program that imported
-/// `tsllvm:ray` and called nothing in it emits no reference, needs no GL
+/// `@ts_gfx_` in the module is the question: a program that imported
+/// `tsllvm:gfx` and called nothing in it emits no reference, needs no GL
 /// context, and should not carry a `DT_NEEDED` on the display server for a
 /// window it never opens.
 ///
@@ -1907,7 +1920,7 @@ fn locate_boringssl_asm() -> Vec<PathBuf> {
 /// the machine's, and a program that carried its own copy would be talking to
 /// the wrong one.
 fn gl_libraries(ir: &str) -> Vec<String> {
-    if !ir.contains("@ts_ray_") {
+    if !ir.contains("@ts_gfx_") {
         return Vec::new();
     }
     if cfg!(target_os = "macos") {
@@ -1933,6 +1946,7 @@ fn vendor_include() -> Vec<String> {
         format!("-I{}", dir.join("vendor/termbox2").display()),
         format!("-I{}", dir.join("vendor/raylib").display()),
         format!("-I{}", dir.join("vendor/raylib/external/glfw/include").display()),
+        format!("-I{}", dir.join("vendor/raygui").display()),
     ]
 }
 

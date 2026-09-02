@@ -64,18 +64,23 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_group_size", "i64", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_task_resolve", "void", &["i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_run_loop", "void", &[], Flag::LOOP),
-    // The same loop, pumped until a deadline the caller names.
+    // The same loop, pumped for at most as long as the caller names.
     //
     // A frame loop cannot be a timer: `setTimeout` clamps to a millisecond and
     // a 144 Hz display wants 6.94. It cannot block in the swap either, or a
     // socket waits a whole frame to be read. So this waits on the loop's own
-    // descriptors with the frame deadline as the timeout: an arriving byte
-    // wins immediately and the deadline wins otherwise, to within the
-    // nanosecond the last millisecond is slept for.
+    // descriptors with the frame budget as the timeout: an arriving byte wins
+    // immediately and the deadline wins otherwise, to within the nanosecond
+    // the last millisecond is slept for.
+    //
+    // A duration and not an instant. `performance.now` counts from the process
+    // starting and the loop's clock counts from the machine booting, so an
+    // absolute deadline would have to say which it was on; written that way it
+    // was always already past and a sixty-frame budget ran at four thousand.
     //
     // Defined in `async.c`, which owns the loop, so it is `LOOP` for the same
-    // reason `ts_run_loop` is. `lib/ray/loop.ts` is what calls it.
-    rt("ts_loop_until", "void", &["double"], Flag::LOOP),
+    // reason `ts_run_loop` is. `lib/gfx/loop.ts` is what calls it.
+    rt("ts_loop_pump", "void", &["double"], Flag::LOOP),
     rt("ts_timer", "ptr", &["double"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_set_timeout", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_set_interval", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),

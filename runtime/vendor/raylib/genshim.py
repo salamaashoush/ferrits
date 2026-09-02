@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes every half of `tsllvm:ray` from `raylib.h`.
+"""Writes every half of `tsllvm:gfx` from `raylib.h`.
 
 raylib passes structs by value: of its 617 entry points more than half take or
 return one, over 35 struct types. The runtime table's whole vocabulary is
@@ -9,11 +9,11 @@ reads the header instead and writes all of it from one parse, so the halves
 cannot disagree about arity:
 
     runtime/raygen.c    the C wrappers
-    src/rt/ray.rs       what the compiler may call, and with what signature
-    src/api/ray.rs      what a program may call, and how it lowers
-    lib/ray/types.ts    the structs raylib carries, as classes
-    lib/ray/gen.ts      the TypeScript over the table, in raylib's own names
-    lib/ray/consts.ts   the enumerations, as const objects
+    src/rt/gfx.rs       what the compiler may call, and with what signature
+    src/api/gfx.rs      what a program may call, and how it lowers
+    lib/gfx/types.ts    the structs raylib carries, as classes
+    lib/gfx/gen.ts      the TypeScript over the table, in raylib's own names
+    lib/gfx/consts.ts   the enumerations, as const objects
 
 Run it from anywhere:  python3 runtime/vendor/raylib/genshim.py
 
@@ -41,7 +41,7 @@ otherwise.
   * `Color` is the one special case and it earns it: four bytes packed into one
     `i64` as **0xRRGGBBAA**, both directions. 176 parameters and 12 returns are
     a `Color`, and packed makes each one register rather than four.
-    `lib/ray/math.ts` writes the same order; that pair is what `Color.rgba`
+    `lib/gfx/math.ts` writes the same order; that pair is what `Color.rgba`
     means, and getting it backwards is a bug you chase through rendered output.
   * A handle struct is `RL_MALLOC`'d by the wrapper and travels as an `i64`
     pointer. `Image`, `Font`, `Model`, `Mesh`, `Shader`, `Sound` and the rest
@@ -55,7 +55,7 @@ otherwise.
 Anything this cannot express is declared `Todo`, by name, and nothing else is
 emitted for it. That is the contract: a gap is a sentence naming the member,
 never a member that silently is not there. `HAND` below is how one stops being
-a `Todo` -- the helper is written by hand in `runtime/ray.c` and its line here
+a `Todo` -- the helper is written by hand in `runtime/gfx.c` and its line here
 says what it takes, so regenerating never loses the hand work and `abi-check`
 still holds both ends together.
 """
@@ -66,8 +66,37 @@ import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 HEADER = os.path.join(ROOT, "runtime", "vendor", "raylib", "raylib.h")
+RLGL = os.path.join(ROOT, "runtime", "vendor", "raylib", "rlgl.h")
+RAYGUI = os.path.join(ROOT, "runtime", "vendor", "raygui", "raygui.h")
 
-MODULES = ["core", "shapes", "textures", "text", "models", "audio"]
+# The six raylib splits by capability, then the two libraries raylib ships
+# beside itself.
+#
+#   `gl`  is rlgl, raylib's own OpenGL abstraction. It is already compiled in
+#         -- raylib draws through it -- and binding it is what lets a program
+#         write a custom render pass: `rlBegin`, `rlVertex3f`, matrix stacks,
+#         framebuffers, instanced draws. 163 entry points and only 16 of them
+#         touch a struct, so it is the easiest half of this whole binding.
+#   `gui` is raygui, the immediate-mode UI. 61 controls, one header, and the
+#         reason a tool with a properties panel is a hundred lines here.
+#
+# raymath is deliberately *not* one of these. It is `static inline` in C, so a
+# binding would be a call where `lib/gfx/math.ts` is inlined and escape-
+# analysed to nothing; the TypeScript is faster as well as nicer.
+#
+# rpng, rini and rres are not bound either. PNG chunk editing, INI files and a
+# resource-pack format are all things `node:fs`, `node:zlib` and `JSON` already
+# do here, and better: a binding would be a second answer to a question this
+# runtime already answers.
+MODULES = ["core", "shapes", "textures", "text", "models", "audio", "gl", "gui"]
+
+# Which header each module's declarations come from, and what the wrapper unit
+# has to include to see them.
+HEADERS = [
+    (HEADER, None, "RLAPI"),
+    (RLGL, "gl", "RLAPI"),
+    (RAYGUI, "gui", "RAYGUIAPI"),
+]
 
 # --------------------------------------------------------------------- types
 
@@ -90,6 +119,9 @@ FLATTEN_MAX = 8
 
 PTR_ELEM = {
     "void": ("Bytes", "unsigned char"),
+    # `bool *checked` is raygui's in-out for a checkbox and a toggle. `bool` is
+    # one byte, so a `Uint8Array` is exactly it and nothing converts.
+    "bool": ("Bytes", "bool"),
     "unsigned char": ("Bytes", "unsigned char"),
     "float": ("Prim<F32>", "float"),
     "int": ("Prim<I32>", "int"),
@@ -113,7 +145,7 @@ RUST_KEYWORDS = {
     "try", "typeof", "unsized", "virtual", "yield", "abstract", "become", "gen",
 }
 
-# The math types are hand-written in `lib/ray/math.ts`, because chaining is
+# The math types are hand-written in `lib/gfx/math.ts`, because chaining is
 # what makes them worth having and a generator has nothing to say about
 # `a.add(b).scale(0.5)`. Everything else raylib carries is generated.
 HAND_TS = {"Vector2", "Vector3", "Vector4", "Matrix", "Color", "Rectangle"}
@@ -201,7 +233,7 @@ DENY = {
 # ---------------------------------------------------------------- hand-work
 
 class Hand:
-    """A member whose helper is written by hand in `runtime/ray.c`.
+    """A member whose helper is written by hand in `runtime/gfx.c`.
 
     Each is something the marshalling cannot say: an out-parameter that is
     really a length, a `char **` that is really an array of strings, a
@@ -219,7 +251,7 @@ class Hand:
 
 HAND = {
     # The window and the audio device, whose failure a program can act on and
-    # whose teardown has to survive a throw. `runtime/ray.c` registers the
+    # whose teardown has to survive a throw. `runtime/gfx.c` registers the
     # `atexit` that closes both, for the same reason `runtime/tui.c` does: a
     # program that throws past its own `closeWindow` otherwise leaves a window
     # up and, on X11, a grabbed pointer.
@@ -329,20 +361,22 @@ HAND = {
 #
 #   (module, member, api params, api ret, helper, doc)
 EXTRA_API = [
-    ("core", "pumpLoopUntil", ["Num"], "Void", "ts_loop_until",
-     "The event loop, pumped until a deadline in milliseconds on the same "
-     "clock as `performance.now`. This is what lets a frame loop and the rest "
-     "of a program share one thread without either giving anything up: a "
-     "readable socket wakes it the moment it arrives, and the deadline wins "
-     "otherwise. It is `runtime/async.c`'s rather than raylib's, and it is "
-     "declared here because `lib/ray/loop.ts` is what calls it; see "
-     "`src/rt/promise.rs` for the row that says it can leave loop work behind."),
+    ("core", "pumpLoop", ["Num"], "Void", "ts_loop_pump",
+     "The event loop, pumped for at most this many milliseconds. This is what "
+     "lets a frame loop and the rest of a program share one thread without "
+     "either giving anything up: a readable socket wakes it the moment the "
+     "byte arrives, a timer due sooner fires on time, and the budget wins "
+     "otherwise. A duration rather than a deadline, because `performance.now` "
+     "and the loop's own clock count from different moments and an instant "
+     "would have to say which. Zero is a drain and nothing else. It is "
+     "`runtime/async.c`'s rather than raylib's, and is declared here because "
+     "`lib/gfx/loop.ts` is what calls it."),
 ]
 
 # Extra members with no raylib entry point behind them: what a binding needs
 # and a C API written for C does not.
 EXTRA = [
-    ("core", "isWindowOpen", [], "Bool", "i32", [], "ts_ray_is_window_open",
+    ("core", "isWindowOpen", [], "Bool", "i32", [], "ts_gfx_is_window_open",
      "Whether a window is open, which `windowShouldClose` cannot answer before "
      "one is: raylib returns true there and a frame loop written against it "
      "would exit before it started."),
@@ -463,21 +497,21 @@ BANNER = {"core": "core", "rgestures": "core", "rcamera": "core",
           "models": "models", "audio": "audio"}
 
 
-def parse_decls(src):
-    out, module = [], "core"
+def parse_decls(src, fixed=None, marker="RLAPI"):
+    out, module = [], fixed or "core"
     pending = ""
     for line in strip_block_comments(src).splitlines():
         bm = re.search(r"\(Module:\s*(\w+)\)", line)
-        if bm:
+        if bm and fixed is None:
             module = BANNER.get(bm.group(1), module)
         stripped = line.strip()
         if pending:
             stripped = pending + " " + stripped
             pending = ""
-        elif not stripped.startswith("RLAPI "):
+        elif not stripped.startswith(marker + " "):
             continue
         else:
-            stripped = stripped[len("RLAPI "):]
+            stripped = stripped[len(marker) + 1:]
         # A declaration wrapped over two lines has no `;` on the first.
         head = stripped.split("//")[0].strip()
         if ";" not in head:
@@ -516,7 +550,7 @@ class Refuse(Exception):
 class Fn:
     def __init__(self, module, ret, rstar, const_ret, name, params, structs):
         self.module, self.name = module, name
-        self.cname = "ts_ray_" + snake(name)
+        self.cname = "ts_gfx_" + snake(name)
         self.member = rust_name(camel(name))
         self.structs = structs
         self.throws = False
@@ -525,6 +559,7 @@ class Fn:
         self.ts_params, self.ts_args, self.ts_pre, self.ts_post = [], [], [], []
         self.call, self.pre, self.post, self.body = [], [], [], []
         self.windows = 0
+        self.windowed_names = set()
         self.frees_box = None
         self.map_params(params)
         if name.startswith("Unload") and self.first_handle is not None:
@@ -571,7 +606,7 @@ class Fn:
                     self.ts_args.append(pname)
                 elif base == "Color":
                     self.push("i64", "Num", "int64_t", pname)
-                    self.call.append(f"tsi_ray_color({pname})")
+                    self.call.append(f"tsi_gfx_color({pname})")
                     self.ts_params.append((pname, "Color"))
                     self.ts_args.append(f"{pname}.rgba")
                 elif st is not None and st.kind == "value":
@@ -590,12 +625,18 @@ class Fn:
             if star != "*":
                 raise Refuse(f"parameter type {ctype}{star}")
             if base == "char":
-                # A `char *` raylib does not promise not to write to is an
-                # output buffer -- `TextCopy`, `TextAppend` -- and a TypeScript
-                # string is not one. Refusing it by the type is what keeps the
-                # next one raylib adds from silently writing into a `TsString`.
+                # A `char *` the callee may write to is a buffer, not a string:
+                # `GuiTextBox` edits one in place and `TextCopy` fills one. A
+                # `TsString` is immutable and handing one over would be a write
+                # into a value something else is holding, so it arrives as the
+                # `Uint8Array` it is. `textBuffer` in `lib/gfx/index.ts` is how
+                # one is made and read back.
                 if not const:
-                    raise Refuse("writes into the string it is given")
+                    self.push("ptr", "Bytes", "TsArray *", pname)
+                    self.call.append(f"(char *)tsi_gfx_data({pname})")
+                    self.ts_params.append((pname, "Uint8Array"))
+                    self.ts_args.append(pname)
+                    continue
                 self.push("ptr", "Str", "TsString *", pname)
                 self.call.append(f"tsi_cstr({pname})")
                 self.ts_params.append((pname, "string"))
@@ -610,7 +651,7 @@ class Fn:
             elif st is not None and st.all_float:
                 # An array of them is a run of floats and nothing converts.
                 self.push("ptr", "Prim<F32>", "TsArray *", pname)
-                self.call.append(f"({st.name} *)tsi_ray_data({pname})")
+                self.call.append(f"({st.name} *)tsi_gfx_data({pname})")
                 self.ts_params.append((pname, "Float32Array"))
                 self.ts_args.append(pname)
             elif st is not None:
@@ -618,7 +659,7 @@ class Fn:
             elif base in PTR_ELEM:
                 api, celem = PTR_ELEM[base]
                 self.push("ptr", api, "TsArray *", pname)
-                self.call.append(f"({celem} *)tsi_ray_data({pname})")
+                self.call.append(f"({celem} *)tsi_gfx_data({pname})")
                 self.ts_params.append((pname, TS_ARRAY[api]))
                 self.ts_args.append(pname)
             else:
@@ -627,8 +668,9 @@ class Fn:
     def value_in(self, st, pname):
         if st.windowed:
             self.push("ptr", "Prim<F64>", "TsArray *", pname)
+            self.windowed_names.add(st.name)
             self.pre.append(
-                f"    {st.name} {pname}_v = tsi_ray_read_{snake(st.name)}({pname});")
+                f"    {st.name} {pname}_v = tsi_gfx_read_{snake(st.name)}({pname});")
             self.call.append(f"{pname}_v")
             w = self.window()
             self.ts_pre.append(f"  T.pack{st.name}({pname}, {w});")
@@ -640,7 +682,7 @@ class Fn:
                 self.push("double" if cty in FLOATS else "i64", "Num",
                           "double" if cty in FLOATS else "int64_t", arg)
                 if cty == "Color":
-                    self.pre.append(f"    {pname}_v.{path} = tsi_ray_color({arg});")
+                    self.pre.append(f"    {pname}_v.{path} = tsi_gfx_color({arg});")
                     self.ts_args.append(f"{pname}.{ts_read(path)}.rgba")
                 else:
                     self.pre.append(f"    {pname}_v.{path} = ({cty}){arg};")
@@ -651,10 +693,11 @@ class Fn:
     def value_ptr(self, st, pname):
         """`T *` where raylib means one struct it may also write back."""
         self.push("ptr", "Prim<F64>", "TsArray *", pname)
+        self.windowed_names.add(st.name)
         self.pre.append(
-            f"    {st.name} {pname}_v = tsi_ray_read_{snake(st.name)}({pname});")
+            f"    {st.name} {pname}_v = tsi_gfx_read_{snake(st.name)}({pname});")
         self.call.append(f"&{pname}_v")
-        self.post.append(f"    tsi_ray_write_{snake(st.name)}({pname}, {pname}_v);")
+        self.post.append(f"    tsi_gfx_write_{snake(st.name)}({pname}, {pname}_v);")
         w = self.window()
         self.ts_pre.append(f"  T.pack{st.name}({pname}, {w});")
         self.ts_post.append(f"  T.unpack{st.name}({pname}, {w});")
@@ -676,11 +719,11 @@ class Fn:
                 self.c_ret, self.body = "void", [f"    {call};"]
                 # An `Unload` gives raylib back what it allocated; the box this
                 # shim put the struct in is what is left, and this is where it
-                # goes. `tsi_ray_unbox` frees only a pointer `tsi_ray_box`
+                # goes. `tsi_gfx_unbox` frees only a pointer `tsi_gfx_box`
                 # handed out, so an interior one from `modelMeshesAt` is left
                 # alone: it points into memory the model owns.
                 if self.frees_box:
-                    self.body.append(f"    tsi_ray_unbox({self.frees_box});")
+                    self.body.append(f"    tsi_gfx_unbox({self.frees_box});")
                 self.ts_ret_expr = None
             elif base == "bool":
                 self.rt_ret, self.api_ret, self.ts_ret = "i32", "Bool", "boolean"
@@ -697,7 +740,7 @@ class Fn:
             elif base == "Color":
                 self.rt_ret, self.api_ret, self.ts_ret = "i64", "Num", "Color"
                 self.c_ret = "int64_t"
-                self.body = [f"    return tsi_ray_color_out({call});"]
+                self.body = [f"    return tsi_gfx_color_out({call});"]
                 self.ts_ret_expr = "Color.of(%s)"
             elif st is not None and st.kind == "value":
                 self.rt_ret, self.api_ret, self.ts_ret = "void", "Void", st.name
@@ -708,10 +751,11 @@ class Fn:
                 # an argument it did not declare is the join this project
                 # exists to keep.
                 self.push("ptr", "Prim<F64>", "TsArray *", "out")
+                self.windowed_names.add(st.name)
                 body = [f"    {st.name} r = {call};"]
                 if fail:
-                    body.append(f'    if ({fail}) tsi_ray_fail("{self.name}");')
-                body.append(f"    tsi_ray_write_{snake(st.name)}(out, r);")
+                    body.append(f'    if ({fail}) tsi_gfx_fail("{self.name}");')
+                body.append(f"    tsi_gfx_write_{snake(st.name)}(out, r);")
                 self.body = body
                 self.ts_ret_expr = None
                 self.ts_out = st
@@ -720,8 +764,8 @@ class Fn:
                 self.c_ret = "int64_t"
                 body = [f"    {st.name} r = {call};"]
                 if fail:
-                    body.append(f'    if ({fail}) tsi_ray_fail("{self.name}");')
-                body.append("    return tsi_ray_box(&r, sizeof r);")
+                    body.append(f'    if ({fail}) tsi_gfx_fail("{self.name}");')
+                body.append("    return tsi_gfx_box(&r, sizeof r);")
                 self.body = body
                 self.ts_ret_expr = st.name + ".of(%s)"
             else:
@@ -729,7 +773,7 @@ class Fn:
         elif rstar == "*" and base == "char":
             self.rt_ret, self.api_ret, self.ts_ret = "ptr", "Str", "string"
             self.c_ret = "TsString *"
-            fn = "tsi_ray_str_owned" if self.name in OWNED else "tsi_ray_str"
+            fn = "tsi_gfx_str_owned" if self.name in OWNED else "tsi_gfx_str"
             self.body = [f"    return {fn}({call});"]
             self.ts_ret_expr = "%s"
         else:
@@ -748,7 +792,7 @@ class Field:
     points at an array of structs gets an `At` reading one of them.
 
     What a nested or interior pointer answers is **borrowed**: it points into
-    memory the outer handle owns, and `tsi_ray_unbox` will not free it. That is
+    memory the outer handle owns, and `tsi_gfx_unbox` will not free it. That is
     what makes `model.meshes[0]` safe to hold and `unloadMesh` on it merely as
     wrong as it is in C.
     """
@@ -798,14 +842,14 @@ def accessors(structs):
             base = ALIAS.get(ctype.replace("*", ""), ctype.replace("*", ""))
             star = "*" in ctype
             sub = structs.get(base)
-            cname = f"ts_ray_get_{snake(st.name)}_{snake(fname)}"
+            cname = f"ts_gfx_get_{snake(st.name)}_{snake(fname)}"
             recv = f"(({st.name} *)(intptr_t)h)"
             if not star and count > 1 and base in ("char", "unsigned char"):
                 out[module].append(Field(
                     st.name, fname, "str", base,
                     f"get{st.name}{fname[0].upper()}{fname[1:]}", ["Num"], "Str",
                     "ptr", ["i64"],
-                    [f"    return tsi_ray_str({recv}->{fname});"],
+                    [f"    return tsi_gfx_str({recv}->{fname});"],
                     f"TsString *{cname}(int64_t h)",
                     f"export function get{st.name}{fname[0].upper()}{fname[1:]}"
                     f"(v: {st.name}): string {{ return raw.get{st.name}"
@@ -827,7 +871,7 @@ def accessors(structs):
                     f"(v: {st.name}): {ts_ret} {{ return raw.get{st.name}"
                     f"{fname[0].upper()}{fname[1:]}(v.handle); }}"))
                 _ = cast
-                setter = f"ts_ray_set_{snake(st.name)}_{snake(fname)}"
+                setter = f"ts_gfx_set_{snake(st.name)}_{snake(fname)}"
                 mset = f"set{st.name}{fname[0].upper()}{fname[1:]}"
                 out[module].append(Field(
                     st.name, fname, "set", base, mset,
@@ -842,7 +886,7 @@ def accessors(structs):
                 out[module].append(Field(
                     st.name, fname, "win", base, f"get{st.name}{fname[0].upper()}{fname[1:]}",
                     ["Num", "(Prim<F64>)"], "Void", "void", ["i64", "ptr"],
-                    [f"    tsi_ray_write_{snake(sub.name)}(out, {recv}->{fname});"],
+                    [f"    tsi_gfx_write_{snake(sub.name)}(out, {recv}->{fname});"],
                     f"void {cname}(int64_t h, TsArray *out)",
                     f"export function get{st.name}{fname[0].upper()}{fname[1:]}"
                     f"(v: {st.name}): {sub.name} {{ raw.get{st.name}"
@@ -866,7 +910,7 @@ def accessors(structs):
                         st.name, fname, "win_at", base, member,
                         ["Num", "Num", "(Prim<F64>)"], "Void", "void",
                         ["i64", "i64", "ptr"],
-                        [f"    tsi_ray_write_{snake(sub.name)}(out, {recv}->{fname}[i]);"],
+                        [f"    tsi_gfx_write_{snake(sub.name)}(out, {recv}->{fname}[i]);"],
                         f"void {at}(int64_t h, int64_t i, TsArray *out)",
                         f"export function {member}(v: {st.name}, i: number): "
                         f"{sub.name} {{ raw.{member}(v.handle, i, RW); "
@@ -899,23 +943,25 @@ def c_signature(fn):
     return f"{fn.c_ret}{'' if fn.c_ret.endswith('*') else ' '}{fn.cname}({ps})"
 
 
-def emit_c(module, structs, built, fields, first):
+def emit_c(module, structs, used, built, fields, first):
     out = [
-        f"// `tsllvm:ray/{module}`, one wrapper per raylib entry point in it.",
+        f"// `tsllvm:gfx/{module}`, one wrapper per raylib entry point in it.",
         "//",
         "// Written by `runtime/vendor/raylib/genshim.py` from `raylib.h`, which is",
         "// the only place to change any of it: the same parse writes the member",
         "// table, the runtime table and the TypeScript over them, so the four cannot",
-        "// disagree about arity. `runtime/ray.c` beside this is the hand-written",
-        "// half, and `runtime/ray.h` carries what they share.",
+        "// disagree about arity. `runtime/gfx.c` beside this is the hand-written",
+        "// half, and `runtime/gfx.h` carries what they share.",
         "//",
         "// The marshalling is described at the top of the generator. In short: a",
         "// value struct arrives flattened or through a `Float64Array` window and",
         "// leaves through one, a `Color` is one `i64` as 0xRRGGBBAA, and anything",
         "// holding a pointer of its own is malloc\'d once and travels as an `i64`.",
-        '#include "ray.h"',
+        '#include "gfx.h"',
         "",
     ]
+    if module == "gui":
+        out.insert(-1, '#include "raygui.h"')
     if first:
         out += [
             "// The window each value struct travels through, read and written field by",
@@ -923,35 +969,34 @@ def emit_c(module, structs, built, fields, first):
             "// mix of `float` and `int`, so the conversion is the point of it.",
             "",
         ]
-        for st in sorted((s for s in structs.values() if s.kind == "value"),
-                         key=lambda s: s.name):
+        for st in windowed_structs(structs, used):
             n = snake(st.name)
             if st.name == "Color":
                 out += [
-                    "Color tsi_ray_read_color(const TsArray *w) {",
-                    "    return tsi_ray_color((int64_t)*tsi_ray_window(w, 1));",
+                    "Color tsi_gfx_read_color(const TsArray *w) {",
+                    "    return tsi_gfx_color((int64_t)*tsi_gfx_window(w, 1));",
                     "}",
                     "",
-                    "void tsi_ray_write_color(TsArray *w, Color v) {",
-                    "    *tsi_ray_window_mut(w, 1) = (double)tsi_ray_color_out(v);",
+                    "void tsi_gfx_write_color(TsArray *w, Color v) {",
+                    "    *tsi_gfx_window_mut(w, 1) = (double)tsi_gfx_color_out(v);",
                     "}",
                     "",
                 ]
                 continue
-            out.append(f"{st.name} tsi_ray_read_{n}(const TsArray *w) {{")
-            out.append(f"    const double *d = tsi_ray_window(w, {len(st.leaves)});")
+            out.append(f"{st.name} tsi_gfx_read_{n}(const TsArray *w) {{")
+            out.append(f"    const double *d = tsi_gfx_window(w, {len(st.leaves)});")
             out.append(f"    {st.name} v;")
             for i, (path, cty) in enumerate(st.leaves):
-                out.append(f"    v.{path} = tsi_ray_color((int64_t)d[{i}]);"
+                out.append(f"    v.{path} = tsi_gfx_color((int64_t)d[{i}]);"
                            if cty == "Color" else
                            f"    v.{path} = ({cty})d[{i}];")
             out.append("    return v;")
             out.append("}")
             out.append("")
-            out.append(f"void tsi_ray_write_{n}(TsArray *w, {st.name} v) {{")
-            out.append(f"    double *d = tsi_ray_window_mut(w, {len(st.leaves)});")
+            out.append(f"void tsi_gfx_write_{n}(TsArray *w, {st.name} v) {{")
+            out.append(f"    double *d = tsi_gfx_window_mut(w, {len(st.leaves)});")
             for i, (path, cty) in enumerate(st.leaves):
-                out.append(f"    d[{i}] = (double)tsi_ray_color_out(v.{path});"
+                out.append(f"    d[{i}] = (double)tsi_gfx_color_out(v.{path});"
                            if cty == "Color" else
                            f"    d[{i}] = (double)v.{path};")
             out.append("}")
@@ -975,68 +1020,83 @@ def emit_c(module, structs, built, fields, first):
     return "\n".join(out)
 
 
-def emit_gfx_h(structs):
+def windowed_structs(structs, used):
+    return sorted((s for s in structs.values()
+                   if s.kind == "value" and s.name in used),
+                  key=lambda s: s.name)
+
+
+def emit_gfx_h(structs, used):
     out = [
-        "// What the halves of `tsllvm:ray` share.",
+        "// What the halves of `tsllvm:gfx` share.",
         "//",
         "// The window readers and writers are generated, one pair per value struct;",
-        "// everything else here is `runtime/ray.c`\'s and is written by hand.",
-        "#ifndef TS_RAY_H",
-        "#define TS_RAY_H",
+        "// everything else here is `runtime/gfx.c`\'s and is written by hand.",
+        "#ifndef TS_GFX_H",
+        "#define TS_GFX_H",
         "",
         '#include "rt.h"',
         '#include "text.h"',
         "",
         '#include "raylib.h"',
         "",
+        "// Which profile `rlgl.h` declares against. raylib\'s own units are",
+        "// compiled with this on the command line; the shim is one of this",
+        "// project\'s and is not, so it is said here rather than in",
+        "// `src/main.rs`, where it would have to be repeated for the ABI",
+        "// check as well as for the build.",
+        "#ifndef GRAPHICS_API_OPENGL_33",
+        "#define GRAPHICS_API_OPENGL_33 1",
+        "#endif",
+        '#include "rlgl.h"',
+        "",
         "#include <stdint.h>",
         "",
         "// A `Color` is 0xRRGGBBAA in one `i64`, in both directions. The order is",
-        "// picked once here and `lib/ray/math.ts` writes the same one.",
-        "Color tsi_ray_color(int64_t rgba);",
-        "int64_t tsi_ray_color_out(Color c);",
+        "// picked once here and `lib/gfx/math.ts` writes the same one.",
+        "Color tsi_gfx_color(int64_t rgba);",
+        "int64_t tsi_gfx_color_out(Color c);",
         "",
         "// A struct raylib holds by value but that holds a pointer of its own, kept",
         "// where a pointer can point at it. `RL_MALLOC` rather than `ts_alloc`,",
         "// because raylib\'s own `Unload*` frees what it holds and the block has to",
         "// outlive the call that made it.",
-        "int64_t tsi_ray_box(const void *v, size_t n);",
+        "int64_t tsi_gfx_box(const void *v, size_t n);",
         "",
-        "// The other end. Frees only a pointer `tsi_ray_box` handed out, so a",
+        "// The other end. Frees only a pointer `tsi_gfx_box` handed out, so a",
         "// borrowed interior one -- `model.meshes[0]`, `sound.stream` -- survives",
         "// being passed to the `unload` raylib names for its type. That is what",
         "// makes every handle a program can hold safe to unload exactly once.",
-        "void tsi_ray_unbox(int64_t h);",
+        "void tsi_gfx_unbox(int64_t h);",
         "",
         "// The `Float64Array` a value struct travels through, checked for length.",
-        "const double *tsi_ray_window(const TsArray *w, int64_t n);",
-        "double *tsi_ray_window_mut(TsArray *w, int64_t n);",
+        "const double *tsi_gfx_window(const TsArray *w, int64_t n);",
+        "double *tsi_gfx_window_mut(TsArray *w, int64_t n);",
         "",
         "// A typed array\'s payload, for the runs of bytes and floats raylib takes.",
-        "void *tsi_ray_data(TsArray *a);",
+        "void *tsi_gfx_data(TsArray *a);",
         "",
         "// raylib\'s answer as a string. `_owned` frees what it copied, which is what",
         "// a non-const `char *` from raylib means.",
-        "TsString *tsi_ray_str(const char *s);",
-        "TsString *tsi_ray_str_owned(char *s);",
+        "TsString *tsi_gfx_str(const char *s);",
+        "TsString *tsi_gfx_str_owned(char *s);",
         "",
         "// A loader that did not load, named.",
-        "[[noreturn]] void tsi_ray_fail(const char *what);",
+        "[[noreturn]] void tsi_gfx_fail(const char *what);",
         "",
     ]
-    for st in sorted((s for s in structs.values() if s.kind == "value"),
-                     key=lambda s: s.name):
+    for st in windowed_structs(structs, used):
         n = snake(st.name)
-        out.append(f"{st.name} tsi_ray_read_{n}(const TsArray *w);")
-        out.append(f"void tsi_ray_write_{n}(TsArray *w, {st.name} v);")
+        out.append(f"{st.name} tsi_gfx_read_{n}(const TsArray *w);")
+        out.append(f"void tsi_gfx_write_{n}(TsArray *w, {st.name} v);")
     out += ["", "#endif", ""]
     return "\n".join(out)
 
 
-RT_HEAD = """//! `tsllvm:ray/{module}`, over raylib\'s {module} module.
+RT_HEAD = """//! `tsllvm:gfx/{module}`, over raylib\'s {module} module.
 //!
 //! Generated by `runtime/vendor/raylib/genshim.py`; edit that, not this. The
-//! same parse writes `src/api/ray/{module}.rs` and `runtime/ray_{module}.c`,
+//! same parse writes `src/api/gfx/{module}.rs` and `runtime/gfx_{module}.c`,
 //! which is what keeps a member\'s arity and its helper\'s arity one number.
 //!
 //! `NONE` marks the ones that can throw, which is every loader: a texture that
@@ -1046,7 +1106,7 @@ RT_HEAD = """//! `tsllvm:ray/{module}`, over raylib\'s {module} module.
 //! to spend.
 //!
 //! None of them is `LOOP`. raylib leaves no work behind for the event loop to
-//! come back to; the frame loop is `lib/ray/loop.ts` over `setTimeout`, so what
+//! come back to; the frame loop is `lib/gfx/loop.ts` over `setTimeout`, so what
 //! drives a frame is the loop the program already had.
 
 use super::super::{{Flag, Rt, rt}};
@@ -1063,7 +1123,7 @@ def emit_rt(module, built, hand, extra, fields):
         rows.append(f'    rt("{fn.cname}", "{fn.rt_ret}", &[{ps}], {flag}),')
     for cname, h in hand:
         ps = ", ".join(f'"{p}"' for p in h.rt_params)
-        rows.append(f'    rt("ts_ray_{snake(cname)}", "{h.rt_ret}", &[{ps}], Flag::NONE),')
+        rows.append(f'    rt("ts_gfx_{snake(cname)}", "{h.rt_ret}", &[{ps}], Flag::NONE),')
     for cname, ret, params in extra:
         ps = ", ".join(f'"{p}"' for p in params)
         rows.append(f'    rt("{cname}", "{ret}", &[{ps}], Flag::NOUNWIND),')
@@ -1075,11 +1135,11 @@ def emit_rt(module, built, hand, extra, fields):
     return RT_HEAD.format(module=module) + "\n".join(rows) + "\n];\n"
 
 
-API_HEAD = """//! `tsllvm:ray/{module}`: raylib\'s {module} module, whole.
+API_HEAD = """//! `tsllvm:gfx/{module}`: raylib\'s {module} module, whole.
 //!
 //! Generated by `runtime/vendor/raylib/genshim.py` from `raylib.h`; edit the
-//! generator, never this. The same parse writes `src/rt/ray/{module}.rs` and
-//! `runtime/ray_{module}.c`, so a member, its helper and the wrapper behind it
+//! generator, never this. The same parse writes `src/rt/gfx/{module}.rs` and
+//! `runtime/gfx_{module}.c`, so a member, its helper and the wrapper behind it
 //! agree about arity by construction rather than by review.
 //!
 //! **This is not node\'s surface**, so nothing here is checked against node and
@@ -1089,13 +1149,13 @@ API_HEAD = """//! `tsllvm:ray/{module}`: raylib\'s {module} module, whole.
 //!
 //! This is the table, and it takes what a table can spell: doubles, packed
 //! colours, `Float64Array` windows and `i64` handles. What a program is meant
-//! to write against is `tsllvm:ray`, the TypeScript over it in `lib/ray/`,
+//! to write against is `tsllvm:gfx`, the TypeScript over it in `lib/gfx/`,
 //! where a `Vector2` is a class and a `Color` is a class and neither allocates.
 
 use super::super::*;
 
 members! {{
-    "tsllvm:ray/{module}" {{
+    "tsllvm:gfx/raw/{module}" {{
 """
 
 
@@ -1113,7 +1173,7 @@ def emit_api(module, built, hand, extra, refused, fields):
         rows.append(
             f"        fn {h.member}({', '.join(tt(p) for p in h.api)})"
             f" -> {tt(h.ret)} =\n"
-            f'            Lower::Rt("ts_ray_{snake(cname)}", &[{args}]);')
+            f'            Lower::Rt("ts_gfx_{snake(cname)}", &[{args}]);')
     for _m, member, params, ret, _r, _p, cname, doc in extra:
         args = ", ".join(f"At({i})" for i in range(len(params)))
         rows.append(
@@ -1219,7 +1279,7 @@ def emit_types(structs):
         "// `unload` is raylib's own `Unload*`; there is no collector behind it,",
         "// exactly as there is none behind raylib in C.",
         "",
-        "import { Color, Matrix, Rectangle, Vector2, Vector3, Vector4 } from \"./math\";",
+        "import { Color, Matrix, Rectangle, Vector2, Vector3, Vector4 } from \"../math\";",
         "",
         "export { Color, Matrix, Rectangle, Vector2, Vector3, Vector4 };",
         "",
@@ -1325,7 +1385,7 @@ TS_HEAD = """// raylib\'s {module} module, in TypeScript.
 // window per call would be an allocation per call; nothing here is re-entrant,
 // which is true of raylib itself.
 
-import * as raw from "tsllvm:ray/{module}";
+import * as raw from "tsllvm:gfx/raw/{module}";
 import * as T from "./types";
 """
 
@@ -1343,7 +1403,7 @@ def emit_ts(module, structs, built, hand, extra, fields, max_windows):
     maths = sorted(n for n in seen if n in HAND_TS)
     used = sorted(n for n in seen if n in structs and n not in HAND_TS)
     if maths:
-        out.append("import { " + ", ".join(maths) + " } from \"./math\";")
+        out.append("import { " + ", ".join(maths) + " } from \"../math\";")
     if used:
         out.append("import { " + ", ".join(used) + " } from \"./types\";")
     if maths or used:
@@ -1456,9 +1516,17 @@ def resolve(expr):
 
 def main():
     src = open(HEADER, encoding="utf-8", errors="replace").read()
-    structs = parse_structs(strip_comments(src))
+    sources = {h: open(h, encoding="utf-8", errors="replace").read()
+               for h, _f, _m in HEADERS}
+    # One struct table across every header, because rlgl and raygui both take
+    # raylib's: `GuiButton(Rectangle, const char *)` is the same `Rectangle`.
+    structs = {}
+    for text in sources.values():
+        structs.update(parse_structs(strip_comments(text)))
     classify(structs)
-    decls = parse_decls(src)
+    decls = []
+    for h, fixed, marker in HEADERS:
+        decls += parse_decls(sources[h], fixed, marker)
 
     built = {m: [] for m in MODULES}
     refused = {m: [] for m in MODULES}
@@ -1481,23 +1549,31 @@ def main():
             refused[module].append((name, f"not yet bound: {e}"))
 
     fields = accessors(structs)
-    write("runtime/ray.h", emit_gfx_h(structs))
-    write("lib/ray/types.ts", emit_types(structs))
-    write("lib/ray/consts.ts", emit_consts(src))
+    used = set()
+    for m in MODULES:
+        for fn in built[m]:
+            used |= fn.windowed_names
+        for f in fields[m]:
+            if f.kind in ("win", "win_at"):
+                used.add(ALIAS.get(f.ctype, f.ctype))
+    write("runtime/gfx.h", emit_gfx_h(structs, used))
+    write("lib/gfx/raw/types.ts", emit_types(structs))
+    write("lib/gfx/raw/consts.ts", emit_consts(src))
     for i, m in enumerate(MODULES):
         hand = sorted(((c, h) for c, h in HAND.items() if h.module == m),
                       key=lambda p: p[0])
         extra = [e for e in EXTRA if e[0] == m]
-        write(f"runtime/ray_{m}.c", emit_c(m, structs, built[m], fields[m], i == 0))
-        write(f"src/rt/ray/{m}.rs",
+        write(f"runtime/gfx_{m}.c",
+              emit_c(m, structs, used, built[m], fields[m], i == 0))
+        write(f"src/rt/gfx/{m}.rs",
               emit_rt(m, built[m], hand,
                       [(e[6], e[4], e[5]) for e in extra], fields[m]))
-        write(f"src/api/ray/{m}.rs",
+        write(f"src/api/gfx/{m}.rs",
               emit_api(m, built[m], hand, extra, refused[m], fields[m]))
-        write(f"lib/ray/{m}.ts",
+        write(f"lib/gfx/raw/{m}.ts",
               emit_ts(m, structs, built[m], hand, extra, fields[m], windows[m]))
-    write("src/rt/ray/mod.rs", emit_mod("rt"))
-    write("src/api/ray/mod.rs", emit_mod("api"))
+    write("src/rt/gfx/mod.rs", emit_mod("rt"))
+    write("src/api/gfx/mod.rs", emit_mod("api"))
 
     for m in MODULES:
         names = [fn.member for fn in built[m]]
@@ -1505,7 +1581,7 @@ def main():
         names += [f.member for f in fields[m]]
         dup = sorted({n for n in names if names.count(n) > 1})
         if dup:
-            sys.exit(f"tsllvm:ray/{m} declares these twice: {', '.join(dup)}")
+            sys.exit(f"tsllvm:gfx/{m} declares these twice: {', '.join(dup)}")
 
     left = sum(len(v) for v in refused.values())
     acc = sum(len(v) for v in fields.values())
@@ -1520,19 +1596,19 @@ def main():
 
 
 MOD_HEAD = {
-    "rt": """//! The runtime\'s side of `tsllvm:ray`, one file per capability.
+    "rt": """//! The runtime\'s side of `tsllvm:gfx`, one file per capability.
 //!
 //! Six files rather than one, matching the six surfaces a program imports and
 //! the six units in `runtime/`. Every one of them is generated by
 //! `runtime/vendor/raylib/genshim.py`; this is the only hand-written line.
 """,
-    "api": """//! `tsllvm:ray`: raylib, bound whole.
+    "api": """//! `tsllvm:gfx`: raylib, bound whole.
 //!
 //! Six surfaces split by what a program is doing rather than by raylib\'s own
 //! file layout, one file each, all generated by
 //! `runtime/vendor/raylib/genshim.py` from `raylib.h`.
 //!
-//! What a program imports is `tsllvm:ray`, which is TypeScript in `lib/ray/`
+//! What a program imports is `tsllvm:gfx`, which is TypeScript in `lib/gfx/`
 //! compiled with the program: this is the boundary underneath it.
 """,
 }

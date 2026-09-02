@@ -674,7 +674,7 @@ mod events;
 mod filehandle;
 mod fs;
 mod fs_promises;
-pub mod ray;
+pub mod gfx;
 mod globals;
 mod globalthis;
 mod http;
@@ -784,12 +784,14 @@ static TABLES: &[&[Member]] = &[
     text::MEMBERS,
     tls::MEMBERS,
     tty::MEMBERS,
-    ray::core::MEMBERS,
-    ray::shapes::MEMBERS,
-    ray::textures::MEMBERS,
-    ray::text::MEMBERS,
-    ray::models::MEMBERS,
-    ray::audio::MEMBERS,
+    gfx::core::MEMBERS,
+    gfx::shapes::MEMBERS,
+    gfx::textures::MEMBERS,
+    gfx::text::MEMBERS,
+    gfx::models::MEMBERS,
+    gfx::audio::MEMBERS,
+    gfx::gl::MEMBERS,
+    gfx::gui::MEMBERS,
     tui::MEMBERS,
     url::MEMBERS,
     util::MEMBERS,
@@ -860,18 +862,27 @@ pub static MODULES: &[&str] = &[
     // gives it one.
     "tsllvm:tui",
     // raylib, split by what a program is doing rather than by raylib's own
-    // file layout. These are the table: doubles, packed colours, `Float64Array`
-    // windows and `i64` handles, which is all a table can spell. `tsllvm:ray`
-    // in `LIBRARIES` is the TypeScript over them and is what a program is meant
-    // to import; these six are underneath it and are not hidden, because a
-    // binding whose lower half a program may not reach is one it cannot escape
-    // from when the upper half is wrong.
-    "tsllvm:ray/core",
-    "tsllvm:ray/shapes",
-    "tsllvm:ray/textures",
-    "tsllvm:ray/text",
-    "tsllvm:ray/models",
-    "tsllvm:ray/audio",
+    // file layout. These are the boundary and their names say so: doubles,
+    // packed colours, `Float64Array` windows and `i64` handles, which is all a
+    // table can spell.
+    //
+    // What a program imports is `tsllvm:gfx`, the TypeScript in `lib/gfx/`,
+    // where a texture is a class with a `draw` method and a colour is a class
+    // that does not allocate. `tsllvm:gfx/raylib` is the same surface under
+    // raylib's own C names, one function per entry point, so a raylib example
+    // ports across without being rewritten. These eight are under both, and
+    // they are reachable rather than hidden: a binding whose lower half a
+    // program may not reach is one it cannot escape from when the upper half
+    // turns out to be wrong.
+    "tsllvm:gfx/raw/core",
+    "tsllvm:gfx/raw/shapes",
+    "tsllvm:gfx/raw/textures",
+    "tsllvm:gfx/raw/text",
+    "tsllvm:gfx/raw/models",
+    "tsllvm:gfx/raw/audio",
+    // rlgl, raylib's own OpenGL abstraction, and raygui, its immediate-mode UI.
+    "tsllvm:gfx/raw/gl",
+    "tsllvm:gfx/raw/gui",
     // A pseudoterminal and a child on the far end of it, which node has no
     // surface for at all: a terminal pane in a TUI needs one, and
     // `child_process` cannot give a child a controlling terminal.
@@ -1379,9 +1390,18 @@ pub static LIBRARIES: &[(&str, &str)] = &[
     // `a.add(b).scale(0.5)` costs what the scalars cost; that measurement is
     // what decided against making raylib's 35 structs builtin types, each of
     // which would have carried a dup/drop pair and so been a heap object.
-    ("tsllvm:ray", "lib/ray/index.ts"),
-    ("tsllvm:ray/math", "lib/ray/math.ts"),
-    ("tsllvm:ray/loop", "lib/ray/loop.ts"),
+    // The surface a program is meant to write against: raylib's capability
+    // under TypeScript's own idioms, where a texture draws itself and a
+    // checkbox answers a boolean instead of writing through a pointer.
+    ("tsllvm:gfx", "lib/gfx/index.ts"),
+    // The same capability under raylib's own C names, one function per entry
+    // point, generated. This is what a raylib example ports onto.
+    ("tsllvm:gfx/raylib", "lib/gfx/raylib.ts"),
+    ("tsllvm:gfx/math", "lib/gfx/math.ts"),
+    ("tsllvm:gfx/loop", "lib/gfx/loop.ts"),
+    // raygui, as an immediate-mode UI a TypeScript program can actually write:
+    // `if (gui.button(r, "Save"))` rather than an `int *` out-parameter.
+    ("tsllvm:gfx/gui", "lib/gfx/gui.ts"),
 ];
 
 /// Every name in this namespace, for the error that follows one that is not.

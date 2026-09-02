@@ -821,14 +821,31 @@ double ts_umask(double m, int64_t given) {
 // Seconds this process has been running, fractional, which is what node
 // answers. The monotonic clock rather than the wall one, so setting the system
 // time does not move it.
+// When this process started, on both clocks, latched together before `main`.
+//
+// A constructor and not a lazy first call. Latching on first use made
+// `performance.now()` answer nearly zero whenever it was first asked rather
+// than milliseconds since the process began, and it latched the two clocks at
+// two different moments, so `performance.timeOrigin + performance.now()` and
+// `Date.now()` disagreed by however long the program had been running in
+// between. Node reads both at startup and so does this.
+static double t_mono_s;
+static double t_wall_ms;
+
+__attribute__((constructor)) static void tsi_clock_origin(void) {
+  struct timespec m;
+  struct timespec w;
+  clock_gettime(CLOCK_MONOTONIC, &m);
+  clock_gettime(CLOCK_REALTIME, &w);
+  t_mono_s = (double)m.tv_sec + (double)m.tv_nsec / 1e9;
+  t_wall_ms = (double)w.tv_sec * 1e3 + (double)w.tv_nsec / 1e6;
+}
+
 static double start_mono_s(void) {
-  static double t0 = -1;
-  if (t0 < 0) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    t0 = (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
-  }
-  return t0;
+  // A constructor in another translation unit may have asked first, which is
+  // the one case the latch above has not run yet.
+  if (t_mono_s == 0) tsi_clock_origin();
+  return t_mono_s;
 }
 
 // The wall clock at the same instant, which is what `performance.timeOrigin`
@@ -837,13 +854,8 @@ static double start_mono_s(void) {
 // epoch, and the wall one has an epoch and can be moved. Node reads both once
 // at startup for exactly this pair.
 static double start_wall_ms(void) {
-  static double t0 = -1;
-  if (t0 < 0) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    t0 = (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
-  }
-  return t0;
+  if (t_wall_ms == 0) tsi_clock_origin();
+  return t_wall_ms;
 }
 
 // The origin is taken before the reading and not after. Taken after, the first

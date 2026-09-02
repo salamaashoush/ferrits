@@ -1543,7 +1543,8 @@ static void pump_once(int block) {
   fire_one_timer();
 }
 
-// The loop, pumped until a deadline, waiting for whatever comes first.
+// The loop, pumped for at most this many milliseconds, waiting for whatever
+// comes first.
 //
 // This is what makes a frame loop coexist with the rest of a program without
 // either of them giving anything up, and the two things it is not are the
@@ -1553,11 +1554,18 @@ static void pump_once(int block) {
 //     does, because the wait is `epoll` on the loop's own descriptors with the
 //     frame deadline as its timeout. A `fetch` in flight while a game renders
 //     completes at its own latency, not at the next frame.
-//   * **Not paced by a timer.** The deadline is the caller's: at the monitor's
-//     refresh rate it comes from `GetMonitorRefreshRate`, and a caller that
-//     wants every frame the GPU will give passes the time now, which makes
+//   * **Not paced by a timer.** How long to wait is the caller's: at the
+//     monitor's refresh rate it comes from `GetMonitorRefreshRate`, and a
+//     caller that wants every frame the GPU will give passes zero, which makes
 //     this a drain and nothing else. `setTimeout` clamps to a millisecond and
 //     could not express 6.94 ms at 144 Hz; this is a `double` throughout.
+//
+// A duration rather than an instant, and that is not a detail: `performance.now`
+// counts from the process starting and `CLOCK_MONOTONIC` counts from the
+// machine booting, so an absolute deadline would have to name which clock it
+// was on. It was written that way first, the two epochs were days apart, every
+// deadline was already in the past, and a sixty-frame budget ran at four
+// thousand. A duration has one clock in it and cannot be read wrong.
 //
 // The last millisecond is a `nanosleep` rather than an `epoll_wait`, because
 // epoll takes whole milliseconds and rounds a fractional wait up: at 144 Hz
@@ -1568,8 +1576,9 @@ static void pump_once(int block) {
 // The bound on the microtask drain is what stops a microtask that queues a
 // microtask from holding a frame for ever. Reaching it drops nothing: what is
 // left is still queued and gets the next frame.
-void ts_loop_until(double deadline_ms) {
+void ts_loop_pump(double ms) {
   TsLoop *lp = cur_loop();
+  const double deadline_ms = now_ms_f() + (ms > 0 ? ms : 0);
   for (;;) {
     for (int i = 0; i < 1024 && (lp->tick_head || lp->ready_head); i++) {
       pump_once(0);
