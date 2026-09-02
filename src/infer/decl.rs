@@ -3300,6 +3300,27 @@ impl<'a> Infer<'a> {
                     "NoInfer" => return arg(self, 0),
                     _ => {}
                 }
+                // Three the platform declares and this cannot represent, which
+                // "unknown type" said nothing useful about: the name is known,
+                // and what it is, is the reason. A refusal naming the
+                // construct is the contract, and naming what to write instead
+                // is the half that makes it actionable.
+                let refused = match n.as_str() {
+                    "Function" => Some(
+                        "`Function` is callable with any arguments and answers `any`,                          which has no static layout here; write the signature the                          value actually has, as `(a: string) => number`",
+                    ),
+                    "PropertyKey" => Some(
+                        "`PropertyKey` is `string | number | symbol`, and a symbol has no                          representation here; a record's key is a string, so `string` is                          what this position holds",
+                    ),
+                    "ArrayBufferView" => Some(
+                        "`ArrayBufferView` is every typed array and `DataView`, which is                          thirteen shapes and more tags than a cell has; name the width                          the value has, as `Uint8Array`",
+                    ),
+                    _ => None,
+                };
+                if let Some(why) = refused {
+                    self.err(r.span, why);
+                    return Ty::Error;
+                }
                 self.err(r.span, format!("unknown type `{n}`"));
                 Ty::Error
             }
