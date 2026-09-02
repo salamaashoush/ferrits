@@ -78,4 +78,24 @@ function lookup(multi: boolean, k: string): string {
 console.log(lookup(false, "a"), lookup(true, "a"));
 console.log(lookup(false, "zz"), lookup(true, "zz"), lookup(true, "b"));
 
+// And the literals written straight into the annotation, where which member a
+// record literal is going to be is what its property values were written as.
+// The layout rule above says nothing here, a record having none, so taking the
+// first member reported `expected string, found string[]` at every property.
+function inline(multi: boolean, k: string): string {
+  const table: Record<string, string> | Record<string, string[]> = multi
+    ? { a: ["x", "y"], b: ["z"] }
+    : { a: "x", b: "z" };
+  const got = table[k];
+  return got === undefined ? "none" : Array.isArray(got) ? got.join("+") : got;
+}
+
+console.log(inline(false, "a"), inline(true, "a"), inline(true, "zz"));
+
+// Writing through one is refused. `tsc` takes `results[name] = []` on this
+// type, the write being checked against the union rather than against what the
+// cell turns out to hold, and there is no store to emit for the half where the
+// value does not fit: a `string[]` into the map of strings is a wrong store
+// rather than a wrong type.
+
 export {};

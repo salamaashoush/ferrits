@@ -161,6 +161,52 @@ impl<'a> Infer<'a> {
             if let Some(m) = exact.or_else(covers) {
                 return Some(m.clone());
             }
+            // Several record members and one literal, where the layouts above
+            // said nothing because a record has none. What the property values
+            // were written as is what says which: `{ a: ["x"] }` against
+            // `Record<string, string> | Record<string, string[]>` is the second,
+            // and taking the first reported `expected string, found string[]`
+            // at every property.
+            //
+            // Read from the syntax for the reason the array rule below is:
+            // this runs before the expression is typed, and typing it is what
+            // the hint is for.
+            let vals: Vec<&Expression<'a>> = o
+                .properties
+                .iter()
+                .filter_map(|p| match p {
+                    ObjectPropertyKind::ObjectProperty(prop) => Some(&prop.value),
+                    _ => None,
+                })
+                .collect();
+            let shaped = |x: &Expression<'a>| match x {
+                Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => Some("string"),
+                Expression::NumericLiteral(_) => Some("number"),
+                Expression::BooleanLiteral(_) => Some("boolean"),
+                Expression::ArrayExpression(_) => Some("array"),
+                Expression::ObjectExpression(_) => Some("object"),
+                _ => None,
+            };
+            let mut kinds = vals.iter().map(|v| shaped(v));
+            if let Some(Some(first)) = kinds.next() {
+                if !vals.is_empty() && kinds.all(|k| k == Some(first)) {
+                    let fits = |v: &Ty| {
+                        matches!(
+                            (first, v.inner()),
+                            ("string", Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+                                | ("number", Ty::Num | Ty::NumSet(_))
+                                | ("boolean", Ty::Bool | Ty::BoolLit(_))
+                                | ("array", Ty::Array(_) | Ty::Tuple(_))
+                                | ("object", Ty::Dict(_) | Ty::Shape(_))
+                        )
+                    };
+                    let hit =
+                        members.iter().find(|m| matches!(m, Ty::Dict(v) if fits(v)));
+                    if let Some(m) = hit {
+                        return Some(m.clone());
+                    }
+                }
+            }
         }
         // The same question for an array literal: several array members and
         // one literal, and what it wrote is what says which. Taking the first
