@@ -386,6 +386,9 @@ impl<'a> Builder<'a> {
         // Before the member walk below, because the receiver of `bind` is
         // `c.m`, and a method read on its own is not a place this can load
         // from: it is the closure this makes.
+        if let Some(v) = self.call_or_apply_method(c, &ty, repr)? {
+            return Ok(v);
+        }
         if let Some(v) = self.bind_method(c)? {
             return Ok(v);
         }
@@ -1162,6 +1165,75 @@ impl<'a> Builder<'a> {
     /// than directly.
     /// `c.m.bind(c)`, as a closure over the receiver.
     ///
+    /// `c.m.call(recv, ...)` and `c.m.apply(recv, [...])`, lowered as the
+    /// method call they are. Neither makes a value: `c.m` alone is the method
+    /// with no receiver, and these put one back before calling, so what comes
+    /// out is `recv.m(...)` written another way.
+    fn call_or_apply_method(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        ty: &Ty,
+        repr: Repr,
+    ) -> R<Option<(RValue, Ty, Repr)>> {
+        let Expression::StaticMemberExpression(outer) = &c.callee else { return Ok(None) };
+        let how = outer.property.name.as_str();
+        if how != "call" && how != "apply" {
+            return Ok(None);
+        }
+        let Expression::StaticMemberExpression(inner) = &outer.object else { return Ok(None) };
+        let Ty::Class(cls) = self.node_ty(inner.object.node_id()).inner().clone() else {
+            return Ok(None);
+        };
+        let name = inner.property.name.as_str().to_string();
+        let Some(sig) = self.a.classes.get(&cls).and_then(|ci| ci.methods.get(&name)).cloned()
+        else {
+            return Ok(None);
+        };
+        let Some(first) = c.arguments.first().and_then(|a| a.as_expression()) else {
+            return Ok(None);
+        };
+        let (rrv, rty, rr) = self.expr(first)?;
+        let recv = self.materialise(rrv, rty, rr);
+        let mut args = vec![recv.clone()];
+        let given;
+        if how == "call" {
+            let rest: Vec<&'a Expression<'a>> =
+                c.arguments[1..].iter().filter_map(|a| a.as_expression()).collect();
+            given = rest.len();
+            for (e, (want, wr)) in rest.iter().zip(sig.params.iter().zip(&sig.param_repr)) {
+                let (rv, t, r) = self.expr_as(e, want, *wr)?;
+                args.push(self.materialise(rv, t, r));
+            }
+        } else {
+            // The argument list is a tuple, so each element is read out of it
+            // at a fixed offset and the call is the fixed-arity one it was.
+            let Some(list) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
+                return Ok(None);
+            };
+            let (lrv, lty, lr) = self.expr(list)?;
+            let holder = self.materialise(lrv, lty.clone(), lr);
+            let Ty::Tuple(items) = lty.inner().clone() else { return Ok(None) };
+            given = items.len();
+            for k in 0..items.len() {
+                let (rv, t, r) = self.element_of(holder.clone(), &lty, k, c.span)?;
+                let want = sig.params.get(k).cloned().unwrap_or(t.clone());
+                let wr = sig.param_repr.get(k).copied().unwrap_or(r);
+                let (rv, t, r) = self.convert(rv, t, r, &want, wr);
+                args.push(self.materialise(rv, t, r));
+            }
+        }
+        self.pad_and_count(&mut args, &sig, given);
+        let member = VSlot::Method(name);
+        let func = match self.virtual_slot(&cls, &member) {
+            Some(slot) => Callee::Virtual { recv, class: cls.clone(), slot },
+            None => Callee::Static(
+                self.exact_impl(&cls, &member).unwrap_or_else(|| sig.ll_name.clone()),
+            ),
+        };
+        let rv = self.call_with(func, args, ty.clone(), repr);
+        Ok(Some((rv, ty.clone(), repr)))
+    }
+
     /// The environment holds the object and the code is a thunk that reads it
     /// back and calls the method, through the vtable where more than one
     /// implementation is reachable. It is the shape a lambda already has, so

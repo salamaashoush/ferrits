@@ -2479,6 +2479,114 @@ impl<'a> Infer<'a> {
         Some(Ty::Fn(Box::new(crate::ty::FnTy { params: sig.params, ret: sig.ret })))
     }
 
+    /// `c.m.call(recv, ...)` and `c.m.apply(recv, [...])`, which are the two
+    /// other ways a program names a method and its receiver together.
+    ///
+    /// Neither is a value: `c.m` on its own is the method with no receiver,
+    /// and what these do is put one back before calling. So they are the same
+    /// call `recv.m(...)` is, written differently, and lower to it. `apply`
+    /// needs its arguments as a tuple, whose length is known here; an array's
+    /// is not, and a variadic call is not a thing this emits.
+    fn tc_call_apply(&mut self, c: &'a CallExpression<'a>) -> Option<Ty> {
+        let Expression::StaticMemberExpression(outer) = &c.callee else { return None };
+        let how = outer.property.name.as_str();
+        if how != "call" && how != "apply" {
+            return None;
+        }
+        let Expression::StaticMemberExpression(inner) = &outer.object else { return None };
+        // Quietly first: a receiver that is not a class is not this form, and
+        // the ordinary path types it again and reports what is wrong with it.
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let probe = self.tc_expr(&inner.object, None);
+        self.quiet = quiet;
+        let Ty::Class(cls) = probe.inner().clone() else { return None };
+        let name = inner.property.name.as_str().to_string();
+        let sig = self.a.classes.get(&cls)?.methods.get(&name)?.clone();
+        let recv = self.tc_expr(&inner.object, None);
+        let Some(first) = c.arguments.first().and_then(|a| a.as_expression()) else {
+            self.err(
+                c.span,
+                format!("`{cls}.{name}.{how}` takes the receiver first"),
+            );
+            return Some(Ty::Never);
+        };
+        let got = self.tc_expr(first, Some(&recv));
+        if !self.compatible(&got, &recv) {
+            self.err(
+                first.span(),
+                format!(
+                    "`{cls}.{name}.{how}` takes a `{cls}` as its receiver, and this is a {}",
+                    self.a.show(&got)
+                ),
+            );
+        }
+        let rest: Vec<&'a Expression<'a>> =
+            c.arguments[1..].iter().filter_map(|a| a.as_expression()).collect();
+        if how == "call" {
+            let n = rest.len();
+            if n < sig.min_args || n > sig.params.len() {
+                self.err(
+                    c.span,
+                    format!(
+                        "`{cls}.{name}` takes {}..{} argument(s), got {n}",
+                        sig.min_args,
+                        sig.params.len()
+                    ),
+                );
+            }
+            for (e, want) in rest.iter().zip(&sig.params) {
+                let t = self.tc_expr(e, Some(want));
+                self.check_assign(e.span(), &t, want);
+            }
+            return Some(sig.ret);
+        }
+        // `apply`, whose one further argument is the argument list.
+        let [list] = rest[..] else {
+            self.err(
+                c.span,
+                format!("`{cls}.{name}.apply` takes the receiver and one argument list"),
+            );
+            return Some(Ty::Never);
+        };
+        let want = Ty::Tuple(sig.params.clone());
+        let got = self.tc_expr(list, Some(&want));
+        let Ty::Tuple(items) = got.inner().clone() else {
+            self.err(
+                list.span(),
+                format!(
+                    "`{cls}.{name}.apply` needs its arguments as a tuple, whose length is \
+                     known here; `{}` has none",
+                    self.a.show(&got)
+                ),
+            );
+            return Some(Ty::Never);
+        };
+        if items.len() < sig.min_args || items.len() > sig.params.len() {
+            self.err(
+                list.span(),
+                format!(
+                    "`{cls}.{name}` takes {}..{} argument(s), and this list has {}",
+                    sig.min_args,
+                    sig.params.len(),
+                    items.len()
+                ),
+            );
+        }
+        for (t, want) in items.iter().zip(&sig.params) {
+            if !self.compatible(t, want) {
+                self.err(
+                    list.span(),
+                    format!(
+                        "`{cls}.{name}` takes a `{}` where this list has a `{}`",
+                        self.a.show(want),
+                        self.a.show(t)
+                    ),
+                );
+            }
+        }
+        Some(sig.ret)
+    }
+
     pub(super) fn tc_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
         // `this.#m(...)`. A private member is reachable only from inside the
         // class that declares it, so the call is exact and needs none of the
@@ -2523,6 +2631,9 @@ impl<'a> Infer<'a> {
                 }
             }
             return Ty::Void;
+        }
+        if let Some(t) = self.tc_call_apply(c) {
+            return t;
         }
         if let Some(t) = self.tc_bind(c) {
             return t;

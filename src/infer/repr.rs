@@ -1248,6 +1248,28 @@ impl<'a> Infer<'a> {
         }
         if let Expression::StaticMemberExpression(m) = &c.callee {
             let prop = m.property.name.as_str().to_string();
+            // `c.m.call(recv, ...)` and `c.m.apply(recv, [...])` reach the
+            // method itself, so what they answer is held the way the method
+            // holds it. Without this the call answered the default and the
+            // caller read an `i64` return as a double.
+            if prop == "call" || prop == "apply" {
+                if let Expression::StaticMemberExpression(inner) = &m.object {
+                    let of = self.ty_at_opt(inner.object.node_id()).map(|t| t.inner().clone());
+                    if let Some(Ty::Class(cls)) = of {
+                        let mname = inner.property.name.as_str();
+                        let sig = self
+                            .a
+                            .classes
+                            .get(&cls)
+                            .and_then(|ci| ci.methods.get(mname))
+                            .cloned();
+                        if let Some(sig) = sig {
+                            self.rp_args(c);
+                            return sig.ret_repr;
+                        }
+                    }
+                }
+            }
             if matches!(&m.object, Expression::Super(_)) {
                 for arg in &c.arguments {
                     if let Some(e) = arg.as_expression() {

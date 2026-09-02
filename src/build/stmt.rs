@@ -350,7 +350,7 @@ impl<'a> Builder<'a> {
     }
 
     /// One positional element, for an array or tuple destructuring binding.
-    fn element_of(
+    pub(in crate::build) fn element_of(
         &mut self,
         src: Operand,
         src_ty: &Ty,
