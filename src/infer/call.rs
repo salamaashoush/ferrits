@@ -2277,11 +2277,8 @@ impl<'a> Infer<'a> {
             self.err(span, format!("`{surface}.{prop}` is not supported"));
             return Ty::Num;
         };
-        if matches!(member.lower, crate::api::Lower::Todo) {
-            self.err(
-                span,
-                format!("`{surface}.{prop}` is declared and not built yet"),
-            );
+        if let Some(why) = member.lower.unbuilt(surface, prop) {
+            self.err(span, why);
         }
         let sig = member.sig(&Ty::Void);
         let n = c.arguments.len();
@@ -2814,11 +2811,8 @@ impl<'a> Infer<'a> {
                     return Ty::NetSocket;
                 }
                 if let Some(entry) = crate::api::find(&g, &prop) {
-                    if matches!(entry.lower, crate::api::Lower::Todo) {
-                        self.err(
-                            m.span,
-                            format!("`{g}.{prop}` is declared but not implemented yet"),
-                        );
+                    if let Some(why) = entry.lower.unbuilt(&g, &prop) {
+                        self.err(m.span, why);
                         return (entry.ret)(&Ty::Void);
                     }
                 }
@@ -3008,11 +3002,8 @@ impl<'a> Infer<'a> {
                             self.err(m.span, format!("`Date.{prop}` is not a member of `Date`"));
                             return Ty::Num;
                         };
-                        if matches!(entry.lower, crate::api::Lower::Todo) {
-                            self.err(
-                                m.span,
-                                format!("`Date.{prop}` is declared but not implemented yet"),
-                            );
+                        if let Some(why) = entry.lower.unbuilt("Date", &prop) {
+                            self.err(m.span, why);
                             return Ty::Num;
                         }
                         let sg = entry.sig(&Ty::Void);
@@ -3788,11 +3779,8 @@ impl<'a> Infer<'a> {
             }
             if self.sym_of(id).is_none() {
                 if let Some(entry) = crate::api::find("", &name) {
-                    if matches!(entry.lower, crate::api::Lower::Todo) {
-                        self.err(
-                            c.span,
-                            format!("`{name}` is declared but not implemented yet"),
-                        );
+                    if let Some(why) = entry.lower.unbuilt_global(&name) {
+                        self.err(c.span, why);
                         return (entry.ret)(&Ty::Void);
                     }
                 }

@@ -2283,11 +2283,8 @@ impl<'a> Infer<'a> {
         // for: fourteen numbers that would otherwise be fourteen hand-written
         // arms here and fourteen more in the builder.
         if let Some(m) = crate::api::property_on(obj.inner(), prop) {
-            if matches!(m.lower, crate::api::Lower::Todo) {
-                self.err(
-                    m_span,
-                    format!("`{}.{}` is declared but not implemented yet", m.surface, m.name),
-                );
+            if let Some(why) = m.lower.unbuilt(m.surface, m.name) {
+                self.err(m_span, why);
             }
             // A property whose result the receiver cannot describe, which is
             // the same `from` rule a member has and for the same reason.

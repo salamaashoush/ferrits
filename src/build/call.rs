@@ -937,12 +937,8 @@ impl<'a> Builder<'a> {
         repr: Repr,
     ) -> R<Option<(RValue, Ty, Repr)>> {
         let Some(entry) = crate::api::find("", name) else { return Ok(None) };
-        if matches!(entry.lower, crate::api::Lower::Todo) {
-            return err(
-                self.file,
-                c.span,
-                format!("`{name}` is declared but not implemented yet"),
-            );
+        if let Some(why) = entry.lower.unbuilt_global(name) {
+            return err(self.file, c.span, why);
         }
         let sig = entry.sig(&Ty::Void);
         // A global whose lowering is a runtime call needs nothing from here.
@@ -1581,11 +1577,9 @@ impl<'a> Builder<'a> {
                 c.span,
                 format!("`{module}.{member}` is a value rather than a function"),
             ),
-            crate::api::Lower::Todo => err(
-                self.file,
-                c.span,
-                format!("`{module}.{member}` is declared but not implemented yet"),
-            ),
+            l @ (crate::api::Lower::Todo | crate::api::Lower::Refused(_)) => {
+                err(self.file, c.span, l.unbuilt(module, member).unwrap())
+            }
         }
     }
 
@@ -1765,11 +1759,9 @@ impl<'a> Builder<'a> {
                 let out = sig.ret.clone();
                 Ok(self.convert(call, out, Repr::F64, &ty, repr))
             }
-            crate::api::Lower::Todo => err(
-                self.file,
-                span,
-                format!("`{}.{}` is declared but not implemented yet", what.0, what.1),
-            ),
+            l @ (crate::api::Lower::Todo | crate::api::Lower::Refused(_)) => {
+                err(self.file, span, l.unbuilt(what.0, what.1).unwrap())
+            }
             _ => err(
                 self.file,
                 span,
@@ -2180,11 +2172,9 @@ impl<'a> Builder<'a> {
                 let c = self.lit(l);
                 Ok((RValue::Use(Operand::Const(c)), ret, repr))
             }
-            crate::api::Lower::Todo => err(
-                self.file,
-                span,
-                format!("`{module}.{name}` is declared but not implemented yet"),
-            ),
+            l @ (crate::api::Lower::Todo | crate::api::Lower::Refused(_)) => {
+                err(self.file, span, l.unbuilt(module, name).unwrap())
+            }
             crate::api::Lower::Custom(_) | crate::api::Lower::Intrinsic(_) => {
                 err(self.file, span, format!("`{module}.{name}` is not supported yet in the MIR builder"))
             }
@@ -2306,10 +2296,13 @@ impl<'a> Builder<'a> {
             | crate::api::Lower::Value(_)
             | crate::api::Lower::Const(_)
             | crate::api::Lower::CustomProp(_)
-            | crate::api::Lower::Todo => err(
+            | crate::api::Lower::Todo
+            | crate::api::Lower::Refused(_) => err(
                 self.file,
                 c.span,
-                format!("`{surface}.{prop}` is declared and not built yet"),
+                m.lower
+                    .unbuilt(surface, prop)
+                    .unwrap_or_else(|| format!("`{surface}.{prop}` is declared and not built yet")),
             ),
         }
     }

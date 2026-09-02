@@ -1605,7 +1605,7 @@ impl<'a> Infer<'a> {
             }
             _ => return None,
         };
-        if m.ret_from.is_some() || matches!(m.lower, crate::api::Lower::Todo) {
+        if m.ret_from.is_some() || m.lower.unbuilt(m.surface, m.name).is_some() {
             return None;
         }
         let t = (m.ret)(&Ty::Void);

@@ -400,12 +400,8 @@ impl<'a> Builder<'a> {
                     let (rv, got, gr) = f(self, Some((o, base)), span)?;
                     return Ok(self.convert(rv, got, gr, &ty, repr));
                 }
-                crate::api::Lower::Todo => {
-                    return err(
-                        self.file,
-                        span,
-                        format!("`{}.{}` is declared but not implemented yet", what.0, what.1),
-                    )
+                l @ (crate::api::Lower::Todo | crate::api::Lower::Refused(_)) => {
+                    return err(self.file, span, l.unbuilt(what.0, what.1).unwrap())
                 }
                 _ => {
                     return err(

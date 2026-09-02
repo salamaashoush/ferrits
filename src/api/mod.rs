@@ -126,6 +126,35 @@ pub enum Lower {
     /// the alternative to a divergence is stopping. Listing them is what makes
     /// the table an inventory of what exists rather than only of what works.
     Todo,
+    /// Declared, and not going to be built, with the reason the program gets.
+    ///
+    /// The difference from `Todo` is a promise rather than a message. A `Todo`
+    /// is a gap and someone will close it; this is a decision, and the sentence
+    /// is what tells a program author to route around it rather than wait. Both
+    /// used to be `Todo`, and the reason lived in a comment beside the line,
+    /// where the one person who needed it could not see it.
+    Refused(&'static str),
+}
+
+impl Lower {
+    /// The sentence a program gets for a member the table declares and does
+    /// not build, or `None` for one it does.
+    pub fn unbuilt(&self, surface: &str, name: &str) -> Option<String> {
+        match self {
+            Lower::Todo => Some(format!("`{surface}.{name}` is declared and not built yet")),
+            Lower::Refused(why) => Some(format!("`{surface}.{name}` is declared and not built: {why}")),
+            _ => None,
+        }
+    }
+
+    /// The same, for a global, which has no surface in front of its name.
+    pub fn unbuilt_global(&self, name: &str) -> Option<String> {
+        match self {
+            Lower::Todo => Some(format!("`{name}` is declared and not built yet")),
+            Lower::Refused(why) => Some(format!("`{name}` is declared and not built: {why}")),
+            _ => None,
+        }
+    }
 }
 
 /// What a lookup answers with: the types a call has to match and how many of
@@ -1368,7 +1397,7 @@ pub fn surface_has(surface: &str, name: &str) -> Option<bool> {
     if !surfaces().contains(surface) {
         return None;
     }
-    Some(find(surface, name).is_some_and(|m| !matches!(m.lower, Lower::Todo)))
+    Some(find(surface, name).is_some_and(|m| m.lower.unbuilt(surface, name).is_none()))
 }
 
 /// `node:fs` and `fs` name the same module; anything else is not one we have.
