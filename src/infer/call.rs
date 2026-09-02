@@ -3927,6 +3927,56 @@ impl<'a> Infer<'a> {
     /// Checks a call against a signature. Everything past the fixed parameters
     /// goes to the rest, so `f(a, b, c)` against `f(a, ...more)` checks `b`
     /// and `c` against the element type rather than against nothing.
+    /// The types the arguments take under each candidate signature, and which
+    /// one they fit.
+    ///
+    /// Typed once per candidate rather than once with no hint at all. A lambda
+    /// takes its parameter types from the position it is written in, and an
+    /// overload set is exactly the case where that position has more than one
+    /// answer: `test(name, (t) => t.assert.ok(x))` has nothing to say what `t`
+    /// is until a signature is being tried, and typing it hintless first made
+    /// it a `number` and every member on it an error. `tc_sig_call` types every
+    /// argument again against whichever signature is picked, so the trial is
+    /// not what the call ends up believing.
+    fn overload_fit(
+        &mut self,
+        args: &[&'a Expression<'a>],
+        overloads: &[crate::infer::Overload],
+    ) -> (Option<usize>, Vec<Ty>) {
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let mut shown: Vec<Ty> = Vec::new();
+        let mut hit = None;
+        for (i, o) in overloads.iter().enumerate() {
+            if args.len() < o.min_args || args.len() > o.params.len() {
+                continue;
+            }
+            let got: Vec<Ty> = args
+                .iter()
+                .enumerate()
+                .map(|(j, e)| {
+                    let want = o.params.get(j).cloned();
+                    self.tc_expr(e, want.as_ref())
+                })
+                .collect();
+            if o.params.iter().zip(&got).all(|(w, g)| self.compatible(g, w)) {
+                hit = Some(i);
+                shown = got;
+                break;
+            }
+            // What the message says where nothing fits: the first candidate's
+            // reading of the arguments, which is the one a reader compares
+            // against the list of signatures.
+            if shown.is_empty() {
+                shown = got;
+            }
+        }
+        if shown.is_empty() {
+            shown = args.iter().map(|e| self.tc_expr(e, None)).collect();
+        }
+        self.quiet = quiet;
+        (hit, shown)
+    }
+
     /// A call against the signatures an overload set declares.
     ///
     /// The implementation still governs what runs and what the call answers:
@@ -3971,19 +4021,8 @@ impl<'a> Infer<'a> {
         if args.len() != flat.len() {
             return;
         }
-        let quiet = std::mem::replace(&mut self.quiet, true);
-        let got: Vec<Ty> = args.iter().map(|e| self.tc_expr(e, None)).collect();
-        let fits = overloads.iter().any(|o| {
-            if got.len() < o.min_args || got.len() > o.params.len() {
-                return false;
-            }
-            o.params
-                .iter()
-                .zip(&got)
-                .all(|(want, g)| self.compatible(g, want))
-        });
-        self.quiet = quiet;
-        if fits {
+        let (fits, got) = self.overload_fit(&args, &overloads);
+        if fits.is_some() {
             return;
         }
         let shapes: Vec<String> = overloads

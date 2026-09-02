@@ -303,18 +303,28 @@ impl<'a> Infer<'a> {
                 LamBody::Block(b) => self.first_return_ty(&b.statements).unwrap_or(Ty::Void),
             },
         };
-        // An `async` function's declared return type is what it resolves to.
-        let outer_ret = if is_async {
-            match &ret {
-                Ty::Promise(_) => ret.clone(),
-                other => Ty::Promise(Box::new(other.clone())),
+        // What the body itself answers, which for an `async` one is what its
+        // promise resolves to.
+        //
+        // The hint is read through whatever wraps it, because the callback
+        // types node declares are unions: `void | Promise<void>` is
+        // `Promise<void> | undefined` here, and an `async` body written into
+        // that position answers `void`. Taking the union literally gave the
+        // body a return type of `Promise<Promise<void> | undefined>`, which
+        // fits neither signature it was written for.
+        let inner_ret = if is_async {
+            match ret.inner() {
+                Ty::Promise(t) => (**t).clone(),
+                _ => ret.clone(),
             }
         } else {
             ret.clone()
         };
-        let inner_ret = match (&ret, is_async) {
-            (Ty::Promise(t), true) => (**t).clone(),
-            _ => ret.clone(),
+        // An `async` function's declared return type is what it resolves to.
+        let outer_ret = if is_async {
+            Ty::Promise(Box::new(inner_ret.clone()))
+        } else {
+            ret.clone()
         };
         // The same check a named function gets. Without it a lambda whose
         // return type came from the hint rather than from its own body -- which
