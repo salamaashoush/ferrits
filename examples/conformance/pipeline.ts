@@ -52,6 +52,16 @@ await new Promise<void>((done) => {
 });
 console.log("failed:", seen.join(" | "));
 
+// A destination that cannot be opened says which path, the same way the source
+// does: the error a pipe reports is the stream's own and not a sentence about
+// it.
+await new Promise<void>((done) => {
+  pipeline(createReadStream(src), createWriteStream(join(base, "no-such-dir", "x.bin")), (err) => {
+    console.log("unwritable:", err ? err.message.replaceAll(base, "<dir>") : "none");
+    done();
+  });
+});
+
 // `pipe` on the same failure forwards nothing, which is the difference the
 // two exist for.
 const quiet: string[] = [];

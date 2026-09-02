@@ -98,4 +98,28 @@ console.log("held back:", first === "", "then:", second);
 console.log("unfinished:", chunked.decode(head, { stream: true }) === "",
             chunked.decode() === "\uFFFD");
 
+// `encodeInto`, which is the same encode into a buffer the caller owns.
+//
+// `read` counts UTF-16 code units and `written` counts bytes, so an astral
+// code point reads two and writes four. A code point that does not fit whole
+// is not written at all, which is what stops a destination ever holding half a
+// character.
+function into(s: string, n: number): string {
+  const room = new Uint8Array(n);
+  const moved = new TextEncoder().encodeInto(s, room);
+  const bytes: string[] = [];
+  for (let i = 0; i < room.length; i++) {
+    bytes.push(String(room[i]));
+  }
+  return moved.read + "/" + moved.written + " [" + bytes.join(",") + "]";
+}
+console.log("fits:", into("hello", 8));
+console.log("cut short:", into("hello", 3));
+console.log("multibyte:", into("h\u00e9llo", 4));
+console.log("one that just fits:", into("\u00e9", 2));
+console.log("one that does not:", into("\u00e9", 1));
+console.log("surrogate pair:", into("\u{1f600}", 4));
+console.log("pair with no room:", into("\u{1f600}", 3));
+console.log("nothing either side:", into("", 0));
+
 export {};

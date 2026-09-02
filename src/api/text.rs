@@ -31,19 +31,24 @@ members! {
         // the constructor's two are, so it is `Custom` rather than a position
         // in the list below.
         opt0 decode(Bytes, Bool) -> Str = Lower::Custom(crate::build::lower::text::decode);
-
-        // Answers `{ read, written }`, which is an object layout the runtime
-        // would have to be given.
-        fn encodeInto(Str, Bytes) -> Num = Lower::Todo;
     }
 
     "TextEncoder.prototype" {
         prop encoding() -> Str = Lower::Rt("ts_coder_encoding", &[Recv]);
         fn encode(Str) -> Bytes = Lower::Rt("ts_encode_utf8", &[At(0)]);
 
-        // Answers `{ read, written }`, which is an object layout the runtime
-        // would have to be given.
-        fn encodeInto(Str, Bytes) -> Num = Lower::Todo;
+        // The same encode into a buffer the caller owns, answering how much of
+        // the source it took and how many bytes it wrote. `read` counts UTF-16
+        // code units, so an astral code point counts two where it writes four
+        // bytes, and a code point that does not fit whole is not written at
+        // all: the destination never holds half a character.
+        //
+        // This used to be declared on `TextDecoder` as well, which has no such
+        // member under node, and refused on both for an object layout the
+        // runtime cannot be given. It can: `Ops` and `src/api/record.rs` are
+        // that mechanism and `statfsSync` has used it all along.
+        fn encodeInto(Str, Bytes) -> _ from encode_into_ty =
+            Lower::Rt("ts_encode_into", &[At(0), At(1)]);
     }
 
     // Both halves come off the same object, which is why one line of table
@@ -64,4 +69,10 @@ members! {
         prop writable() -> (Sink<In>) = Lower::Rt("ts_transform_writable", &[Recv]);
         prop encoding() -> Str = Lower::Rt("ts_transform_encoding", &[Recv]);
     }
+}
+
+/// `{ read, written }`, which is a layout rather than a type the table can
+/// spell.
+fn encode_into_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    super::record::ty(r, "EncodeInto")
 }

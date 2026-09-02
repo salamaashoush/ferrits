@@ -1844,7 +1844,8 @@ static void pipe_chunk(void *ctx) {
   if (!tsi_writable_write(p->dst, v)) {
     TsPromise *c = ts_stream_cancel(p->src);
     ts_promise_drop(c);
-    pipe_finish(p, "the destination stream would not take the chunk");
+    pipe_finish(p, p->dst->failure ? p->dst->failure
+                                   : "the destination stream would not take the chunk");
     return;
   }
   pipe_pump(p);
@@ -1858,7 +1859,11 @@ static void pipe_pump(TsPipe *p) {
     if (p->dst->state != WRITABLE_OPEN) {
       TsPromise *c = ts_stream_cancel(p->src);
       ts_promise_drop(c);
-      pipe_finish(p, "the destination stream is closed");
+      // Its own message where it has one, for the reason the source's branch
+      // gives: a `createWriteStream` into a directory that is not there says
+      // which path, and `pipeline`'s callback is what hands that over.
+      pipe_finish(p, p->dst->failure ? p->dst->failure
+                                     : "the destination stream is closed");
     }
     return;
   }

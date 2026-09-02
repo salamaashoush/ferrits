@@ -16,6 +16,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // nounwind either.
     rt("ts_decoder_decode", "ptr", &["ptr", "ptr", "i32"], Flag::NONE),
     rt("ts_encode_utf8", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The same encode into a buffer the caller owns, answering a record of two
+    // counts. It writes no more than the destination holds, so it cannot fail.
+    rt("ts_encode_into", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     // Node's `StringDecoder`, which is the same object and the same decoders
     // under a label set of its own. Only the constructor throws, and only for
     // a name node does not have either.

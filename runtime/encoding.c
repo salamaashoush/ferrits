@@ -264,6 +264,48 @@ int32_t ts_coder_ignore_bom(TsCoder *c) { return c->ignore_bom; }
 // --------------------------------------------------------------- encoding
 
 // A string here is already UTF-8, so encoding it is the copy and nothing else.
+// What `TextEncoder.encodeInto` answers. Alphabetical, which is the layout
+// order; `src/api/record.rs` carries the same two and `abi-check` compares
+// them.
+typedef struct {
+  double read;
+  double written;
+} TsRecEncodeInto;
+
+// `encodeInto(source, destination)`: how much of the source was consumed and
+// how many bytes went out.
+//
+// `read` counts UTF-16 code units, which is what a JavaScript string is
+// indexed by, so an astral code point counts two where it writes four bytes.
+// A code point that does not fit whole is not written at all, which is what
+// stops the destination ever holding half a character; that is the standard's
+// rule and node's, and it is why this walks code points rather than bytes.
+TsRecEncodeInto *ts_encode_into(TsString *src, TsArray *dest) {
+  TsRecEncodeInto *r = ts_alloc((int64_t)sizeof *r);
+  r->read = 0;
+  r->written = 0;
+  if (!src || !dest || !dest->data) return r;
+  const char *p = tsi_bytes(src);
+  int64_t n = src->len;
+  int64_t cap = dest->len;
+  int64_t at = 0;
+  int64_t i = 0;
+  while (i < n) {
+    unsigned char c = (unsigned char)p[i];
+    int len = c < 0x80          ? 1
+              : (c & 0xE0) == 0xC0 ? 2
+              : (c & 0xF0) == 0xE0 ? 3
+                                   : 4;
+    if (i + len > n || at + len > cap) break;
+    memcpy(dest->data + at, p + i, (size_t)len);
+    at += len;
+    i += len;
+    r->read += len == 4 ? 2 : 1;
+  }
+  r->written = (double)at;
+  return r;
+}
+
 TsArray *ts_encode_utf8(TsString *s) {
   int64_t n = s ? s->len : 0;
   TsArray *a = ts_array_new(1, n, NULL);

@@ -197,6 +197,10 @@ records! {
     // direction and the plural differs with the call, and `write` of a string
     // answers the string it wrote. A record is found by its name, so each
     // spelling is one of its own.
+    // What `TextEncoder.encodeInto` answers: how much of the source was
+    // consumed, in UTF-16 code units, and how many bytes went out.
+    EncodeInto { read: Num, written: Num }
+
     FhRead { bytesRead: Num, buffer: Buffer }
     FhReadv { bytesRead: Num, buffers: [Buffer] }
     FhWrite { bytesWritten: Num, buffer: Buffer }
