@@ -872,6 +872,22 @@ impl<'a> Infer<'a> {
                 self.ns_bare[file].insert(bare, full);
             }
         }
+        // What a global declaration script contributes. `global_types` says
+        // why a second script declaring the same name puts `None` there.
+        if self.graph.unit(self.file).global_script {
+            let here = self.file;
+            for (name, _) in &decls {
+                let at = (here, name.clone());
+                self.global_types
+                    .entry(name.clone())
+                    .and_modify(|e| {
+                        if e.as_ref() != Some(&at) {
+                            *e = None;
+                        }
+                    })
+                    .or_insert(Some(at));
+            }
+        }
         for (name, stmt) in decls {
             match stmt {
                 // A generic declaration has no layout and no type of its own:
@@ -3408,6 +3424,14 @@ impl<'a> Infer<'a> {
             // only the names exactly one namespace declares.
             if let Some(full) = self.ns_bare[home as usize].get(&n).cloned() {
                 return self.type_ref(r, &full, home);
+            }
+            // A name a global declaration script declares, which is what a
+            // `/// <reference />` reaches and what a program writes without
+            // importing it.
+            if let Some(Some((at, name))) = self.global_types.get(&n).cloned() {
+                if at != home {
+                    return self.type_ref(r, &name, at);
+                }
             }
             self.err(r.span, format!("unknown type `{n}`"));
             Ty::Error

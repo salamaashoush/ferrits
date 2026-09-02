@@ -1297,6 +1297,19 @@ pub struct Infer<'a> {
     /// member of the same name put nothing here, so the reference is refused
     /// rather than answered with whichever was seen first.
     ns_bare: Vec<HashMap<String, String>>,
+    /// A type a global declaration script declares, and where.
+    ///
+    /// A `.d.ts` with no top-level `import` or `export` is a script rather
+    /// than a module, so what it declares is what a program writes without
+    /// importing it. That is how `/// <reference />` contributes anything at
+    /// all: `@types/express` reaches `express-serve-static-core` that way and
+    /// the names it wants are declared, not exported.
+    ///
+    /// `None` where two scripts declare the name, because merging two
+    /// declarations is what TypeScript does here and what this compiler has no
+    /// answer for. The reference is then refused rather than answered with
+    /// whichever file was read first.
+    global_types: HashMap<String, Option<(FileId, String)>>,
     /// A `type X<T> = ...`, by name: which file declared it, its parameter
     /// list and its body. A generic alias is not resolved where it is written
     /// but where it is used, once per set of arguments.
@@ -1583,6 +1596,7 @@ fn analyze_once<'a>(
         code: Vec::new(),
         aliases: vec![HashMap::default(); n],
         ns_bare: vec![HashMap::default(); n],
+        global_types: HashMap::default(),
         generic_aliases: vec![HashMap::default(); n],
         generic_shapes: vec![HashMap::default(); n],
         generic_fns: vec![HashMap::default(); n],

@@ -86,6 +86,12 @@ pub struct Unit<'a> {
     pub sym_base: usize,
     /// A `.d.ts`: signatures with no code behind them.
     pub declaration: bool,
+    /// A declaration file with no top-level `import` or `export`, which is
+    /// TypeScript's own rule for one whose declarations are *global*: it is a
+    /// script rather than a module, so what it declares is what a program
+    /// writes without importing it. Every `@types` package reached by
+    /// `/// <reference />` is one of these.
+    pub global_script: bool,
     /// A `.json`, read at compile time and rewritten as the one constant it
     /// is. Carried so an import of a name node does not export from one can
     /// say which rule refused it rather than that the name is missing.
@@ -343,10 +349,14 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         let id = next as FileId;
         next += 1;
         let t = Instant::now();
-        let (specs, values) = {
+        let (mut specs, values) = {
             let u = &l.units[id as usize];
             specifiers(u.program, &u.semantic, id, &mut l.errors)
         };
+        {
+            let u = &l.units[id as usize];
+            specs.extend(references(u.program, u.source));
+        }
         l.units[id as usize].value_deps = values;
         l.timing.scan += t.elapsed();
         l.timing.specifiers += specs.len();
@@ -775,6 +785,7 @@ impl<'a> Loader<'a> {
         self.by_path.insert(path.clone(), id);
         self.units.push(Unit {
             declaration: false,
+            global_script: false,
             json: true,
             types: None,
             path,
@@ -860,9 +871,23 @@ impl<'a> Loader<'a> {
         let sym_base = self.sym_base;
         self.sym_base += semantic.scoping().symbols_len();
 
+        let declaration = source_type.is_typescript_definition();
+        let global_script = declaration
+            && !program.body.iter().any(|s| {
+                matches!(
+                    s,
+                    Statement::ImportDeclaration(_)
+                        | Statement::ExportNamedDeclaration(_)
+                        | Statement::ExportFromDeclaration(_)
+                        | Statement::ExportAllDeclaration(_)
+                        | Statement::ExportDefaultDeclaration(_)
+                        | Statement::TSExportAssignment(_)
+                )
+            });
         self.by_path.insert(path.clone(), id);
         self.units.push(Unit {
-            declaration: source_type.is_typescript_definition(),
+            declaration,
+            global_script,
             json: false,
             types: None,
             path,
@@ -1034,6 +1059,42 @@ pub fn top_level<'a>(body: &'a [Statement<'a>]) -> Vec<Top<'a>> {
 
 /// Every module this file names, whether by `import`, by `export ... from`, by
 /// `import()` or by `require`.
+/// The files a `/// <reference />` directive names.
+///
+/// TypeScript's own way of saying that one declaration needs another, and the
+/// only edge a `.d.ts` has that is not an import. `@types/node`'s `index.d.ts`
+/// is 85 of these and no imports at all, so a package of 52 files loaded as
+/// one and every name in it read as missing. Silently: nothing was refused,
+/// which is the failure this compiler is built not to have.
+///
+/// `path` is a file beside this one and `types` is a package, which the
+/// declaration resolver already answers through `@types`. `lib` is a
+/// TypeScript standard library and is skipped, because that surface is
+/// `src/api/` here and pulling in `lib.esnext.d.ts` would describe a second
+/// one.
+fn references(program: &Program<'_>, source: &str) -> Vec<(String, Span)> {
+    let mut out = Vec::new();
+    for c in &program.comments {
+        let text = &source[c.span.start as usize..c.span.end as usize];
+        let Some(rest) = text.trim_start().strip_prefix("///") else { continue };
+        let Some(rest) = rest.trim_start().strip_prefix("<reference") else { continue };
+        let Some((key, rest)) = rest.trim_start().split_once('=') else { continue };
+        let quote = rest.trim_start();
+        let Some(q) = quote.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            continue;
+        };
+        let Some(value) = quote[1..].split(q).next() else { continue };
+        let spec = match key.trim() {
+            "path" if value.starts_with('.') => value.to_string(),
+            "path" => format!("./{value}"),
+            "types" => value.to_string(),
+            _ => continue,
+        };
+        out.push((spec, c.span));
+    }
+    out
+}
+
 fn specifiers<'a>(
     program: &'a Program<'a>,
     sem: &'a Semantic<'a>,

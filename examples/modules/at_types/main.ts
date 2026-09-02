@@ -15,5 +15,12 @@
 import type { Widget } from "acme-widget";
 import { build } from "acme-widget";
 
-const w: Widget = { label: "gauge", width: 3 };
+// `/// <reference />` is TypeScript's own way of saying one declaration needs
+// another, and the only edge a `.d.ts` has that is not an import.
+// `@types/node`'s `index.d.ts` is 85 of them and no imports at all, so a
+// package of 52 files loaded as one and every name in it read as missing,
+// silently. `types` names a package and `path` a file beside this one; `lib`
+// names a TypeScript standard library and is skipped, because that surface is
+// `src/api/` here.
+const w: Widget = { label: "gauge", width: 3, shape: { sides: 4, corner: { radius: 1 } } };
 console.log(build(w.label, w.width));
