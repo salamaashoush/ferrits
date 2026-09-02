@@ -130,20 +130,60 @@ they did.
 A free function is the same body without a receiver, and gets the same
 treatment: `scale(add(a, b), 0.5)` written over a class is 4 ms and no
 allocations too, which is the shape a binding that wraps a C API is usually
-written in.
+written in. So is a static, which has no receiver either.
+
+**What counts as building the answer** is wider than one `new`, because a
+library of more than two methods is not written that way:
+
+- a branch, `return this.x > k ? new V(k) : new V(this.x)`, where each arm
+  builds into the storage the caller offered and the branch is the callee's
+- a hand-off, `sub(o) { return this.add(o.neg()) }`, where the storage is
+  passed straight through to the body that does build. That makes freshness
+  recursive, so it is settled in the same fixpoint the receiver question is,
+  starting from nothing proved rather than everything assumed
+- an answer that may be absent, `T | undefined`, where the variant answers
+  whether it wrote and the caller ends up holding the storage or `undefined`.
+  Only where the class owns nothing: a local that is sometimes an object is not
+  one the release walk can read fields out of, and where there are no fields to
+  release the question does not arise
+
+**A getter is a call and is read like one.** `p.area` used to put `p` on the
+heap, because reading through an accessor is not reading a field. Its body is
+summarised like any other, so a getter that does not keep its receiver leaves
+the object where it was, and one that does still moves it.
+
+**A lambda has a frame of its own.** The bodies are taken from the semantic
+node table rather than by walking the declarations, so an arrow, a function
+expression and a function nested inside another are each a scope this asks the
+question of. Reached the other way they were syntax the enclosing walk had to
+be conservative about, and nothing inside one was ever placed: `pts.map(p =>
+p.add(q).x)` allocated twice an element and now allocates nothing. The
+enclosing walk stays conservative about them, which is the other half of the
+same question: a local of *its* named inside a body that may outlive it has
+left.
+
+`benchmarks/values/written.ts` is all of that in one loop, and it runs in the
+same 4 ms as the arithmetic with no objects in it, against 42 ms under node.
 
 `benchmarks/values/` is the three programs: the chain, the same arithmetic with
 one object and no methods, and the same arithmetic with no class at all. All
 three now run in 4 ms and ask the runtime for nothing, which `just values`
 asserts from the runtime's own counter rather than from a timing.
 
-**What is not covered.** Each of these is a body that still allocates. One that
-answers with something other than a `new` of its declared return class, which
-includes `return this` and a cached value. A class in a hierarchy, where which
-override runs is the object's answer rather than the type's. A generic class or
-function, whose instantiations are bodies under names the summary is not filed
-under. A `...rest`, which packs what it is handed into an array. And a body
-that suspends, whose locals are a heap frame that an `alloca` is not.
+**What is not covered.** Each of these is a body that still allocates. One
+whose answer is not built where it leaves, which is `return this`, a cached
+value, and anything read back out of a container. A class in a hierarchy, where
+which override runs is the object's answer rather than the type's. A generic
+class or function, whose instantiations are bodies under names the summary is
+not filed under. A `...rest`, which packs what it is handed into an array. An
+absent answer spelled `| null`, or one whose class owns a counted field. And a
+body that suspends, whose locals are a heap frame that an `alloca` is not.
+
+**One thing that looks like a gap and is not.** `acc = acc.add(x)` in a loop
+keeps its answer on the heap, and it has to: the storage the caller would offer
+is the local the receiver is read out of, so the callee would be writing the
+object it is reading. Nothing about the analysis is stopping it, and nothing
+should.
 
 **Three shapes were wrong before this** and are worth naming, because the walk
 that missed them looked exhaustive and was not. A `try`, a `switch`, a
@@ -170,8 +210,9 @@ bytes below the pointer the call answers with.
 path is still scalar-replaced on the others and materialised at the branch that
 needs it. It is the stronger answer and it is the one to reach for next, but it
 is a materialisation point per branch and a state per path through the body,
-and none of that is needed for the shape above, where the object escapes on no
-path at all. What it would add here is the chain with a conditional in it.
+and none of that is needed for anything above, where an object either escapes
+or does not. What it would add is the value stored away on one path and only
+read on the others, which is answered here by putting it on the heap for both.
 
 **Scalar replacement**, splitting the object into its fields rather than
 placing it: this is what LLVM's SROA already does to the `alloca`, once the
