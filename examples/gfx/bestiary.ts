@@ -33,7 +33,7 @@
 // does not exist. That is the IQM material name, which is empty here because
 // the texture is set from this program rather than loaded from a path.
 
-import { closeSync, openSync, writeSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import {
   window, draw, frame, fps, gui, gl, input, mouse, Key,
@@ -207,10 +207,7 @@ function drone(): Uint8Array {
 /// bytes go through the filesystem exactly once.
 function writeModel(): string {
   const path = `${tmpdir()}/tsllvm-bestiary.iqm`;
-  const bytes = iqm(worm({ bones: 6, sides: 14, rings: 21, height: 3.6 }));
-  const fd = openSync(path, "w");
-  writeSync(fd, bytes, 0, bytes.length);
-  closeSync(fd);
+  writeFileSync(path, iqm(worm({ bones: 6, sides: 14, rings: 21, height: 3.6 })));
   return path;
 }
 

@@ -16,7 +16,7 @@
 //
 //     tsllvm run benchmarks/gfx/golden.ts
 
-import { closeSync, openSync, writeSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import {
   window, draw, Canvas, Image, Texture, Camera, Font, TextBuffer,
@@ -763,10 +763,7 @@ void main()
 // `examples/gfx/rig.ts` rather than a binary in the repository.
 {
   const path = `${tmpdir()}/tsllvm-golden.iqm`;
-  const bytes = iqm(worm({ bones: 5, sides: 10, rings: 13, height: 3 }));
-  const fd = openSync(path, "w");
-  writeSync(fd, bytes, 0, bytes.length);
-  closeSync(fd);
+  writeFileSync(path, iqm(worm({ bones: 5, sides: 10, rings: 13, height: 3 })));
 
   const model = Model.load(path);
   check("a rigged model loads", `${model.meshCount}`, "1");
