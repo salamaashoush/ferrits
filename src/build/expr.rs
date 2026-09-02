@@ -44,6 +44,15 @@ impl<'a> Builder<'a> {
             // rather than through anything the expression produced. So this is
             // a placeholder, and a local holding one is never read.
             Expression::RegExpLiteral(_) => {
+                // A pattern written down where a value is wanted. The checker
+                // answered `RegExp` for this node, which is the object over
+                // the matcher the emitter wrote; everywhere else a pattern is
+                // the matcher itself and there is nothing to store.
+                if self.node_ty(e.node_id()).inner() == &Ty::RegExp {
+                    if let Some(i) = self.regex_at(e) {
+                        return Ok(self.compiled_regexp(i));
+                    }
+                }
                 Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Regex, Repr::F64))
             }
             Expression::BooleanLiteral(b) => {

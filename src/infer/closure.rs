@@ -312,19 +312,15 @@ impl<'a> Infer<'a> {
         // that position answers `void`. Taking the union literally gave the
         // body a return type of `Promise<Promise<void> | undefined>`, which
         // fits neither signature it was written for.
-        let inner_ret = if is_async {
-            match ret.inner() {
-                Ty::Promise(t) => (**t).clone(),
-                _ => ret.clone(),
-            }
-        } else {
-            ret.clone()
+        let inner_ret = match (is_async, ret.inner()) {
+            (true, Ty::Promise(t)) => (**t).clone(),
+            _ => ret,
         };
         // An `async` function's declared return type is what it resolves to.
         let outer_ret = if is_async {
             Ty::Promise(Box::new(inner_ret.clone()))
         } else {
-            ret.clone()
+            inner_ret.clone()
         };
         // The same check a named function gets. Without it a lambda whose
         // return type came from the hint rather than from its own body -- which

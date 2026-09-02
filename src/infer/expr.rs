@@ -281,11 +281,18 @@ impl<'a> Infer<'a> {
             Expression::RegExpLiteral(r) => {
                 let src = r.regex.pattern.text.as_str().to_string();
                 let flags = r.regex.flags.to_string();
+                // Where the position wants a value rather than a match, this
+                // is the object over the same matcher: `new RegExp(/re/)`
+                // already builds one and the pattern is compiled either way.
+                // Without it a wrapper taking a `RegExp` could only ever be
+                // called with `new RegExp("...")`, which is the shape
+                // `t.assert.match(s, /re/)` has.
+                let as_value = hint.is_some_and(|h| h.inner() == &Ty::RegExp);
                 match crate::regex::parse(&src, &flags) {
                     Ok(re) => {
                         let i = self.intern_regex(re);
                         self.a.regex_at.insert(e.node_id(), i);
-                        Ty::Regex
+                        if as_value { Ty::RegExp } else { Ty::Regex }
                     }
                     Err(msg) => {
                         self.err(r.span, format!("this pattern is not supported: {msg}"));

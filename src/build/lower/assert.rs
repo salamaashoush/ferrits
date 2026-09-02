@@ -31,6 +31,19 @@ mod op {
     pub const STRICT_EQUAL_OBJECT: i64 = 9;
 }
 
+/// The pattern an assertion was given.
+///
+/// A pattern written down is compiled where it is written and reached by
+/// calling the matcher the emitter wrote; one built at run time is a value the
+/// runtime parsed and matches through `ts_regexp_test`. Both are reachable, so
+/// a wrapper taking a `RegExp` parameter works: `t.assert.match(s, re)` is one,
+/// and refusing it would have taken `match` off the test context entirely.
+enum Matcher {
+    None,
+    Written(u32),
+    Built(Operand),
+}
+
 /// One side of a comparison: the value, what its type says it is, and how it
 /// is held. The three travel together everywhere here, a walk taking two of
 /// them rather than six loose arguments.
@@ -710,17 +723,22 @@ impl<'a> Builder<'a> {
     /// predicate are each refused by name. Node compares a validation object
     /// field by field against the error, which needs the error as a value of a
     /// type this has not got.
-    fn assert_matcher(&mut self, c: &'a CallExpression<'a>) -> R<(Option<u32>, Operand)> {
+    fn assert_matcher(&mut self, c: &'a CallExpression<'a>) -> R<(Matcher, Operand)> {
         let Some(e) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
-            return Ok((None, Operand::Const(Const::Undef)));
+            return Ok((Matcher::None, Operand::Const(Const::Undef)));
         };
         if let Some(i) = self.regex_at(e) {
-            return Ok((Some(i), self.assert_message(c, 2)?));
+            return Ok((Matcher::Written(i), self.assert_message(c, 2)?));
         }
         let t = self.node_ty(e.node_id());
+        if t.inner() == &Ty::RegExp {
+            let (rv, rt, rr) = self.expr(e)?;
+            let rx = self.materialise(rv, rt, rr);
+            return Ok((Matcher::Built(rx), self.assert_message(c, 2)?));
+        }
         if matches!(t.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
             // The two-argument form whose second argument is the message.
-            return Ok((None, self.assert_message(c, 1)?));
+            return Ok((Matcher::None, self.assert_message(c, 1)?));
         }
         err(
             self.file,
@@ -758,40 +776,24 @@ impl<'a> Builder<'a> {
     /// reaches the same helper `match` does.
     fn assert_pattern_check(
         &mut self,
-        pattern: Option<u32>,
+        pattern: Matcher,
         text: LocalId,
         message: Operand,
         c: &'a CallExpression<'a>,
     ) -> R<()> {
-        let Some(i) = pattern else { return Ok(()) };
+        if matches!(pattern, Matcher::None) {
+            return Ok(());
+        }
         let subject = Operand::Copy(Place::Local(text));
-        let hit = self.into_temp(
-            RValue::Call {
-                func: Callee::Static(format!("ts.re.{i}.test")),
-                args: vec![subject.clone()],
-            },
-            Ty::Bool,
-            Repr::Int,
-        );
+        let hit = self.match_test(&pattern, subject.clone());
         let (ok, bad) = (self.fresh(), self.fresh());
         self.terminate(Term::If { cond: hit, then: ok, else_: bad });
         self.start(bad);
-        let written = c
-            .arguments
-            .get(1)
-            .and_then(|a| a.as_expression())
-            .map(|e| source_text(self, e.span()))
-            .unwrap_or_default();
-        let shown = self.intern(&written);
+        let shown = self.match_source(&pattern, c);
         let input = self.assert_inspect(subject, &Ty::Str, Repr::F64)?;
         let call = self.rt_call(
             "ts_assert_fail_match",
-            vec![
-                Operand::Const(Const::Int(0)),
-                input,
-                Operand::Const(Const::Str(shown)),
-                message,
-            ],
+            vec![Operand::Const(Const::Int(0)), input, shown, message],
             Ty::Void,
             Repr::Int,
         );
@@ -799,6 +801,78 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Unreachable);
         self.start(ok);
         Ok(())
+    }
+
+    /// The same, for a call whose pattern is the argument being lowered
+    /// rather than the optional matcher after a function.
+    fn match_source_at(&mut self, m: &Matcher, e: &'a Expression<'a>) -> Operand {
+        match m {
+            Matcher::Built(rx) => {
+                let s = self.rt_call(
+                    "ts_assert_regexp_text",
+                    vec![rx.clone()],
+                    Ty::Str,
+                    Repr::F64,
+                );
+                self.into_temp(s, Ty::Str, Repr::F64)
+            }
+            _ => {
+                let written = source_text(self, e.span());
+                let i = self.intern(&written);
+                Operand::Const(Const::Str(i))
+            }
+        }
+    }
+
+    /// Whether the pattern matches, whichever kind it is.
+    fn match_test(&mut self, m: &Matcher, subject: Operand) -> Operand {
+        match m {
+            Matcher::Written(i) => self.into_temp(
+                RValue::Call {
+                    func: Callee::Static(format!("ts.re.{i}.test")),
+                    args: vec![subject],
+                },
+                Ty::Bool,
+                Repr::Int,
+            ),
+            Matcher::Built(rx) => {
+                let e = self.rt_call(
+                    "ts_regexp_test",
+                    vec![rx.clone(), subject],
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                self.into_temp(e, Ty::Bool, Repr::Int)
+            }
+            Matcher::None => Operand::Const(Const::Bool(true)),
+        }
+    }
+
+    /// How the pattern is written in the message: the source text where it was
+    /// written down, and `/source/flags` rebuilt from the object where it was
+    /// not.
+    fn match_source(&mut self, m: &Matcher, c: &'a CallExpression<'a>) -> Operand {
+        match m {
+            Matcher::Built(rx) => {
+                let s = self.rt_call(
+                    "ts_assert_regexp_text",
+                    vec![rx.clone()],
+                    Ty::Str,
+                    Repr::F64,
+                );
+                self.into_temp(s, Ty::Str, Repr::F64)
+            }
+            _ => {
+                let written = c
+                    .arguments
+                    .get(1)
+                    .and_then(|a| a.as_expression())
+                    .map(|e| source_text(self, e.span()))
+                    .unwrap_or_default();
+                let i = self.intern(&written);
+                Operand::Const(Const::Str(i))
+            }
+        }
     }
 
     /// The two arguments of a comparison, evaluated in order.
@@ -1066,40 +1140,40 @@ pub fn matches<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     };
     let (srv, st, sr) = b.expr(es)?;
     let s = b.materialise(srv, st.clone(), sr);
-    let Some(i) = b.regex_at(ere) else {
+    let pattern = if let Some(i) = b.regex_at(ere) {
+        Matcher::Written(i)
+    } else if b.node_ty(ere.node_id()).inner() == &Ty::RegExp {
+        let (rv, rt, rr) = b.expr(ere)?;
+        Matcher::Built(b.materialise(rv, rt, rr))
+    } else {
         return err(
             b.file,
             ere.span(),
-            "`assert.match` needs a pattern written down: one built at run time has no \
-             matcher compiled for it",
+            format!(
+                "`assert.{}` takes a regular expression; this is a `{}`",
+                cx.name(),
+                b.a.show(&b.node_ty(ere.node_id()))
+            ),
         );
     };
-    let hit = b.into_temp(
-        RValue::Call {
-            func: Callee::Static(format!("ts.re.{i}.test")),
-            args: vec![s.clone()],
-        },
-        Ty::Bool,
-        Repr::Int,
-    );
+    let hit = b.match_test(&pattern, s.clone());
     let cond = if negated {
         b.into_temp(RValue::Unary(UnOp::Not, hit), Ty::Bool, Repr::Int)
     } else {
         hit
     };
     let message = b.assert_message(cx.call, 2)?;
-    let written = source_text(b, ere.span());
-    let shown = b.intern(&written);
     let (ok, bad) = (b.fresh(), b.fresh());
     b.terminate(Term::If { cond, then: ok, else_: bad });
     b.start(bad);
+    let shown = b.match_source_at(&pattern, ere);
     let input = b.assert_inspect(s, &st, sr)?;
     let call = b.rt_call(
         "ts_assert_fail_match",
         vec![
             Operand::Const(Const::Int(i64::from(negated))),
             input,
-            Operand::Const(Const::Str(shown)),
+            shown,
             message,
         ],
         Ty::Void,

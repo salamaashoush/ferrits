@@ -4,6 +4,33 @@
 use super::*;
 
 impl<'a> Builder<'a> {
+    /// The `RegExp` object over a pattern the emitter compiled.
+    ///
+    /// `source` and `flags` are the strings the program reads back and
+    /// `lastIndex` still moves, so nothing about it being an object changes;
+    /// what it is not is a parse. Both `new RegExp(/re/)` and a pattern
+    /// written where a value is wanted answer this.
+    pub(in crate::build) fn compiled_regexp(&mut self, i: u32) -> (RValue, Ty, Repr) {
+        let re = self.a.regexes[i as usize].clone();
+        let src = self.intern(&re.source);
+        let flags = self.intern(&re.flags.text());
+        let fnref = self.matcher(i);
+        let names = self.names_operand(i);
+        let rv = self.rt_call(
+            "ts_regexp_new_compiled",
+            vec![
+                Operand::Const(Const::Str(src)),
+                Operand::Const(Const::Str(flags)),
+                fnref,
+                Operand::Const(Const::Int(i64::from(re.groups))),
+                names,
+            ],
+            Ty::RegExp,
+            Repr::F64,
+        );
+        (rv, Ty::RegExp, Repr::F64)
+    }
+
     /// One `WASI` option, as the value it holds or the null pointer where it
     /// was not written. The runtime reads a missing one as empty, so an
     /// absent `preopens` is a module that can reach no file at all.
@@ -802,24 +829,7 @@ impl<'a> Builder<'a> {
             // program will read back, and `lastIndex` still moves, so nothing
             // about it being an object changes.
             if let Some(i) = self.a.regex_at.get(&n.node_id()).copied() {
-                let re = self.a.regexes[i as usize].clone();
-                let src = self.intern(&re.source);
-                let flags = self.intern(&re.flags.text());
-                let fnref = self.matcher(i);
-                let names = self.names_operand(i);
-                let rv = self.rt_call(
-                    "ts_regexp_new_compiled",
-                    vec![
-                        Operand::Const(Const::Str(src)),
-                        Operand::Const(Const::Str(flags)),
-                        fnref,
-                        Operand::Const(Const::Int(i64::from(re.groups))),
-                        names,
-                    ],
-                    Ty::RegExp,
-                    Repr::F64,
-                );
-                return Ok((rv, Ty::RegExp, Repr::F64));
+                return Ok(self.compiled_regexp(i));
             }
             let mut args = Vec::new();
             for i in 0..2 {
