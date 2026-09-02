@@ -26,6 +26,30 @@ oxc_resolver = "=11.24.3"
 # these come from the file being compiled. It is also seeded rather than
 # random, so what the compiler emits no longer varies between runs.
 rustc-hash = "=2.1.3"
+# `tsllvm install` and `tsllvm add`. Not a package manager: aube is one, and
+# `aube::embed` is the facade it exposes for a host that wants an in-process
+# install. Resolution, fetching, the store, the lockfile, `node_modules` and
+# every field of a manifest are its, exactly as they are for `aube` itself,
+# and this injects at two points only: which type packages an `add` should
+# carry with it, and whether what arrived can be read.
+#
+# `aube-util` for the host identity, so this behaves as aube does rather than
+# inventing a second lockfile name and config namespace. `aube-registry` to
+# ask whether DefinitelyTyped describes a package before adding it.
+#
+# It is the heaviest dependency here by a wide margin: the tree goes from 113
+# crates to 422, and brings an HTTP client and a TLS stack with it. That is
+# the cost of talking to a registry at all.
+aube = "=2.2.4"
+aube-util = "=2.2.4"
+aube-registry = "=2.2.4"
+# Only to name the type of `PackageJson::extra`, which is where aube keeps the
+# manifest fields it does not model itself. Nothing here serializes a manifest:
+# writing one is `embed::add`'s.
+serde_json = "=1.0.151"
+# The registry client and the install are async and this compiler is not, so a
+# runtime exists to block on one call at a time.
+tokio = { version = "=1.53.1", features = ["rt-multi-thread"] }
 
 # The compiler carries `runtime/` inside it, which is 18 MB of C, C++ and
 # assembly across 764 files, and 3.3 MB of it deflated. Pure Rust and no build

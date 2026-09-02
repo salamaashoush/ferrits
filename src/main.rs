@@ -1,4 +1,5 @@
 mod build;
+mod install;
 mod coro;
 mod cycle;
 mod devirt;
@@ -135,6 +136,16 @@ fn main() {
         Some("check") => {
             args.remove(0);
             Cmd::Check
+        }
+        // Not a build at all: it asks the registry about what is installed and
+        // exits. `src/install.rs` says what it asks and why.
+        Some("install") => {
+            args.remove(0);
+            std::process::exit(install::run(&args));
+        }
+        Some("add") => {
+            args.remove(0);
+            std::process::exit(install::add(&args));
         }
         Some("emit") | Some("emit-llvm") => {
             args.remove(0);
@@ -2428,6 +2439,19 @@ USAGE
     tsllvm test  [<path>...]            compile every test found into one
                                         binary and run it, in shards
     tsllvm test --watch                 the same, again on every change
+    tsllvm install [--write]            report whether what is installed can
+                                        be compiled: which packages ship no
+                                        declarations and whether the registry
+                                        has them, which ship a build no entry
+                                        field names, and which have source on
+                                        JSR. `--write` adds the missing type
+                                        packages to devDependencies
+    tsllvm add <pkg>[@range]...         add a dependency and the declarations
+                                        that describe it: where the package
+                                        ships none and DefinitelyTyped has
+                                        them, `@types/<pkg>` goes in beside it.
+                                        `-D` for devDependencies, `--no-types`
+                                        to add the package alone
     tsllvm wasm  <file.wasm>            print a module as text and stop
     tsllvm emit  <file.ts>              print LLVM IR to stdout
     tsllvm abi-check                    check the runtime's C surface against
