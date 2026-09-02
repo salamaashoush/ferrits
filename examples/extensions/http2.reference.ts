@@ -2,6 +2,13 @@
 // node's server is an `EventEmitter` whose `stream` event carries a duplex.
 // This is the same program written that way, which is what an engine can run.
 //
+// bun-diverges: the two engines order `getDefaultSettings`'s eight keys
+// differently, and the program prints the object, so the order is part of the
+// observable result. bun answers them in the order RFC 9113 numbers the
+// settings, which puts `maxConcurrentStreams` third and `maxHeaderListSize`
+// before `maxHeaderSize`; node answers a different order of its own. The
+// values agree. tsllvm answers node's, which is what the contract names.
+//
 // The reference for `http2.ts`. Every await over there is a listener and a
 // promise built by hand here: a request is a stream that emits `response` and
 // then `data`, the status arrives as a pseudo-header in an object, and the

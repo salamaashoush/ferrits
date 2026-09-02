@@ -221,7 +221,19 @@ one() {
   bun_diverges=$(grep -c '^// bun-diverges:' "$f")
   note=""
   compared=()
-  for e in "${engines[@]}"; do
+  # Which order the engines run in. It matters only where there is nothing
+  # native to compare against: the first one to run stands in for the compiled
+  # program, and node is the reference the contract names. Taking whichever
+  # engine happened to be first instead made a divergence that is bun's
+  # unsayable, because the file would then be declaring that bun differs from
+  # itself.
+  order=("${engines[@]}")
+  if [ $native -eq 0 ]; then
+    order=()
+    for e in "${engines[@]}"; do [ "$e" = node ] && order+=("$e"); done
+    for e in "${engines[@]}"; do [ "$e" != node ] && order+=("$e"); done
+  fi
+  for e in "${order[@]}"; do
     # A node that only strips types cannot run an `enum` at all: it needs code
     # generated for it and the flag that did that was removed in 26. The file
     # is still checked against every other engine, and against this one as
@@ -234,7 +246,8 @@ one() {
     compared+=("$e")
     run_engine "$e" "$ef" "$input" > "$work/$e"
     # Nothing native to compare against, so the first engine to run stands in
-    # for it and the rest have to agree with that.
+    # for it and the rest have to agree with that. The order above is what
+    # makes that engine node wherever node is available.
     [ $native -eq 0 ] && [ ! -e "$work/mine" ] && cp "$work/$e" "$work/mine"
     if [ "$e" = bun ] && [ "$bun_diverges" -gt 0 ]; then
       if diff -q "$work/mine" "$work/$e" >/dev/null; then
