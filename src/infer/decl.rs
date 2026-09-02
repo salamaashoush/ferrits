@@ -2028,8 +2028,8 @@ impl<'a> Infer<'a> {
         Ty::Shape(self.intern_shape(fields))
     }
 
-    /// `Exclude<A, B>` and `Extract<A, B>` over a set of string literals or
-    /// the members of a sum, which are the two things here that are a set.
+    /// `Exclude<A, B>` and `Extract<A, B>` over a set of literals or the
+    /// members of a sum, which are the things here that are a set.
     fn set_difference(&mut self, span: Span, name: &str, a: Ty, b: Ty) -> Ty {
         let keep = name == "Extract";
         let of = |t: &Ty| -> Option<Vec<String>> {
@@ -2049,6 +2049,21 @@ impl<'a> Infer<'a> {
                 1 => Ty::StrLit(left.remove(0)),
                 _ => Ty::StrSet(left),
             };
+        }
+        // The numeric sets are the same question, and there is no `NumLit` to
+        // fall back to: a set of one already is the literal type.
+        let nums = |t: &Ty| -> Option<Vec<i64>> {
+            match t {
+                Ty::NumSet(vs) => Some(vs.clone()),
+                _ => None,
+            }
+        };
+        if let (Some(xs), Some(ys)) = (nums(&a), nums(&b)) {
+            let mut left: Vec<i64> =
+                xs.into_iter().filter(|x| ys.contains(x) == keep).collect();
+            left.sort_unstable();
+            left.dedup();
+            return if left.is_empty() { Ty::Never } else { Ty::NumSet(left) };
         }
         if let Ty::Sum(u) = a.inner() {
             let members = self.a.sums[*u as usize].members.clone();
