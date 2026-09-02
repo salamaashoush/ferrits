@@ -34,6 +34,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_truncate", "void", &["ptr", "double"], Flag::NONE),
     rt("ts_utimes", "void", &["ptr", "double", "double", "i32"], Flag::NONE),
     rt("ts_mkdtemp", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_statfs", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_readv_sync", "double", &["double", "ptr", "double"], Flag::NONE),
+    rt("ts_writev_sync", "double", &["double", "ptr", "double"], Flag::NONE),
     // The descriptor half, which answers and takes a number.
     rt("ts_open_sync", "double", &["ptr", "ptr", "double"], Flag::NONE),
     rt("ts_close_sync", "void", &["double"], Flag::NONE),
@@ -64,6 +67,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_rm_async", "ptr", &["ptr", "i64", "i32", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_cp_async", "ptr", &["ptr", "ptr", "i64", "i32", "i32", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_stat_async", "ptr", &["ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_statfs_async", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_open_async", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_chmod_async", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_chown_async", "ptr", &["ptr", "double", "double", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),

@@ -105,6 +105,24 @@ records! {
     // `abi-check` exists to catch.
     Srv { name: Str, port: Num, priority: Num, weight: Num, type: Str }
 
+    // What `statfsSync` answers about the filesystem a path is on. Eight
+    // numbers, in node's order, which is `statvfs`'s own except that `type` is
+    // first: node reports the filesystem's magic number under a name POSIX
+    // does not have, and it is the field a program actually looks at.
+    //
+    // `bigint: true` answers the same eight as `BigInt`, which is a second
+    // record rather than a flag on this one and is refused by name.
+    StatFs {
+        type: Num,
+        bsize: Num,
+        frsize: Num,
+        blocks: Num,
+        bfree: Num,
+        bavail: Num,
+        files: Num,
+        ffree: Num,
+    }
+
     // What `path.parse` answers. Every member is a string and an absent one
     // is empty rather than missing, which is node's own shape: `parse("x")`
     // answers `{ root: '', dir: '', base: 'x', ext: '', name: 'x' }` and

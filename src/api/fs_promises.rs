@@ -68,6 +68,9 @@ members! {
             Lower::Rt("ts_stat_async", &[At(0), Const(B(false))]);
         fn lstat(Str) -> (Promise<Stats>) =
             Lower::Rt("ts_stat_async", &[At(0), Const(B(true))]);
+        // What filesystem a path is on, promised. Same eight numbers.
+        fn statfs(Str) -> _ from statfs_ty =
+            Lower::Rt("ts_statfs_async", &[At(0), Ops]);
 
         // The flags are node's own spelling: "r", "w", "a", "r+", and the rest
         // of the set `fs.open` takes.
@@ -107,8 +110,7 @@ members! {
         // member is missing, by name.
         //
         // `opendir`, `glob` and `watch` answer async iterators over objects
-        // the compiler would have to lay out. `statfs` answers a `StatFs`,
-        // which is a second `Stats`-shaped type and not yet worth one.
+        // the compiler would have to lay out.
         // `lchmod` exists on macOS alone and node itself refuses it elsewhere.
         // `constants` is a namespace of numbers rather than a function.
         // Node 26's addition. It answers `{ path, remove }` with an
@@ -118,7 +120,6 @@ members! {
         fn opendir(Str) -> (Promise<Void>) = Lower::Todo;
         fn glob(Str) -> (Promise<Void>) = Lower::Todo;
         fn watch(Str) -> (Promise<Void>) = Lower::Todo;
-        fn statfs(Str) -> (Promise<Void>) = Lower::Todo;
         fn lchmod(Str, Num) -> (Promise<Void>) = Lower::Todo;
         prop constants() -> Num = Lower::Todo;
     }
@@ -150,4 +151,9 @@ fn readdir_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         _ => Ty::Str,
     };
     Ok(Ty::Promise(Box::new(Ty::Array(Box::new(elem)))))
+}
+
+/// What `statfs` answers, which is `statfsSync`'s answer in a promise.
+fn statfs_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Promise(Box::new(record::ty(r, "StatFs")?)))
 }

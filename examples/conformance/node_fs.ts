@@ -216,6 +216,23 @@ console.log(fs.readSync(fd, buf, 0, 5, 0), new TextDecoder().decode(buf));
 console.log(fs.fstatSync(fd).size);
 fs.closeSync(fd);
 
+// One descriptor's bytes into and out of several buffers in one syscall.
+// `position` is where in the file rather than where in the buffers, and `-1`
+// is node's `null`: wherever the descriptor happens to be.
+const vfd = fs.openSync(join(base, "v.bin"), "w+");
+console.log(fs.writevSync(vfd, [new Uint8Array([104, 105]), new Uint8Array([33])]));
+console.log(fs.writevSync(vfd, [new Uint8Array([63])], 0));
+const va = new Uint8Array(2);
+const vb = new Uint8Array(1);
+console.log(fs.readvSync(vfd, [va, vb], 0), [...va].join(","), [...vb].join(","));
+fs.closeSync(vfd);
+
+// What filesystem a path is on. The numbers are the machine's, so what is
+// checked is the shape and that they are not nonsense.
+const vfs = fs.statfsSync(base);
+console.log(JSON.stringify(Object.keys(vfs)));
+console.log(vfs.bsize > 0 && vfs.blocks > 0 && vfs.bavail <= vfs.bfree);
+
 try {
   fs.readFileSync(join(base, "missing"), "utf8");
 } catch (e) {

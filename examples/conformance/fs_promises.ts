@@ -43,6 +43,7 @@ import {
   rm,
   rmdir,
   stat,
+  statfs,
   symlink,
   truncate,
   unlink,
@@ -316,6 +317,14 @@ await binWriter.close();
 console.log("handle wrote bytes:", (await readFile(dir + "/handle.bin")).length);
 await rm(dir + "/handle.bin");
 await rm(dir + "/handle.txt");
+
+// The same eight numbers, promised.
+const vfs = await statfs(dir);
+console.log("statfs:", JSON.stringify(Object.keys(vfs)));
+console.log("statfs plausible:", vfs.bsize > 0 && vfs.blocks > 0);
+await fails("statfs missing", async () => {
+  await statfs(gone);
+});
 
 await fails("stat missing", async () => {
   await stat(gone);

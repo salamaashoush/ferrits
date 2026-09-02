@@ -91,6 +91,12 @@ members! {
             Lower::Rt("ts_utimes", &[At(0), At(1), At(2), Const(B(true))]);
         fn mkdtempSync(Str) -> Str = Lower::Rt("ts_mkdtemp", &[At(0)]);
 
+        // What filesystem a path is on. `bigint: true` answers the same eight
+        // numbers as `BigInt`, which is a second record rather than a flag on
+        // this one, and is refused by name.
+        opt1 statfsSync(Str, Opts) -> _ from statfs_ty =
+            Lower::Rt("ts_statfs", &[At(0), Ops]);
+
         // The descriptor half. `openSync` answers a number, which is what
         // node's sync surface is written against.
         opt1 openSync(Str, Str, Num) -> Num =
@@ -115,6 +121,13 @@ members! {
         opt2 readSync(Num, Bytes, Num, Num, Num) -> Num =
             Lower::Rt("ts_read_sync",
                       &[At(0), At(1), AtOr(2, F(0.0)), AtOr(3, F(0.0)), AtOr(4, F(-1.0))]);
+        // One descriptor's bytes into or out of several buffers in one
+        // syscall, which is what saves the syscall: a header, a body and a
+        // terminator are one `writev` rather than three writes.
+        opt2 readvSync(Num, [Bytes], Num) -> Num =
+            Lower::Rt("ts_readv_sync", &[At(0), At(1), AtOr(2, F(-1.0))]);
+        opt2 writevSync(Num, [Bytes], Num) -> Num =
+            Lower::Rt("ts_writev_sync", &[At(0), At(1), AtOr(2, F(-1.0))]);
         opt2 writeSync(Num, Bytes, Num, Num, Num) -> Num =
             Lower::Rt("ts_write_sync",
                       &[At(0), At(1), AtOr(2, F(0.0)), AtOr(3, F(0.0)), AtOr(4, F(-1.0))]);
@@ -130,8 +143,7 @@ members! {
         fn watch(Str) -> Void = Lower::Todo;
         fn watchFile(Str) -> Void = Lower::Todo;
         fn unwatchFile(Str) -> Void = Lower::Todo;
-        // A second `Stats`-shaped type, for the filesystem rather than a file.
-        fn statfsSync(Str) -> Void = Lower::Todo;
+
         // macOS alone has this, and node refuses it everywhere else.
         fn lchmodSync(Str, Num) -> Void = Lower::Todo;
         // Streams over a file, which is the readable and writable pair rather
@@ -374,4 +386,16 @@ fn readdir_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         _ => Ty::Str,
     };
     Ok(Ty::Array(Box::new(elem)))
+}
+
+/// What `statfsSync` answers: eight numbers about the filesystem.
+fn statfs_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    if r.written_opt(1, "bigint").as_deref() == Some("true") {
+        return Err(
+            "`bigint: true` answers the same eight numbers as `BigInt`, which is a \
+             second record rather than a flag on this one, and is not built here"
+                .into(),
+        );
+    }
+    record::ty(r, "StatFs")
 }

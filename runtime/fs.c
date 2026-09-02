@@ -33,6 +33,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/uio.h>
+#if defined(__linux__)
+#include <sys/vfs.h>
+#endif
 #include <unistd.h>
 
 // ------------------------------------------------------------ error text
@@ -214,6 +219,21 @@ void ts_stats_drop(TsStats *s) {
 
 TS_ELEM_OPS(ts_elem_stats, TsStats, ts_stats_dup, ts_stats_drop);
 
+// ------------------------------------------------------------------ statfs
+
+// Alphabetical, which is the layout order and not node's enumeration order.
+// `src/api/record.rs` carries the other one, and `abi-check` compares the two.
+typedef struct {
+  double bavail;
+  double bfree;
+  double blocks;
+  double bsize;
+  double ffree;
+  double files;
+  double frsize;
+  double type;
+} TsRecStatFs;
+
 // ------------------------------------------------------------------ Dirent
 //
 // What `readdir` answers under `withFileTypes`. Three things: the name, the
@@ -385,6 +405,8 @@ typedef struct {
   TsFileHandle *handle;
   // What the completion has to build, filled by the work.
   struct stat st;
+  // The eight numbers `statfs` answers, in the record's own layout order.
+  double vfs[8];
   int descriptor;
   // The numbers a call takes: a mode, a pair of ids, a pair of times, a
   // length. Which two are used is the call's own business.
@@ -2235,6 +2257,129 @@ void ts_rm(TsString *path, int32_t recursive, int32_t force) {
     return;
   }
   if (unlink(p) != 0 && !(force && errno == ENOENT)) FS_FAIL("unlink", p);
+}
+
+// What filesystem a path is on, as the eight numbers node reports. `statvfs`
+// rather than `statfs`, POSIX having the first and only Linux the second, and
+// the magic number node calls `type` comes from `f_fsid`'s neighbour where the
+// platform has one.
+TsRecStatFs *ts_statfs(TsString *path, const TsElemOps *ops) {
+  (void)ops;
+  const char *p = tsi_cstr(path);
+  struct statvfs sv;
+  if (statvfs(p, &sv) != 0) FS_FAIL("statfs", p);
+  TsRecStatFs *r = ts_alloc((int64_t)sizeof *r);
+  r->bsize = (double)sv.f_bsize;
+  r->frsize = (double)sv.f_frsize;
+  r->blocks = (double)sv.f_blocks;
+  r->bfree = (double)sv.f_bfree;
+  r->bavail = (double)sv.f_bavail;
+  r->files = (double)sv.f_files;
+  r->ffree = (double)sv.f_ffree;
+  // `statvfs` has no filesystem type at all, so the one number node reports
+  // that POSIX does not carry comes from the Linux-only call beside it.
+  r->type = 0;
+#if defined(__linux__)
+  struct statfs sf;
+  if (statfs(p, &sf) == 0) r->type = (double)sf.f_type;
+#endif
+  return r;
+}
+
+// The same eight numbers on a pool thread. The record is counted, so the
+// syscall fills plain doubles here and the completion builds from them.
+enum { VFS_BAVAIL, VFS_BFREE, VFS_BLOCKS, VFS_BSIZE, VFS_FFREE, VFS_FILES,
+       VFS_FRSIZE, VFS_TYPE };
+
+static void statfs_fill(double *out, const struct statvfs *sv) {
+  out[VFS_BSIZE] = (double)sv->f_bsize;
+  out[VFS_FRSIZE] = (double)sv->f_frsize;
+  out[VFS_BLOCKS] = (double)sv->f_blocks;
+  out[VFS_BFREE] = (double)sv->f_bfree;
+  out[VFS_BAVAIL] = (double)sv->f_bavail;
+  out[VFS_FILES] = (double)sv->f_files;
+  out[VFS_FFREE] = (double)sv->f_ffree;
+  out[VFS_TYPE] = 0;
+}
+
+static void statfs_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  struct statvfs sv;
+  if (statvfs(f->path, &sv) != 0) {
+    fs_fail(f, "statfs", FS_ONE_PATH);
+    return;
+  }
+  statfs_fill(f->vfs, &sv);
+#if defined(__linux__)
+  struct statfs sf;
+  if (statfs(f->path, &sf) == 0) f->vfs[VFS_TYPE] = (double)sf.f_type;
+#endif
+}
+
+static void statfs_done(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (!fs_rejected(f)) {
+    TsRecStatFs *r = ts_alloc((int64_t)sizeof *r);
+    r->bavail = f->vfs[VFS_BAVAIL];
+    r->bfree = f->vfs[VFS_BFREE];
+    r->blocks = f->vfs[VFS_BLOCKS];
+    r->bsize = f->vfs[VFS_BSIZE];
+    r->ffree = f->vfs[VFS_FFREE];
+    r->files = f->vfs[VFS_FILES];
+    r->frsize = f->vfs[VFS_FRSIZE];
+    r->type = f->vfs[VFS_TYPE];
+    tsi_promise_settle_ptr(f->promise, r);
+  }
+  ts_promise_drop(f->promise);
+  fs_free(f);
+}
+
+// The record's own counting operations arrive as an argument, the compiler
+// emitting them per call: a shape's id is interning order and the runtime has
+// never seen one.
+TsPromise *ts_statfs_async(TsString *path, const TsElemOps *ops) {
+  FsWork *f = fs_new(tsi_promise_for(ops));
+  f->path = fs_dup(path);
+  return fs_start(f, statfs_run, statfs_done);
+}
+
+// -------------------------------------------------- scatter and gather
+//
+// `readvSync` and `writevSync`, which move one descriptor's bytes into or out
+// of several buffers in one syscall. What they save is the syscall: three
+// writes of a header, a body and a terminator are one `writev`.
+//
+// `position` is `-1` for "wherever the descriptor is", which is node's `null`,
+// and anything else seeks first: `preadv` and `pwritev` take one and POSIX's
+// plain pair does not.
+static int iov_of(TsArray *bufs, struct iovec *v, int max) {
+  int n = 0;
+  for (int64_t i = 0; i < bufs->len && n < max; i++) {
+    TsArray *b = ((TsArray **)(void *)bufs->data)[i];
+    if (!b) continue;
+    v[n].iov_base = b->data;
+    v[n].iov_len = (size_t)(b->len * b->elem_size);
+    n++;
+  }
+  return n;
+}
+
+double ts_readv_sync(double fd, TsArray *bufs, double position) {
+  struct iovec v[64];
+  int n = iov_of(bufs, v, 64);
+  ssize_t got = position < 0 ? readv((int)fd, v, n)
+                             : preadv((int)fd, v, n, (off_t)position);
+  if (got < 0) fs_throw(errno, "read", FS_BARE, "", NULL);
+  return (double)got;
+}
+
+double ts_writev_sync(double fd, TsArray *bufs, double position) {
+  struct iovec v[64];
+  int n = iov_of(bufs, v, 64);
+  ssize_t put = position < 0 ? writev((int)fd, v, n)
+                             : pwritev((int)fd, v, n, (off_t)position);
+  if (put < 0) fs_throw(errno, "write", FS_BARE, "", NULL);
+  return (double)put;
 }
 
 void ts_access(TsString *path, double mode) {
