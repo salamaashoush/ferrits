@@ -795,6 +795,12 @@ pub struct UnionInfo {
     /// layout it is. In declaration order, and the position is the runtime
     /// tag written into the object's `kind` word.
     pub members: Vec<(String, u32)>,
+    /// The discriminant is a whole number rather than a string. The literal
+    /// above is its decimal text either way, the word written into the object
+    /// being the member's position and not the literal, so one table serves
+    /// both; this is what a read of the tag needs to answer with the type the
+    /// program wrote.
+    pub numeric: bool,
 }
 
 impl UnionInfo {
@@ -1249,6 +1255,10 @@ pub struct Infer<'a> {
     /// A `function f<T>(...)`, by name. It has no signature until a call site
     /// says what `T` is, so what is kept is the declaration.
     generic_fns: Vec<HashMap<String, GenericFn<'a>>>,
+    /// A static method with type parameters of its own, under the key statics
+    /// are filed by. It has no receiver, so it is a generic function that
+    /// happens to be written inside a class and the same machinery serves it.
+    generic_statics: HashMap<String, GenericFn<'a>>,
     /// A `class C<T> { ... }`, by name. There is no layout until something
     /// writes `C<string>`, so what is kept is the declaration.
     generic_classes: Vec<HashMap<String, GenericClass<'a>>>,
@@ -1500,6 +1510,7 @@ fn analyze_once<'a>(
         generic_aliases: vec![HashMap::default(); n],
         generic_shapes: vec![HashMap::default(); n],
         generic_fns: vec![HashMap::default(); n],
+        generic_statics: HashMap::default(),
         generic_classes: vec![HashMap::default(); n],
         class_instances: HashMap::default(),
         generic_methods: HashMap::default(),

@@ -271,10 +271,24 @@ impl<'a> Builder<'a> {
     /// The declaration a recorded instantiation names.
     fn generic_decl(&self, node: NodeId) -> Option<&'a Function<'a>> {
         let body = &self.graph.unit(self.file).program.body;
-        crate::loader::top_level(body)
-            .iter()
-            .filter_map(|t| t.as_fn())
-            .find(|f| f.node_id() == node)
+        let top = crate::loader::top_level(body);
+        if let Some(f) = top.iter().filter_map(|t| t.as_fn()).find(|f| f.node_id() == node) {
+            return Some(f);
+        }
+        // A static method with type parameters of its own is a generic
+        // function that happens to be written inside a class, so its body is
+        // one of these and is not at the top level to be found there.
+        top.iter()
+            .filter_map(|t| t.as_class())
+            .flat_map(|(c, _)| c.body.body.iter())
+            .find_map(|el| match el {
+                ClassElement::MethodDefinition(m)
+                    if m.r#static && m.value.node_id() == node =>
+                {
+                    Some(&*m.value)
+                }
+                _ => None,
+            })
     }
 
     /// Constructors and methods, one body each. A method's receiver is its

@@ -376,7 +376,9 @@ impl<'a> Infer<'a> {
             if m.r#static {
                 let Some(mname) = prop_name(&m.key) else { continue };
                 let Some(key) = self.a.static_key(&cname, &mname) else { continue };
-                let sig = self.a.fns[&key].clone();
+                // A generic static is one body per set of type arguments, and
+                // `rp_fn_instances` is what walks those.
+                let Some(sig) = self.a.fns.get(&key).cloned() else { continue };
                 self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                 let prev = self.cur_fn.replace(FnKey::Free(key));
                 if let Some(b) = &f.body {
@@ -1436,7 +1438,16 @@ impl<'a> Infer<'a> {
             // answering a number was wrong, and only a number, because that is
             // the one type with two representations.
             if let Some(cls) = self.class_value(&m.object) {
-                if let Some(key) = self.a.static_key(&cls, &prop) {
+                // A generic static has no signature under its own key: this
+                // call picked one instantiation and `call_target` says which.
+                if let Some(key) = self.a.call_target.get(&(self.scope, c.node_id())).cloned() {
+                    if self.a.fns.contains_key(&key) {
+                        return self.rp_named_call(&key, c);
+                    }
+                }
+                if let Some(key) =
+                    self.a.static_key(&cls, &prop).filter(|k| self.a.fns.contains_key(k))
+                {
                     return self.rp_named_call(&key, c);
                 }
             }

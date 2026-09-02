@@ -795,9 +795,28 @@ impl<'a> Infer<'a> {
             let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
             fields.sort_by(layout_cmp);
             let sh = &mut self.a.shapes[idx as usize];
-            sh.iface = methods;
-            sh.fields = fields;
-            sh.keys = keys;
+            // Two `interface Box` declarations are one type: TypeScript merges
+            // their members, which is how a program adds to an interface it
+            // does not own. The second used to overwrite the first, so only
+            // the last declaration's properties existed.
+            if sh.fields.is_empty() {
+                sh.iface = methods;
+                sh.fields = fields;
+                sh.keys = keys;
+            } else {
+                sh.iface = sh.iface && methods;
+                for f in fields {
+                    if !sh.fields.iter().any(|x| x.name == f.name) {
+                        sh.fields.push(f);
+                    }
+                }
+                sh.fields.sort_by(layout_cmp);
+                for k in keys {
+                    if !sh.keys.contains(&k) {
+                        sh.keys.push(k);
+                    }
+                }
+            }
             if d.extends.is_empty() {
                 continue;
             }
@@ -1851,27 +1870,27 @@ impl<'a> Infer<'a> {
         let mut candidates: Vec<String> = first
             .fields
             .iter()
-            .filter(|f| matches!(f.ty, Ty::StrLit(_)))
+            .filter(|f| tag_literal(&f.ty).is_some())
             .map(|f| f.name.clone())
             .collect();
         candidates.retain(|name| {
             idx.iter().all(|i| {
-                matches!(
-                    self.a.shapes[*i as usize].field(name).map(|(_, f)| &f.ty),
-                    Some(Ty::StrLit(_))
-                )
+                self.a.shapes[*i as usize]
+                    .field(name)
+                    .and_then(|(_, f)| tag_literal(&f.ty))
+                    .is_some()
             })
         });
         // And the literals it holds must all differ, or the tag does not tell
         // the members apart.
         candidates.retain(|name| {
-            let mut seen: Vec<&str> = Vec::new();
+            let mut seen: Vec<String> = Vec::new();
             for i in &idx {
                 let Some((_, f)) = self.a.shapes[*i as usize].field(name) else {
                     return false;
                 };
-                let Ty::StrLit(v) = &f.ty else { return false };
-                if seen.contains(&v.as_str()) {
+                let Some(v) = tag_literal(&f.ty) else { return false };
+                if seen.contains(&v) {
                     return false;
                 }
                 seen.push(v);
@@ -1888,19 +1907,25 @@ impl<'a> Infer<'a> {
             return None;
         }
 
+        // Whether the tag is a whole number, taken from the first member: the
+        // candidate filter already made every member agree on the kind.
+        let numeric = idx
+            .first()
+            .and_then(|i| self.a.shapes[*i as usize].field(&tag))
+            .is_some_and(|(_, f)| matches!(f.ty, Ty::NumSet(_)));
         let mut list: Vec<(String, u32)> = Vec::new();
         for i in &idx {
             let Some((_, f)) = self.a.shapes[*i as usize].field(&tag) else { continue };
-            let Ty::StrLit(v) = &f.ty else { continue };
-            list.push((v.clone(), *i));
+            let Some(v) = tag_literal(&f.ty) else { continue };
+            list.push((v, *i));
         }
         // Two spellings of the same union are one type, so the members are put
         // in a canonical order and an existing entry is reused.
         list.sort();
-        if let Some(u) = self.a.unions.iter().position(|u| u.tag == tag && u.members == list) {
+        if let Some(u) = self.a.unions.iter().position(|u| u.tag == tag && u.members == list && u.numeric == numeric) {
             return Some(Ty::Union(u as u32));
         }
-        self.a.unions.push(UnionInfo { tag, members: list });
+        self.a.unions.push(UnionInfo { tag, members: list, numeric });
         Some(Ty::Union(self.a.unions.len() as u32 - 1))
     }
 
@@ -2038,6 +2063,55 @@ impl<'a> Infer<'a> {
                 0 => Ty::Never,
                 1 => left.into_iter().next().expect("one member"),
                 _ => Ty::Sum(self.intern_sum(left)),
+            };
+        }
+        // A discriminated union is a union too: `Extract<A | B, { kind: "a" }>`
+        // keeps the members that fit, which is how a program names one arm of
+        // one without writing the arm again.
+        if let Ty::Union(u) = a.inner() {
+            let info = self.a.unions[*u as usize].clone();
+            // Filtered by what the discriminant *is* and not by where it sits.
+            // `compatible` between two layouts asks whether one begins with
+            // the other, and `{ kind: "a" }` and `{ kind: "b" }` are one slot
+            // holding a string either way, so it kept both members.
+            let want: Vec<String> = match b.inner() {
+                Ty::Shape(i) => self
+                    .a
+                    .shapes
+                    .get(*i as usize)
+                    .and_then(|sh| sh.field(&info.tag))
+                    .map(|(_, f)| match &f.ty {
+                        Ty::StrLit(v) => vec![v.clone()],
+                        Ty::StrSet(vs) => vs.clone(),
+                        _ => Vec::new(),
+                    })
+                    .unwrap_or_default(),
+                Ty::StrLit(v) => vec![v.clone()],
+                Ty::StrSet(vs) => vs.clone(),
+                _ => Vec::new(),
+            };
+            if want.is_empty() {
+                self.err(
+                    span,
+                    format!(
+                        "`{name}` over a discriminated union filters on its `{}`, and \
+                         `{}` does not name one",
+                        info.tag,
+                        self.a.show(&b)
+                    ),
+                );
+                return a;
+            }
+            let left: Vec<(String, u32)> = info
+                .members
+                .iter()
+                .filter(|(l, _)| want.contains(l) == keep)
+                .cloned()
+                .collect();
+            return match left.len() {
+                0 => Ty::Never,
+                1 => self.a.shape_ty(left[0].1),
+                _ => self.union_of(&info.tag, left).unwrap_or_else(|| a.clone()),
             };
         }
         self.err(span, format!("`{name}` needs a union; `{a}` is not one"));
@@ -3647,6 +3721,28 @@ impl<'a> Infer<'a> {
                             self.err(m.span, "computed method names are not supported");
                             continue;
                         };
+                        // Type parameters of its own make it a generic
+                        // function under the key statics are filed by: a
+                        // static takes no receiver, so nothing about it needs
+                        // a path of its own. Read before the signature,
+                        // because `T` means nothing until a call says what it
+                        // is and resolving the parameters reported it as an
+                        // unknown type.
+                        if let Some(ps) = &f.type_parameters {
+                            let key = format!("{name}.static.{mname}");
+                            static_methods.insert(mname.clone(), key.clone());
+                            self.generic_statics.insert(
+                                key.clone(),
+                                crate::infer::GenericFn {
+                                    file: self.file,
+                                    name: key,
+                                    params: type_params_of(ps),
+                                    decl: f,
+                                    body: None,
+                                },
+                            );
+                            continue;
+                        }
                         let (params, ret) = match self.declared_member(declared, m) {
                             Some((p, r)) => (p, r.unwrap_or(Ty::Void)),
                             None => {
@@ -4669,6 +4765,20 @@ pub(super) fn unwrap_async(declared: Ty, is_async: bool) -> Ty {
     match (&declared, is_async) {
         (Ty::Promise(t), true) => (**t).clone(),
         _ => declared,
+    }
+}
+
+/// The text a discriminant literal is filed under.
+///
+/// A string tag is its own value and a whole-number tag is its decimal form.
+/// What the tag *is* only has to tell the members apart: the word written into
+/// the object is the member's position, so one table serves both and nothing
+/// downstream has to know which kind it was.
+fn tag_literal(t: &Ty) -> Option<String> {
+    match t {
+        Ty::StrLit(v) => Some(v.clone()),
+        Ty::NumSet(ns) if ns.len() == 1 => Some(ns[0].to_string()),
+        _ => None,
     }
 }
 

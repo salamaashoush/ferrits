@@ -432,6 +432,46 @@ impl<'a> Builder<'a> {
                     ),
                 );
             }
+            // A whole-number discriminant is not in the string table, so the
+            // read is the member's own literal picked by which member it is.
+            // The layout in the header is what says that, exactly as it does
+            // for a string tag; only the value written out differs.
+            if info.numeric {
+                let idx = self.into_temp(RValue::UnionIndex(o), Ty::Num, Repr::Int);
+                let out = self.temp(Ty::Num, Repr::Int);
+                let join = self.fresh();
+                let mut arms: Vec<(Const, BlockId)> = Vec::new();
+                let mut bodies: Vec<(BlockId, i64)> = Vec::new();
+                for (lit, sh) in &info.members {
+                    let Ok(v) = lit.parse::<i64>() else { continue };
+                    let b = self.fresh();
+                    arms.push((Const::Int(i64::from(*sh)), b));
+                    bodies.push((b, v));
+                }
+                let default = self.fresh();
+                self.terminate(Term::Switch { scrutinee: idx, arms, default });
+                for (b, v) in bodies {
+                    self.start(b);
+                    self.emit(StmtKind::Assign(
+                        Place::Local(out),
+                        RValue::Use(Operand::Const(Const::Int(v))),
+                    ));
+                    self.terminate(Term::Goto(join));
+                }
+                // Every tag in the header was written by a value of this
+                // union, so the default cannot be reached; it answers zero
+                // rather than trapping, which is what an unreachable arm has
+                // to do to stay well formed.
+                self.start(default);
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(Operand::Const(Const::Int(0))),
+                ));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                let rv = RValue::Use(Operand::Copy(Place::Local(out)));
+                return Ok(self.convert(rv, Ty::Num, Repr::Int, &ty, repr));
+            }
             for (lit, _) in &info.members {
                 self.intern(lit);
             }

@@ -427,6 +427,14 @@ impl<'a> Builder<'a> {
                 return self.module_call(module, &prop, c, ty, repr);
             }
             if let Some(cls) = self.class_value(&m.object) {
+                // A generic static is one body per set of type arguments, so
+                // the member has no signature of its own and which body this
+                // call reaches is what checking settled.
+                if let Some(key) = self.a.call_target.get(&(self.scope, c.node_id())) {
+                    if let Some(sig) = self.a.fns.get(key).cloned() {
+                        return self.call_free(&sig, c, ty, repr);
+                    }
+                }
                 let Some(sig) = self.a.static_method(&cls, &prop) else {
                     return err(self.file, m.span, format!("`{cls}` has no static `{prop}`"));
                 };

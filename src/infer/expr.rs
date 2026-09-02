@@ -266,7 +266,16 @@ impl<'a> Infer<'a> {
             // own type, which is the whole difference from `as`.
             Expression::TSSatisfiesExpression(a) => {
                 let want = self.resolve(&a.type_annotation);
-                let got = self.tc_expr(&a.expression, Some(&want));
+                // `satisfies` checks a value against a type and answers the
+                // value's own type, which is the whole reason to write it
+                // rather than an annotation. So a hint that would widen the
+                // value is not passed: `{ a: 1 } satisfies Record<string,
+                // number>` keeps its two fields, where taking the hint made it
+                // a record and every read of one optional.
+                let widens = matches!(want.inner(), Ty::Dict(_))
+                    && matches!(&a.expression, Expression::ObjectExpression(_));
+                let hint = (!widens).then_some(&want);
+                let got = self.tc_expr(&a.expression, hint);
                 self.check(a.expression.span(), &got, &want);
                 got
             }
@@ -779,10 +788,26 @@ impl<'a> Infer<'a> {
             Expression::ArrayExpression(a) => {
                 if let Some(Ty::Tuple(want)) = hint.map(|h| h.inner()) {
                     let want = want.clone();
-                    if want.len() != a.elements.len() {
+                    // `[number, number?]` accepts one element or two: a
+                    // trailing optional position may be left off, exactly as a
+                    // trailing optional parameter may. Everything before the
+                    // first optional one has to be there.
+                    let least = want
+                        .iter()
+                        .position(|t| t.is_opt())
+                        .unwrap_or(want.len());
+                    if a.elements.len() < least || a.elements.len() > want.len() {
+                        let bound = if least == want.len() {
+                            format!("{}", want.len())
+                        } else {
+                            format!("{least}..{}", want.len())
+                        };
                         self.err(
                             a.span,
-                            format!("expected {} tuple element(s), got {}", want.len(), a.elements.len()),
+                            format!(
+                                "expected {bound} tuple element(s), got {}",
+                                a.elements.len()
+                            ),
                         );
                     }
                     for (el, w) in a.elements.iter().zip(&want) {
@@ -961,8 +986,8 @@ impl<'a> Infer<'a> {
                                         ),
                                         None => format!(
                                             "an object literal for a union has to write \
-                                             its discriminant `{}` as a string literal, \
-                                             so which member it is can be decided here",
+                                             its discriminant `{}` as a literal, so \
+                                             which member it is can be decided here",
                                             info.tag
                                         ),
                                     },
@@ -2065,6 +2090,13 @@ impl<'a> Infer<'a> {
             (Ty::Union(u), _) => {
                 let info = self.a.unions[*u as usize].clone();
                 if prop == info.tag {
+                    if info.numeric {
+                        let mut ns: Vec<i64> =
+                            info.members.iter().filter_map(|(l, _)| l.parse().ok()).collect();
+                        ns.sort_unstable();
+                        ns.dedup();
+                        return Ty::NumSet(ns);
+                    }
                     let mut vs: Vec<String> =
                         info.members.iter().map(|(l, _)| l.clone()).collect();
                     vs.sort();
@@ -3248,7 +3280,7 @@ impl<'a> Infer<'a> {
                 {
                     return Some(Ty::Union(u as u32));
                 }
-                self.a.unions.push(UnionInfo { tag: tag.to_string(), members });
+                self.a.unions.push(UnionInfo { tag: tag.to_string(), members, numeric: false });
                 Some(Ty::Union(self.a.unions.len() as u32 - 1))
             }
         }
@@ -3391,8 +3423,14 @@ fn object_literal_str(o: &ObjectExpression<'_>, name: &str) -> Option<String> {
         if pr.computed || prop_name(&pr.key).as_deref() != Some(name) {
             continue;
         }
-        if let Expression::StringLiteral(sl) = &pr.value {
-            return Some(sl.value.as_str().to_string());
+        // A whole-number discriminant is filed under its decimal text, the
+        // same way a string one is filed under itself.
+        match &pr.value {
+            Expression::StringLiteral(sl) => return Some(sl.value.as_str().to_string()),
+            Expression::NumericLiteral(nl) => {
+                return crate::infer::decl::whole(nl.value).map(|v| v.to_string())
+            }
+            _ => {}
         }
     }
     None
@@ -3417,12 +3455,15 @@ fn union_tag_test<'a>(
     lit: &Expression<'a>,
 ) -> Option<(&'a Expression<'a>, String, String)> {
     let Expression::StaticMemberExpression(m) = member else { return None };
-    let Expression::StringLiteral(sl) = lit else { return None };
-    Some((
-        &m.object,
-        m.property.name.as_str().to_string(),
-        sl.value.as_str().to_string(),
-    ))
+    // A discriminant may be a whole number as well as a string, and a union
+    // files either under its decimal text. `m.tag === 0` therefore narrows
+    // exactly as `m.kind === "circle"` does.
+    let want = match lit {
+        Expression::StringLiteral(sl) => sl.value.as_str().to_string(),
+        Expression::NumericLiteral(nl) => crate::infer::decl::whole(nl.value)?.to_string(),
+        _ => return None,
+    };
+    Some((&m.object, m.property.name.as_str().to_string(), want))
 }
 
 /// The value a `typeof` is asking about, for a `switch` whose discriminant is

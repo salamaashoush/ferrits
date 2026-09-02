@@ -442,7 +442,10 @@ impl<'a> Infer<'a> {
             if m.r#static {
                 let Some(mname) = prop_name(&m.key) else { return };
                 let Some(key) = self.a.static_key(&cname, &mname) else { return };
-                let sig = self.a.fns[&key].clone();
+                // A generic static has no signature under that key: it is one
+                // body per set of type arguments, typed from the instance
+                // queue like any other generic function.
+                let Some(sig) = self.a.fns.get(&key).cloned() else { return };
                 self.bind_params(&f.params, &sig.params);
                 let prev = self.cur_fn.replace(FnKey::Free(key));
                 if let Some(b) = &f.body {

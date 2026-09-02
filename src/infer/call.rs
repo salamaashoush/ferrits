@@ -2569,6 +2569,12 @@ impl<'a> Infer<'a> {
                 return self.tc_module_call(dep, &prop, c, m.span);
             }
             if let Some(cls) = self.class_value(&m.object) {
+                // A generic static has no signature until this call says what
+                // its parameters are, which is the ordinary generic path.
+                let gkey = format!("{cls}.static.{prop}");
+                if let Some(g) = self.generic_statics.get(&gkey).cloned() {
+                    return self.tc_generic_call(c, &g);
+                }
                 let Some(sg) = self.a.static_method(&cls, &prop) else {
                     return self.static_member_ty(&cls, &prop, m.span);
                 };

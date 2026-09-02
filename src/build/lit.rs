@@ -127,6 +127,15 @@ impl<'a> Builder<'a> {
                     self.rest_impure(a.elements[i + 1..].iter().map(|x| x.as_expression()));
                 fields.push(self.snapshot(o, &t, r, later));
             }
+            // A trailing optional position the literal left off is still a
+            // slot in the layout, and one nothing writes holds whatever the
+            // allocation gave it. `undefined` is what reading it answers.
+            // An optional number's absence is one of its spare NaNs rather
+            // than a null pointer, which is what `zero_of` knows and a bare
+            // `undefined` here did not: `a[1] ?? -1` answered `0`.
+            for want in items.iter().skip(fields.len()) {
+                fields.push(zero_of(want, Repr::F64));
+            }
             return Ok((RValue::Tuple { shape, items: fields }, ty, Repr::F64));
         }
         let Ty::Array(elem) = ty.inner().clone() else {
