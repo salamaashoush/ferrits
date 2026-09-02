@@ -1,3 +1,6 @@
+// bun-diverges: JavaScriptCore's inspector quotes a string inside a match
+// array with `"` where node uses `'`, which is the printing and not the
+// match: every other line here is identical in both.
 // A sticky pattern: one position to try, and it is `lastIndex`.
 //
 // This is what a tokeniser is written against and why the flag is worth
