@@ -49,6 +49,11 @@ export class Splits {
   #areas: Map<string, Rect>;
   #order: string[];
   #gaps: Rect[];
+  /// The split node each gap divides, and which of its children the gap sits
+  /// after. A `Rect` alone does not say what is on either side of it, and a
+  /// dragged separator has to move exactly those two weights.
+  #gapOwner: Pane[];
+  #gapIndex: number[];
   /// Cells left between one pane and the next, for the program to draw a
   /// separator in. `separators` says where they are.
   gap: number;
@@ -58,6 +63,8 @@ export class Splits {
     this.#areas = new Map<string, Rect>();
     this.#order = [id];
     this.#gaps = [];
+    this.#gapOwner = [];
+    this.#gapIndex = [];
     this.gap = 1;
   }
 
@@ -93,6 +100,8 @@ export class Splits {
     this.#areas = new Map<string, Rect>();
     this.#order = [];
     this.#gaps = [];
+    this.#gapOwner = [];
+    this.#gapIndex = [];
     this.#place(this.#root, area);
   }
 
@@ -121,6 +130,8 @@ export class Splits {
             ? new Rect(slot.x, slot.bottom, slot.w, this.gap)
             : new Rect(slot.right, slot.y, this.gap, slot.h),
         );
+        this.#gapOwner.push(p);
+        this.#gapIndex.push(i);
       }
     }
   }
@@ -241,6 +252,38 @@ export class Splits {
       if (this.area(id).contains(x, y)) return id;
     }
     return "";
+  }
+
+  /// Which separator a position is on, or -1. What a pointer has to know
+  /// before it can drag one.
+  separatorAt(x: number, y: number): number {
+    for (let i = 0; i < this.#gaps.length; i++) {
+      if (this.#gaps[i]!.contains(x, y)) return i;
+    }
+    return -1;
+  }
+
+  /// A separator dragged to a position.
+  ///
+  /// The panes either side take the difference, so the total is unchanged and
+  /// nothing else on the screen moves. In cells, because the weights are cells
+  /// after a layout: a drag of one column is one column and not a fraction
+  /// that rounds back to where it started.
+  dragTo(index: number, x: number, y: number): boolean {
+    const gap = this.#gaps[index];
+    const owner = this.#gapOwner[index];
+    const at = this.#gapIndex[index];
+    if (gap === undefined || owner === undefined || at === undefined) return false;
+    const by = owner.vertical ? y - gap.y : x - gap.x;
+    if (by === 0) return true;
+    const mine = owner.weights[at]!;
+    const theirs = owner.weights[at + 1]!;
+    // Neither side may be dragged out of existence: a pane of no cells is one
+    // nothing can put the pointer back on to drag it open again.
+    const give = Math.max(-(mine - 1), Math.min(theirs - 1, by));
+    owner.weights[at] = mine + give;
+    owner.weights[at + 1] = theirs - give;
+    return true;
   }
 
   /// The next window in tree order, wrapping. `ctrl-w w`.

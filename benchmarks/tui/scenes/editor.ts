@@ -7,6 +7,10 @@
 // that draws the right thing while repainting the screen on every keystroke is
 // exactly the failure this layer exists to avoid.
 //
+// The pointer is in it too: the keys file ends with a drag on the separator a
+// `ctrl-w v` made and a right click that opens the context menu, so the two
+// things a mouse can do to a window layout are pinned rather than described.
+//
 // No pseudoterminal. `:term` is the one thing here that cannot be recorded:
 // what a shell writes is that machine's hostname, that prompt and whatever the
 // timing was. `scenes/vt.ts` gates the parser over bytes written down instead.
@@ -54,7 +58,7 @@ const out = process.stdout;
 // because a sentinel is one more thing to decode correctly.
 let seen = 0;
 t.draw((s: Surface) => editor.render(s));
-while (seen < 90 && editor.running) {
+while (seen < 100 && editor.running) {
   const e = t.waitFor(700);
   if (e === undefined) break;
   seen++;
@@ -68,5 +72,7 @@ out.write(`current=${editor.doc.name} rows=${editor.doc.buffer.rows} modified=${
 out.write(`cursor=${editor.view.row + 1},${editor.view.col + 1} mode=${editor.vim.mode}\n`);
 out.write(`register=${JSON.stringify(editor.vim.registers.get(""))}\n`);
 out.write(`message=${JSON.stringify(editor.message)}\n`);
-out.write(`main.ts is now:\n${editor.doc.buffer.value}\n`);
+out.write(`context open=${editor.context.open} on=${editor.context.chosen?.label ?? "(none)"}\n`);
+out.write(`separators=${editor.splits.separators.length} widths=${editor.splits.windows.map((w) => editor.splits.area(w).w).join(",")}\n`);
+out.write(`the current document is now:\n${editor.doc.buffer.value}\n`);
 t.close();

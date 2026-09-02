@@ -1348,6 +1348,9 @@ export class Editor {
   onExplorer: boolean;
   /// What `:term` runs, which a program sets from `$SHELL`.
   shellCommand: string;
+  /// What a right click opens. An ordinary `Menu`, so a program can put its
+  /// own items in it or read which one was chosen.
+  context: Menu;
 
   read: (path: string) => string | undefined;
   write: (path: string, text: string) => boolean;
@@ -1378,6 +1381,19 @@ export class Editor {
     this.explorer = new Explorer(".");
     this.onExplorer = false;
     this.shellCommand = "/bin/sh";
+    this.context = new Menu([
+      MenuItem.withHint("Split", "ctrl-w s"),
+      MenuItem.withHint("Vertical split", "ctrl-w v"),
+      MenuItem.withHint("Terminal", ":term"),
+      MenuItem.separator(),
+      MenuItem.withHint("Undo", "u"),
+      MenuItem.withHint("Redo", "ctrl-r"),
+      MenuItem.withHint("Yank line", "yy"),
+      MenuItem.withHint("Put", "p"),
+      MenuItem.separator(),
+      MenuItem.withHint("Toggle tree", "ctrl-w e"),
+      MenuItem.withHint("Close window", "ctrl-w c"),
+    ]);
     this.#nextWindow = 1;
     this.#bottomRow = 0;
     this.#width = 80;
@@ -1445,6 +1461,17 @@ export class Editor {
   /// and which of them has it is a question only the program can answer.
   key(e: Event): boolean {
     if (!e.isKey) return false;
+    if (this.context.open) {
+      if (e.name === "enter") {
+        const item = this.context.chosen;
+        this.context.close();
+        if (item !== undefined) this.#menuItem(item.label);
+        return true;
+      }
+      if (this.context.onKey(e)) return true;
+      this.context.close();
+      return true;
+    }
     if (this.bar.isOpen) {
       if (e.name === "enter") {
         const item = this.bar.menu?.chosen;
@@ -1522,6 +1549,9 @@ export class Editor {
   }
 
   #pendingWindow: boolean = false;
+  /// Which separator the pointer took hold of, or -1. Held across the drag,
+  /// because a drag reports where the pointer is and not what it started on.
+  #dragging: number = -1;
 
   /// The `ctrl-w` family, which is the one place a key means a window and not
   /// a motion.
@@ -1598,12 +1628,45 @@ export class Editor {
 
   mouse(e: Event): boolean {
     if (!e.isMouse) return false;
+    // The context menu first, because it is drawn over everything and a click
+    // that lands on it belongs to it whatever is underneath.
+    if (this.context.open) {
+      const chosen = this.context.onMouse(e);
+      if (chosen !== undefined) {
+        this.#menuItem(chosen.label);
+        return true;
+      }
+      if (e.isPress || e.isHover) return true;
+    }
     const picked = this.bar.onMouse(e);
     if (picked !== undefined) {
       this.#menuItem(picked.label);
       return true;
     }
     if (this.bar.isOpen) return true;
+
+    // A separator taken hold of, and kept hold of: the drag reports where the
+    // pointer is now, and which edge it started on is this and not geometry.
+    if (e.isRelease) this.#dragging = -1;
+    if (e.isDrag && this.#dragging >= 0) {
+      this.splits.dragTo(this.#dragging, e.x, e.y);
+      return true;
+    }
+    if (e.isPress) {
+      const seam = this.splits.separatorAt(e.x, e.y);
+      if (seam >= 0) {
+        this.#dragging = seam;
+        return true;
+      }
+    }
+
+    if (e.isPress && e.button === "right") {
+      const under = this.splits.at(e.x, e.y);
+      if (under !== "") this.current = under;
+      this.context.openAt(e.x, e.y);
+      return true;
+    }
+
     const hit = this.splits.at(e.x, e.y);
     if (hit === "") return false;
     if (e.isPress) this.current = hit;
@@ -1632,6 +1695,9 @@ export class Editor {
     else if (label === "Vertical split") this.split(false);
     else if (label === "Close") this.closeWindow();
     else if (label === "Balance") this.splits.balance();
+    else if (label === "Terminal") this.terminal(true);
+    else if (label === "Toggle tree") this.#toggleExplorer();
+    else if (label === "Close window") this.closeWindow();
   }
 
   // ------------------------------------------------------------ windows
@@ -1957,6 +2023,9 @@ export class Editor {
     this.bar.render(s.sub(barArea));
     this.#bottom(s.sub(bottom));
     this.bar.renderMenu(s);
+    // Last of all, over both: what is on top is what was drawn over what is
+    // beneath it, and a context menu is on top of everything by definition.
+    this.context.render(s);
   }
 
   #status(s: Surface, id: string, focused: boolean): void {
