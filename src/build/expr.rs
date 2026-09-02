@@ -95,6 +95,43 @@ impl<'a> Builder<'a> {
                 let want = self.node_ty(node);
                 let wr = self.node_repr(node);
                 let (rv, ty, repr) = self.expr(&t.expression)?;
+                // The assertion is where the value is looked at. Nothing here
+                // can prove it, and erasing it left the null to be read as a
+                // value: `cache["missing"]!.length` answered `0` where node
+                // throws a `TypeError`, and a pointer payload walked it.
+                //
+                // Only where the type says it may be absent and the payload is
+                // a pointer, so the null and the absence are the same word. A
+                // boxed payload is unboxed by `convert` below, which is its own
+                // read of the same fact.
+                if ty.is_opt() && ty.inner().is_ptr() && !want.is_opt() {
+                    let o = self.materialise(rv, ty.clone(), repr);
+                    let here = self.into_temp(
+                        RValue::Binary(
+                            BinOp::Ne,
+                            o.clone(),
+                            Operand::Const(Const::Undef),
+                        ),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let ok = self.fresh();
+                    let gone = self.fresh();
+                    self.terminate(Term::If { cond: here, then: ok, else_: gone });
+                    self.start(gone);
+                    let call =
+                        self.rt_call("ts_null_assert", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(call));
+                    self.terminate(Term::Unreachable);
+                    self.start(ok);
+                    return Ok(self.convert(
+                        RValue::Use(o),
+                        ty.inner().clone(),
+                        repr,
+                        &want,
+                        wr,
+                    ));
+                }
                 Ok(self.convert(rv, ty, repr, &want, wr))
             }
             Expression::Identifier(id)

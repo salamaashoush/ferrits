@@ -650,3 +650,19 @@ void *ts_closure_new(void *code, void *env) {
   c->edrop = NULL;
   return c;
 }
+
+// What an assertion that turned out to be false does.
+//
+// `x!` says a value is there and nothing here can prove it, so the assertion
+// is where it is looked at. node reaches the same point and throws a
+// `TypeError` off the read that follows; what this replaces answered `0` for a
+// length, or walked the null pointer and died in the runtime with nothing to
+// say.
+//
+// It answers nothing and takes nothing, so the value stays in the hands that
+// held it: a helper that took the pointer and gave it back would be a
+// reference the caller then released twice.
+[[noreturn]] void ts_null_assert(void);
+[[noreturn]] void ts_null_assert(void) {
+  tsi_throw_named("TypeError", "Cannot read properties of undefined");
+}

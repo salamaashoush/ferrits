@@ -22,6 +22,17 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_alloc", "ptr", &["i64"], Flag::NOUNWIND),
     rt("ts_alloc_raw", "ptr", &["i64", "i32"], Flag::NOUNWIND),
     rt("ts_oob", "void", &["i64", "i64"], f3(Flag::NORETURN, Flag::COLD, Flag::NOUNWIND)),
+    // What an assertion that turned out to be false does. It only throws, so
+    // it answers nothing and takes nothing: the value stays in the hands that
+    // held it and the counting is the counting it already had.
+    //
+    // Neither `NOUNWIND` nor `NORETURN`, and the second is the surprising one:
+    // `unwinds()` reads `NORETURN` as a helper that ends the process, the way
+    // `ts_oob` does, and a body calling one keeps `nounwind` and loses the
+    // landing pad. This one leaves by throwing, so a `try` around a `!` has to
+    // be able to take it. The `Unreachable` after the call is what says control
+    // does not come back.
+    rt("ts_null_assert", "void", &[], Flag::COLD),
     rt("ts_current_exc", "ptr", &[], Flag::NOUNWIND),
     // What a handler with no binding does instead of taking the value: see
     // `ts_discard_exc` in `except.c`.

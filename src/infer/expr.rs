@@ -2134,8 +2134,17 @@ impl<'a> Infer<'a> {
             self.err(m.span, format!("`{}` may be null; use `?.`, `!`, or narrow it", self.a.show(&obj)));
         }
         // A record is keyed by strings, so the index is one and the answer may
-        // be missing. `noUncheckedIndexedAccess` says so for an array and says
-        // the same here, which is also what a lookup that found nothing is.
+        // be missing.
+        //
+        // `--unchecked-index` does not reach here, and the reason is not the
+        // one `noUncheckedIndexedAccess` gives. An array read past its end is
+        // still memory; a record read that misses is the null pointer, so
+        // typing it as present folds the `??` away and the next use walks it.
+        // `tsc` is unsound about exactly this and JavaScript catches it at run
+        // time with a `TypeError`; here it is a segfault, and making it throw
+        // instead is a null test on every record read. So the miss stays in
+        // the type, and the flag saying otherwise for an array is the flag
+        // being true about arrays.
         if let Ty::Dict(v) = obj.inner() {
             let v = (**v).clone();
             let k = self.tc_expr(&m.expression, Some(&Ty::Str));
