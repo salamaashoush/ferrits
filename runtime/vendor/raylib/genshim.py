@@ -1780,6 +1780,7 @@ def main():
     acc = sum(len(v) for v in fields.values())
     print(f"raylib {version(src)}: {len(decls)} entry points, {total} generated, "
           f"{len(HAND)} by hand, {left} declared and not built; "
+          f"{len(EXTRA)} members with no entry point behind them and "
           f"{acc} struct field accessors beside them")
     if "-v" in sys.argv:
         for m in MODULES:

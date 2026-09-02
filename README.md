@@ -349,7 +349,7 @@ more than half its surface takes or returns one, over 35 struct types, while
 the runtime table's whole vocabulary is `ptr`, `double`, `i64` and `void`. So
 `runtime/vendor/raylib/genshim.py` reads the three headers once and writes the
 C wrappers, both Rust tables and the TypeScript over them from that one parse;
-`just abi` then proves 2,567 members and 2,123 helpers agree about arity. A
+`just abi` then proves 2,574 members and 2,139 helpers agree about arity. A
 value struct of eight fields or fewer is flattened into scalar arguments and a
 bigger one travels through a `Float64Array` window; a `Color` is one `i64` as
 `0xRRGGBBAA`; a struct holding a pointer is boxed and travels as a handle, and
@@ -357,13 +357,24 @@ the boxes are remembered so that an interior pointer such as `model.meshes[0]`
 survives being passed to the `unload` its type names.
 
 Three layers. `tsllvm:gfx` is the shape: the noun comes first
-(`texture.draw(at)`, `window.width`, `music.playing`), what varies goes in an
-options bag rather than in five function names, and a raygui control **answers
-its new value** instead of writing through an `int *`. `tsllvm:gfx/raylib` is
-the same capability under raylib's own C names, one function per entry point,
-so an example ports across a line at a time. `tsllvm:gfx/raw/core` and its
-seven siblings are the table underneath both, and are reachable rather than
-hidden.
+(`texture.draw(at)`, `window.width`, `music.playing`) and what varies goes in
+an options bag rather than in five function names. A raygui control **answers
+its new value** instead of writing through an `int *`. A pair that must not be
+split takes what goes between it, so an early `return` cannot leave the camera
+pushed or the render target bound. `tsllvm:gfx/raylib` is the same capability
+under raylib's own C names, one function per entry point, so an example ports
+across a line at a time. `tsllvm:gfx/raw/core` and its seven siblings are the
+table underneath both, and are reachable rather than hidden.
+
+The shape reaches the third dimension as well as the second. A `Model` carries
+its skeleton and an `Animation` carries the playhead through it, in seconds in
+and frames out, where a fraction is a position *between* two keyframes rather
+than a rounding: that is what makes a 24-frame animation smooth at 60. A `Mesh`
+is built from flat `Float32Array`s in raylib's own layout, uploaded, and drawn
+once per matrix in a single instanced call. And `gl` is rlgl, the floor raylib
+itself is written on: `gl.triangles(() => ...)` in immediate mode, the matrix
+stacks, framebuffers, and the blend and depth state, for the pass this layer
+has no name for.
 
 `Vector2`, `Vector3`, `Matrix`, `Color` and `Rectangle` are ordinary TypeScript
 classes in `lib/gfx/math.ts`, not compiler builtins. That is measured rather
@@ -406,10 +417,21 @@ compiling a command-line program does not require a display.
 
 `examples/gfx/` has a physics toy, a todo application whose model, view and
 controller are genuinely apart over raygui, and Tetris with particles and eight
-sound effects — none of which is a file. Every one is a WAV the program writes
-byte by byte and hands to raylib's own decoder, so the example runs from a
-clone with no assets beside it. `NEXT-GFX.md` is the rest of it: what is
-refused and why, and which traps have already been paid for.
+sound effects. `bestiary.ts` is the one that draws every part of the binding in
+a single frame. A loaded model with a skeleton, two animations blended between
+it and a skinning shader; terrain from a generated heightmap; a hundred crystals
+from a hand-built mesh in one instanced draw; their bones through rlgl. The
+scene goes through a canvas and a post-processing shader, with a HUD over that,
+raygui over that, and a sound and music underneath.
+
+**None of it is a file in the repository.** The sounds are WAVs the program
+writes byte by byte and hands to raylib's own decoder, the textures are
+generated, and the rigged model is an IQM that `examples/gfx/rig.ts` writes from
+flat arrays and a table of keyframe poses. An example runs from a clone with no
+assets beside it. `benchmarks/gfx/golden.sh` is what holds all of it: 189 checks
+on the pixels, the maths and the interaction, plus the allocation count and a
+type-check of every example. `NEXT-GFX.md` is the rest of it: what is refused
+and why, and which traps have already been paid for.
 
 ## WebAssembly
 

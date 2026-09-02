@@ -558,6 +558,43 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       `clearScreenDown` call the same helpers `node:readline` does, so the two
       spellings cannot come to write different escape sequences
 
+- [x] BH. raylib, rlgl and raygui, bound whole and shaped over. 841 entry
+      points: 778 generated from the three headers by
+      `runtime/vendor/raylib/genshim.py`, 37 written by hand, 6 with no entry
+      point behind them, 92 struct field accessors, and 27 refused by name with
+      a reason each. The generator is the file to change: one parse writes the
+      C wrappers, both Rust tables, the TypeScript over them and the complete
+      re-export, so a member, its helper and the wrapper behind it cannot
+      disagree about arity. A value struct of eight leaves or fewer is
+      flattened into scalar arguments and a bigger one travels through a
+      `Float64Array` window; a `Color` is one `i64` as `0xRRGGBBAA`; a struct
+      holding a pointer of its own is boxed, and the boxes are remembered so
+      that an interior pointer such as `model.meshes[0]` survives being passed
+      to the `unload` its type names. Making raylib's 35 structs compiler
+      builtins was measured and rejected: a row in `ty::BUILTINS` carries a
+      `dup`/`drop` pair, which makes a `Vector2` a counted heap object, and
+      `a.add(b).scale(0.5)` chains with zero allocations as a plain class
+      because the escape analysis puts every intermediate on the stack
+
+- [x] BI. The shape over all of it, and the half of it that had never been run.
+      `Animation` carries the playhead rather than the model, because two
+      creatures playing one walk out of step is the ordinary case, and its
+      frame is a fraction: raylib interpolates between the keyframes either
+      side, so a quarter second at 30 frames a second is 7.5 and an integer
+      there is a compiler bug. `Mesh.build` takes raylib's own flat layout and
+      refuses a length that does not match the vertex count; `drawInstanced`
+      takes a `Matrix[]` and is one draw call. `gl` is rlgl's 162 entry points
+      under the same shape, and its state setters submit the batch first
+      because rlgl holds described-but-not-yet-drawn geometry and the driver
+      applies whatever state is current when it goes out. Three bugs came out
+      of writing the gate for it: a sound alias unloaded samples that belonged
+      to the sound it came from, a shader that failed to link was raylib's own
+      default rather than an error, and `Image.alphaClear` fills in what is
+      already transparent rather than clearing anything. `golden.ts` is 189
+      checks against 107, over 3D collision, model drawing, mesh generation, a
+      render target under a shader, rlgl in immediate mode, a skeleton with two
+      animations on it, the image chain and the audio device
+
 **1d. The timers, and the handle that makes one cancellable.** `setTimeout`
 answered nothing, so a timer could be armed and never cleared and
 `setInterval` could not exist at all. It answers a `Timeout` now, which is
