@@ -15,16 +15,38 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
-  echo "gfx: no display, skipping the pixel gate"
-  exit 0
-fi
-
 out_err=$(mktemp); trap 'rm -f "$out_err"' EXIT
 
 BIN=./target/release/tsllvm
 [ -x "$BIN" ] || BIN=./target/debug/tsllvm
 [ -x "$BIN" ] || { echo "gfx: no compiler built"; exit 1; }
+
+# What `lib/gfx/math.ts` rests on, checked before anything that needs a screen:
+# chaining `Vector2` and `Color` allocates nothing, because the escape analysis
+# puts every intermediate on the stack. That is the whole reason those are
+# ordinary classes rather than rows in `ty::BUILTINS`, and if it regresses the
+# answer is to fix the analysis rather than to grow in-place variants.
+#
+# Against a baseline that imports the same module and runs no loop, so the
+# allocations the colour palette makes at module load are on both sides and
+# what is compared is what the loop added. Counting them raw once read as a
+# regression that was not there.
+allocs() {
+  "$BIN" emit --release "$1" 2>/dev/null \
+    | awk '/^define.*@main/,/^}/' | grep -c "ts_alloc" || true
+}
+chain=$(allocs benchmarks/gfx/alloc_chain.ts)
+base=$(allocs benchmarks/gfx/alloc_base.ts)
+if [ "$chain" != "$base" ]; then
+  echo "FAIL  chaining allocates: $chain against $base for the same imports"
+  exit 1
+fi
+echo "ok    chaining Vector2 and Color allocates nothing ($base at module load, 0 in the loop)"
+
+if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+  echo "gfx: no display, skipping the pixel gate"
+  exit 0
+fi
 
 out=$("$BIN" run "$@" benchmarks/gfx/golden.ts 2>&1) || {
   echo "$out"
