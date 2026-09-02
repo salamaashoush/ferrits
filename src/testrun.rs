@@ -254,7 +254,13 @@ fn ms(d: f64) -> String {
 /// Run the binary, once per shard, and print what they wrote as one report.
 pub fn run(plan: &Plan) -> i32 {
     if plan.shards <= 1 {
-        let status = Command::new(&plan.exe).args(&plan.args).status();
+        // Still named, so a test asking `t.workerId` gets the same answer it
+        // gets under node's `--test`, which reports the worker it ran in
+        // whether or not there was more than one.
+        let status = Command::new(&plan.exe)
+            .args(&plan.args)
+            .arg("--test-shard=1/1")
+            .status();
         return status.map(|s| s.code().unwrap_or(1)).unwrap_or(1);
     }
     let mut children = Vec::new();

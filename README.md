@@ -141,9 +141,9 @@ against them. Twenty files and forty tests, two assertions each, on this
 machine:
 
 ```
-node --test          108 ms
+node --test          109 ms
 bun test              13 ms
-tsllvm test            3 ms      warm; the first build is 361 ms
+tsllvm test            3 ms      warm; the first build is 405 ms
 ```
 
 Most of node's figure is the boot: `node -e ''` alone is 10 ms and node spawns
@@ -167,15 +167,46 @@ under a `test/` directory. A `.js` file it matches is refused by name, this
 compiler building TypeScript, because a test that silently did not run is the
 one outcome a runner may not have.
 
-**The surface is node's and the output is node's.** `test`, `it`, `describe`,
-`suite`, the four hooks, `skip`, `todo`, `only`, and a context carrying `name`,
-`fullName`, `diagnostic`, `skip`, `todo`, `plan` and the whole of `assert`. The
-`spec`, `tap` and `dot` reporters write what node writes: `testrunner.sh`
+**The surface is node's and the output is node's.** All seventeen of node's
+exports and all twenty-three members of a test context, checked against
+`node -e` rather than against the documentation: `test`, `it`, `describe`,
+`suite`, the four hooks, `skip`, `todo`, `only`, `expectFailure`,
+`getTestContext`, subtests through `t.test`, `t.waitFor`, `t.log`,
+`t.diagnostic`, `t.plan`, `t.runOnly`, `t.signal`, `t.filePath`, `t.passed`,
+`t.error`, `t.tags`, `t.workerId`, `t.attempt`, and all twenty of `t.assert`
+including `snapshot` and `fileSnapshot`, in node's own snapshot file format.
+
+Four things are declared and refused with the reason rather than built, and
+none of them is effort:
+
+- **`mock`.** Every function here is a symbol the linker resolved and every
+  call to one may already have been inlined, so there is no cell holding the
+  callee to write a replacement into. Passing the dependency in is what works,
+  and it works under node too.
+- **`test.assert.register`.** `t.assert`'s members are comparisons emitted
+  from the argument types at each call; one added at run time has no call to
+  emit at.
+- **`run()`.** It takes the files to run, and a file here has to be compiled
+  into the binary before the binary starts. `tsllvm test <paths>` is where
+  that list is chosen and it is chosen at compile time.
+- **`--test-timeout`.** Nothing here can interrupt a body that has started, so
+  a flag that reported a timeout and let the test carry on would report one
+  thing and do another.
+
+Two more are shapes the compiler does not have: the options bag
+`test(name, {skip, todo}, fn)`, whose one implementation body cannot read
+parameter one as an object in one overload and a function in another, and
+`test.skip` / `it.only`, node's `test` being a function object with properties
+where a function here is not an object. The top-level `skip`, `todo` and
+`only`, which node also has, are the same three registrations.
+
+The `spec`, `tap` and `dot` reporters write what node writes: `testrunner.sh`
 compares them line by line against `node --test` on the same files and
 normalises exactly two things, the durations and the block node prints under a
 failure. That block is a stack trace and the assertion's own `actual`,
 `expected` and `operator`; there is no stack here and an `AssertionError`
-carries its message alone. Everything else is exact, including the exit status.
+carries its message alone. Everything else is exact, including the exit status,
+the TAP plan, and a snapshot file node itself wrote.
 
 `node:test` is TypeScript, under `lib/`, compiled into the program that imports
 it. A suite is a tree of closures, a run is a walk over that tree and a report

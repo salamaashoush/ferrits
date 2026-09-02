@@ -31,6 +31,13 @@ NODE=${NODE:-$(command -v node)}
 [ -n "$NODE" ] || { echo "no node: this gate is a comparison against it" >&2; exit 1; }
 
 DIR=examples/testrunner
+
+# Node runs the files in parallel processes and its reporter emits a
+# diagnostic when the event arrives, so `t.log` from one file can land in the
+# middle of another file's results. That is a race between two pipes rather
+# than anything about either report, and `--test-concurrency=1` settles it:
+# node then groups by file, which is what one binary running every file does.
+SERIAL=--test-concurrency=1
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 fail=0
 
@@ -54,7 +61,7 @@ headings() {
 
 # ------------------------------------------------------------------- spec
 
-"$NODE" --no-warnings --test "$DIR" 2>&1 | norm > "$work/node.spec"
+"$NODE" --no-warnings --test $SERIAL "$DIR" 2>&1 | norm > "$work/node.spec"
 node_code=${PIPESTATUS[0]}
 "$TSLLVM" test "$DIR" 2>&1 | norm > "$work/ours.spec"
 ours_code=${PIPESTATUS[0]}
@@ -88,7 +95,7 @@ fi
 # result are compared and the YAML body under a failure is not.
 tap_lines() { grep -E '^ *(ok |not ok |1\.\.[0-9]|# (tests|suites|pass|fail|cancelled|skipped|todo) [0-9])' || true; }
 
-"$NODE" --no-warnings --test --test-reporter=tap "$DIR" 2>&1 | norm | tap_lines > "$work/node.tap"
+"$NODE" --no-warnings --test $SERIAL --test-reporter=tap "$DIR" 2>&1 | norm | tap_lines > "$work/node.tap"
 "$TSLLVM" test "$DIR" --test-reporter=tap 2>&1 | norm | tap_lines > "$work/ours.tap"
 if ! diff -u "$work/node.tap" "$work/ours.tap" > "$work/d"; then
   echo "FAIL  tap reporter differs from node"
@@ -111,6 +118,36 @@ if ! diff -u "$work/one" "$work/three" > "$work/d"; then
   fail=1
 else
   echo "ok    one shard and three write the same report"
+fi
+
+# --------------------------------------------------------------- snapshots
+#
+# `examples/testrunner/snapshot.test.ts.snapshot` is checked in and node wrote
+# it, so a run that passes is this compiler's serialisation agreeing with
+# node's rather than with itself. The writer is checked the other way round:
+# both engines write the file from scratch into a copy of the directory and the
+# two files have to be the same bytes.
+before=$(cksum "$DIR"/snapshot.test.ts.snapshot)
+"$TSLLVM" test "$DIR" >/dev/null 2>&1
+after=$(cksum "$DIR"/snapshot.test.ts.snapshot)
+if [ "$before" != "$after" ]; then
+  echo "FAIL  a run without --test-update-snapshots rewrote the snapshot file"
+  fail=1
+else
+  echo "ok    snapshots match the file node wrote, and a run leaves it alone"
+fi
+
+mkdir -p "$work/snap"
+cp "$DIR"/snapshot.test.ts "$work/snap/"
+"$NODE" --no-warnings --test --test-update-snapshots "$work/snap" >/dev/null 2>&1
+mv "$work/snap/snapshot.test.ts.snapshot" "$work/node.snapshot"
+"$TSLLVM" test "$work/snap" --test-update-snapshots >/dev/null 2>&1
+if ! diff -u "$work/node.snapshot" "$work/snap/snapshot.test.ts.snapshot" > "$work/d"; then
+  echo "FAIL  the snapshot this writes is not the one node writes"
+  head -20 "$work/d"
+  fail=1
+else
+  echo "ok    --test-update-snapshots writes the bytes node writes"
 fi
 
 # ------------------------------------------------------------- the counting

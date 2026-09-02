@@ -13,20 +13,27 @@
 // suite that reordered itself would print differently from node for no reason
 // a test author asked for.
 
-export { TestContext, TestAssert } from "./tree.ts";
+export { TestContext, TestAssert, SuiteContext } from "./tree.ts";
+export { MockTracker, mock } from "./mock.ts";
 
 import {
-  Body, Hook, Node, RAN, SKIPPED, SUITE, TEST, TODO, TestContext,
+  Body, Hook, Node, RAN, SKIPPED, SUITE, TEST, TODO, SuiteContext, TestContext,
+  setWorker,
 } from "./tree.ts";
 import {
   Totals, collectFailures, dotGroup, dotSummary, specFailures, specGroup,
   specSummary, tally, tapGroup, tapSummary,
 } from "./report.ts";
+import { flushAll, setResolve } from "./snapshot.ts";
 
 // ---------------------------------------------------------- the registry
 
 const root = new Node("", SUITE, null, null);
 let current: Node = root;
+/// The context of the test that is running, which `getTestContext` answers and
+/// `expectFailure` hangs its subtest on. There is one because the walk is one
+/// task: a body runs to its next `await` before any other does.
+let running: TestContext | null = null;
 let scheduled = false;
 /// Where the file stamp starts from, so `__file` marks only what the file that
 /// just finished evaluating registered.
@@ -95,9 +102,9 @@ export function it(name: string, fn?: (t: TestContext) => void | Promise<void>):
 /// `describe(name, fn)`. The body runs now and the tests in it run later,
 /// which is the order node uses and the reason a `describe` may compute the
 /// names it registers.
-export function describe(name: string, fn?: () => void): void;
-export function describe(name: string, fn?: () => Promise<void>): void;
-export function describe(name: string, fn?: () => void | Promise<void>): void {
+export function describe(name: string, fn?: (s: SuiteContext) => void): void;
+export function describe(name: string, fn?: (s: SuiteContext) => Promise<void>): void;
+export function describe(name: string, fn?: (s: SuiteContext) => void | Promise<void>): void {
   schedule();
   const n = new Node(name, SUITE, null, current);
   place(n);
@@ -109,23 +116,23 @@ export function describe(name: string, fn?: () => void | Promise<void>): void {
   // registered whatever it registered synchronously; what is left of it is
   // work the suite did not need, so it is not awaited here and node does not
   // await it either.
-  fn();
+  fn(new SuiteContext(n));
   current = outer;
 }
 
 /// node's other name for `describe`, and the same body: a cast between the
 /// two callback shapes is not one this compiler makes, so the registration is
 /// written out rather than forwarded.
-export function suite(name: string, fn?: () => void): void;
-export function suite(name: string, fn?: () => Promise<void>): void;
-export function suite(name: string, fn?: () => void | Promise<void>): void {
+export function suite(name: string, fn?: (s: SuiteContext) => void): void;
+export function suite(name: string, fn?: (s: SuiteContext) => Promise<void>): void;
+export function suite(name: string, fn?: (s: SuiteContext) => void | Promise<void>): void {
   schedule();
   const n = new Node(name, SUITE, null, current);
   place(n);
   if (fn === undefined) { n.mark = TODO; return; }
   const outer = current;
   current = n;
-  fn();
+  fn(new SuiteContext(n));
   current = outer;
 }
 
@@ -196,6 +203,10 @@ class Options {
   timeout: number;
   shard: number;
   shards: number;
+  /// Whether a shard was named at all, which is what `t.workerId` answers
+  /// about: a file run on its own is in no shard and node's is `undefined`
+  /// there too.
+  sharded: boolean;
   /// Set by `tsllvm test` when this process is one of several: the summary is
   /// left to the parent, which sums what every shard counted.
   child: boolean;
@@ -208,6 +219,7 @@ class Options {
     this.timeout = 0;
     this.shard = 0;
     this.shards = 1;
+    this.sharded = false;
     this.child = false;
   }
 }
@@ -225,12 +237,18 @@ function options(): Options {
     else if (arg.startsWith("--test-concurrency=")) {
       o.concurrency = Number(valueOf(arg, "--test-concurrency"));
     } else if (arg.startsWith("--test-timeout=")) {
+      // Read so the refusal can name it. Node's timeout cancels the test and
+      // reports it cancelled; nothing here can stop a body that has started,
+      // there being no way to interrupt a running closure, so a flag that
+      // reported a timeout and let the test carry on would be a divergence
+      // whichever number it was given.
       o.timeout = Number(valueOf(arg, "--test-timeout"));
     } else if (arg.startsWith("--test-shard=")) {
       const both = valueOf(arg, "--test-shard").split("/");
       if (both.length === 2) {
         o.shard = Number(both[0]!);
         o.shards = Number(both[1]!);
+        o.sharded = true;
       }
     } else if (arg === "--test-shard-child") {
       o.child = true;
@@ -243,35 +261,38 @@ function options(): Options {
 
 /// Whether this node survives the flags: the shard it lands in, the name
 /// pattern, and `--test-only`.
-function selected(n: Node, o: Options, anyOnly: boolean, files: string[]): boolean {
+function selected(n: Node, o: Options, anyOnly: boolean): boolean {
   // The shard divides the files, so it decides for a suite exactly as it does
   // for a test: a suite belonging to another shard is not run here and not
   // reported here either, or every shard would print an empty copy of it.
-  if (o.shards > 1) {
-    const i = files.indexOf(n.file);
-    // A node whose file is unknown belongs to the first shard rather than to
-    // none: dropping it would lose a test silently, which is the one outcome a
-    // runner may not have.
-    const at = i < 0 ? 0 : i;
-    // Contiguous blocks rather than every n-th file, which is what node's own
-    // `--test-shard` does. The difference is the order the output comes out
-    // in: with blocks, concatenating the shards is the file order a single
-    // run would have used, so a sharded report is the unsharded one and a
-    // test's own `console.log` lands where node puts it. Round-robin exists
-    // to balance a CI matrix across machines, and blocks balance as well for
-    // the case this has: files of the same order of size on one machine.
-    const lo = Math.floor(((o.shard - 1) * files.length) / o.shards);
-    const hi = Math.floor((o.shard * files.length) / o.shards);
-    if (at < lo || at >= hi) { return false; }
-  }
-  if (o.onlyMode && anyOnly && n.kind === TEST && !n.only && !hasOnlyAncestor(n)) {
-    return false;
+  // Contiguous blocks rather than every n-th file, which is what node's own
+  // `--test-shard` does. The difference is the order the output comes out in:
+  // with blocks, concatenating the shards is the file order a single run would
+  // have used, so a sharded report is the unsharded one and a test's own
+  // `console.log` lands where node puts it. Round-robin exists to balance a CI
+  // matrix across machines, and blocks balance as well for the case this has:
+  // files of the same order of size on one machine.
+  if (!mine(n, o)) { return false; }
+  // `--test-only` for the run, or `t.runOnly(true)` for one node's children.
+  const onlyHere = n.parent !== null && n.parent.runOnlyHere;
+  if ((o.onlyMode && anyOnly) || onlyHere) {
+    if (n.kind === TEST && !n.only && !hasOnlyAncestor(n)) { return false; }
   }
   if (o.pattern !== "" && n.kind === TEST) {
     const re = new RegExp(o.pattern);
     if (!re.test(n.full())) { return false; }
   }
   return true;
+}
+
+/// Whether this shard is the one that owns the node's file.
+function mine(n: Node, o: Options): boolean {
+  if (o.shards <= 1) { return true; }
+  const i = fileList.indexOf(n.file);
+  const at = i < 0 ? 0 : i;
+  const lo = Math.floor(((o.shard - 1) * fileList.length) / o.shards);
+  const hi = Math.floor((o.shard * fileList.length) / o.shards);
+  return at >= lo && at < hi;
 }
 
 function hasOnlyAncestor(n: Node): boolean {
@@ -311,43 +332,96 @@ function eachHooks(n: Node, before: boolean): Hook[] {
 async function runTest(n: Node, o: Options): Promise<void> {
   const started = performance.now();
   if (n.mark === SKIPPED || n.body === null) {
+    n.finished = true;
     n.duration = performance.now() - started;
     return;
   }
-  const ctx = new TestContext(n);
+  const ctx = new TestContext(n, (child: Node): Promise<void> => runOne(child, o));
+  const outer = running;
+  running = ctx;
+  let threw = false;
   try {
     for (const h of eachHooks(n, true)) { await h(); }
     await n.body(ctx);
-    for (const h of eachHooks(n, false)) { await h(); }
     if (n.planned > 0 && n.planned !== n.asserted) {
       n.passed = false;
       n.failureName = "Error";
-      n.failure =
-        `plan expected ${n.planned} assertions but ${n.asserted} ran`;
+      n.failure = `plan expected ${n.planned} assertions but ${n.asserted} ran`;
     }
   } catch (e) {
+    threw = true;
     n.passed = false;
     if (e instanceof Error) {
       n.failureName = e.name;
       n.failure = e.message;
+      n.err = e;
     } else {
-      n.failureName = "Error";
-      n.failure = String(e);
+      // Not an `Error`, so there is no name to print in front of it: node
+      // inspects the value and writes that alone, which for a string is the
+      // quoted form. Quoted here rather than through `util.inspect`, whose
+      // walk is emitted from the value's type and has none to read in a
+      // `catch`.
+      n.failureName = "";
+      n.failure = typeof e === "string" ? `'${e}'` : String(e);
     }
   }
+  // The hooks that owe running whatever the body did. Node runs `after` and
+  // `afterEach` for a test that failed, which is what makes them the place to
+  // close a file the body opened.
+  try {
+    for (const h of n.after) { await h(); }
+    for (const h of eachHooks(n, false)) { await h(); }
+  } catch (e) {
+    if (n.passed) {
+      n.passed = false;
+      n.failureName = e instanceof Error ? e.name : "Error";
+      n.failure = e instanceof Error ? e.message : String(e);
+    }
+  }
+  // A body `expectFailure` made is one whose throwing is the point, so the
+  // two answers are the other way round.
+  if (n.expected) {
+    n.passed = threw;
+    if (threw) {
+      n.failure = "";
+      n.failureName = "";
+      n.err = null;
+    } else {
+      // Node throws this as a string rather than an `Error`, so it prints
+      // quoted and with no name in front of it.
+      n.failureName = "";
+      n.failure = "'test was expected to fail but passed'";
+    }
+  }
+  running = outer;
+  n.finished = true;
   n.duration = performance.now() - started;
 }
 
+/// Settled once for the run rather than per suite: both answers are about the
+/// whole tree, and asking them at every level made the walk quadratic in the
+/// number of nodes.
+let anyOnly = false;
+let fileList: string[] = [];
+
 async function runSuite(n: Node, o: Options): Promise<void> {
   const started = performance.now();
-  const anyOnly = o.onlyMode && anyOnlyIn(root);
-  const files = fileOrder();
   const live: Node[] = [];
   for (const c of n.children) {
-    if (!selected(c, o, anyOnly, files)) { continue; }
+    if (!selected(c, o, anyOnly)) { continue; }
     live.push(c);
   }
+  // A suite with nothing left to run runs no hooks either. Node does not
+  // reach a file's `before` when a name pattern took every test in it, and a
+  // `before` that opened a database for tests that are not going to run is the
+  // difference a program can see.
+  if (live.length === 0) {
+    n.children = [];
+    n.duration = performance.now() - started;
+    return;
+  }
   try {
+    n.beforeRan = true;
     for (const h of n.before) { await h(); }
   } catch (e) {
     n.passed = false;
@@ -371,7 +445,13 @@ async function runSuite(n: Node, o: Options): Promise<void> {
       await Promise.all(batch);
     }
   }
-  for (const h of n.after) { await h(); }
+  try {
+    for (const h of n.after) { await h(); }
+  } catch (e) {
+    n.passed = false;
+    n.failureName = e instanceof Error ? e.name : "Error";
+    n.failure = e instanceof Error ? e.message : String(e);
+  }
   // A suite every one of whose tests the flags took away is not a suite this
   // run has anything to say about: node reports nothing for a file it did not
   // run, and a name pattern that matches nothing inside one is the same
@@ -403,10 +483,22 @@ function fileOrder(): string[] {
 
 async function start(): Promise<void> {
   const o = options();
+  if (o.timeout > 0) {
+    process.stderr.write(
+      "tsllvm: `--test-timeout` is not built: a test that has started cannot be " +
+        "cancelled here, so a timeout would report one thing and do another\n",
+    );
+    process.exitCode = 1;
+    return;
+  }
   // A file run on its own: nothing generated an entry for it, so the only file
   // there is, is the program.
   const self = selfPath();
   for (const n of registered) { if (n.file === "") { n.file = self; } }
+
+  if (o.sharded) { setWorker(o.shard); }
+  anyOnly = o.onlyMode && anyOnlyIn(root);
+  fileList = fileOrder();
 
   const began = performance.now();
   const write = (parts: string[]): void => { process.stdout.write(parts.join("")); };
@@ -423,6 +515,15 @@ async function start(): Promise<void> {
     const holder = new Node("", SUITE, null, null);
     holder.children = g;
     await runSuite(holder, o);
+    // A file this shard owns and whose tests the flags all took away is
+    // reported as the file: node runs each one as a subtest of its own and
+    // says so where there is nothing under it to say instead. A file another
+    // shard owns is that shard's to report and is silent here.
+    if (holder.children.length === 0 && g.length > 0 && mine(g[0]!, o)) {
+      const f = new Node(g[0]!.file, TEST, null, null);
+      f.file = g[0]!.file;
+      holder.children = [f];
+    }
     const lines: string[] = [];
     if (o.reporter === "tap") { plan = tapGroup(holder.children, plan, lines); }
     else if (o.reporter === "dot") { dotGroup(holder.children, lines); }
@@ -431,6 +532,9 @@ async function start(): Promise<void> {
     for (const c of holder.children) { done.push(c); }
   }
   root.children = done;
+
+  // Written back once, after every test that took one has run.
+  flushAll();
 
   const totals = new Totals();
   tally(root, totals);
@@ -471,7 +575,7 @@ async function start(): Promise<void> {
 /// The registered nodes grouped by the file that registered them, in the
 /// order the generated entry imported those files.
 function byFile(): Node[][] {
-  const files = fileOrder();
+  const files = fileList;
   const out: Node[][] = [];
   for (const f of files) {
     const g: Node[] = [];
@@ -483,6 +587,96 @@ function byFile(): Node[][] {
   for (const c of root.children) { if (files.indexOf(c.file) < 0) { rest.push(c); } }
   if (rest.length > 0) { out.push(rest); }
   return out;
+}
+
+// ------------------------------------------------- the rest of the surface
+
+/// The context of the test that is running.
+///
+/// Node throws outside one and so does this: there is nothing truthful to
+/// answer, every field on a context being about a test.
+export function getTestContext(): TestContext {
+  const c = running;
+  if (c === null) {
+    throw new Error("getTestContext() can only be called from inside a test");
+  }
+  return c;
+}
+
+/// A subtest whose failing is the point.
+///
+/// Node runs `fn` as a child called `<anonymous>` and reports it `✔` with
+/// `# EXPECTED FAILURE` where it threw. A body that does not throw fails.
+export async function expectFailure(
+  t: TestContext,
+  fn: () => void,
+  message?: string,
+): Promise<void>;
+export async function expectFailure(
+  t: TestContext,
+  fn: () => Promise<void>,
+  message?: string,
+): Promise<void>;
+export async function expectFailure(
+  t: TestContext,
+  fn: () => void | Promise<void>,
+  message?: string,
+): Promise<void> {
+  // `<anonymous>` whatever the message says: node names the subtest that and
+  // uses the message nowhere a reporter shows, which one `node -e` settled.
+  const _ = message;
+  const child = new Node("<anonymous>", TEST, null, t.node);
+  child.expected = true;
+  child.file = t.node.file;
+  child.body = async (): Promise<void> => { await fn(); };
+  t.node.children.push(child);
+  await t.runner(child);
+  if (!child.passed) { t.node.passed = false; }
+}
+
+/// `snapshot.setResolveSnapshotPath` and `setDefaultSnapshotSerializers`.
+///
+/// The first is honoured. The second is not: the serialiser here is
+/// `JSON.stringify`, which is what node's default one answers, and a
+/// replacement would be a function called per value with the walk that
+/// `JSON.stringify` emits at the call already fixed.
+export const snapshot = {
+  setResolveSnapshotPath: (fn: (file: string) => string): void => { setResolve(fn); },
+  setDefaultSnapshotSerializers: (): void => {
+    throw new Error(
+      "`snapshot.setDefaultSnapshotSerializers` is not built: a snapshot is " +
+        "serialised with `JSON.stringify`, whose walk is emitted where the call " +
+        "is, so there is no per-value function to replace",
+    );
+  },
+};
+
+/// `test.assert.register`, which adds a member to every test's `assert`.
+///
+/// Not built, and not a gap that effort closes: `t.assert` is a class whose
+/// members are the comparisons the compiler emits from the argument types, and
+/// a member added at run time has no call site for one to be emitted at.
+export const assert = {
+  register: (): void => {
+    throw new Error(
+      "`test.assert.register` is not built: `t.assert`'s members are " +
+        "comparisons emitted from the argument types at each call, and a member " +
+        "added at run time has no call to emit one at. Write a plain function",
+    );
+  },
+};
+
+/// Node's programmatic runner, which is not built.
+///
+/// It takes a list of files and runs them, and a file here has to have been
+/// compiled into the binary before the binary started. `tsllvm test` is where
+/// that list is decided, and it is decided at compile time.
+export function run(): never {
+  throw new Error(
+    "`run()` is not built: it takes files to run and a file has to be compiled " +
+      "into this binary before it starts. `tsllvm test <paths>` is where that " +
+      "list is chosen",
+  );
 }
 
 // ------------------------------------------------------- the generated half

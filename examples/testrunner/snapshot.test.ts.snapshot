@@ -1,0 +1,28 @@
+exports[`a number and then another 1`] = `
+42
+`;
+
+exports[`a number and then another 2`] = `
+[
+  1,
+  2,
+  3
+]
+`;
+
+exports[`a string 1`] = `
+"a plain string"
+`;
+
+exports[`an object 1`] = `
+{
+  "name": "acme",
+  "ports": [
+    80,
+    443
+  ],
+  "nested": {
+    "on": true
+  }
+}
+`;

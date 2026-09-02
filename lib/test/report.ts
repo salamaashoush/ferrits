@@ -52,7 +52,11 @@ export function tally(root: Node, into: Totals): void {
       tally(c, into);
       continue;
     }
+    // A test with subtests is counted as a test and its children are counted
+    // too, which is what node answers: `t.test` inside a body makes children
+    // without making a suite, and `suites` stays where it was.
     into.tests += 1;
+    if (c.branch()) { tally(c, into); }
     if (c.mark === SKIPPED) { into.skipped += 1; continue; }
     if (c.mark === TODO) { into.todo += 1; continue; }
     if (c.passed) { into.pass += 1; } else { into.fail += 1; }
@@ -79,6 +83,9 @@ function failureHead(n: Node): string {
   if (n.failureName === "AssertionError") {
     return `AssertionError [ERR_ASSERTION]: `;
   }
+  // Nothing that was not an `Error` has a name to print: node inspects the
+  // value and writes that alone.
+  if (n.failureName === "") { return ""; }
   return `${n.failureName}: `;
 }
 
@@ -122,7 +129,10 @@ export function specFailures(failed: Node[], out: string[]): void {
 
 function specNode(n: Node, out: string[]): void {
   const indent = pad(n.depth() * 2);
-  if (n.kind === SUITE) {
+  // `t.log` prints above the result and `t.diagnostic` below it. Both read
+  // `ℹ`; the position is the whole difference and it is node's.
+  for (const l of n.logs) { out.push(`ℹ ${l}\n`); }
+  if (n.branch()) {
     out.push(`${indent}▶ ${n.name}\n`);
     for (const c of n.children) { specNode(c, out); }
     const mark = n.passed ? "✔" : "✖";
@@ -130,21 +140,36 @@ function specNode(n: Node, out: string[]): void {
     for (const d of n.diagnostics) { out.push(`ℹ ${d}\n`); }
     return;
   }
-  if (n.mark === SKIPPED) {
-    out.push(`${indent}﹣ ${n.name} (${ms(n.duration)}ms) # SKIP\n`);
-  } else if (n.mark === TODO) {
-    out.push(`${indent}✔ ${n.name} (${ms(n.duration)}ms) # TODO\n`);
-  } else if (n.passed) {
-    out.push(`${indent}✔ ${n.name} (${ms(n.duration)}ms)\n`);
-  } else {
-    out.push(`${indent}✖ ${n.name} (${ms(n.duration)}ms)\n`);
-  }
+  out.push(`${indent}${resultOf(n)} ${n.name} (${ms(n.duration)}ms)${suffixOf(n)}\n`);
   for (const d of n.diagnostics) { out.push(`ℹ ${d}\n`); }
+}
+
+/// The glyph in front of a leaf. A skipped one is `﹣` and everything that
+/// counted as a pass, including a todo and an expected failure, is `✔`.
+function resultOf(n: Node): string {
+  if (n.mark === SKIPPED) { return "﹣"; }
+  if (n.mark === TODO || n.passed) { return "✔"; }
+  return "✖";
+}
+
+/// What node writes after the duration.
+function suffixOf(n: Node): string {
+  if (n.mark === SKIPPED) { return " # SKIP"; }
+  if (n.mark === TODO) { return " # TODO"; }
+  if (n.expected) { return " # EXPECTED FAILURE"; }
+  return "";
 }
 
 export function collectFailures(n: Node, into: Node[]): void {
   for (const c of n.children) {
-    if (c.kind === SUITE) { collectFailures(c, into); continue; }
+    // A branch that failed because a child did is not listed again: node
+    // reports the leaf and nothing above it. One that failed on its own,
+    // which is a hook that threw, has a message of its own and is.
+    if (c.branch()) {
+      if (c.failure !== "") { into.push(c); }
+      collectFailures(c, into);
+      continue;
+    }
     if (!c.passed && c.mark === RAN) { into.push(c); }
   }
 }
@@ -178,7 +203,7 @@ export function tapSummary(totals: Totals, plan: number, out: string[]): void {
 function tapNode(c: Node, i: number, level: number, out: string[]): void {
   const indent = pad(level * 4);
   out.push(`${indent}# Subtest: ${c.name}\n`);
-  if (c.kind === SUITE) {
+  if (c.branch()) {
     let k = 0;
     for (const g of c.children) {
       k += 1;
@@ -186,9 +211,7 @@ function tapNode(c: Node, i: number, level: number, out: string[]): void {
     }
     out.push(`${pad((level + 1) * 4)}1..${c.children.length}\n`);
   }
-  let suffix = "";
-  if (c.mark === SKIPPED) { suffix = " # SKIP"; }
-  else if (c.mark === TODO) { suffix = " # TODO"; }
+  const suffix = suffixOf(c);
   const head = c.passed || c.mark !== RAN ? "ok" : "not ok";
   out.push(`${indent}${head} ${i} - ${c.name}${suffix}\n`);
   out.push(`${indent}  ---\n`);
@@ -212,13 +235,14 @@ function tapNode(c: Node, i: number, level: number, out: string[]): void {
     if (c.failureName === "AssertionError") {
       out.push(`${indent}  code: 'ERR_ASSERTION'\n`);
       out.push(`${indent}  name: '${c.failureName}'\n`);
-    } else {
+    } else if (c.failureName !== "") {
       // Anything else that came out of a body is a failure of the test
       // rather than of an assertion, which is the code node gives it.
       out.push(`${indent}  code: 'ERR_TEST_FAILURE'\n`);
     }
   }
   out.push(`${indent}  ...\n`);
+  for (const l of c.logs) { out.push(`${indent}# ${l}\n`); }
   for (const d of c.diagnostics) { out.push(`${indent}# ${d}\n`); }
 }
 
@@ -240,7 +264,7 @@ export function dotSummary(totals: Totals, out: string[]): void {
 }
 
 function dotOne(c: Node, marks: string[]): void {
-  if (c.kind === SUITE) {
+  if (c.branch()) {
     for (const g of c.children) { dotOne(g, marks); }
     return;
   }

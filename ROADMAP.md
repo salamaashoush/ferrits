@@ -1549,11 +1549,45 @@ object with properties on it, and a function is not an object here. The
 top-level `skip`, `todo` and `only` are the same three registrations under the
 names node also gives them.
 
+**`mock` will not be built, and the reason is the compiler rather than the
+effort.** Every function is a symbol the linker resolved and every call to one
+may already have been inlined, so there is no cell holding the callee to write
+a replacement into. Node can do it because a function there is a property of an
+object and a call is a lookup. `MockTracker` is declared member for member and
+each of them says this; passing the dependency in is the shape that works, and
+it works under node too.
+
+**`test.assert.register` will not be built either**, and for the same kind of
+reason: `t.assert`'s members are the comparisons the compiler emits from the
+argument types at each call, and a member added at run time has no call site
+for one to be emitted at.
+
+**`run()` takes files, and a file has to be compiled in before the binary
+starts.** The list is chosen by `tsllvm test`, at compile time. A programmatic
+runner over the tree that is already registered would be buildable and would
+not be node's, whose whole point is the file list.
+
+**A refusal in a `lib/` surface is a throw rather than a compile error.** There
+is no `Lower::Refused` to declare one with, the file being TypeScript rather
+than a table, so each of the four above throws an `Error` carrying the same
+sentence a table entry would have carried. That is the one place this project
+reports a decision at run time, and it is named here because the alternative,
+leaving the export off, would have said less.
+
+**Snapshots are `JSON.stringify(value, null, 2)`, which is node's default
+serialiser and not `util.inspect`.** The file format was read off one node
+wrote: entries sorted by key, separated by a blank line, each
+``exports[`<name> <n>`] = `<value>`;``. `examples/testrunner/snapshot.test.ts`
+is checked in with the file node generated for it, so the gate compares what
+this serialises against what node did rather than against itself.
+`setDefaultSnapshotSerializers` is refused: the walk `JSON.stringify` uses is
+emitted where the call is, so there is no per-value function to replace.
+
 **The parallelism is processes, not threads.** Every count here is
 thread-local, so a runner that ran tests on threads would have to solve that
 first. One binary run once per shard costs a spawn and nothing else, because
 what is being started is not an engine: 3 ms for twenty files against bun's 13
-and node's 108. Inside a shard the order is node's, a suite's children running
+and node's 109. Inside a shard the order is node's, a suite's children running
 one at a time unless something asks for more.
 
 **A shard is a contiguous block of files, where node's `--test-shard` takes
@@ -1791,6 +1825,16 @@ that nobody wrote down is the failure mode, not the approximation.
   `ty_at`, `var_ty_of`, `var_r` or the builder's `node_ty` gets the first
   instantiation's answer. That is a wrong type or a wrong width, not an error.
 - `ts_array_new` takes the element size first, not a capacity.
+- Every declaration in an overload set is a `function` at the top level and
+  only one of them has a body. `build_functions` skips the bodyless ones and
+  `spawners_of` did not, so an `async` overload set asked for three spawners
+  under one name and clang refused the module. The two walks now agree.
+- A generic method's instantiations are built by `build_method_instances`, and
+  an `async` one needs a spawner that `spawners_of` cannot write: that walk
+  looks a member up by the name it was written under and an instance carries a
+  mangled one. `build_instances` had the same note and the same three lines;
+  the method half did not, so `async waitFor<T>` compiled to a body whose
+  callers named a function nothing defined.
 - An overload's body is compiled once per signature, and the first
   instantiation used to share scope 0 with the plain body. `build_functions`
   skips a declaration that has type parameters and builds a generic one only

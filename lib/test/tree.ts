@@ -8,6 +8,8 @@
 // no call boundary in the middle of an assertion.
 
 import assert from "node:assert";
+import { compare, compareFile } from "./snapshot.ts";
+import { MockTracker, mock } from "./mock.ts";
 
 /// What a test or a suite body is once it has been registered. Both shapes a
 /// program may write are wrapped into this one, so the walk has a single type
@@ -51,6 +53,29 @@ export class Node {
   /// Node prints it in front of every failure, and it is what a shard is
   /// divided on.
   file: string;
+  /// `t.log` lines, which node prints above the test's own result where
+  /// `t.diagnostic` prints below it. Both read `ℹ`; the position is the
+  /// difference and it is node's.
+  logs: string[];
+  /// `t.tags`, which is always empty until the options bag is built: node
+  /// fills it from `{ tags: [...] }` and there is no other way to set one.
+  tags: string[];
+  /// The error a failing body threw, which `t.error` answers. The message is
+  /// kept separately because a failure the runner itself reports, a plan that
+  /// was not met, has a message and no error.
+  err: Error | null;
+  /// Whether the run has left this node, which is what `t.passed` waits for:
+  /// node answers `false` from inside a body that has not finished.
+  finished: boolean;
+  /// Made by `expectFailure`, so a body that throws is what makes it pass.
+  expected: boolean;
+  /// Set by `t.runOnly`, which turns `only` on for this node's children
+  /// without `--test-only` being on for the run.
+  runOnlyHere: boolean;
+  /// Whether this node's `before` hooks have run. A suite runs them when the
+  /// walk enters it; a test that makes subtests runs them before the first
+  /// one, which is the only point at which it is known there will be any.
+  beforeRan: boolean;
   /// Filled in by the run.
   passed: boolean;
   duration: number;
@@ -60,6 +85,8 @@ export class Node {
   /// How many assertions the body said it would make, and how many it did.
   planned: number;
   asserted: number;
+  /// How many snapshots this test has taken, which is what numbers the key.
+  snapshots: number;
 
   constructor(name: string, kind: number, body: Body | null, parent: Node | null) {
     this.name = name;
@@ -77,6 +104,13 @@ export class Node {
     this.beforeEach = [];
     this.afterEach = [];
     this.file = "";
+    this.logs = [];
+    this.tags = [];
+    this.err = null;
+    this.finished = false;
+    this.expected = false;
+    this.runOnlyHere = false;
+    this.beforeRan = false;
     this.passed = true;
     this.duration = 0;
     this.failure = "";
@@ -84,6 +118,7 @@ export class Node {
     this.diagnostics = [];
     this.planned = 0;
     this.asserted = 0;
+    this.snapshots = 0;
   }
 
   /// The name with every enclosing suite in front of it, which is what
@@ -100,6 +135,13 @@ export class Node {
       out = out === "" ? parts[i]! : out + " > " + parts[i]!;
     }
     return out;
+  }
+
+  /// Whether the reporter draws this as a branch. A test with subtests is one
+  /// and is still counted as a test, which is what node answers: `t.test`
+  /// inside a body makes children without making a suite.
+  branch(): boolean {
+    return this.children.length > 0;
   }
 
   /// How deep this node sits, which is the reporter's indent.
@@ -237,16 +279,49 @@ export class TestAssert {
     this.counted();
     assert.ifError(value);
   }
+
+  /// `t.assert.snapshot(value)`, against the file node keeps beside this one.
+  ///
+  /// The key is the test's name and how many snapshots it has taken, which is
+  /// node's: two calls in one body are `name 1` and `name 2`.
+  snapshot<T>(value: T): void {
+    this.counted();
+    this.owner.snapshots = this.owner.snapshots + 1;
+    const key = `${this.owner.name} ${this.owner.snapshots}`;
+    const bad = compare(this.owner.file, key, JSON.stringify(value, null, 2));
+    if (bad !== "") { assert.fail(bad); }
+  }
+
+  /// The same against a file the call names.
+  fileSnapshot<T>(value: T, path: string): void {
+    this.counted();
+    const bad = compareFile(path, JSON.stringify(value, null, 2));
+    if (bad !== "") { assert.fail(bad); }
+  }
 }
 
 /// What a test body is called with.
+///
+/// `runner` is how a subtest runs: the walk lives in `index.ts` and this file
+/// cannot import it, an import cycle having no evaluation order that runs each
+/// module once. So the walk hands itself over when it builds the context,
+/// which is one field rather than a second copy of the runner.
 export class TestContext {
   node: Node;
   assert: TestAssert;
+  runner: (n: Node) => Promise<void>;
+  /// The same tracker the module exports, which refuses by name.
+  mock: MockTracker;
+  /// Aborted by nothing, and truthfully so: node aborts a test's signal on a
+  /// timeout or a cancellation, and neither is built here.
+  signal: AbortSignal;
 
-  constructor(node: Node) {
+  constructor(node: Node, runner: (n: Node) => Promise<void>) {
     this.node = node;
     this.assert = new TestAssert(node);
+    this.runner = runner;
+    this.mock = mock;
+    this.signal = new AbortController().signal;
   }
 
   get name(): string {
@@ -255,6 +330,117 @@ export class TestContext {
 
   get fullName(): string {
     return this.node.full();
+  }
+
+  /// The file that registered this test.
+  get filePath(): string {
+    return this.node.file;
+  }
+
+  /// Whether this test has passed, which is `false` from inside a body that
+  /// has not finished. Node answers the same, and a body reading it about
+  /// itself is asking about its subtests.
+  get passed(): boolean {
+    return this.node.finished && this.node.passed;
+  }
+
+  /// What a failing body threw, or nothing while it is still running.
+  get error(): Error | null {
+    return this.node.err;
+  }
+
+  get tags(): string[] {
+    return this.node.tags;
+  }
+
+  /// Node answers the worker index under `--test` and nothing where the file
+  /// was run on its own. The parallelism here is processes rather than
+  /// workers, so what stands in for the index is the shard, and a run that
+  /// was given no shard has none of either.
+  get workerId(): number | undefined {
+    return worker;
+  }
+
+  /// Which retry this is. Nothing here retries, so it is always the first.
+  get attempt(): number {
+    return 0;
+  }
+
+  /// A line the reporter prints above this test's own result, where
+  /// `diagnostic` prints below it. Both read `ℹ`, and the position is the
+  /// whole difference; it is node's and it was read off `node --test`.
+  log(message: string): void {
+    this.node.logs.push(message);
+  }
+
+  /// Run only the children marked `only`, for this node, without
+  /// `--test-only` being on for the whole run.
+  runOnly(on: boolean): void {
+    this.node.runOnlyHere = on;
+  }
+
+  /// A subtest, run where it is written. Node awaits one and so does a body
+  /// that writes it; the parent then reports as a branch and still counts as
+  /// one test.
+  async test(name: string, fn?: (t: TestContext) => void): Promise<void>;
+  async test(name: string, fn?: (t: TestContext) => Promise<void>): Promise<void>;
+  async test(name: string, fn?: (t: TestContext) => void | Promise<void>): Promise<void> {
+    const child = new Node(name, TEST, null, this.node);
+    if (fn !== undefined) {
+      const f = fn;
+      child.body = async (t: TestContext): Promise<void> => { await f(t); };
+    }
+    child.file = this.node.file;
+    this.node.children.push(child);
+    // `t.before` runs once, in front of the first subtest: that is the first
+    // moment it is known there is going to be one.
+    if (!this.node.beforeRan) {
+      this.node.beforeRan = true;
+      for (const h of this.node.before) { await h(); }
+    }
+    await this.runner(child);
+    if (!child.passed) { this.node.passed = false; }
+  }
+
+  /// The four hooks, for this node's subtests.
+  before(fn: () => void): void;
+  before(fn: () => Promise<void>): void;
+  before(fn: () => void | Promise<void>): void {
+    this.node.before.push(async (): Promise<void> => { await fn(); });
+  }
+
+  after(fn: () => void): void;
+  after(fn: () => Promise<void>): void;
+  after(fn: () => void | Promise<void>): void {
+    this.node.after.push(async (): Promise<void> => { await fn(); });
+  }
+
+  beforeEach(fn: () => void): void;
+  beforeEach(fn: () => Promise<void>): void;
+  beforeEach(fn: () => void | Promise<void>): void {
+    this.node.beforeEach.push(async (): Promise<void> => { await fn(); });
+  }
+
+  afterEach(fn: () => void): void;
+  afterEach(fn: () => Promise<void>): void;
+  afterEach(fn: () => void | Promise<void>): void {
+    this.node.afterEach.push(async (): Promise<void> => { await fn(); });
+  }
+
+  /// Calls `fn` until it stops throwing, or gives up. Node polls every 50 ms
+  /// for a second by default and answers what the call finally returned.
+  async waitFor<T>(fn: () => T): Promise<T> {
+    const interval = 50;
+    const timeout = 1000;
+    const began = performance.now();
+    for (;;) {
+      try {
+        return fn();
+      } catch (e) {
+        if (performance.now() - began >= timeout) { throw e; }
+      }
+      await sleep(interval);
+    }
   }
 
   /// A line the reporter prints under this test.
@@ -279,4 +465,60 @@ export class TestContext {
   plan(count: number): void {
     this.node.planned = count;
   }
+}
+
+/// Which shard this process is, set by the walk once it has read the flags.
+let worker: number | undefined = undefined;
+
+export function setWorker(n: number): void {
+  worker = n;
+}
+
+/// What a `describe` body is handed.
+///
+/// Node's is a smaller thing than a test's: it has the names, the file, the
+/// signal, and the two ways of saying something, and none of the assertions.
+/// A suite asserts nothing, so there is nothing for one to reach.
+export class SuiteContext {
+  node: Node;
+  signal: AbortSignal;
+
+  constructor(node: Node) {
+    this.node = node;
+    this.signal = new AbortController().signal;
+  }
+
+  get name(): string {
+    return this.node.name;
+  }
+
+  get fullName(): string {
+    return this.node.full();
+  }
+
+  get filePath(): string {
+    return this.node.file;
+  }
+
+  get passed(): boolean {
+    return this.node.finished && this.node.passed;
+  }
+
+  get attempt(): number {
+    return 0;
+  }
+
+  log(message: string): void {
+    this.node.logs.push(message);
+  }
+
+  diagnostic(message: string): void {
+    this.node.diagnostics.push(message);
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise<void>((resolve): void => {
+    setTimeout((): void => { resolve(); }, ms);
+  });
 }
