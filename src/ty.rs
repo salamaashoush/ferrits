@@ -1593,7 +1593,13 @@ pub fn sum_slots(members: &[Ty]) -> Option<Vec<(Ty, SumSlot, u8)>> {
         // shares the slot. A sum naming both of them would want two tags for
         // one; `intern_sum` collapses that pair into `boolean` first.
         Ty::Bool | Ty::BoolLit(_) => Some(SumSlot::Bool),
-        Ty::Num => Some(SumSlot::Box),
+        // A set of numeric literals is a number and keeps a number's cell.
+        // Without it `[string, number] | 204` had no slot for its second
+        // member at all, so `sum_slots` answered `None`, the whole type lost
+        // its tags and the value was stored bare: `store ptr %t1` on an `i64`.
+        // The string half never showed it, `StrLit` and `StrSet` both being
+        // pointers already.
+        Ty::Num | Ty::NumSet(_) => Some(SumSlot::Box),
         Ty::Described => Some(SumSlot::Desc),
         other if other.is_ptr() => Some(SumSlot::Ptr),
         _ => None,

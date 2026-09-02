@@ -368,7 +368,12 @@ impl<'a> Builder<'a> {
         let (o, ot, _or) = recv;
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
-        let base = ot.inner().clone();
+        // A literal type is its primitive at run time, so every surface below
+        // is the primitive's. Narrowing a sum by `typeof` answers the member,
+        // and a member that is a string literal reached here as `"x"` with no
+        // arm for it: `p.length` was "not supported yet in the MIR builder" on
+        // a value that is a string.
+        let base = ot.inner().widen_lits();
 
         // A property the table declares, which is how a `Stats` answers its
         // fourteen numbers and a `FileHandle` its descriptor. The same table

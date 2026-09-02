@@ -2354,7 +2354,10 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         let (recv, ot, _) = receiver;
         let prop = prop.to_string();
-        let base = ot.inner().clone();
+        // A literal type is its primitive at run time, so the surface it calls
+        // is the primitive's. `member_on` reads it the same way, and without
+        // it a `"*"` narrowed out of a sum had `toUpperCase` on no arm at all.
+        let base = ot.inner().widen_lits();
         let m_span = span;
 
         // A pattern's members and the string members that take one, which are

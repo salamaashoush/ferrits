@@ -179,7 +179,7 @@ impl<'a> Builder<'a> {
             return Ok(());
         }
         let helper: &'static str = match (ty, repr) {
-            (Ty::Str, _) => "ts_log_str",
+            (Ty::Str | Ty::StrLit(_) | Ty::StrSet(_), _) => "ts_log_str",
             (Ty::Bool | Ty::BoolLit(_), _) => "ts_log_bool",
             (Ty::Num | Ty::NumSet(_), Repr::Int) => "ts_log_int",
             (Ty::Num | Ty::NumSet(_), Repr::F64) => "ts_log_num",
@@ -194,7 +194,14 @@ impl<'a> Builder<'a> {
     fn is_scalar_log(ty: &Ty) -> bool {
         matches!(
             ty.inner(),
+            // A literal type is its primitive at run time and prints as one.
+            // Narrowing a sum by `typeof` answers the member, so a string
+            // literal member reached here as `"x"`, missed every arm and went
+            // through the inspector, which quotes: `console.log("s", p)`
+            // wrote `s 'x'` where node writes `s x`.
             Ty::Str
+                | Ty::StrLit(_)
+                | Ty::StrSet(_)
                 | Ty::Bool
                 | Ty::BoolLit(_)
                 | Ty::Num

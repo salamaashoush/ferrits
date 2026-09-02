@@ -151,6 +151,47 @@ by a probe in `examples/types/` or `examples/modules/`.
   you mean `decodeURI`?": the near-miss search runs over the table the name is
   already in.
 
+## A divergence found on the way, and fixed
+
+Not Hono's and not about `any`. `utils/url.ts` declares
+`type Pattern = readonly [string, string, RegExp | true] | '*'`, and chasing why
+`return '*'` read as `found string` ended somewhere else entirely: a sum could
+not hold a member that was a literal type at all.
+
+```ts
+type P = readonly [string, number] | "x";
+const lit: "x" = "x";
+const t: P = lit;
+console.log(typeof t);   // node: string.  was: object
+```
+
+A sum keeps its member's tag in the low three bits of the word. The two
+spellings at the IR:
+
+```
+type Q = ... | string      %t6 = or i64 %t5, 1      the tag is applied
+type P = ... | "x"         (nothing)                the pointer is stored bare
+```
+
+An untagged pointer reads back as tag zero, which is the tag reserved for the
+values that are not there.
+
+Four things were in the way and each hid the next. `sum_slots` gave a set of
+numeric literals no slot, so `| 204` had no tags at all. `tagged_member_for`
+matched by equality or assignability, and the value arrives widened: a `Str`
+for the `"x"` the annotation kept. The builder had no arm for a literal
+*receiver*, so `p.length` and `console.log(p)` were both wrong after the
+narrowing that now works. And the hint did not reach through a union, so a
+literal written against one widened first, an array literal never found the
+tuple member, and the second arm of a ternary was typed against the first.
+
+**The order matters and cost an hour to learn.** The checker half alone turns
+the refusal into a wrong answer for the string case and `ret ptr 204` for the
+numeric one. The builder is what has to be able to hold the value first.
+
+`examples/conformance/sum_literal_member.ts` pins both halves against node and
+bun.
+
 ## Traps
 
 **The count does not go down.** Removing a refusal at the front of the type

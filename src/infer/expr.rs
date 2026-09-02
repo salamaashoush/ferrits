@@ -39,6 +39,66 @@ enum DeleteTarget {
 pub const MATH_INTEGRAL: &[&str] = &["floor", "ceil", "trunc", "round", "sign", "abs"];
 
 impl<'a> Infer<'a> {
+
+    /// Whether a literal written here should keep its literal type.
+    ///
+    /// A hint that is a set of literals is the plain case. A `Sum` holding one
+    /// is the same question one level down: `readonly [string, number] | "x"`
+    /// is a union whose string half is a set, and `return "x"` against it
+    /// widened to `string` and then matched no member. Hono's `Pattern` is
+    /// that shape.
+    fn wants_str_lit(&self, hint: Option<&Ty>) -> bool {
+        if self.const_ctx {
+            return true;
+        }
+        self.hint_has(hint, &|t| matches!(t, Ty::StrLit(_) | Ty::StrSet(_)))
+    }
+
+    fn wants_num_lit(&self, hint: Option<&Ty>) -> bool {
+        self.hint_has(hint, &|t| matches!(t, Ty::NumSet(_)))
+    }
+
+    /// The tuple a hint asks for, directly or as the one tuple member of a
+    /// union.
+    ///
+    /// `readonly [string, number] | "*"` is a union with one tuple in it, so an
+    /// array literal written against it has exactly one shape it can be. Only
+    /// the direct hint was read, so the literal fell through to the array rule
+    /// and reported holding a `string` and a `number`.
+    fn hint_tuple(&self, hint: Option<&Ty>) -> Option<Vec<Ty>> {
+        match hint.map(Ty::inner) {
+            Some(Ty::Tuple(want)) => Some(want.clone()),
+            Some(Ty::Sum(u)) => {
+                let ms = &self.a.sums.get(*u as usize)?.members;
+                let mut tuples = ms.iter().filter_map(|m| match m.inner() {
+                    Ty::Tuple(w) => Some(w.clone()),
+                    _ => None,
+                });
+                match (tuples.next(), tuples.next()) {
+                    (Some(w), None) => Some(w),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The hint itself, or any member of it where it is a union.
+    fn hint_has(&self, hint: Option<&Ty>, f: &dyn Fn(&Ty) -> bool) -> bool {
+        let Some(h) = hint.map(Ty::inner) else { return false };
+        if f(h) {
+            return true;
+        }
+        match h {
+            Ty::Sum(u) => self
+                .a
+                .sums
+                .get(*u as usize)
+                .is_some_and(|s| s.members.iter().any(|m| f(m.inner()))),
+            _ => false,
+        }
+    }
+
     pub(super) fn tc_expr(&mut self, e: &'a Expression<'a>, hint: Option<&Ty>) -> Ty {
         let id = e.node_id();
         // A literal in a tagged position is one of that type's members, and
@@ -172,20 +232,20 @@ impl<'a> Infer<'a> {
             // hint is a set, the literal is kept even if it is not a member,
             // so the error reads `expected 100 | 101, found 999` rather than
             // naming `number`.
-            Expression::NumericLiteral(nl) => match hint.map(Ty::inner) {
-                Some(Ty::NumSet(_)) => match crate::infer::decl::whole(nl.value) {
+            Expression::NumericLiteral(nl) if self.wants_num_lit(hint) => {
+                match crate::infer::decl::whole(nl.value) {
                     Some(v) => Ty::NumSet(vec![v]),
                     None => Ty::Num,
-                },
-                _ => Ty::Num,
-            },
+                }
+            }
+            Expression::NumericLiteral(_) => Ty::Num,
             // `-1` is a unary minus over a literal rather than a literal, so a
             // set that holds one is reached through this arm rather than the
             // one above. Nothing else about the expression changes: it folds
             // to the same constant it always did.
             Expression::UnaryExpression(ue)
                 if ue.operator == UnaryOperator::UnaryNegation
-                    && matches!(hint.map(Ty::inner), Some(Ty::NumSet(_))) =>
+                    && self.wants_num_lit(hint) =>
             {
                 match &ue.argument {
                     Expression::NumericLiteral(nl) => {
@@ -208,9 +268,7 @@ impl<'a> Infer<'a> {
             // when it does not match the hint is deliberate: the error then
             // reads `expected "a", found "b"` rather than naming `string`.
             Expression::StringLiteral(sl) => match hint.map(Ty::inner) {
-                Some(Ty::StrLit(_) | Ty::StrSet(_)) => {
-                    Ty::StrLit(sl.value.as_str().to_string())
-                }
+                _ if self.wants_str_lit(hint) => Ty::StrLit(sl.value.as_str().to_string()),
                 // Under a `const` type parameter the narrowest type is what
                 // the call site wants, so the literal is kept where nothing
                 // else asked for one.
@@ -706,8 +764,16 @@ impl<'a> Infer<'a> {
                 // against the hint rather than against the first arm wherever
                 // literal types are in play. Otherwise the first arm has
                 // already narrowed to `"a"` and `cond ? "a" : "b"` cannot type.
+                // A `Sum` for the same reason: both arms are members of it,
+                // so typing the second against the first answers what the
+                // first happened to be. `b ? "*" : ["q", 2]` under
+                // `[string, number] | "*"` typed the array against `"*"` and
+                // reported that it holds a `string` and a `number`.
                 let lit_hint = hint.filter(|h| {
-                    matches!(h.inner(), Ty::StrLit(_) | Ty::StrSet(_) | Ty::Union(_))
+                    matches!(
+                        h.inner(),
+                        Ty::StrLit(_) | Ty::StrSet(_) | Ty::Union(_) | Ty::Sum(_)
+                    )
                 });
                 let b = self.tc_expr(&c.alternate, lit_hint.or(Some(&a)));
                 self.unnarrow(saved);
@@ -854,8 +920,7 @@ impl<'a> Infer<'a> {
                 self.tc_computed_member(m, e.node_id())
             }
             Expression::ArrayExpression(a) => {
-                if let Some(Ty::Tuple(want)) = hint.map(|h| h.inner()) {
-                    let want = want.clone();
+                if let Some(want) = self.hint_tuple(hint) {
                     // `[number, number?]` accepts one element or two: a
                     // trailing optional position may be left off, exactly as a
                     // trailing optional parameter may. Everything before the

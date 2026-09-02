@@ -448,6 +448,12 @@ impl<'a> Builder<'a> {
                         wr,
                     );
                 }
+                // No member to put it under, and handing the value through
+                // untagged is the one thing that cannot be done: a sum keeps
+                // the tag in the low three bits, so an untagged pointer reads
+                // back as tag zero, which is the tag reserved for the values
+                // that are not there. That is how `const t: [string, number] |
+                // "x" = lit` answered `object` for a string.
                 return (rv, ty, repr);
             }
             // Narrowing out of one. A tag test has already decided which member
@@ -616,6 +622,30 @@ impl<'a> Builder<'a> {
                     .then(|| crate::ty::unknown_member_for(ty))
                     .flatten()
                     .filter(|m| members.contains(m))
+            })
+            // The value arriving wider than the member it belongs to. A sum
+            // collapses every string literal it names into one member and
+            // every number likewise, so there is at most one of each kind in
+            // it and a `Str` here can only be that one. The checker has
+            // already proved the value fits; what is left is which slot.
+            //
+            // Without this the arm below handed the value through untagged,
+            // and a sum keeps its tag in the low three bits: an untagged
+            // pointer reads back as tag zero, which is the tag reserved for
+            // the values that are not there. `[string, number] | "x"` holding
+            // `"x"` answered `object`.
+            .or_else(|| {
+                let kind = |t: &Ty| match t.inner() {
+                    Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Some(0u8),
+                    Ty::Num | Ty::NumSet(_) => Some(1u8),
+                    _ => None,
+                };
+                let k = kind(ty)?;
+                let mut same = members.iter().filter(|m| kind(m) == Some(k));
+                match (same.next(), same.next()) {
+                    (Some(m), None) => Some(m.clone()),
+                    _ => None,
+                }
             })
     }
 
