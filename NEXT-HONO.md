@@ -41,12 +41,17 @@ time and counted by distinct source site:
 | after `object`, the JSON cell and the lambda rest | 229 |
 | after `as const`, the record conversion and `Ty::Error` absorbing | 205 |
 | after indexing a union, the plain overload sets and three named refusals | 180 |
+| after the recovery type absorbing, arrow fields and two intersections | 134 |
 
 ```
 for f in $(closure of src/hono.ts); do
   TSLLVM_MAX_ERRORS=100000 tsllvm check --unchecked-index "$f" 2>&1 | grep error:
 done | sort -u | wc -l
 ```
+
+The same loop over `~/Workspace/vendor/itty-router/src/*.ts` and over thirty
+files of `~/Workspace/vendor/zod/packages/zod/src/v4/core` is what the section
+on other packages below was measured with, and it is the whole method.
 
 **`TSLLVM_MAX_ERRORS` or the number means nothing.** The reader's cap is twenty
 and a file that reaches it hides everything behind it, so the total sits still
@@ -85,17 +90,17 @@ was held in reserve for this is neither built nor needed here.
 
 ## The walls, in the order they cost
 
-Counts are against the 180, and most of the eight have moved since the first
-reading. Recount rather than trusting the number beside a wall: removing one
-uncovers what it hid, and one of these changes put the total *up* by five
+Counts are against the 134, and every one of the eight has moved since the
+first reading. Recount rather than trusting the number beside a wall: removing
+one uncovers what it hid, and one of these changes put the total *up* by five
 before the rest of it went in.
 
-Three files hold two thirds of what is left: `utils/url.ts` and `context.ts`
-have 44 each and `utils/html.ts` 41. The third of those is one root, and it is
-a wall rather than a gap: `type HtmlEscapedString = string & HtmlEscaped` is a
+Three files still hold most of what is left: `context.ts` has 27, `utils/url.ts`
+25 and `utils/html.ts` 22. The third of those is one root, and it is a wall
+rather than a gap: `type HtmlEscapedString = string & HtmlEscaped` is a
 primitive with properties hung on it, built by `new String(value) as
 HtmlEscapedString` and then assigned to, which is README's problem 3 written
-out. Its 41 sites are one refusal and its consequences.
+out. Its sites are one refusal and its consequences.
 
 **1. A generic interface of call signatures. 20 sites, and all of them
 generic.** The plain sets are built: an interface of several non-generic call
@@ -140,12 +145,25 @@ What this does not reach is the other eighteen, which are generic: `app.get`
 extracts its path parameters from a template literal by conditional type, and
 the signature a call picks depends on the string written at it.
 
-**2. The cascades. 48 sites of `expected X, found Y`.** Not a wall of their
-own. `Ty::Error` is the recovery type now, assignable in both directions the
-way `tsc`'s `errorType` is, so a declaration that does not resolve no longer
-reports a `number` at every read of it. What is left is real: an argument that
-does not fit, a return that does not, a narrowing that answers something the
-position will not take.
+**2. The cascades. 25 sites of `expected X, found Y`, and they were 48.** Not a
+wall of their own, and mostly finished. `Ty::Error` was the recovery type in
+name only: thirty-eight paths still answered `Ty::Num` after reporting, and the
+six operations that inspect a type before working on it, `keyof`, `++`,
+`+=`, `??=`, `JSON.stringify` and a key set, each had something to say about
+the recovery too. It absorbs now, and through whatever carries it: a lambda
+whose parameters nothing could type is a function type of refusals and an
+`async` body answering one answers a promise of one, so `Ty::refused` is
+recursive and `assignable_to` reads it rather than the top alone.
+
+`specialise_overload` needed the opposite guard and is the trap worth
+remembering. Assignable in both directions means a refused argument matches the
+*first* signature every time, so a hintless quiet pass over an unannotated
+lambda picked an overload and compiled the body against a promise the call
+never made. Which signature a call means is a question an argument already
+refused cannot answer.
+
+What is left is real: an argument that does not fit, a return that does not, a
+narrowing that answers something the position will not take.
 
 **3. `: any` on a value. 11 sites.** `props: any`, `json: any`,
 `Record<PropertyKey, any>`, `#getParamValue(paramKey: any)`. This is the
@@ -190,8 +208,124 @@ of the recursion: its `JSONObject` value union names `object`, `symbol` and a
 function type, so the cycle is wider than the six shapes and the refusal is
 right. What blocks these three is wall 6.
 
-**8. Regex backtracking. 4 sites.** A count over a group and a lookahead, both
+**8. Regex backtracking. 5 sites.** A count over a group and a lookahead, both
 already refused by name in `src/regex/`, both in the router. Nothing new.
+
+**9. Four small ones that are next, and are not walls.** Each is `tsc`-clean
+and each is measured.
+
+- **`return p` inside an `async` function**, 2 sites, where `p` is a promise of
+  what the function answers. TypeScript awaits it implicitly; here the body
+  returns the value and the caller is handed the promise, so it is refused by
+  name with `write \`return await ...\``. The same question one level over is
+  `then` whose callback answers a promise: `p.then(async (s) => s.length)` is
+  `Promise<Promise<number>>` here and `Promise<number>` there, and
+  `utils/html.ts:180` is the site. Both want the reaction body to await what
+  the callback handed back, which is a second `Term::Await` in a coroutine that
+  already has one.
+- **The third parameter of an array callback**, 4 sites of `cannot infer this
+  parameter's type`. `filter((v, i, a) => a.indexOf(v) === i)` is the shape.
+  The table declares `(Elem, Num)` and the builder passes exactly two
+  arguments, so this is a checker change and a builder change together, and it
+  costs an argument per element on every `map`, `filter` and `forEach`.
+- **A global read as a value**, 3 sites: `decodeURI`, `decodeURIComponent` and
+  `Boolean`, each refused with "lowered where it is called rather than being a
+  function value". A generated thunk closing over nothing would answer all
+  three.
+- **A rest parameter on a class field segfaults**, which is not Hono's and is
+  not a refusal. `class B { all: (...xs: number[]) => number = ... }` and then
+  `b.all()` builds and dies; the call through a field does not pack the rest.
+  Found by reading a field's arrow signature, and the reason that reading
+  declines a rest.
+
+## The same question of two other packages
+
+Hono is one sample and its remaining sites are concentrated in walls. Two more
+were measured, and the roots are different ones. Neither package is a target;
+the point of them is that a root Hono does not have is still a root.
+
+**`itty-router`, 39 files and 611 lines, 13 sites.** Small and typed hard, and
+its whole distribution fits on a screen: `ResponseInit` as a type name and
+`new Response(null, init)` are a missing surface rather than a decision, an
+index signature beside named properties is README's problem 2, and a type-only
+`import` cycle between two files is `NEXT-MODULES.md`'s. Nothing here is a
+wall, and the surface half is a morning's work.
+
+**zod, thirty files of `packages/zod/src/v4/core`, 815 sites at the start.**
+Two roots held a third of it and both are closed.
+
+- **A qualified type name into a user module, 220 sites.**
+  `import type * as errors from "./errors"` and then `errors.$ZodIssue`. It
+  reached three tables out of the eight a bare name is looked up in, so an
+  alias, a generic alias, a call interface and a generic class each read as
+  "qualified type names are not supported here". The lookup is one function
+  now, with the file as a parameter, and the file cannot be `self.file` for the
+  duration: the name on the right belongs to the imported file and the type
+  arguments belong to this one, so switching for the whole resolution indexes
+  the imported file's symbol table with this file's node ids and panics.
+- **`extends` with a generic base, 263 sites across three messages.** The pass
+  that reads a plain `extends` runs before there is a use, and a base carrying
+  arguments has no fields until the arguments are bound. Both halves are built
+  where the arguments are. A derived interface may also narrow a name the base
+  has, which is `check: "less_than"` over `check: string`: one slot holds it as
+  long as the two are held the same way.
+
+What is under those is the wall the whole exercise keeps arriving at, and it is
+README's problem 2 rather than anything in the list above. 833 of what is left
+is `X is Y here and Z in W, and one layout has one slot for a name`, and almost
+every one is `object#298[] | undefined` against `object#215[] | undefined`:
+two instantiations of one generic interface, structurally identical and
+interned separately, so a layout compared by index is two layouts. Nothing
+short of structural identity for interned shapes moves that number, and that is
+a design decision rather than a fix.
+
+## What the prior art does instead
+
+Four projects have answered the same question and all four answer it the same
+way, which is worth writing down because it is the answer this project has
+ruled out.
+
+**Perry** (`~/Workspace/vendor/perry`, `TYPE_LOWERING.md`) NaN-boxes every
+value into an `f64` with the tag in the top sixteen bits, collects with a GC,
+and recovers speed with *region-local proofs*: an `i32` alloca beside a local
+proven integral, bounds elimination where a loop's index and array are a known
+pair, scalar replacement where an object provably does not escape. Its guidance
+file asks for a second layer of *type facts* over the HIR types, nullability,
+representation, range, packedness, aliasing, effects, so that the optimizer
+"carries a proof" rather than inferring a type once. And it says in as many
+words: do not rely on TypeScript annotations as runtime truth.
+
+**Porffor** (`~/Workspace/vendor/porffor`) carries a value as a *pair*, the
+value and a type tag in a second local, so a union annotation is a set of tags
+a slot may hold and the codegen switches on it. An annotated local is an
+assertion: `setLocalWithType` rewrites an assignment to an annotated local as
+`value as T`.
+
+**scriptc** (`~/Workspace/vendor/scriptc`) hands the checking to the real
+TypeScript compiler and reports **static coverage** as a first-class number:
+`statements analyzed`, `compile statically`, a percentage, and a coded
+diagnostic per dynamic site. The number is the shape worth stealing. What this
+project counts by hand with `sort -u` over a file list, it prints.
+
+**AssemblyScript** is the fourth and is not on disk; its answer is a language
+that looks like TypeScript and is not one, with a GC underneath.
+
+The common thread is the useful part. Every one of them accepts more source
+than this compiler does, and every one of them does it by having a universal
+box to fall back to. Perry's NaN-box, Porffor's tag word, scriptc's embedded
+JavaScript, AssemblyScript's managed heap. None of the four solves structural
+typing without a canonical layout; each avoids needing to, by never committing
+to one. This project's contract forbids the fallback, so the only lever it has
+is making the *static* answer wider, which is the work above and is why the
+measurement is a count of refusal sites rather than a percentage of programs
+that run.
+
+What is worth taking is scriptc's number and Perry's second layer. A
+`tsllvm check --coverage` printing statements analysed, statements compiled and
+a code per refusal would replace the shell pipeline every count in this file
+was taken with, and would make the two directions the traps warn about, a cap
+that lies and a root that hides its consequences, visible rather than
+remembered.
 
 ## What a sound answer is
 
@@ -409,6 +543,25 @@ by a probe in `examples/types/` or `examples/modules/`.
 - Two divergences in `unknown` that `object` reached first: the box's tag being
   per-sum, and a comparison re-boxing the other side.
 - A use after free in `throw`, where the local was read again after the catch.
+- `x instanceof Promise`. `Promise` carries the type it settles on so it has no
+  row in `ty::BUILTINS`; a promise is a promise at run time whatever it settles
+  on, so the stand-in is `Promise<unknown>` and any two promises match. The
+  builder built its test's symbol out of `Display`, which put angle brackets in
+  a name clang rejects.
+- `Boolean(x)`, which is the truthiness test `if (x)` already lowers, written
+  as a call. The parameter is `_`, which the table writes where there is no
+  type it could name that would be true.
+- `then` answering what its callback answers. The contextual hint declared the
+  result `void` and `tc_lambda` takes a hint's result literally unless it is
+  `Never`, so every `p.then(f)` was a `Promise<void>` and every `await` of one
+  a value that was not there.
+- A class field holding an arrow that annotates itself, which is how TypeScript
+  writes a method that keeps its receiver and is half of `Context`.
+- The two parts of an intersection that join nothing: `unknown`, which is the
+  top of the lattice, and an empty layout beside a part that is not a layout,
+  which is `ContextVariableMap & Record<string, unknown>`.
+- `"x" + "y"`, where both sides are literal string types and neither is
+  `Ty::Str`, so the pair went to the arithmetic arm.
 
 ## A divergence found on the way, and fixed
 
@@ -503,3 +656,39 @@ arguments segfaulted and two printed the right answer by reading a string's
 length word. Run the program.
 
 **The stale binary.** Every number here needs `cargo build --release` first.
+
+**A recovery type that absorbs decides an overload.** `Ty::Error` is assignable
+in both directions, which is the whole point of it, and `specialise_overload`
+runs a quiet hintless pass to ask which signature the arguments fit. An
+unannotated lambda parameter has nothing to be in that pass, so it is the
+recovery, so the first signature matches every time and a body is compiled
+against a promise the call never made. `Ty::Num` never matched anything and hid
+this. Anything that *chooses* on a type has to ask whether the type is one the
+program wrote.
+
+**A file switch carries the nodes with it.** Resolving `errors.$ZodIssue` by
+setting `self.file` to the imported file and resolving the reference there
+resolves the *type arguments* there too, and those were written here: the
+lookup then indexes the imported file's symbol table with this file's node ids
+and panics with `index out of bounds`. `bind_type_args` already draws the line
+the right way, a default in the declaring file and what was written at the use
+wherever it was written, and it is the line to copy.
+
+**A relaxation in the checker's acceptance is a decision in the builder too,
+even when the type looks the same.** `"x" + "y"` types as a concatenation now,
+and the builder decides to concatenate by asking `ty == Ty::Str`. Answering the
+literal `tsc` answers, `"xy"`, sent the pair to the arithmetic arm and emitted
+`add i64 ptr`. A literal is also a member a sum tags, which is the second
+reason the answer stays `string`.
+
+**A class field of function type is not the annotation's twin.** A parameter
+with a default is absent-able in the ABI, because that is what the caller pads
+and what the body tests, and `tc_lambda` writes exactly that. Reading a field's
+type off the arrow without it made `add(1)` over `(a: number, b: number = 10)`
+answer `1` where node answers `11`: `check` was clean and the program ran.
+
+**A message naming `<refused>` is the cascade under a new name.** Ten of them
+were still in the reading after `Ty::Error` went in, and each was an operation
+that inspects a type before working on it. The rule is that every operation on
+the recovery answers the recovery; a message that mentions it is a place that
+does not.

@@ -1319,6 +1319,12 @@ exponential in the bound. Hono's types measure 0.02 seconds at 32, 0.59 at 64
 and past two minutes at 100, and the answer is the same at every bound that
 finishes. Raising it waits on the cache rather than on the number.
 
+The twenty is the reader's cap and not the number. Counted with the cap lifted
+and over the whole reachable set, that reading was 240 sites and is 134;
+`NEXT-HONO.md` carries the table, what each wall is worth today, and the same
+measurement pointed at `itty-router` and at zod, where the roots turn out to be
+different ones.
+
 **1a. Reading an array out of an `unknown` without asking it first.** The one
 divergence the top type left, and the design is written rather than open. A
 container already carries the word that says what its slots hold, which is what

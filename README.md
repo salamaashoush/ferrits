@@ -931,8 +931,23 @@ size of that subset is set by how much runtime you are willing to ship.
   parsing and checking, emits LLVM IR, embeds quickjs-ng behind `--dynamic` for
   the parts that cannot compile statically, and reports static coverage as a
   first-class number. The hybrid is the pragmatic answer to problem 3 above.
-- **AssemblyScript**, **Porffor**, **Static Hermes**, **StaticTS/ArkTS**: four
-  more points on the same tradeoff curve.
+- **Porffor** (`CanadaHonk/porffor`): compiles JavaScript ahead of time to C,
+  carrying every value as a *pair* of locals, the value and a type tag, so a
+  union annotation is the set of tags a slot may hold and the codegen switches
+  on it. An annotation is an assertion there: assigning to an annotated local
+  is rewritten as `value as T`.
+- **AssemblyScript**, **Static Hermes**, **StaticTS/ArkTS**: three more points
+  on the same tradeoff curve.
+
+Read together, all of them answer problem 2 the same way, and it is the answer
+this compiler has ruled out. Each accepts more source than this one does, and
+each does it by having a universal box to fall back to: Perry's NaN-boxed
+`f64`, Porffor's tag word, scriptc's embedded quickjs, AssemblyScript's managed
+heap. None solves structural typing without a canonical layout; each arranges
+never to need one. Refusing the fallback is what leaves this compiler only one
+lever, which is making the static answer wider, and what makes its measure a
+count of refused constructs rather than a share of programs that run.
+`NEXT-HONO.md` is where that count lives.
 
 ## Layout
 
