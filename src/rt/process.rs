@@ -36,6 +36,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_proc_initgroups", "void", &["double", "ptr", "double", "ptr"], Flag::NONE),
     // `node:perf_hooks`, which is the same two clocks in the units the Web
     // timing standard gives them.
+    // The control group's memory limit, which is two files read and no
+    // allocation at all.
+    rt("ts_constrained_memory", "double", &[], Flag::NOUNWIND),
     rt("ts_perf_now", "double", &[], Flag::NOUNWIND),
     rt("ts_perf_time_origin", "double", &[], Flag::NOUNWIND),
     // The user timing half: the entries a program marks and measures, and the

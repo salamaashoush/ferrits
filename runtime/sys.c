@@ -1188,6 +1188,73 @@ void ts_perf_clear_measures(TsString *name) {
   perf_clear(name, TS_PERF_MEASURE);
 }
 
+// `process.constrainedMemory()`: what the control group this process is in
+// allows it, which is what a program sizing a cache inside a container has to
+// read rather than the machine's own total.
+//
+// **Node answers `UINT64_MAX` where there is no limit, not zero.** Its own
+// documentation says zero; the measurement says otherwise, on a cgroup whose
+// `memory.max` reads `max`, and `18446744073709552000` is that number as a
+// double. `systemd-run --user --scope -p MemoryMax=100M` makes a limited one
+// to check the other half against, and node answers exactly what the file
+// says there.
+//
+// Version 2 is what every current system has and is what was measured here.
+// Version 1 is read verbatim as well: its file holds a sentinel of its own for
+// unlimited rather than a word, so there is nothing to translate, and this
+// machine has no v1 hierarchy to hold the reading against.
+static double cgroup_limit(void) {
+#ifdef __linux__
+  FILE *f = fopen("/proc/self/cgroup", "r");
+  if (!f) return 0;
+  char line[4096];
+  char path[4096];
+  path[0] = 0;
+  int v2 = 0;
+  while (fgets(line, sizeof line, f)) {
+    size_t n = strlen(line);
+    while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+    // Version 2 is one line, `0::<path>`, and the name on disk carries
+    // whatever escapes systemd put in it: the directory is spelled the same
+    // way, so nothing is unescaped here.
+    if (strncmp(line, "0::", 3) == 0) {
+      snprintf(path, sizeof path, "/sys/fs/cgroup%s/memory.max", line + 3);
+      v2 = 1;
+      break;
+    }
+    // Version 1 is a line per controller, `<id>:<controllers>:<path>`.
+    char *first = strchr(line, ':');
+    if (!first) continue;
+    char *second = strchr(first + 1, ':');
+    if (!second) continue;
+    *second = 0;
+    if (strstr(first + 1, "memory")) {
+      snprintf(path, sizeof path, "/sys/fs/cgroup/memory%s/memory.limit_in_bytes",
+               second + 1);
+    }
+  }
+  fclose(f);
+  if (!path[0]) return 0;
+  FILE *lim = fopen(path, "r");
+  if (!lim) return 0;
+  char value[64];
+  char *got = fgets(value, sizeof value, lim);
+  fclose(lim);
+  if (!got) return 0;
+  if (v2 && strncmp(value, "max", 3) == 0) return (double)UINT64_MAX;
+  errno = 0;
+  char *end = NULL;
+  unsigned long long n = strtoull(value, &end, 10);
+  if (errno || end == value) return 0;
+  return (double)n;
+#else
+  // Darwin has no control groups, and node answers zero there.
+  return 0;
+#endif
+}
+
+double ts_constrained_memory(void) { return cgroup_limit(); }
+
 // `tty.isatty`, which is the one member of `node:tty` that is not a stream.
 // Node answers false for a descriptor that is not open at all rather than
 // raising, which is what `isatty` already does.

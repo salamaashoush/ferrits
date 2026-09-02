@@ -1,7 +1,9 @@
 // bun-diverges: bun names the syscall and its own error class where node names
 // neither. A failed `setuid` is `Error: EPERM, Operation not permitted` under
 // node and `SystemError: setuid() failed: EPERM: Operation not permitted`
-// under bun; node is the reference the contract names.
+// under bun; node is the reference the contract names. Bun also answers the
+// machine's own memory for `constrainedMemory` where node answers what the
+// control group allows.
 // The `process` global beyond `argv`, `env` and the standard descriptors.
 //
 // A process identifier, a resident size and a clock reading are all different
@@ -9,6 +11,8 @@
 // around them. What is fixed is the set of properties each answer has, and
 // that is where an implementation drifts: node's `memoryUsage` has five names
 // in one order and `resourceUsage` has sixteen.
+
+import { totalmem } from "node:os";
 
 console.log(typeof process.pid, typeof process.ppid, process.pid > 0);
 console.log(process.arch, process.platform, typeof process.title);
@@ -89,3 +93,17 @@ attempt(() => process.initgroups("root", 0));
 attempt(() => process.setuid("tsllvm-no-such-user"));
 attempt(() => process.setgid("tsllvm-no-such-group"));
 attempt(() => process.initgroups("root", "tsllvm-no-such-group"));
+
+// What the control group allows, which is what a program sizing a cache inside
+// a container reads rather than the machine's total. The number is the
+// machine's own, so what is printed is what has to be true of it: node answers
+// `UINT64_MAX` where nothing limits this process, and a limit where something
+// does, and a limit is something the machine could hold.
+//
+// Node's documentation says zero for the first of those and node answers
+// `UINT64_MAX`; `systemd-run --user --scope -p MemoryMax=100M` is a limited
+// cgroup to see the other half in.
+const allowed = process.constrainedMemory();
+console.log("constrained:", typeof allowed);
+console.log("unlimited, or a limit this machine could hold:",
+            allowed === 2 ** 64 || (allowed > 0 && allowed <= totalmem()));

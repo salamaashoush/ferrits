@@ -122,11 +122,16 @@ members! {
             Lower::Custom(crate::build::lower::process::hrtime);
 
         fn availableMemory() -> Num = Lower::Rt("ts_os_freemem", &[]);
-        // Node answers the cgroup limit where there is one and zero otherwise,
-        // and reading a cgroup is a filesystem walk whose answer differs
-        // between the two cgroup versions. Declared so the surface is one
-        // list; a program reaching it is told which member is missing.
-        fn constrainedMemory() -> Num = Lower::Todo;
+        // What the control group this process is in allows it, which is what
+        // a program sizing a cache inside a container reads rather than the
+        // machine's own total.
+        //
+        // This line used to say node answers zero where there is no limit.
+        // Node's documentation says that and node does not: it answers
+        // `UINT64_MAX`, which is `18446744073709552000` as a double, and one
+        // cgroup whose `memory.max` reads `max` settles it.
+        fn constrainedMemory() -> Num =
+            Lower::Rt("ts_constrained_memory", &[]);
 
         // Declared and not going to be built, each for a reason that is a
         // decision rather than effort.
