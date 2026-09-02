@@ -23,6 +23,7 @@ impl<'a> Builder<'a> {
             dead: false,
             reachable: HashSet::default(),
             this_local: None,
+            ret_slot: None,
             unwind: Vec::new(),
             unwind_entry: Vec::new(),
             fn_thunks: std::collections::BTreeSet::new(),

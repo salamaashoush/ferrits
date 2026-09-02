@@ -1209,25 +1209,7 @@ impl<'a> Builder<'a> {
         let Some(info) = self.a.classes.get(&cname).cloned() else {
             return err(self.file, n.span, format!("`new {cname}` is not supported yet in the MIR builder"));
         };
-        let params = info.ctor.clone().unwrap_or_default();
-        // A tuple spread is written out as its elements, the same way a call's
-        // is: the tuple is evaluated once and each field read from it.
-        let flat = self.flat_arguments(&n.arguments, n.span)?;
-        let mut args = Vec::new();
-        for (i, src) in flat.iter().enumerate() {
-            let want = params.get(i).cloned().unwrap_or(Ty::Void);
-            let wr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
-            args.push(self.arg_value(src, &want, wr, false)?);
-        }
-        // A caller that left optional arguments off still has to pass slots for
-        // them, plus the count, so the constructor can apply its defaults.
-        if params.len() > info.ctor_min {
-            let given = flat.len();
-            for (t, r) in params.iter().zip(&info.ctor_repr).skip(given) {
-                args.push(zero_of(t, *r));
-            }
-            args.push(Operand::Const(Const::Int(given as i64)));
-        }
+        let args = self.ctor_arguments(&info, n)?;
         let on_stack = self.a.stack_new.contains(&n.node_id());
         let ty = Ty::Class(cname.clone());
         if !info.has_ctor {
@@ -1257,6 +1239,66 @@ impl<'a> Builder<'a> {
         );
         self.emit(StmtKind::Eval(call));
         Ok((RValue::Use(obj), ty, Repr::F64))
+    }
+
+
+    /// What a constructor is handed, in the order it takes them.
+    fn ctor_arguments(
+        &mut self,
+        info: &crate::infer::ClassInfo,
+        n: &'a NewExpression<'a>,
+    ) -> R<Vec<Operand>> {
+        let params = info.ctor.clone().unwrap_or_default();
+        // A tuple spread is written out as its elements, the same way a call's
+        // is: the tuple is evaluated once and each field read from it.
+        let flat = self.flat_arguments(&n.arguments, n.span)?;
+        let mut args = Vec::new();
+        for (i, src) in flat.iter().enumerate() {
+            let want = params.get(i).cloned().unwrap_or(Ty::Void);
+            let wr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
+            args.push(self.arg_value(src, &want, wr, false)?);
+        }
+        // A caller that left optional arguments off still has to pass slots for
+        // them, plus the count, so the constructor can apply its defaults.
+        if params.len() > info.ctor_min {
+            let given = flat.len();
+            for (t, r) in params.iter().zip(&info.ctor_repr).skip(given) {
+                args.push(zero_of(t, *r));
+            }
+            args.push(Operand::Const(Const::Int(given as i64)));
+        }
+        Ok(args)
+    }
+
+    /// `new C(...)` built into storage that already exists.
+    ///
+    /// The slot is a parameter of this body, so nothing here owns it and
+    /// nothing here releases it. It arrived zeroed from whoever made it, which
+    /// is what lets a constructor that throws part way through leave a value
+    /// its owner can still release.
+    pub(in crate::build) fn new_class_into(
+        &mut self,
+        slot: LocalId,
+        n: &'a NewExpression<'a>,
+    ) -> R<()> {
+        let ty = self.body.ty_of(slot).clone();
+        let Ty::Class(cname) = ty else {
+            return err(self.file, n.span, "a result slot has to be a class");
+        };
+        let Some(info) = self.a.classes.get(&cname).cloned() else {
+            return err(self.file, n.span, format!("`new {cname}` is not supported yet in the MIR builder"));
+        };
+        let args = self.ctor_arguments(&info, n)?;
+        let mut cargs = vec![Operand::Copy(Place::Local(slot))];
+        cargs.extend(args);
+        let call = self.call_with(
+            Callee::Static(format!("ts.{cname}.ctor")),
+            cargs,
+            Ty::Void,
+            Repr::Int,
+        );
+        self.emit(StmtKind::Eval(call));
+        Ok(())
     }
 
 }

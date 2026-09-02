@@ -172,6 +172,17 @@ impl VSlot {
     }
 }
 
+/// A call the caller builds the result of. See `Analysis::stack_call`.
+#[derive(Clone)]
+pub struct StackCall {
+    /// The body to call, which is the one named in `out_bodies` with `.out`
+    /// after it. Kept whole so the builder can check it against the callee it
+    /// resolved for itself and decline where the two disagree.
+    pub func: String,
+    /// The class of the storage the caller supplies.
+    pub class: String,
+}
+
 #[derive(Clone)]
 pub struct ClassInfo {
     pub name: String,
@@ -581,6 +592,17 @@ pub struct Analysis {
     pub boolean_preds: HashSet<NodeId>,
     /// `new` expressions whose object provably does not escape its frame.
     pub stack_new: HashSet<NodeId>,
+    /// Calls whose result provably does not escape the caller's frame, and
+    /// whose callee builds that result on the spot.
+    ///
+    /// The storage is then the caller's to place, which is the whole of what a
+    /// chained `a.add(b).scale(k)` needed: the intermediate is a fresh object
+    /// that nothing but the next link ever sees, and a callee cannot put it in
+    /// its own frame because its frame is gone by the time the caller reads it.
+    pub stack_call: HashMap<NodeId, StackCall>,
+    /// The bodies `stack_call` names, which are emitted a second time taking
+    /// that storage as their first parameter.
+    pub out_bodies: HashSet<String>,
     pub unchecked_index: bool,
     /// Layout index for each tuple type that appears in the program.
     pub tuple_shape: HashMap<Vec<Ty>, u32>,
@@ -1656,7 +1678,7 @@ fn analyze_once<'a>(
     inf.intern_all_tuples();
 
     // Pass D: escape analysis.
-    inf.each_file(|inf, p| inf.escape_pass(p));
+    inf.escape_all();
 
     *boxed_out = inf.boxed.borrow().iter().cloned().collect();
     Ok(inf.a)

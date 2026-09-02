@@ -165,6 +165,9 @@ impl<'a> Builder<'a> {
                 let Some(sig) = me.fn_sig(id.name.as_str()).cloned() else { continue };
                 let Some(fbody) = &f.body else { continue };
                 out.push(me.build_one(&sig, &f.params, fbody, f.span)?);
+                if me.a.out_bodies.contains(&sig.ll_name) {
+                    out.push(me.build_one_out(&sig, &f.params, fbody, f.span)?);
+                }
             }
             Ok(out)
         })?;
@@ -355,6 +358,15 @@ impl<'a> Builder<'a> {
                             fbody,
                             m.span,
                         )?);
+                        if self.a.out_bodies.contains(&sig.ll_name) {
+                            out.push(self.build_method_out(
+                                &cname,
+                                &sig,
+                                &m.value.params,
+                                fbody,
+                                m.span,
+                            )?);
+                        }
                     }
                     // An accessor is an ordinary method under a mangled name.
                     // Reading or writing the property becomes a call to it.
@@ -571,11 +583,47 @@ impl<'a> Builder<'a> {
         fbody: &'a FunctionBody<'a>,
         span: Span,
     ) -> R<Body> {
+        self.build_method_maybe_out(cname, sig, params, fbody, span, false)
+    }
+
+    /// The same body again, taking the storage for its answer as a parameter.
+    ///
+    /// A method that answers with a `new` it built has no say in where that
+    /// object lives, and the call sites that do are the ones this exists for:
+    /// `a.add(b).scale(k)` wants both intermediates in the caller's frame and
+    /// a call site that stores the result wants neither. The signature the
+    /// analysis proved nothing about keeps the one it has, so a program that
+    /// reaches none of this compiles to exactly what it did.
+    fn build_method_out(
+        &mut self,
+        cname: &str,
+        sig: &FnSig,
+        params: &'a FormalParameters<'a>,
+        fbody: &'a FunctionBody<'a>,
+        span: Span,
+    ) -> R<Body> {
+        self.build_method_maybe_out(cname, sig, params, fbody, span, true)
+    }
+
+    fn build_method_maybe_out(
+        &mut self,
+        cname: &str,
+        sig: &FnSig,
+        params: &'a FormalParameters<'a>,
+        fbody: &'a FunctionBody<'a>,
+        span: Span,
+        out: bool,
+    ) -> R<Body> {
         let name = sig.ll_name.trim_start_matches('@').to_string();
         if sig.is_async {
             return self.build_coroutine(sig, &name, params, fbody, span, Some(cname));
         }
-        self.body = Body::new(name, (sig.ret.clone(), sig.ret_repr));
+        let (name, ret) = if out {
+            (format!("{name}.out"), (Ty::Void, Repr::Int))
+        } else {
+            (name, (sig.ret.clone(), sig.ret_repr))
+        };
+        self.body = Body::new(name, ret);
         self.body.self_class = Some(cname.to_string());
         self.body.is_async = sig.is_async;
         self.vars.clear();
@@ -583,6 +631,16 @@ impl<'a> Builder<'a> {
         self.labels.clear();
         self.unwind.clear();
         self.unwind_entry.clear();
+        self.ret_slot = None;
+
+        if out {
+            let Ty::Class(d) = sig.ret.clone() else {
+                return err(self.file, span, "an out-parameter body must answer with a class");
+            };
+            let slot = self.body.new_local(Ty::Class(d), Repr::F64, Some("out".into()));
+            self.body.params.push(slot);
+            self.ret_slot = Some(slot);
+        }
 
         let this = self.body.new_local(
             Ty::Class(cname.to_string()),
@@ -615,7 +673,7 @@ impl<'a> Builder<'a> {
         for st in &fbody.statements {
             self.stmt(st)?;
         }
-        if sig.ret == Ty::Void {
+        if out || sig.ret == Ty::Void {
             self.terminate(Term::Return(None));
         } else if crate::infer::check::voidable_ret(&sig.ret) {
             // A declared return that admits the absence is one a body may
@@ -632,6 +690,7 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Unreachable);
         }
         self.this_local = None;
+        self.ret_slot = None;
         let _ = span;
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
@@ -720,17 +779,55 @@ impl<'a> Builder<'a> {
         fbody: &'a FunctionBody<'a>,
         span: Span,
     ) -> R<Body> {
+        self.build_one_maybe_out(sig, params, fbody, span, false)
+    }
+
+    /// The same body again, taking the storage for its answer as a parameter.
+    /// See `build_method_out`, which is the same thing with a receiver.
+    fn build_one_out(
+        &mut self,
+        sig: &FnSig,
+        params: &'a FormalParameters<'a>,
+        fbody: &'a FunctionBody<'a>,
+        span: Span,
+    ) -> R<Body> {
+        self.build_one_maybe_out(sig, params, fbody, span, true)
+    }
+
+    fn build_one_maybe_out(
+        &mut self,
+        sig: &FnSig,
+        params: &'a FormalParameters<'a>,
+        fbody: &'a FunctionBody<'a>,
+        span: Span,
+        out: bool,
+    ) -> R<Body> {
         let name = sig.ll_name.trim_start_matches('@').to_string();
         if sig.is_async || sig.is_generator {
             return self.build_coroutine(sig, &name, params, fbody, span, None);
         }
-        self.body = Body::new(name, (sig.ret.clone(), sig.ret_repr));
+        let (name, ret) = if out {
+            (format!("{name}.out"), (Ty::Void, Repr::Int))
+        } else {
+            (name, (sig.ret.clone(), sig.ret_repr))
+        };
+        self.body = Body::new(name, ret);
         self.body.is_async = sig.is_async;
         self.vars.clear();
         self.loops.clear();
         self.labels.clear();
         self.unwind.clear();
         self.unwind_entry.clear();
+        self.ret_slot = None;
+
+        if out {
+            let Ty::Class(d) = sig.ret.clone() else {
+                return err(self.file, span, "an out-parameter body must answer with a class");
+            };
+            let slot = self.body.new_local(Ty::Class(d), Repr::F64, Some("out".into()));
+            self.body.params.push(slot);
+            self.ret_slot = Some(slot);
+        }
 
         for (i, p) in params.items.iter().enumerate() {
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
@@ -758,7 +855,7 @@ impl<'a> Builder<'a> {
             self.stmt(st)?;
         }
         // Falling off the end is only legal when nothing was promised.
-        if sig.ret == Ty::Void {
+        if out || sig.ret == Ty::Void {
             self.terminate(Term::Return(None));
         } else if crate::infer::check::voidable_ret(&sig.ret) {
             // A declared return that admits the absence is one a body may
@@ -774,6 +871,7 @@ impl<'a> Builder<'a> {
         } else {
             self.terminate(Term::Unreachable);
         }
+        self.ret_slot = None;
         let _ = span;
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }

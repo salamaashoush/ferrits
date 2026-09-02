@@ -55,6 +55,7 @@ struct SavedState<'a> {
     unwind: Vec<BlockId>,
     cleanups: Vec<Cleanup<'a>>,
     this_local: Option<LocalId>,
+    ret_slot: Option<LocalId>,
     reachable: HashSet<BlockId>,
     dead: bool,
 }
@@ -198,6 +199,10 @@ pub struct Builder<'a> {
     reachable: HashSet<BlockId>,
     /// The receiver of the method being built, which is its first local.
     this_local: Option<LocalId>,
+    /// Storage the caller supplied for what this body returns, which is its
+    /// first parameter. Set only while an `.out` variant is being built; see
+    /// `Analysis::stack_call`.
+    ret_slot: Option<LocalId>,
     /// Top-level bindings some function body reads, which live at module scope
     /// rather than in main's frame.
     globals: HashMap<SymbolId, (String, Ty, Repr)>,

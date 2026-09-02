@@ -1,33 +1,136 @@
 //! Pass D: escape analysis. Which locals outlive the frame that made them,
 //! which is what decides where a value can be stack-allocated.
 
+use oxc_ast_visit::Visit;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use super::*;
 
-use oxc_ast_visit::Visit;
-
-/// Every symbol a subtree names.
+/// What a body does with the references it is handed.
 ///
-/// Inside a closure that is exactly what it captures, which is why a mention
-/// there is an escape and `p.x` there is not the safe consumption it is
-/// everywhere else: what the closure keeps is `p`, and it keeps it for as long
-/// as the closure lives rather than for as long as the statement does.
+/// The caller's question is the one this answers: a value the caller owns and
+/// hands over is still the caller's when the call returns, unless the callee
+/// put it somewhere. A nominal class has a closed method set, so which of the
+/// two it is, is decidable by reading the body.
+#[derive(Clone, Default)]
+struct Escapes {
+    /// The receiver outlives the call.
+    keeps_this: bool,
+    /// Argument `i` outlives the call. An index past the end is `true`: a
+    /// `...rest` packs what it is given into an array, and a body this pass
+    /// declined to read says nothing at all.
+    keeps: Vec<bool>,
+    /// The class every `return` in this body builds on the spot.
+    ///
+    /// Such a body has nothing to say about where the object lives: it cannot
+    /// put one in its own frame, that frame being gone before the caller reads
+    /// it, and nothing else in the body ever sees it. So the storage is the
+    /// caller's, and `a.add(b)` costs an allocation only where the caller
+    /// needed one anyway.
+    fresh: Option<String>,
+}
+
+impl Escapes {
+    fn keeps(&self, i: usize) -> bool {
+        self.keeps.get(i).copied().unwrap_or(true)
+    }
+}
+
+type Summaries = HashMap<String, Escapes>;
+
+/// What one walk of a body is asking about, and what it found.
+///
+/// The question is always the same shape: here is a set of references the
+/// frame owns, which of them reach somewhere that outlives it. What varies is
+/// where the set came from. The candidate pass asks it of the objects a body
+/// builds; the summary pass asks it of the ones a body is handed.
+struct Scan<'s> {
+    cands: &'s HashMap<SymbolId, Site>,
+    sums: &'s Summaries,
+    escaped: HashSet<SymbolId>,
+    /// `this` reached somewhere that outlives the frame. Only the summary pass
+    /// asks, the receiver being one of the references in question there.
+    this: bool,
+    /// Allocations with no name, whose whole fate is the position they sit in:
+    /// `a.add(new Vector2(2, 3))` builds one for the call and nothing else can
+    /// ever see it. Empty during the summary rounds, where the answers those
+    /// positions are read from are still moving.
+    unnamed: Option<Vec<Site>>,
+}
+
+/// Every candidate a subtree so much as names.
+///
+/// This is what the walk falls back to for syntax it does not model. The
+/// alternative default, that an unrecognised construct carries nothing out,
+/// is a dangling pointer rather than a missed optimisation: a `try`, a
+/// `switch` and a closure were each unmodelled and each promoted a value that
+/// a global then held after the frame was gone.
 struct Mentions<'x, 'a> {
     sem: &'x Semantic<'a>,
-    /// This file's symbol numbering shifted into the program's, the same
-    /// shift `sym_of` applies, because the candidate table is keyed on it.
+    /// This file's symbol numbering shifted into the program's, which is what
+    /// every table in `Analysis` is keyed on.
     base: usize,
-    seen: Vec<SymbolId>,
+    out: Vec<SymbolId>,
+    this: bool,
 }
 
 impl<'a> Visit<'a> for Mentions<'_, 'a> {
     fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
         if let Some(rid) = it.reference_id.get() {
             if let Some(s) = self.sem.scoping().get_reference(rid).symbol_id() {
-                self.seen.push(SymbolId::from_usize(s.index() + self.base));
+                self.out.push(SymbolId::from_usize(s.index() + self.base));
             }
         }
     }
+    fn visit_this_expression(&mut self, _: &ThisExpression) {
+        self.this = true;
+    }
+}
+
+/// Whether every `return` in a body hands back a `new` of one class, and
+/// whether the body is one that can be emitted twice.
+struct FreshCheck<'x, 'a> {
+    inf: &'x Infer<'a>,
+    want: &'x str,
+    ok: bool,
+    seen: usize,
+}
+
+impl<'a> Visit<'a> for FreshCheck<'_, 'a> {
+    fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
+        self.seen += 1;
+        match &it.argument {
+            Some(Expression::NewExpression(n))
+                if self.inf.new_class_name(n).as_deref() == Some(self.want) => {}
+            _ => self.ok = false,
+        }
+        oxc_ast_visit::walk::walk_return_statement(self, it);
+    }
+    fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {
+        self.ok = false;
+    }
+    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {
+        self.ok = false;
+    }
+    fn visit_class(&mut self, _: &Class<'a>) {
+        self.ok = false;
+    }
+}
+
+/// One body a call site can name, with the key its signature is filed under.
+struct Callable<'a> {
+    key: String,
+    file: FileId,
+    func: &'a Function<'a>,
+    ret: Ty,
+}
+
+/// Where a frame-local object comes from.
+#[derive(Clone)]
+enum Site {
+    /// The `new` that built it.
+    New(NodeId),
+    /// The call that built one and handed it back, and the body that did.
+    Call(NodeId, String, String),
 }
 
 impl<'a> Infer<'a> {
@@ -36,12 +139,30 @@ impl<'a> Infer<'a> {
     /// outright. Nominal class types are what make this cheap: the set of
     /// operations that can be applied to a `C` is closed and known, so
     /// "every use is a field access" is decidable by inspection.
-    pub fn escape_pass(&mut self, program: &'a Program<'a>) {
+    ///
+    /// A call is where that stops being local. `a.add(b)` hands `a` over as a
+    /// receiver and `b` as an argument, and whether either survives the call is
+    /// a question about `add` rather than about this line. So the bodies are
+    /// read first, once each, and what they do with what they are handed is
+    /// what the walk below consults.
+    pub fn escape_all(&mut self) {
+        let sums = self.escape_summaries();
+        for f in self.code.clone() {
+            self.file = f;
+            let p = self.graph.unit(f).program;
+            self.escape_program(p, &sums);
+        }
+    }
+
+    fn escape_program(&mut self, program: &'a Program<'a>, sums: &Summaries) {
         let mut bodies: Vec<&[Statement<'a>]> = Vec::new();
         let mut top: Vec<&Statement<'a>> = Vec::new();
         for stmt in crate::loader::top_level(&program.body) {
             match stmt {
                 crate::loader::Top::Fn(f) => {
+                    if suspends(f) {
+                        continue;
+                    }
                     if let Some(b) = &f.body {
                         bodies.push(&b.statements);
                     }
@@ -49,6 +170,9 @@ impl<'a> Infer<'a> {
                 crate::loader::Top::Class(c, _) => {
                     for el in &c.body.body {
                         if let ClassElement::MethodDefinition(m) = el {
+                            if suspends(&m.value) {
+                                continue;
+                            }
                             if let Some(b) = &m.value.body {
                                 bodies.push(&b.statements);
                             }
@@ -59,43 +183,265 @@ impl<'a> Infer<'a> {
             }
         }
         for b in bodies {
-            self.escape_body(b);
+            self.escape_body(b, sums);
         }
         let owned: Vec<&Statement<'a>> = top;
-        self.escape_slice(&owned);
+        self.escape_slice(&owned, sums);
     }
 
-    fn escape_body(&mut self, stmts: &'a [Statement<'a>]) {
+    fn escape_body(&mut self, stmts: &'a [Statement<'a>], sums: &Summaries) {
         let refs: Vec<&Statement<'a>> = stmts.iter().collect();
-        self.escape_slice(&refs);
+        self.escape_slice(&refs, sums);
     }
 
-    fn escape_slice(&mut self, stmts: &[&Statement<'a>]) {
-        let mut cands: HashMap<SymbolId, NodeId> = HashMap::default();
+    fn escape_slice(&mut self, stmts: &[&Statement<'a>], sums: &Summaries) {
+        let mut cands: HashMap<SymbolId, Site> = HashMap::default();
         for s in stmts {
-            self.collect_candidates(s, &mut cands);
+            self.collect_candidates(s, sums, &mut cands);
         }
-        if cands.is_empty() {
-            return;
-        }
-        let mut escaped: HashSet<SymbolId> = HashSet::default();
+        let mut sc = Scan {
+            cands: &cands,
+            sums,
+            escaped: HashSet::default(),
+            this: false,
+            unnamed: Some(Vec::new()),
+        };
         for s in stmts {
-            self.scan_escapes(s, &cands, &mut escaped);
+            self.scan_escapes(s, &mut sc);
         }
-        for (sym, node) in cands {
-            // A binding read from inside any function becomes a module global,
-            // and a module global outlives every frame and is never dropped.
-            // So it is not only that the pointer would dangle: what it holds
-            // would never be released either, which is what a leak of one
-            // array under an object that was never allocated looks like.
-            if escaped.contains(&sym) || self.a.captured.contains(&sym) {
+        let Scan { escaped, unnamed, .. } = sc;
+        for site in unnamed.unwrap_or_default() {
+            self.keep_in_frame(site);
+        }
+        for (sym, site) in cands {
+            if !escaped.contains(&sym) {
+                self.keep_in_frame(site);
+            }
+        }
+    }
+
+    fn keep_in_frame(&mut self, site: Site) {
+        match site {
+            Site::New(node) => {
+                self.a.stack_new.insert(node);
+            }
+            Site::Call(node, func, class) => {
+                self.a.out_bodies.insert(func.clone());
+                self.a.stack_call.insert(node, StackCall { func, class });
+            }
+        }
+    }
+
+    /// What every body in the program does with the references it is handed.
+    ///
+    /// Optimistic to a fixpoint: nothing is kept until a body is read that
+    /// keeps it, and one round's answer feeds the next, so an escape three
+    /// calls deep still arrives. Monotone, so it settles; a program that has
+    /// not settled by the cap is answered pessimistically rather than left
+    /// half-propagated, which would be a stack address in a global.
+    fn escape_summaries(&mut self) -> Summaries {
+        let mut bodies: Vec<Callable<'a>> = Vec::new();
+        for f in self.code.clone() {
+            self.file = f;
+            let p = self.graph.unit(f).program;
+            self.collect_callables(p, &mut bodies);
+        }
+        // A name two bodies answer to is a name this pass cannot decide, so it
+        // decides nothing about it.
+        let mut seen: HashSet<&str> = HashSet::default();
+        let ambiguous: Vec<String> = bodies
+            .iter()
+            .filter(|c| !seen.insert(c.key.as_str()))
+            .map(|c| c.key.clone())
+            .collect();
+        let mut sums: Summaries = Summaries::default();
+        for c in &bodies {
+            if ambiguous.contains(&c.key) {
                 continue;
             }
-            self.a.stack_new.insert(node);
+            self.file = c.file;
+            let fresh = self.body_fresh(c.func, &c.ret);
+            sums.insert(c.key.clone(), Escapes { keeps_this: false, keeps: Vec::new(), fresh });
+        }
+        for k in &ambiguous {
+            sums.insert(k.clone(), Escapes { keeps_this: true, keeps: Vec::new(), fresh: None });
+        }
+        for _ in 0..64 {
+            let mut round: Vec<(usize, Escapes)> = Vec::new();
+            for (i, c) in bodies.iter().enumerate() {
+                if ambiguous.contains(&c.key) {
+                    continue;
+                }
+                self.file = c.file;
+                round.push((i, self.body_escapes(c.func, &sums)));
+            }
+            let mut changed = false;
+            for (i, e) in round {
+                let cur = sums.get_mut(&bodies[i].key).expect("summary for a collected body");
+                if e.keeps_this && !cur.keeps_this {
+                    cur.keeps_this = true;
+                    changed = true;
+                }
+                if cur.keeps.len() < e.keeps.len() {
+                    cur.keeps.resize(e.keeps.len(), false);
+                }
+                for (slot, k) in e.keeps.iter().enumerate() {
+                    if *k && !cur.keeps[slot] {
+                        cur.keeps[slot] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                return sums;
+            }
+        }
+        for e in sums.values_mut() {
+            *e = Escapes { keeps_this: true, keeps: Vec::new(), fresh: None };
+        }
+        sums
+    }
+
+    /// Every body in this file a call site can resolve to by name.
+    ///
+    /// A generic one is left out. Its instantiations each compile to a body of
+    /// their own under a name this does not have, so a summary filed under the
+    /// declaration's name would be read by a call that runs different code.
+    fn collect_callables(&self, program: &'a Program<'a>, out: &mut Vec<Callable<'a>>) {
+        for stmt in crate::loader::top_level(&program.body) {
+            match stmt {
+                crate::loader::Top::Fn(f) => {
+                    if f.type_parameters.is_some() || f.body.is_none() {
+                        continue;
+                    }
+                    let Some(name) = f.id.as_ref().map(|i| i.name.as_str()) else { continue };
+                    let Some(sig) = self.fn_sig(name) else { continue };
+                    out.push(Callable {
+                        key: sig.ll_name.clone(),
+                        file: self.file,
+                        func: f,
+                        ret: sig.ret.clone(),
+                    });
+                }
+                crate::loader::Top::Class(c, name) => {
+                    if c.type_parameters.is_some() {
+                        continue;
+                    }
+                    let Some(info) = self.class_key(name).and_then(|k| self.a.classes.get(k))
+                    else {
+                        continue;
+                    };
+                    for el in &c.body.body {
+                        let ClassElement::MethodDefinition(m) = el else { continue };
+                        if m.value.body.is_none() || m.r#static {
+                            continue;
+                        }
+                        let PropertyKey::StaticIdentifier(id) = &m.key else { continue };
+                        let table = match m.kind {
+                            MethodDefinitionKind::Method => &info.methods,
+                            MethodDefinitionKind::Get => &info.getters,
+                            MethodDefinitionKind::Set => &info.setters,
+                            MethodDefinitionKind::Constructor => continue,
+                        };
+                        let Some(sig) = table.get(id.name.as_str()) else { continue };
+                        // An inherited member's signature belongs to the class
+                        // that declared it, and so does its body.
+                        if !sig.ll_name.starts_with(&format!("@ts.{}.", info.name)) {
+                            continue;
+                        }
+                        out.push(Callable {
+                            key: sig.ll_name.clone(),
+                            file: self.file,
+                            func: &m.value,
+                            ret: sig.ret.clone(),
+                        });
+                    }
+                }
+                crate::loader::Top::Stmt(_) => {}
+            }
         }
     }
 
-    fn collect_candidates(&self, s: &'a Statement<'a>, out: &mut HashMap<SymbolId, NodeId>) {
+    /// The class a body builds every one of its answers out of, if it does.
+    ///
+    /// Every `return` has to be a `new` of the declared return class and
+    /// nothing else, which is what makes the object unaliased: it comes into
+    /// existence at the point it leaves, so nothing in the body has had a
+    /// chance to keep it. The body must also hold no lambda and no nested
+    /// declaration, because it is emitted a second time and a lifted function
+    /// emitted twice is two definitions of one symbol.
+    fn body_fresh(&self, f: &'a Function<'a>, ret: &Ty) -> Option<String> {
+        if suspends(f) {
+            return None;
+        }
+        let Ty::Class(d) = ret else { return None };
+        let info = self.a.classes.get(d)?;
+        if info.polymorphic || info.is_abstract || !info.has_ctor {
+            return None;
+        }
+        let body = f.body.as_ref()?;
+        let mut v = FreshCheck { inf: self, want: d, ok: true, seen: 0 };
+        v.visit_function_body(body);
+        (v.ok && v.seen > 0).then(|| d.clone())
+    }
+
+    /// Which of the references one body is handed outlive the call.
+    fn body_escapes(&self, f: &'a Function<'a>, sums: &Summaries) -> Escapes {
+        let Some(body) = &f.body else {
+            return Escapes { keeps_this: true, keeps: Vec::new(), fresh: None };
+        };
+        // A body that suspends is re-entered on a stack that is not the one it
+        // left, so nothing about where its locals live carries over.
+        if suspends(f) {
+            return Escapes { keeps_this: true, keeps: Vec::new(), fresh: None };
+        }
+        let mut cands: HashMap<SymbolId, Site> = HashMap::default();
+        let mut slots: Vec<Option<SymbolId>> = Vec::new();
+        for p in &f.params.items {
+            let sym = match &p.pattern {
+                BindingPattern::BindingIdentifier(id) => self.binding_sym(id),
+                // A pattern binds pieces of the argument rather than the
+                // argument, and following which piece is which is not what
+                // this pass does.
+                _ => None,
+            };
+            if let Some(s) = sym {
+                cands.insert(s, Site::New(NodeId::DUMMY));
+            }
+            slots.push(sym);
+        }
+        let mut sc = Scan {
+            cands: &cands,
+            sums,
+            escaped: HashSet::default(),
+            this: false,
+            unnamed: None,
+        };
+        for s in &body.statements {
+            self.scan_escapes(s, &mut sc);
+        }
+        // A rest parameter is an array built out of what it was handed, so
+        // everything from there on is kept whatever the body then does.
+        let rest = f.params.rest.is_some();
+        Escapes {
+            keeps_this: sc.this,
+            keeps: slots
+                .iter()
+                .map(|s| match s {
+                    Some(sym) => rest || sc.escaped.contains(sym),
+                    None => true,
+                })
+                .collect(),
+            fresh: None,
+        }
+    }
+
+    fn collect_candidates(
+        &self,
+        s: &'a Statement<'a>,
+        sums: &Summaries,
+        out: &mut HashMap<SymbolId, Site>,
+    ) {
         match s {
             Statement::VariableDeclaration(d) => {
                 if d.kind != VariableDeclarationKind::Const {
@@ -103,254 +449,479 @@ impl<'a> Infer<'a> {
                 }
                 for x in &d.declarations {
                     let BindingPattern::BindingIdentifier(id) = &x.id else { continue };
-                    let Some(Expression::NewExpression(n)) = &x.init else { continue };
-                    let Expression::Identifier(c) = &n.callee else { continue };
-                    if !self.a.classes.contains_key(c.name.as_str()) {
-                        continue;
-                    }
-                    if let Some(sym) = self.binding_sym(id) {
-                        out.insert(sym, x.init.as_ref().unwrap().node_id());
+                    let Some(init) = &x.init else { continue };
+                    let Some(sym) = self.binding_sym(id) else { continue };
+                    if let Some(site) = self.allocation_site(init, sums) {
+                        out.insert(sym, site);
                     }
                 }
             }
             Statement::BlockStatement(b) => {
                 for x in &b.body {
-                    self.collect_candidates(x, out);
+                    self.collect_candidates(x, sums, out);
                 }
             }
             Statement::IfStatement(i) => {
-                self.collect_candidates(&i.consequent, out);
+                self.collect_candidates(&i.consequent, sums, out);
                 if let Some(a) = &i.alternate {
-                    self.collect_candidates(a, out);
+                    self.collect_candidates(a, sums, out);
                 }
             }
-            Statement::WhileStatement(w) => self.collect_candidates(&w.body, out),
-            Statement::ForStatement(f) => self.collect_candidates(&f.body, out),
-            Statement::ForOfStatement(f) => self.collect_candidates(&f.body, out),
-            Statement::ForInStatement(f) => self.collect_candidates(&f.body, out),
+            Statement::WhileStatement(w) => self.collect_candidates(&w.body, sums, out),
+            Statement::DoWhileStatement(w) => self.collect_candidates(&w.body, sums, out),
+            Statement::LabeledStatement(l) => self.collect_candidates(&l.body, sums, out),
+            Statement::ForStatement(f) => self.collect_candidates(&f.body, sums, out),
+            Statement::ForOfStatement(f) => self.collect_candidates(&f.body, sums, out),
+            Statement::ForInStatement(f) => self.collect_candidates(&f.body, sums, out),
+            Statement::SwitchStatement(s) => {
+                for c in &s.cases {
+                    for x in &c.consequent {
+                        self.collect_candidates(x, sums, out);
+                    }
+                }
+            }
+            Statement::TryStatement(t) => {
+                for x in &t.block.body {
+                    self.collect_candidates(x, sums, out);
+                }
+                if let Some(h) = &t.handler {
+                    for x in &h.body.body {
+                        self.collect_candidates(x, sums, out);
+                    }
+                }
+                if let Some(f) = &t.finalizer {
+                    for x in &f.body {
+                        self.collect_candidates(x, sums, out);
+                    }
+                }
+            }
             _ => {}
         }
     }
 
-    fn scan_escapes(
-        &self,
-        s: &'a Statement<'a>,
-        cands: &HashMap<SymbolId, NodeId>,
-        out: &mut HashSet<SymbolId>,
-    ) {
+    fn scan_escapes(&self, s: &'a Statement<'a>, sc: &mut Scan) {
         match s {
             Statement::VariableDeclaration(d) => {
                 for x in &d.declarations {
                     let is_cand_init = matches!(&x.id, BindingPattern::BindingIdentifier(id)
-                        if self.binding_sym(id).is_some_and(|s| cands.contains_key(&s)));
-                    if let Some(i) = &x.init {
-                        if !is_cand_init {
-                            self.esc_expr(i, cands, out);
-                        } else if let Expression::NewExpression(n) = i {
+                        if self.binding_sym(id).is_some_and(|s| sc.cands.contains_key(&s)));
+                    let Some(i) = &x.init else { continue };
+                    if !is_cand_init {
+                        self.esc_expr(i, sc, true);
+                        continue;
+                    }
+                    // The allocation itself is what the binding names, and
+                    // whether it escapes is decided by the uses of that binding
+                    // rather than here. What is left on this line is what the
+                    // allocation was handed, and a constructor keeps that.
+                    match i {
+                        Expression::NewExpression(n) => {
                             for a in &n.arguments {
                                 if let Some(e) = a.as_expression() {
-                                    self.esc_expr(e, cands, out);
+                                    self.esc_expr(e, sc, true);
                                 }
                             }
                         }
+                        Expression::CallExpression(c) => self.esc_call_parts(c, sc),
+                        other => self.esc_expr(other, sc, true),
                     }
                 }
             }
-            Statement::ExpressionStatement(e) => self.esc_expr(&e.expression, cands, out),
-            Statement::FunctionDeclaration(f) => {
-                if let Some(b) = &f.body {
-                    self.esc_mentions(cands, out, |m| m.visit_function_body(b));
-                }
-            }
+            // The value is thrown away, so only what the expression does on the
+            // way to producing it can carry anything out.
+            Statement::ExpressionStatement(e) => self.esc_expr(&e.expression, sc, false),
             Statement::ReturnStatement(r) => {
                 if let Some(e) = &r.argument {
-                    self.esc_expr(e, cands, out);
+                    self.esc_expr(e, sc, true);
                 }
             }
+            Statement::ThrowStatement(t) => self.esc_expr(&t.argument, sc, true),
             Statement::BlockStatement(b) => {
                 for x in &b.body {
-                    self.scan_escapes(x, cands, out);
+                    self.scan_escapes(x, sc);
                 }
             }
             Statement::IfStatement(i) => {
-                self.esc_expr(&i.test, cands, out);
-                self.scan_escapes(&i.consequent, cands, out);
+                self.esc_expr(&i.test, sc, false);
+                self.scan_escapes(&i.consequent, sc);
                 if let Some(a) = &i.alternate {
-                    self.scan_escapes(a, cands, out);
+                    self.scan_escapes(a, sc);
                 }
             }
             Statement::WhileStatement(w) => {
-                self.esc_expr(&w.test, cands, out);
-                self.scan_escapes(&w.body, cands, out);
+                self.esc_expr(&w.test, sc, false);
+                self.scan_escapes(&w.body, sc);
+            }
+            Statement::DoWhileStatement(w) => {
+                self.scan_escapes(&w.body, sc);
+                self.esc_expr(&w.test, sc, false);
+            }
+            Statement::LabeledStatement(l) => self.scan_escapes(&l.body, sc),
+            Statement::SwitchStatement(s) => {
+                self.esc_expr(&s.discriminant, sc, false);
+                for c in &s.cases {
+                    if let Some(t) = &c.test {
+                        self.esc_expr(t, sc, false);
+                    }
+                    for x in &c.consequent {
+                        self.scan_escapes(x, sc);
+                    }
+                }
+            }
+            Statement::TryStatement(t) => {
+                for x in &t.block.body {
+                    self.scan_escapes(x, sc);
+                }
+                if let Some(h) = &t.handler {
+                    for x in &h.body.body {
+                        self.scan_escapes(x, sc);
+                    }
+                }
+                if let Some(f) = &t.finalizer {
+                    for x in &f.body {
+                        self.scan_escapes(x, sc);
+                    }
+                }
             }
             Statement::ForStatement(f) => {
                 if let Some(ForStatementInit::VariableDeclaration(d)) = &f.init {
                     for x in &d.declarations {
                         if let Some(i) = &x.init {
-                            self.esc_expr(i, cands, out);
+                            self.esc_expr(i, sc, true);
                         }
+                    }
+                } else if let Some(init) = &f.init {
+                    if let Some(e) = init.as_expression() {
+                        self.esc_expr(e, sc, false);
                     }
                 }
                 if let Some(t) = &f.test {
-                    self.esc_expr(t, cands, out);
+                    self.esc_expr(t, sc, false);
                 }
                 if let Some(u) = &f.update {
-                    self.esc_expr(u, cands, out);
+                    self.esc_expr(u, sc, false);
                 }
-                self.scan_escapes(&f.body, cands, out);
+                self.scan_escapes(&f.body, sc);
             }
             Statement::ForOfStatement(f) => {
-                self.esc_expr(&f.right, cands, out);
-                self.scan_escapes(&f.body, cands, out);
+                self.esc_expr(&f.right, sc, true);
+                self.esc_left(&f.left, sc);
+                self.scan_escapes(&f.body, sc);
             }
             Statement::ForInStatement(f) => {
-                self.esc_expr(&f.right, cands, out);
-                self.scan_escapes(&f.body, cands, out);
+                self.esc_expr(&f.right, sc, true);
+                self.esc_left(&f.left, sc);
+                self.scan_escapes(&f.body, sc);
             }
-            _ => {}
+            Statement::BreakStatement(_)
+            | Statement::ContinueStatement(_)
+            | Statement::EmptyStatement(_)
+            | Statement::DebuggerStatement(_) => {}
+            other => self.esc_all(|v| v.visit_statement(other), sc),
         }
     }
 
-    /// Every candidate a nested body names, marked as escaping.
-    fn esc_mentions(
-        &self,
-        cands: &HashMap<SymbolId, NodeId>,
-        out: &mut HashSet<SymbolId>,
-        walk: impl FnOnce(&mut Mentions<'_, 'a>),
-    ) {
-        let mut m = Mentions {
-            sem: self.sem(),
-            base: self.graph.unit(self.file).sym_base,
-            seen: Vec::new(),
-        };
-        walk(&mut m);
-        for s in m.seen {
-            // An imported binding and the one it was exported from are one
-            // variable, the same way `sym_of` reads them.
-            let g = self.a.alias.get(&s).copied().unwrap_or(s);
-            if cands.contains_key(&g) {
-                out.insert(g);
-            }
+    /// The binding half of a `for ... of`. A declaration binds something new,
+    /// and nothing a candidate holds can reach it; a pattern assigns into
+    /// places this walk does not model, so it takes the conservative answer.
+    fn esc_left(&self, left: &'a ForStatementLeft<'a>, sc: &mut Scan) {
+        match left {
+            ForStatementLeft::VariableDeclaration(_) => {}
+            other => self.esc_all(|v| v.visit_for_statement_left(other), sc),
         }
     }
 
-    fn esc_expr(
-        &self,
-        e: &'a Expression<'a>,
-        cands: &HashMap<SymbolId, NodeId>,
-        out: &mut HashSet<SymbolId>,
-    ) {
+    /// Walks an expression, marking every candidate that leaves the frame
+    /// through it. `out` says whether the value this expression produces
+    /// outlives the expression itself: a `return` argument does, an `if` test
+    /// does not.
+    fn esc_expr(&self, e: &'a Expression<'a>, sc: &mut Scan, out: bool) {
         match e {
-            // `p.x` consumes `p` safely: the value that flows on is the field,
-            // not the object.
-            Expression::StaticMemberExpression(m) => {
-                if let Expression::Identifier(id) = &m.object {
-                    if self.sym_of(id).is_some_and(|s| cands.contains_key(&s)) {
-                        return;
-                    }
-                }
-                self.esc_expr(&m.object, cands, out);
-            }
             Expression::Identifier(id) => {
-                if let Some(s) = self.sym_of(id) {
-                    if cands.contains_key(&s) {
-                        out.insert(s);
+                if out {
+                    if let Some(s) = self.sym_of(id) {
+                        if sc.cands.contains_key(&s) {
+                            sc.escaped.insert(s);
+                        }
                     }
                 }
             }
+            Expression::StaticMemberExpression(m) => self.esc_static_member(m, sc),
+            Expression::ComputedMemberExpression(m) => self.esc_computed_member(m, sc),
             Expression::AssignmentExpression(a) => {
                 match &a.left {
-                    AssignmentTarget::StaticMemberExpression(m) => {
-                        if let Expression::Identifier(id) = &m.object {
-                            if self.sym_of(id).is_some_and(|s| cands.contains_key(&s)) {
-                                self.esc_expr(&a.right, cands, out);
-                                return;
-                            }
-                        }
-                        self.esc_expr(&m.object, cands, out);
-                    }
+                    AssignmentTarget::StaticMemberExpression(m) => self.esc_static_member(m, sc),
                     AssignmentTarget::ComputedMemberExpression(m) => {
-                        self.esc_expr(&m.object, cands, out);
-                        self.esc_expr(&m.expression, cands, out);
+                        self.esc_computed_member(m, sc)
                     }
-                    _ => {}
+                    AssignmentTarget::AssignmentTargetIdentifier(_) => {}
+                    other => self.esc_all(|v| v.visit_assignment_target(other), sc),
                 }
-                self.esc_expr(&a.right, cands, out);
+                // Whatever is stored is reachable from wherever it was stored,
+                // which this walk does not follow. A candidate written anywhere
+                // but into a place it already owns has left.
+                self.esc_expr(&a.right, sc, true);
             }
-            Expression::CallExpression(c) => {
-                // A method call receives `this`; treat the receiver as escaping
-                // unless the callee is known not to keep it.
-                if let Expression::StaticMemberExpression(m) = &c.callee {
-                    self.esc_expr(&m.object, cands, out);
-                }
-                for a in &c.arguments {
-                    if let Some(x) = a.as_expression() {
-                        self.esc_expr(x, cands, out);
-                    }
-                }
+            Expression::CallExpression(c) => self.esc_call(c, sc, out),
+            // Comparison reads the reference and cannot hold on to it. Every
+            // other operator may reach a `valueOf` or a `toString`, which is a
+            // call and answered like one.
+            Expression::BinaryExpression(b) if compares(b.operator) => {
+                self.esc_expr(&b.left, sc, false);
+                self.esc_expr(&b.right, sc, false);
             }
             Expression::BinaryExpression(b) => {
-                self.esc_expr(&b.left, cands, out);
-                self.esc_expr(&b.right, cands, out);
+                self.esc_expr(&b.left, sc, true);
+                self.esc_expr(&b.right, sc, true);
             }
+            // `a ?? b` and its two siblings answer with one of their operands,
+            // so what the whole expression does with the answer is what each
+            // of them does.
             Expression::LogicalExpression(b) => {
-                self.esc_expr(&b.left, cands, out);
-                self.esc_expr(&b.right, cands, out);
+                self.esc_expr(&b.left, sc, out);
+                self.esc_expr(&b.right, sc, out);
             }
             Expression::ConditionalExpression(c) => {
-                self.esc_expr(&c.test, cands, out);
-                self.esc_expr(&c.consequent, cands, out);
-                self.esc_expr(&c.alternate, cands, out);
+                self.esc_expr(&c.test, sc, false);
+                self.esc_expr(&c.consequent, sc, out);
+                self.esc_expr(&c.alternate, sc, out);
             }
-            // A lambda outlives the statement that wrote it, so what it names
-            // it keeps. Nothing below distinguishes a read from a write or a
-            // field access from the object: all three mean the closure holds
-            // the binding, and a stack slot cannot survive that.
-            Expression::ArrowFunctionExpression(f) => match &f.body {
-                ArrowFunctionBody::FunctionBody(b) => {
-                    self.esc_mentions(cands, out, |m| m.visit_function_body(b));
-                }
-                other => {
-                    if let Some(e) = other.as_expression() {
-                        self.esc_mentions(cands, out, |m| m.visit_expression(e));
-                    }
-                }
-            },
-            Expression::FunctionExpression(f) => {
-                if let Some(b) = &f.body {
-                    self.esc_mentions(cands, out, |m| m.visit_function_body(b));
-                }
-            }
-            Expression::UnaryExpression(u) => self.esc_expr(&u.argument, cands, out),
+            // `typeof p`, `!p` and `void p` each read the reference and answer
+            // with something that is not it.
+            Expression::UnaryExpression(u) => self.esc_expr(&u.argument, sc, false),
             Expression::UpdateExpression(_) => {}
-            Expression::ParenthesizedExpression(p) => self.esc_expr(&p.expression, cands, out),
-            Expression::TSAsExpression(p) => self.esc_expr(&p.expression, cands, out),
-            Expression::TSSatisfiesExpression(p) => self.esc_expr(&p.expression, cands, out),
-            Expression::TSNonNullExpression(p) => self.esc_expr(&p.expression, cands, out),
-            Expression::ComputedMemberExpression(m) => {
-                self.esc_expr(&m.object, cands, out);
-                self.esc_expr(&m.expression, cands, out);
+            Expression::SequenceExpression(s) => {
+                let last = s.expressions.len().saturating_sub(1);
+                for (i, x) in s.expressions.iter().enumerate() {
+                    self.esc_expr(x, sc, out && i == last);
+                }
             }
+            Expression::ParenthesizedExpression(p) => self.esc_expr(&p.expression, sc, out),
+            Expression::TSAsExpression(p) => self.esc_expr(&p.expression, sc, out),
+            Expression::TSSatisfiesExpression(p) => self.esc_expr(&p.expression, sc, out),
+            Expression::TSNonNullExpression(p) => self.esc_expr(&p.expression, sc, out),
+            Expression::TSTypeAssertion(p) => self.esc_expr(&p.expression, sc, out),
+            Expression::TSInstantiationExpression(p) => self.esc_expr(&p.expression, sc, out),
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::CallExpression(x) => self.esc_call(x, sc, out),
+                ChainElement::StaticMemberExpression(m) => self.esc_static_member(m, sc),
+                ChainElement::ComputedMemberExpression(m) => self.esc_computed_member(m, sc),
+                other => self.esc_all(|v| v.visit_chain_element(other), sc),
+            },
+            // A template's holes are converted to strings, which for anything
+            // but a primitive is a call.
             Expression::TemplateLiteral(t) => {
                 for x in &t.expressions {
-                    self.esc_expr(x, cands, out);
+                    self.esc_expr(x, sc, true);
                 }
             }
+            // An allocation nothing binds. Where it stands is the whole of what
+            // can happen to it, so the position this walk arrived in is the
+            // answer: `a.add(new Vector2(2, 3))` builds one for a callee that
+            // does not keep it, and the frame is where it belongs.
             Expression::NewExpression(n) => {
                 for a in &n.arguments {
                     if let Some(x) = a.as_expression() {
-                        self.esc_expr(x, cands, out);
+                        self.esc_expr(x, sc, true);
+                    }
+                }
+                if !out && self.new_class_name(n).is_some() {
+                    if let Some(u) = &mut sc.unnamed {
+                        u.push(Site::New(e.node_id()));
                     }
                 }
             }
             Expression::ArrayExpression(a) => {
                 for x in &a.elements {
                     if let Some(x) = x.as_expression() {
-                        self.esc_expr(x, cands, out);
+                        self.esc_expr(x, sc, true);
                     }
                 }
             }
-            _ => {}
+            Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::RegExpLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::Super(_)
+            | Expression::ImportMeta(_)
+            | Expression::NewTarget(_) => {}
+            Expression::ThisExpression(_) => {
+                if out {
+                    sc.this = true;
+                }
+            }
+            other => self.esc_all(|v| v.visit_expression(other), sc),
         }
     }
+
+    /// `p.x` consumes `p` safely: the value that flows on is the field, not the
+    /// object. A getter is not that, being a call that is handed the receiver,
+    /// and the field a setter stands for does not exist.
+    fn esc_static_member(&self, m: &'a StaticMemberExpression<'a>, sc: &mut Scan) {
+        let accessor = self.has_accessor(&m.object, m.property.name.as_str());
+        self.esc_expr(&m.object, sc, accessor);
+    }
+
+    fn esc_computed_member(&self, m: &'a ComputedMemberExpression<'a>, sc: &mut Scan) {
+        self.esc_expr(&m.object, sc, false);
+        self.esc_expr(&m.expression, sc, true);
+    }
+
+    /// A method call receives `this`, so the receiver is treated as escaping
+    /// unless the callee is known not to keep it, and each argument likewise.
+    fn esc_call(&self, c: &'a CallExpression<'a>, sc: &mut Scan, out: bool) {
+        self.esc_call_parts(c, sc);
+        if out {
+            return;
+        }
+        if let Some(site) = self.fresh_call_site(c, sc.sums) {
+            if let Some(u) = &mut sc.unnamed {
+                u.push(site);
+            }
+        }
+    }
+
+    /// The receiver and the arguments, at whatever the callee does with each.
+    ///
+    /// A spread argument makes every position after it unknown, so a call with
+    /// one is answered the way a call to nothing in particular is.
+    fn esc_call_parts(&self, c: &'a CallExpression<'a>, sc: &mut Scan) {
+        let sum = self.call_summary(c, sc.sums);
+        match &c.callee {
+            Expression::StaticMemberExpression(m) => {
+                self.esc_expr(&m.object, sc, sum.keeps_this)
+            }
+            Expression::ComputedMemberExpression(m) => {
+                self.esc_expr(&m.object, sc, true);
+                self.esc_expr(&m.expression, sc, true);
+            }
+            other => self.esc_expr(other, sc, true),
+        }
+        for (i, a) in c.arguments.iter().enumerate() {
+            if let Some(x) = a.as_expression() {
+                self.esc_expr(x, sc, sum.keeps(i));
+            }
+        }
+    }
+
+    fn call_summary(&self, c: &'a CallExpression<'a>, sums: &Summaries) -> Escapes {
+        let spread = c.arguments.iter().any(|a| a.as_expression().is_none());
+        self.callee_key(c)
+            .filter(|_| !spread)
+            .and_then(|k| sums.get(&k))
+            .cloned()
+            .unwrap_or(Escapes { keeps_this: true, keeps: Vec::new(), fresh: None })
+    }
+
+    /// Where an expression builds an object this frame is the only holder of.
+    fn allocation_site(&self, e: &'a Expression<'a>, sums: &Summaries) -> Option<Site> {
+        match e {
+            Expression::NewExpression(n) => {
+                self.new_class_name(n).map(|_| Site::New(e.node_id()))
+            }
+            Expression::CallExpression(c) => self.fresh_call_site(c, sums),
+            _ => None,
+        }
+    }
+
+    fn fresh_call_site(&self, c: &'a CallExpression<'a>, sums: &Summaries) -> Option<Site> {
+        let key = self.callee_key(c)?;
+        let class = sums.get(&key)?.fresh.clone()?;
+        Some(Site::Call(c.node_id(), key, class))
+    }
+
+    /// The body a call names, where one name reaches one body.
+    ///
+    /// A polymorphic receiver is not that: which override runs is the object's
+    /// answer and not the type's, so a class in a hierarchy is left alone.
+    fn callee_key(&self, c: &'a CallExpression<'a>) -> Option<String> {
+        match &c.callee {
+            Expression::Identifier(id) => {
+                let shadowed =
+                    self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s));
+                if shadowed || self.sym_of(id).is_some_and(|s| self.a.imports.contains_key(&s)) {
+                    return None;
+                }
+                self.fn_sig(id.name.as_str()).map(|s| s.ll_name.clone())
+            }
+            Expression::StaticMemberExpression(m) => {
+                let Ty::Class(name) = self.ty_at(m.object.node_id()).inner().clone() else {
+                    return None;
+                };
+                let info = self.a.classes.get(&name)?;
+                if info.polymorphic {
+                    return None;
+                }
+                info.methods.get(m.property.name.as_str()).map(|s| s.ll_name.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// The conservative answer, for syntax this walk does not model: every
+    /// candidate the subtree names has left the frame.
+    fn esc_all(&self, walk: impl FnOnce(&mut Mentions<'_, 'a>), sc: &mut Scan) {
+        let mut m = Mentions {
+            sem: self.sem(),
+            base: self.graph.unit(self.file).sym_base,
+            out: Vec::new(),
+            this: false,
+        };
+        walk(&mut m);
+        for s in m.out {
+            if sc.cands.contains_key(&s) {
+                sc.escaped.insert(s);
+            }
+        }
+        sc.this |= m.this;
+    }
+
+    /// The class a `new` builds, where the program declares it. A builtin
+    /// surface with a constructor is not one: what it lays out is the runtime's
+    /// and not this compiler's.
+    fn new_class_name(&self, n: &NewExpression<'_>) -> Option<String> {
+        let Expression::Identifier(c) = &n.callee else { return None };
+        let key = self.class_key(c.name.as_str())?;
+        self.a.classes.contains_key(key).then(|| key.clone())
+    }
+
+    /// Whether reading or writing `prop` on this expression runs a body that is
+    /// handed the receiver.
+    fn has_accessor(&self, obj: &'a Expression<'a>, prop: &str) -> bool {
+        let Ty::Class(name) = self.ty_at(obj.node_id()).inner().clone() else {
+            return false;
+        };
+        self.a
+            .classes
+            .get(&name)
+            .is_some_and(|c| c.getters.contains_key(prop) || c.setters.contains_key(prop))
+    }
+}
+
+/// Whether a body is re-entered after suspending, in which case its locals are
+/// a heap frame rather than a stack one.
+///
+/// An `alloca` promoted inside a coroutine is a slot on whatever stack resumed
+/// it, which is not the stack that ran the statement before the `await`. The
+/// value read back after one is whatever that stack holds now.
+fn suspends(f: &Function<'_>) -> bool {
+    f.r#async || f.generator
+}
+
+fn compares(op: BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::Equality
+            | BinaryOperator::Inequality
+            | BinaryOperator::StrictEquality
+            | BinaryOperator::StrictInequality
+            | BinaryOperator::LessThan
+            | BinaryOperator::LessEqualThan
+            | BinaryOperator::GreaterThan
+            | BinaryOperator::GreaterEqualThan
+            | BinaryOperator::Instanceof
+            | BinaryOperator::In
+    )
 }

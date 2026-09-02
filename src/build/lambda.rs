@@ -721,6 +721,7 @@ impl<'a> Builder<'a> {
             unwind: std::mem::take(&mut self.unwind),
             cleanups: std::mem::take(&mut self.cleanups),
             this_local: self.this_local.take(),
+            ret_slot: self.ret_slot.take(),
         }
     }
 
@@ -734,6 +735,7 @@ impl<'a> Builder<'a> {
         self.unwind = s.unwind;
         self.cleanups = s.cleanups;
         self.this_local = s.this_local;
+        self.ret_slot = s.ret_slot;
         self.reachable = s.reachable;
         self.dead = s.dead;
     }

@@ -1124,6 +1124,10 @@ impl<'a> Builder<'a> {
         } else {
             ty
         };
+        let func = Callee::Static(sig.ll_name.clone());
+        if let Some(rv) = self.call_into_frame(c, &func, &args)? {
+            return Ok((rv, ret, repr));
+        }
         let rv = self.user_call(sig.ll_name.clone(), args, ret.clone(), repr);
         Ok((rv, ret, repr))
     }
@@ -2387,6 +2391,9 @@ impl<'a> Builder<'a> {
                         self.exact_impl(name, &member).unwrap_or_else(|| sig.ll_name.clone()),
                     ),
                 };
+                if let Some(rv) = self.call_into_frame(c, &func, &args)? {
+                    return Ok((rv, ty, repr));
+                }
                 let rv = self.call_with(func, args, ty.clone(), repr);
                 return Ok((rv, ty, repr));
             }
@@ -2485,4 +2492,44 @@ impl<'a> Builder<'a> {
         }
         Ok(Some(self.indirect_call(Callee::Closure(held), args, ty.clone(), repr)))
     }
+
+    /// A call whose result the escape analysis put in this frame.
+    ///
+    /// The storage is made here and handed over, so the callee builds its
+    /// answer in it rather than allocating one and handing back a reference.
+    /// `None` where the callee this builder resolved is not the one the
+    /// analysis read, which leaves the ordinary call to run.
+    fn call_into_frame(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        func: &Callee,
+        args: &[Operand],
+    ) -> R<Option<RValue>> {
+        let Some(sc) = self.a.stack_call.get(&c.node_id()).cloned() else { return Ok(None) };
+        let Callee::Static(resolved) = func else { return Ok(None) };
+        if resolved.trim_start_matches('@') != sc.func.trim_start_matches('@') {
+            return Ok(None);
+        }
+        let slot = self.into_temp(
+            RValue::New {
+                class: sc.class.clone(),
+                args: Vec::new(),
+                on_stack: true,
+                ctor: false,
+            },
+            Ty::Class(sc.class),
+            Repr::F64,
+        );
+        let mut cargs = vec![slot.clone()];
+        cargs.extend(args.iter().cloned());
+        let call = self.call_with(
+            Callee::Static(format!("{}.out", resolved.trim_start_matches('@'))),
+            cargs,
+            Ty::Void,
+            Repr::Int,
+        );
+        self.emit(StmtKind::Eval(call));
+        Ok(Some(RValue::Use(slot)))
+    }
+
 }

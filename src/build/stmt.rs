@@ -1429,6 +1429,16 @@ impl<'a> Builder<'a> {
     }
 
     fn return_stmt(&mut self, s: &'a ReturnStatement<'a>) -> R<()> {
+        // A body whose answer the caller supplied storage for builds it there
+        // rather than anywhere of its own. Only a `new` reaches this, which is
+        // what `Escapes::fresh` established before the slot was added.
+        if let (Some(slot), Some(Expression::NewExpression(n))) = (self.ret_slot, &s.argument) {
+            self.new_class_into(slot, n)?;
+            self.run_cleanups(0)?;
+            self.terminate(Term::Return(None));
+            self.stop();
+            return Ok(());
+        }
         // The value is computed before the cleanups run, because a finally can
         // see and change the state the expression read.
         let val = match &s.argument {
