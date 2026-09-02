@@ -1,0 +1,26 @@
+{
+  // A tsconfig may carry comments and trailing commas, which is why this is
+  // read as a JavaScript object literal rather than as strict JSON.
+  //
+  // The strictness is the fixture's own, because `conformance.sh` checks a
+  // fixture that has a tsconfig through it rather than with the flag list it
+  // uses everywhere else: `types` and `typeRoots` are settings, and the flags
+  // would override the very thing this is testing.
+  "compilerOptions": {
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noEmit": true,
+    "target": "es2024",
+    // `dom` only for `console`, which the flag list gets from `--types node`.
+    // Naming `node` here instead would put `@types/node` in `types`, and this
+    // compiler would then load its 85 `/// <reference />` files to typecheck a
+    // fixture about two interfaces.
+    "lib": ["es2025", "dom"],
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "typeRoots": ["./typings", "./node_modules/@types"],
+    "types": ["acme-env", "acme-ambient"],
+  },
+  "include": ["main.ts"],
+}

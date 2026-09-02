@@ -76,12 +76,25 @@ tsc_flags=(--strict --noUncheckedIndexedAccess --noEmit --target es2024
 # a `tsc-diverges: TS####` comment. Those codes are subtracted for that file
 # and nothing else is; a declared code that stops firing is a failure too, so
 # the list cannot rot into a blanket suppression.
+# A fixture that is *about* `tsconfig.json` has to be checked through one:
+# `compilerOptions.types` and `typeRoots` are settings, and the flag list below
+# overrides them, so `tsc` never saw what the fixture is testing and reported
+# every ambient name as missing. Such a fixture sets its own strictness, which
+# is why the flags are dropped rather than merged; `tsc` takes one or the
+# other and not both.
 check_tsc() { # <file>  -> 0 clean, 1 not
-  local f=$1 base allow code out rest bad=0
+  local f=$1 base allow code out rest bad=0 dir
+  local -a tsc_run
   base=$(basename "$f")
+  dir=$(dirname "$f")
   allow=$(grep -o 'tsc-diverges:[[:space:]]*TS[0-9]\+' "$f" \
           | grep -o 'TS[0-9]\+' | sort -u)
-  out=$("$TSC" "${tsc_flags[@]}" "$f" 2>&1 | grep -F "$base")
+  if [ -f "$dir/tsconfig.json" ]; then
+    tsc_run=("$TSC" -p "$dir" --noEmit)
+  else
+    tsc_run=("$TSC" "${tsc_flags[@]}" "$f")
+  fi
+  out=$("${tsc_run[@]}" 2>&1 | grep -F "$base")
   rest=$out
   for code in $allow; do
     if ! printf '%s\n' "$out" | grep -q "error $code:"; then
@@ -93,7 +106,7 @@ check_tsc() { # <file>  -> 0 clean, 1 not
   rest=$(printf '%s\n' "$rest" | grep -c 'error TS')
   if [ "$rest" != "0" ]; then
     echo "FAIL  $f: tsc --strict reports $rest error(s) that tsllvm accepted"
-    "$TSC" "${tsc_flags[@]}" "$f" 2>&1 | grep -F "$base" | head -3
+    "${tsc_run[@]}" 2>&1 | grep -F "$base" | head -3
     bad=1
   fi
   return $bad

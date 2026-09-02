@@ -208,6 +208,163 @@ const JSON_EXT: &str = "json";
 /// no newline, so every line but the first keeps its number.
 const JSON_PREFIX: &str = "const json = ";
 
+/// The global type packages a `tsconfig.json` asks for, as declaration entries.
+///
+/// `types` in `compilerOptions` names packages whose declarations are in scope
+/// everywhere, without an import. That is how a program reaches `@types/jest`'s
+/// `describe`, or its own ambient declarations, and nothing else brings them
+/// in: they are declared rather than exported, so no specifier names them.
+///
+/// Only where `types` is written. TypeScript's default is every package under
+/// `typeRoots`, which for a real `node_modules` is hundreds of declaration
+/// files on every compile and a flood of refusals for surfaces nothing asked
+/// about. Reading only the explicit list narrows that, and a narrowing here
+/// costs a name that stays unknown, which is a refusal rather than a wrong
+/// answer.
+///
+/// The file is parsed as a JavaScript object literal, which is how a `.json`
+/// import is read here too, and it is what makes this tolerate the comments
+/// and trailing commas a `tsconfig.json` is allowed to have.
+fn tsconfig_types(entry: &Path) -> Vec<PathBuf> {
+    let mut dir = entry.parent();
+    let mut found = None;
+    while let Some(d) = dir {
+        let c = d.join("tsconfig.json");
+        if c.is_file() {
+            found = Some(c);
+            break;
+        }
+        dir = d.parent();
+    }
+    let Some(config) = found else { return Vec::new() };
+    let mut names: Vec<String> = Vec::new();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut at = Some(config.clone());
+    // `extends` is a chain and a bounded one, so a config that extends itself
+    // stops rather than spinning.
+    for _ in 0..8 {
+        let Some(path) = at.take() else { break };
+        let Ok(text) = std::fs::read_to_string(&path) else { break };
+        let Some(base) = path.parent() else { break };
+        let alloc = Allocator::default();
+        let wrapped = format!("{JSON_PREFIX}{text}\n;\n");
+        let parsed = Parser::new(&alloc, &wrapped, SourceType::ts()).parse();
+        let Some(obj) = json_object(&parsed.program) else { break };
+        if let Some(opts) = json_field(obj, "compilerOptions").and_then(json_as_object) {
+            if names.is_empty() {
+                names = json_strings(opts, "types");
+            }
+            if roots.is_empty() {
+                roots = json_strings(opts, "typeRoots")
+                    .iter()
+                    .map(|r| base.join(r))
+                    .collect();
+            }
+        }
+        at = json_field(obj, "extends").and_then(json_as_str).map(|e| {
+            if e.starts_with('.') {
+                base.join(e)
+            } else {
+                base.join("node_modules").join(e)
+            }
+        });
+    }
+    if names.is_empty() {
+        return Vec::new();
+    }
+    if roots.is_empty() {
+        let mut d = config.parent();
+        while let Some(at) = d {
+            roots.push(at.join("node_modules").join("@types"));
+            d = at.parent();
+        }
+    }
+    let mut out = Vec::new();
+    for name in &names {
+        for root in &roots {
+            let pkg = root.join(name);
+            let entry = declaration_entry(&pkg);
+            if let Some(e) = entry {
+                out.push(e);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// A type package's declaration entry: what its manifest says, or `index.d.ts`.
+fn declaration_entry(pkg: &Path) -> Option<PathBuf> {
+    let manifest = pkg.join("package.json");
+    if let Ok(text) = std::fs::read_to_string(&manifest) {
+        let alloc = Allocator::default();
+        let wrapped = format!("{JSON_PREFIX}{text}\n;\n");
+        let parsed = Parser::new(&alloc, &wrapped, SourceType::ts()).parse();
+        if let Some(obj) = json_object(&parsed.program) {
+            for key in ["types", "typings"] {
+                if let Some(rel) = json_field(obj, key).and_then(json_as_str) {
+                    let at = pkg.join(rel);
+                    if at.is_file() {
+                        return Some(at);
+                    }
+                }
+            }
+        }
+    }
+    let at = pkg.join("index.d.ts");
+    at.is_file().then_some(at)
+}
+
+fn json_object<'p>(program: &'p Program<'p>) -> Option<&'p ObjectExpression<'p>> {
+    let Statement::VariableDeclaration(v) = program.body.first()? else { return None };
+    match v.declarations.first()?.init.as_ref()? {
+        Expression::ObjectExpression(o) => Some(o),
+        _ => None,
+    }
+}
+
+fn json_field<'p>(o: &'p ObjectExpression<'p>, name: &str) -> Option<&'p Expression<'p>> {
+    o.properties.iter().find_map(|p| {
+        let ObjectPropertyKind::ObjectProperty(prop) = p else { return None };
+        (json_key(&prop.key).as_deref() == Some(name)).then_some(&prop.value)
+    })
+}
+
+/// A JSON key, which is a string literal or a bare name once the text has been
+/// read as a JavaScript object literal.
+fn json_key(k: &PropertyKey<'_>) -> Option<String> {
+    match k {
+        PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().to_string()),
+        PropertyKey::StringLiteral(s) => Some(s.value.as_str().to_string()),
+        _ => None,
+    }
+}
+
+fn json_as_object<'p>(e: &'p Expression<'p>) -> Option<&'p ObjectExpression<'p>> {
+    match e {
+        Expression::ObjectExpression(o) => Some(o),
+        _ => None,
+    }
+}
+
+fn json_as_str<'p>(e: &'p Expression<'p>) -> Option<&'p str> {
+    match e {
+        Expression::StringLiteral(s) => Some(s.value.as_str()),
+        _ => None,
+    }
+}
+
+fn json_strings(o: &ObjectExpression<'_>, name: &str) -> Vec<String> {
+    let Some(Expression::ArrayExpression(a)) = json_field(o, name) else { return Vec::new() };
+    a.elements
+        .iter()
+        .filter_map(|e| match e.as_expression() {
+            Some(Expression::StringLiteral(s)) => Some(s.value.as_str().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The resolver, built once for a whole load.
 ///
 /// Once, because it carries a cache of what it has asked the filesystem, and a
@@ -261,6 +418,17 @@ fn resolver() -> oxc_resolver::Resolver {
         // package that wants to be compiled can opt in, and `clap-ts` is the
         // first that does.
         main_fields: vec!["source".into(), "module".into(), "main".into()],
+        // No bundler condition here, and no dead ESM entry field above.
+        // Inside an `exports` map node's answer is defined and the map is an
+        // ordered object whose first active key wins, so naming `module` would
+        // take a file node does not for a package listing both. Outside one,
+        // `esnext` and `jsnext:main` are what the intent was spelled before
+        // `module` settled: no package in a 127-package sample sets either,
+        // and one still carrying a 2016 field is evidence its ESM build is
+        // stale rather than that it has one. Preferring a stale build compiles
+        // different code quietly, where the CommonJS beside it is refused by
+        // name for a `require` this cannot resolve, and a refusal is the
+        // better of the two.
         condition_names: vec![
             "source".into(),
             "import".into(),
@@ -337,6 +505,12 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
     };
 
     let entry = absolute(entry);
+    // The global type packages before the entry, so that what they declare is
+    // in scope for every file: `declare_types` files a global script's names
+    // as it reads it, and the order a unit is added in is the order that runs.
+    for t in tsconfig_types(&entry) {
+        l.add(&t, None);
+    }
     if l.add(&entry, None).is_none() {
         return (
             Graph { units: l.units, order: Vec::new(), wasm: l.wasm, timing: l.timing },
