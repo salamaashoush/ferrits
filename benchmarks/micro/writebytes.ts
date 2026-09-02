@@ -5,7 +5,14 @@
 // bytes where they already are. This does the same for a typed array, which is
 // the shape a program that built its own bytes has: the array is what the
 // program holds, the descriptor takes the same memory, and nothing is
-// converted at either end. Node copies a Buffer into its own write path.
+// converted at either end.
+//
+// What decides this number is not the copy, though, because neither side makes
+// one. It is `O_TRUNC`, which node opens with and this does not: emptying the
+// file first frees every page it had before a byte is written and the write
+// then allocates them all again. 11 ms here against node's 36, and against 35
+// for the same loop in C opened with `O_TRUNC`, which is where this was until
+// the sync half was given what the promise half already had.
 import { writeFileSync } from "node:fs";
 
 const path = "/tmp/tsllvm-writebytes-bench.bin";

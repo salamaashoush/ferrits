@@ -612,7 +612,15 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       `name`. A read of 8 MB a hundred times is 21 ms against node's 63 as
       bytes and 38 against 66 as text, because the bytes are read into the
       array's own payload and the pass a string owes to measure its UTF-16
-      length and repair what is not UTF-8 is a pass a `Buffer` does not owe
+      length and repair what is not UTF-8 is a pass a `Buffer` does not owe.
+      A write of 4 MB a hundred times went from 36 ms to 11 against node's 36,
+      and that one was not about the binding at all: the sync half opened with
+      `O_TRUNC` where the promise half already carried the measurement saying
+      not to, so every write freed the file's pages before writing a byte and
+      then allocated them all again. Overwriting in place and shortening
+      afterwards only where there is anything to shorten is what the promise
+      half already did, and the same loop in C is 11 ms either way it is
+      written
 
 **1d. The timers, and the handle that makes one cancellable.** `setTimeout`
 answered nothing, so a timer could be armed and never cleared and

@@ -214,7 +214,11 @@ the pieces a first example needed:
   A read of 8 MB, a hundred times: **21 ms as bytes against node's 63**, and
   38 against 66 as text, because the bytes go straight into the array's own
   payload and the pass a string owes to measure and validate its UTF-8 is a
-  pass bytes do not owe.
+  pass bytes do not owe. A write of 4 MB, a hundred times, is **11 ms against
+  node's 36**. That one is not about copies at all: node opens with `O_TRUNC`,
+  which frees every page the file had before a byte is written, so the write
+  allocates them all again. Overwriting in place touches each page once and
+  shortens afterwards only if there is anything to shorten.
 - **`node:readline` and `node:readline/promises`**. A line is a promise and the
   end of the input is a question about it, which is the pair `for await`
   already walks for an async generator and a `ReadableStream`, so the loop is
