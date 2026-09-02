@@ -25,3 +25,18 @@ console.log(sink.write("ab"), sink.write("ab", 3));
 // what a default means in JavaScript.
 const tag: (a: number, b?: string) => string = (a, b = "z") => `${a}${b}`;
 console.log(tag(1), tag(2, undefined), tag(3, "q"));
+
+// The same where the parameter is captured, so it lives in a cell and the
+// default belongs in what the cell holds rather than in the word pointing at
+// it, and where the body is a coroutine and the parameters arrive in a frame.
+const held: (a: number, b?: string) => string = (a, b = "z") => {
+  const show = (): string => `<${b}>`;
+  return `${a}${show()}`;
+};
+console.log(held(1), held(2, "q"));
+
+const twice: (n?: number) => Promise<number> = async (n = 5) => (n ?? 0) * 2;
+async function main(): Promise<void> {
+  console.log(await twice(), await twice(3));
+}
+main();

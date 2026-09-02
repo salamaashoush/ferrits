@@ -712,7 +712,8 @@ impl<'a> Builder<'a> {
             let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
             let boxed = self.body.locals[l as usize].boxed;
             let place = if boxed { Place::Cell(l) } else { Place::Local(l) };
-            let held = self.into_temp(RValue::Load(place.clone()), ty.clone(), repr);
+            let held =
+                self.into_temp(RValue::Use(Operand::Copy(place.clone())), ty.clone(), repr);
             let absent = self.is_nullish(held, &ty);
             if matches!(absent, Operand::Const(Const::Bool(false))) {
                 continue;
