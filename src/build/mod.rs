@@ -113,6 +113,16 @@ impl StepPair {
         unlock: None,
         cancel: None,
     };
+    /// A `Readable`, which steps the web stream underneath it: the loop and
+    /// the listeners read the same queue, so a chunk arrives in one place or
+    /// the other and never both.
+    const READABLE: StepPair = StepPair {
+        next: "ts_readable_step",
+        done: "ts_readable_step_done",
+        lock: None,
+        unlock: None,
+        cancel: None,
+    };
     /// A directory, which is the same pair again: a promise per entry and a
     /// question about whether the directory ended. There is no lock, one
     /// handle being the only reader of its own descriptor.

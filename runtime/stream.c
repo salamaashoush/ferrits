@@ -226,6 +226,18 @@ TsStream *tsi_stream_new(void *source, const TsStreamSource *ops, int64_t mark) 
   return stream_make(source, ops, mark, &ts_elem_array, 1);
 }
 
+// The same, for a source that has not started. `tsi_stream_new` is for one
+// that is already producing -- an HTTP body's connection is armed for reading
+// before its stream exists, so `wanting` starts true there and the first read
+// tells the source nothing -- and a file has opened no read until somebody
+// asks for one, so for that one the first read has to be what says so.
+TsStream *tsi_stream_new_idle(void *source, const TsStreamSource *ops,
+                              int64_t mark) {
+  TsStream *s = stream_make(source, ops, mark, &ts_elem_array, 1);
+  s->wanting = 0;
+  return s;
+}
+
 TsStream *tsi_stream_new_of(void *source, const TsStreamSource *ops,
                             int64_t mark, const TsElemOps *chunk_ops) {
   TsStream *s = stream_make(source, ops, mark, chunk_ops, 0);

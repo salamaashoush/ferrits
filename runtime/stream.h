@@ -61,6 +61,11 @@ typedef struct {
 // Counting both ways would be a cycle neither end could break.
 TsStream *tsi_stream_new(void *source, const TsStreamSource *ops, int64_t mark);
 
+// The same, for a source that has not started: the first read is what tells it
+// to, where `tsi_stream_new`'s source is already producing.
+TsStream *tsi_stream_new_idle(void *source, const TsStreamSource *ops,
+                              int64_t mark);
+
 // The same, for a stream whose chunks are not bytes. A `TextDecoderStream`
 // reads out as a `ReadableStream<string>`, so the promise a read answers has to
 // be given the counting pair for a string rather than for an array: the value

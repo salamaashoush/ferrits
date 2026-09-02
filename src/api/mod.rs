@@ -312,6 +312,7 @@ pub fn elem_of(t: &Ty) -> Ty {
         | Ty::Iter(e)
         | Ty::Promise(e)
         | Ty::ReadableStream(e)
+        | Ty::Readable(e)
         | Ty::StreamReader(e)
         | Ty::StreamController(e)
         | Ty::WritableStream(e)
@@ -517,6 +518,9 @@ macro_rules! t {
     // which is the one the runtime lays out from `ts_set_error_layout`.
     ($r:expr, Error) => { Ty::Class("Error".into()) };
     ($r:expr, Stream<$inner:tt>) => { Ty::ReadableStream(Box::new(t!($r, $inner))) };
+    // Node's own shape over that stream, which carries its chunk type for the
+    // same reason.
+    ($r:expr, Readable<$inner:tt>) => { Ty::Readable(Box::new(t!($r, $inner))) };
     ($r:expr, Reader<$inner:tt>) => { Ty::StreamReader(Box::new(t!($r, $inner))) };
     ($r:expr, Controller<$inner:tt>) => {
         Ty::StreamController(Box::new(t!($r, $inner)))
@@ -734,6 +738,7 @@ mod map;
 mod math;
 mod module;
 mod net;
+mod nodestream;
 mod number;
 mod object;
 mod os;
@@ -809,6 +814,7 @@ static TABLES: &[&[Member]] = &[
     math::MEMBERS,
     module::MEMBERS,
     net::MEMBERS,
+    nodestream::MEMBERS,
     number::MEMBERS,
     object::MEMBERS,
     os::MEMBERS,
@@ -961,6 +967,7 @@ pub static MODULES: &[&str] = &[
 /// `ws` is the one entry that is not node's, node having no WebSocket server;
 /// its two are the package's own.
 pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
+    ("stream", &["Readable"]),
     ("async_hooks", &["AsyncLocalStorage", "AsyncResource"]),
     ("buffer", &["Blob", "Buffer", "File"]),
     ("console", &["Console"]),
@@ -968,7 +975,7 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     ("dgram", &["Socket"]),
     ("diagnostics_channel", &["Channel"]),
     ("events", &["EventEmitter"]),
-    ("fs", &["Dir", "Dirent", "Stats", "WriteStream"]),
+    ("fs", &["Dir", "Dirent", "ReadStream", "Stats", "WriteStream"]),
     ("http", &["CloseEvent", "MessageEvent", "Server", "WebSocket"]),
     ("https", &["Server"]),
     ("net", &["Server", "Socket"]),
@@ -1192,6 +1199,7 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         // above said so.
         Ty::Promise(_) => Some("Promise.prototype"),
         Ty::ReadableStream(_) => Some("ReadableStream.prototype"),
+        Ty::Readable(_) => Some("stream.Readable.prototype"),
         Ty::StreamReader(_) => Some("ReadableStreamDefaultReader.prototype"),
         Ty::StreamController(_) => Some("ReadableStreamDefaultController.prototype"),
         Ty::WritableStream(_) => Some("WritableStream.prototype"),

@@ -1,0 +1,30 @@
+//! `node:stream`'s own `Readable`, which is a web stream and a set of
+//! listeners.
+//!
+//! The four `on_*` helpers are the shape every builtin emitter has: the
+//! emitter, the closure, and which of `on`, `once` and `off` the call was.
+//! Only `data`'s starts the flow, which is node's rule and the whole
+//! difference between this surface and the web one.
+
+use super::{Flag, Rt, f, rt};
+
+pub(super) static MEMBERS: &[Rt] = &[
+    rt("ts_readable_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_readable_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // Registering a listener may start a read, so each of these can reach the
+    // loop; none of them throws.
+    rt("ts_readable_on_data", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_readable_on_end", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_readable_on_error", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_readable_on_close", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_readable_pause", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_readable_resume", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_readable_destroy", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // What `for await` steps, which is the stream's own pair.
+    rt("ts_readable_step", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_readable_step_done", "i32", &["ptr"], Flag::NOUNWIND),
+    // A file, read a chunk at a time, behind that shape. The open is
+    // synchronous because node's own is, and a missing file is reported
+    // through the stream rather than thrown.
+    rt("ts_create_read_stream", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+];

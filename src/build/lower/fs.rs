@@ -780,3 +780,21 @@ fn no_dir_options<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, what: &str) -> R<()> {
     }
     Ok(())
 }
+
+/// `createReadStream(path, options)`, whose options are each refused by name.
+///
+/// `encoding` decides what a chunk is, from a `Buffer` to a string, which is a
+/// result type here and not an option; `start` and `end` are a range this
+/// reader does not have separately from the file; `highWaterMark` is the mark
+/// the stream underneath already sets, and node's is what the chunk boundaries
+/// a `data` listener sees are; `autoClose`, `emitClose` and `fd` each describe
+/// a descriptor this one owns for the length of the stream and no longer.
+pub fn create_read_stream<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path_of(b, &cx, "createReadStream")?;
+    if let Some(e) = arg_at(&cx, 1) {
+        b.reject_unknown_options(e, &[], "createReadStream", cx.span)?;
+    }
+    let out = Ty::Readable(Box::new(Ty::TypedArray(crate::ty::Prim::U8B)));
+    let rv = b.rt_call("ts_create_read_stream", vec![path], out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}

@@ -221,6 +221,17 @@ events! {
     // `net.Socket`. Node hands `data` a `Buffer`, which is a `Uint8Array`
     // subclass and is not built, so this hands over the `Uint8Array` itself:
     // the same bytes and the same methods, and it prints as what it is.
+    // `node:stream`'s own `Readable`. A closed set, like every other emitter
+    // here: what a listener is handed is decided by the name at the call, so
+    // there is no general emitter under this and no name looked up at run
+    // time. `data` is the one that starts the flow.
+    args "stream.Readable.prototype" {
+        data(Buffer) = "ts_readable_on_data";
+        end() = "ts_readable_on_end";
+        error(Error) = "ts_readable_on_error";
+        close() = "ts_readable_on_close";
+    }
+
     args "net.Socket.prototype" {
         data(Bytes) = "ts_socket_on_data";
         end() = "ts_socket_on_end";

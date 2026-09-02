@@ -49,6 +49,7 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::Gen(_)
             | Ty::AsyncGen(_)
             | Ty::ReadableStream(_)
+            | Ty::Readable(_)
             | Ty::StreamReader(_)
             | Ty::StreamController(_)
             | Ty::WritableStream(_)
@@ -114,6 +115,11 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         // The drop cancels a stream still being filled, which is what stops a
         // connection reading a body the program has stopped looking at.
         Ty::ReadableStream(_) => Some(("ts_stream_dup", "ts_stream_drop")),
+        // Node's own shape over that stream, which is a second object: it
+        // holds the stream and the listeners, and letting go of it is letting
+        // go of both. The stream's own drop is what cancels the source, so a
+        // `Readable` nobody read still gives the descriptor back.
+        Ty::Readable(_) => Some(("ts_readable_dup", "ts_readable_drop")),
         // The drop does not unlock the stream, because the specification says
         // the lock belongs to the reader: letting go of the reader is not
         // letting go of the lock.

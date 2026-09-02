@@ -165,6 +165,7 @@ mod json;
 mod regex;
 mod math;
 mod net;
+mod nodestream;
 mod os;
 mod path;
 mod process;
@@ -212,6 +213,7 @@ static TABLES: &[&[Rt]] = &[
     regex::MEMBERS,
     math::MEMBERS,
     net::MEMBERS,
+    nodestream::MEMBERS,
     os::MEMBERS,
     path::MEMBERS,
     process::MEMBERS,

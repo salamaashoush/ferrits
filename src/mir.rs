@@ -1023,6 +1023,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Channel(_)
         | Ty::TracingChannel(_)
         | Ty::ReadableStream(_)
+        | Ty::Readable(_)
         | Ty::StreamReader(_)
         | Ty::StreamController(_)
         | Ty::WritableStream(_)

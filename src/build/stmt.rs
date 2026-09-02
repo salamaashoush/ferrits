@@ -1114,6 +1114,10 @@ impl<'a> Builder<'a> {
         if subject_ty.inner() == &Ty::Readline {
             return self.for_of_async_generator(s, d, subject, Ty::Str, StepPair::READLINE);
         }
+        // Node's own `Readable`, which steps the stream underneath it.
+        if let Ty::Readable(e) = subject_ty.inner().clone() {
+            return self.for_of_async_generator(s, d, subject, *e, StepPair::READABLE);
+        }
         // And a directory, which is the fourth: `for await (const entry of
         // dir)` is what `opendir` exists to be read with.
         if subject_ty.inner() == &Ty::Dir {

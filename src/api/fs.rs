@@ -154,10 +154,16 @@ members! {
 
         // macOS alone has this, and node refuses it everywhere else.
         fn lchmodSync(Str, Num) -> Void = Lower::Todo;
-        // Streams over a file, which is the readable and writable pair rather
-        // than a call: the stream machinery is built and the file source that
-        // feeds it is not.
-        fn createReadStream(Str) -> Void = Lower::Todo;
+        // A file read a chunk at a time, behind node's own shape. The chunk
+        // size is 65536 because node's is and the boundaries are observable:
+        // a `data` listener sees them.
+        //
+        // The options are refused by name in the lowering. `encoding` decides
+        // what a chunk *is*, which is a result type rather than an option;
+        // the rest describe a range, a mark and a close this reader does not
+        // have separately from the stream's own.
+        opt1 createReadStream(Str, Opts) -> (Readable<Buffer>) =
+            Lower::Custom(crate::build::lower::fs::create_read_stream);
         fn createWriteStream(Str) -> Void = Lower::Todo;
         // The callback forms of everything above, which node keeps for
         // compatibility and documents as the ones not to use. `fs/promises`

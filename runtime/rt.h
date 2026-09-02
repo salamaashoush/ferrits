@@ -117,6 +117,7 @@ enum {
   TS_OBJ_TARGET = 0x77,
   TS_OBJ_DIRENT = 0x78,
   TS_OBJ_DIR = 0x79,
+  TS_OBJ_READABLE = 0x7A,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

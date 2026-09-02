@@ -1589,6 +1589,7 @@ impl<'a> Emitter<'a> {
             Ty::Gen(_) => self.rt_eops("@ts_elem_gen"),
             Ty::AsyncGen(_) => self.rt_eops("@ts_elem_agen"),
             Ty::ReadableStream(_) => self.rt_eops("@ts_elem_stream"),
+            Ty::Readable(_) => self.rt_eops("@ts_elem_readable"),
             Ty::StreamReader(_) => self.rt_eops("@ts_elem_reader"),
             Ty::StreamController(_) | Ty::TransformController(_) => {
                 self.rt_eops("@ts_elem_stream")

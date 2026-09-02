@@ -1219,6 +1219,17 @@ impl<'a> Infer<'a> {
                         }
                         Ty::Str
                     }
+                    // Node's own `Readable`, whose steps are its chunks and
+                    // which waits for each the same way the web one does.
+                    Ty::Readable(e) => {
+                        if !s.r#await {
+                            self.err(
+                                s.right.span(),
+                                format!("`for await...of` is what walks a `{arr}`; a plain `for...of` cannot"),
+                            );
+                        }
+                        (**e).clone()
+                    }
                     // A directory, whose steps are its entries. `opendir`
                     // exists to be read with this loop, and node's own
                     // documentation opens with it.
