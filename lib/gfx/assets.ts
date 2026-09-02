@@ -15,8 +15,9 @@ import * as tex from "./raw/textures";
 import * as txt from "./raw/text";
 import * as core from "./raw/core";
 import * as gl from "./raw/gl";
+import * as mdl from "./raw/models";
 import * as T from "./raw/types";
-import { Color, Rectangle, Vector2, WHITE } from "./math";
+import { Color, Matrix, Rectangle, Vector2, WHITE } from "./math";
 
 export interface DrawTextureOptions {
   /// Multiplied into every pixel. `WHITE` leaves it alone, and a colour with
@@ -385,6 +386,32 @@ export class Shader {
     return new Shader(core.loadShaderFromMemory(vertex, fragment));
   }
 
+  /// The one an animated model needs.
+  ///
+  /// raylib is built here with GPU skinning on, which means
+  /// `Animation.pose` computes the bone matrices and the *shader* is what
+  /// moves the vertices. The default shader has no bone attributes, so a
+  /// model drawn with it animates its skeleton and renders its bind pose,
+  /// which looks exactly like an animation that is not playing and says
+  /// nothing about why.
+  ///
+  /// This is that shader: raylib's own vertex shader with the four bone
+  /// influences per vertex applied, and its own fragment shader unless one is
+  /// given. It also passes the skinned normal along as `fragNormal`, which a
+  /// fragment shader that lights the model needs and raylib's default does
+  /// not provide.
+  ///
+  ///     model.material(0).shader = Shader.skinning();
+  ///
+  /// The material takes it over, so it must not also be unloaded. 128 bones
+  /// is the limit, which is raylib's own.
+  static skinning(fragment = DEFAULT_FRAGMENT): Shader {
+    return new Shader(core.loadShaderFromMemory(SKINNING_VERTEX, fragment));
+  }
+
+  /// The program's id on the GPU, which is what rlgl's own calls take.
+  get id(): number { return mdl.getShaderId(this.raw); }
+
   /// Where a uniform lives, looked up once. Looking it up per frame is a
   /// string comparison in the driver on every draw.
   location(name: string): number { return core.getShaderLocation(this.raw, name); }
@@ -424,8 +451,67 @@ export class Shader {
   setColour(location: number, c: Color): this {
     return this.setVec4(location, c.r / 255, c.g / 255, c.b / 255, c.a / 255);
   }
+  /// A 4x4 matrix, which is what a light's view, a shadow map's projection and
+  /// a model's own transform are passed as.
+  setMatrix(location: number, m: Matrix): this {
+    core.setShaderValueMatrix(this.raw, location, m);
+    return this;
+  }
+  /// A texture in a sampler slot. raylib binds it to the next free unit at
+  /// draw time, so a shader with four samplers needs four of these and no
+  /// slot number.
   setTexture(location: number, t: Texture): this {
     core.setShaderValueTexture(this.raw, location, t.raw);
+    return this;
+  }
+
+  // The array forms, which are one call for `n` values rather than `n` calls.
+  // A `uniform vec3 lights[8]` is one `setVec3s` with twenty-four floats in
+  // it; setting it a light at a time is eight round trips into the driver.
+  //
+  // The count is the array's length divided by the width of one element, so a
+  // `Float32Array` of nine passed to `setVec3s` is three vectors. A length
+  // that is not a multiple of the width is the caller's mistake and raylib
+  // would read past the end of it, so it is refused here by name.
+
+  /// `uniform float x[n]`.
+  setFloats(location: number, values: Float32Array): this {
+    return this.setArray(location, values, 1, 0);
+  }
+  /// `uniform vec2 x[n]`, as `x, y` pairs.
+  setVec2s(location: number, values: Float32Array): this {
+    return this.setArray(location, values, 2, 1);
+  }
+  /// `uniform vec3 x[n]`, as `x, y, z` triples. What a set of light positions
+  /// or a palette of colours is.
+  setVec3s(location: number, values: Float32Array): this {
+    return this.setArray(location, values, 3, 2);
+  }
+  /// `uniform vec4 x[n]`.
+  setVec4s(location: number, values: Float32Array): this {
+    return this.setArray(location, values, 4, 3);
+  }
+  /// `uniform int x[n]`.
+  setInts(location: number, values: Int32Array): this {
+    if (values.length === 0) return this;
+    core.setShaderValueV(this.raw, location,
+                         new Uint8Array(values.buffer, values.byteOffset,
+                                        values.length * 4),
+                         4, values.length);
+    return this;
+  }
+
+  private setArray(location: number, values: Float32Array, width: number,
+                   type: number): this {
+    if (values.length === 0) return this;
+    if (values.length % width !== 0) {
+      throw new Error(`a uniform array of ${width}-wide values needs a multiple`
+                      + ` of ${width} floats, not ${values.length}`);
+    }
+    core.setShaderValueV(this.raw, location,
+                         new Uint8Array(values.buffer, values.byteOffset,
+                                        values.length * 4),
+                         type, values.length / width);
     return this;
   }
 
@@ -440,6 +526,61 @@ export class Shader {
 
   unload(): void { core.unloadShader(this.raw); }
 }
+
+// raylib's own vertex shader, with skinning. The attribute and uniform names
+// are raylib's -- `LoadShader` looks each of them up by name and fills in the
+// location table, so a shader that spells one differently silently loses that
+// input -- and the four bones per vertex are what `UploadMesh` binds.
+const SKINNING_VERTEX = `#version 330
+
+in vec3 vertexPosition;
+in vec2 vertexTexCoord;
+in vec3 vertexNormal;
+in vec4 vertexColor;
+in vec4 vertexBoneIndices;
+in vec4 vertexBoneWeights;
+
+uniform mat4 mvp;
+uniform mat4 matNormal;
+uniform mat4 boneMatrices[128];
+
+out vec2 fragTexCoord;
+out vec4 fragColor;
+out vec3 fragNormal;
+
+void main()
+{
+    // The indices arrive as unsigned bytes read into floats, so they are whole
+    // numbers in 0..255 rather than integers, and have to be turned back.
+    mat4 skin = boneMatrices[int(vertexBoneIndices.x)]*vertexBoneWeights.x +
+                boneMatrices[int(vertexBoneIndices.y)]*vertexBoneWeights.y +
+                boneMatrices[int(vertexBoneIndices.z)]*vertexBoneWeights.z +
+                boneMatrices[int(vertexBoneIndices.w)]*vertexBoneWeights.w;
+
+    fragTexCoord = vertexTexCoord;
+    fragColor = vertexColor;
+    fragNormal = normalize(vec3(matNormal*vec4(mat3(skin)*vertexNormal, 1.0)));
+    gl_Position = mvp*(skin*vec4(vertexPosition, 1.0));
+}
+`;
+
+/// raylib's own fragment shader, spelled out so that a program replacing it
+/// has the thing it is replacing to start from.
+export const DEFAULT_FRAGMENT = `#version 330
+
+in vec2 fragTexCoord;
+in vec4 fragColor;
+
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+
+out vec4 finalColor;
+
+void main()
+{
+    finalColor = texture(texture0, fragTexCoord)*colDiffuse*fragColor;
+}
+`;
 
 // One scratch each, at module scope: a uniform is set per draw and an array
 // per call would be an allocation per draw.

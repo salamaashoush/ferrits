@@ -64,14 +64,22 @@ export type { StrokeOptions, RectOptions, TextOptions } from "./draw";
 export { input, mouse, touch, pad, Gamepad } from "./input";
 export { Key, Mouse, Pad, PadAxis } from "./keys";
 
-export { Texture, Image, Canvas, Font, Shader } from "./assets";
+export { Texture, Image, Canvas, Font, Shader, DEFAULT_FRAGMENT } from "./assets";
 export type { DrawTextureOptions, FontOptions } from "./assets";
 
 export { audio, Sound, Music, Wave, Stream } from "./sound";
 export type { PlayOptions } from "./sound";
 
-export { Camera, Camera3D, Model, Mesh, draw3d, collide3d, Projection } from "./scene";
-export type { DrawModelOptions } from "./scene";
+export {
+  Camera, Camera3D, Model, Mesh, Material, Animation, draw3d, collide3d,
+  Projection,
+} from "./scene";
+export type { DrawModelOptions, MeshData } from "./scene";
+
+// rlgl, raylib's own OpenGL abstraction, under the same shape: the pairs take
+// what goes between them and the state is a property. What a render pass this
+// layer has no call for is written with.
+export { gl, Primitive, MatrixStack, Attachment, AttachmentKind } from "./gl";
 
 export { gui, TextBuffer, Result } from "./gui";
 
