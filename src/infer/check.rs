@@ -345,6 +345,41 @@ impl<'a> Infer<'a> {
     /// Separate from `tc_class` because an instantiation names a class the
     /// declaration does not: two of them are one piece of syntax and two sets
     /// of types, so what the bodies are checked against comes from the caller.
+    /// One method body, against the signature it is being compiled for.
+    ///
+    /// Separate from `tc_class_body` for the reason `tc_body_of` is separate
+    /// from `tc_function`: an instantiation names a member the declaration
+    /// does not, so what the body is checked against comes from the caller.
+    pub(super) fn tc_method_body(
+        &mut self,
+        m: &'a MethodDefinition<'a>,
+        cname: &str,
+        member: &str,
+        sig: &FnSig,
+    ) {
+        let f = &m.value;
+        let Some(b) = &f.body else { return };
+        let outer = std::mem::take(&mut self.narrowed);
+        self.this_sym.push(Ty::Class(cname.to_string()));
+        self.cur_class = Some(cname.to_string());
+        self.bind_params(&f.params, &sig.params);
+        let prev = self
+            .cur_fn
+            .replace(FnKey::Method(cname.to_string(), member.to_string()));
+        self.tc_seq(&b.statements);
+        let answered = {
+            let ex = self.exhaustive_in(self.file);
+            always_returns(&b.statements, &ex)
+        };
+        if !voidable_ret(&sig.ret) && !answered {
+            self.err(m.span, "not all code paths return a value");
+        }
+        self.cur_fn = prev;
+        self.cur_class = None;
+        self.this_sym.pop();
+        self.narrowed = outer;
+    }
+
     pub(super) fn tc_class_body(&mut self, class: &'a Class<'a>, cname: &str) {
         let cname = cname.to_string();
         // What one member proved about `this` says nothing about the next: a
@@ -437,7 +472,16 @@ impl<'a> Infer<'a> {
                 }
                 MethodDefinitionKind::Method => {
                     let Some(mname) = field_name(&m.key) else { return };
-                    let sig = self.a.classes[&cname].methods[&mname].clone();
+                    // A method with type parameters of its own has no entry
+                    // under the name it was written as, and no body to check
+                    // until a call says what the parameters are. Each
+                    // instantiation is typed from `drain_methods` instead.
+                    let Some(sig) = self.a.classes[&cname].methods.get(&mname).cloned()
+                    else {
+                        self.cur_class = None;
+                        self.this_sym.pop();
+                        return;
+                    };
                     self.bind_params(&f.params, &sig.params);
                     let prev = self.cur_fn.replace(FnKey::Method(cname, mname));
                     if let Some(b) = &f.body {

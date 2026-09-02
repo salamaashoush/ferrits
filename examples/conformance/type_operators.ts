@@ -113,3 +113,65 @@ function hex(c: Colour): string {
   }
 }
 console.log(hex("red"), hex("green"), hex("blue"));
+
+// A method with type parameters of its own is one member per set of them, not
+// one slot: the class is already settled by the receiver, so what varies is a
+// single member of a class that otherwise stays as it is.
+class Cell<T> {
+  v: T;
+  constructor(v: T) {
+    this.v = v;
+  }
+  map<U>(f: (t: T) => U): Cell<U> {
+    return new Cell(f(this.v));
+  }
+}
+console.log(new Cell(2).map(n => n * 3).v, new Cell("ab").map(s => s.length).v);
+
+// Overloads that disagree about the return type. The body is compiled once per
+// signature and typed against what it promises, so `pick(1)` is a `number`
+// because the body compiled for it returns one.
+function pick(a: number): number;
+function pick(a: string): string;
+function pick(a: number | string): number | string {
+  return a;
+}
+const picked: number = pick(7);
+const spelled: string = pick("seven");
+console.log(picked + 1, spelled.length);
+
+// An exhaustiveness check written the way TypeScript writes it. The `default`
+// is unreachable, and a `never` still needs somewhere to be written.
+type Suit = "clubs" | "hearts";
+function unreachable(_x: never): never {
+  throw new Error("unhandled suit");
+}
+function colour(s: Suit): string {
+  switch (s) {
+    case "clubs":
+      return "black";
+    case "hearts":
+      return "red";
+    default: {
+      const left: never = s;
+      return unreachable(left);
+    }
+  }
+}
+console.log(colour("clubs"), colour("hearts"));
+
+// A generic alias that names itself. An alias for an object type has a layout,
+// so it reserves one and fills it afterwards rather than rewriting for ever.
+type Node<T> = { value: T; kids: Node<T>[] };
+function total(n: Node<number>): number {
+  let sum = n.value;
+  for (const k of n.kids) sum += total(k);
+  return sum;
+}
+console.log(total({ value: 1, kids: [{ value: 2, kids: [] }, { value: 3, kids: [] }] }));
+
+// A tuple rest parameter: a fixed arity wearing a rest's syntax.
+function label(...parts: [string, number]): string {
+  return `${parts[0]}#${parts[1]}`;
+}
+console.log(label("row", 4));

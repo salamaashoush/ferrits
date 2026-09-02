@@ -1,4 +1,3 @@
-// tsllvm-refuses: a method cannot take type parameters of its own
 class Box<T> {
   constructor(private v: T) {}
   map<U>(f: (t: T) => U): Box<U> { return new Box(f(this.v)); }

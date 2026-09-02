@@ -2272,13 +2272,25 @@ impl<'a> Builder<'a> {
                 if let Some(rv) = self.call_field(&recv, base.clone(), &prop, c, &ty, repr)? {
                     return Ok((rv, ty, repr));
                 }
+                // A method with type parameters of its own is one member per
+                // set of arguments, and which one this call reaches is what
+                // checking settled. The written name has no entry at all.
+                let prop = self
+                    .a
+                    .call_target
+                    .get(&(self.scope, c.node_id()))
+                    .cloned()
+                    .filter(|k| {
+                        self.a.classes.get(name).is_some_and(|ci| ci.methods.contains_key(k))
+                    })
+                    .unwrap_or(prop);
                 let Some(sig) = self.a.classes.get(name).and_then(|c| c.methods.get(&prop)).cloned()
                 else {
                     return err(self.file, m_span, format!("`{name}` has no method `{prop}`"));
                 };
                 let mut args = vec![recv.clone()];
                 args.extend(self.args_for(c, &sig)?);
-                let member = VSlot::Method(prop.clone());
+                let member = VSlot::Method(prop);
                 let func = match self.virtual_slot(name, &member) {
                     Some(slot) => Callee::Virtual { recv, class: name.clone(), slot },
                     None => Callee::Static(

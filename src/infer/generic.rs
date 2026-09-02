@@ -8,7 +8,7 @@
 //! shape it does not have.
 
 use super::*;
-use crate::infer::decl::Flat;
+use crate::infer::decl::{type_params_of, Flat};
 
 impl<'a> Infer<'a> {
     /// A call to a generic function: infer the arguments, instantiate, check.
@@ -157,6 +157,165 @@ impl<'a> Infer<'a> {
             },
         };
         self.instantiate_fn(&g, HashMap::default(), &over, None)
+    }
+
+    /// A call to a method that has type parameters of its own.
+    ///
+    /// A generic class is one class per set of arguments and a generic function
+    /// one body per set. A method is neither: the class is already settled by
+    /// the receiver and the parameters belong to the call, so what varies is
+    /// one member of a class that otherwise stays as it is. Each set of
+    /// arguments therefore becomes a member of its own under a mangled name,
+    /// and `call_target` is what sends this call to it.
+    ///
+    /// Not in the vtable, and refused where that would matter: a slot is one
+    /// per member name and these are one per set of arguments, so a class that
+    /// dispatches would need a slot it cannot have.
+    pub(super) fn tc_generic_method_call(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        cname: &str,
+        prop: &str,
+    ) -> Option<Ty> {
+        let key = (cname.to_string(), prop.to_string());
+        
+        let (file, m) = *self.generic_methods.get(&key)?;
+        let f = &m.value;
+        let ps = f.type_parameters.as_ref()?;
+        let params = type_params_of(ps);
+        if self.a.classes.get(cname).is_some_and(|ci| ci.polymorphic) {
+            self.err(
+                c.span,
+                format!(
+                    "`{cname}` takes part in a hierarchy and `{prop}` has type \
+                     parameters of its own: a vtable slot is one per member name \
+                     and these are one per set of type arguments, so there is no \
+                     slot for it to be overridden through"
+                ),
+            );
+            return Some(Ty::Num);
+        }
+        let written: Vec<&'a TSType<'a>> = match &c.type_arguments {
+            Some(a) => a.params.iter().collect(),
+            None => Vec::new(),
+        };
+        // The declaration names the class's parameters as well as the
+        // method's: `map<U>(f: (t: T) => U)` reads `T` from whichever
+        // instantiation the receiver is, and only the instance knows it.
+        let outer = self.class_args.get(cname).cloned().unwrap_or_default();
+        self.type_params.push(outer.clone());
+        let args = self.read_type_args(
+            c.span,
+            prop,
+            &params,
+            file,
+            &written,
+            &f.params.items,
+            &c.arguments,
+        );
+        self.type_params.pop();
+        let args = args?;
+        let targs: Vec<Ty> =
+            params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
+        let id = (cname.to_string(), prop.to_string(), targs.clone());
+        let member = match self.method_instances.get(&id) {
+            Some(k) => k.clone(),
+            None => {
+                let mangled = format!(
+                    "{prop}${}",
+                    targs
+                        .iter()
+                        .map(|t| sanitise_name(&format!("{}", self.a.show(t))))
+                        .collect::<Vec<_>>()
+                        .join(".")
+                );
+                self.method_instances.insert(id, mangled.clone());
+                let save_file = self.file;
+                self.file = file;
+                self.type_params.push(outer.clone());
+                self.type_params.push(args.clone());
+                let mparams = self.param_types(&f.params);
+                let declared = match &f.return_type {
+                    Some(a) => self.resolve(&a.type_annotation),
+                    None => Ty::Void,
+                };
+                self.type_params.pop();
+                self.type_params.pop();
+                self.file = save_file;
+                let ret = super::decl::unwrap_async(declared, f.r#async);
+                let n = mparams.len();
+                let sig = FnSig {
+                    min_args: super::decl::required_args(&f.params),
+                    rest: f.params.rest.is_some(),
+                    is_async: f.r#async,
+                    is_generator: f.generator,
+                    yields: Ty::Void,
+                    ll_name: format!(
+                        "@ts.{cname}.{}",
+                        crate::infer::symbolic(&mangled)
+                    ),
+                    params: mparams,
+                    ret,
+                    param_repr: vec![Repr::Int; n],
+                    ret_repr: Repr::Int,
+                    predicate: None,
+                };
+                self.a.classes.get_mut(cname)?.methods.insert(mangled.clone(), sig);
+                // Every instantiation is a body the class walk never reaches,
+                // the member having no name in the declaration, so each is
+                // typed and emitted from its own scope.
+                let scope = self.fresh_scope();
+                self.a.method_instances.push(crate::infer::MethodInstance {
+                    file,
+                    node: m.node_id(),
+                    scope,
+                    class: cname.to_string(),
+                    member: mangled.clone(),
+                });
+                let mut scoped = outer;
+                scoped.extend(args);
+                self.pending_methods.push((
+                    cname.to_string(),
+                    mangled.clone(),
+                    scoped,
+                    scope,
+                    file,
+                    m,
+                ));
+                mangled
+            }
+        };
+        let sig = self.a.classes.get(cname)?.methods.get(&member)?.clone();
+        self.a.call_target.insert((self.scope, c.node_id()), member);
+        let what = format!("`{cname}.{prop}`");
+        Some(self.tc_sig_call(c, &sig, &what))
+    }
+
+    /// Each queued generic method body, typed under the scope it was
+    /// instantiated in.
+    pub(super) fn drain_methods(&mut self) {
+        let mut guard = 0;
+        while let Some((cname, member, args, scope, file, m)) = self.pending_methods.pop() {
+            guard += 1;
+            if guard > 4096 {
+                self.err(m.span, format!("`{cname}.{member}` instantiates itself without end"));
+                return;
+            }
+            let Some(sig) = self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&member))
+            else {
+                continue;
+            };
+            let sig = sig.clone();
+            let save_file = self.file;
+            let save_scope = self.scope;
+            self.file = file;
+            self.scope = scope;
+            self.type_params.push(args);
+            self.tc_method_body(m, &cname, &member, &sig);
+            self.type_params.pop();
+            self.scope = save_scope;
+            self.file = save_file;
+        }
     }
 
     /// The body compiled for the overload signature this call matched.
@@ -478,6 +637,47 @@ impl<'a> Infer<'a> {
                 let got = self.tc_expr(arg, None);
                 self.unify_ty(want, &got, names, out);
                 return;
+            }
+            // A lambda with no annotation of its own still has a type once its
+            // position is settled: `box.map(n => ...)` on a `Box<number>`
+            // gives `n` the `number` the class already decided, and only then
+            // does the body say what `U` is. Typing it at that hint is the
+            // second pass `tsc` makes over a context-sensitive argument, and
+            // it is what the ordinary call shape needs.
+            //
+            // Only where every parameter of the wanted type is settled. One
+            // that still names a parameter being worked out is the question
+            // rather than a hint, and typing the body against it would answer
+            // with a guess.
+            if let TSType::TSFunctionType(want_fn) = want {
+                let save = self.file;
+                self.file = decl_file;
+                let hint: Option<Vec<Ty>> = want_fn
+                    .params
+                    .items
+                    .iter()
+                    .map(|p| {
+                        let a = p.type_annotation.as_ref()?;
+                        if param_named(&a.type_annotation, names).is_some() {
+                            return None;
+                        }
+                        Some(self.resolve(&a.type_annotation))
+                    })
+                    .collect();
+                self.file = save;
+                if let Some(ps) = hint {
+                    // `never` as the hinted return is what says the body
+                    // decides: taking a return from the position would give an
+                    // unannotated lambda a type no expression of it can have,
+                    // and here the return is the whole question.
+                    let want_ty = Ty::Fn(Box::new(crate::ty::FnTy {
+                        params: ps,
+                        ret: Ty::Never,
+                    }));
+                    let got = self.tc_expr(arg, Some(&want_ty));
+                    self.unify_ty(want, &got, names, out);
+                    return;
+                }
             }
             if let TSType::TSFunctionType(want_fn) = want {
                 for (wp, ap) in want_fn.params.items.iter().zip(&params.items) {
@@ -846,6 +1046,7 @@ impl<'a> Infer<'a> {
             scope,
             key: name.clone(),
         });
+        self.class_args.insert(name.clone(), args.clone());
         self.pending_classes.push((g.clone(), args, scope, name.clone()));
         Some(name)
     }

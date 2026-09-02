@@ -680,6 +680,7 @@ pub struct Analysis {
     /// builder emits its constructor and its methods, exactly as it does for a
     /// class the program declared without parameters.
     pub class_instances: Vec<ClassInstance>,
+    pub method_instances: Vec<MethodInstance>,
     /// The instantiation each call to a generic function resolved to, by the
     /// call's node and the scope it was typed in.
     ///
@@ -865,6 +866,31 @@ pub struct ClassInstance {
     pub node: NodeId,
     pub scope: u32,
     pub key: String,
+}
+
+/// A generic method body queued for typing: the class and member it was
+/// registered as, the arguments its scope binds, the scope, and the syntax.
+type PendingMethod<'a> =
+    (String, String, HashMap<String, Ty>, u32, FileId, &'a MethodDefinition<'a>);
+
+/// One instantiation of a method that has type parameters of its own.
+///
+/// A generic class is one class per set of arguments and a generic function one
+/// body per set. A generic method is neither: the class is already settled and
+/// the parameters belong to the call, so what varies is one member of a class
+/// that otherwise stays as it is. Each instantiation is therefore a method of
+/// its own under a mangled name, and this is what tells the emitter which
+/// syntax to build it from.
+#[derive(Clone)]
+pub struct MethodInstance {
+    pub file: FileId,
+    /// The `MethodDefinition` this was instantiated from.
+    pub node: NodeId,
+    pub scope: u32,
+    /// The class the method is on, under the name it is registered as.
+    pub class: String,
+    /// The mangled member name, which is the key in `ClassInfo::methods`.
+    pub member: String,
 }
 
 /// A `type X<T, U = D> = body`, kept whole until something uses it./// A `type X<T, U = D> = body`, kept whole until something uses it.
@@ -1197,6 +1223,20 @@ pub struct Infer<'a> {
     /// The class each `(file, name, arguments)` already produced, so a second
     /// use with the same arguments names the first one.
     class_instances: HashMap<(FileId, String, Vec<Ty>), String>,
+    /// The declaration of every method that has type parameters of its own,
+    /// under the class it is on. There is no signature until a call says what
+    /// the parameters are, so this is kept the way a generic function's
+    /// declaration is.
+    generic_methods: HashMap<(String, String), (FileId, &'a MethodDefinition<'a>)>,
+    /// What each class instantiation bound its own type parameters to, under
+    /// the name it is registered as. A generic method on a generic class reads
+    /// its signature in the declaration's scope, where `T` is the class's and
+    /// only the instance knows what it is.
+    class_args: HashMap<String, HashMap<String, Ty>>,
+    /// The member name one set of type arguments settled on, so a second call
+    /// with the same arguments reaches the same body.
+    method_instances: HashMap<(String, String, Vec<Ty>), String>,
+    pending_methods: Vec<PendingMethod<'a>>,
     /// Class bodies still to be typed, queued because typing one may ask for
     /// another: a `Node<T>` holding a `Node<T>` is the shape.
     pending_classes: Vec<(GenericClass<'a>, HashMap<String, Ty>, u32, String)>,
@@ -1425,6 +1465,10 @@ fn analyze_once<'a>(
         generic_fns: vec![HashMap::default(); n],
         generic_classes: vec![HashMap::default(); n],
         class_instances: HashMap::default(),
+        generic_methods: HashMap::default(),
+        class_args: HashMap::default(),
+        method_instances: HashMap::default(),
+        pending_methods: Vec::new(),
         pending_classes: Vec::new(),
         flattened: HashSet::default(),
         scope_n: 0,
@@ -1555,6 +1599,7 @@ fn analyze_once<'a>(
     for _ in 0..64 {
         inf.drain_class_instances();
         inf.drain_instances();
+        inf.drain_methods();
         if inf.pending_classes.is_empty() {
             break;
         }
@@ -1582,6 +1627,7 @@ fn analyze_once<'a>(
             // a number differently: which one they are is what decides it.
             inf.rp_fn_instances();
             inf.rp_class_instances();
+            inf.rp_method_instances();
             if !inf.changed {
                 break;
             }
@@ -1592,6 +1638,7 @@ fn analyze_once<'a>(
     inf.each_file(|inf, p| inf.repr_pass(p));
     inf.rp_fn_instances();
     inf.rp_class_instances();
+    inf.rp_method_instances();
 
     // Literal string types have done their work: every check that needed to
     // know `"pending"` is not a `Status` has run. From here down they are a

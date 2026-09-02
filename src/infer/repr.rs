@@ -297,6 +297,52 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Every instantiation of a generic method, under the scope it was typed
+    /// in.
+    ///
+    /// The class walk cannot reach these: it looks a member up by the name it
+    /// was written under and each of these is registered under a mangled one.
+    /// Missing them is not a slow answer but a wrong one, the callee settling
+    /// on an integer return while the call site still reads a double: `6` came
+    /// back as `3e-323`, which is its own bit pattern.
+    pub(super) fn rp_method_instances(&mut self) {
+        for inst in self.a.method_instances.clone() {
+            let Some(sig) =
+                self.a.classes.get(&inst.class).and_then(|ci| ci.methods.get(&inst.member))
+            else {
+                continue;
+            };
+            let sig = sig.clone();
+            let body = &self.graph.unit(inst.file).program.body;
+            let found = crate::loader::top_level(body)
+                .iter()
+                .filter_map(|t| t.as_class())
+                .flat_map(|(c, _)| c.body.body.iter())
+                .find_map(|el| match el {
+                    ClassElement::MethodDefinition(m) if m.node_id() == inst.node => {
+                        Some(&**m)
+                    }
+                    _ => None,
+                });
+            let Some(m) = found else { continue };
+            let Some(b) = &m.value.body else { continue };
+            let save_file = self.file;
+            let save_scope = self.scope;
+            self.file = inst.file;
+            self.scope = inst.scope;
+            self.bind_param_reprs(&m.value.params, &sig.params, &sig.param_repr);
+            let prev = self
+                .cur_fn
+                .replace(FnKey::Method(inst.class.clone(), inst.member.clone()));
+            for s in &b.statements {
+                self.rp_stmt(s);
+            }
+            self.cur_fn = prev;
+            self.scope = save_scope;
+            self.file = save_file;
+        }
+    }
+
     fn rp_class_body(&mut self, class: &'a Class<'a>, cname: &str) {
         let cname = cname.to_string();
         for el in &class.body.body {
@@ -376,7 +422,13 @@ impl<'a> Infer<'a> {
                 }
                 MethodDefinitionKind::Method => {
                     let Some(mname) = field_name(&m.key) else { continue };
-                    let sig = self.a.classes[&cname].methods[&mname].clone();
+                    // A method with type parameters of its own has no entry
+                    // under the name it was written as: each instantiation is
+                    // its own member and `rp_method_instances` walks them.
+                    let Some(sig) = self.a.classes[&cname].methods.get(&mname).cloned()
+                    else {
+                        continue;
+                    };
                     self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                     let prev = self.cur_fn.replace(FnKey::Method(cname.clone(), mname.clone()));
                     if let Some(b) = &f.body {

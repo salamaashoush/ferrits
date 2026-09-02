@@ -3570,29 +3570,23 @@ impl<'a> Infer<'a> {
                     }
                     ClassElement::MethodDefinition(m) => {
                         let f = &m.value;
-                        // A method with type parameters of its own. A class is
-                        // monomorphised per set of arguments and a generic
-                        // function per call, but a method is looked up by name
-                        // in one table and reached through one vtable slot, so
-                        // one per set of arguments is a second dispatch this
-                        // does not have. Refused where it is written rather
-                        // than leaking the parameter as an unknown type.
-                        if let Some(ps) = &f.type_parameters {
-                            let names: Vec<String> = ps
-                                .params
-                                .iter()
-                                .map(|p| p.name.name.as_str().to_string())
-                                .collect();
-                            self.err(
-                                m.span,
-                                format!(
-                                    "a method cannot take type parameters of its own \
-                                     (`{}`): the class is one per set of arguments and \
-                                     the method is one slot in it. A generic function \
-                                     taking the receiver is the shape that works",
-                                    names.join(", ")
-                                ),
-                            );
+                        // A method with type parameters of its own has no
+                        // signature until a call site says what they are, so
+                        // the declaration is kept and one member per set of
+                        // arguments is registered from the call. Nothing is
+                        // put in the table under the written name: there is no
+                        // one signature for it, and a name in the table is a
+                        // member a call may reach.
+                        if f.type_parameters.is_some() {
+                            if let Some(mname) = field_name(&m.key) {
+                                self.generic_methods.insert(
+                                    (name.to_string(), mname),
+                                    (self.file, &**m),
+                                );
+                            } else {
+                                self.err(m.span, "computed method names are not supported");
+                            }
+                            continue;
                         }
                         let (params, ret_ann) = match self.declared_member(declared, m) {
                             Some(pair) => pair,
@@ -4637,7 +4631,7 @@ fn has_infer(t: &TSType<'_>) -> bool {
     }
 }
 
-fn type_params_of<'a>(
+pub(super) fn type_params_of<'a>(
     ps: &'a TSTypeParameterDeclaration<'a>,
 ) -> Vec<crate::infer::TypeParam<'a>> {
     ps.params

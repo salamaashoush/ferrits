@@ -3297,7 +3297,14 @@ impl<'a> Infer<'a> {
                 self.err(m.span, format!("`{}` has no method `{prop}`", self.a.show(&recv)));
                 return Ty::Num;
             };
-            let Some(sig) = self.a.classes.get(cname).and_then(|ci| ci.methods.get(&prop)).cloned()
+            // A method with type parameters of its own has no entry under the
+            // name it was written as: one set of arguments is one member, and
+            // which one this call reaches is what the call decides.
+            let cname = cname.clone();
+            if let Some(t) = self.tc_generic_method_call(c, &cname, &prop) {
+                return t;
+            }
+            let Some(sig) = self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned()
             else {
                 self.err(m.span, format!("`{cname}` has no method `{prop}`"));
                 return Ty::Num;

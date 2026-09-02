@@ -169,7 +169,57 @@ impl<'a> Builder<'a> {
             Ok(out)
         })?;
         out.extend(self.build_instances()?);
+        out.extend(self.build_method_instances()?);
         Ok(out)
+    }
+
+    /// One body per instantiation of a method that has type parameters of its
+    /// own.
+    ///
+    /// The class walk cannot reach these: it looks a member up by the name it
+    /// was written under and each of these is registered under a mangled one,
+    /// so they are recorded where they were made and built from the syntax the
+    /// node names, under the scope that keeps two sets of arguments apart.
+    fn build_method_instances(&mut self) -> R<Vec<Body>> {
+        let mut out = Vec::new();
+        for inst in self.a.method_instances.clone() {
+            let Some(sig) =
+                self.a.classes.get(&inst.class).and_then(|ci| ci.methods.get(&inst.member))
+            else {
+                continue;
+            };
+            let sig = sig.clone();
+            let save_file = self.file;
+            let save_scope = self.scope;
+            self.file = inst.file;
+            self.scope = inst.scope;
+            let found = self.method_decl(inst.node);
+            let built = found.and_then(|m| {
+                m.value
+                    .body
+                    .as_ref()
+                    .map(|b| self.build_method(&inst.class, &sig, &m.value.params, b, m.span))
+            });
+            self.file = save_file;
+            self.scope = save_scope;
+            if let Some(r) = built {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The method declaration a recorded instantiation names.
+    fn method_decl(&self, node: NodeId) -> Option<&'a MethodDefinition<'a>> {
+        let body = &self.graph.unit(self.file).program.body;
+        crate::loader::top_level(body)
+            .iter()
+            .filter_map(|t| t.as_class())
+            .flat_map(|(c, _)| c.body.body.iter())
+            .find_map(|el| match el {
+                ClassElement::MethodDefinition(m) if m.node_id() == node => Some(&**m),
+                _ => None,
+            })
     }
 
     /// One body per instantiation of a generic function.
