@@ -82,6 +82,13 @@ VENDOR_CXX=$(sed -n '/^const VENDOR_CXX_UNITS/,/;$/p' src/main.rs \
 docker build -q -t tsllvm-linux runtime/tests/linux >/dev/null || exit 1
 # `sys.c` names both of these and the container has neither file: only
 # `runtime/` is copied in. Read them here, where they are, and pass them.
+# The feature macros, read rather than written down. There were three copies of
+# this list and the comment below used to say the literal here was "the same
+# set `src/main.rs` builds the runtime with": it was, until `_XOPEN_SOURCE`
+# joined the real one and `pty.c` compiled everywhere except in here.
+FEATURES=$(sed -n '/^const C_FEATURE_MACROS/,/^];/p' src/main.rs \
+           | grep -o '"-D[^"]*"' | tr -d '"' | tr '\n' ' ')
+[ -n "$FEATURES" ] || { echo "cannot read C_FEATURE_MACROS from src/main.rs" >&2; exit 1; }
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 NODE_VERSION=$(sed -n 's/^const NODE_COMPAT: &str = "\(.*\)";/\1/p' src/main.rs | head -1)
 [ -n "$VERSION" ] && [ -n "$NODE_VERSION" ] || {
@@ -89,7 +96,7 @@ NODE_VERSION=$(sed -n 's/^const NODE_COMPAT: &str = "\(.*\)";/\1/p' src/main.rs 
 
 docker run --rm -i -v "$PWD:/src:ro" tsllvm-linux bash -s \
   "$CASES" "$UNITS" "$VENDOR" "$VENDOR_CXX" "$VERSION" "$NODE_VERSION" \
-  "$BORINGSSL" "$BORINGSSL_ASM" <<'SH'
+  "$BORINGSSL" "$BORINGSSL_ASM" "$FEATURES" <<'SH'
 set -u
 cases="$1"
 units="$2"
@@ -99,16 +106,19 @@ boringssl="$7"
 boringssl_asm="$8"
 version="$5"
 node_version="$6"
+features="$9"
 cp -r /src/runtime /work/runtime
 cd /work
 W="-Wall -Wextra -Wpedantic -Wcast-align -Wcast-qual -Wdouble-promotion
    -Wsign-conversion -Wshadow -Wstrict-prototypes -Wvla -Wformat=2
    -Wcast-function-type-strict -Wmissing-variable-declarations
    -Wmissing-noreturn -Werror"
-# The same set `src/main.rs` builds the runtime with. `_DEFAULT_SOURCE` is
-# the Linux half of it: glibc guards `realpath` behind a macro POSIX 2008 does
-# not set, and without it `fs.c` compiles here and not there.
-STD="-std=c23 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE"
+# The set `src/main.rs` builds the runtime with, read out of it on the way in
+# rather than repeated here. `_DEFAULT_SOURCE` is the Linux half: glibc guards
+# `realpath` behind a macro POSIX 2008 does not set, and without it `fs.c`
+# compiles here and not there. `_XOPEN_SOURCE` is the same story for
+# `posix_openpt`, and it is what a written-down copy got wrong.
+STD="-std=c23 $features"
 # `sys.c` names both of these, and neither was here, so this gate has been red
 # since `process.version` arrived: every unit failed on an undeclared
 # identifier before any of the platform code it exists to check was reached.
