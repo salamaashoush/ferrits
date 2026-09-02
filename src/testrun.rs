@@ -22,6 +22,9 @@ use std::process::Command;
 
 /// What the command was asked for, once the flags have been read.
 pub struct Plan {
+    /// Every test file, in discovery order, which is the order the shards
+    /// divide on.
+    pub files: Vec<PathBuf>,
     /// Where the binary goes, keyed on what went into it.
     pub exe: PathBuf,
     /// How many processes to divide the files between.
@@ -183,6 +186,8 @@ struct Shard {
     /// The exit status of a shard that did not finish, where there was one:
     /// `None` means a signal took it.
     died: Option<Option<i32>>,
+    /// What each file this shard ran cost, in the order it ran them.
+    times: Vec<(String, f64)>,
 }
 
 impl Shard {
@@ -203,6 +208,7 @@ impl Shard {
             last_file: String::new(),
             counted: false,
             died: None,
+            times: Vec::new(),
         }
     }
 }
@@ -223,6 +229,7 @@ fn split(out: &str) -> Shard {
         last_file: String::new(),
         counted: false,
         died: None,
+        times: Vec::new(),
     };
     let mut in_failures = false;
     for line in out.split_inclusive('\n') {
@@ -252,6 +259,16 @@ fn split(out: &str) -> Shard {
             s.last_file = rest.trim_end().to_string();
             continue;
         }
+        // What a file cost, kept so the next run can divide the work rather
+        // than the file count.
+        if let Some(rest) = line.strip_prefix("##tsllvm-time ") {
+            if let Some((ms, path)) = rest.trim_end().split_once(' ') {
+                if let Ok(v) = ms.parse::<f64>() {
+                    s.times.push((path.to_string(), v));
+                }
+            }
+            continue;
+        }
         if in_failures {
             s.failures.push_str(line);
         } else {
@@ -273,6 +290,7 @@ fn split(out: &str) -> Shard {
 /// `process.exit` inside a test used to leave nothing behind at all.
 fn run_single(plan: &Plan) -> i32 {
     use std::io::{BufRead, BufReader, Write};
+    let mut times = String::new();
     let mut child = match Command::new(&plan.exe)
         .args(&plan.args)
         // Named even at one, so a test asking `t.workerId` gets the answer it
@@ -302,6 +320,11 @@ fn run_single(plan: &Plan) -> i32 {
             last_file = rest.to_string();
             continue;
         }
+        if let Some(rest) = line.strip_prefix("##tsllvm-time ") {
+            times.push_str(rest);
+            times.push('\n');
+            continue;
+        }
         if line.starts_with("##tsllvm-counts ") {
             counts = Some(split(&format!("{line}\n")));
             continue;
@@ -319,6 +342,9 @@ fn run_single(plan: &Plan) -> i32 {
         let _ = sink.flush();
     }
     let status = child.wait().ok().and_then(|s| s.code());
+    if !times.is_empty() {
+        let _ = std::fs::write(timings_path(&plan.exe), times);
+    }
     let Some(c) = counts else {
         // Nothing came back, so the run did not finish. Reported the way node
         // reports a file whose process left before it did.
@@ -411,11 +437,17 @@ pub fn run(plan: &Plan) -> i32 {
     if plan.shards <= 1 {
         return run_single(plan);
     }
+    // Where the cuts fall, from what the last run measured. The first run has
+    // nothing to go on and divides evenly, which is also what happens after a
+    // file is added: an unmeasured one is assumed to cost the average.
+    let costs = read_timings(&timings_path(&plan.exe), &plan.files);
+    let ranges = blocks(&costs, plan.shards);
     let mut children = Vec::new();
-    for i in 1..=plan.shards {
+    for (i, (lo, hi)) in ranges.iter().enumerate() {
         let mut cmd = Command::new(&plan.exe);
         cmd.args(&plan.args)
-            .arg(format!("--test-shard={i}/{}", plan.shards))
+            .arg(format!("--test-shard={}/{}", i + 1, ranges.len()))
+            .arg(format!("--test-shard-range={lo}:{hi}"))
             .arg("--test-shard-child")
             .stdout(std::process::Stdio::piped());
         match cmd.spawn() {
@@ -466,6 +498,7 @@ pub fn run(plan: &Plan) -> i32 {
         last_file: String::new(),
         counted: false,
         died: None,
+        times: Vec::new(),
     };
     let mut died: Vec<(String, Option<i32>)> = Vec::new();
     // TAP numbers a run's top-level subtests from one, and a shard only knows
@@ -532,6 +565,18 @@ pub fn run(plan: &Plan) -> i32 {
         println!("ℹ todo {}", total.todo);
         println!("ℹ duration_ms {}", ms(total.duration));
     }
+    // Kept for the next run's boundaries. Written whole rather than merged,
+    // because a file that stopped being run should stop counting.
+    let mut times = String::new();
+    for s in &shards {
+        for (path, ms) in &s.times {
+            let _ = writeln!(times, "{ms} {path}");
+        }
+    }
+    if !times.is_empty() {
+        let _ = std::fs::write(timings_path(&plan.exe), times);
+    }
+
     let mut any: String = shards.iter().map(|s| s.failures.as_str()).collect();
     for (file, code) in &died {
         // What node writes for a file whose process left before it finished:
@@ -591,14 +636,101 @@ pub fn cached(sources: &[(PathBuf, u64)], root: &Path) -> PathBuf {
     root.join(format!("t-{:016x}", h.finish()))
 }
 
+/// Where the last run's per-file timings are kept, beside the binary they
+/// were measured from.
+pub fn timings_path(exe: &Path) -> PathBuf {
+    exe.with_extension("times")
+}
+
+/// What each file cost last time, for the files this run is about to run.
+pub fn read_timings(path: &Path, files: &[PathBuf]) -> Vec<f64> {
+    let mut known: HashMap<String, f64> = HashMap::new();
+    if let Ok(text) = std::fs::read_to_string(path) {
+        for line in text.lines() {
+            if let Some((ms, p)) = line.split_once(' ') {
+                if let Ok(v) = ms.parse::<f64>() {
+                    known.insert(p.to_string(), v);
+                }
+            }
+        }
+    }
+    files
+        .iter()
+        .map(|f| {
+            let abs = std::fs::canonicalize(f).unwrap_or_else(|_| f.clone());
+            // A file nothing measured is assumed to cost the average of the
+            // ones that were, which keeps a new file from being free.
+            known.get(&abs.to_string_lossy().to_string()).copied().unwrap_or(-1.0)
+        })
+        .collect()
+}
+
+/// The boundaries of each shard's block, chosen so the blocks cost the same
+/// rather than hold the same number of files.
+///
+/// Blocks rather than every n-th file, because concatenating them has to be
+/// the file order a single run would have used: that is what makes a sharded
+/// report the unsharded one. What the timings change is only where the cuts
+/// fall.
+pub fn blocks(costs: &[f64], shards: usize) -> Vec<(usize, usize)> {
+    let n = costs.len();
+    if shards <= 1 || n == 0 {
+        return vec![(0, n)];
+    }
+    let seen: Vec<f64> = costs.iter().copied().filter(|c| *c >= 0.0).collect();
+    let avg = if seen.is_empty() { 1.0 } else { seen.iter().sum::<f64>() / seen.len() as f64 };
+    let w: Vec<f64> = costs.iter().map(|c| if *c < 0.0 { avg } else { *c }).collect();
+    let total: f64 = w.iter().sum();
+    let want = total / shards as f64;
+    let mut out = Vec::new();
+    let mut lo = 0usize;
+    let mut acc = 0.0;
+    for (i, c) in w.iter().enumerate() {
+        acc += c;
+        let left = shards - out.len();
+        // Every shard after this one still needs a file, so the cut cannot
+        // take them all.
+        let must_stop = n - (i + 1) == left - 1;
+        if (acc >= want && left > 1 && i + 1 < n) || must_stop {
+            out.push((lo, i + 1));
+            lo = i + 1;
+            acc = 0.0;
+            if out.len() == shards - 1 {
+                break;
+            }
+        }
+    }
+    if lo < n {
+        out.push((lo, n));
+    }
+    out
+}
+
 /// How many shards to divide the files between when nothing said.
 ///
 /// One per core, capped by the file count: a shard with no file in it costs a
 /// process and reports nothing. One file is one shard, which is also what
 /// makes `tsllvm test one.test.ts` behave exactly as running it does.
-pub fn default_shards(files: usize) -> usize {
+///
+/// And capped again by what there is to divide. A process costs about what a
+/// small suite's tests do, so twenty of them for three milliseconds of work is
+/// twenty spawns to save nothing; below the floor the run is one process,
+/// which also streams its output rather than buffering it. The floor is read
+/// off the last run, so the first one still fans out and the second knows
+/// better.
+pub fn default_shards(files: usize, measured: f64) -> usize {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    cores.min(files).max(1)
+    let by_core = cores.min(files).max(1);
+    if measured <= 0.0 {
+        return by_core;
+    }
+    // A shard is worth having once it has more work in it than a spawn costs,
+    // which is about a millisecond here. Ten of those is the floor: below it
+    // the whole run is shorter than the fan-out it would pay for.
+    if measured < 10.0 {
+        return 1;
+    }
+    by_core.min((measured / 10.0).ceil() as usize).max(1)
 }
 
 /// The flags `tsllvm test` reads itself, split from the ones every shard gets.

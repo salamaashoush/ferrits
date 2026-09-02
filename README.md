@@ -150,10 +150,22 @@ Most of node's figure is the boot: `node -e ''` alone is 10 ms and node spawns
 a process per test file. Bun does not spawn. This does neither. Every
 discovered file is compiled into **one** binary, so there is no per-file
 process and no engine in any of them, and that binary is then run once per
-shard with the files divided between the shards. Sharding is nearly free
-precisely because the thing being started is not an engine: a shard that starts
-in under a millisecond can be made per core without the spawn costing more than
-the tests it runs.
+shard with the files divided between the shards.
+
+The shards are chosen from what the last run measured, not from the file count.
+Eight files that each wait 60 ms:
+
+```
+one shard, in order   484 ms
+node --test           134 ms
+tsllvm test            64 ms      the eight overlap, so it costs about one
+```
+
+And a suite with nothing in it to divide is not divided: below the floor the
+whole run is shorter than the fan-out it would pay for, so it stays one process
+and streams its output as it goes. The boundaries stay contiguous blocks of the
+file list whatever the timings say, which is what keeps a sharded report
+identical to an unsharded one, byte for byte.
 
 The binary is cached under `~/.cache/tsllvm/test`, keyed on every source the
 loader reached plus the compiler's own runtime stamp. A second run pays the

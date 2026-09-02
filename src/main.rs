@@ -162,10 +162,12 @@ fn main() {
                 Ok(e) => e,
                 Err(e) => fail(&e),
             };
-            let shards = want_shards.unwrap_or_else(|| testrun::default_shards(files.len()));
             plan = Some(testrun::Plan {
+                files,
                 exe: PathBuf::new(),
-                shards,
+                // Settled once the binary is named, the floor coming from what
+                // the last run of it measured.
+                shards: want_shards.unwrap_or(0),
                 reporter,
                 args: forward,
             });
@@ -348,6 +350,11 @@ fn main() {
         let root = cache_root().join("test");
         let _ = std::fs::create_dir_all(&root);
         p.exe = testrun::cached(&testrun::graph_stamp(&graph), &root);
+        if p.shards == 0 {
+            let costs = testrun::read_timings(&testrun::timings_path(&p.exe), &p.files);
+            let measured: f64 = costs.iter().filter(|c| **c >= 0.0).sum();
+            p.shards = testrun::default_shards(p.files.len(), measured);
+        }
         if p.exe.is_file() {
             std::process::exit(testrun::run(p));
         }

@@ -1616,9 +1616,20 @@ one at a time unless something asks for more.
 **A shard is a contiguous block of files, where node's `--test-shard` takes
 every n-th.** Blocks are what make the sharded report identical to the
 unsharded one: concatenating them is the file order a single run would have
-used, so a test's own `console.log` lands where node puts it. Round-robin
-exists to balance a CI matrix across machines and blocks balance as well for
-files of the same order of size on one machine.
+used, so a test's own `console.log` lands where node puts it.
+
+**Where the cuts fall comes from what the last run measured**, kept beside the
+binary as one line per file. Files divide evenly by count and never by work,
+and a block that costs the same as its neighbours is the whole point of having
+them. A file nothing has measured is assumed to cost the average, so a new one
+is not free and the first run still fans out per core. Eight files that each
+wait 60 ms are 484 ms in one shard, 134 under `node --test`, and 64 here.
+
+**And a run with nothing to divide is not divided.** A process costs about what
+a small suite's tests do, so twenty of them for three milliseconds of work is
+twenty spawns to save nothing. Below the floor the run is one process, which
+also streams its lines as they are written rather than buffering them for a
+stitch that has nothing to join.
 
 **The report is written per file rather than per run.** Node runs each file in
 a process of its own and prints what that file said before starting the next,

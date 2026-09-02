@@ -240,6 +240,11 @@ class Options {
   /// about: a file run on its own is in no shard and node's is `undefined`
   /// there too.
   sharded: boolean;
+  /// The block of the file list this shard owns, where the parent named one
+  /// outright rather than asking for an equal share.
+  lo: number;
+  hi: number;
+  ranged: boolean;
   /// Set by `tsllvm test` when this process is one of several: the summary is
   /// left to the parent, which sums what every shard counted.
   child: boolean;
@@ -253,6 +258,9 @@ class Options {
     this.shard = 0;
     this.shards = 1;
     this.sharded = false;
+    this.lo = 0;
+    this.hi = 0;
+    this.ranged = false;
     this.child = false;
   }
 }
@@ -277,6 +285,17 @@ function options(): Options {
         o.shard = Number(both[0]!);
         o.shards = Number(both[1]!);
         o.sharded = true;
+      }
+    } else if (arg.startsWith("--test-shard-range=")) {
+      // The parent's own way of naming a shard, which `--test-shard=i/n`
+      // cannot: equal blocks divide the files evenly and the work is not
+      // even. What it passes instead is the block itself, chosen from what
+      // the last run measured.
+      const both = valueOf(arg, "--test-shard-range").split(":");
+      if (both.length === 2) {
+        o.lo = Number(both[0]!);
+        o.hi = Number(both[1]!);
+        o.ranged = true;
       }
     } else if (arg === "--test-shard-child") {
       o.child = true;
@@ -307,17 +326,19 @@ function selected(n: Node, o: Options, anyOnly: boolean): boolean {
     if (n.kind === TEST && !n.only && !hasOnlyAncestor(n)) { return false; }
   }
   if (o.pattern !== "" && n.kind === TEST) {
-    const re = new RegExp(o.pattern);
-    if (!re.test(n.full())) { return false; }
+    // Compiled once for the run. Built here it was compiled again for every
+    // node the walk looked at, which is a parse and an allocation per test.
+    if (pattern !== null && !pattern.test(n.full())) { return false; }
   }
   return true;
 }
 
 /// Whether this shard is the one that owns the node's file.
 function mine(n: Node, o: Options): boolean {
-  if (o.shards <= 1) { return true; }
+  if (!o.ranged && o.shards <= 1) { return true; }
   const i = fileList.indexOf(n.file);
   const at = i < 0 ? 0 : i;
+  if (o.ranged) { return at >= o.lo && at < o.hi; }
   const lo = Math.floor(((o.shard - 1) * fileList.length) / o.shards);
   const hi = Math.floor((o.shard * fileList.length) / o.shards);
   return at >= lo && at < hi;
@@ -461,6 +482,7 @@ async function runTest(n: Node, o: Options): Promise<void> {
 /// number of nodes.
 let anyOnly = false;
 let fileList: string[] = [];
+let pattern: RegExp | null = null;
 
 async function runSuite(n: Node, o: Options): Promise<void> {
   const started = performance.now();
@@ -549,6 +571,7 @@ async function start(): Promise<void> {
   if (o.sharded) { setWorker(o.shard); }
   anyOnly = o.onlyMode && anyOnlyIn(root);
   fileList = fileOrder();
+  pattern = o.pattern === "" ? null : new RegExp(o.pattern);
 
   const began = performance.now();
   const write = (parts: string[]): void => { process.stdout.write(parts.join("")); };
@@ -571,7 +594,16 @@ async function start(): Promise<void> {
     if (o.child && g.length > 0 && mine(g[0]!, o)) {
       process.stdout.write(`##tsllvm-file ${g[0]!.file}\n`);
     }
+    const fileBegan = performance.now();
     await runSuite(holder, o);
+    // What this file cost, for the parent to keep. A shard is a block of the
+    // file list and the blocks are chosen from these, so files divide by the
+    // work in them rather than by how many there are.
+    if (o.child && g.length > 0 && mine(g[0]!, o)) {
+      process.stdout.write(
+        `##tsllvm-time ${performance.now() - fileBegan} ${g[0]!.file}\n`,
+      );
+    }
     // A file this shard owns and whose tests the flags all took away is
     // reported as the file: node runs each one as a subtest of its own and
     // says so where there is nothing under it to say instead. A file another
