@@ -393,6 +393,39 @@ impl<'a> Builder<'a> {
             return Ok(v);
         }
 
+        // `x[Symbol.iterator]()`. The checker resolved it to the member the
+        // name stands for; this reaches that member the way any other method
+        // call does, so there is no second dispatch for it.
+        if let Expression::ComputedMemberExpression(m) = &c.callee {
+            if let Expression::StaticMemberExpression(k) = &m.expression {
+                if let Some(name) = crate::infer::well_known_symbol(k) {
+                    let (rv, rt, rr) = self.expr(&m.object)?;
+                    let recv = self.materialise(rv, rt.clone(), rr);
+                    let Ty::Class(cls) = rt.inner().clone() else {
+                        return err(self.file, m.span, format!("`{rt}` has no `[{}]`",
+                            crate::infer::symbol_spelling(name)));
+                    };
+                    let member = crate::infer::VSlot::Method(name.to_string());
+                    let Some(sig) =
+                        self.a.classes.get(&cls).and_then(|ci| ci.methods.get(name)).cloned()
+                    else {
+                        return err(self.file, m.span, format!("`{cls}` has no `[{}]`",
+                            crate::infer::symbol_spelling(name)));
+                    };
+                    let mut args = vec![recv.clone()];
+                    args.extend(self.args_for(c, &sig)?);
+                    self.pad_and_count(&mut args, &sig, c.arguments.len());
+                    let func = match self.virtual_slot(&cls, &member) {
+                        Some(slot) => Callee::Virtual { recv, class: cls.clone(), slot },
+                        None => Callee::Static(
+                            self.exact_impl(&cls, &member).unwrap_or_else(|| sig.ll_name.clone()),
+                        ),
+                    };
+                    let rv = self.call_with(func, args, ty.clone(), repr);
+                    return Ok((rv, ty, repr));
+                }
+            }
+        }
         if let Expression::StaticMemberExpression(m) = &c.callee {
             let prop = m.property.name.as_str().to_string();
             if matches!(&m.object, Expression::Super(_)) {

@@ -2581,6 +2581,36 @@ impl<'a> Infer<'a> {
         Some(sig.ret)
     }
 
+    /// `x[Symbol.iterator]()`, as the member call it is.
+    ///
+    /// Only a class of the program's own answers one: a builtin's iteration is
+    /// the runtime's and has no member here to name, which is a refusal rather
+    /// than a lookup that quietly finds nothing.
+    fn tc_symbol_call(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        object: &'a Expression<'a>,
+        name: &str,
+        span: Span,
+    ) -> Ty {
+        let recv = self.tc_expr(object, None);
+        let shown = crate::infer::symbol_spelling(name);
+        let Ty::Class(cls) = recv.inner().clone() else {
+            self.err(
+                span,
+                format!("`{}` has no `[{shown}]` to call", self.a.show(recv.inner())),
+            );
+            return Ty::Num;
+        };
+        let Some(sig) = self.a.classes.get(&cls).and_then(|ci| ci.methods.get(name)).cloned() else {
+            self.err(span, format!("`{cls}` has no `[{shown}]`"));
+            return Ty::Num;
+        };
+        let what = format!("`{cls}[{shown}]`");
+        let out = sig_result(&sig);
+        self.tc_call_args_min(c, &sig.params, sig.min_args, out, &what)
+    }
+
     pub(super) fn tc_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
         // `this.#m(...)`. A private member is reachable only from inside the
         // class that declares it, so the call is exact and needs none of the
@@ -2605,6 +2635,17 @@ impl<'a> Infer<'a> {
                 );
             }
             return self.tc_call_args_min(c, &sig.params, sig.min_args, sig.ret, &what);
+        }
+        // `x[Symbol.iterator]()`, which is the same member `*[Symbol.iterator]()`
+        // declares, written the way the specification writes it. A symbol is
+        // not a value here, so the index is read rather than typed and what is
+        // left is the method call it already was.
+        if let Expression::ComputedMemberExpression(m) = &c.callee {
+            if let Expression::StaticMemberExpression(k) = &m.expression {
+                if let Some(name) = crate::infer::well_known_symbol(k) {
+                    return self.tc_symbol_call(c, &m.object, name, m.span);
+                }
+            }
         }
         if matches!(&c.callee, Expression::Super(_)) {
             // `super(...)` runs the base constructor on the same object.

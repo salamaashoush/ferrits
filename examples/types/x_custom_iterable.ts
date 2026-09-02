@@ -48,6 +48,13 @@ function walk(n: Names): string {
 }
 console.log(walk(new Names()), walk(new Loud()));
 
+// The member called by name, which is the same call `for...of` makes: a symbol
+// is not a value here, so `[Symbol.iterator]` is read rather than evaluated
+// wherever it is written, and a call through it reaches the member the
+// declaration filed.
+const walked = new Range(3)[Symbol.iterator]();
+console.log(walked.next().value, walked.next().value);
+
 // A spread is the same walk with a push instead of a body, so a generator and
 // a class that declares one are both spread by the member `for...of` reads.
 // Drained a step at a time rather than snapshotted: a generator may be endless,

@@ -5220,15 +5220,31 @@ pub fn prop_name(key: &PropertyKey<'_>) -> Option<String> {
         //
         // Every other computed name is refused, and has to be: a member whose
         // name is not known until the program runs has no slot to be at.
-        PropertyKey::StaticMemberExpression(m) if m.object.is_specific_id("Symbol") => {
-            match m.property.name.as_str() {
-                "iterator" => Some(ITERATOR.to_string()),
-                "asyncIterator" => Some(ASYNC_ITERATOR.to_string()),
-                _ => None,
-            }
-        }
+        PropertyKey::StaticMemberExpression(m) => well_known_symbol(m).map(str::to_string),
         _ => None,
     }
+}
+
+/// The member a `Symbol.x` names, where it names one this compiler reads.
+///
+/// `*[Symbol.iterator]()` as a declaration and `x[Symbol.iterator]()` as a
+/// call are one member spelled twice, and neither evaluates anything: a symbol
+/// is not a value here, so the expression is read rather than typed.
+pub fn well_known_symbol(m: &oxc_ast::ast::StaticMemberExpression<'_>) -> Option<&'static str> {
+    if !m.object.is_specific_id("Symbol") {
+        return None;
+    }
+    match m.property.name.as_str() {
+        "iterator" => Some(ITERATOR),
+        "asyncIterator" => Some(ASYNC_ITERATOR),
+        _ => None,
+    }
+}
+
+/// How a well-known symbol's member is written back to the reader, which is
+/// the source spelling rather than the name it is filed under.
+pub fn symbol_spelling(name: &str) -> String {
+    format!("Symbol.{}", name.trim_start_matches('@'))
 }
 
 /// The name `[Symbol.iterator]` is declared and looked up under.
