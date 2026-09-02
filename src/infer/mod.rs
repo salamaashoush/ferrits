@@ -404,6 +404,19 @@ impl Analysis {
             // The depth bound alone stopped at three levels of that, which for
             // one `found Date` was two hundred characters of context.
             Ty::Sum(i) if self.cell_sum == Some(*i) && d > 0 => f.write_str("..."),
+            // `object` is a sum of `unknown`'s non-primitive tags, and the box
+            // among them has no spelling of its own: printing the members gave
+            // `unknown[] | Record<string, unknown> | unknown` for a type the
+            // program wrote one word for, which names nothing a reader can act
+            // on. The box in a member list is what says it is this type.
+            Ty::Sum(i)
+                if self
+                    .sums
+                    .get(*i as usize)
+                    .is_some_and(|s| s.members.contains(&Ty::Described)) =>
+            {
+                f.write_str("object")
+            }
             Ty::Sum(i) => match self.sums.get(*i as usize) {
                 Some(s) if d < 3 => {
                     for (n, m) in s.members.iter().enumerate() {
