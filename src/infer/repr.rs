@@ -177,8 +177,8 @@ impl<'a> Infer<'a> {
                         }
                     };
                     let Some(sig) = self.a.fns.get(&name).cloned() else { continue };
-                    self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                     let prev = self.cur_fn.replace(FnKey::Free(name));
+                    self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                     if let Some(b) = &f.body {
                         for s in &b.statements {
                             self.rp_stmt(s);
@@ -210,10 +210,27 @@ impl<'a> Infer<'a> {
                 let ir = self.rp_expr(init);
                 if let BindingPattern::BindingIdentifier(id) = &p.pattern {
                     if let Some(sym) = self.binding_sym(id) {
-                        if ir == Repr::F64 && ty.is_num() {
+                        // `inner()`, because the representation of a
+                        // parameter is about its payload and not about
+                        // whether it is there. A default puts the absence in
+                        // the ABI type, so `is_num` answers false for
+                        // `Opt(Num)` and `(n: number = 0.5) => n * 4` never
+                        // demoted: the fraction was truncated to `0`. The two
+                        // field paths already read it this way.
+                        if ir == Repr::F64 && ty.inner().is_num() {
                             self.demote_var(sym);
                         }
                     }
+                }
+                // Outside the binding-identifier test, because a destructured
+                // parameter has a default too and the slot is the same one.
+                if ir == Repr::F64 && ty.inner().is_num() {
+                    let i = params
+                        .items
+                        .iter()
+                        .position(|q| std::ptr::eq(q, p))
+                        .unwrap_or(0);
+                    self.demote_param(i, Repr::F64);
                 }
             }
             // `function area({ x, y }: Point)` binds each name to a field, so
@@ -240,7 +257,7 @@ impl<'a> Infer<'a> {
             }
             let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
             let Some(s) = self.binding_sym(id) else { continue };
-            if ty.is_num() && *r == Repr::F64 && !abi_free {
+            if ty.inner().is_num() && *r == Repr::F64 && !abi_free {
                 self.a.var_repr.insert(s, Repr::F64);
             }
         }
@@ -278,8 +295,8 @@ impl<'a> Infer<'a> {
                 .filter_map(|t| t.as_fn())
                 .find(|f| f.node_id() == inst.node);
             if let Some(f) = found {
-                self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                 let prev = self.cur_fn.replace(FnKey::Free(inst.key.clone()));
+                self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                 if let Some(b) = &f.body {
                     for st in &b.statements {
                         self.rp_stmt(st);
@@ -352,10 +369,10 @@ impl<'a> Infer<'a> {
             let save_scope = self.scope;
             self.file = inst.file;
             self.scope = inst.scope;
-            self.bind_param_reprs(&m.value.params, &sig.params, &sig.param_repr);
             let prev = self
                 .cur_fn
                 .replace(FnKey::Method(inst.class.clone(), inst.member.clone()));
+            self.bind_param_reprs(&m.value.params, &sig.params, &sig.param_repr);
             for s in &b.statements {
                 self.rp_stmt(s);
             }
@@ -401,8 +418,8 @@ impl<'a> Infer<'a> {
                 // A generic static is one body per set of type arguments, and
                 // `rp_fn_instances` is what walks those.
                 let Some(sig) = self.a.fns.get(&key).cloned() else { continue };
-                self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                 let prev = self.cur_fn.replace(FnKey::Free(key));
+                self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                 if let Some(b) = &f.body {
                     for st in &b.statements {
                         self.rp_stmt(st);
@@ -453,8 +470,8 @@ impl<'a> Infer<'a> {
                     else {
                         continue;
                     };
-                    self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                     let prev = self.cur_fn.replace(FnKey::Method(cname.clone(), mname.clone()));
+                    self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                     if let Some(b) = &f.body {
                         for s in &b.statements {
                             self.rp_stmt(s);
@@ -490,10 +507,10 @@ impl<'a> Infer<'a> {
                     // 0.25. A method reading the same field was right, which is
                     // what made it look like a getter problem rather than a
                     // pass that was never run.
-                    self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                     let prev = self
                         .cur_fn
                         .replace(FnKey::Method(cname.clone(), format!("$acc.{pname}")));
+                    self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                     if let Some(b) = &f.body {
                         for st in &b.statements {
                             self.rp_stmt(st);
@@ -610,6 +627,49 @@ impl<'a> Infer<'a> {
             .and_then(|sh| sh.field(field))
             .map(|(_, f)| f.repr)
             .unwrap_or(Repr::F64)
+    }
+
+    /// The declared representation of one parameter, demoted.
+    ///
+    /// `demote_var` moves the local the body reads; this moves the slot the
+    /// caller writes and the default is stored into. A `function f(n: number =
+    /// 0.25)` called as `f()` stored the default into an `i64` parameter and
+    /// answered `0`, because nothing carried "this default is a fraction" from
+    /// the initializer to the signature. The shape is `demote_ret`'s, one
+    /// index along.
+    fn demote_param(&mut self, i: usize, r: Repr) {
+        if r != Repr::F64 {
+            return;
+        }
+        let slot: Option<&mut Repr> = match self.cur_fn.clone() {
+            Some(FnKey::Free(n)) => {
+                self.a.fns.get_mut(&n).and_then(|f| f.param_repr.get_mut(i))
+            }
+            Some(FnKey::Method(c, m)) => {
+                let key = m.strip_prefix("$acc.").map(str::to_string);
+                match key {
+                    Some(pk) => self
+                        .a
+                        .classes
+                        .get_mut(&c)
+                        .and_then(|ci| ci.getters.get_mut(&pk))
+                        .and_then(|f| f.param_repr.get_mut(i)),
+                    None => self
+                        .a
+                        .classes
+                        .get_mut(&c)
+                        .and_then(|ci| ci.methods.get_mut(&m))
+                        .and_then(|f| f.param_repr.get_mut(i)),
+                }
+            }
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            if *slot != Repr::F64 {
+                *slot = Repr::F64;
+                self.changed = true;
+            }
+        }
     }
 
     fn demote_ret(&mut self, r: Repr) {

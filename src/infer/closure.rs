@@ -234,7 +234,7 @@ impl<'a> Infer<'a> {
                     }
                 },
             };
-            match &p.initializer {
+            let t = match &p.initializer {
                 Some(init) => {
                     // The default has to fit the parameter, which nothing
                     // checked: `(n: number = "x") => n` was accepted and the
@@ -247,9 +247,30 @@ impl<'a> Infer<'a> {
                     let got = self.in_param_default(init, Some(&t));
                     self.check_assign(init.span(), &got, &t);
                     binds.push(t.clone().without_undef());
+                    // And the absence goes into the ABI, which is the half the
+                    // comment above promises and only the hint used to supply.
+                    // `(n = 5)` got it from the contextual `number | undefined`;
+                    // `(n: number = 5)` was the annotation and nothing else, so
+                    // the slot could not hold an absence, `is_nullish` folded to
+                    // false, the default was never applied and the `0` the call
+                    // site padded with was read as a number somebody wrote.
+                    t.opt_with(Nullish::UNDEF)
                 }
-                None => binds.push(t.clone()),
-            }
+                // `b?: number` is the same promise a default makes about the
+                // call site and a different one about the body: the caller may
+                // leave it off and the body has to test. Only the annotation
+                // was read here, so the slot could not hold an absence and
+                // `a + (b ?? 100)` read the `0` the call padded with.
+                None if p.optional => {
+                    let t = t.opt_with(Nullish::UNDEF);
+                    binds.push(t.clone());
+                    t
+                }
+                None => {
+                    binds.push(t.clone());
+                    t
+                }
+            };
             ptys.push(t);
         }
         // JavaScript callbacks routinely ignore trailing parameters. The
@@ -385,6 +406,13 @@ impl<'a> Infer<'a> {
             l.captures = caps;
             l.captures_this = takes_this;
         }
-        Ty::Fn(Box::new(crate::ty::FnTy::new(ptys, outer_ret)))
+        // A parameter with a default or a `?` is one a call may leave off, and
+        // the count is the only thing that says so: `b?: string` and
+        // `b: string | undefined` are one `Ty` and `params` cannot tell them
+        // apart. A named function has read this since `collect_fns`; a lambda
+        // answered `params.len()`, so `f()` on `(n: number = 5) => n * 2` was
+        // refused for taking too few.
+        let min = crate::infer::decl::type_min_args(params, ptys.len());
+        Ty::Fn(Box::new(crate::ty::FnTy::with_min(ptys, outer_ret, min)))
     }
 }
