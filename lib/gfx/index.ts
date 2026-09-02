@@ -80,8 +80,16 @@ export type { TextResult, ValueResult, DropdownResult, ListResult, TabResult } f
 
 // The plain structs raylib carries that this layer does not wrap in a class of
 // its own: `Ray`, `BoundingBox`, `RayCollision`, `NPatchInfo`, `Transform`.
+// The plain structs raylib carries that this layer does not wrap in a class of
+// its own. `Wave`, `Sound`, `Music`, `Texture`, `Image`, `Font`, `Shader`,
+// `Model`, `Mesh` and `RenderTexture` are deliberately **not** here: each has a
+// class above it, and re-exporting the raw one under the same name would
+// shadow it. `examples/gfx/tetris.ts` is what caught that -- it calls
+// `Wave.fromMemory`, which the raw struct does not have.
 export {
   Ray, BoundingBox, RayCollision, NPatchInfo, Transform, MaterialMap,
+  AutomationEvent, AutomationEventList, VrDeviceInfo, VrStereoConfig,
+  GlyphInfo, ModelAnimation, ModelSkeleton, BoneInfo, FilePathList,
 } from "./raw/types";
 
 // raylib's enumerations, for the arguments that are one: pixel formats,

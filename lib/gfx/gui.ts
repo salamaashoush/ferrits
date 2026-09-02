@@ -40,33 +40,34 @@ export const enum Result {
   TabClose = 4,
 }
 
-// The bits a control sets. Named here because reading a return as a value
-// rather than as a mask is a wrong answer that looks like a right one: a
-// selection change read as a tab close, and a keystroke read as a click into
-// the field.
+// The bits a control sets.
+//
+// One control sets more than one: `GuiTabBarEx` reports a selection change and
+// a close request on different bits, and reading its return as a value made a
+// mere change look like a close. Every other control here sets exactly one, so
+// the masks below read the same as `!== 0` would; they are written as masks
+// anyway, because which of these is true is raygui's to change and a `!== 0`
+// that is right by accident says nothing about why.
 const PRESSED = 1;
 const CHANGED = 2;
 const TAB_CLOSE = 4;
 
 /// A text field's answer.
 ///
-/// Two bits, not one. raygui reports a keystroke and a click into or out of
-/// the field with different ones, and reading the return as a value rather
-/// than as a mask made every character typed look like a click: a field bound
-/// that way left edit mode on the first letter.
+/// One bit, and that is raygui's doing rather than a simplification here: every
+/// `RESULT_CHANGED` in `GuiTextBox` is commented out in the vendored source, so
+/// it reports a click into or out of the field and says nothing about a
+/// keystroke. Reading the text is how a program sees an edit.
 export interface TextResult {
   text: string;
   /// The field was clicked into or out of, which is what toggles edit mode.
   toggled: boolean;
-  /// The text changed this frame.
-  changed: boolean;
 }
 
-/// A number field's answer, on the same two bits.
+/// A number field's answer, on the same one bit.
 export interface ValueResult {
   value: number;
   toggled: boolean;
-  changed: boolean;
 }
 
 /// A dropdown's answer: which item, and whether it is open.
@@ -249,13 +250,13 @@ class Gui {
           edit: boolean): ValueResult {
     I[0] = value;
     const r = raw.guiSpinner(bounds, text, I, min, max, edit);
-    return { value: I[0]!, toggled: (r & PRESSED) !== 0, changed: (r & CHANGED) !== 0 };
+    return { value: I[0]!, toggled: (r & PRESSED) !== 0 };
   }
   valueBox(bounds: Rectangle, text: string, value: number, min: number, max: number,
            edit: boolean): ValueResult {
     I[0] = value;
     const r = raw.guiValueBox(bounds, text, I, min, max, edit);
-    return { value: I[0]!, toggled: (r & PRESSED) !== 0, changed: (r & CHANGED) !== 0 };
+    return { value: I[0]!, toggled: (r & PRESSED) !== 0 };
   }
 
   // ------------------------------------------------------------------- text
@@ -264,11 +265,7 @@ class Gui {
   /// place; `TextBuffer` below is what to keep one in.
   textBox(bounds: Rectangle, buffer: TextBuffer, edit: boolean): TextResult {
     const r = raw.guiTextBox(bounds, buffer.bytes, buffer.capacity, edit);
-    return {
-      text: buffer.text,
-      toggled: (r & PRESSED) !== 0,
-      changed: (r & CHANGED) !== 0,
-    };
+    return { text: buffer.text, toggled: (r & PRESSED) !== 0 };
   }
 
   // ------------------------------------------------------------------ lists

@@ -45,6 +45,16 @@ out=$("$BIN" run "$@" examples/gfx/coexist.ts 2>&1) || {
 echo "$out" | grep -vE '^(INFO|WARNING):|^ +> '
 echo "$out" | grep -q '^coexist: ok$'
 
+# And the controls respond. `golden.ts` checks the marshalling and `coexist.ts`
+# the timing; neither says whether a click does anything. raylib's automation
+# events set the input state directly, so this clicks its own buttons.
+out=$("$BIN" run "$@" benchmarks/gfx/interact.ts 2>&1) || {
+  echo "$out"
+  exit 1
+}
+echo "$out" | grep -vE '^(INFO|WARNING):|^ +> '
+echo "$out" | grep -q '^interact: ok$'
+
 # And the examples still type-check. They are the only programs written against
 # the shaped layer rather than the table, so a signature that changes under
 # them is a change nothing else here would notice: `draw.text` took the raw
