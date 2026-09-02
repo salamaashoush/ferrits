@@ -822,13 +822,9 @@ impl FnTy {
         FnTy { min_args: params.len(), params, ret, rest: false }
     }
 
-    pub fn with_min(params: Vec<Ty>, ret: Ty, min_args: usize) -> FnTy {
-        FnTy { params, ret, min_args, rest: false }
-    }
-
-    /// The same, for a parameter list whose last entry is a rest. Written out
-    /// at the three places that read a `FormalParameters`, so nothing else has
-    /// to know the flag exists.
+    /// For a parameter list read off the source, which is the only place that
+    /// knows either of these: how few arguments a call may pass, and whether
+    /// the last parameter collects the rest of them.
     pub fn with_rest(params: Vec<Ty>, ret: Ty, min_args: usize, rest: bool) -> FnTy {
         FnTy { params, ret, min_args, rest }
     }
