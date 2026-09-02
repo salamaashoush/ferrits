@@ -2004,7 +2004,18 @@ impl<'a> Infer<'a> {
             return Ty::Fn(Box::new(crate::ty::FnTy::new(sg.params, sg.ret)));
         }
         if let Some(entry) = crate::api::find(class, prop) {
-            self.err(span, format!("`{class}.{prop}` is declared but not implemented yet"));
+            // Only where the table says so. This used to fire for every member
+            // it found, so a class that is also a surface reported its built
+            // members as unimplemented: `Error.isError` is a line in
+            // `src/api/error.rs` and no static method here, and read rather
+            // than called it answered a refusal it had outgrown.
+            let why = entry.lower.unbuilt(class, prop).unwrap_or_else(|| {
+                // Built, and reached without a call. A builtin as a value is
+                // the refusal that belongs here, and it is the one every other
+                // surface gives for the same expression.
+                format!("`{class}.{prop}` is not supported")
+            });
+            self.err(span, why);
             return (entry.ret)(&Ty::Void);
         }
         self.err(span, format!("`{class}` has no static `{prop}`"));

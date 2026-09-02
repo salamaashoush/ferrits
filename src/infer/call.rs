@@ -2804,6 +2804,15 @@ impl<'a> Infer<'a> {
                     return self.tc_generic_call(c, &g);
                 }
                 let Some(sg) = self.a.static_method(&cls, &prop) else {
+                    // A class the compiler synthesised can also be a surface
+                    // in the table: `Error` is both, so `Error.isError` has a
+                    // line in `src/api/error.rs` and no static method here.
+                    // Without this the table half was unreachable, and every
+                    // member of it answered "declared but not implemented"
+                    // whether or not it was built.
+                    if crate::api::find(&cls, &prop).is_some() {
+                        return self.tc_surface_call(&cls, &prop, c, m.span);
+                    }
                     return self.static_member_ty(&cls, &prop, m.span);
                 };
                 let what = format!("`{cls}.{prop}`");

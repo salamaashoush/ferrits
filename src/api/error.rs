@@ -7,7 +7,10 @@ use super::*;
 
 members! {
     "Error" {
-        fn isError(Str) -> Bool = Lower::Todo;
+        // Every type there is, which is why the parameter is `_`: a program
+        // asks this of a value it has not narrowed, and `Str` would have made
+        // the question unaskable of anything else.
+        fn isError(_) -> Bool = Lower::Custom(crate::build::lower::error::is_error);
         fn captureStackTrace(Str) -> Void = Lower::Todo;
     }
 }

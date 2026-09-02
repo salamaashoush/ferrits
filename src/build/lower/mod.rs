@@ -89,6 +89,7 @@ pub mod regex;
 pub mod console;
 pub mod crypto;
 pub mod date;
+pub mod error;
 pub mod event;
 pub mod fs;
 pub mod globals;

@@ -499,6 +499,13 @@ impl<'a> Builder<'a> {
                     }
                 }
                 let Some(sig) = self.a.static_method(&cls, &prop) else {
+                    // The other half of the same fall-through `infer` takes: a
+                    // synthesised class that is also a surface reaches its
+                    // table members here rather than dead-ending on a static
+                    // method it was never going to have.
+                    if crate::api::find(&cls, &prop).is_some() {
+                        return self.static_table_call(c, &cls, &prop, ty, repr);
+                    }
                     return err(self.file, m.span, format!("`{cls}` has no static `{prop}`"));
                 };
                 return self.call_free(&sig, c, ty, repr);
