@@ -36,6 +36,15 @@ members! {
             Lower::Custom(crate::build::lower::httpc::client_request);
         opt1 get(Str, _) -> ClientRequest =
             Lower::Custom(crate::build::lower::httpc::client_request);
-        prop globalAgent() -> _ = Lower::Todo;
+        // Node's `Agent` is a socket pool with a keep-alive policy on it, and
+        // `globalAgent` is the process-wide one every request shares. There is
+        // a pool here and `runtime/httpc.c` owns it; what node's object adds is
+        // the knobs, and a program that read `maxSockets` off this and set it
+        // would be told a number that decided nothing.
+        prop globalAgent() -> _ = Lower::Refused(
+            "node's `Agent` is a connection pool a program tunes through \
+             `maxSockets`, `keepAlive` and the rest. `runtime/httpc.c` keeps the \
+             pool here and does not take those settings, so an object answering \
+             them would report numbers that decided nothing");
     }
 }

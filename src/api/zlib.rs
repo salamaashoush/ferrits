@@ -7,16 +7,38 @@
 //! that one call with the constants filled in, which is why there are three
 //! helpers here rather than eighteen.
 //!
-//! Brotli is not among them. zlib-ng is deflate and its framings; brotli is a
-//! second library with a second format, and a `brotliCompressSync` that
-//! answered a gzip stream would be the divergence this project exists to
-//! refuse. It is declared and refused by name.
+//! Brotli and zstd are not among them, and the refusal is a measurement rather
+//! than a shrug. zlib-ng is deflate and its framings; each of the other two is
+//! a second library carrying a second format, and built on this machine the way
+//! everything under `runtime/vendor/` is built, brotli's encoder and decoder
+//! come to 963,824 bytes over 35 translation units and zstd's to 583,296 over
+//! 26 plus a file of x86-64 assembly. zlib-ng costs a program 65,000 bytes: a
+//! `node:zlib` program is 109,080 against a 44,080-byte floor. So brotli is
+//! about fifteen zlib-ngs and zstd about nine, for formats nothing in this
+//! project's own path speaks; `runtime/vendor/NOTICE` is where a change of mind
+//! would have to argue with those numbers.
+//!
+//! A `brotliCompressSync` that answered a gzip stream would be the divergence
+//! this project exists to refuse, so each name says what it is instead.
 //!
 //! The measurement that chose zlib-ng over zlib is in `runtime/vendor/NOTICE`:
 //! on 4 MB of HTTP-shaped text at level 6, 84.4 MB/s deflating against 64.2 and
 //! 2,537 MB/s inflating against 1,155, at the same ratio.
 
 use super::*;
+
+/// What the two families would cost, said once because six lines say it.
+const BROTLI: &str = "brotli is a second library and a second format. Measured \
+     on this machine, its encoder and decoder are 963,824 bytes linked over 35 \
+     translation units, which is about fifteen times what zlib-ng costs a \
+     program here (65,000 bytes, a whole `node:zlib` program being 109,080 \
+     against a 44,080-byte floor). `gzipSync` is the one this build has";
+
+const ZSTD: &str = "zstd is a second library and a second format. Measured on \
+     this machine, compress and decompress are 583,296 bytes linked over 26 \
+     translation units plus one file of x86-64 assembly, which is about nine \
+     times what zlib-ng costs a program here. `gzipSync` is the one this build \
+     has";
 
 /// The three lowerings, named once because eighteen lines name them.
 const SYNC: Lower = Lower::Custom(crate::build::lower::zlib::sync);
@@ -78,15 +100,20 @@ members! {
         opt1 unzip(Bytes, Opts) -> _ from promise_ty = ASYNC;
         opt0 createUnzip(Opts) -> _ from stream_ty = MAKE;
 
-        // Declared and not built. Brotli and zstd are each a second library
-        // with a second format, and a name that answered a deflate stream
-        // instead would be a divergence rather than a gap.
-        opt1 brotliCompressSync(Bytes, Opts) -> Buffer = Lower::Todo;
-        opt1 brotliDecompressSync(Bytes, Opts) -> Buffer = Lower::Todo;
-        opt0 createBrotliCompress(Opts) -> _ = Lower::Todo;
-        opt0 createBrotliDecompress(Opts) -> _ = Lower::Todo;
-        opt1 zstdCompressSync(Bytes, Opts) -> Buffer = Lower::Todo;
-        opt1 zstdDecompressSync(Bytes, Opts) -> Buffer = Lower::Todo;
+        // Brotli and zstd, each a second library with a second format, and each
+        // measured before being refused. The sizes are in the module docstring
+        // above and in `runtime/vendor/NOTICE`: brotli is roughly fifteen times
+        // what zlib-ng costs a program and zstd nine, for two formats nothing
+        // in this project's own path speaks.
+        //
+        // A name here that answered a deflate stream instead would be the
+        // divergence this project exists to refuse, so each says what it is.
+        opt1 brotliCompressSync(Bytes, Opts) -> Buffer = Lower::Refused(BROTLI);
+        opt1 brotliDecompressSync(Bytes, Opts) -> Buffer = Lower::Refused(BROTLI);
+        opt0 createBrotliCompress(Opts) -> _ = Lower::Refused(BROTLI);
+        opt0 createBrotliDecompress(Opts) -> _ = Lower::Refused(BROTLI);
+        opt1 zstdCompressSync(Bytes, Opts) -> Buffer = Lower::Refused(ZSTD);
+        opt1 zstdDecompressSync(Bytes, Opts) -> Buffer = Lower::Refused(ZSTD);
     }
 
     "Zlib.prototype" {

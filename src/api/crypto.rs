@@ -175,10 +175,33 @@ members! {
         // against the key's algorithm, which is the stronger statement.
         prop usages() -> [Str] = Lower::Rt("ts_cryptokey_usages", &[Recv]);
 
-        // Declared and not built: an object whose fields are a different set
-        // per algorithm, which no one record can be. The three questions that
-        // are the same everywhere are the properties above.
-        prop algorithm() -> _ = Lower::Todo;
+        // An object whose *fields* are a different set per algorithm:
+        // `{ name, length }` for AES, `{ name, namedCurve }` for EC and
+        // `{ name, modulusLength, publicExponent, hash }` for RSA, where `hash`
+        // is itself an object and `publicExponent` a `Uint8Array`. Unlike
+        // `getPeerCertificate`, whose nineteen keys turned out to be the same
+        // on every certificate, these really are three shapes.
+        //
+        // A property rule cannot choose between them. `prop_rule` takes no
+        // arguments and `Ret::recv()` answers `Ty::CryptoKey`, which does not
+        // say which algorithm the key is, so the shape would have to travel in
+        // the type the way `Map<K, V>` carries its two.
+        //
+        // Costed rather than guessed at: `Ty::CryptoKey` is named at 13 sites
+        // across 6 files, and parameterising it takes it out of `ty::BUILTINS`,
+        // whose rows hold a bare `Ty`. `CLAUDE.md` says what that costs, an arm
+        // in each of five exhaustive matches, and it would be paid twice:
+        // `KeyObject` is a second `Ty` over the same `TsCryptoKey` and its
+        // `asymmetricKeyType` asks the same question. All of that to spell an
+        // object whose three interesting fields are already properties here,
+        // one call each and no narrowing to read them.
+        prop algorithm() -> _ = Lower::Refused(
+            "node's `algorithm` is a different object per algorithm, \
+             `{ name, length }` for AES against \
+             `{ name, modulusLength, publicExponent, hash }` for RSA, and which \
+             one it is is not in the key's type. The parts of it that are the \
+             same question everywhere are members here: `algorithmName`, \
+             `hashName`, `namedCurve` and `length`");
     }
 
     // node's key, which `crypto` hands out where `crypto.subtle` hands out a

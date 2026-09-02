@@ -332,33 +332,24 @@ impl CertField {
 fn peer_cert_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     use crate::infer::Field;
     use crate::ty::Repr;
-    // `detailed` decides the *field set*, so it has to be readable here and not
-    // only at run time. `false` is this object; `true` adds `issuerCertificate`
-    // and is refused; a boolean whose value is not written out is refused
-    // because the answer's type would depend on it.
-    match r.args().first().map(Ty::inner) {
-        None | Some(Ty::BoolLit(false)) => {}
-        Some(Ty::BoolLit(true)) => {
-            return Err(
-                "`getPeerCertificate(true)` adds `issuerCertificate`, which is a \
-                 certificate holding a certificate up to a self-signed one that \
-                 points at itself, and a shape that contains itself is not a type \
-                 this compiler has. `getPeerCertificate()` is the flat object"
-                    .into(),
-            )
+    // `detailed` decides the *field set*, so it would have to be readable here
+    // and it is not: a boolean argument arrives as `boolean` whether it was
+    // written `true`, written `false` or computed. So the argument is refused
+    // rather than half of it, and the message names what `true` would have
+    // added, that being the one a program means when it passes anything.
+    if let Some(arg) = r.args().first() {
+        if !arg.inner().is_bool() {
+            return Err(format!("`getPeerCertificate` takes a boolean, and this is a `{arg}`"));
         }
-        Some(Ty::Bool) => {
-            return Err(
-                "`getPeerCertificate`'s argument decides which fields the answer \
-                 has, so it has to be written out as `true` or `false` rather than \
-                 computed: a type cannot depend on a value this one only learns \
-                 while it runs"
-                    .into(),
-            )
-        }
-        Some(other) => {
-            return Err(format!("`getPeerCertificate` takes a boolean, and this is a `{other}`"))
-        }
+        return Err(
+            "`getPeerCertificate(true)` adds `issuerCertificate`, a certificate \
+             holding a certificate up to a self-signed one that points at itself, \
+             and a shape that contains itself is not a type this compiler has. \
+             The argument decides the field set and arrives here as `boolean` \
+             whichever way it was written, so `getPeerCertificate()` with none is \
+             the flat object"
+                .into(),
+        );
     }
     let fields = CERT_FIELDS
         .iter()

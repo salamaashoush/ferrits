@@ -133,12 +133,17 @@ members! {
         fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
         fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
         fn removeListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
-        // Declared and not built. It would make a `data` chunk a string rather
-        // than the bytes, which is a second type for one event and a decision
-        // about how a listener's parameter is spelled; answering it wrongly is
-        // a chunk that prints as `<Buffer ...>` under node and as a string
-        // here.
-        fn setEncoding(Str) -> Self = Lower::Todo;
+        // It would make a `data` chunk a string rather than the bytes, which
+        // is the *type* of a listener's parameter decided by a call that runs
+        // before the listener is registered. The listener is compiled with one
+        // parameter type; a chunk that arrives as a string where the body was
+        // built for bytes prints as a string under this and `<Buffer ...>`
+        // under node, or the other way round, and neither is a gap.
+        fn setEncoding(Str) -> Self = Lower::Refused(
+            "this decides the type of a `data` listener's parameter, and that \
+             listener is compiled before the call runs: a chunk is the bytes \
+             here. `new TextDecoder().decode(chunk)` is the string, at the point \
+             the program wants one");
     }
 
     // What it fills in. Nothing here sends anything until `end`, which is what
@@ -176,18 +181,25 @@ members! {
         // written: the same moment for every response this server sends.
         prop headersSent() -> Bool = Lower::Rt("ts_res_headers_sent", &[Recv]);
         prop writableEnded() -> Bool = Lower::Rt("ts_res_writable_ended", &[Recv]);
-        // Declared and not built. Appending makes `getHeader` answer an array
-        // for that name and `getHeaders` hold one, which is `string |
-        // string[]` and a union this compiler does not have. A `Headers`
-        // joins instead, and answering the join here would be a different
-        // value under a name node also has.
-        fn appendHeader(Str, Str) -> Void = Lower::Todo;
-        // Declared and not built. Node's sends the head now; nothing goes out
-        // here before `end`, which is what makes one write per response
-        // possible, so there is nothing to send early. A no-op would make
-        // `headersSent` say the head had gone when it had not, which is a
-        // wrong answer rather than a missing one.
-        fn flushHeaders() -> Void = Lower::Todo;
+        // Appending makes `getHeader` answer an array for that name and
+        // `getHeaders` hold one, which is `string | string[]`: a union this
+        // compiler does not have, and one that would change the type of every
+        // other `getHeader` in the program. A `Headers` joins instead, and
+        // answering the join under a name node also has would be a different
+        // value rather than a missing one.
+        fn appendHeader(Str, Str) -> Void = Lower::Refused(
+            "appending makes `getHeader` answer `string | string[]`, which is a \
+             union this compiler does not have and which would change what every \
+             other `getHeader` in the program answers. `setHeader(name, a + \", \
+             \" + b)` is the join, written where the program means it");
+        // Node's sends the head now; nothing goes out here before `end`, which
+        // is what makes one write per response possible, so there is nothing to
+        // send early. A no-op would make `headersSent` say the head had gone
+        // when it had not, which is a wrong answer rather than a missing one.
+        fn flushHeaders() -> Void = Lower::Refused(
+            "nothing goes out here before `end`, which is what lets a response \
+             be one write, so there is no head to send early. A no-op would make \
+             `headersSent` say the head had gone when it had not");
         // A string or bytes, which are the same body written two ways.
         fn write(_) -> Void = Lower::Custom(crate::build::lower::http::write);
         opt0 end(_) -> Void = Lower::Custom(crate::build::lower::http::end);
@@ -275,7 +287,11 @@ members! {
         // on it. The standard says exactly that, so there is no second rule
         // here about which type a blob made out of a body has.
         fn blob() -> (Promise<Blob>) = Lower::Rt("ts_msg_blob", &[Recv]);
-        fn formData() -> _ = Lower::Todo;
+        fn formData() -> _ = Lower::Refused(
+            "`FormData` is a multi-map whose values are a string or a `Blob`, \
+             which is a union this compiler does not have, over a multipart \
+             parser that has to be written. `text()` and `bytes()` are the body \
+             this build hands over");
     }
 
     "Response.prototype" {
@@ -322,7 +338,11 @@ members! {
         // on it. The standard says exactly that, so there is no second rule
         // here about which type a blob made out of a body has.
         fn blob() -> (Promise<Blob>) = Lower::Rt("ts_msg_blob", &[Recv]);
-        fn formData() -> _ = Lower::Todo;
+        fn formData() -> _ = Lower::Refused(
+            "`FormData` is a multi-map whose values are a string or a `Blob`, \
+             which is a union this compiler does not have, over a multipart \
+             parser that has to be written. `text()` and `bytes()` are the body \
+             this build hands over");
     }
 
     // The statics, which build a response rather than answer about one.

@@ -625,6 +625,15 @@ impl<'a> Infer<'a> {
         // answered the record.
         if let Dep::Builtin(m) = dep {
             if let Some(entry) = crate::api::find(m, prop) {
+                // A member the table declares and does not build, which this
+                // path never asked about: the signature alone was read, so a
+                // refusal reached through `import { x } from "node:y"` said
+                // nothing here and only the builder caught it. What a program
+                // author runs is `check`.
+                if let Some(why) = entry.lower.unbuilt(m, prop) {
+                    self.err(span, why);
+                    return (entry.ret)(&Ty::Void);
+                }
                 if let Some(t) = self.ret_rule(entry, c) {
                     return t;
                 }

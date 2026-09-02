@@ -3729,6 +3729,17 @@ impl<'a> Infer<'a> {
                         self.tc_port_host_callback(c, c.span, &member);
                         return Ty::NetSocket;
                     }
+                    // A member the table declares and does not build. This
+                    // path read the signature alone, so a refusal reached
+                    // through `import { x } from "node:y"` said nothing and
+                    // only the builder caught it; `check` is what a program
+                    // author runs.
+                    if let Some(entry) = crate::api::find(&module, &member) {
+                        if let Some(why) = entry.lower.unbuilt(&module, &member) {
+                            self.err(c.span, why);
+                            return (entry.ret)(&Ty::Void);
+                        }
+                    }
                     let Some(sg) = crate::api::callable(&module, &member) else {
                         self.err(c.span, format!("`{module}.{member}` is not callable"));
                         return Ty::Num;

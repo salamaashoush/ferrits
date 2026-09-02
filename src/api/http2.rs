@@ -134,12 +134,23 @@ members! {
             Http2Server =
             Lower::Rt("ts_http2_serve", &[At(0), At(2), At(1)]);
 
-        // Declared and not built. Node's server is an `EventEmitter` whose
-        // `stream` event carries a duplex, which is node's own stream classes
-        // rather than anything HTTP/2 needs; cleartext HTTP/2 needs the
-        // upgrade dance on top of that, which is a second protocol path.
-        opt0 createServer(Opts, Str) -> _ = Lower::Todo;
-        opt0 createSecureServer(Opts, Str) -> _ = Lower::Todo;
+        // Node's event-shaped server, whose `stream` event carries a duplex:
+        // that is node's own `Http2Stream` class hierarchy rather than anything
+        // HTTP/2 itself needs, and `http2.serve` above is the same server with
+        // the handler shape `http.serve` already takes.
+        //
+        // `createServer` is cleartext on top of that, which needs the h2c
+        // upgrade dance: a second protocol path, and one no browser will use.
+        opt0 createServer(Opts, Str) -> _ = Lower::Refused(
+            "cleartext HTTP/2 needs the h2c upgrade dance, which is a second \
+             protocol path on top of node's event-shaped server, and no browser \
+             speaks it. `http2.serve(listener, handler, context)` is the server \
+             here and it is TLS with ALPN `h2`");
+        opt0 createSecureServer(Opts, Str) -> _ = Lower::Refused(
+            "node's secure server answers an `EventEmitter` whose `stream` event \
+             carries a duplex, which is node's own stream classes rather than \
+             anything HTTP/2 needs. `http2.serve(listener, handler, context)` is \
+             the same server, taking the handler `http.serve` takes");
         // The protocol's own defaults, which is what the specification says
         // they are and not what a session here submits: `runtime/http2.c`
         // raises two of them, and node reports the same defaults whatever its
@@ -214,9 +225,14 @@ members! {
         // Always `h2`: a session is not made at all unless ALPN chose it.
         prop alpnProtocol() -> Str = Lower::Rt("ts_http2_alpn", &[Recv]);
 
-        // Declared and not built: server push is a stream the server opens,
-        // which is an event and not an answer to anything the program asked.
-        fn on(Str, Str) -> Self = Lower::Todo;
+        // Server push is a stream the server opens, which is an event and not
+        // an answer to anything the program asked. RFC 9113 marks it as good as
+        // dead: Chrome removed support in 2022 and node's own docs say so.
+        fn on(Str, Str) -> Self = Lower::Refused(
+            "a session's events are server push and `GOAWAY`, and push is a \
+             stream the server opens rather than an answer to anything the \
+             program asked: Chrome removed it in 2022 and RFC 9113 deprecates \
+             it. `session.closed` is the other one, as a property");
     }
 }
 
