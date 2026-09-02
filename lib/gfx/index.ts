@@ -11,10 +11,10 @@
 //       draw.circle(at, 24, RED);
 //     });
 //
-// Everything raylib 6.1, rlgl and raygui can do is reachable: 783 entry points
-// generated straight from the three headers, 23 written by hand, 90 accessors
-// on the structs raylib keeps behind a handle, and 36 declared and refused by
-// name. What this file adds is the shape.
+// Everything raylib 6.1, rlgl and raygui can do is reachable: 778 entry points
+// generated straight from the three headers, 37 written by hand, 92 accessors
+// on the structs raylib keeps behind a handle, and 27 declared and refused by
+// name, each with its reason. What this file adds is the shape.
 //
 // ## What the shape is
 //
@@ -76,7 +76,7 @@ export type { DrawModelOptions } from "./scene";
 export { gui, TextBuffer, Result } from "./gui";
 
 export { files } from "./files";
-export type { TextResult, DropdownResult, ListResult } from "./gui";
+export type { TextResult, ValueResult, DropdownResult, ListResult, TabResult } from "./gui";
 
 // The plain structs raylib carries that this layer does not wrap in a class of
 // its own: `Ray`, `BoundingBox`, `RayCollision`, `NPatchInfo`, `Transform`.

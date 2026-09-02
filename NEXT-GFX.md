@@ -7,8 +7,10 @@ already been paid for. Read this before changing anything under `lib/gfx/`,
 ## What exists
 
 raylib 6.1-dev, rlgl and raygui, vendored and bound: **841 entry points, 778
-generated, 38 written by hand, 92 struct field accessors, 26 declared `Todo`
-by name.** Three layers, and which one a program reaches for is the whole of
+generated, 37 written by hand, 92 struct field accessors, 27 declared `Todo`
+by name.** `genshim.py` prints that tally on every run; it is here because a
+reader wants it, and it is printed there because a comment carrying a number is
+a comment that goes stale, as this one twice did. Three layers, and which one a program reaches for is the whole of
 the design.
 
 ```
@@ -80,7 +82,7 @@ interior pointer is a read outside the allocation.
 
 ### What is refused, and why
 
-`DENY` in the generator, 26 members, each with its reason in the table so a
+`DENY` in the generator, 27 members, each with its reason in the table so a
 program reaching one is told by name. Every one of them is a refusal on
 purpose; nothing is left unbound for want of effort:
 

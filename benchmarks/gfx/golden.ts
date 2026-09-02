@@ -17,7 +17,7 @@
 //     tsllvm run benchmarks/gfx/golden.ts
 
 import {
-  window, draw, Canvas, Image, Texture, Camera, Font,
+  window, draw, Canvas, Image, Texture, Camera, Font, TextBuffer,
   Vector2, Rectangle, Color, Matrix, Vector3,
   RED, GREEN, BLUE, WHITE, BLACK, BLANK,
 } from "tsllvm:gfx";
@@ -214,6 +214,25 @@ const canvas = Canvas.create(W, H);
     draw.rect(new Rectangle(0, 0, 4, 4), GREEN);
   });
   check("an empty polyline drew nothing", `${countNot(px, BLACK)}`, "16");
+}
+
+// ------------------------------------------------------------- the ui text
+
+// A text field's buffer is bytes raygui edits in place, and the encoding is
+// this side's. A round trip through it is what every UI program depends on.
+{
+  const b = new TextBuffer(32, "hello");
+  check("a buffer keeps what it was given", b.text, "hello");
+  b.text = "sphinx";
+  check("a buffer replaces cleanly", b.text, "sphinx");
+  b.text = "é\u00e8\u00ea";
+  check("a buffer round trips utf-8", b.text, "\u00e9\u00e8\u00ea");
+  b.clear();
+  check("a cleared buffer is empty", `${b.text.length}`, "0");
+  // Longer than it holds: truncated to the capacity with room for the NUL,
+  // rather than writing past the end of somebody else's memory.
+  b.text = "0123456789012345678901234567890123456789";
+  check("a buffer stops at its capacity", `${b.text.length < 32}`, "true");
 }
 
 canvas.unload();

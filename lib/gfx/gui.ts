@@ -31,19 +31,42 @@ const B = new Uint8Array(1);
 const V = new Float32Array(2);
 const R = new Float32Array(4);
 
-/// What a control did this frame. raygui answers `0` for nothing, `1` for
-/// pressed or committed, and `2` for cancelled where that is meaningful.
+/// What a control did this frame. raygui answers a bitmask, not a value:
+/// nothing, pressed, the value changed, and a tab close was asked for.
 export const enum Result {
   None = 0,
   Pressed = 1,
-  Cancelled = 2,
+  Changed = 2,
+  TabClose = 4,
 }
 
-/// A text field's answer: what is in it now, and whether the user finished.
+// The bits a control sets. Named here because reading a return as a value
+// rather than as a mask is a wrong answer that looks like a right one: a
+// selection change read as a tab close, and a keystroke read as a click into
+// the field.
+const PRESSED = 1;
+const CHANGED = 2;
+const TAB_CLOSE = 4;
+
+/// A text field's answer.
+///
+/// Two bits, not one. raygui reports a keystroke and a click into or out of
+/// the field with different ones, and reading the return as a value rather
+/// than as a mask made every character typed look like a click: a field bound
+/// that way left edit mode on the first letter.
 export interface TextResult {
   text: string;
   /// The field was clicked into or out of, which is what toggles edit mode.
   toggled: boolean;
+  /// The text changed this frame.
+  changed: boolean;
+}
+
+/// A number field's answer, on the same two bits.
+export interface ValueResult {
+  value: number;
+  toggled: boolean;
+  changed: boolean;
 }
 
 /// A dropdown's answer: which item, and whether it is open.
@@ -57,6 +80,21 @@ export interface ListResult {
   index: number;
   scroll: number;
   focus: number;
+}
+
+/// A tab bar's answer.
+///
+/// raygui reports a close **request** and not which tab: the close button is
+/// only drawn on the active tab, so `active` is the one there, but a middle
+/// click closes whichever the pointer is over and says nothing about it. What
+/// comes back is therefore what raygui knows and no more.
+export interface TabResult {
+  active: number;
+  scroll: number;
+  /// The active tab changed this frame.
+  changed: boolean;
+  /// A close was asked for. Removing the tab is the caller's to do.
+  closeRequested: boolean;
 }
 
 class Gui {
@@ -208,16 +246,16 @@ class Gui {
   /// An integer with arrows. `edit` is whether the field has focus, which the
   /// caller keeps.
   spinner(bounds: Rectangle, text: string, value: number, min: number, max: number,
-          edit: boolean): { value: number; toggled: boolean } {
+          edit: boolean): ValueResult {
     I[0] = value;
-    const clicked = raw.guiSpinner(bounds, text, I, min, max, edit) !== 0;
-    return { value: I[0]!, toggled: clicked };
+    const r = raw.guiSpinner(bounds, text, I, min, max, edit);
+    return { value: I[0]!, toggled: (r & PRESSED) !== 0, changed: (r & CHANGED) !== 0 };
   }
   valueBox(bounds: Rectangle, text: string, value: number, min: number, max: number,
-           edit: boolean): { value: number; toggled: boolean } {
+           edit: boolean): ValueResult {
     I[0] = value;
-    const clicked = raw.guiValueBox(bounds, text, I, min, max, edit) !== 0;
-    return { value: I[0]!, toggled: clicked };
+    const r = raw.guiValueBox(bounds, text, I, min, max, edit);
+    return { value: I[0]!, toggled: (r & PRESSED) !== 0, changed: (r & CHANGED) !== 0 };
   }
 
   // ------------------------------------------------------------------- text
@@ -225,8 +263,12 @@ class Gui {
   /// An editable field. The buffer is the caller's because raygui edits it in
   /// place; `TextBuffer` below is what to keep one in.
   textBox(bounds: Rectangle, buffer: TextBuffer, edit: boolean): TextResult {
-    const clicked = raw.guiTextBox(bounds, buffer.bytes, buffer.capacity, edit) !== 0;
-    return { text: buffer.text, toggled: clicked };
+    const r = raw.guiTextBox(bounds, buffer.bytes, buffer.capacity, edit);
+    return {
+      text: buffer.text,
+      toggled: (r & PRESSED) !== 0,
+      changed: (r & CHANGED) !== 0,
+    };
   }
 
   // ------------------------------------------------------------------ lists
@@ -250,15 +292,18 @@ class Gui {
     return { index: L[1]!, scroll: L[0]!, focus: L[2]! };
   }
 
-  /// A row of tabs from a `string[]`. Answers which is active and which was
-  /// closed, or `-1`.
-  tabsOf(bounds: Rectangle, items: string[], scroll: number,
-         active: number): { active: number; scroll: number; closed: number } {
+  /// A row of tabs from a `string[]`.
+  tabsOf(bounds: Rectangle, items: string[], scroll: number, active: number): TabResult {
     L[0] = scroll;
     L[1] = active;
     L[2] = -1;
     const r = raw.guiTabBarEx(bounds, items, L);
-    return { active: L[1]!, scroll: L[0]!, closed: r > 0 ? L[1]! : -1 };
+    return {
+      active: L[1]!,
+      scroll: L[0]!,
+      changed: (r & CHANGED) !== 0,
+      closeRequested: (r & TAB_CLOSE) !== 0,
+    };
   }
 
   // ------------------------------------------------------------------ icons
@@ -276,14 +321,17 @@ class Gui {
     return raw.guiLoadIconsFromMemory(data, withNames);
   }
 
-  /// A row of tabs with a close button on each. Answers which is active and
-  /// which was closed, or `-1`.
-  tabBar(bounds: Rectangle, items: string, scroll: number,
-         active: number): { active: number; scroll: number; closed: number } {
+  /// A row of tabs with a close button on each.
+  tabBar(bounds: Rectangle, items: string, scroll: number, active: number): TabResult {
     I[0] = scroll;
     scratch2[0] = active;
     const r = raw.guiTabBar(bounds, items, I, scratch2);
-    return { active: scratch2[0]!, scroll: I[0]!, closed: r > 0 ? scratch2[0]! : -1 };
+    return {
+      active: scratch2[0]!,
+      scroll: I[0]!,
+      changed: (r & CHANGED) !== 0,
+      closeRequested: (r & TAB_CLOSE) !== 0,
+    };
   }
 
   /// A grid, and which cell the mouse is over.

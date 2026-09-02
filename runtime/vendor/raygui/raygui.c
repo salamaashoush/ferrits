@@ -12,6 +12,19 @@
 #define RAYGUI_IMPLEMENTATION
 #include "raygui.h"
 
+// The result codes a control answers, which `lib/gfx/gui.ts` reads as a mask.
+//
+// raygui returns a bitmask and not a value: a text box sets one bit for a click
+// into the field and another for a keystroke, and a tab bar one for a selection
+// change and another for a close request. Reading either as a value is a wrong
+// answer that looks like a right one -- a field bound that way leaves edit mode
+// on the first letter typed -- so the numbers are held here rather than
+// trusted. A raygui update that renumbers them fails this build instead of the
+// interaction.
+static_assert(RESULT_PRESSED == 1, "PRESSED in lib/gfx/gui.ts");
+static_assert(RESULT_CHANGED == 2, "CHANGED in lib/gfx/gui.ts");
+static_assert(RESULT_TAB_CLOSE == 4, "TAB_CLOSE in lib/gfx/gui.ts");
+
 // The icon geometry, which raygui defines only inside its implementation and
 // which `runtime/gfx.c` needs to know how long `GuiGetIcons` is.
 //
