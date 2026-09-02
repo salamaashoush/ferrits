@@ -815,17 +815,20 @@ void main()
   check("a posed tip has left its bind pose",
         `${Math.abs(model.boneMatrix(tip).m12) > 0.05}`, "true");
 
-  // Blending: all of one, all of the other, and the middle between them.
+  // Blending: none of the other animation is this one on its own, all of it is
+  // the other on its own, and the two are not the same pose to begin with.
   wave.frame = 5;
   coil.frame = 5;
   wave.blend(model, coil, 0);
   const pureWave = model.boneMatrix(tip).m0;
   wave.blend(model, coil, 1);
   const pureCoil = model.boneMatrix(tip).m0;
-  check("blending to zero is this animation",
-        `${Math.abs(pureWave - (wave.pose(model, 5), model.boneMatrix(tip).m0)) < 1e-5}`,
-        "true");
-  check("and the two differ", `${Math.abs(pureWave - pureCoil) > 0.01}`, "true");
+  wave.pose(model, 5);
+  const alone = model.boneMatrix(tip).m0;
+  check("blending none of the other in is this animation alone",
+        `${Math.abs(pureWave - alone) < 1e-5}`, "true");
+  check("and the two ends of the blend differ",
+        `${Math.abs(pureWave - pureCoil) > 0.01}`, "true");
 
   // Drawn. Without a skinning shader the vertices stay in the bind pose
   // however far the skeleton has moved, which is the trap `Shader.skinning`
