@@ -23,6 +23,10 @@ pub struct Flags {
     pub multiline: bool,
     /// `s`: `.` matches a line break too.
     pub dot_all: bool,
+    /// One position to try, and it is `lastIndex`. What a tokeniser wants:
+    /// each pattern attempted where the cursor is, and the one that matches
+    /// moves it on.
+    pub sticky: bool,
 }
 
 impl Flags {
@@ -43,6 +47,10 @@ impl Flags {
         }
         if self.dot_all {
             out.push('s');
+        }
+        // Last, which is where the specification's `dgimsuvy` puts it.
+        if self.sticky {
+            out.push('y');
         }
         out
     }
@@ -137,7 +145,8 @@ pub fn parse(source: &str, flags: &str) -> Result<Regex, String> {
             'i' => f.ignore_case = true,
             'm' => f.multiline = true,
             's' => f.dot_all = true,
-            'd' | 'u' | 'v' | 'y' => {
+            'y' => f.sticky = true,
+            'd' | 'u' | 'v' => {
                 return Err(format!("the `{c}` flag is not supported yet"));
             }
             other => return Err(format!("`{other}` is not a regular expression flag")),

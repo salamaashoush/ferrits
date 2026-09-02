@@ -71,7 +71,13 @@ members! {
         fn test(Str) -> Bool = Lower::Rt("ts_regexp_test", &[Arg::Recv, Arg::At(0)]);
         // The receiver is the object; a pattern written down never reaches
         // here, being answered against its own matcher instead.
-        fn exec(Str) -> MatchResult = Lower::Rt(
+        // `null` and not `undefined` where nothing matched, which is what a
+        // program tests for. Declared as `MatchResult` alone, the printer took
+        // the sentinel for an array and walked it: a `console.log` of a failed
+        // `exec` on a pattern that was built rather than written down was a
+        // segfault, and `src/infer/regex.rs` already answered the option for
+        // the written-down one.
+        fn exec(Str) -> (Null<MatchResult>) = Lower::Rt(
             "ts_re_exec",
             &[Arg::At(0), Arg::Const(Lit::Undef), Arg::Recv, Arg::Const(Lit::Int(0)),
               Arg::Const(Lit::Undef)],

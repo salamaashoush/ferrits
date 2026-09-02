@@ -152,10 +152,13 @@ impl Gen<'_> {
         self.line("store i64 %from, ptr %start");
         self.line("br label %attempt");
 
-        // Every alternative starting at the subject's start means there is one
-        // place to try, so the walk forward is not emitted at all.
-        let anchored = !self.re.flags.multiline
-            && self.re.alts.iter().all(|a| matches!(a.first(), Some(Node::Start)));
+        // One place to try, so the walk forward is not emitted at all. Two ways
+        // to be in that position: every alternative begins at the subject's
+        // start, or the pattern is sticky, which says the same thing about
+        // wherever `%from` is rather than about position zero.
+        let anchored = self.re.flags.sticky
+            || (!self.re.flags.multiline
+                && self.re.alts.iter().all(|a| matches!(a.first(), Some(Node::Start))));
 
         self.at("attempt");
         // Skip to the next position that could begin a match. Only when every

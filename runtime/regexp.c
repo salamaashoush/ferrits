@@ -96,7 +96,7 @@ struct TsRegExp {
   TsString *flags_text;
   Alts alts;
   uint32_t groups;
-  uint8_t global, ignore_case, multiline, dot_all;
+  uint8_t global, ignore_case, multiline, dot_all, sticky;
   // The literal every match has to begin with, when there is one. One byte was
   // enough while the byte was rare; where it is not, the pattern's whole
   // leading literal is what separates a candidate from a match. `/zeta$/` over
@@ -992,6 +992,12 @@ static void find_prefix(TsRegExp *r) {
 // twenty-six megabyte corpus is four hundred thousand of them against
 // twenty-six million.
 static void find_anchored(TsRegExp *r) {
+  // Sticky says the same thing about wherever the cursor is that `^` says
+  // about position zero: one position to try, and nothing to walk forward to.
+  if (r->sticky) {
+    r->anchored = 1;
+    return;
+  }
   r->anchored = 0;
   if (r->multiline) return;
   for (uint32_t b = 0; b < r->alts.n; b++) {
@@ -1029,6 +1035,7 @@ static TsString *canon_flags(TsRegExp *r) {
   if (r->ignore_case) buf[n++] = 'i';
   if (r->multiline) buf[n++] = 'm';
   if (r->dot_all) buf[n++] = 's';
+  if (r->sticky) buf[n++] = 'y';
   buf[n] = 0;
   char *out = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
   memcpy(out, buf, (size_t)n + 1);
@@ -1061,6 +1068,7 @@ TsRegExp *ts_regexp_new_compiled(TsString *source, TsString *flags, void *fn, in
       case 'i': r->ignore_case = 1; break;
       case 'm': r->multiline = 1; break;
       case 's': r->dot_all = 1; break;
+      case 'y': r->sticky = 1; break;
       default: break;
     }
   }
@@ -1103,10 +1111,10 @@ TsRegExp *tsi_regexp_try(TsString *source, TsString *flags) {
       case 'i': r->ignore_case = 1; break;
       case 'm': r->multiline = 1; break;
       case 's': r->dot_all = 1; break;
+      case 'y': r->sticky = 1; break;
       case 'd':
       case 'u':
-      case 'v':
-      case 'y': g_regexp_err = "that regular expression flag is not supported yet"; break;
+      case 'v': g_regexp_err = "that regular expression flag is not supported yet"; break;
       default: g_regexp_err = "that is not a regular expression flag"; break;
     }
   }
@@ -1215,7 +1223,10 @@ int32_t ts_regexp_test(TsRegExp *r, TsString *subject) {
   const char *d = ts_str_flatten(subject);
   int64_t n = ts_str_bytes(subject);
   int64_t caps[2 + 2 * 16];
-  if (!r->global) {
+  // A sticky pattern keeps a cursor for the same reason a global one does, and
+  // the difference between them is where it may match rather than whether it
+  // remembers: `g` searches forward from `lastIndex` and `y` only tries it.
+  if (!r->global && !r->sticky) {
     if (r->fn) return ((TsReFn)r->fn)(d, n, 0, caps) >= 0;
     int64_t end;
     return search_from(r, (const unsigned char *)d, n, 0, subject->u16len == subject->len, NULL, &end) >= 0;
@@ -1330,7 +1341,9 @@ int64_t tsi_regexp_find(TsRegExp *r, const char *d, int64_t len, int64_t from, i
 // one. `exec` needs the same three steps `test` takes, so they are named here
 // rather than written twice.
 int64_t tsi_regexp_cursor(TsRegExp *r, TsString *subject) {
-  if (!r->global) return 0;
+  // A sticky pattern reads the same cursor a global one does. What differs is
+  // that it may only match *at* it, which `anchored` is what says.
+  if (!r->global && !r->sticky) return 0;
   if (r->last_byte < 0) {
     tsi_regexp_seek(r, ts_str_flatten(subject), ts_str_bytes(subject),
                     subject->u16len == subject->len);
@@ -1339,13 +1352,13 @@ int64_t tsi_regexp_cursor(TsRegExp *r, TsString *subject) {
 }
 
 void tsi_regexp_reset(TsRegExp *r) {
-  if (!r->global) return;
+  if (!r->global && !r->sticky) return;
   r->last_index = 0;
   r->last_byte = 0;
 }
 
 void tsi_regexp_advance(TsRegExp *r, TsString *subject, int64_t start, int64_t end) {
-  if (!r->global) return;
+  if (!r->global && !r->sticky) return;
   const char *d = ts_str_flatten(subject);
   int64_t next = end > start ? end : start + 1;
   if (subject->u16len == subject->len) {
@@ -1387,7 +1400,7 @@ int32_t ts_regexp_multiline(TsRegExp *r) { return r->multiline; }
 int32_t ts_regexp_dot_all(TsRegExp *r) { return r->dot_all; }
 // Declared and always false: `y` and `u` are flags this engine refuses at
 // construction, so a pattern that has one never gets this far.
-int32_t ts_regexp_sticky(TsRegExp *r) { (void)r; return 0; }
+int32_t ts_regexp_sticky(TsRegExp *r) { return r->sticky; }
 int32_t ts_regexp_unicode(TsRegExp *r) { (void)r; return 0; }
 int32_t ts_regexp_has_indices(TsRegExp *r) { (void)r; return 0; }
 
