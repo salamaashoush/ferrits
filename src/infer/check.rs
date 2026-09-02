@@ -705,6 +705,15 @@ impl<'a> Infer<'a> {
                 self.boxed.borrow_mut().insert(g.clone());
                 true
             }
+            // The same box named as a member, which is what `object` is: a sum
+            // of `unknown`'s non-primitive tags, so the arm above is reached
+            // through `tagged_members` rather than by the type being `unknown`
+            // itself. Without this a class, a `Date` and an object literal are
+            // each refused as an `object`, which is most of what it admits.
+            (g, Ty::Described) if crate::ty::boxable(g) => {
+                self.boxed.borrow_mut().insert(g.clone());
+                true
+            }
             // A member of a tagged type is a value of it, and so is `undefined`
             // for an `unknown`, whose absent case is the null pointer. Nothing
             // goes the other way: which member is in the cell is not known

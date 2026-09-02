@@ -723,7 +723,14 @@ pub enum RValue {
     /// The tag test and the identity test are one `RValue` because the second
     /// is only meaningful after the first: reading the id word out of a value
     /// under any other tag would read a string's length or a number's bits.
-    DescIs { value: Operand, ask: DescAsk },
+    ///
+    /// The tag travels with the question because it is the containing type's
+    /// and not the program's: `unknown` numbers its box 6 and the `object`
+    /// beside it numbers the same box 3, both being `sum_slots` counting the
+    /// members it was given. A single test baked with one of the two answered
+    /// `false` for every value of the other, which is a divergence rather than
+    /// a refusal.
+    DescIs { value: Operand, ask: DescAsk, tag: u8 },
     /// The word `typeof` answers for what a described box holds.
     DescWord(Operand),
     /// Which type a described box records, as the `i64` the emitter handed
@@ -1154,7 +1161,7 @@ impl std::fmt::Display for RValue {
                 write!(f, "sum {tag} <- {value} : {d}")
             }
             RValue::SumNew { tag, value, .. } => write!(f, "sum {tag} <- {value}"),
-            RValue::DescIs { value, ask } => match ask {
+            RValue::DescIs { value, ask, .. } => match ask {
                 DescAsk::Class(c) => write!(f, "{value} describes {c}"),
                 DescAsk::Builtin(t) => write!(f, "{value} describes a {t}"),
                 DescAsk::Word(w) => write!(f, "{value} describes a {w}"),

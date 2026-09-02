@@ -3261,16 +3261,19 @@ impl<'a> Infer<'a> {
                 }
             },
             // `object` says only that a value is not a primitive, which is
-            // not enough to lay one out or to count one: what releases an
-            // array is not what releases a class. The type that says which is
-            // what a program has to write instead.
+            // the cell `unknown` already is with its four primitive tags taken
+            // away: an array, a record, and the described box that carries a
+            // class, a `Date` or an object literal beside the identity of its
+            // type. What releases each of those is reached through that id,
+            // which is the question this used to refuse for want of an answer.
+            //
+            // `unknown` itself is the wrong answer and was tried: it admits a
+            // `number`, so `const x: object = 5` compiles where `tsc` rejects
+            // it, and accepting a program `tsc` rejects is the one direction
+            // the contract forbids.
             TSType::TSObjectKeyword(_) => {
-                self.err(
-                    t.span(),
-                    "`object` says a value is not a primitive and nothing about which \
-                     one it is; name the type, or use `unknown` and narrow it",
-                );
-                Ty::Unknown
+                let ms = crate::ty::object_members();
+                Ty::Sum(self.intern_sum(ms))
             }
             TSType::TSUnknownKeyword(_) => Ty::Unknown,
             // `any` is not `unknown`. It says every operation is allowed

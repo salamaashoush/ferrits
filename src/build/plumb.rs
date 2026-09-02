@@ -346,7 +346,8 @@ impl<'a> Builder<'a> {
             .slot_of(of, member)
             .map(|(s, _)| s)
             .or_else(|| {
-                (*of == Ty::Unknown && crate::ty::boxable(member))
+                let members = self.a.tagged_members(of).unwrap_or_default();
+                (crate::ty::shape_tagged(of, &members) && crate::ty::boxable(member))
                     .then_some(crate::ty::SumSlot::Desc)
             })
             .unwrap_or(crate::ty::SumSlot::Ptr);

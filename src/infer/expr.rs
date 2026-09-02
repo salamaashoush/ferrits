@@ -2961,6 +2961,23 @@ impl<'a> Infer<'a> {
                     Some(t) => t.clone(),
                     None => self.path_ty(&b.left),
                 };
+                // A sum carrying the described box proves the class outright,
+                // the way an `unknown` does: no member of it is a class, so
+                // the box is where the value went in and the id it records is
+                // exactly what was asked. Falling into the branch below
+                // instead left no member matching and narrowed to whichever
+                // one was standing there, which for `object` is its array.
+                if let Some(members) = self.a.tagged_members(cur.inner()) {
+                    if crate::ty::shape_tagged(cur.inner(), &members)
+                        && cur.inner() != &Ty::Unknown
+                    {
+                        if !positive {
+                            return Vec::new();
+                        }
+                        let prev = self.narrowed.insert(key.clone(), Ty::Class(to));
+                        return vec![(key, prev)];
+                    }
+                }
                 // A sum of classes is decided by its tag, so both branches
                 // narrow: the members that are the class named, or derive from
                 // it, are the ones a `true` leaves and a `false` removes.

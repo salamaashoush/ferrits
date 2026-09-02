@@ -21,6 +21,18 @@
 # for the same reason.
 #
 # A program with no such line must build and print exactly what node prints.
+#
+# The other direction has its own line:
+#
+#     // tsc-rejects: TS####
+#
+# which says the probe is a program `tsc` refuses, and that this compiler has
+# to refuse it too. Everything else here is a program `tsc` accepts, so nothing
+# here could ask the question that actually matters for soundness: accepting
+# what `tsc` rejects is the direction that compiles a layout the annotation
+# does not license. `const x: object = 5` is the first of these, and both
+# halves fail: `tsc` no longer reporting the code means the probe has stopped
+# asking anything, and this compiler accepting it is the regression.
 
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -52,13 +64,39 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-pass=0 refused=0 fail=0
+pass=0 refused=0 rejected=0 fail=0
 for f in examples/types/*.ts; do
   base=$(basename "$f" .ts)
 
-  # The program itself has to be valid TypeScript, or a failure below says
-  # nothing about this compiler.
   out=$("$TSC" "${tsc_flags[@]}" "$f" 2>&1 | grep -F "$base.ts")
+  rejects=$(sed -n 's|^// tsc-rejects:[[:space:]]*||p' "$f" | head -1)
+  want=$(sed -n 's|^// tsllvm-refuses: ||p' "$f" | head -1)
+
+  # A probe that names a code is one `tsc` has to refuse, and this compiler
+  # with it. Both halves are checked, so the probe cannot quietly stop asking.
+  if [ -n "$rejects" ]; then
+    if ! grep -qF "$rejects" <<<"$out"; then
+      echo "FAIL  $base: declares tsc-rejects $rejects but tsc does not report it"
+      fail=$((fail + 1))
+      continue
+    fi
+    got=$("$TSLLVM" check "$f" 2>&1)
+    if [ $? -eq 0 ]; then
+      echo "FAIL  $base: tsc rejects it and this compiler accepts it"
+      fail=$((fail + 1))
+    elif [ -n "$want" ] && ! grep -qF "$want" <<<"$got"; then
+      echo "FAIL  $base: refused for a different reason than it declares"
+      echo "        wants: $want"
+      echo "        got:   $(grep -m1 -oP 'error: \K.*' <<<"$got" | cut -c1-80)"
+      fail=$((fail + 1))
+    else
+      rejected=$((rejected + 1))
+    fi
+    continue
+  fi
+
+  # Everything else has to be valid TypeScript, or a failure below says
+  # nothing about this compiler.
   if [ -n "$out" ]; then
     echo "FAIL  $base: tsc rejects the probe itself"
     echo "$out" | head -2 | sed 's/^/        /'
@@ -66,7 +104,6 @@ for f in examples/types/*.ts; do
     continue
   fi
 
-  want=$(sed -n 's|^// tsllvm-refuses: ||p' "$f" | head -1)
   got=$("$TSLLVM" check "$f" 2>&1)
   ok=$?
 
@@ -133,5 +170,5 @@ for f in examples/types/*.ts; do
 done
 
 echo
-echo "types: $pass built and match the engines, $refused refused by name, $fail failed"
+echo "types: $pass built and match the engines, $refused refused by name, $rejected refused with tsc, $fail failed"
 [ "$fail" -eq 0 ]

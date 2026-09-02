@@ -1470,6 +1470,44 @@ pub fn unknown_members() -> Vec<Ty> {
     ]
 }
 
+/// The shapes an `object` can hold, which are `unknown`'s own less the
+/// primitives.
+///
+/// `object` says a value is not a primitive and says nothing else, so it is
+/// the cell `unknown` already is with the four primitive tags taken away, and
+/// the described box carrying the rest. Mapping it to `unknown` instead
+/// accepts `const x: object = 5`, which `tsc` rejects.
+///
+/// The list is filtered out of `unknown_members` rather than written again, so
+/// a shape added there cannot become one `object` silently declines. The box
+/// is unconditional here where `tagged_members` adds it to an `unknown` only
+/// for a program that has one: without it this type has two members and admits
+/// no class, no `Date` and no object literal, which is most of what `object`
+/// means.
+pub fn object_members() -> Vec<Ty> {
+    let mut ms: Vec<Ty> = unknown_members()
+        .into_iter()
+        .filter(|m| !matches!(m, Ty::Str | Ty::Num | Ty::Bool | Ty::Null))
+        .collect();
+    ms.push(Ty::Described);
+    ms
+}
+
+/// Whether a tagged type's array tag stands for any array, its record tag for
+/// any record, and everything else goes in the described box.
+///
+/// `unknown` and the `object` that is `unknown` less its primitives are the
+/// two of them, and a `Sum` holding the box is the second: nothing a program
+/// can write puts `Ty::Described` in a member list, so the box in one is the
+/// identity rather than a coincidence. An ordinary sum names its members
+/// exactly and a value goes in under the one it is, which is why this is asked
+/// rather than assumed. A union of `unknown[]` and `Record<string, unknown>`
+/// spelled out by hand is that ordinary sum and must stay one: answering
+/// otherwise would let a `Date` into it, which `tsc` rejects.
+pub fn shape_tagged(of: &Ty, members: &[Ty]) -> bool {
+    *of == Ty::Unknown || members.contains(&Ty::Described)
+}
+
 /// Which of `unknown`'s members a value of this type is held as, when the tag
 /// falls out of the value's shape.
 ///

@@ -107,8 +107,9 @@ pub struct Emitter<'a> {
     /// order the bodies happened to be walked in. `reproducible.sh` is what
     /// that is for.
     desc_types: Vec<Ty>,
-    /// What the program asks a described box about.
-    desc_tests: BTreeSet<crate::mir::DescAsk>,
+    /// What the program asks a described box about, and under which tag: two
+    /// tagged types carrying a box number it differently.
+    desc_tests: BTreeSet<(crate::mir::DescAsk, u8)>,
     /// String constants this file wrote for itself, by content. The intern
     /// table is the builder's and closed by the time these are wanted.
     static_strings: std::collections::BTreeMap<String, String>,
@@ -602,8 +603,8 @@ impl<'a> Emitter<'a> {
                 m.push_str(&g);
             }
             m.push_str(&text);
-            for ask in self.desc_tests.clone() {
-                let text = self.desc_is_body(&ask);
+            for (ask, tag) in self.desc_tests.clone() {
+                let text = self.desc_is_body(&ask, tag);
                 m.push_str(&text);
             }
             let text = self.desc_drop_body();
@@ -1737,11 +1738,7 @@ impl<'a> Emitter<'a> {
     /// time. The tag test is inside rather than at the call, because reading
     /// the id word out of a value under another tag would read a string's
     /// length.
-    fn desc_is_body(&mut self, ask: &crate::mir::DescAsk) -> String {
-        let tag = self
-            .a
-            .slot_of(&Ty::Unknown, &Ty::Described)
-            .map_or(0, |(_, t)| i64::from(t));
+    fn desc_is_body(&mut self, ask: &crate::mir::DescAsk, tag: u8) -> String {
         let hits: Vec<String> = self
             .desc_types
             .iter()
@@ -1756,7 +1753,7 @@ impl<'a> Emitter<'a> {
             })
             .map(|(i, _)| format!("i64 {i}, label %yes"))
             .collect();
-        let sym = desc_is_symbol(ask);
+        let sym = desc_is_symbol(ask, tag);
         if hits.is_empty() {
             return format!(
                 "\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n  ret i1 false\n}}\n"
@@ -3554,10 +3551,10 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
-            RValue::DescIs { value, ask } => {
+            RValue::DescIs { value, ask, tag } => {
                 let (v, _) = self.operand(b, value);
-                self.desc_tests.insert(ask.clone());
-                let sym = desc_is_symbol(ask);
+                self.desc_tests.insert((ask.clone(), *tag));
+                let sym = desc_is_symbol(ask, *tag);
                 let t = self.t();
                 self.line(format!("{t} = call i1 @{sym}(ptr {v})"));
                 (t, "i1".into())
@@ -4730,11 +4727,11 @@ fn described_types(bodies: &[Body]) -> Vec<Ty> {
 }
 
 /// The symbol for one question asked of a described box.
-fn desc_is_symbol(ask: &crate::mir::DescAsk) -> String {
+fn desc_is_symbol(ask: &crate::mir::DescAsk, tag: u8) -> String {
     match ask {
-        crate::mir::DescAsk::Class(c) => format!("ts.desc.is.{c}"),
-        crate::mir::DescAsk::Builtin(t) => format!("ts.desc.is.builtin.{t}"),
-        crate::mir::DescAsk::Word(w) => format!("ts.desc.word.is.{w}"),
+        crate::mir::DescAsk::Class(c) => format!("ts.desc.is.{c}.{tag}"),
+        crate::mir::DescAsk::Builtin(t) => format!("ts.desc.is.builtin.{t}.{tag}"),
+        crate::mir::DescAsk::Word(w) => format!("ts.desc.word.is.{w}.{tag}"),
     }
 }
 

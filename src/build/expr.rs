@@ -430,7 +430,7 @@ impl<'a> Builder<'a> {
                         .iter()
                         .filter_map(|(m, _, tag)| {
                             let by_shape = || {
-                                (w == Ty::Unknown)
+                                crate::ty::shape_tagged(&w, &t.iter().map(|(n, _, _)| n.clone()).collect::<Vec<_>>())
                                     .then(|| crate::ty::unknown_member_for(m))
                                     .flatten()
                             };
@@ -507,8 +507,14 @@ impl<'a> Builder<'a> {
             //
             // A described box is read at the type the test named rather than
             // at a member's: `instanceof Error` proved the class, and the
-            // seventh member stands for every type rather than for one.
-            if g == Ty::Unknown && crate::ty::boxable(want.inner()) {
+            // seventh member stands for every type rather than for one. The
+            // same holds for `object`, whose box is the only member a class or
+            // a `Date` ever goes into.
+            let boxes = self
+                .a
+                .tagged_members(&g)
+                .is_some_and(|ms| crate::ty::shape_tagged(&g, &ms));
+            if boxes && crate::ty::boxable(want.inner()) {
                 let o = self.materialise(rv, ty, repr);
                 let got = self.tagged_member_read(&g, want.inner(), o, wr);
                 return (RValue::Use(got), want.clone(), wr);
@@ -648,6 +654,16 @@ impl<'a> Builder<'a> {
     /// a sum could declare and the exact one is the tag that was written. The
     /// looser test is what carries a literal into the `string` member when the
     /// sum has no literal of its own.
+    /// The tag the described box carries inside this tagged type.
+    ///
+    /// Not a constant: `sum_slots` numbers members by what a reference to each
+    /// costs and in the order they are given, so `unknown` and the `object`
+    /// beside it hand their box different numbers. A test written with one
+    /// answers false for every value of the other.
+    fn desc_tag(&self, of: &Ty) -> u8 {
+        self.a.slot_of(of, &Ty::Described).map_or(0, |(_, t)| t)
+    }
+
     fn tagged_member_for(&self, of: &Ty, ty: &Ty) -> Option<Ty> {
         let members = self.a.tagged_members(of)?;
         members
@@ -662,9 +678,11 @@ impl<'a> Builder<'a> {
             .cloned()
             // An `unknown`'s array member stands for any array and its record
             // member for any record, so a `string[]` goes in under the tag its
-            // shape gives it and comes back out under the same one.
+            // shape gives it and comes back out under the same one. `object`
+            // is that cell without its primitives, so the same holds there and
+            // the box is how a class or a `Date` gets in at all.
             .or_else(|| {
-                (*of == Ty::Unknown)
+                crate::ty::shape_tagged(of, &members)
                     .then(|| crate::ty::unknown_member_for(ty))
                     .flatten()
                     .filter(|m| members.contains(m))
@@ -886,6 +904,47 @@ impl<'a> Builder<'a> {
                 let c = self.rt_call("ts_sum_eq_num", vec![tv, d, tag], Ty::Bool, Repr::Int);
                 let c = not(c, self);
                 (c, Ty::Bool, Repr::Int)
+            }
+            // A described box is sixteen bytes the allocator handed out, so
+            // tagging the other side the way the arm below does makes a second
+            // box and compares two addresses that can never be the same:
+            // `const u: unknown = e; u === e` answered false for the `e` the
+            // line above had put in `u`. What the box holds is the value
+            // itself, so the comparison reads it back, under the tag test that
+            // says there is one there to read.
+            Ty::Described => {
+                let out = self.temp(Ty::Bool, Repr::Int);
+                let join = self.fresh();
+                let held = self.into_temp(RValue::SumTag(tv.clone()), Ty::Num, Repr::Int);
+                let is = self.into_temp(
+                    RValue::Binary(BinOp::Eq, held, tag),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let yes = self.fresh();
+                let no = self.fresh();
+                self.terminate(Term::If { cond: is, then: yes, else_: no });
+                self.start(no);
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(Operand::Const(Const::Bool(!eq))),
+                ));
+                self.terminate(Term::Goto(join));
+                self.start(yes);
+                // The word in the box, not a reference to it. Reading it at
+                // the member's own type gives the counting pass a `Date` it
+                // takes and gives back, and what `--rc-check` finds is a dup
+                // of one already freed; the comparison wants an address and
+                // nothing else, which is what the witness arm above reads for
+                // the same reason.
+                let held = self.sum_get(&of, ot.inner(), tv);
+                let inner = self.into_temp(held, Ty::Undef, Repr::F64);
+                let op = if eq { BinOp::Eq } else { BinOp::Ne };
+                let c = self.into_temp(RValue::Binary(op, inner, ov), Ty::Bool, Repr::Int);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(c)));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                (RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int)
             }
             _ => {
                 let (rv, t, r) = self.convert(RValue::Use(ov), ot, or_, &m, or_);
@@ -1335,8 +1394,9 @@ impl<'a> Builder<'a> {
             // Every other member answers false, which the emitted test says by
             // checking the tag before it reads anything.
             if lt.inner() == &Ty::Unknown {
+                let tag = self.desc_tag(&Ty::Unknown);
                 return Ok((
-                    RValue::DescIs { value: v, ask: crate::mir::DescAsk::Class(target) },
+                    RValue::DescIs { value: v, ask: crate::mir::DescAsk::Class(target), tag },
                     Ty::Bool,
                     Repr::Int,
                 ));
@@ -2206,6 +2266,7 @@ impl<'a> Builder<'a> {
                         Ty::Class(c) => crate::mir::DescAsk::Class(c.clone()),
                         other => crate::mir::DescAsk::Builtin(other.clone()),
                     },
+                    tag: self.desc_tag(&of),
                 },
                 Ty::Bool,
                 Repr::Int,
@@ -2314,7 +2375,11 @@ impl<'a> Builder<'a> {
         let mut acc: Option<Operand> = None;
         if let Some(w) = described {
             acc = Some(self.into_temp(
-                RValue::DescIs { value: v.clone(), ask: crate::mir::DescAsk::Word(w) },
+                RValue::DescIs {
+                    value: v.clone(),
+                    ask: crate::mir::DescAsk::Word(w),
+                    tag: self.desc_tag(&of),
+                },
                 Ty::Bool,
                 Repr::Int,
             ));
