@@ -1471,6 +1471,7 @@ fn mark_frame_locals(body: &mut Body) {
     // a fixed point rather than looking only at the assignment that allocates.
     let mut heap = vec![false; n];
     let mut assigned = vec![false; n];
+    let mut owns = vec![false; n];
     let mut copies: Vec<Vec<LocalId>> = vec![Vec::new(); n];
 
     for &p in &body.params {
@@ -1482,7 +1483,7 @@ fn mark_frame_locals(body: &mut Body) {
             let i = *l as usize;
             assigned[i] = true;
             match rv {
-                RValue::New { on_stack: true, .. } => {}
+                RValue::New { on_stack: true, .. } => owns[i] = true,
                 RValue::Use(o) => match o.place() {
                     Some(Place::Local(m)) => copies[i].push(*m),
                     _ => heap[i] = true,
@@ -1511,11 +1512,41 @@ fn mark_frame_locals(body: &mut Body) {
                 changed = true;
             }
         }
+        // One object, one release of what it holds. Every local but the one
+        // the `new` was assigned to is an alias, and an alias this cannot name
+        // a single owner for takes the whole group to the heap rather than
+        // leaving the release with nowhere to go: two owners would each let
+        // the fields go, and `pane.r` was released once an iteration and again
+        // after the loop.
+        for i in 0..n {
+            // An owner is a local the `new` was assigned to and nothing else,
+            // and an alias names exactly one of them. A local that is both, or
+            // one an alias of two, has no single place for the release to go,
+            // so the group takes the heap instead.
+            let settled = if owns[i] { copies[i].is_empty() } else { copies[i].len() == 1 };
+            if heap[i] || settled {
+                continue;
+            }
+            heap[i] = true;
+            for &m in &copies[i] {
+                heap[m as usize] = true;
+            }
+            changed = true;
+        }
     }
     for i in 0..n {
-        if assigned[i] && !heap[i] && !body.locals[i].boxed {
-            body.locals[i].on_stack = true;
+        if !assigned[i] || heap[i] || body.locals[i].boxed {
+            continue;
         }
+        if owns[i] {
+            body.locals[i].on_stack = true;
+            continue;
+        }
+        // An alias names the object and owns nothing. It emits no counting of
+        // its own, and reading it counts as reading the owner, so the owner
+        // outlives every use rather than only its own last one.
+        body.locals[i].borrowed = true;
+        body.locals[i].borrows = Some(copies[i][0]);
     }
 }
 

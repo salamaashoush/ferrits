@@ -290,3 +290,114 @@ src.forEach((p) => {
   folded += t.x;
 });
 console.log("lambda", folded, src.map((p) => p.twice().x).join(","));
+
+// The mutating builder, where each step answers `this`. A chain names one
+// object however long it is, so the chain belongs in the frame.
+//
+// The fields here are strings on purpose. Handing the receiver back leaves two
+// locals naming one object, and if the receiver's release is placed from its
+// own last read rather than from the chain's, the strings are let go while the
+// chain is still reading them. That is a wrong answer rather than a crash,
+// which is why it is spelled out and printed.
+class Panel {
+  title: string;
+  body: string;
+  width: number;
+  constructor(title: string) {
+    this.title = title;
+    this.body = "";
+    this.width = 0;
+  }
+  static of(title: string): Panel {
+    return new Panel(title);
+  }
+  withBody(text: string): Panel {
+    this.body = text;
+    return this;
+  }
+  withWidth(n: number): Panel {
+    this.width = n < 0 ? 0 : n;
+    return this;
+  }
+  draw(): string {
+    return this.title + "/" + this.body + "/" + this.width;
+  }
+}
+
+let drawn = "";
+for (let i = 0; i < 4; i++) {
+  drawn += Panel.of("t" + i).withBody("b" + i).withWidth(i * 3).draw() + ";";
+}
+console.log("builder", drawn);
+
+// The same chain whose answer is kept, so the object outlives the frame that
+// built it and cannot be in it.
+const keptPanels: Panel[] = [];
+for (let i = 0; i < 3; i++) {
+  keptPanels.push(Panel.of("k" + i).withBody("v" + i).withWidth(i));
+}
+console.log("builder kept", keptPanels.map((r) => r.draw()).join(";"));
+
+// A chain read through a field of its answer rather than a method, and one
+// whose receiver came out of an array.
+const pool: Panel[] = [Panel.of("a"), Panel.of("b")];
+let widths = "";
+for (let i = 0; i < 4; i++) {
+  widths += pool[i % 2]!.withWidth(i).width + ",";
+}
+console.log("builder field", widths, pool.map((r) => r.title).join(""));
+
+// One frame object, one release of what it holds.
+//
+// A value the frame owns is named by more than one local the moment it is
+// passed to anything: the builder routes it through a temporary for the call.
+// The release of its fields is placed from a local, so two of them let the
+// same fields go twice, and the count drifts negative rather than the program
+// crashing. Nothing reached this while an argument always escaped, because the
+// object was on the heap and the heap release is by count.
+//
+// `--rc-check` is the only thing that sees it, which is why this is here and
+// not in `benchmarks/`.
+class Tagged {
+  tag: string;
+  constructor(tag: string) {
+    this.tag = tag;
+  }
+}
+class Keeper {
+  held: Tagged;
+  constructor(held: Tagged) {
+    this.held = held;
+  }
+}
+class Bump {
+  n: number;
+  constructor(n: number) {
+    this.n = n;
+  }
+}
+
+function reads(o: Keeper, y: number, p: Bump): number {
+  return o.held.tag.length + y + p.n;
+}
+
+function aliased(): number {
+  const owner = new Keeper(new Tagged("abc"));
+  let n = 0;
+  // The loop is what makes it show: the alias dies once an iteration and the
+  // owner once at the end, so the fields go four times for one reference.
+  for (let y = 0; y < 3; y++) {
+    n += reads(owner, y, new Bump(y));
+  }
+  return n + owner.held.tag.length;
+}
+console.log("aliased", aliased());
+
+// The same object handed to two different readers, and read again after both.
+function twice(): string {
+  const owner = new Keeper(new Tagged("xy"));
+  const a = reads(owner, 1, new Bump(1));
+  const b = reads(owner, 2, new Bump(2));
+  return owner.held.tag + a + b;
+}
+console.log("aliased twice", twice());
