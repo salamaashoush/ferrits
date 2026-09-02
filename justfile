@@ -9,6 +9,12 @@ _default:
 # `warm` is not decoration. The runtime is packed into the binary and compiled
 # on first use, which is 15.4 seconds; doing it here means the gates, which run
 # many builds at once, never race each other for that work.
+#
+# It is packed by `build.rs`, which is why `cargo build` comes first and why
+# running `warm` alone after editing `runtime/*.c` does nothing: the binary
+# still carries the old copy, `warm` finds an archive whose hash matches it,
+# and prints the path to it as though it had just built one. What that produces
+# is a measurement of the code you did not change.
 [doc("Build the compiler, and the runtime it carries")]
 build:
     cargo build --release
