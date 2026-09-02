@@ -579,6 +579,14 @@ impl<'a> Builder<'a> {
         for t in crate::loader::top_level(body).iter() {
             if let Some(f) = t.as_fn() {
                 let Some(id) = &f.id else { continue };
+                // An overload signature has no body and is not what runs: the
+                // whole set resolves to the implementation's signature, so a
+                // set of three declarations asked for three spawners under one
+                // name and clang refused the module as a redefinition.
+                // `build_functions` skips them for the same reason.
+                if f.body.is_none() {
+                    continue;
+                }
                 let Some(sig) = self.fn_sig(id.name.as_str()).cloned() else { continue };
                 if let Some(b) = self.spawner_for(&sig, None)? {
                     out.push(b);

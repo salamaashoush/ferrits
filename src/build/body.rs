@@ -208,6 +208,24 @@ impl<'a> Builder<'a> {
             if let Some(r) = built {
                 out.push(r?);
             }
+            // The same for a method as for a function: an `async` or generator
+            // instance needs its spawner, and `spawners_of` cannot write one.
+            // It walks a class's members by the name each was written under
+            // and an instance's name is the mangled one, so an `async
+            // waitFor<T>` was built and the name its callers reached was
+            // never defined.
+            if sig.is_async || sig.is_generator {
+                let save_file = self.file;
+                let save_scope = self.scope;
+                self.file = inst.file;
+                self.scope = inst.scope;
+                let spawner = self.spawner_for(&sig, Some(&inst.class));
+                self.file = save_file;
+                self.scope = save_scope;
+                if let Some(b) = spawner? {
+                    out.push(b);
+                }
+            }
         }
         Ok(out)
     }
