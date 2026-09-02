@@ -150,6 +150,84 @@ else
   echo "ok    --test-update-snapshots writes the bytes node writes"
 fi
 
+# ------------------------------------------------------- what must not vanish
+#
+# The two ways a run can lie. Both were real: a shard whose process left early
+# was dropped and the run exited zero, and a test that failed after its first
+# `await` was reported as passing because the registration never waited for the
+# promise it was handed. A runner that loses a test is worse than one that is
+# slow, so these are checked rather than assumed.
+mkdir -p "$work/lost"
+cat > "$work/lost/a.test.ts" <<'EOF'
+import { test } from "node:test";
+test("this one is fine", () => {});
+EOF
+cat > "$work/lost/b.test.ts" <<'EOF'
+import { test } from "node:test";
+test("this one leaves early", () => { process.exit(3); });
+EOF
+for n in 1 2; do
+  out=$("$TSLLVM" test "$work/lost" --shards=$n 2>&1); code=$?
+  if [ $code -eq 0 ]; then
+    echo "FAIL  a shard that exited early was not reported (--shards=$n, exit 0)"
+    fail=1
+  elif ! grep -q "b.test.ts" <<<"$out"; then
+    echo "FAIL  the file a dead shard was running was not named (--shards=$n)"
+    fail=1
+  else
+    echo "ok    a shard that exits early is reported and fails the run (--shards=$n)"
+  fi
+done
+
+# A test whose only assertion is after an `await`. `awaited.test.ts` covers it
+# against node as well; this asks the narrower question, that the run notices
+# at all, because the answer used to be no in a way every other fixture agreed
+# with node about.
+mkdir -p "$work/awaited"
+cat > "$work/awaited/a.test.ts" <<'EOF'
+import { test } from "node:test";
+import assert from "node:assert";
+test("fails only after an await", async () => {
+  await Promise.resolve(1);
+  assert.strictEqual("got", "want");
+});
+EOF
+"$TSLLVM" test "$work/awaited" >/dev/null 2>&1
+if [ $? -eq 0 ]; then
+  echo "FAIL  a test that fails after an await was reported as passing"
+  fail=1
+else
+  echo "ok    a failure after an await fails the run"
+fi
+
+# ------------------------------------------------------------ giving up on one
+#
+# `--test-timeout` is a race rather than an interruption here, so it only frees
+# a test that is waiting on something. That is the case it exists for, and node
+# counts the result apart from a failure and still exits non-zero.
+mkdir -p "$work/slow"
+cat > "$work/slow/a.test.ts" <<'EOF'
+import { test } from "node:test";
+test("waits for something that never comes", async () => {
+  await new Promise<void>((): void => {});
+});
+test("and this one still runs", () => {});
+EOF
+"$NODE" --no-warnings --test $SERIAL --test-timeout=200 "$work/slow" 2>&1 | norm > "$work/node.slow"
+node_code=${PIPESTATUS[0]}
+"$TSLLVM" test "$work/slow" --test-timeout=200 2>&1 | norm > "$work/ours.slow"
+ours_code=${PIPESTATUS[0]}
+if ! diff -u "$work/node.slow" "$work/ours.slow" > "$work/d"; then
+  echo "FAIL  a timed-out test is not reported the way node reports one"
+  head -20 "$work/d"
+  fail=1
+elif [ "$node_code" != "$ours_code" ]; then
+  echo "FAIL  timeout exit status $ours_code, node exits $node_code"
+  fail=1
+else
+  echo "ok    a test given up on reads as node's, and the run still exits $ours_code"
+fi
+
 # ------------------------------------------------------------- the counting
 #
 # A test runner holds a tree of closures for the whole run, which is exactly

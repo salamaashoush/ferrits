@@ -189,10 +189,14 @@ none of them is effort:
 - **`run()`.** It takes the files to run, and a file here has to be compiled
   into the binary before the binary starts. `tsllvm test <paths>` is where
   that list is chosen and it is chosen at compile time.
-- **`--test-timeout`.** Nothing here can interrupt a body that has started, so
-  a flag that reported a timeout and let the test carry on would report one
-  thing and do another.
 
+`--test-timeout` is built and is a race rather than an interruption: a body
+that has started keeps running, because there is no way to unwind a closure
+from outside it. What the race buys is the thing the flag is for, a run that
+finishes — a test waiting on a descriptor that never becomes ready stops
+holding everything after it up, and node's own words and counts come out. A
+body hung in a loop that yields to nothing is the case a race cannot see, and
+a shard that dies or never reports is caught by the parent instead.
 Two more are shapes the compiler does not have: the options bag
 `test(name, {skip, todo}, fn)`, whose one implementation body cannot read
 parameter one as an object in one overload and a function in another, and
@@ -207,6 +211,13 @@ failure. That block is a stack trace and the assertion's own `actual`,
 `expected` and `operator`; there is no stack here and an `AssertionError`
 carries its message alone. Everything else is exact, including the exit status,
 the TAP plan, and a snapshot file node itself wrote.
+
+It also asks the two questions a runner has to answer the same way every time,
+because both were once answered wrongly here: a shard whose process leaves
+early is reported as a failing file and fails the run, and a test that fails
+only after its first `await` is seen. The second is the one that hides — every
+other fixture agreed with node while an assertion after an `await` was
+invisible, because the registration called the body without waiting for it.
 
 `node:test` is TypeScript, under `lib/`, compiled into the program that imports
 it. A suite is a tree of closures, a run is a walk over that tree and a report

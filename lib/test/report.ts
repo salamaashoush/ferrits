@@ -7,7 +7,7 @@
 // pipe. A run that printed as it went would interleave the two differently
 // from node and every snapshot of a suite would see it.
 
-import { Node, RAN, SKIPPED, SUITE, TODO } from "./tree.ts";
+import { CANCELLED, Node, RAN, SKIPPED, SUITE, TODO } from "./tree.ts";
 
 /// What a finished run counted, which is the summary and the exit status.
 export class Totals {
@@ -59,6 +59,9 @@ export function tally(root: Node, into: Totals): void {
     if (c.branch()) { tally(c, into); }
     if (c.mark === SKIPPED) { into.skipped += 1; continue; }
     if (c.mark === TODO) { into.todo += 1; continue; }
+    // A test that was given up on is neither a pass nor a failure to node,
+    // which counts it apart and still exits non-zero for it.
+    if (c.mark === CANCELLED) { into.cancelled += 1; continue; }
     if (c.passed) { into.pass += 1; } else { into.fail += 1; }
   }
 }
@@ -148,6 +151,7 @@ function specNode(n: Node, out: string[]): void {
 /// counted as a pass, including a todo and an expected failure, is `✔`.
 function resultOf(n: Node): string {
   if (n.mark === SKIPPED) { return "﹣"; }
+  if (n.mark === CANCELLED) { return "✖"; }
   if (n.mark === TODO || n.passed) { return "✔"; }
   return "✖";
 }
@@ -170,7 +174,7 @@ export function collectFailures(n: Node, into: Node[]): void {
       collectFailures(c, into);
       continue;
     }
-    if (!c.passed && c.mark === RAN) { into.push(c); }
+    if (!c.passed && (c.mark === RAN || c.mark === CANCELLED)) { into.push(c); }
   }
 }
 
@@ -212,12 +216,12 @@ function tapNode(c: Node, i: number, level: number, out: string[]): void {
     out.push(`${pad((level + 1) * 4)}1..${c.children.length}\n`);
   }
   const suffix = suffixOf(c);
-  const head = c.passed || c.mark !== RAN ? "ok" : "not ok";
+  const head = c.passed || (c.mark !== RAN && c.mark !== CANCELLED) ? "ok" : "not ok";
   out.push(`${indent}${head} ${i} - ${c.name}${suffix}\n`);
   out.push(`${indent}  ---\n`);
   out.push(`${indent}  duration_ms: ${ms(c.duration)}\n`);
   out.push(`${indent}  type: '${c.kind === SUITE ? "suite" : "test"}'\n`);
-  if (!c.passed && c.mark === RAN) {
+  if (!c.passed && (c.mark === RAN || c.mark === CANCELLED)) {
     out.push(`${indent}  location: '${c.file}'\n`);
     out.push(`${indent}  failureType: 'testCodeFailure'\n`);
     // A message that fits on one line is a scalar and a longer one is a

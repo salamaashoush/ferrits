@@ -16,6 +16,7 @@
 //! than the tests.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -170,10 +171,40 @@ struct Shard {
     fail: u64,
     skipped: u64,
     todo: u64,
+    cancelled: u64,
     duration: f64,
     /// How many top-level subtests this shard reported, which is what its
     /// share of the run's TAP plan is.
     plan: u64,
+    /// The last file this shard said it was starting, and whether it ever got
+    /// to the end. A shard that died has the first and not the second.
+    last_file: String,
+    counted: bool,
+    /// The exit status of a shard that did not finish, where there was one:
+    /// `None` means a signal took it.
+    died: Option<Option<i32>>,
+}
+
+impl Shard {
+    /// Nothing counted, which is what a run that did not finish leaves.
+    fn empty() -> Shard {
+        Shard {
+            body: String::new(),
+            failures: String::new(),
+            tests: 1,
+            suites: 0,
+            pass: 0,
+            fail: 1,
+            skipped: 0,
+            todo: 0,
+            cancelled: 0,
+            duration: 0.0,
+            plan: 0,
+            last_file: String::new(),
+            counted: false,
+            died: None,
+        }
+    }
 }
 
 fn split(out: &str) -> Shard {
@@ -186,8 +217,12 @@ fn split(out: &str) -> Shard {
         fail: 0,
         skipped: 0,
         todo: 0,
+        cancelled: 0,
         duration: 0.0,
         plan: 0,
+        last_file: String::new(),
+        counted: false,
+        died: None,
     };
     let mut in_failures = false;
     for line in out.split_inclusive('\n') {
@@ -202,10 +237,19 @@ fn split(out: &str) -> Shard {
             s.todo = get(5);
             s.duration = n.get(6).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
             s.plan = get(7);
+            s.cancelled = get(8);
+            s.counted = true;
             continue;
         }
         if line.starts_with("##tsllvm-failures") {
             in_failures = true;
+            continue;
+        }
+        // Which file this shard reached. A shard that dies leaves the last one
+        // it announced as the one to report, which is what node names when a
+        // test file takes its process down.
+        if let Some(rest) = line.strip_prefix("##tsllvm-file ") {
+            s.last_file = rest.trim_end().to_string();
             continue;
         }
         if in_failures {
@@ -215,6 +259,117 @@ fn split(out: &str) -> Shard {
         }
     }
     s
+}
+
+/// One shard, forwarded line by line as it is written.
+///
+/// Buffering the whole run before printing any of it is what the shards do,
+/// because their lines have to be stitched in file order and a summary put
+/// between them. With one shard there is nothing to stitch, so the lines go
+/// out as they are written and a long suite shows its progress.
+///
+/// It still goes through the child protocol rather than handing the terminal
+/// straight to the binary: that is what lets a shard that dies be reported.
+/// `process.exit` inside a test used to leave nothing behind at all.
+fn run_single(plan: &Plan) -> i32 {
+    use std::io::{BufRead, BufReader, Write};
+    let mut child = match Command::new(&plan.exe)
+        .args(&plan.args)
+        // Named even at one, so a test asking `t.workerId` gets the answer it
+        // gets under node's `--test`, which reports the worker it ran in
+        // whether or not there was more than one.
+        .arg("--test-shard=1/1")
+        .arg("--test-shard-child")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("tsllvm: could not run {}: {e}", plan.exe.display());
+            return 1;
+        }
+    };
+    let Some(out) = child.stdout.take() else { return 1 };
+    let mut counts: Option<Shard> = None;
+    let mut last_file = String::new();
+    let mut failures = String::new();
+    let mut in_failures = false;
+    let stdout = std::io::stdout();
+    let mut sink = stdout.lock();
+    for line in BufReader::new(out).lines() {
+        let Ok(line) = line else { break };
+        if let Some(rest) = line.strip_prefix("##tsllvm-file ") {
+            last_file = rest.to_string();
+            continue;
+        }
+        if line.starts_with("##tsllvm-counts ") {
+            counts = Some(split(&format!("{line}\n")));
+            continue;
+        }
+        if line.starts_with("##tsllvm-failures") {
+            in_failures = true;
+            continue;
+        }
+        if in_failures {
+            failures.push_str(&line);
+            failures.push('\n');
+            continue;
+        }
+        let _ = writeln!(sink, "{line}");
+        let _ = sink.flush();
+    }
+    let status = child.wait().ok().and_then(|s| s.code());
+    let Some(c) = counts else {
+        // Nothing came back, so the run did not finish. Reported the way node
+        // reports a file whose process left before it did.
+        let file = if last_file.is_empty() { "a test file" } else { &last_file };
+        println!("✖ {file} (0ms)");
+        summary(plan, &Shard::empty(), 0);
+        println!();
+        println!("✖ failing tests:");
+        println!();
+        println!("test at {file}");
+        println!("✖ {file} (0ms)");
+        println!("  'test failed'");
+        match status {
+            Some(n) => println!("  the shard running it exited {n}"),
+            None => println!("  the shard running it was killed by a signal"),
+        }
+        return 1;
+    };
+    summary(plan, &c, c.plan);
+    if !failures.is_empty() {
+        if plan.reporter == "spec" {
+            println!();
+            println!("✖ failing tests:");
+        }
+        print!("{failures}");
+    }
+    i32::from(c.fail > 0 || c.cancelled > 0)
+}
+
+/// The counts, in whichever reporter's spelling.
+fn summary(plan: &Plan, t: &Shard, tap_plan: u64) {
+    if plan.reporter == "tap" {
+        println!("1..{tap_plan}");
+        println!("# tests {}", t.tests);
+        println!("# suites {}", t.suites);
+        println!("# pass {}", t.pass);
+        println!("# fail {}", t.fail);
+        println!("# cancelled {}", t.cancelled);
+        println!("# skipped {}", t.skipped);
+        println!("# todo {}", t.todo);
+        println!("# duration_ms {}", ms(t.duration));
+    } else if plan.reporter == "spec" {
+        println!("ℹ tests {}", t.tests);
+        println!("ℹ suites {}", t.suites);
+        println!("ℹ pass {}", t.pass);
+        println!("ℹ fail {}", t.fail);
+        println!("ℹ cancelled {}", t.cancelled);
+        println!("ℹ skipped {}", t.skipped);
+        println!("ℹ todo {}", t.todo);
+        println!("ℹ duration_ms {}", ms(t.duration));
+    }
 }
 
 /// A shard's TAP body with its top-level numbering continued from the last.
@@ -254,14 +409,7 @@ fn ms(d: f64) -> String {
 /// Run the binary, once per shard, and print what they wrote as one report.
 pub fn run(plan: &Plan) -> i32 {
     if plan.shards <= 1 {
-        // Still named, so a test asking `t.workerId` gets the same answer it
-        // gets under node's `--test`, which reports the worker it ran in
-        // whether or not there was more than one.
-        let status = Command::new(&plan.exe)
-            .args(&plan.args)
-            .arg("--test-shard=1/1")
-            .status();
-        return status.map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+        return run_single(plan);
     }
     let mut children = Vec::new();
     for i in 1..=plan.shards {
@@ -281,7 +429,21 @@ pub fn run(plan: &Plan) -> i32 {
     let mut shards = Vec::new();
     for c in children {
         match c.wait_with_output() {
-            Ok(o) => shards.push(split(&String::from_utf8_lossy(&o.stdout))),
+            Ok(o) => {
+                let mut s = split(&String::from_utf8_lossy(&o.stdout));
+                // A shard that never wrote its counts did not reach the end of
+                // its run: it exited, was killed, or crashed. Node reports the
+                // file as a failing test called by its path and exits
+                // non-zero, and so must this. Dropping it instead is the one
+                // outcome a runner may not have, because the tests that
+                // vanished read exactly like tests that passed.
+                if !s.counted {
+                    s.died = Some(o.status.code());
+                    s.tests += 1;
+                    s.fail += 1;
+                }
+                shards.push(s);
+            }
             Err(e) => {
                 eprintln!("tsllvm: a shard failed: {e}");
                 return 1;
@@ -298,9 +460,14 @@ pub fn run(plan: &Plan) -> i32 {
         fail: 0,
         skipped: 0,
         todo: 0,
+        cancelled: 0,
         duration: 0.0,
         plan: 0,
+        last_file: String::new(),
+        counted: false,
+        died: None,
     };
+    let mut died: Vec<(String, Option<i32>)> = Vec::new();
     // TAP numbers a run's top-level subtests from one, and a shard only knows
     // about its own. A nested plan belongs to the suite that wrote it and
     // stays; the outer one is the whole run's and is written once, below.
@@ -315,6 +482,23 @@ pub fn run(plan: &Plan) -> i32 {
         } else {
             print!("{}", s.body);
         }
+        if let Some(code) = s.died {
+            let file = if s.last_file.is_empty() { "a test file" } else { &s.last_file };
+            if tap {
+                n += 1;
+                println!("# Subtest: {file}");
+                println!("not ok {n} - {file}");
+                println!("  ---");
+                println!("  location: '{file}'");
+                println!("  failureType: 'testCodeFailure'");
+                println!("  error: 'test failed'");
+                println!("  code: 'ERR_TEST_FAILURE'");
+                println!("  ...");
+            } else {
+                println!("✖ {file} (0ms)");
+            }
+            died.push((file.to_string(), code));
+        }
         total.plan += s.plan;
         total.tests += s.tests;
         total.suites += s.suites;
@@ -322,6 +506,7 @@ pub fn run(plan: &Plan) -> i32 {
         total.fail += s.fail;
         total.skipped += s.skipped;
         total.todo += s.todo;
+        total.cancelled += s.cancelled;
         // The wall clock of the whole run, which is what a reader wants:
         // the shards overlapped, so adding their durations would report time
         // that was never spent.
@@ -333,7 +518,7 @@ pub fn run(plan: &Plan) -> i32 {
         println!("# suites {}", total.suites);
         println!("# pass {}", total.pass);
         println!("# fail {}", total.fail);
-        println!("# cancelled 0");
+        println!("# cancelled {}", total.cancelled);
         println!("# skipped {}", total.skipped);
         println!("# todo {}", total.todo);
         println!("# duration_ms {}", ms(total.duration));
@@ -342,12 +527,26 @@ pub fn run(plan: &Plan) -> i32 {
         println!("ℹ suites {}", total.suites);
         println!("ℹ pass {}", total.pass);
         println!("ℹ fail {}", total.fail);
-        println!("ℹ cancelled 0");
+        println!("ℹ cancelled {}", total.cancelled);
         println!("ℹ skipped {}", total.skipped);
         println!("ℹ todo {}", total.todo);
         println!("ℹ duration_ms {}", ms(total.duration));
     }
-    let any: String = shards.iter().map(|s| s.failures.as_str()).collect();
+    let mut any: String = shards.iter().map(|s| s.failures.as_str()).collect();
+    for (file, code) in &died {
+        // What node writes for a file whose process left before it finished:
+        // the file as the test, and `'test failed'` as a string rather than an
+        // error, because there is no error to have caught. The exit status
+        // goes beside it, which node has nowhere to put and which is the one
+        // thing a reader actually needs to chase it.
+        let _ = write!(any, "\ntest at {file}\n✖ {file} (0ms)\n  'test failed'\n");
+        match code {
+            Some(c) => {
+                let _ = writeln!(any, "  the shard running it exited {c}");
+            }
+            None => any.push_str("  the shard running it was killed by a signal\n"),
+        }
+    }
     if !any.is_empty() && plan.reporter == "spec" {
         println!();
         println!("✖ failing tests:");
@@ -355,7 +554,7 @@ pub fn run(plan: &Plan) -> i32 {
     } else if !any.is_empty() {
         print!("{any}");
     }
-    i32::from(total.fail > 0)
+    i32::from(total.fail > 0 || total.cancelled > 0 || !died.is_empty())
 }
 
 /// Where the generated entry for this set of files goes.

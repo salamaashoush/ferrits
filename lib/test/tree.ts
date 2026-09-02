@@ -26,6 +26,9 @@ export const SUITE = 1;
 export const RAN = 0;
 export const SKIPPED = 1;
 export const TODO = 2;
+/// Ran and was given up on, which is what a timeout leaves behind. Node counts
+/// these apart from failures and still exits non-zero for them.
+export const CANCELLED = 3;
 
 /// One node of the tree: a test where `body` is set, a suite otherwise.
 export class Node {
@@ -382,8 +385,8 @@ export class TestContext {
   /// A subtest, run where it is written. Node awaits one and so does a body
   /// that writes it; the parent then reports as a branch and still counts as
   /// one test.
-  async test(name: string, fn?: (t: TestContext) => void): Promise<void>;
   async test(name: string, fn?: (t: TestContext) => Promise<void>): Promise<void>;
+  async test(name: string, fn?: (t: TestContext) => void): Promise<void>;
   async test(name: string, fn?: (t: TestContext) => void | Promise<void>): Promise<void> {
     const child = new Node(name, TEST, null, this.node);
     if (fn !== undefined) {
@@ -403,26 +406,26 @@ export class TestContext {
   }
 
   /// The four hooks, for this node's subtests.
-  before(fn: () => void): void;
   before(fn: () => Promise<void>): void;
+  before(fn: () => void): void;
   before(fn: () => void | Promise<void>): void {
     this.node.before.push(async (): Promise<void> => { await fn(); });
   }
 
-  after(fn: () => void): void;
   after(fn: () => Promise<void>): void;
+  after(fn: () => void): void;
   after(fn: () => void | Promise<void>): void {
     this.node.after.push(async (): Promise<void> => { await fn(); });
   }
 
-  beforeEach(fn: () => void): void;
   beforeEach(fn: () => Promise<void>): void;
+  beforeEach(fn: () => void): void;
   beforeEach(fn: () => void | Promise<void>): void {
     this.node.beforeEach.push(async (): Promise<void> => { await fn(); });
   }
 
-  afterEach(fn: () => void): void;
   afterEach(fn: () => Promise<void>): void;
+  afterEach(fn: () => void): void;
   afterEach(fn: () => void | Promise<void>): void {
     this.node.afterEach.push(async (): Promise<void> => { await fn(); });
   }

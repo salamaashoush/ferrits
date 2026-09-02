@@ -1562,6 +1562,29 @@ reason: `t.assert`'s members are the comparisons the compiler emits from the
 argument types at each call, and a member added at run time has no call site
 for one to be emitted at.
 
+**`--test-timeout` is a race, not an interruption.** A body that has started
+keeps running: there is no way to unwind a closure from outside it. The race
+still buys what the flag is for, which is a run that finishes, and node's own
+message and `cancelled` count come out of it. What it cannot see is a body
+hung in a loop that yields to nothing, and the parent catches that instead: a
+shard that never writes its counts is reported as a failing file.
+
+**A shard that leaves early is a failing file, not silence.** It was silence:
+the counts line never arrived, the parent summed zeros, and a `process.exit`
+inside a test read exactly like a suite that passed. Node reports the file as a
+failing test called by its path and exits non-zero; so does this, with the
+shard's exit status beside it, which node has nowhere to put.
+
+**Every registration awaits the body it was handed, and the promise-returning
+overload is declared first.** Overload resolution takes the first candidate the
+arguments fit, and an `async` arrow fits `(t) => void`: a function answering
+something is assignable to one answering nothing. Declared the other way round,
+every `async` body compiled under the `void` signature and the `await` had a
+`void` to wait for. A test whose assertions all ran before its first `await`
+still passed, so every fixture agreed with node while an assertion after one
+was invisible and the run exited zero. Wrapping through a shared helper has the
+same fault for the same reason and is why each registration writes its own.
+
 **`run()` takes files, and a file has to be compiled in before the binary
 starts.** The list is chosen by `tsllvm test`, at compile time. A programmatic
 runner over the tree that is already registered would be buildable and would
@@ -1835,6 +1858,12 @@ that nobody wrote down is the failure mode, not the approximation.
   `ty_at`, `var_ty_of`, `var_r` or the builder's `node_ty` gets the first
   instantiation's answer. That is a wrong type or a wrong width, not an error.
 - `ts_array_new` takes the element size first, not a capacity.
+- A promise keeps sixty-four bits and the `await` reads them back by the
+  value's own type, so `resolve` has to pack them the way that type unpacks
+  them. `new Promise<boolean>` went through `ts_resolve_f64`, whose `1.0` has a
+  low bit of zero: every one of them settled `false`, whichever way it was
+  resolved and however it was awaited. `examples/conformance/async_values.ts`
+  covers each width now.
 - Every declaration in an overload set is a `function` at the top level and
   only one of them has a body. `build_functions` skips the bodyless ones and
   `spawners_of` did not, so an `async` overload set asked for three spawners

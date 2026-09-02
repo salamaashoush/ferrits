@@ -17,8 +17,8 @@ export { TestContext, TestAssert, SuiteContext } from "./tree.ts";
 export { MockTracker, mock } from "./mock.ts";
 
 import {
-  Body, Hook, Node, RAN, SKIPPED, SUITE, TEST, TODO, SuiteContext, TestContext,
-  setWorker,
+  Body, CANCELLED, Hook, Node, RAN, SKIPPED, SUITE, TEST, TODO, SuiteContext,
+  TestContext, setWorker,
 } from "./tree.ts";
 import {
   Totals, collectFailures, dotGroup, dotSummary, specFailures, specGroup,
@@ -55,21 +55,20 @@ function schedule(): void {
   queueMicrotask((): void => { void start(); });
 }
 
-function wrapSync(fn: (t: TestContext) => void): Body {
-  return async (t: TestContext): Promise<void> => { fn(t); };
-}
-
-function wrapAsync(fn: (t: TestContext) => Promise<void>): Body {
-  return async (t: TestContext): Promise<void> => { await fn(t); };
-}
-
-function wrapHookSync(fn: () => void): Hook {
-  return async (): Promise<void> => { fn(); };
-}
-
-function wrapHookAsync(fn: () => Promise<void>): Hook {
-  return async (): Promise<void> => { await fn(); };
-}
+// The wrapping is written out at each registration rather than shared through
+// a helper, and that is not repetition for its own sake.
+//
+// A helper taking `(t: TestContext) => void` would be compiled once, and an
+// `async` body passed to it is assignable to that type: the promise would be
+// laundered into a `void` on the way in and the `await` inside the helper
+// would have nothing left to wait for. The registration bodies are compiled
+// once per overload, so an `await` written there waits for the promise the
+// caller actually wrote.
+//
+// It is the mistake this file made first, and it hides: a test whose
+// assertions all run before its first `await` still passes, so every fixture
+// here agreed with node while an assertion after an `await` was invisible.
+// `examples/testrunner/awaited.test.ts` is the one that fails without this.
 
 // ------------------------------------------------------------ the surface
 //
@@ -78,32 +77,50 @@ function wrapHookAsync(fn: () => Promise<void>): Hook {
 // overload set is how a program says both: the body is compiled once per
 // signature, which is also what checks that each of them is true.
 
-/// `test(name[, fn])`. A test with no body is a todo, which is node's.
-export function test(name: string, fn?: (t: TestContext) => void): void;
+/// `test(name[, fn])`. A test with no body passes, which is node's.
+///
+/// **The promise-returning signature is declared first, and the order is
+/// load-bearing.** Overload resolution takes the first candidate the arguments
+/// fit, and an `async` arrow fits `(t) => void` too: a function answering
+/// something is assignable to one answering nothing. Declared the other way
+/// round, every `async` body was compiled under the `void` signature, the
+/// `await` in the implementation had a `void` to wait for, and the promise was
+/// dropped on the floor. A test whose assertions all ran before its first
+/// `await` still passed, so nothing here noticed until
+/// `examples/testrunner/awaited.test.ts` asked one to fail after one.
 export function test(name: string, fn?: (t: TestContext) => Promise<void>): void;
+export function test(name: string, fn?: (t: TestContext) => void): void;
 export function test(name: string, fn?: (t: TestContext) => void | Promise<void>): void {
   schedule();
   // A test with no body passes: node reports one as `✔` and counts it, which
   // is what `node --test` answers rather than what reading about `todo`
   // suggests.
-  const n = new Node(name, TEST, fn === undefined ? null : wrapSync(fn), current);
+  const n = new Node(name, TEST, null, current);
+  if (fn !== undefined) {
+    const f = fn;
+    n.body = async (t: TestContext): Promise<void> => { await f(t); };
+  }
   place(n);
 }
 
 /// node calls this an alias and means it: `it` and `test` are one function.
-export function it(name: string, fn?: (t: TestContext) => void): void;
 export function it(name: string, fn?: (t: TestContext) => Promise<void>): void;
+export function it(name: string, fn?: (t: TestContext) => void): void;
 export function it(name: string, fn?: (t: TestContext) => void | Promise<void>): void {
   schedule();
-  const n = new Node(name, TEST, fn === undefined ? null : wrapSync(fn), current);
+  const n = new Node(name, TEST, null, current);
+  if (fn !== undefined) {
+    const f = fn;
+    n.body = async (t: TestContext): Promise<void> => { await f(t); };
+  }
   place(n);
 }
 
 /// `describe(name, fn)`. The body runs now and the tests in it run later,
 /// which is the order node uses and the reason a `describe` may compute the
 /// names it registers.
-export function describe(name: string, fn?: (s: SuiteContext) => void): void;
 export function describe(name: string, fn?: (s: SuiteContext) => Promise<void>): void;
+export function describe(name: string, fn?: (s: SuiteContext) => void): void;
 export function describe(name: string, fn?: (s: SuiteContext) => void | Promise<void>): void {
   schedule();
   const n = new Node(name, SUITE, null, current);
@@ -123,8 +140,8 @@ export function describe(name: string, fn?: (s: SuiteContext) => void | Promise<
 /// node's other name for `describe`, and the same body: a cast between the
 /// two callback shapes is not one this compiler makes, so the registration is
 /// written out rather than forwarded.
-export function suite(name: string, fn?: (s: SuiteContext) => void): void;
 export function suite(name: string, fn?: (s: SuiteContext) => Promise<void>): void;
+export function suite(name: string, fn?: (s: SuiteContext) => void): void;
 export function suite(name: string, fn?: (s: SuiteContext) => void | Promise<void>): void {
   schedule();
   const n = new Node(name, SUITE, null, current);
@@ -137,22 +154,30 @@ export function suite(name: string, fn?: (s: SuiteContext) => void | Promise<voi
 }
 
 /// A test node registers and does not run.
-export function skip(name: string, fn?: (t: TestContext) => void): void;
 export function skip(name: string, fn?: (t: TestContext) => Promise<void>): void;
+export function skip(name: string, fn?: (t: TestContext) => void): void;
 export function skip(name: string, fn?: (t: TestContext) => void | Promise<void>): void {
   schedule();
-  const n = new Node(name, TEST, fn === undefined ? null : wrapSync(fn), current);
+  const n = new Node(name, TEST, null, current);
+  if (fn !== undefined) {
+    const f = fn;
+    n.body = async (t: TestContext): Promise<void> => { await f(t); };
+  }
   n.mark = SKIPPED;
   place(n);
 }
 
 /// A test that runs and does not count against the run, which is node's:
 /// `todo` calls the body and reports whatever it did as `# TODO`.
-export function todo(name: string, fn?: (t: TestContext) => void): void;
 export function todo(name: string, fn?: (t: TestContext) => Promise<void>): void;
+export function todo(name: string, fn?: (t: TestContext) => void): void;
 export function todo(name: string, fn?: (t: TestContext) => void | Promise<void>): void {
   schedule();
-  const n = new Node(name, TEST, fn === undefined ? null : wrapSync(fn), current);
+  const n = new Node(name, TEST, null, current);
+  if (fn !== undefined) {
+    const f = fn;
+    n.body = async (t: TestContext): Promise<void> => { await f(t); };
+  }
   n.mark = TODO;
   place(n);
 }
@@ -160,37 +185,45 @@ export function todo(name: string, fn?: (t: TestContext) => void | Promise<void>
 /// Marked to run on its own. Node needs `--test-only` before it means
 /// anything, and so does this: without the flag `only` is an ordinary test,
 /// which is what node answers and not what its documentation implies.
-export function only(name: string, fn?: (t: TestContext) => void): void;
 export function only(name: string, fn?: (t: TestContext) => Promise<void>): void;
+export function only(name: string, fn?: (t: TestContext) => void): void;
 export function only(name: string, fn?: (t: TestContext) => void | Promise<void>): void {
   schedule();
-  const n = new Node(name, TEST, fn === undefined ? null : wrapSync(fn), current);
+  const n = new Node(name, TEST, null, current);
+  if (fn !== undefined) {
+    const f = fn;
+    n.body = async (t: TestContext): Promise<void> => { await f(t); };
+  }
   n.only = true;
   place(n);
 }
 
-export function before(fn: () => void): void;
 export function before(fn: () => Promise<void>): void;
+export function before(fn: () => void): void;
 export function before(fn: () => void | Promise<void>): void {
-  current.before.push(wrapHookSync(fn));
+  const f = fn;
+  current.before.push(async (): Promise<void> => { await f(); });
 }
 
-export function after(fn: () => void): void;
 export function after(fn: () => Promise<void>): void;
+export function after(fn: () => void): void;
 export function after(fn: () => void | Promise<void>): void {
-  current.after.push(wrapHookSync(fn));
+  const f = fn;
+  current.after.push(async (): Promise<void> => { await f(); });
 }
 
-export function beforeEach(fn: () => void): void;
 export function beforeEach(fn: () => Promise<void>): void;
+export function beforeEach(fn: () => void): void;
 export function beforeEach(fn: () => void | Promise<void>): void {
-  current.beforeEach.push(wrapHookSync(fn));
+  const f = fn;
+  current.beforeEach.push(async (): Promise<void> => { await f(); });
 }
 
-export function afterEach(fn: () => void): void;
 export function afterEach(fn: () => Promise<void>): void;
+export function afterEach(fn: () => void): void;
 export function afterEach(fn: () => void | Promise<void>): void {
-  current.afterEach.push(wrapHookSync(fn));
+  const f = fn;
+  current.afterEach.push(async (): Promise<void> => { await f(); });
 }
 
 // -------------------------------------------------------------- the flags
@@ -237,11 +270,6 @@ function options(): Options {
     else if (arg.startsWith("--test-concurrency=")) {
       o.concurrency = Number(valueOf(arg, "--test-concurrency"));
     } else if (arg.startsWith("--test-timeout=")) {
-      // Read so the refusal can name it. Node's timeout cancels the test and
-      // reports it cancelled; nothing here can stop a body that has started,
-      // there being no way to interrupt a running closure, so a flag that
-      // reported a timeout and let the test carry on would be a divergence
-      // whichever number it was given.
       o.timeout = Number(valueOf(arg, "--test-timeout"));
     } else if (arg.startsWith("--test-shard=")) {
       const both = valueOf(arg, "--test-shard").split("/");
@@ -329,6 +357,15 @@ function eachHooks(n: Node, before: boolean): Hook[] {
   return out;
 }
 
+/// A promise that answers once `ms` has passed, for the race a timeout is.
+/// Named for what it reports rather than for the wait, `after` being one of
+/// the hooks this module exports.
+function elapsed(ms: number): Promise<boolean> {
+  return new Promise<boolean>((resolve): void => {
+    setTimeout((): void => { resolve(true); }, ms);
+  });
+}
+
 async function runTest(n: Node, o: Options): Promise<void> {
   const started = performance.now();
   if (n.mark === SKIPPED || n.body === null) {
@@ -342,8 +379,29 @@ async function runTest(n: Node, o: Options): Promise<void> {
   let threw = false;
   try {
     for (const h of eachHooks(n, true)) { await h(); }
-    await n.body(ctx);
-    if (n.planned > 0 && n.planned !== n.asserted) {
+    const body = n.body;
+    if (o.timeout > 0) {
+      // A race rather than an interruption. Node cancels the test and this
+      // cannot: a body that has started keeps running, because there is no way
+      // to unwind a closure from outside it. What the race buys is the thing
+      // the flag is for, a run that finishes: a test hung on a descriptor
+      // stops holding the walk up and everything after it still runs. A body
+      // hung in a loop that never yields is the case this cannot see, and the
+      // shard deadline in `tsllvm test` is what covers that one.
+      const raced = await Promise.race([
+        (async (): Promise<boolean> => { await body(ctx); return false; })(),
+        elapsed(o.timeout),
+      ]);
+      if (raced) {
+        n.mark = CANCELLED;
+        n.passed = false;
+        n.failureName = "";
+        n.failure = `'test timed out after ${o.timeout}ms'`;
+      }
+    } else {
+      await body(ctx);
+    }
+    if (n.mark !== CANCELLED && n.planned > 0 && n.planned !== n.asserted) {
       n.passed = false;
       n.failureName = "Error";
       n.failure = `plan expected ${n.planned} assertions but ${n.asserted} ran`;
@@ -483,14 +541,6 @@ function fileOrder(): string[] {
 
 async function start(): Promise<void> {
   const o = options();
-  if (o.timeout > 0) {
-    process.stderr.write(
-      "tsllvm: `--test-timeout` is not built: a test that has started cannot be " +
-        "cancelled here, so a timeout would report one thing and do another\n",
-    );
-    process.exitCode = 1;
-    return;
-  }
   // A file run on its own: nothing generated an entry for it, so the only file
   // there is, is the program.
   const self = selfPath();
@@ -514,6 +564,13 @@ async function start(): Promise<void> {
   for (const g of groups) {
     const holder = new Node("", SUITE, null, null);
     holder.children = g;
+    // Which file this shard is about to run, so a parent whose shard dies
+    // knows which one to report. Node names the file because it runs one per
+    // process; one process running several has to say. Only the files this
+    // shard owns: another shard's are that shard's to announce.
+    if (o.child && g.length > 0 && mine(g[0]!, o)) {
+      process.stdout.write(`##tsllvm-file ${g[0]!.file}\n`);
+    }
     await runSuite(holder, o);
     // A file this shard owns and whose tests the flags all took away is
     // reported as the file: node runs each one as a subtest of its own and
@@ -549,7 +606,8 @@ async function start(): Promise<void> {
     // node puts it.
     process.stdout.write(
       `##tsllvm-counts ${totals.tests} ${totals.suites} ${totals.pass} ` +
-        `${totals.fail} ${totals.skipped} ${totals.todo} ${totals.duration} ${plan}\n`,
+        `${totals.fail} ${totals.skipped} ${totals.todo} ${totals.duration} ` +
+        `${plan} ${totals.cancelled}\n`,
     );
     if (failed.length > 0) {
       const lines: string[] = [];
@@ -569,7 +627,9 @@ async function start(): Promise<void> {
     }
     write(tail);
   }
-  if (totals.fail > 0) { process.exitCode = 1; }
+  // A test that was given up on is not a failure and is not a pass either;
+  // node exits non-zero for one, which is what a CI reads.
+  if (totals.fail > 0 || totals.cancelled > 0) { process.exitCode = 1; }
 }
 
 /// The registered nodes grouped by the file that registered them, in the
@@ -609,12 +669,12 @@ export function getTestContext(): TestContext {
 /// `# EXPECTED FAILURE` where it threw. A body that does not throw fails.
 export async function expectFailure(
   t: TestContext,
-  fn: () => void,
+  fn: () => Promise<void>,
   message?: string,
 ): Promise<void>;
 export async function expectFailure(
   t: TestContext,
-  fn: () => Promise<void>,
+  fn: () => void,
   message?: string,
 ): Promise<void>;
 export async function expectFailure(
