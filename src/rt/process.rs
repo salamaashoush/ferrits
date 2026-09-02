@@ -27,6 +27,13 @@ pub(super) static MEMBERS: &[Rt] = &[
     // here without a member naming it.
     rt("ts_exit_status", "i32", &[], Flag::NOUNWIND),
     rt("ts_process_uptime", "double", &[], Flag::NOUNWIND),
+    // The credentials. Each is one syscall and each throws what node throws:
+    // the code from libuv's table and the text from `strerror`, which is not
+    // the pair an `fs` failure prints. A name rather than a number is looked
+    // up first, and one that is not there is its own message.
+    rt("ts_proc_setid", "void", &["i64", "double", "ptr"], Flag::NONE),
+    rt("ts_proc_setgroups", "void", &["ptr"], Flag::NONE),
+    rt("ts_proc_initgroups", "void", &["double", "ptr", "double", "ptr"], Flag::NONE),
     // `node:perf_hooks`, which is the same two clocks in the units the Web
     // timing standard gives them.
     rt("ts_perf_now", "double", &[], Flag::NOUNWIND),

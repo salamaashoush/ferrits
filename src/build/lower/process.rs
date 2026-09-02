@@ -132,3 +132,72 @@ pub fn hrtime<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let r = b.into_temp(RValue::Cast { op: CastOp::IntToF64, val: rem }, Ty::Num, Repr::F64);
     Ok((RValue::Tuple { shape, items: vec![s, r] }, Ty::Tuple(items), Repr::F64))
 }
+
+/// Which of the four `ts_proc_setid` is setting. `runtime/sys.c` numbers them
+/// in the same order and the two are one list.
+fn id_kind(name: &str) -> i64 {
+    match name {
+        "setuid" => 0,
+        "seteuid" => 1,
+        "setgid" => 2,
+        _ => 3,
+    }
+}
+
+/// A user or a group, as node takes one: a number, or a name to be looked up.
+///
+/// The pair is what the helper is handed, the name being null where a number
+/// was written. Deciding here rather than in the runtime is what makes a value
+/// that is neither an error naming the member rather than a cast.
+fn credential<'a>(
+    b: &mut Builder<'a>,
+    cx: &Cx<'a>,
+    n: usize,
+) -> R<(Operand, Operand)> {
+    let Some(e) = cx.call.arguments.get(n).and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, format!("`{}` needs an identifier", cx.name()));
+    };
+    let t = b.node_ty(e.node_id()).inner().clone();
+    match t {
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+            let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
+            let name = b.materialise(rv, t, r);
+            Ok((Operand::Const(Const::F64(0f64.to_bits())), name))
+        }
+        t if t.is_num() => {
+            let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
+            let id = b.materialise(rv, t, r);
+            Ok((id, Operand::Const(Const::Undef)))
+        }
+        other => err(
+            b.file,
+            cx.span,
+            format!("`{}` takes a number or a name, and this is a `{other}`", cx.name()),
+        ),
+    }
+}
+
+pub fn set_id<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let (id, name) = credential(b, &cx, 0)?;
+    let rv = b.rt_call(
+        "ts_proc_setid",
+        vec![Operand::Const(Const::Int(id_kind(cx.name()))), id, name],
+        Ty::Void,
+        Repr::Int,
+    );
+    b.emit(StmtKind::Eval(rv));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+}
+
+pub fn init_groups<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let (uid, user) = credential(b, &cx, 0)?;
+    let (gid, group) = credential(b, &cx, 1)?;
+    let rv = b.rt_call(
+        "ts_proc_initgroups",
+        vec![uid, user, gid, group],
+        Ty::Void,
+        Repr::Int,
+    );
+    b.emit(StmtKind::Eval(rv));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+}

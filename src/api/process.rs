@@ -128,30 +128,55 @@ members! {
         // list; a program reaching it is told which member is missing.
         fn constrainedMemory() -> Num = Lower::Todo;
 
-        // Declared and not built, each for a reason that is not effort.
+        // Declared and not going to be built, each for a reason that is a
+        // decision rather than effort.
         //
-        // `release` names node's own download URLs for the running binary, and
-        // a compiled program is not one of those.
-        prop release() -> Void = Lower::Todo;
+        // `release` names node's own download URLs for the running binary and
+        // `config` says how that binary was configured when it was compiled.
+        // A program built here is neither of those things, and answering
+        // node's would be a claim about a binary nobody has.
+        // The declared type is `Str` rather than `Void` for both: nothing can
+        // observe it, a refusal being what the read answers, and `void` made
+        // `console.log(process.release)` complain about printing one instead
+        // of saying why the member is not there.
+        prop release() -> Str =
+            Lower::Refused("these name node's own downloads for the binary that is \
+                            running, and a compiled program is not one of them");
+        prop config() -> Str =
+            Lower::Refused("this says how the node binary was configured when it \
+                            was compiled, and there is no such binary here");
         // The inspector, which this has none of.
-        prop debugPort() -> Num = Lower::Todo;
-        // How node was configured when it was compiled.
-        prop config() -> Void = Lower::Todo;
-        // The channel to a parent that spawned this with an IPC pipe, which
-        // needs `child_process` first.
+        prop debugPort() -> Num =
+            Lower::Refused("there is no inspector here to have a port");
+        // Every frame the program had was compiled away, so there is nothing
+        // for a source map to name.
+        fn setSourceMapsEnabled(Bool) -> Void =
+            Lower::Refused("a compiled program has no JavaScript frames for a \
+                            source map to name");
+
+        // Declared and not built. The channel to a parent that spawned this
+        // with an IPC pipe, which needs `child_process` first.
         prop connected() -> Bool = Lower::Todo;
         fn disconnect() -> Void = Lower::Todo;
         fn send(Str) -> Bool = Lower::Todo;
+        // Node's own `.env` parser, which is neither dotenv's nor a line
+        // split: quotes span lines, `export` is allowed in front and `#`
+        // starts a comment. `util.parseEnv` is the same parser and the two
+        // will be one when either is built.
         fn loadEnvFile(Str) -> Void = Lower::Todo;
         fn setUncaughtExceptionCaptureCallback(Str) -> Void = Lower::Todo;
         fn hasUncaughtExceptionCaptureCallback() -> Bool = Lower::Todo;
-        fn setSourceMapsEnabled(Bool) -> Void = Lower::Todo;
-        fn setegid(Num) -> Void = Lower::Todo;
-        fn seteuid(Num) -> Void = Lower::Todo;
-        fn setgid(Num) -> Void = Lower::Todo;
-        fn setuid(Num) -> Void = Lower::Todo;
-        fn setgroups([Num]) -> Void = Lower::Todo;
-        fn initgroups(Str, Num) -> Void = Lower::Todo;
+        // The credentials. Each takes a number or a name, which is `_`
+        // because the table has no spelling for `number | string`; the
+        // lowering refuses anything else, by name and before the program
+        // runs, where node throws at the call.
+        fn setuid(_) -> Void = Lower::Custom(crate::build::lower::process::set_id);
+        fn seteuid(_) -> Void = Lower::Custom(crate::build::lower::process::set_id);
+        fn setgid(_) -> Void = Lower::Custom(crate::build::lower::process::set_id);
+        fn setegid(_) -> Void = Lower::Custom(crate::build::lower::process::set_id);
+        fn setgroups([Num]) -> Void = Lower::Rt("ts_proc_setgroups", &[At(0)]);
+        fn initgroups(_, _) -> Void =
+            Lower::Custom(crate::build::lower::process::init_groups);
     }
 
     // `process.hrtime.bigint()`, which is the same clock read whole rather

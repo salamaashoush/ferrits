@@ -18,6 +18,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <grp.h>
+#include <pwd.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -794,6 +796,102 @@ TsArray *ts_getgroups(void) {
     memcpy(out->data + i * 8, &d, 8);
   }
   return out;
+}
+
+// ------------------------------------------------------- the credentials
+//
+// Which of the four `ts_proc_setid` is setting. The compiler passes the
+// constant, so four members are one helper and one syscall each.
+enum { TS_ID_UID, TS_ID_EUID, TS_ID_GID, TS_ID_EGID };
+
+// What node throws when one of these fails, which is not what a failed `fs`
+// call throws: `EPERM, Operation not permitted` is the code from libuv's table
+// and the text from `strerror`, where an `fs` error is both from libuv's.
+[[noreturn]] static void cred_fail(int err) {
+  const char *code;
+  const char *text;
+  tsi_uv_error(err, &code, &text);
+  (void)text;
+  char msg[256];
+  snprintf(msg, sizeof msg, "%s, %s", code, strerror(err));
+  tsi_throw_named("Error", msg);
+}
+
+// A user or a group named rather than numbered. Node looks the name up and
+// says which kind of identifier it could not find, so an unknown one is its
+// own message rather than the syscall's.
+static uid_t uid_of_name(TsString *name) {
+  const char *n = tsi_cstr(name);
+  struct passwd pw;
+  struct passwd *out = NULL;
+  char buf[4096];
+  if (getpwnam_r(n, &pw, buf, sizeof buf, &out) != 0 || !out) {
+    char msg[4200];
+    snprintf(msg, sizeof msg, "User identifier does not exist: %s", n);
+    tsi_throw_named("Error", msg);
+  }
+  return out->pw_uid;
+}
+
+static gid_t gid_of_name(TsString *name) {
+  const char *n = tsi_cstr(name);
+  struct group gr;
+  struct group *out = NULL;
+  char buf[4096];
+  if (getgrnam_r(n, &gr, buf, sizeof buf, &out) != 0 || !out) {
+    char msg[4200];
+    snprintf(msg, sizeof msg, "Group identifier does not exist: %s", n);
+    tsi_throw_named("Error", msg);
+  }
+  return out->gr_gid;
+}
+
+// `name` is null where the program wrote a number, which is the whole
+// difference between the two forms node accepts.
+void ts_proc_setid(int64_t which, double id, TsString *name) {
+  int ok;
+  if (which == TS_ID_UID || which == TS_ID_EUID) {
+    uid_t u = name ? uid_of_name(name) : (uid_t)id;
+    ok = which == TS_ID_UID ? setuid(u) == 0 : seteuid(u) == 0;
+  } else {
+    gid_t g = name ? gid_of_name(name) : (gid_t)id;
+    ok = which == TS_ID_GID ? setgid(g) == 0 : setegid(g) == 0;
+  }
+  if (!ok) cred_fail(errno);
+}
+
+void ts_proc_setgroups(TsArray *ids) {
+  int64_t n = ids ? ids->len : 0;
+  if (n > NGROUPS_MAX) n = NGROUPS_MAX;
+  gid_t gids[NGROUPS_MAX];
+  for (int64_t i = 0; i < n; i++) {
+    double d;
+    memcpy(&d, ids->data + i * ids->elem_size, sizeof d);
+    gids[i] = (gid_t)d;
+  }
+  if (setgroups((size_t)n, gids) != 0) cred_fail(errno);
+}
+
+// `initgroups(user, extraGroup)`. The user is a name to the syscall, so a
+// number is looked up first; the group is a number to it, so a name is.
+void ts_proc_initgroups(double uid, TsString *user, double gid,
+                        TsString *group) {
+  char name[256];
+  if (user) {
+    snprintf(name, sizeof name, "%s", tsi_cstr(user));
+  } else {
+    struct passwd pw;
+    struct passwd *out = NULL;
+    char buf[4096];
+    if (getpwuid_r((uid_t)uid, &pw, buf, sizeof buf, &out) != 0 || !out) {
+      char msg[128];
+      snprintf(msg, sizeof msg, "User identifier does not exist: %d", (int)uid);
+      tsi_throw_named("Error", msg);
+    }
+    snprintf(name, sizeof name, "%s", out->pw_name);
+  }
+  gid_t g = group ? gid_of_name(group) : (gid_t)gid;
+  if (initgroups(name, g) != 0) cred_fail(errno);
 }
 
 void ts_chdir(TsString *dir) {

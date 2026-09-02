@@ -1,3 +1,7 @@
+// bun-diverges: bun names the syscall and its own error class where node names
+// neither. A failed `setuid` is `Error: EPERM, Operation not permitted` under
+// node and `SystemError: setuid() failed: EPERM: Operation not permitted`
+// under bun; node is the reference the contract names.
 // The `process` global beyond `argv`, `env` and the standard descriptors.
 //
 // A process identifier, a resident size and a clock reading are all different
@@ -56,3 +60,32 @@ console.log(process.exitCode);
 process.exitCode = 3;
 console.log(process.exitCode);
 process.exitCode = 0;
+
+// tsc-diverges: TS2722
+// tsc-diverges: TS2339
+// `@types/node` marks the credential setters optional for the same reason it
+// marks the getters optional above, Windows having none of them, and it does
+// not declare `initgroups` at all though node has it. Everything this compiler
+// produces is a POSIX binary and node runs these lines exactly as written.
+//
+// The credentials. Each takes a number or a name, and each fails the same way
+// node's does under an unprivileged user: the code is libuv's and the text is
+// `strerror`'s, which is not the pair a failed `fs` call prints. An identifier
+// that is not there is its own message and never reaches the syscall.
+const attempt = (f: () => void) => {
+  try {
+    f();
+    console.log("ok");
+  } catch (e) {
+    console.log((e as Error).name, (e as Error).message);
+  }
+};
+attempt(() => process.setuid(0));
+attempt(() => process.seteuid(0));
+attempt(() => process.setgid(0));
+attempt(() => process.setegid(0));
+attempt(() => process.setgroups([0]));
+attempt(() => process.initgroups("root", 0));
+attempt(() => process.setuid("tsllvm-no-such-user"));
+attempt(() => process.setgid("tsllvm-no-such-group"));
+attempt(() => process.initgroups("root", "tsllvm-no-such-group"));
