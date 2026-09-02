@@ -38,12 +38,20 @@ time and counted by distinct source site:
 | | sites | kinds |
 |---|---:|---:|
 | before this work | 138 | 35 |
-| after | 112 | 30 |
+| after | 97 | 29 |
 
 ```
-for f in $(closure of src/hono.ts); do tsllvm check "$f" 2>&1 | grep error:; done \
-  | sort -u | wc -l
+for f in $(closure of src/hono.ts); do tsllvm check --unchecked-index "$f" 2>&1 \
+  | grep error:; done | sort -u | wc -l
 ```
+
+`--unchecked-index` because `tsconfig.base.json` sets `strict` and not
+`noUncheckedIndexedAccess`, so that is the flag Hono is written against.
+It is worth one site out of 98, which is the surprise: what looked like a
+column of index-access errors is `String.prototype.match`, whose elements are
+optional here whatever the index analysis proved. That one is deliberate and
+`tsc` is the unsound side of it: a group that did not take part really is
+`undefined` at run time.
 
 ## `any` is not the wall
 
@@ -93,11 +101,30 @@ object` are the two halves of `Env`, and they are phantoms: nothing reads a
 field off either. The refusal is right in general and wrong here, and telling
 the two apart is a design question rather than a fix.
 
-**5. Regex backtracking. 3 sites.** A count over a group and a lookahead, both
+**5. `RegExp` is not a type name. 3 sites, and the cascades under them.**
+`function buildWildcardRegExp(path: string): RegExp` is refused, while the
+regular expressions themselves compile. Two representations share the name:
+`Ty::Regex` is a pattern known where it is written and compiles to the matcher
+emitted for it, and `Ty::RegExp` is one built at run time out of a string. An
+annotation has to mean one of them, and today it means neither. Where both
+reach one place the sum prints `RegExp | RegExp` and has no methods, which is
+the diagnostic saying it out loud.
+
+Answering `Ty::RegExp` is the obvious move and it is not free: a literal
+annotated that way would stop being an emitted matcher, which is the whole
+point of the first representation, so the conversion has to be somewhere a
+reader can see it.
+
+**6. `symbol`. 5 sites.** `export const PATH_ERROR = Symbol()` in the router,
+thrown four times, and `InvalidJSONValue` names the type. A symbol has no
+representation here on purpose: `src/api/symbol.rs` says every property key is
+a string. Nothing to fix, something to decide.
+
+**7. Regex backtracking. 3 sites.** A count over a group and a lookahead, both
 already refused by name in `src/regex/`, both in the router. Nothing new.
 
-After those come 7 sites of `expected X, found Y`, which are cascades and will
-mostly answer themselves, and a long tail of one and two.
+After those come 17 sites of `expected X, found Y`, which are cascades of the
+above and will mostly answer themselves, and a long tail of one and two.
 
 ## What was built getting here
 
@@ -114,6 +141,15 @@ by a probe in `examples/types/` or `examples/modules/`.
 - An alias that names itself, where the body is a layout.
 - `{}` in an intersection, which is `string & {}`, which is how a library keeps
   a union of literals suggesting itself while accepting any string.
+- The self-reference walk, which existed twice and missed a method signature
+  and a function-typed property in the copy that was reached first.
+- The bound on a recursive alias, now a cycle detector rather than a counter.
+  It used to fire 64 rewrites in and blame whichever type was standing there,
+  which for Hono meant `JSONPrimitive`, a union of four primitives, reported
+  four times for the recursion in `JSONArray` beside it. 18 sites became 4.
+- `decodeURI` read as a value, which answered "`decodeURI` is not defined. Did
+  you mean `decodeURI`?": the near-miss search runs over the table the name is
+  already in.
 
 ## Traps
 
