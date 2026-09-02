@@ -345,3 +345,161 @@ export class Select {
     this.menu.render(screen);
   }
 }
+
+/// A row of menus across the top of the screen.
+///
+/// `Menu` already opens at a point and nudges itself back on screen, so what
+/// this adds is the row: where each title sits, which one is open, and the rule
+/// that left and right move between them while one is. The menus are ordinary
+/// `Menu`s and a program can reach any of them.
+export class MenuBar {
+  titles: string[];
+  menus: Menu[];
+  /// Which title's menu is down, or -1.
+  open: number;
+  /// Which title the keyboard is on, which is not the same thing: a bar can be
+  /// walked with the arrows before anything is opened.
+  highlighted: number;
+  style: Style;
+  titleStyle: Style;
+  highlightStyle: Style;
+  /// Cells either side of a title.
+  padding: number;
+  #area: Rect;
+  #starts: number[];
+  #widths: number[];
+
+  constructor(titles: string[], menus: Menu[]) {
+    this.titles = titles;
+    this.menus = menus;
+    this.open = -1;
+    this.highlighted = 0;
+    this.style = Style.none();
+    this.titleStyle = Style.none();
+    this.highlightStyle = Style.fore(Color.black).on(Color.cyan);
+    this.padding = 1;
+    this.#area = new Rect(0, 0, 0, 0);
+    this.#starts = [];
+    this.#widths = [];
+  }
+
+  get isOpen(): boolean {
+    return this.open >= 0;
+  }
+
+  /// The menu that is down, or `undefined`.
+  get menu(): Menu | undefined {
+    return this.open < 0 ? undefined : this.menus[this.open];
+  }
+
+  openAt(i: number): void {
+    if (i < 0 || i >= this.menus.length) return;
+    this.closeAll();
+    this.open = i;
+    this.highlighted = i;
+    const x = this.#starts[i] ?? this.#area.x;
+    this.menus[i]!.openAt(x, this.#area.bottom);
+  }
+
+  close(): void {
+    this.closeAll();
+    this.open = -1;
+  }
+
+  closeAll(): void {
+    for (const m of this.menus) m.close();
+  }
+
+  /// The next title, wrapping. Keeps the menu down if one was, which is what a
+  /// menu bar does everywhere.
+  move(by: number): void {
+    const n = this.titles.length;
+    if (n === 0) return;
+    const to = (this.highlighted + by + n) % n;
+    if (this.isOpen) this.openAt(to);
+    else this.highlighted = to;
+  }
+
+  /// Which title a position is over, or -1.
+  titleAt(x: number, y: number): number {
+    if (y !== this.#area.y) return -1;
+    for (let i = 0; i < this.#starts.length; i++) {
+      const at = this.#starts[i]!;
+      if (x >= at && x < at + this.#widths[i]!) return i;
+    }
+    return -1;
+  }
+
+  /// Escape closes, left and right move, and the open menu gets everything
+  /// else. `enter` is not handled here for the reason `Menu` does not handle
+  /// it: what choosing means is the program's.
+  onKey(e: Event): boolean {
+    if (!e.isKey) return false;
+    const k = e.name;
+    if (k === "escape" && this.isOpen) {
+      this.close();
+      return true;
+    }
+    if (k === "left") {
+      this.move(-1);
+      return true;
+    }
+    if (k === "right") {
+      this.move(1);
+      return true;
+    }
+    if ((k === "down" || k === "enter") && !this.isOpen) {
+      this.openAt(this.highlighted);
+      return true;
+    }
+    const m = this.menu;
+    return m === undefined ? false : m.onKey(e);
+  }
+
+  /// Answers the item a press chose. A press on a title opens or closes it, a
+  /// press anywhere else closes the bar.
+  onMouse(e: Event): MenuItem | undefined {
+    if (!e.isMouse) return undefined;
+    const over = this.titleAt(e.x, e.y);
+    if (e.isHover && over >= 0) {
+      // Sliding along an open bar changes which menu is down, which is what
+      // every menu bar does and what makes one usable with the pointer.
+      if (this.isOpen && over !== this.open) this.openAt(over);
+      else this.highlighted = over;
+      return undefined;
+    }
+    if (e.isPress && over >= 0) {
+      if (this.open === over) this.close();
+      else this.openAt(over);
+      return undefined;
+    }
+    const m = this.menu;
+    if (m === undefined) return undefined;
+    const picked = m.onMouse(e);
+    if (!m.open) this.open = -1;
+    return picked;
+  }
+
+  /// The bar. The menu that is down is `renderMenu`, drawn last by the caller
+  /// so it lands over the panes rather than under whatever came next.
+  render(s: Surface): void {
+    this.#area = s.area;
+    this.#starts = [];
+    this.#widths = [];
+    s.fill(" ", this.style);
+    let x = 0;
+    for (let i = 0; i < this.titles.length; i++) {
+      const label = " ".repeat(this.padding) + this.titles[i]! + " ".repeat(this.padding);
+      const w = widthOf(label);
+      this.#starts.push(s.area.x + x);
+      this.#widths.push(w);
+      const on = i === this.open || (!this.isOpen && i === this.highlighted);
+      x += s.text(x, 0, label, on ? this.highlightStyle : this.titleStyle);
+    }
+  }
+
+  renderMenu(screen: Surface): void {
+    const m = this.menu;
+    if (m !== undefined) m.render(screen);
+  }
+}

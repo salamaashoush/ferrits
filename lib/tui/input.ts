@@ -896,3 +896,117 @@ export class TextArea {
     }
   }
 }
+
+/// A one-row prompt with a history, which is what `:` is.
+///
+/// The editing is an `Input`, because that is what it is; what this adds is the
+/// prompt character, the history and the rule that walking up into it and back
+/// down again leaves what was half-typed where it was.
+export class CommandLine {
+  /// `":"`, `"/"`, `"?"`. Drawn before the text and not part of it.
+  prompt: string;
+  input: Input;
+  history: string[];
+  /// Where in the history the arrows have walked to. `history.length` is "not
+  /// in it", which is where a fresh line starts.
+  #at: number;
+  /// What was typed before walking up into the history, so coming back down
+  /// puts it back.
+  #pending: string;
+  active: boolean;
+  style: Style;
+  promptStyle: Style;
+  /// How many lines to keep. Zero for all of them.
+  limit: number;
+
+  constructor() {
+    this.prompt = ":";
+    this.input = new Input("");
+    this.history = [];
+    this.#at = 0;
+    this.#pending = "";
+    this.active = false;
+    this.style = Style.none();
+    this.promptStyle = Style.fore(Color.cyan);
+    this.limit = 200;
+  }
+
+  get value(): string {
+    return this.input.value;
+  }
+
+  /// Open it, with a starting text where a caller has one: `:'<,'>` is a
+  /// range put there by the mode that opened it.
+  open(prompt: string, initial: string): void {
+    this.prompt = prompt;
+    this.input.value = initial;
+    this.input.end(false);
+    this.#at = this.history.length;
+    this.#pending = "";
+    this.active = true;
+  }
+
+  close(): void {
+    this.active = false;
+    this.input.value = "";
+  }
+
+  /// The line, remembered and answered, and the prompt closed.
+  ///
+  /// A repeat of the last line is not recorded twice, which is what makes the
+  /// history worth walking after a `:w` typed five times.
+  submit(): string {
+    const text = this.input.value;
+    if (text !== "" && this.history[this.history.length - 1] !== text) {
+      this.history.push(text);
+      if (this.limit > 0 && this.history.length > this.limit) this.history.shift();
+    }
+    this.close();
+    return text;
+  }
+
+  earlier(): void {
+    if (this.#at === this.history.length) this.#pending = this.input.value;
+    if (this.#at === 0) return;
+    this.#at--;
+    this.input.value = this.history[this.#at]!;
+    this.input.end(false);
+  }
+
+  later(): void {
+    if (this.#at >= this.history.length) return;
+    this.#at++;
+    this.input.value =
+      this.#at === this.history.length ? this.#pending : this.history[this.#at]!;
+    this.input.end(false);
+  }
+
+  /// Answers whether it used the event. `enter` and `escape` are left for the
+  /// caller, because what a submitted line means is the program's and there
+  /// would be nowhere else to say so.
+  onKey(e: Event): boolean {
+    if (!this.active || !e.isKey) return false;
+    if (e.name === "up") {
+      this.earlier();
+      return true;
+    }
+    if (e.name === "down") {
+      this.later();
+      return true;
+    }
+    if (e.name === "enter" || e.name === "escape") return false;
+    return this.input.onKey(e);
+  }
+
+  render(s: Surface): void {
+    if (s.area.empty) return;
+    const w = s.text(0, 0, this.prompt, this.promptStyle);
+    this.input.render(s.sub(new Rect(s.area.x + w, s.area.y, s.area.w - w, 1)));
+  }
+
+  /// Where the terminal's cursor belongs, for a caller that shows a real one.
+  cursorAt(area: Rect): number[] {
+    const w = widthOf(this.prompt);
+    return this.input.cursorAt(new Rect(area.x + w, area.y, area.w - w, 1));
+  }
+}

@@ -23,6 +23,7 @@ import {
   MOD_MOTION,
   MOD_SHIFT,
   STYLE_DIM,
+  STYLE_REVERSE,
 } from "tsllvm:tui";
 
 import { Rect } from "./geometry.ts";
@@ -138,6 +139,14 @@ export class Surface {
   /// whatever is beneath, keeping the text.
   tint(bg: number): void {
     restyle(this.area.x, this.area.y, this.area.w, this.area.h, 0, bg);
+  }
+
+  /// The two colours of everything here, swapped, which is what a block cursor
+  /// over a character it must not lose is: the same cell, read back the other
+  /// way round. Drawing a cursor as a cell of its own would have to know which
+  /// character it was covering, and nothing above termbox can read one back.
+  reverse(): void {
+    restyle(this.area.x, this.area.y, this.area.w, this.area.h, STYLE_REVERSE);
   }
 
   /// One cell from a codepoint rather than a string, for a caller that

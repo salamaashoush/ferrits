@@ -292,7 +292,13 @@ export class UndoStack {
   #done: Edit[][];
   #undone: Edit[][];
   #group: Edit[];
-  #open: boolean;
+  /// How many `begin`s are outstanding, and not whether one is.
+  ///
+  /// A depth and not a flag because the callers nest: an editor's operator
+  /// opens a step and then calls the buffer's own `insert`, which opens one
+  /// too. With a flag the inner `commit` closed the outer step, so an insert
+  /// of four characters undid one character at a time.
+  #depth: number;
   /// A cap, because an editor left open for a week should not hold every
   /// keystroke of it. Zero for no limit.
   limit: number;
@@ -301,7 +307,7 @@ export class UndoStack {
     this.#done = [];
     this.#undone = [];
     this.#group = [];
-    this.#open = false;
+    this.#depth = 0;
     this.limit = 2000;
   }
 
@@ -318,13 +324,20 @@ export class UndoStack {
   /// Start a step. Nested calls are one step, so an operator that runs several
   /// edits through methods that each open one still undoes as a whole.
   begin(): void {
-    if (this.#open) return;
-    this.commit();
-    this.#open = true;
+    if (this.#depth === 0) this.#close();
+    this.#depth++;
   }
 
   commit(): void {
-    this.#open = false;
+    if (this.#depth > 1) {
+      this.#depth--;
+      return;
+    }
+    this.#depth = 0;
+    this.#close();
+  }
+
+  #close(): void {
     if (this.#group.length === 0) return;
     this.#done.push(this.#group);
     this.#group = [];
@@ -336,12 +349,14 @@ export class UndoStack {
   record(e: Edit): void {
     this.#group.push(e);
     if (this.#undone.length > 0) this.#undone = [];
-    if (!this.#open) this.commit();
+    // A change nobody opened a step around is a step of its own.
+    if (this.#depth === 0) this.#close();
   }
 
   /// The last step, taken back off `done`, or `undefined`.
   popUndo(): Edit[] | undefined {
-    this.commit();
+    this.#depth = 0;
+    this.#close();
     return this.#done.pop();
   }
 
@@ -361,7 +376,7 @@ export class UndoStack {
     this.#done = [];
     this.#undone = [];
     this.#group = [];
-    this.#open = false;
+    this.#depth = 0;
   }
 }
 

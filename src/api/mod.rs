@@ -1333,7 +1333,13 @@ pub const TSLLVM_NS: &str = "tsllvm:";
 /// method. It ships inside this binary the way the runtime's C does, and for
 /// the same reason: a path into the tree the compiler was built from exists on
 /// no other machine.
-pub static LIBRARIES: &[(&str, &str)] = &[("tsllvm:tui/widgets", "lib/tui/widgets.ts")];
+pub static LIBRARIES: &[(&str, &str)] = &[
+    ("tsllvm:tui/widgets", "lib/tui/widgets.ts"),
+    // Modal editing and the pane that draws it. A surface of its own rather
+    // than more of `widgets`, because a program that wants a form should not
+    // compile a mode machine into itself to get one.
+    ("tsllvm:tui/editor", "lib/tui/editor.ts"),
+];
 
 /// Every name in this namespace, for the error that follows one that is not.
 pub fn tsllvm_modules() -> Vec<&'static str> {
