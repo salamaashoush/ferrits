@@ -767,16 +767,13 @@ impl<'a> Infer<'a> {
         // `Shape`, which is the ordinary way a program writes one.
         if let Ty::Class(c) = got.inner() {
             let sig = self.a.classes.get(c)?.methods.get(name)?;
-            return Some(crate::ty::FnTy {
-                params: sig.params.clone(),
-                ret: sig.ret.clone(),
-            });
+            return Some(crate::ty::FnTy::new(sig.params.clone(), sig.ret.clone()));
         }
         let m = crate::api::method(got.inner(), name)?;
         if !crate::api::thunkable(m) {
             return None;
         }
-        Some(crate::ty::FnTy { params: (m.params)(got.inner()), ret: (m.ret)(got.inner()) })
+        Some(crate::ty::FnTy::new((m.params)(got.inner()), (m.ret)(got.inner())))
     }
 
     pub(super) fn check_assign(&mut self, span: Span, got: &Ty, want: &Ty) {

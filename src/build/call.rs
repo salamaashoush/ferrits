@@ -798,16 +798,18 @@ impl<'a> Builder<'a> {
                     let (rv, t, r) = self.expr(&c.callee)?;
                     let Ty::Fn(f) = t.inner().clone() else { unreachable!("just matched") };
                     let held = self.materialise(rv, t, r);
-                    let args =
+                    let mut args =
                         self.args_as(c, &f.params, &vec![Repr::F64; f.params.len()])?;
+                    self.pad_closure_args(&mut args, &f.params);
                     let rv =
                         self.indirect_call(Callee::Closure(held), args, f.ret.clone(), Repr::F64);
                     return Ok((rv, f.ret.clone(), Repr::F64));
                 }
                 if matches!(self.body.ty_of(l).inner(), Ty::Fn(_)) {
                     let Ty::Fn(f) = self.body.ty_of(l).inner().clone() else { unreachable!() };
-                    let args =
+                    let mut args =
                         self.args_as(c, &f.params, &vec![Repr::F64; f.params.len()])?;
+                    self.pad_closure_args(&mut args, &f.params);
                     // A captured local lives in a cell, and the closure is
                     // what the cell holds rather than the cell itself.
                     // Calling the cell read its one word as the code pointer
@@ -845,7 +847,8 @@ impl<'a> Builder<'a> {
         if let Ty::Fn(f) = self.node_ty(c.callee.node_id()).inner().clone() {
             let (rv, t, r) = self.expr(&c.callee)?;
             let held = self.materialise(rv, t, r);
-            let args = self.args_as(c, &f.params, &vec![Repr::F64; f.params.len()])?;
+            let mut args = self.args_as(c, &f.params, &vec![Repr::F64; f.params.len()])?;
+            self.pad_closure_args(&mut args, &f.params);
             let rv = self.indirect_call(Callee::Closure(held), args, f.ret.clone(), Repr::F64);
             return Ok((rv, f.ret.clone(), Repr::F64));
         }
@@ -1130,6 +1133,20 @@ impl<'a> Builder<'a> {
         args.push(Operand::Const(Const::Int(given as i64)));
     }
 
+    /// Fill in the parameters a call through a function *value* left off.
+    ///
+    /// A closure is reached through a pointer, so the call site hands over
+    /// every parameter the type declares whether or not the source wrote one:
+    /// handing a closure fewer arguments than it takes is undefined. A
+    /// parameter the type marked `?` and the call left off is `undefined`,
+    /// which is what node binds it to. There is no count to append, because a
+    /// closure's ABI has none.
+    fn pad_closure_args(&mut self, args: &mut Vec<Operand>, params: &[Ty]) {
+        for t in params.iter().skip(args.len()) {
+            args.push(zero_of(t, Repr::F64));
+        }
+    }
+
     /// A call to a top-level function: arguments coerced to the
     /// representation it was compiled with, and the count appended when it has
     /// defaults for the callee to fill in.
@@ -1286,10 +1303,7 @@ impl<'a> Builder<'a> {
             self.swap_in(saved);
             self.extra.push(built?);
         }
-        let out = Ty::Fn(Box::new(crate::ty::FnTy {
-            params: sig.params.clone(),
-            ret: sig.ret.clone(),
-        }));
+        let out = Ty::Fn(Box::new(crate::ty::FnTy::new(sig.params.clone(), sig.ret.clone())));
         Ok(Some((
             RValue::Closure { func, env: vec![looked_up, value], env_shape },
             out,
@@ -1349,6 +1363,12 @@ impl<'a> Builder<'a> {
             let v = self.into_temp(rv, t.clone(), want);
             args.push(v);
         }
+        // The count, for the same reason `fn_thunk` appends one: a bound
+        // method is reached through a closure, whose ABI carries no count, and
+        // the body behind it takes one wherever a parameter has a default.
+        if !sig.rest && sig.params.len() > sig.min_args {
+            args.push(Operand::Const(Const::Int(sig.params.len() as i64)));
+        }
         let member = VSlot::Method(name.to_string());
         let callee = match self.virtual_slot(cls, &member) {
             Some(slot) => Callee::Virtual { recv: looked_up, class: cls.to_string(), slot },
@@ -1384,10 +1404,7 @@ impl<'a> Builder<'a> {
     /// eight-byte allocation and freed it by a size the allocator never saw.
     pub(in crate::build) fn fn_as_value(&mut self, key: &str, sig: &FnSig) -> (RValue, Ty, Repr) {
         self.fn_thunks.insert(key.to_string());
-        let ty = Ty::Fn(Box::new(crate::ty::FnTy {
-            params: sig.params.clone(),
-            ret: sig.ret.clone(),
-        }));
+        let ty = Ty::Fn(Box::new(crate::ty::FnTy::new(sig.params.clone(), sig.ret.clone())));
         let env_shape = match self.envs.iter().position(|s| s.is_empty()) {
             Some(i) => i as u32,
             None => {
@@ -2367,10 +2384,10 @@ impl<'a> Builder<'a> {
                 let e = (**elem).clone();
                 match prop.as_str() {
                     "spawn" => {
-                        let want = Ty::Fn(Box::new(crate::ty::FnTy {
-                            params: vec![],
-                            ret: Ty::Promise(Box::new(e.clone())),
-                        }));
+                        let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                            vec![],
+                            Ty::Promise(Box::new(e.clone())),
+                        )));
                         let args = self.args_as(c, std::slice::from_ref(&want), &[Repr::F64])?;
                         let Some(f) = args.into_iter().next() else {
                             return err(self.file, m_span, "`spawn` needs a function to run");
@@ -2526,7 +2543,8 @@ impl<'a> Builder<'a> {
                 let Ty::Fn(sig) = f.ty.inner().clone() else {
                     return err(self.file, m_span, format!("`{base}.{prop}` is not a method"));
                 };
-                let args = self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
+                let mut args = self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
+                self.pad_closure_args(&mut args, &sig.params);
                 let func = Callee::Bound { witness: recv, slot };
                 let rv = self.call_with(func, args, ty.clone(), repr);
                 return Ok((rv, ty, repr));
@@ -2604,6 +2622,7 @@ impl<'a> Builder<'a> {
             let (rv, t, r) = self.expr_as(e, want, Repr::F64)?;
             args.push(self.materialise(rv, t, r));
         }
+        self.pad_closure_args(&mut args, &sig.params);
         Ok(Some(self.indirect_call(Callee::Closure(held), args, ty.clone(), repr)))
     }
 

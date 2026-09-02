@@ -1096,6 +1096,54 @@ impl<'a> Emitter<'a> {
         )
     }
 
+    /// Whether the parameter at this position arrived absent, which is what a
+    /// call site that left it off padded it with. `None` where the type admits
+    /// no absence, so nothing there could have been left off.
+    ///
+    /// The tests are the ones `is_nullish` places in a body: `undefined` is
+    /// the null pointer, `null` is a singleton address of its own, and for a
+    /// number both are spare NaNs, which have to be compared as bits because a
+    /// NaN is not equal to itself.
+    fn absent_arg(&mut self, ty: &crate::ty::Ty, i: usize) -> Option<String> {
+        let n = ty.nullish()?;
+        let outer = if ty.is_num() { "double" } else { ty.ll() };
+        let mut tests: Vec<String> = Vec::new();
+        match outer {
+            "double" => {
+                let raw = self.t();
+                self.line(format!("{raw} = bitcast double %p{i} to i64"));
+                for bits in [
+                    n.undef.then_some(crate::ty::OPT_NUM_UNDEF),
+                    n.null.then_some(crate::ty::OPT_NUM_NULL),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let t = self.t();
+                    self.line(format!("{t} = icmp eq i64 {raw}, {bits}"));
+                    tests.push(t);
+                }
+            }
+            "ptr" => {
+                for what in
+                    [n.undef.then_some("null"), n.null.then_some(NULL_VALUE)].into_iter().flatten()
+                {
+                    let t = self.t();
+                    self.line(format!("{t} = icmp eq ptr %p{i}, {what}"));
+                    tests.push(t);
+                }
+            }
+            _ => return None,
+        }
+        let mut acc = tests.pop()?;
+        while let Some(next) = tests.pop() {
+            let t = self.t();
+            self.line(format!("{t} = or i1 {acc}, {next}"));
+            acc = t;
+        }
+        Some(acc)
+    }
+
     /// One entry of a witness table: the method, with the value it was bound
     /// to arriving as the first argument.
     fn bound_entry(
@@ -1181,6 +1229,24 @@ impl<'a> Emitter<'a> {
                 };
                 let v = self.coerce(&format!("%p{i}"), outer, want);
                 parts.push(format!("{want} {v}"));
+            }
+            // A member with a default or an optional parameter takes the
+            // count that arrived as an argument of its own, and a witness slot
+            // is a function pointer with no count in it. The entry is handed
+            // every parameter the interface declares, so one the caller left
+            // off is the `undefined` the call site padded with and the count
+            // is the index of the first of those. A constant would say every
+            // parameter arrived, and the member's defaults would never run.
+            if let Some(ms) = msig.as_ref().filter(|ms| !ms.rest && ms.params.len() > ms.min_args) {
+                let total = sig.params.len();
+                let mut count = format!("{total}");
+                for i in (ms.min_args..total).rev() {
+                    let Some(absent) = self.absent_arg(&sig.params[i], i) else { continue };
+                    let t = self.t();
+                    self.line(format!("{t} = select i1 {absent}, i64 {i}, i64 {count}"));
+                    count = t;
+                }
+                parts.push(format!("i64 {count}"));
             }
             let call_ret = match &msig {
                 Some(ms) => ms.ret.ll_repr(ms.ret_repr),
@@ -1285,6 +1351,17 @@ impl<'a> Emitter<'a> {
             } else {
                 args.push(format!("{outer} %p{i}"));
             }
+        }
+        // A body with a default or an optional parameter takes the count that
+        // arrived as an argument of its own, and a closure's ABI has no count
+        // in it. The thunk is handed every parameter, so it says so; without
+        // the line the callee read whatever followed the arguments on the
+        // stack and answered as though the trailing ones had been left off.
+        // `const f = h; f(1, "q")` on an `h` whose second parameter is
+        // optional answered `1-`, which is a wrong answer rather than a
+        // refusal. `pad_and_count` is the same line at a direct call.
+        if !sig.rest && sig.params.len() > sig.min_args {
+            args.push(format!("i64 {}", sig.params.len()));
         }
         let ret_outer = if sig.ret.is_num() { "double" } else { sig.ret.ll_ret() };
         let mut b = String::new();

@@ -20,10 +20,10 @@ impl<'a> Builder<'a> {
         let Ty::Array(elem) = results.inner().clone() else {
             return err(self.file, c.span, "`taskGroup` answers with an array of results");
         };
-        let cb_ty = Ty::Fn(Box::new(crate::ty::FnTy {
-            params: vec![Ty::Group(elem.clone())],
-            ret: Ty::Promise(Box::new(results.clone())),
-        }));
+        let cb_ty = Ty::Fn(Box::new(crate::ty::FnTy::new(
+            vec![Ty::Group(elem.clone())],
+            Ty::Promise(Box::new(results.clone())),
+        )));
         let Some(cb_e) = c.arguments.first().and_then(|a| a.as_expression()) else {
             return err(self.file, c.span, "`taskGroup` needs a body");
         };

@@ -513,18 +513,15 @@ impl<'a> Builder<'a> {
             let verify = self.hook_option(
                 opts,
                 "verifyClient",
-                Ty::Fn(Box::new(crate::ty::FnTy {
-                    params: vec![Ty::IncomingMessage],
-                    ret: Ty::Bool,
-                })),
+                Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::IncomingMessage], Ty::Bool))),
             )?;
             let protocols = self.hook_option(
                 opts,
                 "handleProtocols",
-                Ty::Fn(Box::new(crate::ty::FnTy {
-                    params: vec![Ty::Array(Box::new(Ty::Str)), Ty::IncomingMessage],
-                    ret: Ty::Str,
-                })),
+                Ty::Fn(Box::new(crate::ty::FnTy::new(
+                    vec![Ty::Array(Box::new(Ty::Str)), Ty::IncomingMessage],
+                    Ty::Str,
+                ))),
             )?;
             let max_payload = self.num_option(opts, "maxPayload", 104_857_600.0)?;
             let max_fragments = self.num_option(opts, "maxFragments", 16_384.0)?;
@@ -1113,10 +1110,7 @@ impl<'a> Builder<'a> {
                 "ts_resolve_f64"
             };
             self.used_rt.insert(thunk);
-            let fnty = Ty::Fn(Box::new(crate::ty::FnTy {
-                params: vec![inner],
-                ret: Ty::Void,
-            }));
+            let fnty = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![inner], Ty::Void)));
             let rv = self.rt_call(
                 "ts_promise_closure",
                 vec![Operand::Const(Const::Global(thunk)), p.clone()],

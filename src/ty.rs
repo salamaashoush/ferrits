@@ -754,10 +754,58 @@ impl Nullish {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+#[derive(Clone, Debug)]
 pub struct FnTy {
     pub params: Vec<Ty>,
     pub ret: Ty,
+    /// How few arguments a call may pass. `.opt()` is `opt_with(Nullish::UNDEF)`,
+    /// so `b?: string` and `b: string | undefined` are one `Ty` and nothing in
+    /// `params` tells them apart; only a count kept beside them can.
+    ///
+    /// It is outside the comparisons below on purpose. `Ty` is a key in
+    /// `Analysis::tuple_shape` and `Infer::shape_intern`, so two function types
+    /// differing only in their minimum have to intern as one or every layout
+    /// they key splits in two.
+    pub min_args: usize,
+}
+
+impl FnTy {
+    /// Every parameter required, which is what a type says where nothing has
+    /// told it which ones were written with a `?`.
+    pub fn new(params: Vec<Ty>, ret: Ty) -> FnTy {
+        FnTy { min_args: params.len(), params, ret }
+    }
+
+    pub fn with_min(params: Vec<Ty>, ret: Ty, min_args: usize) -> FnTy {
+        FnTy { params, ret, min_args }
+    }
+}
+
+impl PartialEq for FnTy {
+    fn eq(&self, o: &FnTy) -> bool {
+        self.params == o.params && self.ret == o.ret
+    }
+}
+
+impl Eq for FnTy {}
+
+impl std::hash::Hash for FnTy {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.params.hash(h);
+        self.ret.hash(h);
+    }
+}
+
+impl PartialOrd for FnTy {
+    fn partial_cmp(&self, o: &FnTy) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+impl Ord for FnTy {
+    fn cmp(&self, o: &FnTy) -> std::cmp::Ordering {
+        self.params.cmp(&o.params).then_with(|| self.ret.cmp(&o.ret))
+    }
 }
 
 /// How a `number` is actually held in a machine register.

@@ -117,10 +117,7 @@ impl<'a> Builder<'a> {
             lam.ret.clone()
         };
 
-        let ty = Ty::Fn(Box::new(crate::ty::FnTy {
-            params: lam.params.clone(),
-            ret,
-        }));
+        let ty = Ty::Fn(Box::new(crate::ty::FnTy::new(lam.params.clone(), ret)));
         Ok((
             RValue::Closure {
                 func: lam.ll_name.trim_start_matches('@').to_string(),
@@ -275,6 +272,7 @@ impl<'a> Builder<'a> {
                 self.unpack_params()?;
             }
         }
+        self.lambda_defaults(lam, params)?;
 
         // A closure's ABI passes every number as a double. Where the fixpoint
         // settled on holding one of them as an integer, the narrowing happens
@@ -689,6 +687,48 @@ impl<'a> Builder<'a> {
 
     /// Declare the cells captured parameters need, now that every parameter is
     /// a local and none of them can move.
+    /// The defaults a lambda's parameters were written with.
+    ///
+    /// A named function reads a count the call site appends and fills in from
+    /// there. A closure's ABI has no count in it, so this asks the value: a
+    /// parameter that arrived `undefined` is one the default is for, which is
+    /// what JavaScript means by a default and not merely what an omitted
+    /// argument produces. `f(1)` and `f(1, undefined)` therefore answer the
+    /// same thing here, as they do in node.
+    ///
+    /// The test folds away where the parameter's type admits no absence, which
+    /// is every lambda whose default is unreachable.
+    fn lambda_defaults(
+        &mut self,
+        lam: &crate::infer::Lambda,
+        params: &'a FormalParameters<'a>,
+    ) -> R<()> {
+        for (i, p) in params.items.iter().enumerate() {
+            let Some(init) = &p.initializer else { continue };
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
+            let Some(sym) = self.sym_of(id) else { continue };
+            let Some(&l) = self.vars.get(&sym) else { continue };
+            let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            let boxed = self.body.locals[l as usize].boxed;
+            let place = if boxed { Place::Cell(l) } else { Place::Local(l) };
+            let held = self.into_temp(RValue::Load(place.clone()), ty.clone(), repr);
+            let absent = self.is_nullish(held, &ty);
+            if matches!(absent, Operand::Const(Const::Bool(false))) {
+                continue;
+            }
+            let use_default = self.fresh();
+            let done = self.fresh();
+            self.terminate(Term::If { cond: absent, then: use_default, else_: done });
+            self.start(use_default);
+            let (rv, _, _) = self.expr_as(init, &ty, repr)?;
+            self.emit(StmtKind::Assign(place, rv));
+            self.terminate(Term::Goto(done));
+            self.start(done);
+        }
+        Ok(())
+    }
+
     pub(in crate::build) fn create_param_cells(&mut self) {
         for (l, sym, ty, repr) in std::mem::take(&mut self.param_boxes) {
             let cell = self.body.new_local(ty, repr, None);

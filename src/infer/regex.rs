@@ -129,7 +129,7 @@ impl<'a> Infer<'a> {
                 // groups, and a callback may take them.
                 params.push(Ty::Num);
                 params.push(Ty::Str);
-                let hint = Ty::Fn(Box::new(crate::ty::FnTy { params, ret: Ty::Str }));
+                let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(params, Ty::Str)));
                 let rt = self.tc_expr(rep, Some(&hint));
                 if !matches!(rt.inner(), Ty::Fn(_)) {
                     self.check_assign(rep.span(), &rt, &Ty::Str);

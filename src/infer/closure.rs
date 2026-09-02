@@ -361,6 +361,6 @@ impl<'a> Infer<'a> {
             l.captures = caps;
             l.captures_this = takes_this;
         }
-        Ty::Fn(Box::new(crate::ty::FnTy { params: ptys, ret: outer_ret }))
+        Ty::Fn(Box::new(crate::ty::FnTy::new(ptys, outer_ret)))
     }
 }

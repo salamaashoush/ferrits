@@ -550,10 +550,7 @@ macro_rules! t {
     ($r:expr, Iter<$inner:tt>) => { Ty::Iter(Box::new(t!($r, $inner))) };
     // A callback, which every array method that takes one needs.
     ($r:expr, Fn($($p:tt),*) -> $fr:tt) => {
-        Ty::Fn(Box::new(crate::ty::FnTy {
-            params: vec![$(t!($r, $p)),*],
-            ret: t!($r, $fr),
-        }))
+        Ty::Fn(Box::new(crate::ty::FnTy::new(vec![$(t!($r, $p)),*], t!($r, $fr))))
     };
     ($r:expr, Tuple<$a:tt, $b:tt>) => { Ty::Tuple(vec![t!($r, $a), t!($r, $b)]) };
     ($r:expr, Promise<$inner:tt>) => { Ty::Promise(Box::new(t!($r, $inner))) };

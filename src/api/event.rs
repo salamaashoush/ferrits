@@ -258,7 +258,7 @@ pub fn is_dom_method(name: &str) -> bool {
 /// The listener type for an event, which is what a lambda at the call is
 /// checked against.
 pub fn listener_ty(r: &mut dyn Ret, e: &Event) -> Ty {
-    Ty::Fn(Box::new(crate::ty::FnTy { params: (e.params)(r), ret: Ty::Void }))
+    Ty::Fn(Box::new(crate::ty::FnTy::new((e.params)(r), Ty::Void)))
 }
 
 /// The same, for the builder, which cannot intern: the checker has already
@@ -297,7 +297,7 @@ pub fn listener_ty_built(a: &crate::infer::Analysis, e: &Event) -> Ty {
         fn proves(&self, _: usize) -> Option<Ty> { None }
     }
     let mut r = Built(a);
-    Ty::Fn(Box::new(crate::ty::FnTy { params: (e.params)(&mut r), ret: Ty::Void }))
+    Ty::Fn(Box::new(crate::ty::FnTy::new((e.params)(&mut r), Ty::Void)))
 }
 
 pub fn count() -> usize {

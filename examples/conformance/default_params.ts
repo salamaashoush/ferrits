@@ -20,3 +20,22 @@ console.log(new Box2(3).area(), new Box2(3, 4).area());
 
 function maybe(x?: number): string { return x === undefined ? "none" : "got " + x; }
 console.log(maybe(), maybe(5));
+
+// Reached as a value rather than called by name. A closure's ABI carries no
+// argument count, so the thunk behind the value is what has to say that every
+// parameter was handed over; without that the body read whatever followed the
+// arguments and ran the default over an argument that had arrived.
+function tag(a: number, b?: string): string { return `${a}${b ?? "-"}`; }
+const asValue: (a: number, b?: string) => string = tag;
+console.log(asValue(1, "q"), tag(2));
+
+function join(a: string, sep: string = "|"): string { return a + sep; }
+const joined: (a: string, sep?: string) => string = join;
+console.log(joined("x", "!"), join("y"));
+
+class Label {
+  constructor(private at: string) {}
+  put(v: number, unit: string = "px"): string { return `${this.at}:${v}${unit}`; }
+}
+const put = new Label("top").put.bind(new Label("top"));
+console.log(put(4, "em"), put(5, "px"));

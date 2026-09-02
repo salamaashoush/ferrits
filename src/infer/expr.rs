@@ -353,10 +353,10 @@ impl<'a> Infer<'a> {
                     match self.var_ty_of(s) {
                         Some(t) => t.clone(),
                         None => match self.fn_sig(id.name.as_str()) {
-                            Some(f) => Ty::Fn(Box::new(crate::ty::FnTy {
-                                params: f.params.clone(),
-                                ret: f.ret.clone(),
-                            })),
+                            Some(f) => Ty::Fn(Box::new(crate::ty::FnTy::new(
+                                f.params.clone(),
+                                f.ret.clone(),
+                            ))),
                             None => Ty::Num,
                         },
                     }
@@ -1729,7 +1729,7 @@ impl<'a> Infer<'a> {
             return f.ty;
         }
         if let Some(sg) = self.a.static_method(class, prop) {
-            return Ty::Fn(Box::new(crate::ty::FnTy { params: sg.params, ret: sg.ret }));
+            return Ty::Fn(Box::new(crate::ty::FnTy::new(sg.params, sg.ret)));
         }
         if let Some(entry) = crate::api::find(class, prop) {
             self.err(span, format!("`{class}.{prop}` is declared but not implemented yet"));

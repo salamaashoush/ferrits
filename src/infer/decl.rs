@@ -552,10 +552,7 @@ impl<'a> Infer<'a> {
                 }
                 if let Some(k) = &e.func {
                     let sig = self.a.fns[k].clone();
-                    return Ty::Fn(Box::new(crate::ty::FnTy {
-                        params: sig.params,
-                        ret: sig.ret,
-                    }));
+                    return Ty::Fn(Box::new(crate::ty::FnTy::new(sig.params, sig.ret)));
                 }
                 self.err(span, format!("`{prop}` has to be imported by name to be used here"));
                 Ty::Num
@@ -937,7 +934,8 @@ impl<'a> Infer<'a> {
             Some(a) => self.resolve(&a.type_annotation),
             None => Ty::Void,
         };
-        Some(crate::ty::FnTy { params, ret })
+        let min = type_min_args(&c.params, params.len());
+        Some(crate::ty::FnTy::with_min(params, ret, min))
     }
 
     fn signature_fields(&mut self, members: &'a [TSSignature<'a>]) -> Vec<Field> {
@@ -966,10 +964,11 @@ impl<'a> Infer<'a> {
                         Some(a) => self.resolve(&a.type_annotation),
                         None => Ty::Void,
                     };
+                    let min = type_min_args(&m2.params, params.len());
                     // `setup?(ctx): void` is optional the same way
                     // `setup?: (ctx) => void` is. Dropping the mark made every
                     // literal that left one out miss a required property.
-                    let mut ty = Ty::Fn(Box::new(crate::ty::FnTy { params, ret }));
+                    let mut ty = Ty::Fn(Box::new(crate::ty::FnTy::with_min(params, ret, min)));
                     if m2.optional {
                         ty = ty.opt_with(Nullish::UNDEF);
                     }
@@ -2435,7 +2434,8 @@ impl<'a> Infer<'a> {
             TSType::TSFunctionType(f) => {
                 let params = self.param_types(&f.params);
                 let ret = self.resolve(&f.return_type.type_annotation);
-                Ty::Fn(Box::new(crate::ty::FnTy { params, ret }))
+                let min = type_min_args(&f.params, params.len());
+                Ty::Fn(Box::new(crate::ty::FnTy::with_min(params, ret, min)))
             }
             // Every union goes through one place. `T | null`, a set of
             // string literals and a discriminated union of object types each
@@ -2795,10 +2795,7 @@ impl<'a> Infer<'a> {
                 if let Some(sym) = self.sym_of(id) {
                     if let Some((module, member)) = self.a.imports.get(&sym).cloned() {
                         if let Some(sg) = crate::api::callable(&module, &member) {
-                            return Ty::Fn(Box::new(crate::ty::FnTy {
-                                params: sg.params,
-                                ret: sg.ret,
-                            }));
+                            return Ty::Fn(Box::new(crate::ty::FnTy::new(sg.params, sg.ret)));
                         }
                         if let Some(t) = crate::api::property(&module, &member) {
                             return t;
@@ -2809,10 +2806,10 @@ impl<'a> Infer<'a> {
                     }
                 }
                 if let Some(sig) = self.fn_sig(&name) {
-                    return Ty::Fn(Box::new(crate::ty::FnTy {
-                        params: sig.params.clone(),
-                        ret: sig.ret.clone(),
-                    }));
+                    return Ty::Fn(Box::new(crate::ty::FnTy::new(
+                        sig.params.clone(),
+                        sig.ret.clone(),
+                    )));
                 }
                 self.err(q.span, format!("`typeof {name}` names nothing this file declares"));
                 Ty::Num
@@ -4828,6 +4825,17 @@ pub(super) fn required_args(params: &FormalParameters<'_>) -> usize {
         .unwrap_or(params.items.len())
 }
 
+/// The fewest arguments a call through a written function *type* may pass.
+///
+/// `total` is what `param_types` answered, which is one longer than the items
+/// where a rest was written: a rest is a parameter here rather than a variadic
+/// tail, and what a call may pack into it is a different question from which
+/// parameters carry a `?`. So a type with one keeps the answer it has always
+/// had, and the failure mode there stays a refusal.
+pub(super) fn type_min_args(params: &FormalParameters<'_>, total: usize) -> usize {
+    if params.rest.is_some() { total } else { required_args(params) }
+}
+
 /// A field's name, including a `#private` one, which is an ordinary field
 /// under a name no ordinary property can collide with.
 pub fn field_name(key: &PropertyKey<'_>) -> Option<String> {
@@ -5011,7 +5019,7 @@ impl Infer<'_> {
         let inst = self.wasm_at(w).clone();
         if inst.is_func(prop) {
             return match inst.func_sig(prop) {
-                Ok(s) => Ty::Fn(Box::new(crate::ty::FnTy { params: s.params, ret: s.ret })),
+                Ok(s) => Ty::Fn(Box::new(crate::ty::FnTy::new(s.params, s.ret))),
                 Err(e) => {
                     self.err(span, e);
                     Ty::Num

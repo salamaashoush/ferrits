@@ -329,11 +329,11 @@ impl<'a> Infer<'a> {
     /// A function of no arguments answering nothing, which is what `cancel`,
     /// `close` and `abort` all are here.
     fn takes_nothing(&self) -> Ty {
-        Ty::Fn(Box::new(crate::ty::FnTy { params: Vec::new(), ret: Ty::Void }))
+        Ty::Fn(Box::new(crate::ty::FnTy::new(Vec::new(), Ty::Void)))
     }
 
     fn takes(&self, params: Vec<Ty>) -> Ty {
-        Ty::Fn(Box::new(crate::ty::FnTy { params, ret: Ty::Void }))
+        Ty::Fn(Box::new(crate::ty::FnTy::new(params, Ty::Void)))
     }
 
     /// What a stream carries, off the type argument where one is written.
@@ -810,7 +810,7 @@ impl<'a> Infer<'a> {
             );
             return;
         }
-        let cb_ty = Ty::Fn(Box::new(crate::ty::FnTy { params: vec![], ret: Ty::Void }));
+        let cb_ty = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![], Ty::Void)));
         for (i, a) in c.arguments.iter().enumerate() {
             let Some(e) = a.as_expression() else { continue };
             let want = if i == 0 {
@@ -1069,9 +1069,9 @@ impl<'a> Infer<'a> {
                 None => Ty::Void,
             };
             let resolve = if t == Ty::Void {
-                Ty::Fn(Box::new(crate::ty::FnTy { params: vec![], ret: Ty::Void }))
+                Ty::Fn(Box::new(crate::ty::FnTy::new(vec![], Ty::Void)))
             } else {
-                Ty::Fn(Box::new(crate::ty::FnTy { params: vec![t.clone()], ret: Ty::Void }))
+                Ty::Fn(Box::new(crate::ty::FnTy::new(vec![t.clone()], Ty::Void)))
             };
             // An executor may take `reject` as well. A lambda that only names
             // `resolve` still satisfies this, because a function of fewer
@@ -1079,14 +1079,11 @@ impl<'a> Infer<'a> {
             // many arguments as the executor actually declares, since a
             // closure is called through a pointer and handing it one more than
             // it takes is undefined.
-            let reject = Ty::Fn(Box::new(crate::ty::FnTy {
-                params: vec![Ty::Class("Error".into())],
-                ret: Ty::Void,
-            }));
-            let exec = Ty::Fn(Box::new(crate::ty::FnTy {
-                params: vec![resolve, reject],
-                ret: Ty::Void,
-            }));
+            let reject = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                vec![Ty::Class("Error".into())],
+                Ty::Void,
+            )));
+            let exec = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![resolve, reject], Ty::Void)));
             match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
                     let got = self.tc_expr(e, Some(&exec));
@@ -1516,23 +1513,20 @@ impl<'a> Infer<'a> {
                             // program iterates either way, and the empty
                             // string is what `false` means: no
                             // `Sec-WebSocket-Protocol` field at all.
-                            "handleProtocols" => Ty::Fn(Box::new(crate::ty::FnTy {
-                                params: vec![
-                                    Ty::Array(Box::new(Ty::Str)),
-                                    Ty::IncomingMessage,
-                                ],
-                                ret: Ty::Str,
-                            })),
+                            "handleProtocols" => Ty::Fn(Box::new(crate::ty::FnTy::new(
+                                vec![Ty::Array(Box::new(Ty::Str)), Ty::IncomingMessage],
+                                Ty::Str,
+                            ))),
                             // The gate a handshake passes, which is where
                             // authentication goes. `ws` passes
                             // `{ origin, secure, req }` and takes a boolean or
                             // a callback; the request is where the other two
                             // are read from, and a callback that may answer
                             // later is a second shape.
-                            "verifyClient" => Ty::Fn(Box::new(crate::ty::FnTy {
-                                params: vec![Ty::IncomingMessage],
-                                ret: Ty::Bool,
-                            })),
+                            "verifyClient" => Ty::Fn(Box::new(crate::ty::FnTy::new(
+                                vec![Ty::IncomingMessage],
+                                Ty::Bool,
+                            ))),
                             _ => {
                                 self.err(
                                     p.value.span(),
@@ -2476,7 +2470,7 @@ impl<'a> Infer<'a> {
                 ),
             );
         }
-        Some(Ty::Fn(Box::new(crate::ty::FnTy { params: sig.params, ret: sig.ret })))
+        Some(Ty::Fn(Box::new(crate::ty::FnTy::new(sig.params, sig.ret))))
     }
 
     /// `c.m.call(recv, ...)` and `c.m.apply(recv, [...])`, which are the two
@@ -2985,10 +2979,7 @@ impl<'a> Infer<'a> {
                         let want = hint
                             .and_then(|h| h.inner().clone().into_elem())
                             .unwrap_or(Ty::Never);
-                        let hint = Ty::Fn(Box::new(crate::ty::FnTy {
-                            params: vec![e, Ty::Num],
-                            ret: want,
-                        }));
+                        let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e, Ty::Num], want)));
                         let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
                             self.err(c.span, "`map` needs a callback");
                             return Ty::Num;
@@ -3006,10 +2997,10 @@ impl<'a> Infer<'a> {
                             return Ty::Num;
                         };
                         let acc = self.tc_expr(init, None);
-                        let hint = Ty::Fn(Box::new(crate::ty::FnTy {
-                            params: vec![acc.clone(), e, Ty::Num],
-                            ret: acc.clone(),
-                        }));
+                        let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                            vec![acc.clone(), e, Ty::Num],
+                            acc.clone(),
+                        )));
                         if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
                             let got = self.tc_expr(cb, Some(&hint));
                             self.check_assign(cb.span(), &got, &hint);
@@ -3022,10 +3013,10 @@ impl<'a> Infer<'a> {
                             return Ty::Num;
                         };
                         let acc = self.tc_expr(init, None);
-                        let hint = Ty::Fn(Box::new(crate::ty::FnTy {
-                            params: vec![acc.clone(), e, Ty::Num],
-                            ret: acc.clone(),
-                        }));
+                        let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                            vec![acc.clone(), e, Ty::Num],
+                            acc.clone(),
+                        )));
                         if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
                             let got = self.tc_expr(cb, Some(&hint));
                             self.check_assign(cb.span(), &got, &hint);
@@ -3033,10 +3024,10 @@ impl<'a> Infer<'a> {
                         return acc;
                     }
                     "find" | "findLast" => {
-                        let hint = Ty::Fn(Box::new(crate::ty::FnTy {
-                            params: vec![e.clone(), Ty::Num],
-                            ret: Ty::Bool,
-                        }));
+                        let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                            vec![e.clone(), Ty::Num],
+                            Ty::Bool,
+                        )));
                         if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
                             let got = self.tc_expr(cb, Some(&hint));
                             self.check_assign(cb.span(), &got, &hint);
@@ -3053,10 +3044,7 @@ impl<'a> Infer<'a> {
                         let want = hint
                             .and_then(|h| h.inner().clone().into_elem())
                             .unwrap_or(Ty::Never);
-                        let cbh = Ty::Fn(Box::new(crate::ty::FnTy {
-                            params: vec![e, Ty::Num],
-                            ret: want,
-                        }));
+                        let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e, Ty::Num], want)));
                         let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
                             self.err(c.span, "`flatMap` needs a callback");
                             return Ty::Num;
@@ -3142,10 +3130,10 @@ impl<'a> Infer<'a> {
                         return Ty::Num;
                     };
                     let acc = self.tc_expr(init, None);
-                    let hint = Ty::Fn(Box::new(crate::ty::FnTy {
-                        params: vec![acc.clone(), e, Ty::Num],
-                        ret: acc.clone(),
-                    }));
+                    let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                        vec![acc.clone(), e, Ty::Num],
+                        acc.clone(),
+                    )));
                     if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
                         let got = self.tc_expr(cb, Some(&hint));
                         self.check_assign(cb.span(), &got, &hint);
@@ -3167,7 +3155,7 @@ impl<'a> Infer<'a> {
                     // emitted a module that did not verify.
                     let params =
                         if value == Ty::Void { Vec::new() } else { vec![value.clone()] };
-                    let cb = Ty::Fn(Box::new(crate::ty::FnTy { params, ret: Ty::Void }));
+                    let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(params, Ty::Void)));
                     let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                         self.err(m.span, "`then` takes a callback");
                         return Ty::Num;
@@ -3205,10 +3193,10 @@ impl<'a> Infer<'a> {
                     return Ty::Promise(Box::new(f.ret.clone()));
                 }
                 if prop == "catch" {
-                    let cb = Ty::Fn(Box::new(crate::ty::FnTy {
-                        params: vec![Ty::Class("Error".into())],
-                        ret: value.clone(),
-                    }));
+                    let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                        vec![Ty::Class("Error".into())],
+                        value.clone(),
+                    )));
                     let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                         self.err(m.span, "`catch` takes a handler");
                         return Ty::Num;
@@ -3244,7 +3232,7 @@ impl<'a> Infer<'a> {
                     return Ty::Promise(Box::new(value));
                 }
                 if prop == "finally" {
-                    let cb = Ty::Fn(Box::new(crate::ty::FnTy { params: vec![], ret: Ty::Void }));
+                    let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![], Ty::Void)));
                     let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                         self.err(m.span, "`finally` takes a callback");
                         return Ty::Num;
@@ -3274,10 +3262,10 @@ impl<'a> Infer<'a> {
                         // because calling an async function runs it to its
                         // first suspension point and that is what everything
                         // else here does.
-                        let want = Ty::Fn(Box::new(crate::ty::FnTy {
-                            params: vec![],
-                            ret: Ty::Promise(Box::new(elem)),
-                        }));
+                        let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                            vec![],
+                            Ty::Promise(Box::new(elem)),
+                        )));
                         match c.arguments.first().and_then(|a| a.as_expression()) {
                             Some(e) => {
                                 let got = self.tc_expr(e, Some(&want));
@@ -3580,12 +3568,16 @@ impl<'a> Infer<'a> {
                         self.check_assign(e.span(), &got, want);
                     }
                 }
-                if c.arguments.len() != ft.params.len() {
+                if c.arguments.len() < ft.min_args || c.arguments.len() > ft.params.len() {
+                    let bound = if ft.min_args == ft.params.len() {
+                        format!("{}", ft.params.len())
+                    } else {
+                        format!("{}..{}", ft.min_args, ft.params.len())
+                    };
                     self.err(
                         c.span,
                         format!(
-                            "`{prop}` takes {} argument(s), given {}",
-                            ft.params.len(),
+                            "`{prop}` takes {bound} argument(s), given {}",
                             c.arguments.len()
                         ),
                     );
@@ -3801,12 +3793,8 @@ impl<'a> Infer<'a> {
         if callee.is_opt() && !c.optional {
             self.err(c.span, "this value may be null; narrow it before calling");
         }
-        // A function *type* carries no minimum: `b?: string` and
-        // `b: string | undefined` are one type here, so what a value of it
-        // accepts is every parameter it declares. A signature knows better and
-        // says so; this is all a type can.
         let ret =
-            self.tc_call_args_min(c, &ft.params, ft.params.len(), ft.ret.clone(), "this function");
+            self.tc_call_args_min(c, &ft.params, ft.min_args, ft.ret.clone(), "this function");
         if c.optional && callee.is_opt() { ret.opt() } else { ret }
     }
 
@@ -4004,10 +3992,10 @@ impl<'a> Infer<'a> {
             }
         };
         let results = Ty::Array(Box::new(elem.clone()));
-        let want = Ty::Fn(Box::new(crate::ty::FnTy {
-            params: vec![Ty::Group(Box::new(elem))],
-            ret: Ty::Promise(Box::new(results.clone())),
-        }));
+        let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
+            vec![Ty::Group(Box::new(elem))],
+            Ty::Promise(Box::new(results.clone())),
+        )));
         match c.arguments.first().and_then(|a| a.as_expression()) {
             Some(e) => {
                 let got = self.tc_expr(e, Some(&want));

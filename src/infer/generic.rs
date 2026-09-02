@@ -670,10 +670,7 @@ impl<'a> Infer<'a> {
                     // decides: taking a return from the position would give an
                     // unannotated lambda a type no expression of it can have,
                     // and here the return is the whole question.
-                    let want_ty = Ty::Fn(Box::new(crate::ty::FnTy {
-                        params: ps,
-                        ret: Ty::Never,
-                    }));
+                    let want_ty = Ty::Fn(Box::new(crate::ty::FnTy::new(ps, Ty::Never)));
                     let got = self.tc_expr(arg, Some(&want_ty));
                     self.unify_ty(want, &got, names, out);
                     return;

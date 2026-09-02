@@ -32,10 +32,7 @@ impl<'a> Builder<'a> {
             "ts_resolve_f64"
         };
         self.used_rt.insert(thunk);
-        let fnty = Ty::Fn(Box::new(crate::ty::FnTy {
-            params: vec![inner.clone()],
-            ret: Ty::Void,
-        }));
+        let fnty = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![inner.clone()], Ty::Void)));
         let rv = self.rt_call(
             "ts_promise_closure",
             vec![Operand::Const(Const::Global(thunk)), promise.clone()],
@@ -50,10 +47,10 @@ impl<'a> Builder<'a> {
     /// same shape `resolve` has, over a different thunk.
     pub(in crate::build) fn reject_closure(&mut self, promise: &Operand) -> Operand {
         self.used_rt.insert("ts_reject_error");
-        let fnty = Ty::Fn(Box::new(crate::ty::FnTy {
-            params: vec![Ty::Class("Error".into())],
-            ret: Ty::Void,
-        }));
+        let fnty = Ty::Fn(Box::new(crate::ty::FnTy::new(
+            vec![Ty::Class("Error".into())],
+            Ty::Void,
+        )));
         let rv = self.rt_call(
             "ts_promise_closure",
             vec![Operand::Const(Const::Global("ts_reject_error")), promise.clone()],
@@ -106,15 +103,11 @@ impl<'a> Builder<'a> {
         };
         let result = *result;
         let cb_ty = Ty::Fn(Box::new(match kind {
-            Reaction::Then => crate::ty::FnTy {
-                params: vec![value.clone()],
-                ret: result.clone(),
-            },
-            Reaction::Catch => crate::ty::FnTy {
-                params: vec![Ty::Class("Error".into())],
-                ret: result.clone(),
-            },
-            Reaction::Finally => crate::ty::FnTy { params: vec![], ret: Ty::Void },
+            Reaction::Then => crate::ty::FnTy::new(vec![value.clone()], result.clone()),
+            Reaction::Catch => {
+                crate::ty::FnTy::new(vec![Ty::Class("Error".into())], result.clone())
+            }
+            Reaction::Finally => crate::ty::FnTy::new(vec![], Ty::Void),
         }));
         let (crv, ct, cr) = self.expr(cb)?;
         let callback = self.materialise(crv, ct, cr);

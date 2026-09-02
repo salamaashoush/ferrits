@@ -622,14 +622,14 @@ impl<'a> Builder<'a> {
                 let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                     return err(self.file, span, "`forEach` needs a function");
                 };
-                let want = Ty::Fn(Box::new(crate::ty::FnTy {
-                    params: if is_set {
+                let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                    if is_set {
                         vec![kty.clone(), kty.clone()]
                     } else {
                         vec![vty.clone(), kty.clone()]
                     },
-                    ret: Ty::Void,
-                }));
+                    Ty::Void,
+                )));
                 let (frv, ft, fr) = self.expr_as(e, &want, Repr::F64)?;
                 let cb = self.materialise(frv, ft, fr);
                 self.collection_for_each(recv, cb, &kty, &vty, is_set, span)?;

@@ -88,10 +88,8 @@ fn with_resolvers_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     };
     use crate::infer::Field;
     use crate::ty::{FnTy, Repr};
-    let resolve =
-        Ty::Fn(Box::new(FnTy { params: vec![t.clone()], ret: Ty::Void }));
-    let reject =
-        Ty::Fn(Box::new(FnTy { params: vec![Ty::Class("Error".into())], ret: Ty::Void }));
+    let resolve = Ty::Fn(Box::new(FnTy::new(vec![t.clone()], Ty::Void)));
+    let reject = Ty::Fn(Box::new(FnTy::new(vec![Ty::Class("Error".into())], Ty::Void)));
     let fields = vec![
         Field { name: "promise".into(), ty: Ty::Promise(Box::new(t)), repr: Repr::F64 },
         Field { name: "reject".into(), ty: reject, repr: Repr::F64 },

@@ -794,7 +794,13 @@ impl<'a> Builder<'a> {
                 // `x?: T` with no initialiser is undefined when omitted.
                 None => RValue::Use(Operand::Const(Const::Undef)),
             };
-            self.emit(StmtKind::Assign(Place::Local(l), rv));
+            // A captured parameter lives in a cell, and the default belongs in
+            // what the cell holds rather than in the word that points at it.
+            // Storing over the pointer left every later read of the parameter
+            // dereferencing a string, which segfaulted before the body ran.
+            let dest =
+                if self.body.locals[l as usize].boxed { Place::Cell(l) } else { Place::Local(l) };
+            self.emit(StmtKind::Assign(dest, rv));
             self.terminate(Term::Goto(done));
             self.start(done);
         }

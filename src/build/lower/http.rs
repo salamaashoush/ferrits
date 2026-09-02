@@ -135,10 +135,10 @@ pub fn create_server<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr
     let made = b.rt_call("ts_http_create_server", vec![], Ty::HttpServer, Repr::F64);
     let server = b.into_temp(made, Ty::HttpServer, Repr::F64);
     if let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) {
-        let want = Ty::Fn(Box::new(crate::ty::FnTy {
-            params: vec![Ty::IncomingMessage, Ty::ServerResponse],
-            ret: Ty::Void,
-        }));
+        let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
+            vec![Ty::IncomingMessage, Ty::ServerResponse],
+            Ty::Void,
+        )));
         let (crv, ct, cr) = b.expr_as(e, &want, Repr::F64)?;
         let cb = b.materialise(crv, ct, cr);
         // The runtime builds the response it hands over and cannot name the
