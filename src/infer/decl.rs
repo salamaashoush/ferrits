@@ -3052,7 +3052,21 @@ impl<'a> Infer<'a> {
                 }
             };
             if !matches!(t, Ty::Array(_)) {
-                self.err(rest.span, format!("a rest parameter is an array, not `{}`", self.a.show(&t)));
+                // A tuple rest is a fixed arity wearing a rest's syntax:
+                // `(...args: [number, string])` takes two arguments and binds
+                // one tuple. What it needs is a parameter list built from the
+                // tuple and a tuple assembled in the body, which is a second
+                // way to pass arguments; writing the two parameters is the
+                // first way and reaches the same place.
+                let shown = self.a.show(&t).to_string();
+                let hint = match &t {
+                    Ty::Tuple(_) => ", so write its elements as parameters",
+                    _ => "",
+                };
+                self.err(
+                    rest.span,
+                    format!("a rest parameter is an array, not `{shown}`{hint}"),
+                );
             }
             out.push(t);
         }
@@ -3532,6 +3546,30 @@ impl<'a> Infer<'a> {
                     }
                     ClassElement::MethodDefinition(m) => {
                         let f = &m.value;
+                        // A method with type parameters of its own. A class is
+                        // monomorphised per set of arguments and a generic
+                        // function per call, but a method is looked up by name
+                        // in one table and reached through one vtable slot, so
+                        // one per set of arguments is a second dispatch this
+                        // does not have. Refused where it is written rather
+                        // than leaking the parameter as an unknown type.
+                        if let Some(ps) = &f.type_parameters {
+                            let names: Vec<String> = ps
+                                .params
+                                .iter()
+                                .map(|p| p.name.name.as_str().to_string())
+                                .collect();
+                            self.err(
+                                m.span,
+                                format!(
+                                    "a method cannot take type parameters of its own \
+                                     (`{}`): the class is one per set of arguments and \
+                                     the method is one slot in it. A generic function \
+                                     taking the receiver is the shape that works",
+                                    names.join(", ")
+                                ),
+                            );
+                        }
                         let (params, ret_ann) = match self.declared_member(declared, m) {
                             Some(pair) => pair,
                             None => {
