@@ -1180,6 +1180,10 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         Ty::Channel(_) => Some("Channel.prototype"),
         Ty::TracingChannel(_) => Some("TracingChannel.prototype"),
         Ty::Set(_) => Some("Set.prototype"),
+        // The iterator helpers. `next` is not one of them and is not in that
+        // table: it is the one member of an iterator that is a step rather
+        // than a stage, and `build/call.rs` lowers it beside a generator's.
+        Ty::Iter(_) => Some("Iterator.prototype"),
         // `then`, `catch` and `finally`, which the table names now: they used
         // to be an arm of the receiver match in `build/call.rs` and the doc
         // above said so.

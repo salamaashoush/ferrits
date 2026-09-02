@@ -2481,11 +2481,16 @@ impl<'a> Builder<'a> {
                 return self.collection_method(&prop, recv, &base, c, ty, repr, m_span)
             }
             Ty::Iter(elem) => {
-                if prop != "next" {
-                    return err(self.file, m_span, format!("`{base}` has no method `{prop}`"));
-                }
                 let e = (**elem).clone();
-                return self.iter_next(recv, e, ty, m_span);
+                if prop == "next" {
+                    return self.iter_next(recv, e, ty, m_span);
+                }
+                // `flatMap` is the one helper that is not a stage in the fused
+                // loop, an inner walk per element being a second loop rather
+                // than a step in this one. Its receiver is already lowered
+                // here, which is the whole difference: everything else was
+                // planned before that happened.
+                return self.iter_flat_map(recv, &e, c, ty, repr, m_span);
             }
             Ty::Gen(elem) => {
                 if prop != "next" {

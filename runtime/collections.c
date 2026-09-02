@@ -1282,6 +1282,24 @@ TsArray *ts_iter_rest(TsIter *it) {
   return out;
 }
 
+// The count `take` and `drop` are given, as the specification reads it: a NaN
+// or a negative is a `RangeError` in the words node uses, everything else
+// truncates toward zero, and an infinity is the whole of the remainder.
+//
+// The message quotes the number as it was written rather than as it was
+// truncated, which is what node prints: `take(-1)` says `-1 must be positive`.
+int64_t ts_iter_limit(double n) {
+  if (isnan(n) || n < 0) {
+    TsString *s = ts_num_to_str(n);
+    char msg[64];
+    snprintf(msg, sizeof msg, "%s must be positive", tsi_cstr(s));
+    ts_str_drop(s);
+    tsi_throw_named("RangeError", msg);
+  }
+  if (n >= 9.2233720368547758e18) return INT64_MAX;
+  return (int64_t)trunc(n);
+}
+
 void *ts_iter_next_slot(TsIter *it) {
   if (it->pos >= it->items->len) return NULL;
   return it->items->data + it->pos++ * it->items->elem_size;

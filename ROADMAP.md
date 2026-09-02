@@ -1730,6 +1730,18 @@ that nobody wrote down is the failure mode, not the approximation.
   the ones that look like array indices first and in numeric order. That is
   V8's ordinary property order and it is observable through `console.log`,
   `Object.keys` and `JSON.stringify`.
+- **An iterator helper runs where it is written, not where it is consumed.**
+  A chain is one loop over the snapshot the source hands over, so `take` does
+  stop the callbacks in front of it and a `filter` that rejects does keep the
+  `map` after it from running: everything a chain consumed in the expression it
+  was written in can see is node's, which is nearly every use there is. What
+  differs is a chain stored and consumed later, `const doubled = it.map(f)`
+  followed by other work and then a walk of `doubled`: the callbacks have
+  already run by then, and a side effect in one is observable in the wrong
+  place. `flatMap` is the other half of the same thing, being a loop per
+  element rather than a step in this one, so a `take` after it stops the walk
+  where node stops the callbacks. Lazily is what a runtime iterator holding a
+  closure would be, and that is a call per element against no call at all.
 - **A layout enumerates in its declared order, where node enumerates in the
   order the properties were actually put there.** A shape's key order is fixed
   when the layout is interned, and an optional property has a slot whether or

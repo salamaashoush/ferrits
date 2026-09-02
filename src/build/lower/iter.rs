@@ -1,6 +1,7 @@
 //! `next` on an iterator, a generator and an async generator.
 
 use super::super::*;
+use super::Cx;
 
 impl<'a> Builder<'a> {
     /// `it.next()` yields `{ done, value }`. The runtime hands back the slot
@@ -292,4 +293,69 @@ impl<'a> Builder<'a> {
             .collect();
         Ok((RValue::Object { shape: idx, fields, present: u32::MAX, spread: Vec::new() }, ty, Repr::F64))
     }
+}
+
+impl<'a> Builder<'a> {
+    /// `it.flatMap(f)`, which is the receiver's elements mapped and then one
+    /// level flattened, exactly as an array's is.
+    ///
+    /// Not a stage in `fuse.rs`, and the reason is what a stage is: every one
+    /// of those is a step inside one loop, and this one produces a list per
+    /// element, which is a loop of its own. So the snapshot is taken, the
+    /// array method does the work, and the answer goes back behind a cursor.
+    /// What that costs is that a `take` after it stops the walk rather than
+    /// the callbacks, which `ROADMAP.md` names.
+    pub(in crate::build) fn iter_flat_map(
+        &mut self,
+        recv: Operand,
+        elem: &Ty,
+        c: &'a CallExpression<'a>,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let prop = match &c.callee {
+            Expression::StaticMemberExpression(m) => m.property.name.as_str(),
+            _ => "flatMap",
+        };
+        if prop != "flatMap" {
+            return err(
+                self.file,
+                span,
+                format!(
+                    "`{prop}` on an iterator needs its argument written at the call: \
+                     a chain is planned before the receiver is built, and this one \
+                     could not be"
+                ),
+            );
+        }
+        let arr = Ty::Array(Box::new(elem.clone()));
+        let rv = self.rt_call("ts_iter_rest", vec![recv], arr.clone(), Repr::F64);
+        let items = self.materialise(rv, arr, Repr::F64);
+        let out_elem = crate::api::elem_of(&ty);
+        let flat = Ty::Array(Box::new(out_elem));
+        let (rv, _, _) = self.array_method("flatMap", items, elem, c, flat.clone(), repr, span)?;
+        let out = self.materialise(rv, flat, repr);
+        let rv = self.rt_call("ts_iter_new", vec![out], ty.clone(), repr);
+        Ok((rv, ty, repr))
+    }
+}
+
+/// Every helper the table names, which is reached only where the chain could
+/// not be planned before the receiver was lowered.
+///
+/// `fuse.rs` is where these actually are: `fusable` runs at the top of
+/// `method_call`, ahead of the receiver, because building the receiver is what
+/// would have emitted the first loop. What lands here is a call whose count or
+/// callback is not an expression written at it, such as one spread in.
+pub fn helper<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    err(
+        b.file,
+        cx.span,
+        format!(
+            "`{}` on an iterator needs its argument written at the call: a chain is \
+             planned before the receiver is built, and this one could not be",
+            cx.name()
+        ),
+    )
 }

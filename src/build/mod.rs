@@ -411,12 +411,21 @@ fn node_id_of_cond(c: &ConditionalExpression<'_>) -> NodeId {
 enum Adapter<'a> {
     Map { cb: &'a Expression<'a>, out: Ty },
     Filter { cb: &'a Expression<'a> },
+    /// `take` and `drop`, which only an iterator has: a count rather than a
+    /// callback, and the first of the two is what makes a fused chain stop
+    /// the callbacks in front of it.
+    Take { n: &'a Expression<'a> },
+    Drop { n: &'a Expression<'a> },
 }
 
 impl<'a> Adapter<'a> {
-    fn cb(&self) -> &'a Expression<'a> {
+    /// The callback, for the links that have one. `take` and `drop` do not,
+    /// which is why this is an `Option` rather than the bare expression it
+    /// was when `map` and `filter` were the whole set.
+    fn cb(&self) -> Option<&'a Expression<'a>> {
         match self {
-            Adapter::Map { cb, .. } | Adapter::Filter { cb } => cb,
+            Adapter::Map { cb, .. } | Adapter::Filter { cb } => Some(cb),
+            Adapter::Take { .. } | Adapter::Drop { .. } => None,
         }
     }
 }
@@ -465,6 +474,14 @@ struct Chain<'a> {
     source: &'a Expression<'a>,
     adapters: Vec<Adapter<'a>>,
     sink: Sink<'a>,
+    /// The source is an iterator rather than an array.
+    ///
+    /// Two things follow. The walk is over the dense snapshot the iterator
+    /// hands back rather than over a payload the program already holds, and
+    /// the chain fuses whatever its callbacks do: laziness is what the
+    /// specification says an iterator helper is, so the fused loop is the
+    /// semantics and not an optimisation over them.
+    over_iter: bool,
 }
 
 /// A body that is nothing but `return e`, which is the one block shape a

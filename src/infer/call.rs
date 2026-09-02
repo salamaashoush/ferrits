@@ -3242,6 +3242,85 @@ impl<'a> Infer<'a> {
                 }
             }
 
+            // The four iterator helpers whose result comes from a callback,
+            // which is the same reason the array ones are here rather than in
+            // the table. `filter`, `take`, `drop`, `toArray`, `forEach`,
+            // `some` and `every` say what they answer from the receiver alone
+            // and are lines in `src/api/iterator.rs`.
+            if let Ty::Iter(elem) = &recv {
+                let e = (**elem).clone();
+                match prop.as_str() {
+                    "map" => {
+                        let want = match hint.map(crate::api::elem_of) {
+                            Some(t) if t != Ty::Num => t,
+                            _ => Ty::Never,
+                        };
+                        let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e, Ty::Num], want)));
+                        let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                            self.err(c.span, "`map` needs a callback");
+                            return Ty::Num;
+                        };
+                        let got = self.tc_expr(cb, Some(&cbh));
+                        let Ty::Fn(f) = got.inner() else {
+                            self.err(cb.span(), "`map` needs a function");
+                            return Ty::Num;
+                        };
+                        return Ty::Iter(Box::new(f.ret.clone()));
+                    }
+                    // One level, exactly as the array one flattens: a callback
+                    // answering `U[]` is flattened and one answering `U` is
+                    // not, and which of the two it wrote is what decides it.
+                    "flatMap" => {
+                        let want = match hint.map(crate::api::elem_of) {
+                            Some(t) if t != Ty::Num => t,
+                            _ => Ty::Never,
+                        };
+                        let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e, Ty::Num], want)));
+                        let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                            self.err(c.span, "`flatMap` needs a callback");
+                            return Ty::Num;
+                        };
+                        let got = self.tc_expr(cb, Some(&cbh));
+                        let Ty::Fn(f) = got.inner() else {
+                            self.err(cb.span(), "`flatMap` needs a function");
+                            return Ty::Num;
+                        };
+                        return match f.ret.inner() {
+                            Ty::Array(inner) => Ty::Iter(inner.clone()),
+                            other => Ty::Iter(Box::new(other.clone())),
+                        };
+                    }
+                    "reduce" => {
+                        let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
+                            self.err(c.span, "`reduce` needs an initial value here");
+                            return Ty::Num;
+                        };
+                        let acc = self.tc_expr(init, None);
+                        let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                            vec![acc.clone(), e, Ty::Num],
+                            acc.clone(),
+                        )));
+                        if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
+                            let got = self.tc_expr(cb, Some(&hint));
+                            self.check_assign(cb.span(), &got, &hint);
+                        }
+                        return acc;
+                    }
+                    "find" => {
+                        let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                            vec![e.clone(), Ty::Num],
+                            Ty::Bool,
+                        )));
+                        if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
+                            let got = self.tc_expr(cb, Some(&hint));
+                            self.check_assign(cb.span(), &got, &hint);
+                        }
+                        return e.opt();
+                    }
+                    _ => {}
+                }
+            }
+
             // A typed array's element is a `number` whatever its width, so
             // every callback method it has can be spelled in the table except
             // these two: an accumulator is the callback's to decide and no
@@ -3543,8 +3622,14 @@ impl<'a> Infer<'a> {
                     ];
                     return Ty::Shape(self.intern_shape(fields));
                 }
-                self.err(m.span, format!("`{}` has no method `{prop}`", self.a.show(&recv)));
-                return Ty::Num;
+                // Everything else an iterator has is a helper, and those are
+                // in the table, which the lookup below reaches. Refusing here
+                // is what made this surface unreachable: eleven declared
+                // members and nothing that could find one.
+                if crate::api::method(&recv, &prop).is_none() {
+                    self.err(m.span, format!("`{}` has no method `{prop}`", self.a.show(&recv)));
+                    return Ty::Num;
+                }
             }
             // A pattern's own members, and the string members that take one.
             // They are not in the table because what they lower to is the

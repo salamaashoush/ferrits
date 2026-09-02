@@ -606,7 +606,7 @@ pub fn from_entries<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
     b.terminate(Term::Goto(head));
 
     b.start(head);
-    let len = b.into_temp(RValue::Len(pairs.clone()), Ty::Num, Repr::Int);
+    let len = b.into_temp(RValue::Len(pairs), Ty::Num, Repr::Int);
     let more = b.into_temp(
         RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
         Ty::Bool,

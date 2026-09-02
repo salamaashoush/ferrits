@@ -21,9 +21,28 @@ impl<'a> Builder<'a> {
         repr: Repr,
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
-        let Chain { source, adapters, sink } = chain;
+        let Chain { source, adapters, sink, over_iter } = chain;
         let (srv, sty, sr) = self.expr(source)?;
-        let recv = self.materialise(srv, sty.clone(), sr);
+        let mut recv = self.materialise(srv, sty.clone(), sr);
+        // An iterator is walked through the dense snapshot it hands back, and
+        // that is the whole of what it costs: the elements are already an
+        // array the runtime built, and taking the rest of them leaves the
+        // iterator exhausted, which is what consuming one does.
+        // No `runtime_array` here, and that is not an omission: whoever built
+        // the iterator answered that question already. A snapshot the runtime
+        // filled came through `ts_map_keys` and its like, each of which asks
+        // first; everything else wraps a payload this compiler wrote. What
+        // `ts_iter_rest` does is copy those bytes, so the representation on
+        // the way out is the one on the way in either way.
+        let sty = if over_iter {
+            let elem = crate::api::elem_of(&sty);
+            let arr = Ty::Array(Box::new(elem));
+            let rv = self.rt_call("ts_iter_rest", vec![recv], arr.clone(), Repr::F64);
+            recv = self.materialise(rv, arr.clone(), Repr::F64);
+            arr
+        } else {
+            sty
+        };
         let Some(base) = recv.local() else {
             return err(self.file, span, "fusing over this expression is not supported yet");
         };
@@ -37,7 +56,28 @@ impl<'a> Builder<'a> {
         // expression has nothing observable about evaluating it anyway.
         let mut cbs: Vec<Option<Operand>> = Vec::new();
         for a in &adapters {
-            cbs.push(self.callback_value(a.cb())?);
+            cbs.push(match a.cb() {
+                Some(cb) => self.callback_value(cb)?,
+                None => None,
+            });
+        }
+        // `take` and `drop` take their count once, before the loop, which is
+        // where node evaluates it too.
+        let mut counts: Vec<Option<Operand>> = Vec::new();
+        for a in &adapters {
+            counts.push(match a {
+                Adapter::Take { n } | Adapter::Drop { n } => {
+                    let (rv, t, r) = self.expr_as(n, &Ty::Num, Repr::F64)?;
+                    let v = self.materialise(rv, t, r);
+                    // A NaN or a negative is a `RangeError` before the walk
+                    // starts, and a fraction truncates. Both are the
+                    // specification's, and neither is something a comparison
+                    // against a counter would answer the same way.
+                    let rv = self.rt_call("ts_iter_limit", vec![v], Ty::Num, Repr::Int);
+                    Some(self.materialise(rv, Ty::Num, Repr::Int))
+                }
+                _ => None,
+            });
         }
         let sink_cb = match &sink {
             Sink::Reduce { cb, .. } | Sink::ForEach { cb } | Sink::Search { cb, .. } => {
@@ -46,11 +86,18 @@ impl<'a> Builder<'a> {
             Sink::Collect => None,
         };
 
-        // The state the sink accumulates into.
-        let out = self.temp(ty.clone(), repr);
+        // The state the sink accumulates into. A collecting chain accumulates
+        // into an array whatever it answers with: an iterator chain answers
+        // another iterator, and that is the same array with a cursor in front
+        // of it, wrapped once at the end rather than per element.
+        let collect_ty = match &sink {
+            Sink::Collect => Ty::Array(Box::new(crate::api::elem_of(&ty))),
+            _ => ty.clone(),
+        };
+        let out = self.temp(collect_ty.clone(), repr);
         match &sink {
             Sink::Collect => {
-                let out_elem = ty.inner().clone().into_elem().unwrap_or(Ty::Num);
+                let out_elem = crate::api::elem_of(&ty);
                 let (size, _) = out_elem.layout(self.elem_r(&out_elem));
                 let rv = self.rt_call(
                     "ts_array_new",
@@ -59,7 +106,7 @@ impl<'a> Builder<'a> {
                         Operand::Const(Const::Int(0)),
                         elem_ops_operand(&out_elem),
                     ],
-                    ty.clone(),
+                    collect_ty,
                     repr,
                 );
                 self.emit(StmtKind::Assign(Place::Local(out), rv));
@@ -96,6 +143,21 @@ impl<'a> Builder<'a> {
             ));
             counters.push(c);
         }
+        // How many each `take` has passed on and each `drop` has swallowed.
+        let mut seen: Vec<Option<LocalId>> = Vec::new();
+        for a in &adapters {
+            seen.push(match a {
+                Adapter::Take { .. } | Adapter::Drop { .. } => {
+                    let c = self.body.new_temp(Ty::Num, Repr::Int);
+                    self.emit(StmtKind::Assign(
+                        Place::Local(c),
+                        RValue::Use(Operand::Const(Const::Int(0))),
+                    ));
+                    Some(c)
+                }
+                _ => None,
+            });
+        }
         let sink_counter = match &sink {
             Sink::ForEach { .. } | Sink::Search { .. } => {
                 let c = self.body.new_temp(Ty::Num, Repr::Int);
@@ -124,6 +186,25 @@ impl<'a> Builder<'a> {
         self.terminate(Term::If { cond: more, then: body_b, else_: exit });
 
         self.start(body_b);
+        // Every `take` asks whether it is finished before anything upstream
+        // runs, because that is what pulling means: a `take` that has had its
+        // count never asks its source again, so the `map` in front of it never
+        // sees the element after the last one. Checking at the stage's own
+        // position instead ran that callback one time too many.
+        for (k, a) in adapters.iter().enumerate() {
+            let Adapter::Take { .. } = a else { continue };
+            let (Some(n), Some(c)) = (counts[k].clone(), seen[k]) else {
+                return err(self.file, span, "`take` needs a count");
+            };
+            let more = self.into_temp(
+                RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(c)), n),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let go = self.fresh();
+            self.terminate(Term::If { cond: more, then: go, else_: exit });
+            self.start(go);
+        }
         let mut val = self.into_temp(
             RValue::Load(Place::Index {
                 base,
@@ -136,9 +217,13 @@ impl<'a> Builder<'a> {
         let mut vr = src_repr;
 
         for (k, a) in adapters.iter().enumerate() {
-            let at = match k {
-                0 => Operand::Copy(Place::Local(idx)),
-                _ => {
+            // `take` and `drop` hand nothing to a callback, so neither reads
+            // an index and neither burns one: the link after them counts the
+            // elements that got through, which is what its own counter is.
+            let at = match (a.cb().is_some(), k) {
+                (false, _) => Operand::Const(Const::Int(0)),
+                (true, 0) => Operand::Copy(Place::Local(idx)),
+                (true, _) => {
                     let c = counters[k - 1];
                     let cur = self.into_temp(
                         RValue::Use(Operand::Copy(Place::Local(c))),
@@ -160,11 +245,47 @@ impl<'a> Builder<'a> {
                 (val.clone(), vty.clone(), vr),
                 (at.clone(), Ty::Num, Repr::Int),
             ];
+            let bump = |b: &mut Self, c: LocalId| {
+                b.emit(StmtKind::Assign(
+                    Place::Local(c),
+                    RValue::Binary(
+                        BinOp::Add,
+                        Operand::Copy(Place::Local(c)),
+                        Operand::Const(Const::Int(1)),
+                    ),
+                ));
+            };
             match a {
-                Adapter::Map { out: o, .. } => {
+                // The test is at the top of the body; what is left here is
+                // the count of what got through, which is what the next
+                // element's test reads.
+                Adapter::Take { .. } => {
+                    let Some(c) = seen[k] else {
+                        return err(self.file, span, "`take` needs a count");
+                    };
+                    bump(self, c);
+                }
+                Adapter::Drop { .. } => {
+                    let (Some(n), Some(c)) = (counts[k].clone(), seen[k]) else {
+                        return err(self.file, span, "`drop` needs a count");
+                    };
+                    let early = self.into_temp(
+                        RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(c)), n),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let skip = self.fresh();
+                    let go = self.fresh();
+                    self.terminate(Term::If { cond: early, then: skip, else_: go });
+                    self.start(skip);
+                    bump(self, c);
+                    self.terminate(Term::Goto(step));
+                    self.start(go);
+                }
+                Adapter::Map { out: o, cb } => {
                     let (rv, rt, rr) = match cbs[k].clone() {
                         None => self
-                            .inline_callback(a.cb(), &feed, o, None)?
+                            .inline_callback(cb, &feed, o, None)?
                             .expect("a callback with no closure is built in place"),
                         Some(cb) => {
                             let arg = self.coerce(val.clone(), vty.clone(), vr, Repr::F64);
@@ -182,10 +303,10 @@ impl<'a> Builder<'a> {
                     vty = o.clone();
                     vr = rr;
                 }
-                Adapter::Filter { .. } => {
+                Adapter::Filter { cb } => {
                     let rv = match cbs[k].clone() {
                         None => {
-                            self.inline_callback(a.cb(), &feed, &Ty::Bool, Some(Repr::Int))?
+                            self.inline_callback(cb, &feed, &Ty::Bool, Some(Repr::Int))?
                                 .expect("a callback with no closure is built in place")
                                 .0
                         }
@@ -346,6 +467,14 @@ impl<'a> Builder<'a> {
         if matches!(sink, Sink::ForEach { .. }) {
             return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, repr));
         }
+        // A chain over an iterator that produced one hands the array it filled
+        // to a cursor. The array has no other owner, so this is the wrapping
+        // `values()` does and not a copy.
+        if matches!(ty.inner(), Ty::Iter(_)) {
+            let arr = Operand::Copy(Place::Local(out));
+            let rv = self.rt_call("ts_iter_new", vec![arr], ty.clone(), repr);
+            return Ok((rv, ty, repr));
+        }
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
     }
 
@@ -444,8 +573,18 @@ impl<'a> Builder<'a> {
         c: &'a CallExpression<'a>,
         m: &'a StaticMemberExpression<'a>,
     ) -> Option<Chain<'a>> {
-        let sink = match m.property.name.as_str() {
-            "map" | "filter" => Sink::Collect,
+        // Which of the two chains this is, and so which links may be in it.
+        // An iterator has `take` and `drop`; an array has neither, `slice`
+        // being a copy rather than a stage.
+        let over_iter = matches!(self.node_ty(m.object.node_id()).inner(), Ty::Iter(_));
+        let stages: &[&str] =
+            if over_iter { &["map", "filter", "take", "drop"] } else { &["map", "filter"] };
+        let name = m.property.name.as_str();
+        let sink = match name {
+            n if stages.contains(&n) => Sink::Collect,
+            // An iterator's `toArray` is the collecting sink written out. An
+            // array has no such member, its elements already being one.
+            "toArray" if over_iter => Sink::Collect,
             "reduce" => Sink::Reduce {
                 cb: c.arguments.first()?.as_expression()?,
                 seed: c.arguments.get(1)?.as_expression()?,
@@ -457,25 +596,39 @@ impl<'a> Builder<'a> {
                     "some" => Search::Some,
                     "every" => Search::Every,
                     "find" => Search::Find,
+                    // An iterator has no `findIndex`, so this stays an array's.
+                    _ if over_iter => return None,
                     _ => Search::FindIndex,
                 },
             },
             _ => return None,
         };
-        // For `map` and `filter` the outermost call is itself an adapter.
+        // For a stage the outermost call is itself an adapter.
         let mut adapters: Vec<Adapter<'a>> = Vec::new();
         let mut cur: &'a Expression<'a> = &m.object;
-        if matches!(sink, Sink::Collect) {
-            adapters.push(self.adapter_of(c, m)?);
+        if stages.contains(&name) {
+            adapters.push(self.adapter_of(c, m, over_iter)?);
         }
         while let Expression::CallExpression(inner) = cur.without_parentheses() {
             let Expression::StaticMemberExpression(im) = &inner.callee else { break };
-            if !matches!(im.property.name.as_str(), "map" | "filter") {
+            if !stages.contains(&im.property.name.as_str()) {
                 break;
             }
-            let Some(a) = self.adapter_of(inner, im) else { break };
+            let Some(a) = self.adapter_of(inner, im, over_iter) else { break };
             adapters.push(a);
             cur = &im.object;
+        }
+        if over_iter {
+            // No two-loop minimum and no purity test, both of which are about
+            // an optimisation this is not: one link over an iterator is still
+            // the only loop there is, and fusing is what makes `take` stop the
+            // callbacks in front of it rather than a rearrangement a callback
+            // could notice.
+            if !matches!(self.node_ty(cur.node_id()).inner(), Ty::Iter(_)) {
+                return None;
+            }
+            adapters.reverse();
+            return Some(Chain { source: cur, adapters, sink, over_iter });
         }
         // One adapter and a collecting sink is already one loop.
         let loops = adapters.len() + usize::from(!matches!(sink, Sink::Collect));
@@ -485,7 +638,7 @@ impl<'a> Builder<'a> {
         if !matches!(self.node_ty(cur.node_id()).inner(), Ty::Array(_)) {
             return None;
         }
-        let ok = adapters.iter().all(|a| self.pure_lambda(a.cb()))
+        let ok = adapters.iter().all(|a| a.cb().is_some_and(|cb| self.pure_lambda(cb)))
             && match &sink {
                 Sink::Collect => true,
                 Sink::Reduce { cb, .. } | Sink::ForEach { cb } | Sink::Search { cb, .. } => {
@@ -496,24 +649,32 @@ impl<'a> Builder<'a> {
             return None;
         }
         adapters.reverse();
-        Some(Chain { source: cur, adapters, sink })
+        Some(Chain { source: cur, adapters, sink, over_iter })
     }
 
     fn adapter_of(
         &self,
         c: &'a CallExpression<'a>,
         m: &'a StaticMemberExpression<'a>,
+        over_iter: bool,
     ) -> Option<Adapter<'a>> {
-        let cb = c.arguments.first()?.as_expression()?;
-        if !matches!(self.node_ty(m.object.node_id()).inner(), Ty::Array(_)) {
+        let recv = self.node_ty(m.object.node_id());
+        let right = if over_iter {
+            matches!(recv.inner(), Ty::Iter(_))
+        } else {
+            matches!(recv.inner(), Ty::Array(_))
+        };
+        if !right {
             return None;
         }
         match m.property.name.as_str() {
             "map" => {
-                let out = self.node_ty(c.node_id()).inner().clone().into_elem()?;
-                Some(Adapter::Map { cb, out })
+                let out = crate::api::elem_of(&self.node_ty(c.node_id()));
+                Some(Adapter::Map { cb: c.arguments.first()?.as_expression()?, out })
             }
-            "filter" => Some(Adapter::Filter { cb }),
+            "filter" => Some(Adapter::Filter { cb: c.arguments.first()?.as_expression()? }),
+            "take" => Some(Adapter::Take { n: c.arguments.first()?.as_expression()? }),
+            "drop" => Some(Adapter::Drop { n: c.arguments.first()?.as_expression()? }),
             _ => None,
         }
     }
