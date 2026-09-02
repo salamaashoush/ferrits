@@ -176,6 +176,55 @@ try {
 
 // The whole reason these run on a threadpool: a digest settles after the
 // microtask queue has drained, which is what node does and what a program that
+// Wrapping a key, which is an export and an encrypt, and unwrapping one, which
+// is a decrypt and an import. Both are one operation here rather than two
+// promises chained: nothing between the halves is observable, and a second
+// promise would queue behind whatever the first settled in front of.
+//
+// AES-KW is the wrapping algorithm neither `encrypt` nor `decrypt` reaches: a
+// key wrap has no iv, takes a whole number of eight-byte blocks and answers
+// eight bytes longer.
+const kekBytes = new Uint8Array(32);
+for (let i = 0; i < 32; i++) kekBytes[i] = i;
+const dekBytes = new Uint8Array(32);
+for (let i = 0; i < 32; i++) dekBytes[i] = 255 - i;
+const kek = await crypto.subtle.importKey("raw", kekBytes, { name: "AES-KW" }, true,
+                                          ["wrapKey", "unwrapKey"]);
+const dek = await crypto.subtle.importKey("raw", dekBytes, { name: "AES-GCM" }, true, ["encrypt"]);
+const wrapped = await crypto.subtle.wrapKey("raw", dek, kek, { name: "AES-KW" });
+console.log("kw wrapped:", hex(wrapped));
+const unwrapped = await crypto.subtle.unwrapKey("raw", wrapped, kek, { name: "AES-KW" },
+                                                { name: "AES-GCM" }, true, ["encrypt"]);
+console.log("kw back:", unwrapped.type,
+            hex(await crypto.subtle.exportKey("raw", unwrapped)) === hex(dekBytes.buffer));
+
+// A cipher as the wrapping algorithm, which is the other half of what the
+// specification allows. The same key comes back out.
+const gcmKek = await crypto.subtle.importKey("raw", new Uint8Array(16), { name: "AES-GCM" },
+                                             true, ["wrapKey", "unwrapKey"]);
+const wrapIv = new Uint8Array(12);
+const gcmWrapped = await crypto.subtle.wrapKey("raw", dek, gcmKek, { name: "AES-GCM", iv: wrapIv });
+console.log("gcm wrapped:", hex(gcmWrapped));
+const gcmBack = await crypto.subtle.unwrapKey("raw", gcmWrapped, gcmKek,
+                                              { name: "AES-GCM", iv: wrapIv },
+                                              { name: "AES-GCM" }, true, ["encrypt"]);
+console.log("gcm back:", hex(await crypto.subtle.exportKey("raw", gcmBack)));
+
+// An asymmetric key wrapped with a cipher, and the key that comes out of the
+// unwrap is a key pair's half rather than a run of bytes: which import runs is
+// decided by the algorithm the call named for it.
+const signer = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true,
+                                               ["sign", "verify"]);
+const signerSpki = await crypto.subtle.exportKey("spki", signer.publicKey);
+const wrappedPub = await crypto.subtle.wrapKey("spki", signer.publicKey, gcmKek,
+                                               { name: "AES-GCM", iv: wrapIv });
+const pubBack = await crypto.subtle.unwrapKey("spki", wrappedPub, gcmKek,
+                                              { name: "AES-GCM", iv: wrapIv },
+                                              { name: "ECDSA", namedCurve: "P-256" }, true,
+                                              ["verify"]);
+console.log("spki back:", pubBack.type,
+            hex(await crypto.subtle.exportKey("spki", pubBack)) === hex(signerSpki));
+
 // interleaves the two can see.
 crypto.subtle.digest("SHA-256", msg).then(() => console.log("digest last"));
 queueMicrotask(() => {

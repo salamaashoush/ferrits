@@ -2443,6 +2443,24 @@ impl<'a> Infer<'a> {
         })
     }
 
+    /// A record as a type a program can write the name of.
+    ///
+    /// Through the same `record::ty` every rule goes through, so the name and
+    /// the call that answers one reach a single interned shape rather than two
+    /// layouts that render the same.
+    pub(super) fn record_ty(&mut self, name: &str) -> Option<Ty> {
+        let mut cx = RetCtx {
+            inf: self,
+            args: Vec::new(),
+            type_args: Vec::new(),
+            names: Vec::new(),
+            opts: Vec::new(),
+            recv: Ty::Void,
+            proves: Vec::new(),
+        };
+        crate::api::record::ty(&mut cx, name).ok()
+    }
+
     /// The same for a property, which has no call to read arguments from.
     ///
     /// `MessageEvent.data` is the one: its result is a union, and a union is

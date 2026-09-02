@@ -45,6 +45,21 @@ multiplexes; the server takes `http.serve`'s handler unchanged.
 `--release` is `-O3` with it. Every gate and every benchmark script passes
 `--release`.
 
+**`subtle.wrapKey` and `unwrapKey`, and AES-KW with them.** A wrap is an
+export and an encrypt and an unwrap a decrypt and an import, which is what the
+specification says each is; both run in one work item rather than as two
+chained promises, because nothing between the halves is observable and the
+second would otherwise queue behind whatever the first settled in front of.
+AES-KW is `AES_wrap_key` and its inverse, which is not a cipher over a message:
+no iv, a whole number of eight-byte blocks in, eight bytes more out.
+
+Which algorithms are a run of bytes rather than an `EVP_PKEY` was three lists
+before this and is `crypto::is_secret` now. That is not tidying: a name in two
+of the three was answered as a key pair by the checker and as one key by the
+runtime, and the program then released a record's two pointers out of a single
+key. It segfaulted where the key was dropped, several statements after the
+call that was wrong.
+
 **`KeyObject`, and node's key API over it.** `generateKeyPairSync` for the four
 families BoringSSL has, `createSecretKey`, and `type`, `asymmetricKeyType`,
 `symmetricKeySize`, `equals` and `export` on the key. It is a second `Ty` over
@@ -73,8 +88,6 @@ reporting each linked library under its own version.
 Everything here needs a type this compiler does not have, a second library, or
 a record that cannot hold what node's object holds.
 
-- `subtle.wrapKey` and `unwrapKey`, which are `encrypt` and `decrypt` over an
-  exported key, and AES-KW, which is the wrapping algorithm neither reaches.
 - `CryptoKey.algorithm`: an object whose fields are a different set per
   algorithm, which no one record can be. The three questions that are the same
   everywhere are properties beside it, which is surface node does not have.
@@ -129,6 +142,13 @@ note below describes arriving by another door. The generators are still one per
 family, because the algorithm belongs where every other algorithm choice here
 is, but do not expect the 717 KB back without an Ed25519 key that is 32 bytes
 rather than an `EVP_PKEY` -- and then it is not the key the other API hands out.
+
+**A name bound twice at a module's top level is a `SyntaxError` everywhere and
+was accepted here**, which is the direction the contract calls a bug: a program
+that does not run in node at all compiled and ran. `var` is the exception and
+only against another `var`. An overload set is not one: its signatures have no
+body, node never sees them, and counting them made every overload in the corpus
+an error.
 
 ## The traps, which are still traps
 

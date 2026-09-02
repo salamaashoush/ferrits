@@ -145,11 +145,15 @@ members! {
         fn exportKey(KeyFormat, CryptoKey) -> _ from bytes_ty =
             Lower::Custom(crate::build::lower::subtle::export_key);
 
-        // Declared and not built. Both are `encrypt` and `decrypt` over a key
-        // that has been exported first, and AES-KW is the wrapping algorithm
-        // neither of those two reaches.
-        fn wrapKey(Str, CryptoKey, CryptoKey, Opts) -> _ = Lower::Todo;
-        fn unwrapKey(Str, Bytes, CryptoKey, Opts, Opts, Bool, [Str]) -> _ = Lower::Todo;
+        // An export and an encrypt, and a decrypt and an import, which is what
+        // the specification says each is. One runtime call rather than two, so
+        // the second half does not queue behind whatever the first settled in
+        // front of. AES-KW is here too, being the wrapping algorithm neither
+        // `encrypt` nor `decrypt` reaches.
+        fn wrapKey(KeyFormat, CryptoKey, CryptoKey, Opts) -> _ from bytes_ty =
+            Lower::Custom(crate::build::lower::subtle::wrap_key);
+        fn unwrapKey(KeyFormat, Bytes, CryptoKey, Opts, Opts, Bool, [Str]) -> _ from key_ty =
+            Lower::Custom(crate::build::lower::subtle::unwrap_key);
     }
 
     // What a key answers about itself. `algorithm` and `usages` are objects in
@@ -228,8 +232,8 @@ fn export_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 
 /// The algorithms this implements, which is WebCrypto's own list.
 const ALGORITHMS: &[&str] = &[
-    "AES-CBC", "AES-CTR", "AES-GCM", "ECDH", "ECDSA", "Ed25519", "HKDF", "HMAC",
-    "PBKDF2", "RSA-OAEP", "RSA-PSS", "RSASSA-PKCS1-v1_5", "X25519",
+    "AES-CBC", "AES-CTR", "AES-GCM", "AES-KW", "ECDH", "ECDSA", "Ed25519", "HKDF",
+    "HMAC", "PBKDF2", "RSA-OAEP", "RSA-PSS", "RSASSA-PKCS1-v1_5", "X25519",
 ];
 
 /// The algorithm written at `at`, which every one of these members is a
@@ -316,16 +320,27 @@ fn key_ty(_r: &mut dyn Ret) -> Result<Ty, String> {
 
 /// `generateKey` answers one key for the symmetric algorithms and the pair for
 /// the rest, which is the one place the result is a function of the name.
+/// Whether a key of this algorithm is a run of bytes rather than an `EVP_PKEY`.
+///
+/// It decides three separate things: what `generateKey` answers, which import
+/// the lowering emits, and which half of an unwrap runs. Those were three
+/// lists, and a name in two of them was answered as a key pair by the checker
+/// and as one key by the runtime: the program then released a record's two
+/// pointers out of a single key, which segfaulted where it was dropped.
+pub fn is_secret(name: &str) -> bool {
+    matches!(name, "AES-CBC" | "AES-CTR" | "AES-GCM" | "AES-KW" | "HKDF" | "HMAC" | "PBKDF2")
+}
+
 fn generate_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let name = named(r, 0, "generateKey")?;
-    if matches!(name.as_str(), "AES-GCM" | "AES-CBC" | "AES-CTR" | "HMAC") {
-        return Ok(Ty::Promise(Box::new(Ty::CryptoKey)));
-    }
     if matches!(name.as_str(), "HKDF" | "PBKDF2") {
         return Err(format!(
             "`{name}` has no key to generate: it derives from one that was \
              imported as raw bytes"
         ));
+    }
+    if is_secret(&name) {
+        return Ok(Ty::Promise(Box::new(Ty::CryptoKey)));
     }
     let pair = record::ty(r, "CryptoKeyPair")?;
     Ok(Ty::Promise(Box::new(pair)))

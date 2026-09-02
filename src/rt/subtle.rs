@@ -81,6 +81,22 @@ pub(super) static MEMBERS: &[Rt] = &[
     // there is no shape here for it to be unable to name.
     rt("ts_cryptokey_usages", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_cryptokey_length", "i64", &["ptr"], Flag::NOUNWIND),
+    // Wrap and unwrap, one per cipher family and, for the unwrap, per kind of
+    // key that comes out: a program unwrapping an AES key must not link the
+    // parser `run_import_pkey` reaches.
+    rt("ts_subtle_wrap_aes", "ptr",
+       &["double", "ptr", "ptr", "ptr", "ptr", "ptr", "double"], Flag::NONE),
+    rt("ts_subtle_wrap_oaep", "ptr", &["double", "ptr", "ptr", "ptr", "ptr"], Flag::NONE),
+    rt("ts_subtle_wrap_kw", "ptr", &["double", "ptr", "ptr", "ptr"], Flag::NONE),
+    rt("ts_subtle_unwrap_aes", "ptr",
+       &["double", "ptr", "ptr", "ptr", "ptr", "ptr", "double", "ptr", "ptr", "ptr",
+         "i32", "ptr", "i32"], Flag::NONE),
+    rt("ts_subtle_unwrap_oaep", "ptr",
+       &["double", "ptr", "ptr", "ptr", "ptr", "ptr", "ptr", "ptr", "i32", "ptr", "i32"],
+       Flag::NONE),
+    rt("ts_subtle_unwrap_kw", "ptr",
+       &["double", "ptr", "ptr", "ptr", "ptr", "ptr", "ptr", "i32", "ptr", "i32"],
+       Flag::NONE),
     rt("ts_cryptokey_dup", "void", &["ptr"], Flag::NOUNWIND),
     // node's own key API over the same `TsCryptoKey`. One generator per family
     // rather than one taking the name, so the algorithm is chosen at the call

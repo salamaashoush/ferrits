@@ -2799,6 +2799,23 @@ impl<'a> Infer<'a> {
                     "ArrayBuffer" => return Ty::ArrayBuffer,
                     "DataView" => return Ty::DataView,
                     "CryptoKey" => return Ty::CryptoKey,
+                    "KeyObject" => return Ty::KeyObject,
+                    // The pair each key API answers, spellable so a program
+                    // can annotate one. `generateKey` is three overloads in
+                    // node's own typings and the one answering a pair takes an
+                    // RSA or EC parameter object, so `Ed25519` resolves there
+                    // to `CryptoKey | CryptoKeyPair` and a program has to say
+                    // which it meant. Without the name it could not.
+                    of @ ("CryptoKeyPair" | "KeyObjectPair") => {
+                        let of = of.to_string();
+                        return match self.record_ty(&of) {
+                            Some(t) => t,
+                            None => {
+                                self.err(r.span, format!("`{of}` is not a record here"));
+                                Ty::Num
+                            }
+                        };
+                    }
                     "Zlib" => return Ty::Zlib,
                     "ClientHttp2Session" => return Ty::Http2Session,
                     "Http2SecureServer" => return Ty::Http2Server,
@@ -4597,6 +4614,58 @@ impl<'a> Infer<'a> {
     /// expression checker would be the whole of typechecking moved in front of
     /// itself. Recorded only where nothing is recorded yet, so `tc_var_decl`
     /// still has the last word.
+    /// A name bound twice at a module's top level, which every engine refuses
+    /// with a `SyntaxError` and this accepted.
+    ///
+    /// `var` is the one binding form that may be repeated, and only against
+    /// another `var`. Everything else at a module's top level is lexical,
+    /// including a `function`: two of those collide here where in a script
+    /// they would not, and a module is what every file here is.
+    ///
+    /// Reported rather than inferred around, because the program that reaches
+    /// it does not run in node at all: accepting one is the divergence.
+    pub(super) fn check_redeclared(&mut self, body: &'a [Statement<'a>]) {
+        // The name, and whether the binding that took it was a `var`.
+        let mut seen: HashMap<String, bool> = HashMap::default();
+        let mut take = |me: &mut Self, name: &str, span: Span, is_var: bool| {
+            match seen.get(name) {
+                Some(prev) if *prev && is_var => {}
+                Some(_) => me.err(
+                    span,
+                    format!("`{name}` has already been declared at the top level of this file"),
+                ),
+                None => {
+                    seen.insert(name.to_string(), is_var);
+                }
+            }
+        };
+        for top in crate::loader::top_level(body) {
+            match top {
+                // A body is what makes a function a binding. An overload set
+                // is several declarations of one name and one implementation
+                // under it, and the signatures above it are types: node never
+                // sees them, so they are not what it refuses.
+                crate::loader::Top::Fn(f) if f.body.is_some() => {
+                    if let Some(id) = &f.id {
+                        take(self, id.name.as_str(), id.span, false);
+                    }
+                }
+                crate::loader::Top::Class(c, name) => take(self, name, c.span, false),
+                crate::loader::Top::Stmt(Statement::VariableDeclaration(v)) => {
+                    let is_var = v.kind == VariableDeclarationKind::Var;
+                    for d in &v.declarations {
+                        let mut names = Vec::new();
+                        pattern_names(&d.id, &mut names);
+                        for (n, span) in names {
+                            take(self, &n, span, is_var);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub(super) fn declare_consts(&mut self, body: &'a [Statement<'a>]) {
         for top in crate::loader::top_level(body) {
             let crate::loader::Top::Stmt(stmt) = top else { continue };
@@ -4893,6 +4962,34 @@ impl<'a> Infer<'a> {
                 },
             );
         }
+    }
+}
+
+/// Every name a binding pattern introduces, with where it was written.
+///
+/// A destructuring binds as many names as it names, and each of them is a
+/// declaration: `const { a } = x` twice is the same collision `const a` twice
+/// is.
+fn pattern_names(p: &BindingPattern<'_>, out: &mut Vec<(String, Span)>) {
+    match p {
+        BindingPattern::BindingIdentifier(id) => out.push((id.name.as_str().to_string(), id.span)),
+        BindingPattern::ObjectPattern(o) => {
+            for prop in &o.properties {
+                pattern_names(&prop.value, out);
+            }
+            if let Some(rest) = &o.rest {
+                pattern_names(&rest.argument, out);
+            }
+        }
+        BindingPattern::ArrayPattern(a) => {
+            for el in a.elements.iter().flatten() {
+                pattern_names(el, out);
+            }
+            if let Some(rest) = &a.rest {
+                pattern_names(&rest.argument, out);
+            }
+        }
+        BindingPattern::AssignmentPattern(a) => pattern_names(&a.left, out),
     }
 }
 

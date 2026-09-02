@@ -485,7 +485,7 @@ pub fn derive<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 pub fn generate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let alg = read_alg(b, &cx, 0)?;
     let known: &[&str] = match alg.name.as_str() {
-        "AES-GCM" | "AES-CBC" | "AES-CTR" => &["length"],
+        "AES-GCM" | "AES-CBC" | "AES-CTR" | "AES-KW" => &["length"],
         "HMAC" => &["hash", "length"],
         "RSA-OAEP" | "RSA-PSS" | "RSASSA-PKCS1-v1_5" => {
             &["modulusLength", "publicExponent", "hash"]
@@ -501,14 +501,14 @@ pub fn generate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         }
     };
     only(b, &cx, &alg, known)?;
-    let secret = matches!(alg.name.as_str(), "AES-GCM" | "AES-CBC" | "AES-CTR" | "HMAC");
+    let secret = crate::api::crypto::is_secret(&alg.name);
     if !secret && alg.name.starts_with("RSA") && alg.get("modulusLength").is_none() {
         return err(b.file, cx.span, "an RSA key needs a `modulusLength`");
     }
     if matches!(alg.name.as_str(), "ECDSA" | "ECDH") && alg.get("namedCurve").is_none() {
         return err(b.file, cx.span, "an elliptic-curve key needs a `namedCurve`");
     }
-    if matches!(alg.name.as_str(), "AES-GCM" | "AES-CBC" | "AES-CTR")
+    if matches!(alg.name.as_str(), "AES-GCM" | "AES-CBC" | "AES-CTR" | "AES-KW")
         && alg.get("length").is_none()
     {
         return err(b.file, cx.span, "an AES key needs a `length`");
@@ -634,10 +634,7 @@ pub fn import_key<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> 
     // A raw secret key is its bytes and nothing else. Splitting it from the
     // key parsers is what keeps a program that imports one from linking every
     // key method BoringSSL has, which is where ML-KEM and ML-DSA came in.
-    let secret = matches!(
-        alg.name.as_str(),
-        "AES-GCM" | "AES-CBC" | "AES-CTR" | "HMAC" | "HKDF" | "PBKDF2"
-    );
+    let secret = crate::api::crypto::is_secret(&alg.name);
     if secret {
         let Operand::Const(Const::F64(bits)) = format else {
             return err(b.file, cx.span, "a format is written out");
@@ -672,5 +669,151 @@ pub fn export_key<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> 
     let k = key(b, &cx, 1)?;
     let out = buffer();
     let rv = b.rt_call("ts_subtle_export", vec![format, k], out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}
+
+/// `wrapKey(format, key, wrappingKey, wrapAlgorithm)`.
+///
+/// An export and an encrypt, which is what the specification says it is. Both
+/// happen in one runtime call rather than two: chaining them here would put
+/// the encrypt on the loop behind whatever was queued when the export settled,
+/// and nothing between the two is observable.
+pub fn wrap_key<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let format = format_of(b, &cx)?;
+    let subject = key(b, &cx, 1)?;
+    let wrapping = key(b, &cx, 2)?;
+    let alg = read_alg(b, &cx, 3)?;
+    let known: &[&str] = match alg.name.as_str() {
+        "AES-GCM" => &["iv", "additionalData", "tagLength"],
+        "AES-CBC" => &["iv"],
+        "AES-KW" => &[],
+        "RSA-OAEP" => &["label"],
+        other => {
+            return err(
+                b.file,
+                cx.span,
+                format!(
+                    "`{other}` does not wrap a key: AES-KW, AES-GCM, AES-CBC and RSA-OAEP do"
+                ),
+            )
+        }
+    };
+    only(b, &cx, &alg, known)?;
+    let name = str_const(b, &alg.name);
+    let out = buffer();
+    let rv = match alg.name.as_str() {
+        "AES-KW" => b.rt_call(
+            "ts_subtle_wrap_kw",
+            vec![format, name, wrapping, subject],
+            out.clone(),
+            Repr::F64,
+        ),
+        "RSA-OAEP" => {
+            let label = opt_bytes(b, &alg, "label")?;
+            b.rt_call(
+                "ts_subtle_wrap_oaep",
+                vec![format, name, wrapping, subject, label],
+                out.clone(),
+                Repr::F64,
+            )
+        }
+        _ => {
+            let iv = opt_bytes(b, &alg, "iv")?;
+            let aad = opt_bytes(b, &alg, "additionalData")?;
+            let tag = opt_num(b, &alg, "tagLength")?;
+            b.rt_call(
+                "ts_subtle_wrap_aes",
+                vec![format, name, wrapping, subject, iv, aad, tag],
+                out.clone(),
+                Repr::F64,
+            )
+        }
+    };
+    Ok((rv, out, Repr::F64))
+}
+
+/// `unwrapKey(format, wrapped, unwrappingKey, unwrapAlgorithm, keyAlgorithm,
+/// extractable, usages)`.
+///
+/// A decrypt and an import, in one call for the reason `wrap_key` gives. The
+/// second algorithm is the one the key that comes out is for, and whether that
+/// key is a secret decides which import runs: a program unwrapping an AES key
+/// must not link the key parser an asymmetric one reaches.
+pub fn unwrap_key<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let format = format_of(b, &cx)?;
+    let data = bytes(b, &cx, 1)?;
+    let unwrapping = key(b, &cx, 2)?;
+    let wrap = read_alg(b, &cx, 3)?;
+    let known: &[&str] = match wrap.name.as_str() {
+        "AES-GCM" => &["iv", "additionalData", "tagLength"],
+        "AES-CBC" => &["iv"],
+        "AES-KW" => &[],
+        "RSA-OAEP" => &["label"],
+        other => {
+            return err(
+                b.file,
+                cx.span,
+                format!(
+                    "`{other}` does not unwrap a key: AES-KW, AES-GCM, AES-CBC and \
+                     RSA-OAEP do"
+                ),
+            )
+        }
+    };
+    only(b, &cx, &wrap, known)?;
+    let into = read_alg(b, &cx, 4)?;
+    let into_known: &[&str] = match into.name.as_str() {
+        "HMAC" => &["hash"],
+        "ECDSA" | "ECDH" => &["namedCurve"],
+        "RSA-OAEP" | "RSA-PSS" | "RSASSA-PKCS1-v1_5" => &["hash"],
+        _ => &[],
+    };
+    only(b, &cx, &into, into_known)?;
+    let secret = crate::api::crypto::is_secret(&into.name);
+    let wrap_name = str_const(b, &wrap.name);
+    let into_name = str_const(b, &into.name);
+    let into_hash = opt_name(b, &into, "hash")?;
+    let curve = opt_name(b, &into, "namedCurve")?;
+    let extractable = flag(b, &cx, 5)?;
+    let used = usages(b, &cx, 6)?;
+    let pkey = Operand::Const(Const::Bool(!secret));
+    let out = promise(Ty::CryptoKey);
+    let rv = match wrap.name.as_str() {
+        "AES-KW" => b.rt_call(
+            "ts_subtle_unwrap_kw",
+            vec![
+                format, data, wrap_name, unwrapping, into_name, into_hash, curve,
+                extractable, used, pkey,
+            ],
+            out.clone(),
+            Repr::F64,
+        ),
+        "RSA-OAEP" => {
+            let label = opt_bytes(b, &wrap, "label")?;
+            b.rt_call(
+                "ts_subtle_unwrap_oaep",
+                vec![
+                    format, data, wrap_name, unwrapping, label, into_name, into_hash,
+                    curve, extractable, used, pkey,
+                ],
+                out.clone(),
+                Repr::F64,
+            )
+        }
+        _ => {
+            let iv = opt_bytes(b, &wrap, "iv")?;
+            let aad = opt_bytes(b, &wrap, "additionalData")?;
+            let tag = opt_num(b, &wrap, "tagLength")?;
+            b.rt_call(
+                "ts_subtle_unwrap_aes",
+                vec![
+                    format, data, wrap_name, unwrapping, iv, aad, tag, into_name,
+                    into_hash, curve, extractable, used, pkey,
+                ],
+                out.clone(),
+                Repr::F64,
+            )
+        }
+    };
     Ok((rv, out, Repr::F64))
 }

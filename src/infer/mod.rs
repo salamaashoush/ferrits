@@ -1627,6 +1627,7 @@ fn analyze_once<'a>(
         // that a `new X()` initialiser has an `X` to find. A parameter's
         // default is an expression that `define_classes` and `collect_fns`
         // both resolve, and an unknown symbol answers `number` there.
+        inf.check_redeclared(body);
         inf.declare_consts(body);
         inf.define_types(body);
         inf.define_classes(body);

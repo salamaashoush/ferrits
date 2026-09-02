@@ -670,7 +670,7 @@ mod buffer;
 mod bytes;
 mod child_process;
 mod console;
-mod crypto;
+pub mod crypto;
 mod dataview;
 mod date;
 mod dgram;

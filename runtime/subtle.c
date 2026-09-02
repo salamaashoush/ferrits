@@ -31,6 +31,7 @@
 #include "text.h"
 
 #include <openssl/aead.h>
+#include <openssl/aes.h>
 #include <openssl/bn.h>
 #include <openssl/bytestring.h>
 #include <openssl/cipher.h>
@@ -1330,6 +1331,104 @@ static void derived_to_key(SubtleWork *s) {
     ERR_clear_error();                                \
   }
 
+// ---------------------------------------------------------- wrap and unwrap
+//
+// A wrap is an export and an encrypt; an unwrap is a decrypt and an import.
+// Both run in one work item rather than as two chained promises: the second
+// half would otherwise go on the loop behind whatever was queued when the
+// first settled, and nothing between them is observable. The pieces are the
+// ones each half already uses, called in order; what is new is only the order.
+
+// AES-KW, RFC 3394, which is the wrapping algorithm neither cipher above
+// reaches: a key wrap is not a cipher over a message and has no iv, its input
+// must be a multiple of eight bytes, and its output is eight longer.
+static void run_kw(SubtleWork *s, int unwrap) {
+  AES_KEY ak;
+  if (!s->key->raw) {
+    fail(s, "AES-KW needs a secret key");
+    return;
+  }
+  unsigned bits = (unsigned)s->key->raw_len * 8;
+  int ok = unwrap ? AES_set_decrypt_key(s->key->raw, bits, &ak) == 0
+                  : AES_set_encrypt_key(s->key->raw, bits, &ak) == 0;
+  if (!ok) {
+    fail(s, "AES-KW needs a 128, 192 or 256 bit key");
+    return;
+  }
+  if (s->data_len % 8 != 0 || s->data_len < (unwrap ? 24u : 16u)) {
+    fail(s, "AES-KW wraps a whole number of eight-byte blocks");
+    return;
+  }
+  size_t cap = unwrap ? s->data_len - 8 : s->data_len + 8;
+  uint8_t *out = malloc(cap);
+  if (!out) trap("out of memory wrapping a key");
+  int n = unwrap ? AES_unwrap_key(&ak, NULL, out, s->data, s->data_len)
+                 : AES_wrap_key(&ak, NULL, out, s->data, s->data_len);
+  if (n < 0) {
+    free(out);
+    fail(s, unwrap ? "the wrapped key did not verify" : "wrap failed");
+    return;
+  }
+  s->out = out;
+  s->out_len = (size_t)n;
+}
+
+// What one half produced, as what the next half reads. `data` is the input
+// everywhere here and `out` the result, so a composition is one move.
+static int carry_over(SubtleWork *s) {
+  if (s->err[0]) return 0;
+  free(s->data);
+  s->data = s->out;
+  s->data_len = s->out_len;
+  s->out = NULL;
+  s->out_len = 0;
+  return 1;
+}
+
+// The key being wrapped is `peer`; `key` is the one doing the wrapping, which
+// is what the cipher half reads. Swapped around the export rather than given a
+// field of its own, because every export here reads `s->key`.
+static int wrap_export(SubtleWork *s) {
+  TsCryptoKey *outer = s->key;
+  s->key = s->peer;
+  if (s->format == FMT_RAW) {
+    run_export_raw(s);
+  } else {
+    run_export_der(s);
+  }
+  s->key = outer;
+  return carry_over(s);
+}
+
+// The unwrapped key is not the one that unwrapped it: what it is made of comes
+// from the algorithm the call named for it, which travels in `to_alg` and
+// `to_md` exactly as a derived key's does.
+static int unwrap_arrived(SubtleWork *s) {
+  if (!carry_over(s)) return 0;
+  s->alg = s->to_alg;
+  s->md = s->to_md;
+  return 1;
+}
+
+TS_SUBTLE_RUN(run_wrap_aes_w, (wrap_export(s) && (run_block_or_gcm(s, 0), 1)))
+TS_SUBTLE_RUN(run_wrap_oaep_w, (wrap_export(s) && (run_oaep(s, 0), 1)))
+TS_SUBTLE_RUN(run_wrap_kw_w, (wrap_export(s) && (run_kw(s, 0), 1)))
+
+// One per cipher family and per kind of key that comes out, because a program
+// unwrapping an AES key must not link the key parser `run_import_pkey` reaches.
+TS_SUBTLE_RUN(run_unwrap_aes_secret_w,
+              (run_block_or_gcm(s, 1), unwrap_arrived(s) && (run_import_secret(s), 1)))
+TS_SUBTLE_RUN(run_unwrap_aes_pkey_w,
+              (run_block_or_gcm(s, 1), unwrap_arrived(s) && (run_import_pkey(s), 1)))
+TS_SUBTLE_RUN(run_unwrap_oaep_secret_w,
+              (run_oaep(s, 1), unwrap_arrived(s) && (run_import_secret(s), 1)))
+TS_SUBTLE_RUN(run_unwrap_oaep_pkey_w,
+              (run_oaep(s, 1), unwrap_arrived(s) && (run_import_pkey(s), 1)))
+TS_SUBTLE_RUN(run_unwrap_kw_secret_w,
+              (run_kw(s, 1), unwrap_arrived(s) && (run_import_secret(s), 1)))
+TS_SUBTLE_RUN(run_unwrap_kw_pkey_w,
+              (run_kw(s, 1), unwrap_arrived(s) && (run_import_pkey(s), 1)))
+
 TS_SUBTLE_RUN(run_digest_w, run_digest(s))
 TS_SUBTLE_RUN(run_aes_w, run_block_or_gcm(s, s->op == OP_DECRYPT))
 TS_SUBTLE_RUN(run_oaep_w, run_oaep(s, s->op == OP_DECRYPT))
@@ -1522,6 +1621,107 @@ TsPromise *ts_subtle_generate_pair(TsString *alg, TsString *hash, TsString *curv
     fail(s, "Unrecognized algorithm name");
   }
   return start(s, ops, run_gen_pair_w, pair_done);
+}
+
+// The two entries a wrap and an unwrap are, one per cipher family and, for the
+// unwrap, per kind of key that comes out. `format` is how the wrapped key was
+// exported and `to_alg` what the unwrapped one is for.
+static SubtleWork *wrap_work(int op, double format, TsString *wrap_alg,
+                             TsCryptoKey *wrapping, TsCryptoKey *subject,
+                             TsArray *data, TsArray *iv, TsArray *aad, double n0) {
+  SubtleWork *s = work_new(op);
+  s->alg = alg_of(wrap_alg);
+  s->format = (int)format;
+  s->n0 = n0;
+  s->aux = copy_bytes(iv, &s->aux_len);
+  s->info = copy_bytes(aad, &s->info_len);
+  s->data = copy_bytes(data, &s->data_len);
+  s->key = wrapping;
+  ts_cryptokey_dup(wrapping);
+  if (subject) {
+    s->peer = subject;
+    ts_cryptokey_dup(subject);
+  }
+  if (wrapping->alg != s->alg) fail(s, "the key is for a different algorithm");
+  return s;
+}
+
+// A wrap answers bytes, so its completion is the one every byte-producing
+// operation has; what it holds beyond that is the second key.
+static void wrap_done(TsWork *w) {
+  SubtleWork *s = (SubtleWork *)w;
+  if (s->peer) ts_cryptokey_drop(s->peer);
+  s->peer = NULL;
+  bytes_done(w);
+}
+
+static void unwrap_done(TsWork *w) {
+  SubtleWork *s = (SubtleWork *)w;
+  if (s->peer) ts_cryptokey_drop(s->peer);
+  s->peer = NULL;
+  key_done(w);
+}
+
+TsPromise *ts_subtle_wrap_aes(double format, TsString *wrap_alg, TsCryptoKey *wrapping,
+                              TsCryptoKey *subject, TsArray *iv, TsArray *aad, double n0) {
+  SubtleWork *s = wrap_work(OP_ENCRYPT, format, wrap_alg, wrapping, subject, NULL, iv, aad, n0);
+  return start(s, &ts_elem_buffer, run_wrap_aes_w, wrap_done);
+}
+
+TsPromise *ts_subtle_wrap_oaep(double format, TsString *wrap_alg, TsCryptoKey *wrapping,
+                               TsCryptoKey *subject, TsArray *label) {
+  SubtleWork *s = wrap_work(OP_ENCRYPT, format, wrap_alg, wrapping, subject, NULL, label, NULL, 0);
+  return start(s, &ts_elem_buffer, run_wrap_oaep_w, wrap_done);
+}
+
+TsPromise *ts_subtle_wrap_kw(double format, TsString *wrap_alg, TsCryptoKey *wrapping,
+                             TsCryptoKey *subject) {
+  SubtleWork *s = wrap_work(OP_ENCRYPT, format, wrap_alg, wrapping, subject, NULL, NULL, NULL, 0);
+  return start(s, &ts_elem_buffer, run_wrap_kw_w, wrap_done);
+}
+
+// What the unwrapped key turns out to be, which the call named and the
+// lowering read: the algorithm, its digest and its curve, plus the two things
+// every imported key carries.
+static void unwrap_into(SubtleWork *s, TsString *to_alg, TsString *to_hash,
+                        TsString *curve, int32_t extractable, TsString *usages) {
+  s->to_alg = alg_of(to_alg);
+  s->to_md = md_of(to_hash);
+  s->curve = curve_of(curve);
+  s->extractable = extractable;
+  set_usages(s, usages);
+  if (s->to_alg == ALG_NONE) fail(s, "Unrecognized algorithm name");
+}
+
+TsPromise *ts_subtle_unwrap_aes(double format, TsArray *data, TsString *wrap_alg,
+                                TsCryptoKey *unwrapping, TsArray *iv, TsArray *aad,
+                                double n0, TsString *to_alg, TsString *to_hash,
+                                TsString *curve, int32_t extractable, TsString *usages,
+                                int32_t pkey) {
+  SubtleWork *s = wrap_work(OP_DECRYPT, format, wrap_alg, unwrapping, NULL, data, iv, aad, n0);
+  unwrap_into(s, to_alg, to_hash, curve, extractable, usages);
+  return start(s, &ts_elem_cryptokey,
+               pkey ? run_unwrap_aes_pkey_w : run_unwrap_aes_secret_w, unwrap_done);
+}
+
+TsPromise *ts_subtle_unwrap_oaep(double format, TsArray *data, TsString *wrap_alg,
+                                 TsCryptoKey *unwrapping, TsArray *label,
+                                 TsString *to_alg, TsString *to_hash, TsString *curve,
+                                 int32_t extractable, TsString *usages, int32_t pkey) {
+  SubtleWork *s = wrap_work(OP_DECRYPT, format, wrap_alg, unwrapping, NULL, data, label, NULL, 0);
+  unwrap_into(s, to_alg, to_hash, curve, extractable, usages);
+  return start(s, &ts_elem_cryptokey,
+               pkey ? run_unwrap_oaep_pkey_w : run_unwrap_oaep_secret_w, unwrap_done);
+}
+
+TsPromise *ts_subtle_unwrap_kw(double format, TsArray *data, TsString *wrap_alg,
+                               TsCryptoKey *unwrapping, TsString *to_alg, TsString *to_hash,
+                               TsString *curve, int32_t extractable, TsString *usages,
+                               int32_t pkey) {
+  SubtleWork *s = wrap_work(OP_DECRYPT, format, wrap_alg, unwrapping, NULL, data, NULL, NULL, 0);
+  unwrap_into(s, to_alg, to_hash, curve, extractable, usages);
+  return start(s, &ts_elem_cryptokey,
+               pkey ? run_unwrap_kw_pkey_w : run_unwrap_kw_secret_w, unwrap_done);
 }
 
 static SubtleWork *import_work(double format, TsArray *data, TsString *alg,
