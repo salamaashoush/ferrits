@@ -106,13 +106,34 @@ subset`. This is the largest single feature between here and Hono, and it is
 Hono's entire public API rather than a corner of it.
 
 Seven of the 25 are **plain overload sets**, not generic: `NewResponse` twice,
-`SetHeaders` three times and `TimingSafeEqual` twice. `tsc` resolves a call
-against a set by trying each signature in declaration order and taking the
-first that matches, and that half is copyable. The half with no `tsc` analogue
-is the ABI: the value is one closure, so a set whose signatures disagree about
-what parameter two is has to settle on one slot, and a call reaching the wrong
-arity is a miscompile rather than a refusal. That is the question to answer
-before writing any of it.
+`SetHeaders` three times and `TimingSafeEqual` twice.
+
+The decision for those, written before building it because the ABI is where
+this can go wrong rather than the checking. A closure is one value with one
+entry, so an interface of several call signatures has to settle on one:
+
+- **The type is the widest signature.** Per position the union of the parameter
+  types, the arity the longest, the minimum the shortest, the return the union
+  of the returns. Every call any signature accepts fits it, which is the whole
+  of what makes one entry possible.
+- **The check is the declared signatures, in declaration order, first match
+  wins**, which is `tsc`'s own rule and is what stops the widest from accepting
+  what no signature does: `newResponse(data, init, headers)` fits the widest and
+  matches neither of the two.
+- **A lambda assigned to one sees the widest.** `tsc` types such a lambda
+  against the implementation signature, which an interface does not have. The
+  parameters here are the slots the entry has, so a body wanting one of the
+  specific shapes narrows, and one that will not is refused. That is the
+  direction the contract allows.
+
+The set travels beside the type rather than inside it. `FnTy` is a key in
+`tuple_shape` and `shape_intern`, so a field taking part in equality splits
+every layout the type keys; `min_args` is already outside them for that reason
+and the set goes the same way, as an index into a table on `Analysis`.
+
+What this does not reach is the other eighteen, which are generic: `app.get`
+extracts its path parameters from a template literal by conditional type, and
+the signature a call picks depends on the string written at it.
 
 **2. The cascades. 48 sites of `expected X, found Y`.** Not a wall of their
 own. `Ty::Error` is the recovery type now, assignable in both directions the
