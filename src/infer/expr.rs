@@ -1751,8 +1751,26 @@ impl<'a> Infer<'a> {
             return self.tc_super_member(m, &prop);
         }
         if let Some(k) = self.member_key(m) {
-            if let Some(t) = self.narrowed.get(&k) {
-                return t.clone();
+            if let Some(t) = self.narrowed.get(&k).cloned() {
+                // The object is typed anyway, and it is not for the answer.
+                // The builder reads this path by reading the object and then
+                // the field, so a narrowing recorded against the whole path
+                // and against nothing else left `b.d` looking `d` up on `b`'s
+                // *declared* type, which is exactly where the field is not:
+                // `if (b instanceof Sub && typeof b.d === "number")` typed and
+                // then refused to build.
+                //
+                // Only where the object is a value. A module, a namespace and
+                // an enum are names the compiler resolves rather than things
+                // to read, and typing one of those as a value is the error
+                // `process.exitCode` got: there is no `process`.
+                if self.module_of(&m.object).is_none()
+                    && self.namespace_of(&m.object).is_none()
+                    && self.enum_value(&m.object).is_none()
+                {
+                    self.tc_expr(&m.object, None);
+                }
+                return t;
             }
         }
         if let Some(dep) = self.module_of(&m.object) {

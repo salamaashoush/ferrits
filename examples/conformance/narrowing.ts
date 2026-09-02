@@ -177,4 +177,29 @@ function byMode(mode: "add" | "sub" | "mul"): number {
 
 console.log(byTypeof("a"), byTypeof(2), byTypeof(true));
 console.log(byMode("add"), byMode("sub"), byMode("mul"));
+
+// A path narrowed through an object that a test in the same condition
+// narrowed. The type checker settled both and the builder read `payload` off
+// the declared type, where the field is not, so this compiled and then refused
+// to build.
+class Message {
+  kind: string = "plain";
+}
+class Rich extends Message {
+  payload: unknown = 0;
+}
+function carried(m: Message): number {
+  if (m instanceof Rich && typeof m.payload === "number") {
+    return m.payload;
+  }
+  if (m instanceof Rich) {
+    const p = m.payload;
+    if (typeof p === "string") return p.length;
+  }
+  return -1;
+}
+const rich = new Rich();
+console.log(carried(rich), carried(new Message()));
+rich.payload = "abcd";
+console.log(carried(rich));
 export {};
