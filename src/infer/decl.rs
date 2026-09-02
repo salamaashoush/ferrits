@@ -3230,7 +3230,35 @@ impl<'a> Infer<'a> {
             // once, which is what `&` over anything but object types would
             // ask for.
             TSType::TSIntersectionType(i) => {
-                let parts: Vec<Ty> = i.types.iter().map(|t| self.resolve(t)).collect();
+                let all: Vec<Ty> = i.types.iter().map(|t| self.resolve(t)).collect();
+                // `{}` in an intersection says the value is not null and
+                // nothing else, so it joins no field to a layout and narrows
+                // no primitive. `type CustomHeader = string & {}` is what a
+                // library writes to keep a union of literals suggesting them
+                // while still accepting any string, and Hono's headers are
+                // that; without this it read as `&` over a string.
+                //
+                // An empty shape with a name is not this: it may be an
+                // interface whose body has not been read yet, and dropping
+                // that would answer before the answer exists.
+                let empty = |me: &Self, t: &Ty| match t.inner() {
+                    Ty::Shape(i) => {
+                        let sh = &me.a.shapes[*i as usize];
+                        sh.name.is_none() && sh.fields.is_empty()
+                    }
+                    _ => false,
+                };
+                let kept: Vec<usize> =
+                    (0..all.len()).filter(|k| !empty(self, &all[*k])).collect();
+                if kept.is_empty() {
+                    return all.into_iter().next().unwrap_or(Ty::Unknown);
+                }
+                if kept.len() == 1 {
+                    return all[kept[0]].clone();
+                }
+                let parts: Vec<Ty> = kept.iter().map(|k| all[*k].clone()).collect();
+                let written: Vec<&'a TSType<'a>> =
+                    kept.iter().map(|k| &i.types[*k]).collect();
                 // `string & K`, which is how a mapped type narrows a key to
                 // the half of it that can be spelled: `keyof T` is
                 // `string | number | symbol` to `tsc`, and `Capitalize` takes
@@ -3254,7 +3282,7 @@ impl<'a> Infer<'a> {
                     };
                 }
                 let mut fields: Vec<Field> = Vec::new();
-                for (p, t) in parts.iter().zip(&i.types) {
+                for (p, t) in parts.iter().zip(&written) {
                     let Ty::Shape(idx) = p.inner() else {
                         self.err(
                             t.span(),
