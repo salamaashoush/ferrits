@@ -349,9 +349,15 @@ impl<'a> Infer<'a> {
             self.keep_in_frame(site, sums);
         }
         for (sym, site) in cands {
-            if !escaped.contains(&sym) {
-                self.keep_in_frame(site, sums);
+            // A binding read from inside any function becomes a module global,
+            // and a module global outlives every frame and is never dropped.
+            // So it is not only that the pointer would dangle: what it holds
+            // would never be released either, which is what a leak of one
+            // array under an object that was never allocated looks like.
+            if escaped.contains(&sym) || self.a.captured.contains(&sym) {
+                continue;
             }
+            self.keep_in_frame(site, sums);
         }
     }
 
@@ -572,6 +578,13 @@ impl<'a> Infer<'a> {
             _ => return none,
         };
         let Some(info) = self.a.classes.get(d) else { return none };
+        // A class in a hierarchy is released through its vtable, and that path
+        // ends in `ts_free` on the block. Handing a caller's frame slot to it
+        // is a double free, which is what lifting this line produced: the TUI
+        // golden scenes died in `free(): double free detected in tcache 2`
+        // before any of them drew a frame. The receiver of such a call may
+        // still stay in the frame; it is the storage for the *answer* that
+        // cannot, because only the answer is released as an object.
         if info.polymorphic || info.is_abstract || !info.has_ctor {
             return none;
         }
@@ -1102,8 +1115,11 @@ impl<'a> Infer<'a> {
         };
         walk(&mut m);
         for s in m.out {
-            if sc.cands.contains_key(&s) {
-                sc.escaped.insert(s);
+            // An imported binding and the one it was exported from are one
+            // variable, the same way `sym_of` reads them.
+            let g = self.a.alias.get(&s).copied().unwrap_or(s);
+            if sc.cands.contains_key(&g) {
+                sc.escaped.insert(g);
             }
         }
         sc.this |= m.this;
