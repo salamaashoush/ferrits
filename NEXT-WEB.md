@@ -182,8 +182,10 @@ set is absent on every emitter here, not only this one.
 
 Do not re-derive these. The WebSocket throughput table, the `publish` against
 `send` comparison, the `permessage-deflate` wire sizes and the profile are all
-in the previous version of this file and in `git log`; nothing here changed
-them, which was checked by running `./benchmarks/server/run.sh`.
+in the previous version of this file and in `git log`. The emitter's walk is
+the one path this session touched that they measure: it carries a shape per
+listener now and takes one predictable branch on it, which is why the event
+object is built inside the walk rather than before it.
 
 New, and each cost an afternoon to find:
 
