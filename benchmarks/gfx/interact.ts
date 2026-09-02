@@ -18,7 +18,7 @@
 
 import {
   window, draw, gui, TextBuffer, mouse, input, Key,
-  Rectangle, Vector2, AutomationEvent,
+  Rectangle, Vector2, Color, AutomationEvent,
   playAutomationEvent, beginDrawing, endDrawing,
   RAYWHITE,
 } from "tsllvm:gfx";
@@ -275,6 +275,136 @@ function clickOn(at: Vector2, body: () => void): void {
   check("a tab clicked becomes active", `${active}`, "1");
   check("selecting a tab reports a change", `${changed}`, "true");
   check("selecting a tab is not a close request", `${closed}`, "false");
+}
+
+// ------------------------------------------------------------ the pickers
+
+{
+  // A combo box steps to the next item on each click and wraps.
+  const r = new Rectangle(40, 40, 140, 24);
+  let which = 0;
+  clickOn(new Vector2(100, 52), () => {
+    which = gui.comboBox(r, "One;Two;Three", which);
+  });
+  check("a combo box steps on", `${which}`, "1");
+}
+
+{
+  // A dropdown is the one control whose openness the caller keeps, because an
+  // immediate-mode control holds no state of its own.
+  const r = new Rectangle(40, 40, 140, 24);
+  let index = 0;
+  let open = false;
+  clickOn(new Vector2(100, 52), () => {
+    const out = gui.dropdown(r, "One;Two;Three", index, open);
+    index = out.index;
+    open = out.open;
+  });
+  check("a dropdown opens when clicked", `${open}`, "true");
+}
+
+{
+  // A value box toggles edit mode on the mouse going down, as a text box does.
+  const r = new Rectangle(40, 40, 100, 24);
+  let v = 7;
+  let toggled = false;
+  moveTo(new Vector2(90, 52));
+  play(INPUT_MOUSE_BUTTON_DOWN, 0);
+  frameWith(() => {
+    const out = gui.valueBox(r, "", v, 0, 100, false);
+    v = out.value;
+    if (out.toggled) toggled = true;
+  });
+  play(INPUT_MOUSE_BUTTON_UP, 0);
+  frameWith(() => { gui.valueBox(r, "", v, 0, 100, true); });
+  moveTo(away);
+  check("a value box toggles on the mouse going down", `${toggled}`, "true");
+  check("a value box keeps its value", `${v}`, "7");
+}
+
+{
+  // A colour picker answers a colour and leaves the caller's alone: the
+  // wrapper copies in, because raygui writes through a `Color *`.
+  const r = new Rectangle(40, 40, 120, 120);
+  const before = new Color(10, 20, 30, 255);
+  let after = before;
+  frameWith(() => { after = gui.colourPicker(r, "", before); });
+  check("a colour picker left alone answers what it was given",
+        after.rgba.toString(16), before.rgba.toString(16));
+  check("a colour picker does not write through its argument",
+        before.rgba.toString(16), "a141eff");
+}
+
+{
+  // A hue bar and an alpha bar answer a number in their own range.
+  const r = new Rectangle(40, 40, 24, 200);
+  let hue = 180;
+  frameWith(() => { hue = gui.hueBar(r, "", hue); });
+  check("a hue bar left alone keeps its hue", `${Math.round(hue)}`, "180");
+  let alpha = 0.5;
+  frameWith(() => { alpha = gui.alphaBar(r, "", alpha); });
+  check("an alpha bar left alone keeps its alpha", `${alpha}`, "0.5");
+}
+
+// ------------------------------------------------------------ the containers
+
+{
+  // A window box's close corner is a button at its top right.
+  const r = new Rectangle(40, 40, 200, 120);
+  let closed = false;
+  const corner = new Vector2(r.x + r.width - 12, r.y + 12);
+  moveTo(corner);
+  play(INPUT_MOUSE_BUTTON_DOWN, 0);
+  frameWith(() => { gui.windowBox(r, "Title"); });
+  play(INPUT_MOUSE_BUTTON_UP, 0);
+  frameWith(() => { if (gui.windowBox(r, "Title")) closed = true; });
+  moveTo(away);
+  check("a window box closes on its corner", `${closed}`, "true");
+}
+
+{
+  // A scroll panel answers where it is scrolled to and what is visible.
+  const r = new Rectangle(40, 40, 200, 120);
+  const content = new Rectangle(0, 0, 400, 400);
+  let view = new Rectangle(0, 0, 0, 0);
+  frameWith(() => {
+    view = gui.scrollPanel(r, "", content, new Vector2(0, 0)).view;
+  });
+  check("a scroll panel answers a view inside its bounds",
+        `${view.width > 0 && view.width <= r.width}`, "true");
+}
+
+{
+  // A grid answers the cell under the pointer, or a negative pair outside it.
+  const r = new Rectangle(40, 40, 200, 200);
+  let cell = new Vector2(0, 0);
+  moveTo(new Vector2(40 + 75, 40 + 125));
+  frameWith(() => { cell = gui.grid(r, "", 50, 2); });
+  check("a grid answers the cell under the pointer", `${cell.x},${cell.y}`, "1,2");
+}
+
+{
+  // A message box answers -1 until a button is pressed.
+  const r = new Rectangle(40, 40, 240, 120);
+  let answer = 0;
+  frameWith(() => { answer = gui.messageBox(r, "T", "M", "Yes;No"); });
+  check("a message box left alone is still open", `${answer}`, "-1");
+}
+
+// The controls with nothing to answer still have to draw without falling over.
+{
+  const r = new Rectangle(40, 40, 160, 24);
+  frameWith(() => {
+    gui.label(r, "label");
+    gui.line(r, "line");
+    gui.panel(r, "panel");
+    gui.groupBox(r, "group");
+    gui.statusBar(r, "status");
+    gui.dummy(r, "dummy");
+    gui.progressBar(r, 0.5, 0, 1);
+    gui.sliderBar(r, 0.5, 0, 1);
+  });
+  check("the controls that answer nothing still draw", "drew", "drew");
 }
 
 // ------------------------------------------------------------ the keyboard

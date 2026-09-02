@@ -547,7 +547,11 @@ impl<'a> Infer<'a> {
         }
         let Some(ci) = self.a.classes.get_mut(class) else { return };
         if let Some(i) = ci.fields.iter().position(|f| f.name == field) {
-            if ci.fields[i].ty.is_num() && ci.fields[i].repr != Repr::F64 {
+            // `inner`, because an optional number is still a number here.
+            // `is_num` alone answered false for `n?: number`, so a field
+            // declared optional never demoted and a fraction written into one
+            // was read back as an integer. See `demote_shape_field`.
+            if ci.fields[i].ty.inner().is_num() && ci.fields[i].repr != Repr::F64 {
                 ci.fields[i].repr = Repr::F64;
                 self.changed = true;
             }
@@ -563,7 +567,14 @@ impl<'a> Infer<'a> {
         }
         let Some(sh) = self.a.shapes.get_mut(shape as usize) else { return };
         if let Some(f) = sh.fields.iter_mut().find(|f| f.name == field) {
-            if f.ty.is_num() && f.repr != Repr::F64 {
+            // `inner`, because an optional number is still a number here: the
+            // representation is about the payload and not about whether it is
+            // there. `is_num` alone is false for `Opt(Num)`, so a field
+            // declared `n?: number` never demoted, and `o.n ?? 0` on a stored
+            // `0.5` answered `0` -- the fallback being an integer literal, the
+            // join was `Int`, and the truthful reading of the left was lost.
+            // Nothing said so: it is a wrong number, not a refusal.
+            if f.ty.inner().is_num() && f.repr != Repr::F64 {
                 f.repr = Repr::F64;
                 self.changed = true;
             }

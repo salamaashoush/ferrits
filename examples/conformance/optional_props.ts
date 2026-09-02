@@ -88,3 +88,33 @@ delete dropped.a;
 console.log(Object.keys(dropped).join(","), JSON.stringify(Object.values(dropped)));
 console.log(dropped);
 console.log(JSON.stringify(dropped));
+
+// An optional field holding a fraction is still holding a fraction after a
+// `??`. The representation is about the payload and not about whether it is
+// there, and `is_num` answered false for `Opt(Num)`: the field never demoted
+// to a double, the integer literal on the right of the `??` made the join an
+// integer, and the truthful reading of the left was lost. Nothing said so --
+// it was a wrong number rather than a refusal, and the shape a caller writes
+// it in is the commonest one there is.
+interface Fractional {
+  scale?: number;
+  bias?: number;
+}
+const frac: Fractional = { scale: 0.5, bias: 0.25 };
+console.log(frac.scale, frac.scale ?? 0, frac.scale ?? 1.5);
+console.log(frac.bias ?? 0, (frac.scale ?? 0) + (frac.bias ?? 0));
+
+// The same through a function's options bag, which is where it was found.
+function scaled(v: number, o: Fractional = {}): number {
+  return v * (o.scale ?? 1) + (o.bias ?? 0);
+}
+console.log(scaled(10), scaled(10, { scale: 0.5 }), scaled(10, { scale: 0.25, bias: 0.5 }));
+
+// And on a class field, which demotes through the other of the two paths.
+class Holder {
+  value?: number;
+  constructor(value?: number) {
+    this.value = value;
+  }
+}
+console.log(new Holder(0.75).value ?? 0, new Holder().value ?? 0.5);

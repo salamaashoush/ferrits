@@ -216,6 +216,169 @@ const canvas = Canvas.create(W, H);
   check("an empty polyline drew nothing", `${countNot(px, BLACK)}`, "16");
 }
 
+// -------------------------------------------------------- the shape wrappers
+//
+// Every one of these is a hand-written wrapper over a raylib call, and an
+// argument in the wrong order draws something plausible. The checks are on
+// where the pixels are.
+
+{
+  // raylib draws nothing for a triangle wound the wrong way, so `draw.triangle`
+  // reorders. Both windings have to produce the same triangle, and that is a
+  // behaviour this layer invented rather than inherited.
+  const a = new Vector2(100, 40);
+  const b = new Vector2(40, 160);
+  const c = new Vector2(160, 160);
+  const cw = render(() => draw.triangle(a, b, c, RED));
+  const ccw = render(() => draw.triangle(a, c, b, RED));
+  check("a triangle wound one way draws", at(cw, 100, 120).toString(), RED.toString());
+  check("a triangle wound the other way draws", at(ccw, 100, 120).toString(), RED.toString());
+  check("both windings cover the same area",
+        `${Math.abs(countNot(cw, BLACK) - countNot(ccw, BLACK)) < 8}`, "true");
+}
+
+{
+  // A rounded rectangle has its corners cut and its middle filled.
+  const r = new Rectangle(40, 40, 120, 120);
+  const px = render(() => draw.rect(r, GREEN, { rounded: 0.5, segments: 12 }));
+  check("a rounded rect fills its middle", at(px, 100, 100).toString(), GREEN.toString());
+  check("a rounded rect cuts its corner", at(px, 42, 42).toString(), BLACK.toString());
+}
+
+{
+  // A gradient runs top to bottom, so the two ends differ and the top is the
+  // colour that was given first.
+  const r = new Rectangle(40, 40, 120, 120);
+  const px = render(() => draw.rect(r, RED, { gradientTo: BLUE }));
+  const top = at(px, 100, 45);
+  const bottom = at(px, 100, 155);
+  check("a gradient starts at the first colour", `${top.r > top.b}`, "true");
+  check("a gradient ends at the second", `${bottom.b > bottom.r}`, "true");
+}
+
+{
+  // A ring is empty inside its inner radius.
+  const px = render(() => draw.ring(new Vector2(100, 100), 30, 60, 0, 360, GREEN));
+  check("a ring is filled between its radii", at(px, 100, 55).toString(), GREEN.toString());
+  check("a ring is empty inside", at(px, 100, 100).toString(), BLACK.toString());
+}
+
+{
+  // A sector from 0 to 180 degrees is the half raylib measures clockwise from
+  // the right, which is the lower half in screen coordinates.
+  const px = render(() => draw.sector(new Vector2(100, 100), 50, 0, 180, GREEN));
+  check("a sector fills its half", at(px, 100, 130).toString(), GREEN.toString());
+  check("a sector leaves the other half", at(px, 100, 70).toString(), BLACK.toString());
+}
+
+{
+  // An ellipse wider than it is tall.
+  const px = render(() => draw.ellipse(new Vector2(100, 100), 70, 25, BLUE));
+  check("an ellipse is wide", at(px, 160, 100).toString(), BLUE.toString());
+  check("an ellipse is not tall", at(px, 100, 160).toString(), BLACK.toString());
+}
+
+{
+  // Three sides is a triangle, and its centre is filled.
+  const px = render(() => draw.poly(new Vector2(100, 100), 3, 60, 0, RED));
+  check("a polygon of three sides fills", at(px, 100, 100).toString(), RED.toString());
+}
+
+{
+  // A run of points, from the flat array raylib takes directly.
+  const pts = new Float32Array([20, 100, 100, 100, 180, 100]);
+  const px = render(() => draw.polyline(pts, WHITE));
+  check("a polyline joins its points", at(px, 100, 100).toString(), WHITE.toString());
+  check("a polyline is only a line", at(px, 100, 140).toString(), BLACK.toString());
+}
+
+{
+  // Scissoring: nothing outside the rectangle, everything inside it.
+  const px = render(() => {
+    draw.clip(new Rectangle(0, 0, 100, 200), () => {
+      draw.rect(new Rectangle(0, 0, 200, 200), RED);
+    });
+  });
+  check("clipping keeps what is inside", at(px, 50, 100).toString(), RED.toString());
+  check("clipping drops what is outside", at(px, 150, 100).toString(), BLACK.toString());
+}
+
+{
+  // Additive blending is brighter where two draws overlap than either alone.
+  const half = new Color(80, 0, 0, 255);
+  const px = render(() => {
+    draw.blend(1, () => {
+      draw.rect(new Rectangle(40, 40, 80, 80), half);
+      draw.rect(new Rectangle(80, 40, 80, 80), half);
+    });
+  });
+  const alone = at(px, 50, 60).r;
+  const both = at(px, 100, 60).r;
+  check("additive blending adds", `${both > alone}`, "true");
+}
+
+{
+  // Centred text sits either side of the point rather than starting at it.
+  const px = render(() => {
+    draw.textCentred("MMMM", new Vector2(100, 100), { size: 30, color: WHITE });
+  });
+  let left = 0;
+  let right = 0;
+  for (let y = 85; y < 115; y++) {
+    for (let x = 0; x < 100; x++) if (at(px, x, y).rgba !== BLACK.rgba) left++;
+    for (let x = 100; x < 200; x++) if (at(px, x, y).rgba !== BLACK.rgba) right++;
+  }
+  check("centred text has ink on both sides", `${left > 0 && right > 0}`, "true");
+  check("centred text is balanced", `${Math.abs(left - right) < left}`, "true");
+}
+
+// ------------------------------------------------------- the texture wrappers
+
+{
+  // A texture drawn at a point, scaled, and with a source rectangle. The
+  // source is where a sprite sheet is cut, and a negative width flips it.
+  const img = Image.colour(20, 10, RED);
+  img.drawRect(new Rectangle(0, 0, 10, 10), GREEN);
+  const tex = Texture.fromImage(img);
+
+  const plain = render(() => tex.draw(new Vector2(40, 40)));
+  check("a texture draws at the point given", at(plain, 45, 45).toString(), GREEN.toString());
+  check("a texture draws its whole width", at(plain, 55, 45).toString(), RED.toString());
+
+  // 20 wide at scale 4 is 80 on screen, from x=40 to x=120, and the green half
+  // is the first 40 of that.
+  const scaled = render(() => tex.draw(new Vector2(40, 40), { scale: 4 }));
+  check("a scaled texture is bigger", at(scaled, 60, 60).toString(), GREEN.toString());
+  check("a scaled texture ends where it should", at(scaled, 100, 60).toString(), RED.toString());
+
+  const cut = render(() => tex.draw(new Vector2(40, 40),
+    { source: new Rectangle(10, 0, 10, 10), scale: 4 }));
+  check("a source rectangle cuts the sheet", at(cut, 60, 60).toString(), RED.toString());
+
+  // A negative source width is how a sprite faces the other way: the green
+  // half was on the left and lands on the right.
+  const flipped = render(() => tex.draw(new Vector2(40, 40),
+    { source: new Rectangle(0, 0, -20, 10), scale: 4 }));
+  check("a negative source width flips", at(flipped, 110, 60).toString(), GREEN.toString());
+
+  tex.unload();
+  img.unload();
+}
+
+{
+  // A render target is stored bottom-up, and `Canvas.draw` flips it. Drawing a
+  // canvas whose top half is red must put red at the top.
+  const inner = Canvas.create(40, 40);
+  inner.render(() => {
+    draw.clear(BLUE);
+    draw.rect(new Rectangle(0, 0, 40, 20), RED);
+  });
+  const px = render(() => inner.draw(new Rectangle(40, 40, 80, 80)));
+  check("a canvas draws the right way up", at(px, 80, 50).toString(), RED.toString());
+  check("a canvas keeps its lower half lower", at(px, 80, 110).toString(), BLUE.toString());
+  inner.unload();
+}
+
 // ------------------------------------------------------------- the ui text
 
 // A text field's buffer is bytes raygui edits in place, and the encoding is
