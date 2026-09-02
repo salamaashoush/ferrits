@@ -15,12 +15,17 @@ export {
   Clock, Pulse, Tween, Tweens, easeIn, easeInOut, easeOut, lerp, mix,
 } from "./anim.ts";
 export { Focus, focusRing } from "./focus.ts";
-export { Checkbox, Input, RadioGroup, TextArea } from "./input.ts";
-export { Menu, MenuItem, Select } from "./menu.ts";
+export { Checkbox, CommandLine, Input, RadioGroup, TextArea } from "./input.ts";
+export { Menu, MenuBar, MenuItem, Select } from "./menu.ts";
 export { Clear, Dialog } from "./dialog.ts";
 export { Block, BorderSet, Borders, Widget, wrap } from "./block.ts";
 export { Edit, Rope, TextBuffer, UndoStack, View, advance, countCells } from "./rope.ts";
 export { Dir, Splits } from "./split.ts";
+export {
+  C, Highlighter, Json, Language, Markdown, Rust, States, Theme, Tok, Tokens,
+  TypeScript,
+  defaultTheme, languageOf, paint, scan,
+} from "./syntax.ts";
 
 import { widthOf } from "tsllvm:tui";
 import { Constraint, Layout, Rect } from "./geometry.ts";
