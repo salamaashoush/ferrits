@@ -3273,7 +3273,12 @@ impl<'a> Infer<'a> {
                     // emitted a module that did not verify.
                     let params =
                         if value == Ty::Void { Vec::new() } else { vec![value.clone()] };
-                    let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(params, Ty::Void)));
+                    // `Never` in the hint's result, which is how a position
+                    // asks for the body's own answer rather than imposing one.
+                    // `Void` was imposing it: `p.then((s) => s.toUpperCase())`
+                    // came back a `Promise<void>` whatever the body returned,
+                    // and the chained promise then awaited to nothing.
+                    let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(params, Ty::Never)));
                     let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                         self.err(m.span, "`then` takes a callback");
                         return Ty::Num;
