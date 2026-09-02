@@ -78,3 +78,19 @@ try {
 // payload the program already holds rather than a snapshot.
 console.log([5, 6, 7].values().map((v) => v * 3).toArray().join(","));
 console.log([5, 6, 7].entries().map(([i, v]) => `${i}:${v}`).toArray().join(","));
+
+// Where a chain leaves the iterator it walked. `take` consumes what it took
+// and no more, so the source still has the rest: this used to drain it, the
+// snapshot the chain walks having moved the cursor to the end before the loop
+// decided how much of it to read.
+const four = [1, 2, 3, 4].values();
+console.log("took   ", four.take(2).toArray().join(","));
+console.log("left   ", four.toArray().join(","));
+
+const five = [1, 2, 3, 4, 5].values();
+console.log("odd    ", five.filter((x) => x % 2 === 1).take(2).toArray().join(","));
+console.log("after  ", five.toArray().join(","));
+
+const six = ["a", "b", "c"].values();
+console.log("dropped", six.drop(1).toArray().join(","));
+console.log("empty  ", `[${six.toArray().join(",")}]`);

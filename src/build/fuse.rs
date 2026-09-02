@@ -34,11 +34,19 @@ impl<'a> Builder<'a> {
         // first; everything else wraps a payload this compiler wrote. What
         // `ts_iter_rest` does is copy those bytes, so the representation on
         // the way out is the one on the way in either way.
+        // The iterator itself, kept where there is one: the chain walks the
+        // copy `ts_iter_rest` hands over, and where it stops is where the
+        // iterator's own cursor belongs. Without this a `take` drained its
+        // source, so `it.take(2)` on four elements left none where node leaves
+        // two, which `examples/conformance/iterators.ts` now pins.
+        let mut walked = None;
         let sty = if over_iter {
             let elem = crate::api::elem_of(&sty);
             let arr = Ty::Array(Box::new(elem));
+            let it = recv.clone();
             let rv = self.rt_call("ts_iter_rest", vec![recv], arr.clone(), Repr::F64);
             recv = self.materialise(rv, arr.clone(), Repr::F64);
+            walked = Some((it, recv.clone()));
             arr
         } else {
             sty
@@ -464,6 +472,19 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
 
         self.start(exit);
+        // How far the chain read, put back on the iterator it read from. `idx`
+        // is the source index and is live here, so what is left unread is the
+        // copy's length less that.
+        if let Some((it, rest)) = walked {
+            let taken = self.into_temp(RValue::Len(rest), Ty::Num, Repr::Int);
+            let left = self.into_temp(
+                RValue::Binary(BinOp::Sub, taken, Operand::Copy(Place::Local(idx))),
+                Ty::Num,
+                Repr::Int,
+            );
+            let rv = self.rt_call("ts_iter_seek_back", vec![it, left], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+        }
         if matches!(sink, Sink::ForEach { .. }) {
             return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, repr));
         }

@@ -563,8 +563,7 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn map_get_or_insert(
         &mut self,
         recv: Operand,
-        kn: Operand,
-        ks: Operand,
+        hashed: (Operand, Operand),
         key: Option<Operand>,
         vty: &Ty,
         made: Operand,
@@ -572,6 +571,10 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
     ) -> RValue {
+        // The two halves the table hashes on, only one of which is live. They
+        // travel as the pair `map_key` answers rather than as two parameters,
+        // which is also what keeps this under clippy's argument count.
+        let (kn, ks) = hashed;
         let held = crate::rc::runtime_counts(vty);
         let (slot_ty, slot_repr) =
             if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
@@ -739,7 +742,7 @@ impl<'a> Builder<'a> {
                     None
                 };
                 let out = self.map_get_or_insert(
-                    recv, kn, ks, key_arg, &vty, made, computed, ty.clone(), repr,
+                    recv, (kn, ks), key_arg, &vty, made, computed, ty.clone(), repr,
                 );
                 Ok((out, ty, repr))
             }

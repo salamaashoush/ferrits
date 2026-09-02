@@ -1282,6 +1282,20 @@ TsArray *ts_iter_rest(TsIter *it) {
   return out;
 }
 
+// Where a chain over an iterator leaves it.
+//
+// `ts_iter_rest` copies the elements the cursor had not reached and moves the
+// cursor to the end, which is right for a chain that walks all of them and
+// wrong for one that stops early: `it.take(2)` on a four-element iterator
+// consumes two and leaves two, and this compiler used to leave none. The
+// fused loop knows how many of the copy it actually read, so the cursor
+// belongs that far past where it was rather than at the end.
+void ts_iter_seek_back(TsIter *it, int64_t unconsumed) {
+  int64_t n = it->items->len;
+  int64_t pos = n - unconsumed;
+  it->pos = pos < 0 ? 0 : (pos > n ? n : pos);
+}
+
 // The count `take` and `drop` are given, as the specification reads it: a NaN
 // or a negative is a `RangeError` in the words node uses, everything else
 // truncates toward zero, and an infinity is the whole of the remainder.

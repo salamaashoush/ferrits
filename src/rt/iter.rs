@@ -24,6 +24,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_iter_new", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_iter_rest", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_iter_next_slot", "ptr", &["ptr"], Flag::NOUNWIND),
+    // Where a chain leaves the iterator it walked, which is as far as it read
+    // rather than at the end.
+    rt("ts_iter_seek_back", "void", &["ptr", "i64"], Flag::NOUNWIND),
     // The count `take` and `drop` were given. A NaN or a negative is a
     // `RangeError` in node's own words, so this one throws.
     rt("ts_iter_limit", "i64", &["double"], Flag::NONE),

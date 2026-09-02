@@ -359,3 +359,118 @@ pub fn helper<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         ),
     )
 }
+
+/// `Iterator.concat(a, b, ...)` and `Iterator.from(x)`.
+///
+/// An `Iter` here is a snapshot the runtime already built over a dense array,
+/// which `src/api/iterator.rs` explains and which is what makes a chain over
+/// one a single walk. So concatenation is the arrays joined and one snapshot
+/// taken, rather than a cursor per source with a switch between them.
+///
+/// That is eager where the specification is lazy: `Iterator.concat` there does
+/// not ask the second argument for its iterator until the first runs out. The
+/// difference is observable only for a source whose iteration has an effect,
+/// and this compiler has none: every iterable it accepts here is already a
+/// materialised array. Where that stops being true this has to become a
+/// cursor, and the note is here rather than in a commit message for that
+/// reason.
+pub fn concat<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Ty::Iter(elem) = cx.ty.inner().clone() else {
+        return err(b.file, cx.span, "`Iterator.concat` answers an iterator");
+    };
+    let arr = Ty::Array(elem);
+    let mut acc: Option<Operand> = None;
+    for a in &cx.call.arguments {
+        let Some(e) = a.as_expression() else {
+            return err(b.file, cx.span, "`Iterator.concat` takes no spread");
+        };
+        let next = b.as_source_array(e, &arr)?;
+        acc = Some(match acc {
+            None => next,
+            Some(so_far) => {
+                let rv = b.rt_call("ts_array_concat", vec![so_far, next], arr.clone(), Repr::F64);
+                b.into_temp(rv, arr.clone(), Repr::F64)
+            }
+        });
+    }
+    // No arguments is the empty iterator, which is an empty array snapshotted
+    // rather than a case of its own.
+    let source = match acc {
+        Some(o) => o,
+        None => {
+            let er = b.elem_r(elem_of(&arr));
+            let (size, _) = elem_of(&arr).layout(er);
+            let rv = b.rt_call(
+                "ts_array_new",
+                vec![
+                    Operand::Const(Const::Int(size as i64)),
+                    Operand::Const(Const::Int(0)),
+                    elem_ops_operand(elem_of(&arr)),
+                ],
+                arr.clone(),
+                Repr::F64,
+            );
+            b.into_temp(rv, arr.clone(), Repr::F64)
+        }
+    };
+    let rv = b.rt_call("ts_iter_new", vec![source], cx.ty.clone(), cx.repr);
+    Ok((rv, cx.ty, cx.repr))
+}
+
+/// `Iterator.from(x)`, the entry point to the helpers.
+///
+/// An array is snapshotted and an iterator is already one, so the second case
+/// is the identity. node wraps a foreign iterator in an `Iterator` instance so
+/// the helpers reach it; here every iterator is the same type and already has
+/// them.
+pub fn from<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`Iterator.from` needs an iterable");
+    };
+    let (rv, t, r) = b.expr(e)?;
+    if matches!(t.inner(), Ty::Iter(_)) {
+        return Ok((rv, t, r));
+    }
+    let Ty::Iter(elem) = cx.ty.inner().clone() else {
+        return err(b.file, cx.span, "`Iterator.from` answers an iterator");
+    };
+    let arr = Ty::Array(elem);
+    let (rv, t, r) = b.convert(rv, t, r, &arr, Repr::F64);
+    let source = b.materialise(rv, t, r);
+    let rv = b.rt_call("ts_iter_new", vec![source], cx.ty.clone(), cx.repr);
+    Ok((rv, cx.ty, cx.repr))
+}
+
+impl<'a> Builder<'a> {
+    /// One argument of `Iterator.concat`, as the dense array a snapshot is
+    /// taken over.
+    ///
+    /// An array is already one. An iterator is not, and converting it as if it
+    /// were produced IR that built and then exited without a word: what a
+    /// snapshot holds is its items and a cursor, so what a concatenation wants
+    /// is the part it has not walked yet, which is `ts_iter_rest`. That also
+    /// gives the specification's behaviour for a partly consumed source, the
+    /// elements already taken not appearing again.
+    fn as_source_array(
+        &mut self,
+        e: &'a Expression<'a>,
+        arr: &Ty,
+    ) -> R<Operand> {
+        let (rv, t, r) = self.expr(e)?;
+        if matches!(t.inner(), Ty::Iter(_)) {
+            let it = self.materialise(rv, t, r);
+            let rest = self.rt_call("ts_iter_rest", vec![it], arr.clone(), Repr::F64);
+            return Ok(self.into_temp(rest, arr.clone(), Repr::F64));
+        }
+        let (rv, t, r) = self.convert(rv, t, r, arr, Repr::F64);
+        Ok(self.materialise(rv, t, r))
+    }
+}
+
+/// The element of an array type, for the two above.
+fn elem_of(t: &Ty) -> &Ty {
+    match t {
+        Ty::Array(e) => e,
+        other => other,
+    }
+}

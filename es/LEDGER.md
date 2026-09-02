@@ -13,9 +13,9 @@ table is not the whole surface: `Array.prototype.map`, `Math.PI` and the
 global functions are each built with no row in it, and a grep reports all
 three as missing.
 
-- **270** built
-- **28** declared and refused by name
-- **163** refused, and not in the API table at all
+- **272** built
+- **30** declared and refused by name
+- **159** refused, and not in the API table at all
 - **295** on a type that does not exist here
 - **52** known to the checker, no probe could call them
 - 808 members in all
@@ -32,7 +32,7 @@ What no probe here can see is a member this compiler accepts and gets
 wrong. That is `./test.sh` and `./conformance.sh`, and it is why a member
 built for the first time needs an example beside it.
 
-## ES2026 — 12 of 16 built
+## ES2026 — 13 of 16 built
 
 ### Array.fromAsync — 0 of 1
 
@@ -42,9 +42,9 @@ built for the first time needs an example beside it.
 
 - `Error.isError` built
 
-### Iterator Sequencing — 0 of 1
+### Iterator Sequencing — 1 of 1
 
-- `Iterator.concat` undeclared
+- `Iterator.concat` built
 
 ### JSON.parse source text access — 0 of 2
 
@@ -97,8 +97,8 @@ built for the first time needs an example beside it.
 
 ### Joint Iteration — 0 of 2
 
-- `Iterator.zip` undeclared
-- `Iterator.zipKeyed` undeclared
+- `Iterator.zip` declared
+- `Iterator.zipKeyed` declared
 
 ### Temporal — 0 of 243
 
@@ -333,12 +333,10 @@ is not there yet, with the sentence the compiler answers with.
 ### Int8Array.prototype — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### Iterator — 0 built, 0 declared, 4 undeclared, 0 no type, 0 unclear
+### Iterator — 2 built, 2 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `concat` undeclared — `Iterator.concat` is not supported
-- `from` undeclared — `Iterator.from` is not supported
-- `zip` undeclared — `Iterator.zip` is not supported
-- `zipKeyed` undeclared — `Iterator.zipKeyed` is not supported
+- `zip` declared — `Iterator.zip` is declared and not built yet
+- `zipKeyed` declared — `Iterator.zipKeyed` is declared and not built yet
 
 ### Iterator.prototype — 8 built, 0 declared, 4 undeclared, 3 no type, 3 unclear
 
