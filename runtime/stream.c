@@ -1683,7 +1683,12 @@ static void pipe_chunk(void *ctx) {
   TsPipe *p = st->pipe;
   p->running = 0;
   if (p->finished) return;
-  if (ts_promise_settled(st->promise) == 2) {
+  // `tsi_promise_state` and not `ts_promise_settled`: the second answers
+  // whether it settled and never which way, so this compared 1 against 2 and a
+  // source that failed was piped as a source that ended. `pipeTo` resolved
+  // where it had to reject, and `pipeThrough` left the readable half of the
+  // transform open with nothing coming, which is a program that never exits.
+  if (tsi_promise_state(st->promise) == 2) {
     tsi_writable_fail(p->dst, "the source stream failed");
     pipe_finish(p, "the source stream failed");
     return;

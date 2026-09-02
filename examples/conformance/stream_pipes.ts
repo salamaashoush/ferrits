@@ -276,4 +276,31 @@ const strings = new ReadableStream<string>({
 });
 console.log("encoded:", await text(strings.pipeThrough(encoder)));
 
+// A source that failed. `pipeTo` rejects and `pipeThrough` carries the failure
+// into the readable half it answered, which is where the program is looking.
+// Reading whether the read settled rather than which way it settled made both
+// of those look like a source that had ended: the first resolved and the
+// second left a readable nothing was ever going to fill.
+const failedSource = new ReadableStream<Uint8Array>({
+  start(c): void { c.error("the source failed"); },
+});
+try {
+  await failedSource.pipeTo(new WritableStream<Uint8Array>({ write(): void {} }));
+  console.log("pipeTo over a failed source: resolved");
+} catch {
+  console.log("pipeTo over a failed source: rejected");
+}
+
+const halfway = new ReadableStream<string>({
+  start(c): void {
+    c.enqueue("hi");
+    c.error("the source failed halfway");
+  },
+});
+try {
+  console.log("through:", await text(halfway.pipeThrough(new TextEncoderStream())));
+} catch {
+  console.log("pipeThrough over a failed source: rejected");
+}
+
 export {};
