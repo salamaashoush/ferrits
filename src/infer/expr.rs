@@ -884,6 +884,11 @@ impl<'a> Infer<'a> {
                     Some(Ty::Array(e)) => Some((**e).clone()),
                     _ => None,
                 };
+                // Where the type the elements are measured against came from.
+                // An annotation and the first element are different errors: in
+                // the one an element is the wrong type, and in the other the
+                // literal is holding two and has no element type at all.
+                let annotated = elem.is_some();
                 let mut inferred = elem;
                 for el in &a.elements {
                     if let ArrayExpressionElement::SpreadElement(sp) = el {
@@ -923,7 +928,8 @@ impl<'a> Infer<'a> {
                         }
                     }
                     match &inferred {
-                        Some(w) => self.check(x.span(), &t, w),
+                        Some(w) if annotated => self.check(x.span(), &t, w),
+                        Some(w) => self.check_element(x.span(), &t, w),
                         None => inferred = Some(t),
                     }
                 }

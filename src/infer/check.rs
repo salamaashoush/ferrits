@@ -575,6 +575,31 @@ impl<'a> Infer<'a> {
         self.check_assign(span, got, want);
     }
 
+    /// An element that disagrees with the one the literal started with.
+    ///
+    /// Not an assignment: nothing here was assigned, and what the element is
+    /// measured against is a sibling rather than an annotation. An array is
+    /// one type, so a literal whose elements differ has no element type at
+    /// all, and naming both is what says where the other one came from.
+    ///
+    /// `Promise.all([Promise.resolve(1), Promise.resolve("x")])` is the shape
+    /// that reaches this most often. TypeScript answers a tuple there because
+    /// its own signature captures the argument; `NEXT-CONCURRENCY.md` has why
+    /// that is not what this table does and what it would cost.
+    pub(super) fn check_element(&mut self, at: Span, got: &Ty, want: &Ty) {
+        if self.compatible(got, want) {
+            return;
+        }
+        let (g, w) = (self.a.show(got).to_string(), self.a.show(want).to_string());
+        self.err(
+            at,
+            format!(
+                "an array literal holds one type, and this one holds `{w}` and `{g}`; \
+                 annotate it as a tuple where the elements are meant to differ"
+            ),
+        );
+    }
+
     /// Structural compatibility. Shapes match when their field lists match,
     /// which is decidable because field order is canonical.
     pub fn compatible(&self, got: &Ty, want: &Ty) -> bool {

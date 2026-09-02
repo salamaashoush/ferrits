@@ -549,6 +549,48 @@ Measure this against a real workload rather than a microbenchmark. A parallel
 map over a large array, against Rust's rayon and against bun, is the shape that
 answers whether any of it was worth it.
 
+## `Promise.all` over a tuple, measured and turned down
+
+`Promise.all([Promise.resolve(1), Promise.resolve("x")])` answers
+`Promise<[number, string]>` in TypeScript, because its signature captures the
+argument: `all<T extends readonly unknown[]>(values: T)`. Here it is a row in
+the table and its rule reads the argument's type after the argument is typed,
+so the array literal is typed first, its elements disagree, and the refusal
+lands on the literal rather than on the member. That refusal now says what it
+is, which it did not before: an array literal holds one type, and this one
+holds two.
+
+The ordering is the real obstacle, not the `Ret` trait. `ret_rule_on`
+(`src/infer/call.rs`) types every argument before the rule runs and hints only
+a callback, because every other hint would narrow what `written_name` can read.
+A rule is a function *of* the typed arguments; a hint is the other direction,
+so it cannot live on `Ret` at all. It would be a new field on `Member` naming
+which argument is typed as a tuple, a clause in the `members!` grammar to write
+it, and a flag on `Infer` set around that argument, the way `const_ctx` already
+is, plus an arm in the array-literal typing answering `Ty::Tuple` under it.
+
+That much is a day. What makes it not worth doing is the other end.
+`Promise.all` lowers to one call, `ts_promise_all(arr)`, which builds its
+output with a single `TsElemOps` taken from the first input
+(`runtime/async.c`). A tuple is not that: it is a `FieldOwner::Tuple` layout of
+N slots with one dup/drop pair per slot and no length word, so the wait loop
+and the output cannot be that helper. It is a second lowering of `Promise.all`
+and either a runtime helper taking a per-slot ops table or the awaits written
+out in the builder. `race`, `any` and `allSettled` all read the same `element`
+rule and would each want the same treatment or be visibly inconsistent with it.
+
+And the mechanism has exactly one customer. `Object.entries` reads `fields_of`
+after its argument is typed, which is the direction that already works;
+`withResolvers` reads `type_args`; `Promise.race` over a tuple would answer a
+union rather than a tuple, which is a different rule again. One member's
+ergonomics does not justify a parameter-hint mechanism plus a second element
+ABI, when `await` on each promise, or a tuple annotation on the array, already
+says the same thing and compiles today.
+
+What would change the answer is a second member wanting the same hint. If one
+turns up, build the hint and the tuple lowering together, and pin
+`Promise.race` and `Promise.any` in the same example so the four do not drift.
+
 ## How to know it worked
 
 - `examples/conformance/async_api.ts` grows `allSettled`, `any`,
