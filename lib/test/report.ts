@@ -84,9 +84,19 @@ function failureHead(n: Node): string {
 
 // ------------------------------------------------------------------- spec
 
-/// The reporter node uses when nothing says otherwise.
-export function spec(root: Node, totals: Totals, out: string[]): void {
-  for (const c of root.children) { specNode(c, out); }
+/// One file's worth of lines, written as soon as that file has finished.
+///
+/// Per file rather than per run, because node runs each file in a process of
+/// its own and prints what that file said before starting the next: a test's
+/// own `console.log` lands between the report of the file before it and the
+/// report of its own. One process running every file has to put the lines in
+/// the same places or a suite that prints reads differently under the two.
+export function specGroup(children: Node[], out: string[]): void {
+  for (const c of children) { specNode(c, out); }
+}
+
+/// The counts, once, under everything.
+export function specSummary(totals: Totals, out: string[]): void {
   out.push(`ℹ tests ${totals.tests}\n`);
   out.push(`ℹ suites ${totals.suites}\n`);
   out.push(`ℹ pass ${totals.pass}\n`);
@@ -95,11 +105,10 @@ export function spec(root: Node, totals: Totals, out: string[]): void {
   out.push(`ℹ skipped ${totals.skipped}\n`);
   out.push(`ℹ todo ${totals.todo}\n`);
   out.push(`ℹ duration_ms ${ms(totals.duration)}\n`);
-  const failed: Node[] = [];
-  collectFailures(root, failed);
-  if (failed.length === 0) { return; }
-  out.push("\n");
-  out.push("✖ failing tests:\n");
+}
+
+/// What node prints under the summary for each test that failed.
+export function specFailures(failed: Node[], out: string[]): void {
   for (const f of failed) {
     out.push("\n");
     out.push(`test at ${f.file}\n`);
@@ -133,7 +142,7 @@ function specNode(n: Node, out: string[]): void {
   for (const d of n.diagnostics) { out.push(`ℹ ${d}\n`); }
 }
 
-function collectFailures(n: Node, into: Node[]): void {
+export function collectFailures(n: Node, into: Node[]): void {
   for (const c of n.children) {
     if (c.kind === SUITE) { collectFailures(c, into); continue; }
     if (!c.passed && c.mark === RAN) { into.push(c); }
@@ -142,11 +151,20 @@ function collectFailures(n: Node, into: Node[]): void {
 
 // -------------------------------------------------------------------- tap
 
-/// TAP version 13, which is the format with a specification to be held to and
-/// therefore the one other tools parse.
-export function tap(root: Node, totals: Totals, out: string[]): void {
-  out.push("TAP version 13\n");
-  tapChildren(root, 0, out);
+/// One file's worth of TAP, numbered on from wherever the last one stopped.
+/// The number it answers is what the run's own plan is written from.
+export function tapGroup(children: Node[], from: number, out: string[]): number {
+  let i = from;
+  for (const c of children) {
+    i += 1;
+    tapNode(c, i, 0, out);
+  }
+  return i;
+}
+
+/// The plan and the counts, once, under everything.
+export function tapSummary(totals: Totals, plan: number, out: string[]): void {
+  out.push(`1..${plan}\n`);
   out.push(`# tests ${totals.tests}\n`);
   out.push(`# suites ${totals.suites}\n`);
   out.push(`# pass ${totals.pass}\n`);
@@ -157,61 +175,75 @@ export function tap(root: Node, totals: Totals, out: string[]): void {
   out.push(`# duration_ms ${ms(totals.duration)}\n`);
 }
 
-function tapChildren(parent: Node, level: number, out: string[]): void {
+function tapNode(c: Node, i: number, level: number, out: string[]): void {
   const indent = pad(level * 4);
-  let i = 0;
-  for (const c of parent.children) {
-    i += 1;
-    out.push(`${indent}# Subtest: ${c.name}\n`);
-    if (c.kind === SUITE) { tapChildren(c, level + 1, out); }
-    let suffix = "";
-    if (c.mark === SKIPPED) { suffix = " # SKIP"; }
-    else if (c.mark === TODO) { suffix = " # TODO"; }
-    const head = c.passed || c.mark !== RAN ? "ok" : "not ok";
-    out.push(`${indent}${head} ${i} - ${c.name}${suffix}\n`);
-    out.push(`${indent}  ---\n`);
-    out.push(`${indent}  duration_ms: ${ms(c.duration)}\n`);
-    out.push(`${indent}  type: '${c.kind === SUITE ? "suite" : "test"}'\n`);
-    if (!c.passed && c.mark === RAN) {
-      out.push(`${indent}  location: '${c.file}'\n`);
-      out.push(`${indent}  failureType: 'testCodeFailure'\n`);
+  out.push(`${indent}# Subtest: ${c.name}\n`);
+  if (c.kind === SUITE) {
+    let k = 0;
+    for (const g of c.children) {
+      k += 1;
+      tapNode(g, k, level + 1, out);
+    }
+    out.push(`${pad((level + 1) * 4)}1..${c.children.length}\n`);
+  }
+  let suffix = "";
+  if (c.mark === SKIPPED) { suffix = " # SKIP"; }
+  else if (c.mark === TODO) { suffix = " # TODO"; }
+  const head = c.passed || c.mark !== RAN ? "ok" : "not ok";
+  out.push(`${indent}${head} ${i} - ${c.name}${suffix}\n`);
+  out.push(`${indent}  ---\n`);
+  out.push(`${indent}  duration_ms: ${ms(c.duration)}\n`);
+  out.push(`${indent}  type: '${c.kind === SUITE ? "suite" : "test"}'\n`);
+  if (!c.passed && c.mark === RAN) {
+    out.push(`${indent}  location: '${c.file}'\n`);
+    out.push(`${indent}  failureType: 'testCodeFailure'\n`);
+    // A message that fits on one line is a scalar and a longer one is a
+    // block, which is what node writes and what a YAML reader on the far end
+    // expects: an assertion's message carries the comparison and is several
+    // lines, and an ordinary `throw` is one.
+    if (c.failure.indexOf("\n") < 0) {
+      out.push(`${indent}  error: '${c.failure}'\n`);
+    } else {
       out.push(`${indent}  error: |-\n`);
       for (const line of c.failure.split("\n")) {
         out.push(`${indent}    ${line}\n`);
       }
-      if (c.failureName === "AssertionError") {
-        out.push(`${indent}  code: 'ERR_ASSERTION'\n`);
-      }
-      out.push(`${indent}  name: '${c.failureName}'\n`);
     }
-    out.push(`${indent}  ...\n`);
-    for (const d of c.diagnostics) { out.push(`${indent}# ${d}\n`); }
+    if (c.failureName === "AssertionError") {
+      out.push(`${indent}  code: 'ERR_ASSERTION'\n`);
+      out.push(`${indent}  name: '${c.failureName}'\n`);
+    } else {
+      // Anything else that came out of a body is a failure of the test
+      // rather than of an assertion, which is the code node gives it.
+      out.push(`${indent}  code: 'ERR_TEST_FAILURE'\n`);
+    }
   }
-  out.push(`${indent}1..${parent.children.length}\n`);
+  out.push(`${indent}  ...\n`);
+  for (const d of c.diagnostics) { out.push(`${indent}# ${d}\n`); }
 }
 
 // -------------------------------------------------------------------- dot
 
 /// One character a test, which is what a long run wants.
-export function dot(root: Node, totals: Totals, out: string[]): void {
+export function dotGroup(children: Node[], out: string[]): void {
   const marks: string[] = [];
-  dotWalk(root, marks);
-  for (let i = 0; i < marks.length; i++) {
-    out.push(marks[i]!);
-    if ((i + 1) % 20 === 0) { out.push("\n"); }
-  }
-  if (marks.length % 20 !== 0) { out.push("\n"); }
-  out.push("\n");
+  for (const c of children) { dotOne(c, marks); }
+  for (const m of marks) { out.push(m); }
+}
+
+export function dotSummary(totals: Totals, out: string[]): void {
+  out.push("\n\n");
   out.push(`${totals.pass} passing (${ms(totals.duration)}ms)\n`);
   if (totals.fail > 0) { out.push(`${totals.fail} failing\n`); }
   if (totals.skipped > 0) { out.push(`${totals.skipped} skipped\n`); }
   if (totals.todo > 0) { out.push(`${totals.todo} todo\n`); }
 }
 
-function dotWalk(n: Node, marks: string[]): void {
-  for (const c of n.children) {
-    if (c.kind === SUITE) { dotWalk(c, marks); continue; }
-    marks.push(c.passed || c.mark !== RAN ? "." : "X");
+function dotOne(c: Node, marks: string[]): void {
+  if (c.kind === SUITE) {
+    for (const g of c.children) { dotOne(g, marks); }
+    return;
   }
+  marks.push(c.passed || c.mark !== RAN ? "." : "X");
 }
 

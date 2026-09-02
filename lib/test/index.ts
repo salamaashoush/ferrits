@@ -18,7 +18,10 @@ export { TestContext, TestAssert } from "./tree.ts";
 import {
   Body, Hook, Node, RAN, SKIPPED, SUITE, TEST, TODO, TestContext,
 } from "./tree.ts";
-import { Totals, dot, spec, tally, tap } from "./report.ts";
+import {
+  Totals, collectFailures, dotGroup, dotSummary, specFailures, specGroup,
+  specSummary, tally, tapGroup, tapSummary,
+} from "./report.ts";
 
 // ---------------------------------------------------------- the registry
 
@@ -73,8 +76,10 @@ export function test(name: string, fn?: (t: TestContext) => void): void;
 export function test(name: string, fn?: (t: TestContext) => Promise<void>): void;
 export function test(name: string, fn?: (t: TestContext) => void | Promise<void>): void {
   schedule();
+  // A test with no body passes: node reports one as `✔` and counts it, which
+  // is what `node --test` answers rather than what reading about `todo`
+  // suggests.
   const n = new Node(name, TEST, fn === undefined ? null : wrapSync(fn), current);
-  if (fn === undefined) { n.mark = TODO; }
   place(n);
 }
 
@@ -84,7 +89,6 @@ export function it(name: string, fn?: (t: TestContext) => Promise<void>): void;
 export function it(name: string, fn?: (t: TestContext) => void | Promise<void>): void {
   schedule();
   const n = new Node(name, TEST, fn === undefined ? null : wrapSync(fn), current);
-  if (fn === undefined) { n.mark = TODO; }
   place(n);
 }
 
@@ -249,7 +253,16 @@ function selected(n: Node, o: Options, anyOnly: boolean, files: string[]): boole
     // none: dropping it would lose a test silently, which is the one outcome a
     // runner may not have.
     const at = i < 0 ? 0 : i;
-    if (at % o.shards !== o.shard - 1) { return false; }
+    // Contiguous blocks rather than every n-th file, which is what node's own
+    // `--test-shard` does. The difference is the order the output comes out
+    // in: with blocks, concatenating the shards is the file order a single
+    // run would have used, so a sharded report is the unsharded one and a
+    // test's own `console.log` lands where node puts it. Round-robin exists
+    // to balance a CI matrix across machines, and blocks balance as well for
+    // the case this has: files of the same order of size on one machine.
+    const lo = Math.floor(((o.shard - 1) * files.length) / o.shards);
+    const hi = Math.floor((o.shard * files.length) / o.shards);
+    if (at < lo || at >= hi) { return false; }
   }
   if (o.onlyMode && anyOnly && n.kind === TEST && !n.only && !hasOnlyAncestor(n)) {
     return false;
@@ -394,77 +407,82 @@ async function start(): Promise<void> {
   // there is, is the program.
   const self = selfPath();
   for (const n of registered) { if (n.file === "") { n.file = self; } }
+
   const began = performance.now();
-  await runSuite(root, o);
+  const write = (parts: string[]): void => { process.stdout.write(parts.join("")); };
+  if (o.reporter === "tap" && !o.child) { write(["TAP version 13\n"]); }
+
+  // One file at a time, reported as soon as it finishes. Node runs each file
+  // in a process of its own and prints what it said before starting the next,
+  // so a suite whose tests print reads the same under both only if the lines
+  // go out in this order.
+  const groups = byFile();
+  const done: Node[] = [];
+  let plan = 0;
+  for (const g of groups) {
+    const holder = new Node("", SUITE, null, null);
+    holder.children = g;
+    await runSuite(holder, o);
+    const lines: string[] = [];
+    if (o.reporter === "tap") { plan = tapGroup(holder.children, plan, lines); }
+    else if (o.reporter === "dot") { dotGroup(holder.children, lines); }
+    else { specGroup(holder.children, lines); }
+    write(lines);
+    for (const c of holder.children) { done.push(c); }
+  }
+  root.children = done;
+
   const totals = new Totals();
   tally(root, totals);
   totals.duration = performance.now() - began;
+  const failed: Node[] = [];
+  collectFailures(root, failed);
 
-  const out: string[] = [];
-  if (o.reporter === "tap") { tap(root, totals, out); }
-  else if (o.reporter === "dot") { dot(root, totals, out); }
-  else { spec(root, totals, out); }
   if (o.child) {
-    // One shard of a run somebody else is summing. What this shard writes is
-    // its own test lines, then its counts, then whatever it has to say about
-    // the tests that failed; the parent stitches the three together across
-    // shards so the summary lands where node puts it, between the last test
-    // line and the first failure.
-    const body: string[] = [];
-    const failures: string[] = [];
-    if (o.reporter === "tap") { tapBody(root, body); }
-    else { specBody(root, body, failures); }
-    process.stdout.write(body.join(""));
+    // One shard of a run somebody else is summing. The lines above were this
+    // shard's to write; the counts go over as one line the parent strips, and
+    // the failures after it, so the summary can land between the two the way
+    // node puts it.
     process.stdout.write(
       `##tsllvm-counts ${totals.tests} ${totals.suites} ${totals.pass} ` +
-        `${totals.fail} ${totals.skipped} ${totals.todo} ${totals.duration}\n`,
+        `${totals.fail} ${totals.skipped} ${totals.todo} ${totals.duration} ${plan}\n`,
     );
-    if (failures.length > 0) {
+    if (failed.length > 0) {
+      const lines: string[] = [];
+      specFailures(failed, lines);
       process.stdout.write("##tsllvm-failures\n");
-      process.stdout.write(failures.join(""));
+      process.stdout.write(lines.join(""));
     }
   } else {
-    process.stdout.write(out.join(""));
+    const tail: string[] = [];
+    if (o.reporter === "tap") { tapSummary(totals, plan, tail); }
+    else if (o.reporter === "dot") { dotSummary(totals, tail); }
+    else { specSummary(totals, tail); }
+    if (o.reporter === "spec" && failed.length > 0) {
+      tail.push("\n");
+      tail.push("✖ failing tests:\n");
+      specFailures(failed, tail);
+    }
+    write(tail);
   }
   if (totals.fail > 0) { process.exitCode = 1; }
 }
 
-/// A shard's own lines with no summary under them, which the parent supplies,
-/// and the failures kept apart so the parent can put them after that summary.
-function specBody(r: Node, out: string[], failures: string[]): void {
-  const totals = new Totals();
-  const whole: string[] = [];
-  spec(r, totals, whole);
-  let past = false;
-  for (const line of whole) {
-    if (line === "✖ failing tests:\n") { past = true; continue; }
-    if (line.startsWith("ℹ tests ") || line.startsWith("ℹ suites ")
-      || line.startsWith("ℹ pass ") || line.startsWith("ℹ fail ")
-      || line.startsWith("ℹ cancelled ") || line.startsWith("ℹ skipped ")
-      || line.startsWith("ℹ todo ") || line.startsWith("ℹ duration_ms ")) {
-      continue;
-    }
-    if (past) { failures.push(line); } else if (line !== "\n" || !past) { out.push(line); }
+/// The registered nodes grouped by the file that registered them, in the
+/// order the generated entry imported those files.
+function byFile(): Node[][] {
+  const files = fileOrder();
+  const out: Node[][] = [];
+  for (const f of files) {
+    const g: Node[] = [];
+    for (const c of root.children) { if (c.file === f) { g.push(c); } }
+    out.push(g);
   }
-  // The blank line `spec` writes between the summary and the failure block
-  // belongs to the parent, which knows whether any shard had one.
-  while (out.length > 0 && out[out.length - 1] === "\n") { out.pop(); }
-}
-
-function tapBody(r: Node, out: string[]): void {
-  const totals = new Totals();
-  const whole: string[] = [];
-  tap(r, totals, whole);
-  for (const line of whole) {
-    if (line === "TAP version 13\n" || line.startsWith("# tests ")
-      || line.startsWith("# suites ") || line.startsWith("# pass ")
-      || line.startsWith("# fail ") || line.startsWith("# cancelled ")
-      || line.startsWith("# skipped ") || line.startsWith("# todo ")
-      || line.startsWith("# duration_ms ")) {
-      continue;
-    }
-    out.push(line);
-  }
+  // Anything the stamp never reached, which is a file run on its own.
+  const rest: Node[] = [];
+  for (const c of root.children) { if (files.indexOf(c.file) < 0) { rest.push(c); } }
+  if (rest.length > 0) { out.push(rest); }
+  return out;
 }
 
 // ------------------------------------------------------- the generated half

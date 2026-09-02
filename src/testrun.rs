@@ -160,7 +160,7 @@ fn escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// The lines a shard wrote, taken apart at the two markers it puts in.
+/// The lines a shard wrote, taken apart at the markers it puts in.
 struct Shard {
     body: String,
     failures: String,
@@ -171,6 +171,9 @@ struct Shard {
     skipped: u64,
     todo: u64,
     duration: f64,
+    /// How many top-level subtests this shard reported, which is what its
+    /// share of the run's TAP plan is.
+    plan: u64,
 }
 
 fn split(out: &str) -> Shard {
@@ -184,6 +187,7 @@ fn split(out: &str) -> Shard {
         skipped: 0,
         todo: 0,
         duration: 0.0,
+        plan: 0,
     };
     let mut in_failures = false;
     for line in out.split_inclusive('\n') {
@@ -197,6 +201,7 @@ fn split(out: &str) -> Shard {
             s.skipped = get(4);
             s.todo = get(5);
             s.duration = n.get(6).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            s.plan = get(7);
             continue;
         }
         if line.starts_with("##tsllvm-failures") {
@@ -210,6 +215,33 @@ fn split(out: &str) -> Shard {
         }
     }
     s
+}
+
+/// A shard's TAP body with its top-level numbering continued from the last.
+///
+/// Only the unindented lines: an indented `ok` belongs to a suite that
+/// numbers its own children, and an indented `1..k` is that suite's plan.
+fn renumber(body: &str, n: &mut u64) -> String {
+    let mut out = String::new();
+    for line in body.split_inclusive('\n') {
+        if line.starts_with("1..") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("ok ").or_else(|| line.strip_prefix("not ok ")) {
+            let head = if line.starts_with("not ") { "not ok" } else { "ok" };
+            if let Some((_, tail)) = rest.split_once(" - ") {
+                *n += 1;
+                out.push_str(head);
+                out.push(' ');
+                out.push_str(&n.to_string());
+                out.push_str(" - ");
+                out.push_str(tail);
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 /// Node's own resolution for a duration: whole nanoseconds divided down, so
@@ -261,9 +293,23 @@ pub fn run(plan: &Plan) -> i32 {
         skipped: 0,
         todo: 0,
         duration: 0.0,
+        plan: 0,
     };
+    // TAP numbers a run's top-level subtests from one, and a shard only knows
+    // about its own. A nested plan belongs to the suite that wrote it and
+    // stays; the outer one is the whole run's and is written once, below.
+    let tap = plan.reporter == "tap";
+    if tap {
+        println!("TAP version 13");
+    }
+    let mut n = 0u64;
     for s in &shards {
-        print!("{}", s.body);
+        if tap {
+            print!("{}", renumber(&s.body, &mut n));
+        } else {
+            print!("{}", s.body);
+        }
+        total.plan += s.plan;
         total.tests += s.tests;
         total.suites += s.suites;
         total.pass += s.pass;
@@ -275,7 +321,8 @@ pub fn run(plan: &Plan) -> i32 {
         // that was never spent.
         total.duration = total.duration.max(s.duration);
     }
-    if plan.reporter == "tap" {
+    if tap {
+        println!("1..{n}");
         println!("# tests {}", total.tests);
         println!("# suites {}", total.suites);
         println!("# pass {}", total.pass);
