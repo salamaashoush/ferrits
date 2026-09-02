@@ -986,6 +986,31 @@ impl<'a> Infer<'a> {
                     );
                     return Ty::Num;
                 }
+                // A named function expression binds its own name inside its
+                // own body, which is how `function fact(n) { ... fact(n-1) }`
+                // recurses without anything outside it having a name for it.
+                // The binding is made from the signature rather than from what
+                // `tc_lambda` works out, because the body being typed is what
+                // needs it and `tc_lambda` is what types the body.
+                //
+                // The MIR builder cannot lower the call yet -- a closure
+                // referring to itself is an environment holding a pointer to
+                // itself -- and it refuses there by name. Typing it here is
+                // what makes that refusal the one a reader sees, instead of
+                // "`number` is not callable" from a symbol nothing had bound.
+                if let Some(id) = &f.id {
+                    if let Some(sym) = self.binding_sym(id) {
+                        if !self.a.var_ty.contains_key(&sym) {
+                            let params = self.param_types(&f.params);
+                            let ret = match &f.return_type {
+                                Some(a) => self.resolve(&a.type_annotation),
+                                None => Ty::Void,
+                            };
+                            let t = Ty::Fn(Box::new(crate::ty::FnTy::new(params, ret)));
+                            self.a.var_ty.insert(sym, t);
+                        }
+                    }
+                }
                 self.tc_lambda(
                     e.node_id(),
                     &f.params,

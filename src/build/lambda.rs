@@ -59,6 +59,24 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let Some(&l) = self.vars.get(sym) else {
+                // A named function expression referring to itself is a capture
+                // of a binding nothing wrote: the name lives in the function's
+                // own scope and stands for the closure being built, so the
+                // environment would have to hold a pointer to itself. Nothing
+                // here builds that yet, and saying which construct it is beats
+                // the general message, which points at a capture the reader
+                // cannot see.
+                if matches!(self.a.var_ty.get(sym), Some(crate::ty::Ty::Fn(_)))
+                    && !self.a.is_global.contains(sym)
+                {
+                    return err(
+                        self.file,
+                        span,
+                        "a named function expression cannot refer to itself yet: \
+                         declare it with `function name(...)`, or assign it to a \
+                         `const` and call that",
+                    );
+                }
                 return err(self.file, span, "a capture from an enclosing scope is not supported yet in the MIR builder");
             };
             let ty = self.body.ty_of(l).clone();

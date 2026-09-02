@@ -20,6 +20,8 @@ if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
   exit 0
 fi
 
+out_err=$(mktemp); trap 'rm -f "$out_err"' EXIT
+
 BIN=./target/release/tsllvm
 [ -x "$BIN" ] || BIN=./target/debug/tsllvm
 [ -x "$BIN" ] || { echo "gfx: no compiler built"; exit 1; }
@@ -42,3 +44,18 @@ out=$("$BIN" run "$@" examples/gfx/coexist.ts 2>&1) || {
 }
 echo "$out" | grep -vE '^(INFO|WARNING):|^ +> '
 echo "$out" | grep -q '^coexist: ok$'
+
+# And the examples still type-check. They are the only programs written against
+# the shaped layer rather than the table, so a signature that changes under
+# them is a change nothing else here would notice: `draw.text` took the raw
+# `Font` struct where it meant the class, and every one of these compiled
+# anyway until one of them passed a font.
+for f in examples/gfx/*.ts; do
+  if "$BIN" check "$f" >/dev/null 2>"$out_err"; then
+    echo "ok    $f"
+  else
+    echo "FAIL  $f"
+    sed -n 1,4p "$out_err"
+    exit 1
+  fi
+done

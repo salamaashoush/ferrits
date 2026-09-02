@@ -1033,6 +1033,26 @@ impl<'a> Builder<'a> {
                     return self.module_property(Dep::Builtin(m), &member, id.span);
                 }
             }
+            // A named function expression referring to itself. The checker
+            // binds the name so the call type-checks; lowering it is a closure
+            // whose environment holds a pointer to itself, which nothing here
+            // builds yet. Naming the construct is the contract: the
+            // alternative is "`number` is not callable" from a symbol nothing
+            // had bound, which points at neither the name nor the reason.
+            if self.a.var_ty.contains_key(&sym)
+                && matches!(self.a.var_ty.get(&sym), Some(crate::ty::Ty::Fn(_)))
+            {
+                return err(
+                    self.file,
+                    id.span,
+                    format!(
+                        "a named function expression cannot call itself yet: declare \
+                         `function {}(...)` and use the name, or assign the function \
+                         to a `const` first",
+                        id.name
+                    ),
+                );
+            }
             return err(self.file, 
                 id.span,
                 format!("`{}` is not supported yet in the MIR builder", id.name),
