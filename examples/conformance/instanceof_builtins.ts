@@ -86,3 +86,21 @@ function total(parts: (string | ArrayBuffer)[]): number {
 }
 
 console.log(total(["ab", new ArrayBuffer(3), "c", new ArrayBuffer(10)]));
+
+// A promise, which is a promise at run time whatever it settles on: the type
+// it carries is the checker's and no tag holds it, so the test is the tag and
+// the narrowing keeps the member the union declared.
+function settled(x: string | Promise<string>): string {
+  return x instanceof Promise ? "promise" : x.toUpperCase();
+}
+
+console.log(settled("plain"));
+console.log(settled(Promise.resolve("later")));
+
+async function later(): Promise<number> {
+  return 7;
+}
+
+const pending: unknown = later();
+console.log(pending instanceof Promise, pending instanceof Blob);
+console.log(Promise.resolve(1) instanceof Promise);

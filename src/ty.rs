@@ -1454,6 +1454,16 @@ pub fn builtin_named(name: &str) -> Option<Ty> {
     if name == "BigInt" {
         return None;
     }
+    // `Promise` carries the type it settles on, so it is not one of the rows
+    // below and has no surface to find. It is still a name a program writes on
+    // the right of `instanceof`, and `x instanceof Promise` is a question the
+    // tag already answers: what the value settles on is not part of it. The
+    // stand-in is what `is_builtin_instance` matches any promise against, and
+    // the narrowing keeps the member rather than this, so
+    // `string | Promise<string>` narrows to `Promise<string>`.
+    if name == "Promise" {
+        return Some(Ty::Promise(Box::new(Ty::Unknown)));
+    }
     let want = format!("{name}.prototype");
     BUILTINS
         .iter()
@@ -1487,6 +1497,11 @@ pub fn event_subtype_test(named: &Ty) -> Option<&'static str> {
 
 pub fn is_builtin_instance(m: &Ty, named: &Ty) -> bool {
     if let (Ty::TypedArray(Prim::U8B), Ty::TypedArray(Prim::U8)) = (m, named) {
+        return true;
+    }
+    // A promise is a promise whatever it settles on, which is what the value
+    // is at run time: the type it carries is the checker's and no tag holds it.
+    if let (Ty::Promise(_), Ty::Promise(_)) = (m, named) {
         return true;
     }
     m == named

@@ -4750,7 +4750,11 @@ fn described_types(bodies: &[Body]) -> Vec<Ty> {
 fn desc_is_symbol(ask: &crate::mir::DescAsk, tag: u8) -> String {
     match ask {
         crate::mir::DescAsk::Class(c) => format!("ts.desc.is.{c}.{tag}"),
-        crate::mir::DescAsk::Builtin(t) => format!("ts.desc.is.builtin.{t}.{tag}"),
+        // Through `sanitise_ty` because a builtin that carries a type spells
+        // itself with angle brackets, which is not a symbol.
+        crate::mir::DescAsk::Builtin(t) => {
+            format!("ts.desc.is.builtin.{}.{tag}", sanitise_ty(&format!("{t}")))
+        }
         crate::mir::DescAsk::Word(w) => format!("ts.desc.word.is.{w}.{tag}"),
     }
 }
