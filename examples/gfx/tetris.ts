@@ -1,7 +1,7 @@
 // Tetris, with sound nobody had to record and particles.
 //
 // The sound is the interesting part: there are no audio files here. Every
-// effect is a WAV built byte by byte in TypeScript and handed to
+// effect is a WAV built byte by byte in TypeScript by `./wav.ts` and handed to
 // `Wave.fromMemory`, which is raylib's own decoder reading a buffer this
 // program wrote. A square wave with an envelope on it is four lines, and it
 // means the example runs from a clone with no assets beside it.
@@ -22,47 +22,9 @@ import {
   Vector2, Rectangle, Color,
   BLACK, WHITE, RAYWHITE, DARKGRAY, GRAY, LIGHTGRAY,
 } from "tsllvm:gfx";
+import { wav } from "./wav.ts";
 
 // ------------------------------------------------------------------ sound
-
-/// A WAV file in memory: 16-bit mono PCM, which is the simplest thing raylib's
-/// own loader reads. Written here rather than shipped as a file so the example
-/// needs nothing beside it.
-function wav(samples: Int16Array, rate: number): Uint8Array {
-  const bytes = samples.length * 2;
-  const out = new Uint8Array(44 + bytes);
-  const put = (at: number, s: string): void => {
-    for (let i = 0; i < s.length; i++) out[at + i] = s.charCodeAt(i);
-  };
-  const u32 = (at: number, v: number): void => {
-    out[at] = v & 255;
-    out[at + 1] = (v >> 8) & 255;
-    out[at + 2] = (v >> 16) & 255;
-    out[at + 3] = (v >> 24) & 255;
-  };
-  const u16 = (at: number, v: number): void => {
-    out[at] = v & 255;
-    out[at + 1] = (v >> 8) & 255;
-  };
-  put(0, "RIFF");
-  u32(4, 36 + bytes);
-  put(8, "WAVEfmt ");
-  u32(16, 16);          // the size of this header
-  u16(20, 1);           // PCM, uncompressed
-  u16(22, 1);           // one channel
-  u32(24, rate);
-  u32(28, rate * 2);    // bytes per second
-  u16(32, 2);           // bytes per frame
-  u16(34, 16);          // bits per sample
-  put(36, "data");
-  u32(40, bytes);
-  for (let i = 0; i < samples.length; i++) {
-    const v = samples[i]!;
-    out[44 + i * 2] = v & 255;
-    out[44 + i * 2 + 1] = (v >> 8) & 255;
-  }
-  return out;
-}
 
 const RATE = 22050;
 
