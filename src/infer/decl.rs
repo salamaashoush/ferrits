@@ -811,8 +811,7 @@ impl<'a> Infer<'a> {
                     // interned by its fields, so `type A = { x: number }` and
                     // `type B = { x: number }` are one layout and one offset,
                     // which is what makes them assignable to each other.
-                    if matches!(&d.type_annotation, TSType::TSTypeLiteral(_))
-                        && names_itself(&d.type_annotation, &name)
+                    if is_named_layout(&d.type_annotation) && names_itself(&d.type_annotation, &name)
                     {
                         let idx = self.a.shapes.len() as u32;
                         self.a
@@ -841,6 +840,9 @@ impl<'a> Infer<'a> {
             if let Statement::TSTypeAliasDeclaration(d) = stmt {
                 let name = d.id.name.as_str();
                 let TSType::TSTypeLiteral(lit) = &d.type_annotation else { continue };
+                if !is_named_layout(&d.type_annotation) {
+                    continue;
+                }
                 let Some(idx) = self.shape_by_name[file].get(name).copied() else { continue };
                 let methods = Self::all_methods(&lit.members);
                 let mut fields = self.signature_fields(&lit.members);
@@ -5232,6 +5234,25 @@ fn has_infer(t: &TSType<'_>) -> bool {
         TSType::TSIntersectionType(i) => i.types.iter().any(has_infer),
         _ => false,
     }
+}
+
+/// Whether a type is a literal whose members are all named, which is the one
+/// shape a reserved layout can be filled from.
+///
+/// A literal that is a call signature is a function type and a literal that is
+/// an index signature is a record, and `resolve` answers both before it ever
+/// asks for fields. `type JSONObject = { [key: string]: ... }` is the second,
+/// and reserving a layout for it turned a record into the error about mixing
+/// the two.
+fn is_named_layout(t: &TSType<'_>) -> bool {
+    let TSType::TSTypeLiteral(l) = t else { return false };
+    !l.members.is_empty()
+        && l.members.iter().all(|m| {
+            matches!(
+                m,
+                TSSignature::TSPropertySignature(_) | TSSignature::TSMethodSignature(_)
+            )
+        })
 }
 
 /// Whether a type's body names one particular type, which for an alias's own
