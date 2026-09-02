@@ -1633,6 +1633,16 @@ that nobody wrote down is the failure mode, not the approximation.
   of each line; here a test's `console.log` goes straight to the descriptor
   and there is no point between the two to put the prefix in. The spec
   reporter is unaffected, that one printing the output raw in both.
+
+- **`globSync("**/*")` does not list a symbolic link's children.** A glob
+  follows a link where the pattern *names* it, so `link/*` and `link/**` both
+  answer what the link points at, and does not where a wildcard reached it, so
+  `*/*` and `**/*.ts` do not. Node agrees on every one of those and disagrees
+  with itself on `**/*` alone, which lists a link's children over the same
+  paths `*/*` and `**/*.ts` refuse to. There is no rule behind that pair, so
+  what is followed here is the reading that holds everywhere else. It is also
+  what makes a cycle impossible: a pattern has finitely many named segments,
+  and `**` never traverses a link.
 - **`getPackedSettings` does not warn where `maxHeaderSize` overwrites
   `maxHeaderListSize`.** The two are one setting on the wire, id 6, and node
   packs `maxHeaderSize` over the other, which this does too: the bytes are
