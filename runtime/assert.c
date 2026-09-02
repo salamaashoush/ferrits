@@ -222,8 +222,15 @@ static void diff_lines(int commas) {
 
     for (long diagonal = -(long)level; diagonal <= (long)level; diagonal += 2) {
       long offset = diagonal + (long)max;
-      int32_t before = diff_v[offset - 1];
-      int32_t after = diff_v[offset + 1];
+      // node reads `v[-1]` and `v[2 * max]` off the ends of its own array and
+      // is handed `undefined`, whose comparison is false either way. Both
+      // indices are outside this allocation, and both are reached only on the
+      // outermost diagonal of the last level, where the test below is settled
+      // by the diagonal itself and neither value is used. Two values with no
+      // line in common at all is that level: `{}` against `{ a: 1 }` reaches
+      // it, and read without this guard it is four bytes before the block.
+      int32_t before = offset > 0 ? diff_v[offset - 1] : 0;
+      int32_t after = (size_t)(offset + 1) < width ? diff_v[offset + 1] : 0;
       size_t x = (diagonal == -(long)level || (diagonal != (long)level && before < after))
                      ? (size_t)after
                      : (size_t)before + 1;

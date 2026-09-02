@@ -91,6 +91,12 @@ threw("partial nested", () =>
   assert.partialDeepStrictEqual({ a: { b: 1, c: 2 } }, { a: { b: 9 } }));
 threw("notDeepStrictEqual", () => assert.notDeepStrictEqual({ a: 1 }, { a: 1 }));
 
+// Two renderings with no line in common at all, which is the longest edit
+// script there is and the one that walks the frontier off both ends of it.
+threw("nothing in common", () => assert.deepStrictEqual({}, { a: 1 }));
+threw("both sides replaced", () =>
+  assert.deepStrictEqual({ a: 1, b: 2 }, { c: 3, d: 4 }));
+
 // The fields are sorted on their rendered text, so two objects written in
 // different orders diff as one object rather than as five changed lines.
 threw("sorted fields", () => assert.deepStrictEqual({ z: 1, a: 2 }, { a: 2, z: 3 }));
