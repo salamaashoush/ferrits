@@ -778,6 +778,7 @@ impl<'a> Infer<'a> {
     /// resolved, so a type may refer to itself or to one declared later.
     pub(super) fn declare_types(&mut self, body: &'a [Statement<'a>]) {
         let file = self.file as usize;
+        let cyclic = Self::cyclic_layout_aliases(body);
         for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
             match stmt {
                 // A generic declaration has no layout and no type of its own:
@@ -816,12 +817,11 @@ impl<'a> Infer<'a> {
                     // bound stopped it. Reserved here for the same reason and
                     // filled in `define_types`.
                     //
-                    // Only where it names itself. An alias that does not is
+                    // Only where it is in a cycle. An alias that is not is
                     // interned by its fields, so `type A = { x: number }` and
                     // `type B = { x: number }` are one layout and one offset,
                     // which is what makes them assignable to each other.
-                    if is_named_layout(&d.type_annotation) && mentions_name(&d.type_annotation, &name)
-                    {
+                    if is_named_layout(&d.type_annotation) && cyclic.contains(&name) {
                         let idx = self.a.shapes.len() as u32;
                         self.a
                             .shapes
@@ -834,6 +834,59 @@ impl<'a> Infer<'a> {
                 _ => {}
             }
         }
+    }
+
+    /// Which of this file's object-literal aliases name themselves, directly or
+    /// through each other.
+    ///
+    /// A layout that contains itself is reserved before its body is read, the
+    /// way an interface always was, and an alias that names itself is the
+    /// one-element case of that. A pair that names each other is the same
+    /// question and had no answer at all, so `type A = { next: B | null }`
+    /// beside `type B = { back: A | null }` was refused where the two
+    /// `interface`s spelling it are not, and `tsc` takes both.
+    ///
+    /// Within a file, and through the literal aliases only. A cycle that
+    /// leaves either is the same shape and is not reserved here; the refusal
+    /// names the alias as it did before.
+    fn cyclic_layout_aliases(body: &'a [Statement<'a>]) -> HashSet<String> {
+        let mut names: Vec<String> = Vec::new();
+        let mut bodies: Vec<&'a TSType<'a>> = Vec::new();
+        for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
+            let Statement::TSTypeAliasDeclaration(d) = stmt else { continue };
+            if d.type_parameters.is_some() || !is_named_layout(&d.type_annotation) {
+                continue;
+            }
+            names.push(d.id.name.as_str().to_string());
+            bodies.push(&d.type_annotation);
+        }
+        let edges: Vec<Vec<usize>> = bodies
+            .iter()
+            .map(|b| {
+                names
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| mentions_name(b, n))
+                    .map(|(i, _)| i)
+                    .collect()
+            })
+            .collect();
+        let mut out: HashSet<String> = HashSet::default();
+        for start in 0..names.len() {
+            let mut seen = vec![false; names.len()];
+            let mut stack = edges[start].clone();
+            while let Some(i) = stack.pop() {
+                if i == start {
+                    out.insert(names[start].clone());
+                    break;
+                }
+                if std::mem::replace(&mut seen[i], true) {
+                    continue;
+                }
+                stack.extend(edges[i].iter().copied());
+            }
+        }
+        out
     }
 
     pub(super) fn define_types(&mut self, body: &'a [Statement<'a>]) {

@@ -106,3 +106,24 @@ for (const e of each) {
 // not there either: an unordered compare answers that it is.
 const notANumber = Number("nope");
 console.log(notANumber ? "truthy" : "falsy", (0 / 0) ? "truthy" : "falsy");
+
+// A typed array crosses as a described box, and used to be refused beside an
+// array and a record. The reason for excluding those two does not apply to it:
+// they have tags of their own, so a `Date[]` under the box would answer
+// `Array.isArray` false where node answers true, and `Array.isArray` of a typed
+// array is false in node already, which is exactly what the box answers.
+const bytes: unknown = new Uint8Array([1, 2, 3]);
+const buffered: unknown = Buffer.from("hi");
+console.log(typeof bytes, Array.isArray(bytes), bytes instanceof Uint8Array);
+console.log(typeof buffered, buffered instanceof Uint8Array);
+if (bytes instanceof Uint8Array) {
+  console.log(bytes.length, bytes[0], bytes[2]);
+}
+
+// And `object`, which is that cell without its primitives, so the same box is
+// where one goes.
+const asObject: object = new Uint8Array([7]);
+console.log(typeof asObject, Array.isArray(asObject));
+if (asObject instanceof Uint8Array) {
+  console.log(asObject.length, asObject[0]);
+}

@@ -72,3 +72,42 @@ function count(v: JSONValue): number {
   return 1;
 }
 console.log(count(deep), count(arr), count("one"));
+
+// The other shape an alias that names itself can have, and the one that was
+// built first: a layout. `type Tree = { v: number; kids: Tree[] }` reserves a
+// shape before its body is read, exactly as the `interface Tree` beside it
+// always did, and the field naming it finds the reservation.
+type Tree = { v: number; kids: Tree[] };
+const tree: Tree = { v: 1, kids: [{ v: 2, kids: [] }, { v: 3, kids: [] }] };
+console.log(tree.v, tree.kids.length, tree.kids[0]!.v, tree.kids[1]!.kids.length);
+
+// A cycle of two is the same question and used to have no answer: the
+// reservation fired only where a body named *itself*, so a pair that name each
+// other never got one and the two `interface`s spelling the same thing worked
+// where these did not.
+type Node2 = { tag: "node"; edge: Edge | null };
+type Edge = { tag: "edge"; to: Node2 | null };
+
+const leaf: Edge = { tag: "edge", to: null };
+const root: Node2 = { tag: "node", edge: leaf };
+console.log(root.tag, root.edge!.tag, root.edge!.to === null);
+
+const alone: Node2 = { tag: "node", edge: null };
+leaf.to = alone;
+console.log(leaf.to.tag, alone.edge === null);
+
+// Three of them, and a pair that is in no cycle at all, which still interns by
+// its fields: that is what makes two spellings of one layout assignable.
+type Ring1 = { n: number; b: Ring2 };
+type Ring2 = { s: string; c: Ring3 };
+type Ring3 = { ok: boolean; a: Ring1 | null };
+const third: Ring3 = { ok: true, a: null };
+const second: Ring2 = { s: "s", c: third };
+const first: Ring1 = { n: 9, b: second };
+console.log(first.n, first.b.s, first.b.c.ok, first.b.c.a === null);
+
+type Point2 = { x: number };
+type Coord = { x: number };
+const coord: Coord = { x: 5 };
+const point: Point2 = coord;
+console.log(point.x, point === coord);

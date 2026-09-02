@@ -1594,12 +1594,17 @@ pub fn unknown_member_for(t: &Ty) -> Option<Ty> {
 /// answers true. A refusal naming the element type is the honest answer there
 /// and is the one that was already given.
 ///
+/// A typed array is not one of those two and used to be excluded beside them.
+/// `Array.isArray(new Uint8Array(3))` is false in node, which is exactly what
+/// the box answers, so the reason did not apply to it and `tsc` takes
+/// `const u: unknown = new Uint8Array(3)` where this refused it.
+///
 /// Everything else the allocator hands out goes in. The payload is one word,
 /// so a type that is not a pointer has nothing to put there; the two that are
 /// not, `number` and `boolean`, are members in their own right already.
 pub fn boxable(t: &Ty) -> bool {
     match t {
-        Ty::Array(_) | Ty::Dict(_) | Ty::TypedArray(_) => false,
+        Ty::Array(_) | Ty::Dict(_) => false,
         Ty::Sum(_) | Ty::Unknown | Ty::Described | Ty::Opt(..) => false,
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_) | Ty::Bool
         | Ty::BoolLit(_) => false,

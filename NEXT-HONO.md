@@ -258,9 +258,9 @@ ask before, every other probe in it being a program `tsc` is clean on.
 |---|---|---|
 | `type Nested = string \| Nested[]` | accepts | refuses |
 | `type Loop = Loop[]` | accepts | refuses |
-| `type A = {next: B\|null}` / `type B = {back: A\|null}` | accepts | refuses, and the two `interface`s spelling it do not |
+| `type A = {next: B\|null}` / `type B = {back: A\|null}` | accepts | accepts, and did not |
 | `type Bad = string \| Bad` | TS2456 | refuses |
-| `const b: object = new Uint8Array(3)` | accepts | refuses |
+| `const b: object = new Uint8Array(3)` | accepts | accepts, and did not |
 
 The mechanism behind the first four is `getDeclaredTypeOfTypeAlias` in
 `internal/checker/checker.go`: it pushes a resolution marker, resolves the body
@@ -273,12 +273,19 @@ never lays out. Here the same question is how many bytes and which tag, so a
 rewrite naming itself has nothing to settle on, and the cell above is the one
 shape that answers it.
 
-Row three is not that limit and is a gap: `declare_types` reserves a layout for
-an alias only where its body `mentions_name` *itself*, so a cycle of two never
-gets one, and an `interface` beside it works because interfaces are always
-reserved. Row five is a tag question: `boxable` excludes a typed array, so
-nothing puts one in the described box, and `Array.isArray` of one is false in
-node, which is what the box would answer.
+Rows three and five were gaps rather than that limit, and both are closed.
+`declare_types` reserved a layout only where a body `mentions_name` *itself*,
+so a cycle of two never got one and the two `interface`s spelling the same
+thing worked; it now reserves for any of a file's object-literal aliases that
+reach themselves, of which naming itself is the one-element case. And `boxable`
+excluded a typed array beside an array and a record, where the reason for
+excluding those two is that they have tags of their own and a `Date[]` under
+the box would answer `Array.isArray` false: of a typed array node answers false
+already, which is what the box answers, so the exclusion was reasoning about
+the wrong thing.
+
+What is left of the table is rows one, two and four, and they are one limit
+said three ways.
 
 ## What was built getting here
 
