@@ -180,9 +180,19 @@ refuses programs `tsc` accepts, never accepts one it rejects. A program that
 wanted the looser reading gets a compile error naming the operation it did,
 which is the contract.
 
-**Unconstrained is still refused.** `T = any` with nothing to fall back to has
-no tightest type and stays the error it was, pointing at `unknown`. One of
-Hono's 58 is this shape.
+**Unconstrained is `unknown`**, which is the same sentence for a parameter with
+nothing to fall back to: the type it already has where no argument is written,
+and the one the refusal points at. `HandlerResponse<O>` is Hono's, and it is
+reached only as the constraint above rather than as a value's type.
+
+What that costs is a narrower rule than it looks. `Cell<any>` is `Cell<unknown>`
+and `Cell<string>` is a different class, so a program handing one to the other
+is refused where `tsc` allows it: `g_arg_any_narrower` pins that by name. A
+value can still not be read out of one without a test, so nothing here boxes
+that was not already boxed, and a bare `: any` on a variable, a parameter or a
+field is untouched and still the error it was. The bound is syntactic, which is
+what makes it checkable; bounding `any` at run time is a different item and
+still unbuilt.
 
 Measured: the errors from `new Hono()` went from 6 `any` refusals to 1, and
 what they were hiding is recursive conditional types, `object`, `string & {}`

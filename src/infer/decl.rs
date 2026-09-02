@@ -1828,6 +1828,13 @@ impl<'a> Infer<'a> {
                 (Some(TSType::TSAnyKeyword(_)), _, Some(c)) => {
                     in_scope(self, c, &out)
                 }
+                // The same sentence for a parameter with nothing to fall back
+                // to. What a type argument that does not matter is, when the
+                // declaration says nothing about it, is `unknown`: the type
+                // the parameter already has where no argument is written at
+                // all, and the one the refusal points at. A value that lands
+                // in one still cannot be read without a test.
+                (Some(TSType::TSAnyKeyword(_)), _, None) => Ty::Unknown,
                 (Some(w), _, _) => self.resolve(w),
                 // The same thing said as a default rather than at a use.
                 // `E extends Env = any` is a declaration declining to repeat
@@ -1838,6 +1845,7 @@ impl<'a> Infer<'a> {
                 // `tsc` rejects. 57 of the 58 such defaults Hono reaches are
                 // this shape.
                 (None, Some(TSType::TSAnyKeyword(_)), Some(c)) => in_scope(self, c, &out),
+                (None, Some(TSType::TSAnyKeyword(_)), None) => Ty::Unknown,
                 (None, Some(d), _) => in_scope(self, d, &out),
                 (None, None, Some(c)) => in_scope(self, c, &out),
                 (None, None, None) => {
