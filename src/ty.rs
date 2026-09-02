@@ -1182,6 +1182,7 @@ impl Ty {
             | Ty::Date
             | Ty::Stats
             | Ty::Dirent
+            | Ty::Dir
             | Ty::FileHandle
             | Ty::Socket
             | Ty::Listener

@@ -400,6 +400,22 @@ try {
 } catch (e) {
   console.log("dir missing:", (e as Error).message);
 }
+// Reads issued without awaiting the one before them. Node serialises them on
+// the handle and hands the entries out in call order; two pool threads on one
+// directory stream would answer the same set in whichever order they finished,
+// so a second read waits for the first rather than racing it.
+const raced = await opendir(openedDir);
+const first = raced.read();
+const second = raced.read();
+const third = raced.read();
+const inOrder: string[] = [];
+for (const pending of [first, second, third]) {
+  const one = await pending;
+  inOrder.push(one === null ? "-" : one.name);
+}
+console.log("dir in order:", inOrder.sort().join(","), inOrder.length);
+await raced.close();
+
 await rm(openedDir, { recursive: true });
 
 // The same eight numbers, promised.

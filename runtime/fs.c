@@ -590,9 +590,11 @@ typedef struct {
   // while `struct dirent` was still valid: what `readdir` answers is good
   // until the next call, and the completion runs a turn later.
   TsDir *dir;
-  char ent[256];
   int32_t ent_mode;
   int32_t ent_end;
+  // The next read waiting on this handle, which is how one directory stream
+  // stays one reader. `dest` holds the entry's name.
+  void *queued;
   // Read after the handle was closed, which is node's own error rather than a
   // syscall's and so is not an `errno` the rejection can be built from.
   int32_t closed;
@@ -2476,6 +2478,15 @@ static int entry_mode(const char *dir, const char *name, int d_type) {
 struct TsDir {
   int32_t rc;
   int32_t kind;
+  // One read at a time, and the rest in the order they were asked for. Node
+  // serialises overlapping `read()` calls on one handle and hands the entries
+  // out in call order; two pool threads on one directory stream would answer
+  // the same set in whichever order they happened to finish, and the two libcs
+  // this builds for lock the stream rather than crash, so the divergence is
+  // the order and not a fault.
+  int32_t reading;
+  void *waiting_head;
+  void *waiting_tail;
   DIR *d;
   TsString *path;
 };
@@ -2522,16 +2533,17 @@ static void dir_open_check(TsDir *d) {
 // One entry, or null at the end. `.` and `..` are skipped the way `readdir`
 // skips them, so the two surfaces answer the same set.
 static TsDirent *dir_next(TsDir *d) {
+  const char *parent = tsi_cstr(d->path);
   for (;;) {
     errno = 0;
     struct dirent *e = readdir(d->d);
     if (!e) {
-      if (errno) FS_FAIL("readdir", tsi_cstr(d->path));
+      if (errno) FS_FAIL("readdir", parent);
       return NULL;
     }
     if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-    return dirent_new(e->d_name, tsi_cstr(d->path),
-                      entry_mode(tsi_cstr(d->path), e->d_name,
+    return dirent_new(e->d_name, parent,
+                      entry_mode(parent, e->d_name,
 #ifdef DT_UNKNOWN
                                  e->d_type
 #else
@@ -2606,7 +2618,7 @@ static void dir_read_run(TsWork *w) {
       return;
     }
     if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-    snprintf(f->ent, sizeof f->ent, "%s", e->d_name);
+    f->dest = strdup(e->d_name);
     f->ent_mode = entry_mode(f->path, e->d_name,
 #ifdef DT_UNKNOWN
                              e->d_type
@@ -2618,6 +2630,10 @@ static void dir_read_run(TsWork *w) {
   }
 }
 
+// The next read waiting on this handle, defined below with the queue it pops
+// from and used by every completion that took the handle.
+static void dir_release(FsWork *f);
+
 // `dir.read()`: the entry, or `null` at the end.
 static void dir_read_done(TsWork *w) {
   FsWork *f = (FsWork *)w;
@@ -2627,9 +2643,11 @@ static void dir_read_done(TsWork *w) {
     if (f->ent_end) {
       tsi_promise_settle_ptr(f->promise, tsi_null);
     } else {
-      tsi_promise_settle_ptr(f->promise, dirent_new(f->ent, f->path, f->ent_mode));
+      tsi_promise_settle_ptr(f->promise,
+                             dirent_new(f->dest, f->path, f->ent_mode));
     }
   }
+  dir_release(f);
   ts_promise_drop(f->promise);
   fs_free(f);
 }
@@ -2644,19 +2662,58 @@ static void dir_step_done(TsWork *w) {
     if (f->ent_end) {
       tsi_promise_end(f->promise);
     } else {
-      tsi_promise_settle_ptr(f->promise, dirent_new(f->ent, f->path, f->ent_mode));
+      tsi_promise_settle_ptr(f->promise,
+                             dirent_new(f->dest, f->path, f->ent_mode));
     }
   }
+  dir_release(f);
   ts_promise_drop(f->promise);
   fs_free(f);
 }
 
-static TsPromise *dir_read(TsDir *d, void (*done)(TsWork *)) {
-  FsWork *f = fs_new(tsi_promise_for(&ts_elem_dirent));
+// The next read on this handle, or none. Called by every completion that took
+// the handle, before it lets its reference go.
+static void dir_release(FsWork *f) {
+  TsDir *d = f->dir;
+  if (!d) return;
+  FsWork *next = d->waiting_head;
+  if (!next) {
+    d->reading = 0;
+    return;
+  }
+  d->waiting_head = next->queued;
+  if (!d->waiting_head) d->waiting_tail = NULL;
+  next->queued = NULL;
+  fs_start(next, next->w.run, next->w.done);
+}
+
+// A read, either now or when the one in flight finishes. The work item carries
+// what it will run so that the queue can start it without knowing which of the
+// two completions it wanted.
+static TsPromise *dir_queue(TsDir *d, void (*run)(TsWork *),
+                            void (*done)(TsWork *), TsPromise *promise) {
+  FsWork *f = fs_new(promise);
   ts_dir_dup(d);
   f->dir = d;
   f->path = fs_dup(d->path);
-  return fs_start(f, dir_read_run, done);
+  f->w.run = run;
+  f->w.done = done;
+  if (!d->reading) {
+    d->reading = 1;
+    return fs_start(f, run, done);
+  }
+  f->queued = NULL;
+  if (d->waiting_tail) {
+    ((FsWork *)d->waiting_tail)->queued = f;
+  } else {
+    d->waiting_head = f;
+  }
+  d->waiting_tail = f;
+  return f->promise;
+}
+
+static TsPromise *dir_read(TsDir *d, void (*done)(TsWork *)) {
+  return dir_queue(d, dir_read_run, done, tsi_promise_for(&ts_elem_dirent));
 }
 
 TsPromise *ts_dir_read(TsDir *d) { return dir_read(d, dir_read_done); }
@@ -2672,12 +2729,18 @@ static void dir_close_run(TsWork *w) {
   if (closedir(h) != 0) fs_fail(f, "close", FS_ONE_PATH);
 }
 
+// Through the same queue, so a close cannot take the stream out from under a
+// read that is already on a pool thread.
+static void dir_close_done(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (!fs_rejected(f)) tsi_promise_settle_void(f->promise);
+  dir_release(f);
+  ts_promise_drop(f->promise);
+  fs_free(f);
+}
+
 TsPromise *ts_dir_close(TsDir *d) {
-  FsWork *f = fs_new(tsi_promise_for_void());
-  ts_dir_dup(d);
-  f->dir = d;
-  f->path = fs_dup(d->path);
-  return fs_start(f, dir_close_run, void_done);
+  return dir_queue(d, dir_close_run, dir_close_done, tsi_promise_for_void());
 }
 
 static void opendir_run(TsWork *w) {
