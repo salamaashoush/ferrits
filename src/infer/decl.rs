@@ -4345,6 +4345,20 @@ impl<'a> Infer<'a> {
                 self.err(f.span, "function needs a name");
                 continue;
             };
+            // A `this` parameter says what the receiver will be, and a
+            // function here has no receiver to say it about: one held in a
+            // field is a closure, and a closure carries its captures and not
+            // the object it was read from. That is the same reason `c.m` is
+            // not a value here, and giving one a receiver would be a second
+            // calling convention rather than an annotation.
+            if let Some(tp) = &f.this_param {
+                self.err(
+                    tp.span,
+                    "a `this` parameter needs a receiver, and a function held in a field \
+                     is a closure here: it carries its captures and not the object it \
+                     was read from. Write it as a method on a class",
+                );
+            }
             let local = id.name.as_str().to_string();
             // An overload signature: recorded as one of the call shapes the
             // name accepts, and deliberately not registered as a function.

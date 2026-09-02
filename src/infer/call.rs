@@ -2502,7 +2502,7 @@ impl<'a> Infer<'a> {
                     format!("{what} takes {}..{} argument(s)", sig.min_args, sig.params.len()),
                 );
             }
-            return self.tc_call_args(c, &sig.params, sig.ret, &what);
+            return self.tc_call_args_min(c, &sig.params, sig.min_args, sig.ret, &what);
         }
         if matches!(&c.callee, Expression::Super(_)) {
             // `super(...)` runs the base constructor on the same object.
@@ -2585,7 +2585,7 @@ impl<'a> Infer<'a> {
                         format!("{what} takes {}..{} argument(s)", sg.min_args, sg.params.len()),
                     );
                 }
-                return self.tc_call_args(c, &sg.params, sg.ret, &what);
+                return self.tc_call_args_min(c, &sg.params, sg.min_args, sg.ret, &what);
             }
             if let Some(g) = self.global_name(&m.object) {
                 // The table is the inventory of the whole surface, including
@@ -3690,7 +3690,12 @@ impl<'a> Infer<'a> {
         if callee.is_opt() && !c.optional {
             self.err(c.span, "this value may be null; narrow it before calling");
         }
-        let ret = self.tc_call_args(c, &ft.params, ft.ret.clone(), "this function");
+        // A function *type* carries no minimum: `b?: string` and
+        // `b: string | undefined` are one type here, so what a value of it
+        // accepts is every parameter it declares. A signature knows better and
+        // says so; this is all a type can.
+        let ret =
+            self.tc_call_args_min(c, &ft.params, ft.params.len(), ft.ret.clone(), "this function");
         if c.optional && callee.is_opt() { ret.opt() } else { ret }
     }
 
@@ -4002,17 +4007,27 @@ impl<'a> Infer<'a> {
         Some(out)
     }
 
-    fn tc_call_args(
+    /// `least` is the fewest arguments the callee accepts, which is not always
+    /// `params.len()`: a parameter with a default or a `?` may be left off. A
+    /// caller that has no signature to read it from passes the full count,
+    /// which is what an exact check was.
+    fn tc_call_args_min(
         &mut self,
         c: &'a CallExpression<'a>,
         params: &[Ty],
+        least: usize,
         ret: Ty,
         what: &str,
     ) -> Ty {
-        if c.arguments.len() != params.len() {
+        if c.arguments.len() < least || c.arguments.len() > params.len() {
+            let bound = if least == params.len() {
+                format!("{}", params.len())
+            } else {
+                format!("{least}..{}", params.len())
+            };
             self.err(
                 c.span,
-                format!("{what} expects {} argument(s), got {}", params.len(), c.arguments.len()),
+                format!("{what} expects {bound} argument(s), got {}", c.arguments.len()),
             );
         }
         for (arg, want) in c.arguments.iter().zip(params) {

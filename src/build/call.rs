@@ -409,6 +409,7 @@ impl<'a> Builder<'a> {
                 };
                 let mut args = vec![Operand::Copy(Place::Local(this))];
                 args.extend(self.args_for(c, &sig)?);
+                self.pad_and_count(&mut args, &sig, c.arguments.len());
                 let rv = self.user_call(sig.ll_name.clone(), args, ty.clone(), repr);
                 return Ok((rv, ty, repr));
             }
@@ -754,6 +755,7 @@ impl<'a> Builder<'a> {
             };
             let mut args = vec![recv];
             args.extend(self.args_for(c, &sig)?);
+            self.pad_and_count(&mut args, &sig, c.arguments.len());
             let rv = self.user_call(sig.ll_name.clone(), args, ty.clone(), repr);
             return Ok((rv, ty, repr));
         }
@@ -1106,6 +1108,25 @@ impl<'a> Builder<'a> {
         Ok((rv, ty, repr))
     }
 
+    /// Fill in the parameters a call left off and append the count.
+    ///
+    /// A body with a default or an optional parameter takes one more argument
+    /// than it declares: the number that actually arrived, which is what
+    /// decides whether each default runs. `call_free` did this and the three
+    /// method paths did not, so the callee read its count from whatever
+    /// followed the arguments on the stack. `c.m(1, "x")` on a method whose
+    /// second parameter is optional answered as though the second had been
+    /// left off, which is a wrong answer rather than a refusal.
+    fn pad_and_count(&mut self, args: &mut Vec<Operand>, sig: &FnSig, given: usize) {
+        if sig.rest || sig.params.len() <= sig.min_args {
+            return;
+        }
+        for (t, r) in sig.params.iter().zip(&sig.param_repr).skip(given) {
+            args.push(zero_of(t, *r));
+        }
+        args.push(Operand::Const(Const::Int(given as i64)));
+    }
+
     /// A call to a top-level function: arguments coerced to the
     /// representation it was compiled with, and the count appended when it has
     /// defaults for the callee to fill in.
@@ -1117,13 +1138,8 @@ impl<'a> Builder<'a> {
         repr: Repr,
     ) -> R<(RValue, Ty, Repr)> {
         let mut args = self.args_for(c, sig)?;
-        if !sig.rest && sig.params.len() > sig.min_args {
-            let given = c.arguments.len();
-            for (t, r) in sig.params.iter().zip(&sig.param_repr).skip(given) {
-                args.push(zero_of(t, *r));
-            }
-            args.push(Operand::Const(Const::Int(given as i64)));
-        }
+        let given = c.arguments.len();
+        self.pad_and_count(&mut args, sig, given);
         // An async generator is the exception: what the call answers with is
         // the state machine, not a promise of the body's return type, and the
         // analysis already recorded that.
@@ -2392,6 +2408,7 @@ impl<'a> Builder<'a> {
                 };
                 let mut args = vec![recv.clone()];
                 args.extend(self.args_for(c, &sig)?);
+                self.pad_and_count(&mut args, &sig, c.arguments.len());
                 let member = VSlot::Method(prop);
                 let func = match self.virtual_slot(name, &member) {
                     Some(slot) => Callee::Virtual { recv, class: name.clone(), slot },
