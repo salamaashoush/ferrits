@@ -244,11 +244,7 @@ impl<'a> Builder<'a> {
                 _ => match other {
                     Some(k) => k,
                     None => {
-                        return err(
-                            self.file,
-                            n.span,
-                            "this `new` form is not supported yet in the MIR builder",
-                        )
+                        return err(self.file, n.span, unknown_new(&n.callee))
                     }
                 },
             },
@@ -1349,4 +1345,28 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+}
+
+/// The sentence a `new` naming no class this compiler has answers with.
+///
+/// It used to read "this `new` form is not supported yet in the MIR builder",
+/// which names a stage of this compiler rather than anything the program
+/// wrote: `new Temporal.PlainDate` read as an internal failure rather than as
+/// the missing class it is. The contract is that an unsupported construct is a
+/// compile error naming it.
+///
+/// `unknown class` is the phrasing the rest of the builder already uses for
+/// this, in `assign.rs`, `member.rs` and `lower/json.rs`, so a reader meets one
+/// sentence for one condition rather than two.
+fn unknown_new(callee: &Expression<'_>) -> String {
+    match callee {
+        Expression::Identifier(id) => format!("unknown class `{}`", id.name),
+        Expression::StaticMemberExpression(m) => match &m.object {
+            Expression::Identifier(o) => {
+                format!("unknown class `{}.{}`", o.name, m.property.name)
+            }
+            _ => format!("unknown class `{}`", m.property.name),
+        },
+        _ => "this `new` names no class this compiler has".to_string(),
+    }
 }

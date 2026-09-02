@@ -8,6 +8,9 @@ from collections import Counter
 
 import editions
 
+# A proposal with more members than this is tallied rather than listed.
+LIST_AT_MOST = 12
+
 
 def counts_line(counts):
     return (f"{counts['built']} built, {counts['declared']} declared, "
@@ -82,12 +85,19 @@ def write(path, engines, members, results, syntax):
             done = sum(1 for _, v in rows if v == "built")
             w(f"### {proposal} — {done} of {len(rows)}")
             w("")
-            # A proposal none of which is here says so once. Temporal is 243
-            # members and one answer, and writing it out a line at a time
-            # would bury every other proposal in the document.
-            one = {v for _, v in rows}
-            if len(rows) > 12 and len(one) == 1:
-                w(f"All {len(rows)} members {one.pop()}.")
+            # A large proposal is tallied rather than listed. Temporal is 243
+            # members and nearly one answer, and writing it out a line at a
+            # time buries every other proposal in the document. What is still
+            # named is what someone has already decided about, which is the
+            # part a reader is looking for; the rest is in `Every surface`.
+            if len(rows) > LIST_AT_MOST:
+                tally = Counter(v for _, v in rows)
+                w(", ".join(f"{n} {v}" for v, n in tally.most_common()) + ".")
+                named = [(q, v) for q, v in rows if v in ("built", "declared")]
+                if named:
+                    w("")
+                    for q, verdict in named:
+                        w(f"- `{q}` {verdict}")
             else:
                 for q, verdict in rows:
                     w(f"- `{q}` {verdict}")
