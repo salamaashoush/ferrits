@@ -228,6 +228,68 @@ fn stat_or_lstat<'a>(
     Ok((rv, out, cx.repr))
 }
 
+/// `mkdir(path, { recursive, mode })` and `rm(path, { recursive, force })`,
+/// promised. The flags are read at the call for the reason the sync half's
+/// are: each picks between behaviours the runtime has.
+pub fn mkdir_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path_of(b, &cx, cx.name())?;
+    let opts = arg_at(&cx, 1);
+    let recursive = b.literal_flag(opts, "recursive", cx.span)?;
+    let mode = b
+        .option_num(opts, "mode", cx.span)?
+        .unwrap_or(Operand::Const(Const::F64(511f64.to_bits())));
+    let out = Ty::Promise(Box::new(Ty::Void));
+    let rv = b.rt_call(
+        "ts_mkdir_async",
+        vec![path, Operand::Const(Const::Bool(recursive)), mode],
+        out.clone(),
+        Repr::F64,
+    );
+    Ok((rv, out, Repr::F64))
+}
+
+pub fn rm_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path_of(b, &cx, cx.name())?;
+    let opts = arg_at(&cx, 1);
+    let recursive = b.literal_flag(opts, "recursive", cx.span)?;
+    let force = b.literal_flag(opts, "force", cx.span)?;
+    let out = Ty::Promise(Box::new(Ty::Void));
+    // The `1` is `RM_DIR` in `src/api/fs_promises.rs`: which of node's own
+    // errors a directory raises, the syscall having none to give.
+    let rv = b.rt_call(
+        "ts_rm_async",
+        vec![
+            path,
+            Operand::Const(Const::Int(1)),
+            Operand::Const(Const::Bool(recursive)),
+            Operand::Const(Const::Bool(force)),
+        ],
+        out.clone(),
+        Repr::F64,
+    );
+    Ok((rv, out, Repr::F64))
+}
+
+/// `readdir(path, { recursive, withFileTypes })`, promised.
+pub fn readdir_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path_of(b, &cx, cx.name())?;
+    let opts = arg_at(&cx, 1);
+    let recursive = b.literal_flag(opts, "recursive", cx.span)?;
+    let typed = b.literal_flag(opts, "withFileTypes", cx.span)?;
+    let out = cx.ty.clone();
+    let rv = b.rt_call(
+        "ts_readdir_async",
+        vec![
+            path,
+            Operand::Const(Const::Bool(recursive)),
+            Operand::Const(Const::Bool(typed)),
+        ],
+        out.clone(),
+        Repr::F64,
+    );
+    Ok((rv, out, Repr::F64))
+}
+
 /// `rmSync(path, { recursive, force })`, whose two flags are read at the call
 /// for the same reason: each picks between behaviours rather than being
 /// carried into one.

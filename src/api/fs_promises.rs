@@ -37,13 +37,15 @@ members! {
         fn unlink(Str) -> (Promise<Void>) = Lower::Rt("ts_unlink_async", &[At(0)]);
         // Not `unlink` under another name: node stats first, so a missing path
         // is reported against `lstat`, and a directory is refused with an
-        // error of node's own rather than the syscall's.
-        fn rm(Str) -> (Promise<Void>) =
-            Lower::Rt("ts_rm_async", &[At(0), Const(I(RM_DIR))]);
+        // error of node's own rather than the syscall's. The two flags are read
+        // at the call for the reason the sync half's are: each picks between
+        // behaviours rather than being carried into one.
+        opt1 rm(Str, Opts) -> (Promise<Void>) =
+            Lower::Custom(crate::build::lower::fs::rm_async);
         fn rmdir(Str) -> (Promise<Void>) = Lower::Rt("ts_rmdir_async", &[At(0)]);
-        // Without `recursive` node reports EEXIST rather than swallowing it,
-        // which is where this differs from `mkdirSync` in `fs`.
-        fn mkdir(Str) -> (Promise<Void>) = Lower::Rt("ts_mkdir_async", &[At(0)]);
+        // Without `recursive` node reports EEXIST rather than swallowing it.
+        opt1 mkdir(Str, Opts) -> (Promise<Void>) =
+            Lower::Custom(crate::build::lower::fs::mkdir_async);
         fn access(Str) -> (Promise<Void>) = Lower::Rt("ts_access_async", &[At(0)]);
         fn rename(Str, Str) -> (Promise<Void>) =
             Lower::Rt("ts_rename_async", &[At(0), At(1)]);
@@ -56,8 +58,9 @@ members! {
         // Node's order, which is `scandir`'s: the names are sorted with
         // `strcmp` rather than handed back in the order the directory kept
         // them, and the error names `scandir` for the same reason.
-        fn readdir(Str) -> (Promise<[Str]>) =
-            Lower::Rt("ts_readdir_async", &[At(0)]);
+        // The same two options as the sync half, and the same walk under them.
+        opt1 readdir(Str, Opts) -> _ from readdir_ty =
+            Lower::Custom(crate::build::lower::fs::readdir_async);
 
         // The metadata half. `lstat` is the same call with the link followed
         // or not, which is one flag.
@@ -135,4 +138,16 @@ fn read_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 fn write_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     super::fs::write_data(r, "writeFile")?;
     Ok(Ty::Promise(Box::new(Ty::Void)))
+}
+
+/// What `readdir` answers, which is `readdirSync`'s answer in a promise.
+fn readdir_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    if r.args().is_empty() {
+        return Err("`readdir` needs a path".into());
+    }
+    let elem = match r.written_opt(1, "withFileTypes").as_deref() {
+        Some("true") => Ty::Dirent,
+        _ => Ty::Str,
+    };
+    Ok(Ty::Promise(Box::new(Ty::Array(Box::new(elem)))))
 }

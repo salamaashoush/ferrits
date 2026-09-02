@@ -356,6 +356,9 @@ typedef struct {
   // bytes. See `ts_write_file_async` for why that is safe and why nothing else
   // here does it.
   TsString *payload;
+  // What a `readdir` walked, which the completion turns into names or into
+  // `Dirent`s. Plain memory the pool thread filled, freed with the work.
+  void *walked;
   // The same, for a write whose data is a typed array rather than a string.
   // A `TsArray` has no rope to flatten first, so there is nothing to prepare;
   // what holds is the same rule, that the pool thread reads its bytes and
@@ -397,6 +400,22 @@ typedef struct {
   enum FsForm form;
 } FsWork;
 
+// Defined with the sync half further down and used by both, so that there is
+// one recursive delete, one recursive make and one in-kernel copy rather than
+// a second of each on the pool thread.
+static int copy_bytes(int in, int out, off_t size);
+static void rm_tree(const char *p);
+static int mkdir_p(const char *p, mode_t mode);
+
+// What a `readdir` walked. Defined with the walk further down and named here
+// because the work carries one and `fs_free` gives it back.
+typedef struct DirList DirList;
+static DirList *dirlist_new(void);
+static void dirlist_free(DirList *l);
+static int walk_dir(const char *root, int recursive, DirList *out);
+static TsArray *dirlist_names(const DirList *l);
+static TsArray *dirlist_dirents(const DirList *l);
+
 // Called on the loop thread, which is where the payload's reference has to go
 // back.
 static void fs_free(FsWork *f) {
@@ -406,6 +425,10 @@ static void fs_free(FsWork *f) {
   free(f->dest);
   if (f->data) tsi_big_free(f->data, (size_t)f->len + 1);
   if (f->payload) ts_str_drop(f->payload);
+  if (f->walked) {
+    dirlist_free(f->walked);
+    free(f->walked);
+  }
   if (f->bytes) ts_array_drop(f->bytes);
   if (f->enc) ts_str_drop(f->enc);
   if (f->handle) ts_fh_drop(f->handle);
@@ -814,26 +837,38 @@ TsPromise *ts_unlink_async(TsString *path) {
 // `rm` is not `unlink` with another name: node stats first, so a missing path
 // is reported against `lstat`, and a directory without `recursive` is an error
 // of node's own rather than the one the syscall would have given.
+// `recursive` travels as `append` and `force` as `nofollow`, both being spare
+// flags on the work. The sync half's tree walk is what does the deleting, so
+// there is one recursive delete here rather than two.
 static void rm_run(TsWork *w) {
   FsWork *f = (FsWork *)w;
   struct stat st;
   if (lstat(f->path, &st) != 0) {
+    if (f->nofollow && errno == ENOENT) return;
     fs_fail(f, "lstat", FS_ONE_PATH);
     return;
   }
   if (S_ISDIR(st.st_mode)) {
-    f->err = EISDIR;
-    f->call = "rm";
-    f->form = FS_RM_DIR;
+    if (!f->append) {
+      f->err = EISDIR;
+      f->call = "rm";
+      f->form = FS_RM_DIR;
+      return;
+    }
+    rm_tree(f->path);
     return;
   }
-  if (unlink(f->path) != 0) fs_fail(f, "unlink", FS_ONE_PATH);
+  if (unlink(f->path) != 0 && !(f->nofollow && errno == ENOENT))
+    fs_fail(f, "unlink", FS_ONE_PATH);
 }
 
-TsPromise *ts_rm_async(TsString *path, int64_t on_dir) {
+TsPromise *ts_rm_async(TsString *path, int64_t on_dir, int32_t recursive,
+                       int32_t force) {
   FsWork *f = fs_new(tsi_promise_for_void());
   f->path = fs_dup(path);
   f->on_dir = (int32_t)on_dir;
+  f->append = recursive;
+  f->nofollow = force;
   return fs_start(f, rm_run, void_done);
 }
 
@@ -852,12 +887,19 @@ TsPromise *ts_rmdir_async(TsString *path) {
 // so this does not take the flag `mkdirSync` does.
 static void mkdir_run(TsWork *w) {
   FsWork *f = (FsWork *)w;
-  if (mkdir(f->path, 0777) != 0) fs_fail(f, "mkdir", FS_ONE_PATH);
+  mode_t m = (mode_t)f->a;
+  if (f->append) {
+    if (mkdir_p(f->path, m) != 0) fs_fail(f, "mkdir", FS_ONE_PATH);
+    return;
+  }
+  if (mkdir(f->path, m) != 0) fs_fail(f, "mkdir", FS_ONE_PATH);
 }
 
-TsPromise *ts_mkdir_async(TsString *path) {
+TsPromise *ts_mkdir_async(TsString *path, int32_t recursive, double mode) {
   FsWork *f = fs_new(tsi_promise_for_void());
   f->path = fs_dup(path);
+  f->append = recursive;
+  f->a = mode;
   return fs_start(f, mkdir_run, void_done);
 }
 
@@ -891,8 +933,6 @@ TsPromise *ts_rename_async(TsString *from, TsString *to) {
 // which is what node's `copyFile` promises, and the bytes go through
 // `copy_bytes` so that the in-kernel copy is tried here too. This used to be
 // its own read and write loop at `0666`.
-// Defined with the sync half below, and used by both.
-static int copy_bytes(int in, int out, off_t size);
 
 static void copy_run(TsWork *w) {
   FsWork *f = (FsWork *)w;
@@ -928,82 +968,48 @@ TsPromise *ts_copy_file_async(TsString *from, TsString *to) {
 
 // ----------------------------------------------------------------- readdir
 
-// Node's order, which is not the directory's: libuv reads a directory through
-// `scandir` and sorts with `strcmp`, and that sort is why the error names
-// `scandir` rather than `readdir`.
-static int name_cmp(const void *a, const void *b) {
-  const char *const *x = a;
-  const char *const *y = b;
-  return strcmp(*x, *y);
-}
-
+// The pool thread walks; the completion builds. Which of the two shapes it
+// builds is `f->raw`, reused here as "answer `Dirent`s": both halves of
+// `readdir` take the same two options and the walk is the same walk, so this
+// is the same code the sync half runs with a different consumer at the end.
 static void readdir_run(TsWork *w) {
   FsWork *f = (FsWork *)w;
-  DIR *d = opendir(f->path);
-  if (!d) {
-    fs_fail(f, "scandir", FS_ONE_PATH);
-    return;
-  }
-  size_t cap = 16;
-  char **names = malloc(cap * sizeof *names);
-  if (!names) {
+  DirList *l = dirlist_new();
+  if (!l) {
     f->err = ENOMEM;
     f->call = "scandir";
     f->form = FS_ONE_PATH;
-    closedir(d);
     return;
   }
-  size_t n = 0;
-  struct dirent *e;
-  errno = 0;
-  while ((e = readdir(d))) {
-    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-    if (n == cap) {
-      size_t next = cap * 2;
-      char **bigger = realloc(names, next * sizeof *names);
-      if (!bigger) {
-        f->err = ENOMEM;
-        f->call = "scandir";
-        f->form = FS_ONE_PATH;
-        break;
-      }
-      names = bigger;
-      cap = next;
-    }
-    names[n] = strdup(e->d_name);
-    if (!names[n]) {
-      f->err = ENOMEM;
-      f->call = "scandir";
-      f->form = FS_ONE_PATH;
-      break;
-    }
-    n++;
-    errno = 0;
+  int err = walk_dir(f->path, f->append, l);
+  if (err) {
+    dirlist_free(l);
+    free(l);
+    f->err = err;
+    f->call = "scandir";
+    f->form = FS_ONE_PATH;
+    return;
   }
-  if (!f->err && errno) fs_fail(f, "scandir", FS_ONE_PATH);
-  closedir(d);
-  qsort(names, n, sizeof *names, name_cmp);
-  f->names = names;
-  f->count = (int64_t)n;
+  f->walked = l;
 }
 
 static void readdir_done(TsWork *w) {
   FsWork *f = (FsWork *)w;
   if (!fs_rejected(f)) {
-    TsArray *out = ts_array_new(8, 0, &ts_elem_str);
-    for (int64_t i = 0; i < f->count; i++) {
-      TsString *s = ts_str_new_lit(f->names[i]);
-      memcpy(ts_array_push_slot(out), &s, 8);
-    }
+    TsArray *out = f->raw ? dirlist_dirents(f->walked) : dirlist_names(f->walked);
     tsi_promise_settle_array(f->promise, out);
   }
   ts_promise_drop(f->promise);
   fs_free(f);
 }
 
-TsPromise *ts_readdir_async(TsString *path) {
+// `recursive` travels as `append` and `withFileTypes` as `raw`, both being
+// spare flags on the work rather than two more fields for one call.
+TsPromise *ts_readdir_async(TsString *path, int32_t recursive, int32_t types) {
   FsWork *f = fs_new(tsi_promise_for_array());
   f->path = fs_dup(path);
+  f->append = recursive;
+  f->raw = types;
   return fs_start(f, readdir_run, readdir_done);
 }
 
@@ -1883,50 +1889,13 @@ static DirEntry *dir_entries(const char *p, size_t *out_n, int *err) {
   return out;
 }
 
-// `{ recursive: true }`, which node walks **breadth first**: the whole of one
-// level in sorted order, then the whole of the next, and every name carries the
-// path it was found under relative to where the walk started. Depth first would
-// answer the same set in a different order, and the order is observable.
-static void readdir_deep(TsArray *out, const char *root, const char *prefix,
-                         int *err) {
-  char here[4096];
-  if (prefix[0]) snprintf(here, sizeof here, "%s/%s", root, prefix);
-  else snprintf(here, sizeof here, "%s", root);
-  size_t n = 0;
-  DirEntry *names = dir_entries(here, &n, err);
-  if (!names) return;
-  // The directories at this level, kept for the next pass so that the whole of
-  // this one is answered first.
-  char **deeper = malloc(n ? n * sizeof *deeper : 1);
-  size_t deep = 0;
-  for (size_t i = 0; i < n; i++) {
-    char rel[4096];
-    if (prefix[0]) snprintf(rel, sizeof rel, "%s/%s", prefix, names[i].name);
-    else snprintf(rel, sizeof rel, "%s", names[i].name);
-    TsString *str = ts_str_new_lit(rel);
-    memcpy(ts_array_push_slot(out), &str, 8);
-    // A symbolic link to a directory is a name and not a level: following one
-    // is how a walk finds a cycle. `entry_mode` reports the link itself for
-    // the same reason `lstat` would.
-    if (deeper && S_ISDIR(entry_mode(here, names[i].name, names[i].type))) {
-      deeper[deep] = strdup(rel);
-      if (deeper[deep]) deep++;
-    }
-  }
-  entries_free(names, n);
-  for (size_t i = 0; i < deep; i++) {
-    if (!*err) readdir_deep(out, root, deeper[i], err);
-    free(deeper[i]);
-  }
-  free(deeper);
-}
-
 // The kind of one entry, from `readdir` where the filesystem filled it in and
 // from `lstat` where it did not. `DT_UNKNOWN` is not rare enough to ignore:
-// some filesystems answer it for everything.
+// some filesystems answer it for everything, and one `lstat` for that entry is
+// what fills the gap.
 static int entry_mode(const char *dir, const char *name, int d_type) {
   switch (d_type) {
-#ifdef DT_DIR
+#ifdef DT_UNKNOWN
     case DT_DIR: return S_IFDIR;
     case DT_REG: return S_IFREG;
     case DT_LNK: return S_IFLNK;
@@ -1944,114 +1913,177 @@ static int entry_mode(const char *dir, const char *name, int d_type) {
   return st.st_mode & S_IFMT;
 }
 
-// One directory's entries as `Dirent`s, sorted the way the names are. The two
-// walks below share it, and the recursive one carries the directory each entry
-// was found in rather than folding it into the name: node puts the path on
-// `parentPath` and leaves `name` bare.
-static void dirent_level(TsArray *out, const char *dir, char ***dirs,
-                         size_t *dirs_n, int *err) {
+// The walk both halves of `readdir` share, in every shape it takes.
+//
+// One list of entries, filled breadth first, which is node's order under
+// `{ recursive: true }`: the whole of one level sorted, then the whole of the
+// next. Depth first answers the same set in a different order and the order is
+// observable. Each entry keeps the directory it was found in as well as its
+// name, because that is what a `Dirent` carries and what the string form folds
+// into a relative path.
+//
+// Plain memory, so a pool thread may fill it: the counted values both
+// completions build are built from it afterwards, on the thread that may.
+typedef struct {
+  char *name;
+  char *parent;
+  char *rel;
+  int mode;
+} Walked;
+
+struct DirList {
+  Walked *at;
+  size_t n, cap;
+};
+
+// Allocated through here because the work carries one and the struct is not
+// complete where that happens.
+static DirList *dirlist_new(void) {
+  return calloc(1, sizeof(DirList));
+}
+
+static void dirlist_free(DirList *l) {
+  for (size_t i = 0; i < l->n; i++) {
+    free(l->at[i].name);
+    free(l->at[i].parent);
+    free(l->at[i].rel);
+  }
+  free(l->at);
+  l->at = NULL;
+  l->n = l->cap = 0;
+}
+
+static int dirlist_push(DirList *l, const char *name, const char *parent,
+                        const char *rel, int mode) {
+  if (l->n == l->cap) {
+    size_t next = l->cap ? l->cap * 2 : 16;
+    Walked *bigger = realloc(l->at, next * sizeof *bigger);
+    if (!bigger) return 0;
+    l->at = bigger;
+    l->cap = next;
+  }
+  Walked *w = &l->at[l->n];
+  w->name = strdup(name);
+  w->parent = strdup(parent);
+  w->rel = strdup(rel);
+  w->mode = mode;
+  if (!w->name || !w->parent || !w->rel) {
+    free(w->name);
+    free(w->parent);
+    free(w->rel);
+    return 0;
+  }
+  l->n++;
+  return 1;
+}
+
+// One level. A directory found here is queued rather than descended into, so
+// the whole of this level is answered before any of the next.
+static void walk_level(DirList *out, const char *root, const char *prefix,
+                       DirList *queue, int recursive, int *err) {
+  char here[4096];
+  if (prefix[0]) snprintf(here, sizeof here, "%s/%s", root, prefix);
+  else snprintf(here, sizeof here, "%s", root);
   size_t n = 0;
-  DirEntry *names = dir_entries(dir, &n, err);
+  DirEntry *names = dir_entries(here, &n, err);
   if (!names) return;
   for (size_t i = 0; i < n; i++) {
-    int mode = entry_mode(dir, names[i].name, names[i].type);
-    TsDirent *d = dirent_new(names[i].name, dir, mode);
-    memcpy(ts_array_push_slot(out), &d, 8);
-    if (dirs && S_ISDIR(mode)) {
-      char full[4096];
-      snprintf(full, sizeof full, "%s/%s", dir, names[i].name);
-      char **bigger = realloc(*dirs, (*dirs_n + 1) * sizeof **dirs);
-      if (bigger) {
-        *dirs = bigger;
-        (*dirs)[*dirs_n] = strdup(full);
-        if ((*dirs)[*dirs_n]) (*dirs_n)++;
-      }
+    char rel[4096];
+    if (prefix[0]) snprintf(rel, sizeof rel, "%s/%s", prefix, names[i].name);
+    else snprintf(rel, sizeof rel, "%s", names[i].name);
+    int mode = entry_mode(here, names[i].name, names[i].type);
+    if (!dirlist_push(out, names[i].name, here, rel, mode)) {
+      *err = ENOMEM;
+      break;
+    }
+    // A symbolic link to a directory is a name and not a level: following one
+    // is how a walk finds a cycle. `entry_mode` reports the link itself, which
+    // is what `lstat` would.
+    if (recursive && S_ISDIR(mode) && !dirlist_push(queue, "", "", rel, mode)) {
+      *err = ENOMEM;
+      break;
     }
   }
   entries_free(names, n);
 }
 
+static int walk_dir(const char *root, int recursive, DirList *out) {
+  int err = 0;
+  DirList queue = {NULL, 0, 0};
+  walk_level(out, root, "", &queue, recursive, &err);
+  for (size_t at = 0; !err && at < queue.n; at++) {
+    walk_level(out, root, queue.at[at].rel, &queue, recursive, &err);
+  }
+  dirlist_free(&queue);
+  return err;
+}
+
+// The two things a walk is answered as. Both are counted, so both are built on
+// the thread that may build one.
+static TsArray *dirlist_names(const DirList *l) {
+  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  for (size_t i = 0; i < l->n; i++) {
+    TsString *s = ts_str_new_lit(l->at[i].rel);
+    memcpy(ts_array_push_slot(out), &s, 8);
+  }
+  return out;
+}
+
+static TsArray *dirlist_dirents(const DirList *l) {
+  TsArray *out = ts_array_new(8, 0, &ts_elem_dirent);
+  for (size_t i = 0; i < l->n; i++) {
+    TsDirent *d = dirent_new(l->at[i].name, l->at[i].parent, l->at[i].mode);
+    memcpy(ts_array_push_slot(out), &d, 8);
+  }
+  return out;
+}
+
 TsArray *ts_readdir_types(TsString *path, int32_t recursive) {
   const char *p = tsi_cstr(path);
-  TsArray *out = ts_array_new(8, 0, &ts_elem_dirent);
-  int err = 0;
-  char **dirs = NULL;
-  size_t dirs_n = 0, at = 0;
-  dirent_level(out, p, recursive ? &dirs : NULL, &dirs_n, &err);
-  // Breadth first, which is node's order: the queue is walked in the order it
-  // was filled, and each level appends the next.
-  while (!err && at < dirs_n) {
-    char *dir = dirs[at++];
-    dirent_level(out, dir, &dirs, &dirs_n, &err);
-  }
-  for (size_t i = 0; i < dirs_n; i++) free(dirs[i]);
-  free(dirs);
+  DirList l = {NULL, 0, 0};
+  int err = walk_dir(p, recursive, &l);
   if (err) {
-    ts_array_drop(out);
+    dirlist_free(&l);
     fs_throw(err, "scandir", FS_ONE_PATH, p, NULL);
   }
+  TsArray *out = dirlist_dirents(&l);
+  dirlist_free(&l);
   return out;
 }
 
 TsArray *ts_readdir(TsString *path, int32_t recursive) {
   const char *p = tsi_cstr(path);
-  if (recursive) {
-    TsArray *out = ts_array_new(8, 0, &ts_elem_str);
-    int err = 0;
-    readdir_deep(out, p, "", &err);
-    if (err) {
-      ts_array_drop(out);
-      fs_throw(err, "scandir", FS_ONE_PATH, p, NULL);
-    }
-    return out;
-  }
-  DIR *d = opendir(p);
-  // Node's `readdirSync` reports against `scandir`, which is what libuv calls.
-  if (!d) FS_FAIL("scandir", p);
-  size_t cap = 16, n = 0;
-  char **names = malloc(cap * sizeof *names);
-  if (!names) {
-    closedir(d);
-    fs_throw(ENOMEM, "scandir", FS_ONE_PATH, p, NULL);
-  }
-  struct dirent *e;
-  errno = 0;
-  while ((e = readdir(d))) {
-    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-    if (n == cap) {
-      char **bigger = realloc(names, cap * 2 * sizeof *names);
-      if (!bigger) break;
-      names = bigger;
-      cap *= 2;
-    }
-    names[n] = strdup(e->d_name);
-    if (!names[n]) break;
-    n++;
-    errno = 0;
-  }
-  int err = errno;
-  closedir(d);
+  DirList l = {NULL, 0, 0};
+  int err = walk_dir(p, recursive, &l);
   if (err) {
-    for (size_t i = 0; i < n; i++) free(names[i]);
-    free(names);
+    dirlist_free(&l);
     fs_throw(err, "scandir", FS_ONE_PATH, p, NULL);
   }
-  // Node's order, which is not the directory's: libuv sorts the names with
-  // `strcmp`, so handing back the order the filesystem stored them in is a
-  // different line on another machine.
-  qsort(names, n, sizeof *names, name_cmp);
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
-  for (size_t i = 0; i < n; i++) {
-    TsString *s = ts_str_new_lit(names[i]);
-    memcpy(ts_array_push_slot(out), &s, 8);
-    free(names[i]);
-  }
-  free(names);
+  TsArray *out = dirlist_names(&l);
+  dirlist_free(&l);
   return out;
 }
 
 // `mkdirSync(path, { recursive })`. Without the flag node reports EEXIST
 // rather than swallowing it, which is what this used to do unconditionally.
+// Every missing parent, then the path itself. Shared with the promise half,
+// which used to make only the leaf and so could not take `recursive` at all.
+static int mkdir_p(const char *p, mode_t mode) {
+  char buf[4096];
+  if (snprintf(buf, sizeof buf, "%s", p) >= (int)sizeof buf) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  for (char *c = buf + 1; *c; c++) {
+    if (*c != '/') continue;
+    *c = 0;
+    if (mkdir(buf, mode) != 0 && errno != EEXIST) return -1;
+    *c = '/';
+  }
+  if (mkdir(buf, mode) != 0 && errno != EEXIST) return -1;
+  return 0;
+}
+
 void ts_mkdir(TsString *path, int32_t recursive, double mode) {
   const char *p = tsi_cstr(path);
   // Node's own default, and it is a default rather than the mode: `mkdir`
@@ -2062,16 +2094,7 @@ void ts_mkdir(TsString *path, int32_t recursive, double mode) {
     if (mkdir(p, m) != 0) FS_FAIL("mkdir", p);
     return;
   }
-  char buf[4096];
-  if (snprintf(buf, sizeof buf, "%s", p) >= (int)sizeof buf)
-    fs_throw(ENAMETOOLONG, "mkdir", FS_ONE_PATH, p, NULL);
-  for (char *c = buf + 1; *c; c++) {
-    if (*c != '/') continue;
-    *c = 0;
-    if (mkdir(buf, m) != 0 && errno != EEXIST) FS_FAIL("mkdir", p);
-    *c = '/';
-  }
-  if (mkdir(buf, m) != 0 && errno != EEXIST) FS_FAIL("mkdir", p);
+  if (mkdir_p(p, m) != 0) FS_FAIL("mkdir", p);
 }
 
 void ts_unlink(TsString *path) {

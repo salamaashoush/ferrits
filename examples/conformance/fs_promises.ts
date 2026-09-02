@@ -90,6 +90,23 @@ await mkdir(dir + "/nested");
 await writeFile(dir + "/nested/inner.txt", "in");
 console.log("nested:", await readFile(dir + "/nested/inner.txt", "utf8"));
 
+// The options the promise half took none of, where the sync half took all
+// three: every missing parent, a mode, and a walk that answers what each name
+// is rather than only what it is called.
+await mkdir(dir + "/deep/a/b", { recursive: true, mode: 0o750 });
+console.log("recursive mkdir:", (await stat(dir + "/deep/a/b")).isDirectory());
+await writeFile(dir + "/deep/one.txt", "1");
+await writeFile(dir + "/deep/a/two.txt", "2");
+console.log("walk:", (await readdir(dir + "/deep", { recursive: true })).join(","));
+const kinds = await readdir(dir + "/deep", { withFileTypes: true });
+console.log("kinds:", kinds.map((e) => `${e.name}:${e.isDirectory() ? "d" : "f"}`).join(","));
+console.log("parent:", kinds.every((e) => e.parentPath === dir + "/deep"));
+// And `rm` with the two flags, which is what deletes the tree just made.
+await rm(dir + "/deep", { recursive: true });
+console.log("gone:", (await readdir(dir)).includes("deep"));
+await rm(dir + "/never-was", { force: true });
+console.log("force on a missing path is not an error");
+
 // The bytes, which is what node answers where nothing said how to read them,
 // and what it takes where a program has bytes rather than text.
 await writeFile(dir + "/bin", new Uint8Array([0, 64, 200, 255]));
