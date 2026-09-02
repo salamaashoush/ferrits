@@ -39,7 +39,16 @@ export interface PlayOptions {
 
 export class Sound {
   readonly raw: T.Sound;
-  constructor(raw: T.Sound) { this.raw = raw; }
+  /// Whether this shares another sound's samples, which is what `alias`
+  /// answers. It decides which of raylib's two unloads this one is: an alias
+  /// gives back its own voice and **not** the samples, because those belong
+  /// to the sound it came from.
+  readonly shared: boolean;
+
+  constructor(raw: T.Sound, shared = false) {
+    this.raw = raw;
+    this.shared = shared;
+  }
 
   /// WAV, OGG, MP3, QOA, FLAC, XM and MOD are all compiled in. Throws naming
   /// the call where it did not load.
@@ -49,7 +58,7 @@ export class Sound {
   /// Another voice over the same samples, so the same footstep can be playing
   /// six times at once without six copies of it in memory. Each alias has its
   /// own volume, pitch and pan.
-  alias(): Sound { return new Sound(raw.loadSoundAlias(this.raw)); }
+  alias(): Sound { return new Sound(raw.loadSoundAlias(this.raw), true); }
 
   play(opts: PlayOptions = {}): this {
     if (opts.volume !== undefined) raw.setSoundVolume(this.raw, opts.volume);
@@ -71,7 +80,15 @@ export class Sound {
 
   get frameCount(): number { return raw.getSoundFrameCount(this.raw); }
 
-  unload(): void { raw.unloadSound(this.raw); }
+  /// **An alias unloads differently**, and getting it wrong is a double free
+  /// rather than a leak: `UnloadSound` gives the sample data back and every
+  /// alias points at the same data. raylib has `UnloadSoundAlias` for exactly
+  /// this and leaves the choice to the caller; here the sound remembers which
+  /// it is, so there is no choice to get wrong.
+  unload(): void {
+    if (this.shared) raw.unloadSoundAlias(this.raw);
+    else raw.unloadSound(this.raw);
+  }
 }
 
 /// The samples themselves, before they are a `Sound`: what a program that
