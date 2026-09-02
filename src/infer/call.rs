@@ -812,7 +812,9 @@ impl<'a> Infer<'a> {
                     type_args: Vec::new(),
                     names: Vec::new(),
                     opts: Vec::new(),
-                    recv: Ty::Void,
+                    // The emitter, which `data` reads: what a stream hands a
+                    // listener is what that stream carries.
+                    recv: recv.clone(),
                     proves: Vec::new(),
                 };
             crate::api::event::listener_ty(&mut cx, ev)

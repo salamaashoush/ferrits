@@ -44,7 +44,7 @@ pub fn on<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // The checker interned whatever records this listener takes, so the same
     // rule run here finds them rather than making a second shape with a
     // different id.
-    let want = crate::api::event::listener_ty_built(b.a, ev);
+    let want = crate::api::event::listener_ty_built(b.a, ev, &cx.recv_ty);
     let Some(cbe) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`on` needs a listener".to_string());
     };

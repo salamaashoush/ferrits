@@ -44,6 +44,19 @@ function counted(): Promise<string> {
 }
 console.log("frombuf:", await counted());
 
+// The chunk a `data` listener is handed is whatever the stream carries, not a
+// `Buffer` fixed at the surface: this one hands over strings and the listener
+// may call a string's own methods on them.
+function shouted(): Promise<string> {
+  return new Promise<string>((resolve) => {
+    const out: string[] = [];
+    const r = Readable.from(["one", "two"]);
+    r.on("data", (s) => out.push(s.toUpperCase()));
+    r.on("end", () => resolve(out.join(" ")));
+  });
+}
+console.log("strings:", await shouted());
+
 // An empty one ends without ever emitting.
 const nothing: string[] = [];
 const none: string[] = [];

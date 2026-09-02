@@ -57,6 +57,10 @@ macro_rules! ev_ty {
     ($r:expr, Rec<$name:ident>) => {
         record::ty($r, stringify!($name)).unwrap_or(Ty::Void)
     };
+    // The chunk a stream hands its `data` listener, which is the receiver's
+    // own element type and not a width fixed here: a `Readable` over a file
+    // carries `Buffer`s and `Readable.from(["a"])` carries strings.
+    ($r:expr, Elem) => { crate::api::elem_of($r.recv()) };
     ($r:expr, $t:tt) => { t!(&Ty::Void, $t) };
 }
 
@@ -226,7 +230,7 @@ events! {
     // there is no general emitter under this and no name looked up at run
     // time. `data` is the one that starts the flow.
     args "stream.Readable.prototype" {
-        data(Buffer) = "ts_readable_on_data";
+        data(Elem) = "ts_readable_on_data";
         end() = "ts_readable_on_end";
         error(Error) = "ts_readable_on_error";
         close() = "ts_readable_on_close";
@@ -283,8 +287,8 @@ pub fn listener_ty(r: &mut dyn Ret, e: &Event) -> Ty {
 
 /// The same, for the builder, which cannot intern: the checker has already
 /// run and the shapes it made are the ones these parameters are.
-pub fn listener_ty_built(a: &crate::infer::Analysis, e: &Event) -> Ty {
-    struct Built<'a>(&'a crate::infer::Analysis);
+pub fn listener_ty_built(a: &crate::infer::Analysis, e: &Event, recv: &Ty) -> Ty {
+    struct Built<'a>(&'a crate::infer::Analysis, &'a Ty);
     impl Ret for Built<'_> {
         fn args(&self) -> &[Ty] { &[] }
         fn type_args(&self) -> &[Ty] { &[] }
@@ -313,12 +317,13 @@ pub fn listener_ty_built(a: &crate::infer::Analysis, e: &Event) -> Ty {
             self.0.sum_of(&members).map_or(Ty::Void, Ty::Sum)
         }
         fn settled_union(&mut self, v: Ty) -> Ty { v }
-        // A listener's parameters are the event's, so neither the receiver nor
-        // what an argument proves is a question any of them asks.
-        fn recv(&self) -> &Ty { &Ty::Void }
+        // The emitter the listener is being registered on, which one event
+        // does ask for: a stream's `data` carries whatever that stream's
+        // chunks are.
+        fn recv(&self) -> &Ty { self.1 }
         fn proves(&self, _: usize) -> Option<Ty> { None }
     }
-    let mut r = Built(a);
+    let mut r = Built(a, recv);
     Ty::Fn(Box::new(crate::ty::FnTy::new((e.params)(&mut r), Ty::Void)))
 }
 
