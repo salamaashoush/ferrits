@@ -746,6 +746,52 @@ impl<'a> Builder<'a> {
     /// an iterator: the length is read once per turn and the element is loaded
     /// directly, which is what lets the bounds check fall away.
     /// `for (const v of gen())`, one `next()` per turn.
+    /// The generator a value of the program's own is walked by, where it
+    /// declared one, and what it hands over.
+    ///
+    /// `for...of` and a spread both come here, so a class is iterable in one
+    /// place rather than two. `want_async` picks the member the way the loop
+    /// asked for it: `for await` reads `[Symbol.asyncIterator]` where there is
+    /// one and the sync member otherwise, awaiting each value as node does.
+    /// The flag that comes back says which was found, because that decides
+    /// which loop steps it.
+    pub(in crate::build) fn iteration_generator(
+        &mut self,
+        subject: &Operand,
+        cname: &str,
+        want_async: bool,
+    ) -> R<Option<(Operand, Ty, bool)>> {
+        let pick = |me: &Self, name: &str, is_async: bool| {
+            me.a
+                .classes
+                .get(cname)
+                .and_then(|ci| ci.methods.get(name))
+                .filter(|sig| sig.is_generator && sig.is_async == is_async)
+                .map(|sig| (name.to_string(), sig.clone()))
+        };
+        let found = want_async
+            .then(|| pick(self, crate::infer::ASYNC_ITERATOR, true))
+            .flatten()
+            .or_else(|| pick(self, crate::infer::ITERATOR, false));
+        let Some((name, sig)) = found else { return Ok(None) };
+        let member = crate::infer::VSlot::Method(name);
+        let elem = sig.yields.clone();
+        let out = if sig.is_async {
+            Ty::AsyncGen(Box::new(elem.clone()))
+        } else {
+            Ty::Gen(Box::new(elem.clone()))
+        };
+        let func = match self.virtual_slot(cname, &member) {
+            Some(slot) => Callee::Virtual { recv: subject.clone(), class: cname.to_string(), slot },
+            None => Callee::Static(
+                self.exact_impl(cname, &member).unwrap_or_else(|| sig.ll_name.clone()),
+            ),
+        };
+        let rv = self.call_with(func, vec![subject.clone()], out.clone(), Repr::F64);
+        let held = self.materialise(rv, out, Repr::F64);
+        Ok(Some((held, elem, sig.is_async)))
+    }
+
     fn for_of_generator(
         &mut self,
         s: &'a ForOfStatement<'a>,
@@ -1075,44 +1121,16 @@ impl<'a> Builder<'a> {
         // member where there is one and the sync one otherwise, which is the
         // choice the checker made and typed the binding from.
         if let Ty::Class(cname) = subject_ty.inner().clone() {
-            let pick = |name: &str, want_async: bool| {
-                self.a
-                    .classes
-                    .get(&cname)
-                    .and_then(|ci| ci.methods.get(name))
-                    .filter(|sig| sig.is_generator && sig.is_async == want_async)
-                    .map(|sig| (name.to_string(), sig.clone()))
-            };
-            let found = s
-                .r#await
-                .then(|| pick(crate::infer::ASYNC_ITERATOR, true))
-                .flatten()
-                .or_else(|| pick(crate::infer::ITERATOR, false));
-            let Some((name, sig)) = found else {
+            let Some((held, elem, is_async)) =
+                self.iteration_generator(&subject, &cname, s.r#await)?
+            else {
                 return err(
                     self.file,
                     s.span,
                     format!("`{cname}` has no `[Symbol.iterator]` to walk it with"),
                 );
             };
-            let member = crate::infer::VSlot::Method(name);
-            let elem = sig.yields.clone();
-            let out = if sig.is_async {
-                Ty::AsyncGen(Box::new(elem.clone()))
-            } else {
-                Ty::Gen(Box::new(elem.clone()))
-            };
-            let func = match self.virtual_slot(&cname, &member) {
-                Some(slot) => {
-                    Callee::Virtual { recv: subject.clone(), class: cname.clone(), slot }
-                }
-                None => Callee::Static(
-                    self.exact_impl(&cname, &member).unwrap_or_else(|| sig.ll_name.clone()),
-                ),
-            };
-            let rv = self.call_with(func, vec![subject], out.clone(), Repr::F64);
-            let held = self.materialise(rv, out, Repr::F64);
-            return if sig.is_async {
+            return if is_async {
                 self.for_of_async_generator(s, d, held, elem, StepPair::AGEN)
             } else {
                 self.for_of_generator(s, d, held, elem)
