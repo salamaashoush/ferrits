@@ -164,15 +164,18 @@ impl<'a> Graph<'a> {
 
 /// Node's own modules, so that `import "crypto"` says what is missing rather
 /// than that a package could not be found.
-// `test` is deliberately not here. node resolves `require("test")` out of
-// `node_modules` and answers `MODULE_NOT_FOUND`, the runner being reachable
-// only as `node:test`, so a bare `test` must fall through to the resolver the
-// way any other package name does.
+// Every name here is one node answers to **bare**, which is not the same list
+// as the modules node has. `test`, `sqlite` and `ffi` are each reachable only
+// as `node:test`, `node:sqlite` and `node:ffi`: node resolves the bare
+// spelling out of `node_modules` and answers `MODULE_NOT_FOUND`, so a bare one
+// must fall through to the resolver the way any other package name does. That
+// is `api::PREFIX_ONLY`, and claiming a bare name here would take `./sqlite.ts`
+// off a program that has one.
 const NODE_BUILTINS: &[&str] = &[
     "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants",
     "crypto", "dgram", "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2",
     "https", "inspector", "module", "net", "os", "path", "perf_hooks", "process", "punycode",
-    "querystring", "readline", "repl", "sqlite", "stream", "string_decoder", "timers",
+    "querystring", "readline", "repl", "stream", "string_decoder", "timers",
     "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib",
 ];
 

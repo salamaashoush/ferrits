@@ -1613,6 +1613,44 @@ pub fn node_modules() -> Vec<&'static str> {
     MODULES.iter().filter(|m| !m.starts_with(TSLLVM_NS)).copied().collect()
 }
 
+/// `module.builtinModules`, in node's own order and node's own spelling.
+///
+/// The prefix-only ones appear here **with** the prefix, which is the
+/// asymmetry `PREFIX_ONLY` exists for: node lists `node:sqlite` and answers
+/// `false` for `isBuiltin("sqlite")`, so an array spelling it bare would
+/// contradict the predicate beside it. That is what this used to do.
+///
+/// The order is node's and is not one sort: the bare names sorted, then the
+/// prefixed ones sorted after them, which puts `node:sea` behind `zlib` where
+/// a single sort would put it in front.
+pub fn builtin_module_names() -> Vec<String> {
+    let mut bare: Vec<String> = node_modules().into_iter().map(String::from).collect();
+    bare.sort();
+    let mut prefixed: Vec<String> =
+        PREFIX_ONLY.iter().map(|m| format!("node:{m}")).collect();
+    prefixed.sort();
+    bare.extend(prefixed);
+    bare
+}
+
+/// Every spelling `module.isBuiltin` answers true for.
+///
+/// Both, for a name node takes either way, and only the prefixed one for a
+/// name it does not. The literal case folds to a constant and never builds
+/// this; what it is for is `isBuiltin(name)` over a name the program computed,
+/// where the answer used to be a comparison against the bare list alone and so
+/// was false for the `node:fs` node says true to.
+pub fn builtin_module_spellings() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for m in node_modules() {
+        out.push(m.to_string());
+        out.push(format!("node:{m}"));
+    }
+    out.extend(PREFIX_ONLY.iter().map(|m| format!("node:{m}")));
+    out.sort();
+    out
+}
+
 /// Every member a module exports, for `import * as fs`.
 pub fn members_of(module: &str) -> Vec<&'static Member> {
     all().filter(|m| m.surface == module).collect()
