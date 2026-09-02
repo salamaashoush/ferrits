@@ -16,16 +16,17 @@ use super::*;
 
 members! {
     "fs" {
-        // Node hands back a Buffer when no encoding is given, and the encoding
-        // is spelled as the set that is actually decoded rather than as
-        // `string`: the lowering drops the argument, so without the set
-        // `readFileSync(p, "hex")` would be accepted and answer the UTF-8
-        // reading of the bytes.
-        fn readFileSync(Str, Enc) -> Str = Lower::Rt("ts_read_file", &[At(0)]);
-        fn writeFileSync(Str, Str) -> Void =
-            Lower::Rt("ts_write_file", &[At(0), At(1), Const(B(false))]);
-        fn appendFileSync(Str, Str) -> Void =
-            Lower::Rt("ts_write_file", &[At(0), At(1), Const(B(true))]);
+        // The read and write pair, whose shape is node's: a `Buffer` where no
+        // encoding was asked for and a string where one was, and a string or
+        // any typed array to write. One declared parameter cannot say either,
+        // so the rule beside each is what checks what was written and the
+        // lowering is what picks the helper.
+        opt1 readFileSync(Str, _) -> _ from read_file_ty =
+            Lower::Custom(crate::build::lower::fs::read_file);
+        opt2 writeFileSync(Str, _, _) -> _ from write_file_ty =
+            Lower::Custom(crate::build::lower::fs::write_file);
+        opt2 appendFileSync(Str, _, _) -> _ from write_file_ty =
+            Lower::Custom(crate::build::lower::fs::append_file);
         fn existsSync(Str) -> Bool = Lower::Rt("ts_exists", &[At(0)]);
         fn readdirSync(Str) -> [Str] = Lower::Rt("ts_readdir", &[At(0)]);
 
@@ -213,4 +214,102 @@ members! {
         prop COPYFILE_FICLONE() -> Num = Lower::Const(I(2));
         prop COPYFILE_FICLONE_FORCE() -> Num = Lower::Const(I(4));
     }
+}
+
+/// The encodings this runtime decodes, which is node's list. `enc_id` in
+/// `runtime/buffer.c` holds the same one, and it is repeated here so a
+/// misspelling is a compile error naming it rather than a `TypeError` thrown
+/// on the line that reads the file.
+pub(super) const ENCODINGS: &[&str] = &[
+    "ascii", "base64", "base64url", "binary", "hex", "latin1", "ucs-2", "ucs2",
+    "utf-16le", "utf-8", "utf16le", "utf8",
+];
+
+/// Which encoding argument `n` names, if any, as node lets it be written: the
+/// string itself, or the `encoding` of an options object.
+///
+/// `Ok(None)` is "no encoding", which is what node answers a `Buffer` for. An
+/// options object with no `encoding` in it is that too, and so is `null`.
+pub(super) fn encoding_arg(
+    r: &dyn Ret,
+    n: usize,
+    what: &str,
+) -> Result<Option<String>, String> {
+    let Some(arg) = r.args().get(n) else { return Ok(None) };
+    // `{ encoding: "utf8" }` and `"utf8"` are the two node accepts, and both
+    // are read from what was written: a literal is typed `string` unless
+    // something asked for the narrower type.
+    if let Some(e) = r.written_opt(n, "encoding").or_else(|| r.written_name(n)) {
+        let lower = e.to_ascii_lowercase();
+        if !ENCODINGS.contains(&lower.as_str()) {
+            return Err(format!(
+                "`{what}` does not know the encoding `{e}`; node's are {}",
+                ENCODINGS.join(", ")
+            ));
+        }
+        return Ok(Some(lower));
+    }
+    match arg.inner() {
+        // An options object that named no encoding, which node reads as bytes.
+        Ty::Shape(_) | Ty::Unknown => Ok(None),
+        // `null` and `undefined` are node's own spelling of the same thing.
+        Ty::Null | Ty::Undef => Ok(None),
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Err(format!(
+            "`{what}` needs its encoding written out at the call, as `\"utf8\"` or \
+             `{{ encoding: \"utf8\" }}`: it decides whether this answers a string or \
+             a Buffer, which is not a question a value can answer"
+        )),
+        other => Err(format!(
+            "`{what}` takes an encoding or an options object here, and this is a \
+             `{other}`"
+        )),
+    }
+}
+
+/// What `readFileSync` answers, which is node's rule: the bytes as a `Buffer`
+/// where nothing said how to read them, and a string where something did.
+fn read_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    if r.args().is_empty() {
+        return Err("`readFileSync` needs a path".into());
+    }
+    match encoding_arg(r, 1, "readFileSync")? {
+        None => Ok(Ty::TypedArray(crate::ty::Prim::U8B)),
+        Some(_) => Ok(Ty::Str),
+    }
+}
+
+/// What a write was handed: one declared parameter cannot say "a string or any
+/// typed array", and the two lower to different helpers. Shared with
+/// `fs/promises`, so the two halves of `fs` check the same thing.
+pub(super) fn write_data(r: &dyn Ret, what: &str) -> Result<(), String> {
+    write_data_at(r, 1, what)
+}
+
+/// The same, for a surface where the data is not at position one: a
+/// `FileHandle` is the path, so its `writeFile` takes the data first.
+pub(super) fn write_data_at(r: &dyn Ret, n: usize, what: &str) -> Result<(), String> {
+    let Some(data) = r.args().get(n) else {
+        return Err(format!("`{what}` needs something to write"));
+    };
+    match data.inner() {
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+            // The encoding is the string's own spelling, so it is read only
+            // here; for bytes node ignores it and so does this.
+            encoding_arg(r, n + 1, what)?;
+        }
+        Ty::TypedArray(_) | Ty::ArrayBuffer => {}
+        other => {
+            return Err(format!(
+                "`{what}` writes a string or a typed array, and this is a `{other}`"
+            ))
+        }
+    }
+    Ok(())
+}
+
+/// `writeFileSync` and `appendFileSync` answer nothing, so the rule is here to
+/// check rather than to compute.
+fn write_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    write_data(r, "writeFileSync")?;
+    Ok(Ty::Void)
 }

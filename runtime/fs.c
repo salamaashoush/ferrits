@@ -12,6 +12,7 @@
 // `--rc-check` cannot see and the sanitiser will not reliably catch either.
 // Nothing below `*_run` touches a counted value.
 #include "async.h"
+#include "buffer.h"
 #include "collections.h"
 #include "except.h"
 #include "fs.h"
@@ -281,6 +282,17 @@ typedef struct {
   // bytes. See `ts_write_file_async` for why that is safe and why nothing else
   // here does it.
   TsString *payload;
+  // The same, for a write whose data is a typed array rather than a string.
+  // A `TsArray` has no rope to flatten first, so there is nothing to prepare;
+  // what holds is the same rule, that the pool thread reads its bytes and
+  // touches nothing else. A program that mutates the array while the write is
+  // in flight sees whichever half reached the descriptor, exactly as node
+  // documents for its own.
+  TsArray *bytes;
+  // How the bytes are to be spelled, for a read that answers a string in
+  // something other than UTF-8. Read on the loop thread in the completion,
+  // never on the pool thread.
+  TsString *enc;
   // The handle a descriptor-based call belongs to. A reference is held across
   // the work so the descriptor cannot be closed underneath the pool thread,
   // and given back in `fs_free` on the loop thread.
@@ -303,6 +315,9 @@ typedef struct {
   // again to answer `.length`.
   int64_t u16;
   int32_t append;
+  // Whether the read owes the UTF-8 pass. A `Buffer` is handed back as it
+  // lies, so it does not.
+  int32_t raw;
   int err;
   const char *call;
   enum FsForm form;
@@ -317,6 +332,8 @@ static void fs_free(FsWork *f) {
   free(f->dest);
   if (f->data) tsi_big_free(f->data, (size_t)f->len + 1);
   if (f->payload) ts_str_drop(f->payload);
+  if (f->bytes) ts_array_drop(f->bytes);
+  if (f->enc) ts_str_drop(f->enc);
   if (f->handle) ts_fh_drop(f->handle);
   free(f);
 }
@@ -412,6 +429,51 @@ static void void_done(TsWork *w) {
 
 // ---------------------------------------------------------------- readFile
 
+// The pass a string read owes and a byte read does not.
+//
+// Bytes that are not UTF-8 become U+FFFD the way node's do, and the walk that
+// finds them is the walk that counts the UTF-16 length, so a file that is
+// valid pays for one and gets the other. A `Buffer` is handed back as it lies,
+// so `raw` skips both: `readFile` with no encoding is one pass over the bytes
+// rather than two.
+//
+// Answers the buffer to keep, or NULL where a repair could not be allocated,
+// having recorded the failure. The buffer it answers is always exactly
+// `*got + 1` long, which is what lets `fs_free` give it back knowing only the
+// length.
+static char *fs_decoded(FsWork *f, char *buf, size_t cap, size_t *got) {
+  if (f->raw) {
+    f->u16 = 0;
+    return buf;
+  }
+  int64_t u16 = tsi_utf8_measure(buf, *got);
+  if (u16 >= 0) {
+    f->u16 = u16;
+    return buf;
+  }
+  size_t fixed_n = 0;
+  int64_t fixed_u = 0;
+  char *fixed = tsi_utf8_repair(buf, *got, &fixed_n, &fixed_u);
+  tsi_big_free(buf, cap + 1);
+  if (!fixed) {
+    f->err = ENOMEM;
+    f->call = "read";
+    f->form = FS_BARE;
+    return NULL;
+  }
+  *got = fixed_n;
+  f->u16 = fixed_u;
+  return fixed;
+}
+
+// What a write is writing: a string's UTF-8 or a typed array's bytes. Both are
+// counted values the loop thread put here and holds a reference to; the pool
+// thread reads the bytes and nothing else.
+static const char *fs_payload(const FsWork *f) {
+  if (f->bytes) return f->bytes->data;
+  return f->payload ? f->payload->data : "";
+}
+
 static void read_run(TsWork *w) {
   FsWork *f = (FsWork *)w;
   int fd = open(f->path, O_RDONLY | O_CLOEXEC);
@@ -505,28 +567,8 @@ static void read_run(TsWork *w) {
   // Decoded here rather than on the loop thread. It is plain memory, so it
   // belongs on this thread exactly as the read does, and it leaves the loop
   // thread with nothing to do but wrap a pointer.
-  //
-  // The measure is also the validation: bytes that are not UTF-8 have to
-  // become U+FFFD the way node's do, and the pass that would have counted the
-  // UTF-16 length is the pass that finds out. A file that is valid, which is
-  // almost all of them, pays nothing for the check.
-  int64_t u16 = tsi_utf8_measure(buf, got);
-  if (u16 < 0) {
-    size_t fixed_n = 0;
-    int64_t fixed_u = 0;
-    char *fixed = tsi_utf8_repair(buf, got, &fixed_n, &fixed_u);
-    tsi_big_free(buf, cap + 1);
-    if (!fixed) {
-      f->err = ENOMEM;
-      f->call = "read";
-      f->form = FS_BARE;
-      return;
-    }
-    buf = fixed;
-    cap = got = fixed_n;
-    u16 = fixed_u;
-  }
-  f->u16 = u16;
+  buf = fs_decoded(f, buf, cap, &got);
+  if (!buf) return;
   f->data = buf;
   f->len = (int64_t)got;
 }
@@ -549,6 +591,53 @@ TsPromise *ts_read_file_async(TsString *path) {
   FsWork *f = fs_new(tsi_promise_for_str());
   f->path = fs_dup(path);
   return fs_start(f, read_run, read_done);
+}
+
+// The completion both byte-shaped reads share: a `Buffer` where no encoding
+// was asked for, and that `Buffer`'s spelling where one was.
+//
+// Copied here rather than adopted, which the string form above does not have
+// to do. A `TsArray`'s payload is the allocator's and a pool thread may not
+// call it, so the bytes are read into a block of plain memory there and moved
+// into a counted one here. That is one pass, and the pass the string form
+// spends measuring UTF-16 is the pass this one spends copying.
+static void read_bytes_done(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (!fs_rejected(f)) {
+    TsArray *a = ts_array_new(1, f->len, NULL);
+    if (f->len > 0) memcpy(a->data, f->data, (size_t)f->len);
+    if (f->enc) {
+      TsString *s = ts_buf_to_str(a, f->enc, 0, (double)f->len);
+      ts_array_drop(a);
+      tsi_promise_settle_str(f->promise, s);
+    } else {
+      tsi_promise_settle_array(f->promise, a);
+    }
+  }
+  ts_promise_drop(f->promise);
+  fs_free(f);
+}
+
+// `readFile(path)` with no encoding, which node answers with a `Buffer`.
+TsPromise *ts_read_file_bytes_async(TsString *path) {
+  FsWork *f = fs_new(tsi_promise_for_array());
+  f->path = fs_dup(path);
+  f->raw = 1;
+  return fs_start(f, read_run, read_bytes_done);
+}
+
+// And with one that is not UTF-8. The decode is
+// `Buffer.prototype.toString`'s, so hex, base64, latin1 and UTF-16 all read
+// the way node reads them without a second implementation of any of them.
+TsPromise *ts_read_file_enc_async(TsString *path, TsString *enc) {
+  FsWork *f = fs_new(tsi_promise_for_str());
+  f->path = fs_dup(path);
+  f->raw = 1;
+  if (enc) {
+    ts_str_dup(enc);
+    f->enc = enc;
+  }
+  return fs_start(f, read_run, read_bytes_done);
 }
 
 // ------------------------------------------------- writeFile / appendFile
@@ -578,7 +667,7 @@ static void write_run(TsWork *w) {
     struct stat st;
     if (fstat(fd, &st) == 0) before = st.st_size;
   }
-  const char *bytes = f->payload ? f->payload->data : "";
+  const char *bytes = fs_payload(f);
   size_t off = 0;
   while (off < (size_t)f->len) {
     ssize_t n = write(fd, bytes + off, (size_t)f->len - off);
@@ -605,6 +694,21 @@ static void write_run(TsWork *w) {
 // What the rule in `pool.h` forbids is *allocating* off the loop thread, the
 // bump allocator being one unlocked global. Copying the payload to obey the
 // letter of it would double the cost of every large write.
+// `writeFile`/`appendFile` given a typed array rather than a string, which is
+// what a program with bytes in hand has. The reference is held across the work
+// so the array cannot be collected underneath the pool thread.
+TsPromise *ts_write_file_bytes_async(TsString *path, TsArray *data, int32_t append) {
+  FsWork *f = fs_new(tsi_promise_for_void());
+  f->path = fs_dup(path);
+  f->append = append;
+  f->len = data ? data->len * data->elem_size : 0;
+  if (data) {
+    ts_array_dup(data);
+    f->bytes = data;
+  }
+  return fs_start(f, write_run, void_done);
+}
+
 TsPromise *ts_write_file_async(TsString *path, TsString *data, int32_t append) {
   FsWork *f = fs_new(tsi_promise_for_void());
   f->path = fs_dup(path);
@@ -1232,23 +1336,8 @@ static void fh_read_run(TsWork *w) {
     cap = got;
   }
   buf[got] = 0;
-  int64_t u16 = tsi_utf8_measure(buf, got);
-  if (u16 < 0) {
-    size_t fixed_n = 0;
-    int64_t fixed_u = 0;
-    char *fixed = tsi_utf8_repair(buf, got, &fixed_n, &fixed_u);
-    tsi_big_free(buf, cap + 1);
-    if (!fixed) {
-      f->err = ENOMEM;
-      f->call = "read";
-      f->form = FS_BARE;
-      return;
-    }
-    buf = fixed;
-    got = fixed_n;
-    u16 = fixed_u;
-  }
-  f->u16 = u16;
+  buf = fs_decoded(f, buf, cap, &got);
+  if (!buf) return;
   f->data = buf;
   f->len = (int64_t)got;
 }
@@ -1256,6 +1345,22 @@ static void fh_read_run(TsWork *w) {
 TsPromise *ts_fh_read_file(TsFileHandle *h) {
   FsWork *f = fh_work(h, tsi_promise_for_str());
   return fs_start(f, fh_read_run, read_done);
+}
+
+TsPromise *ts_fh_read_file_bytes(TsFileHandle *h) {
+  FsWork *f = fh_work(h, tsi_promise_for_array());
+  f->raw = 1;
+  return fs_start(f, fh_read_run, read_bytes_done);
+}
+
+TsPromise *ts_fh_read_file_enc(TsFileHandle *h, TsString *enc) {
+  FsWork *f = fh_work(h, tsi_promise_for_str());
+  f->raw = 1;
+  if (enc) {
+    ts_str_dup(enc);
+    f->enc = enc;
+  }
+  return fs_start(f, fh_read_run, read_bytes_done);
 }
 
 static void fh_write_run(TsWork *w) {
@@ -1268,7 +1373,7 @@ static void fh_write_run(TsWork *w) {
     fs_fail(f, "write", FS_BARE);
     return;
   }
-  const char *bytes = f->payload ? f->payload->data : "";
+  const char *bytes = fs_payload(f);
   size_t off = 0;
   while (off < (size_t)f->len) {
     ssize_t n = write(f->descriptor, bytes + off, (size_t)f->len - off);
@@ -1279,6 +1384,17 @@ static void fh_write_run(TsWork *w) {
     }
     off += (size_t)n;
   }
+}
+
+TsPromise *ts_fh_write_file_bytes(TsFileHandle *h, TsArray *data, int32_t append) {
+  FsWork *f = fh_work(h, tsi_promise_for_void());
+  f->append = append;
+  f->len = data ? data->len * data->elem_size : 0;
+  if (data) {
+    ts_array_dup(data);
+    f->bytes = data;
+  }
+  return fs_start(f, fh_write_run, void_done);
 }
 
 TsPromise *ts_fh_write_file(TsFileHandle *h, TsString *data, int32_t append) {
@@ -1481,6 +1597,114 @@ TsString *ts_read_file(TsString *path) {
   close(fd);
   buf[len] = 0;
   return tsi_str_own(buf, (int64_t)len, u16_len_of(buf, (int64_t)len));
+}
+
+// `readFileSync(path)` with no encoding, which node answers with a `Buffer`.
+//
+// Read **into the array's own payload** rather than through a staging buffer.
+// `fstat` says how big the file is, the allocator hands back pages that are
+// already zero for anything large enough to be worth mmapping, and the two
+// passes the string form owes -- measuring the UTF-16 length and repairing
+// what is not UTF-8 -- a `Buffer` does not owe at all. So this is one
+// allocation, one `read`, and no copy, where the string form is one
+// allocation, one `read`, one walk and an adopt.
+TsArray *ts_read_file_bytes(TsString *path) {
+  const char *p = tsi_cstr(path);
+  int fd = open(p, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) FS_FAIL("open", p);
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    int e = errno;
+    close(fd);
+    fs_throw(e, "fstat", FS_ONE_PATH, p, NULL);
+  }
+  // A directory opens and then reads EISDIR, which is what node reports
+  // against `read`; asking here is what makes the message name the same call.
+  if (S_ISDIR(st.st_mode)) {
+    close(fd);
+    fs_throw(EISDIR, "read", FS_ONE_PATH, p, NULL);
+  }
+#if defined(POSIX_FADV_SEQUENTIAL)
+  posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+  // A regular file with a size is read in one call and believed; anything
+  // else -- a pipe, a device, a file under `/proc` that reports zero -- grows
+  // from a page and is read until it ends.
+  int sized = S_ISREG(st.st_mode) && st.st_size > 0;
+  int64_t want = sized ? (int64_t)st.st_size : 4096;
+  TsArray *a = ts_array_new(1, want, NULL);
+  int64_t got = 0;
+  for (;;) {
+    if (got == a->cap) {
+      // The size was authoritative and has been read, so the `read` that would
+      // only confirm the end is skipped.
+      if (sized) break;
+      tsi_array_reserve(a, a->cap * 2);
+    }
+    ssize_t n = read(fd, a->data + got, (size_t)(a->cap - got));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      int e = errno;
+      ts_array_drop(a);
+      close(fd);
+      fs_throw(e, "read", FS_ONE_PATH, p, NULL);
+    }
+    if (n == 0) break;
+    got += n;
+  }
+  close(fd);
+  a->len = got;
+  return a;
+}
+
+// The bytes, written. `n` is the array's byte length rather than its element
+// count: node writes any typed array's underlying bytes, so a `Float32Array`
+// of ten is forty bytes and not ten.
+static void write_bytes(const char *p, const char *bytes, size_t n,
+                        int32_t append, TsArray *release) {
+  int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC);
+  int fd = open(p, flags, 0666);
+  if (fd < 0) {
+    int e = errno;
+    if (release) ts_array_drop(release);
+    fs_throw(e, "open", FS_ONE_PATH, p, NULL);
+  }
+  size_t off = 0;
+  while (off < n) {
+    ssize_t k = write(fd, bytes + off, n - off);
+    if (k < 0) {
+      if (errno == EINTR) continue;
+      int e = errno;
+      close(fd);
+      if (release) ts_array_drop(release);
+      fs_throw(e, "write", FS_ONE_PATH, p, NULL);
+    }
+    off += (size_t)k;
+  }
+  close(fd);
+}
+
+void ts_write_file_bytes(TsString *path, TsArray *data, int32_t append) {
+  write_bytes(tsi_cstr(path), data ? data->data : "",
+              data ? (size_t)(data->len * data->elem_size) : 0, append, NULL);
+}
+
+// A read whose encoding is not UTF-8, and a write whose string is spelled in
+// one. Both are the bytes plus `Buffer`'s own conversion, composed here so
+// that the intermediate never reaches the program and there is one
+// implementation of hex, base64, latin1 and UTF-16 rather than two.
+TsString *ts_read_file_enc(TsString *path, TsString *enc) {
+  TsArray *a = ts_read_file_bytes(path);
+  TsString *out = ts_buf_to_str(a, enc, 0, (double)a->len);
+  ts_array_drop(a);
+  return out;
+}
+
+void ts_write_file_enc(TsString *path, TsString *data, TsString *enc,
+                       int32_t append) {
+  TsArray *a = ts_buf_from_str(data, enc);
+  write_bytes(tsi_cstr(path), a->data, (size_t)a->len, append, a);
+  ts_array_drop(a);
 }
 
 void ts_write_file(TsString *path, TsString *data, int32_t append) {

@@ -329,7 +329,6 @@ pub fn val_of(t: &Ty) -> Ty {
 }
 
 /// Spells a type in the table without writing `Box::new` five times.
-/// Spells a type in the table without writing `Box::new` five times.
 ///
 /// Every arm carries the receiver, because `Elem`, `Key`, `Val` and `Self`
 /// are projections out of it and macro hygiene will not let one be picked up
@@ -340,12 +339,6 @@ macro_rules! t {
     // one of these used to be `Str`, which was simply untrue.
     ($r:expr, _) => { Ty::Void };
     ($r:expr, Str) => { Ty::Str };
-    // The encodings this runtime decodes, as the literal union node's own
-    // types give the parameter. Anything else was being accepted and then
-    // ignored, so `readFile(p, "hex")` answered the UTF-8 reading of the
-    // bytes; naming the set is what turns that into an error naming it.
-    // Sorted, because `StrSet` holds its members that way.
-    ($r:expr, Enc) => { Ty::StrSet(vec!["utf-8".into(), "utf8".into()]) };
     // The wider set node's `Buffer` takes, spelled out so that an encoding
     // this runtime does not decode is a type error naming it rather than a
     // string that is accepted and then read as UTF-8.

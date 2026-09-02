@@ -7,7 +7,14 @@ pub(super) static MEMBERS: &[Rt] = &[
     // node's, so none is `NOUNWIND` except the one that answers a question
     // rather than doing anything: `existsSync` has no failure to report.
     rt("ts_read_file", "ptr", &["ptr"], Flag::NONE),
+    // The same read answering a `Buffer`, and the same read spelled in an
+    // encoding that is not UTF-8. Node answers the first where no encoding was
+    // asked for, which is the form a program reading anything but text uses.
+    rt("ts_read_file_bytes", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_read_file_enc", "ptr", &["ptr", "ptr"], Flag::NONE),
     rt("ts_write_file", "void", &["ptr", "ptr", "i32"], Flag::NONE),
+    rt("ts_write_file_bytes", "void", &["ptr", "ptr", "i32"], Flag::NONE),
+    rt("ts_write_file_enc", "void", &["ptr", "ptr", "ptr", "i32"], Flag::NONE),
     rt("ts_exists", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_readdir", "ptr", &["ptr"], Flag::NONE),
     rt("ts_mkdir", "void", &["ptr", "i32"], Flag::NONE),
@@ -40,7 +47,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // unwinds out of one. The message a rejection carries is node's, which is
     // libuv's error table rather than `strerror`'s.
     rt("ts_read_file_async", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_read_file_bytes_async", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_read_file_enc_async", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_write_file_async", "ptr", &["ptr", "ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_write_file_bytes_async", "ptr", &["ptr", "ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_unlink_async", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_rmdir_async", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_mkdir_async", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
@@ -73,7 +83,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_fh_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_fh_close", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_fh_read_file", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fh_read_file_bytes", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fh_read_file_enc", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_fh_write_file", "ptr", &["ptr", "ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fh_write_file_bytes", "ptr", &["ptr", "ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_fh_stat", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_fh_truncate", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_fh_chmod", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),

@@ -22,20 +22,17 @@ const CP_DIR: i64 = 2;
 
 members! {
     "fs/promises" {
-        // The encoding is required for the same reason it is on readFileSync:
-        // node hands back a Buffer without one. It is spelled as the set of
-        // encodings that are actually decoded rather than as `string`, because
-        // the lowering drops the argument: without the set, `readFile(p,
-        // "hex")` would be accepted and answer the UTF-8 reading.
-        fn readFile(Str, Enc) -> (Promise<Str>) =
-            Lower::Rt("ts_read_file_async", &[At(0)]);
-
-        // One helper, one flag: whether the descriptor is opened to append or
-        // to truncate.
-        fn writeFile(Str, Str) -> (Promise<Void>) =
-            Lower::Rt("ts_write_file_async", &[At(0), At(1), Const(B(false))]);
-        fn appendFile(Str, Str) -> (Promise<Void>) =
-            Lower::Rt("ts_write_file_async", &[At(0), At(1), Const(B(true))]);
+        // The same three shapes as the sync half in `fs`, promised: a
+        // `Buffer` where no encoding was asked for, a string where one was,
+        // and a string or any typed array to write. The rules are that file's,
+        // so the two halves of `fs` cannot come to disagree about what node
+        // does.
+        opt1 readFile(Str, _) -> _ from read_file_ty =
+            Lower::Custom(crate::build::lower::fs::read_file_async);
+        opt2 writeFile(Str, _, _) -> _ from write_file_ty =
+            Lower::Custom(crate::build::lower::fs::write_file_async);
+        opt2 appendFile(Str, _, _) -> _ from write_file_ty =
+            Lower::Custom(crate::build::lower::fs::append_file_async);
 
         fn unlink(Str) -> (Promise<Void>) = Lower::Rt("ts_unlink_async", &[At(0)]);
         // Not `unlink` under another name: node stats first, so a missing path
@@ -122,4 +119,20 @@ members! {
         fn lchmod(Str, Num) -> (Promise<Void>) = Lower::Todo;
         prop constants() -> Num = Lower::Todo;
     }
+}
+
+/// What `readFile` answers, which is `readFileSync`'s answer in a promise.
+/// The rule that decides it is `fs`'s, so the two halves agree by
+/// construction rather than by review.
+fn read_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let inner = match super::fs::encoding_arg(r, 1, "readFile")? {
+        None => Ty::TypedArray(crate::ty::Prim::U8B),
+        Some(_) => Ty::Str,
+    };
+    Ok(Ty::Promise(Box::new(inner)))
+}
+
+fn write_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    super::fs::write_data(r, "writeFile")?;
+    Ok(Ty::Promise(Box::new(Ty::Void)))
 }

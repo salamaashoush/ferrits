@@ -21,11 +21,17 @@ members! {
         // resolves, so this answers the same either way.
         fn close() -> (Promise<Void>) = Lower::Rt("ts_fh_close", &[Recv]);
 
-        fn readFile(Enc) -> (Promise<Str>) = Lower::Rt("ts_fh_read_file", &[Recv]);
-        fn writeFile(Str) -> (Promise<Void>) =
-            Lower::Rt("ts_fh_write_file", &[Recv, At(0), Const(B(false))]);
-        fn appendFile(Str) -> (Promise<Void>) =
-            Lower::Rt("ts_fh_write_file", &[Recv, At(0), Const(B(true))]);
+        // The same three answers the two halves of `fs` give, from a
+        // descriptor rather than from a path: a `Buffer` where no encoding was
+        // asked for, a string where one was, and a string or any typed array
+        // to write. The arguments are one to the left of `fs`'s, the path
+        // being the receiver.
+        opt0 readFile(_) -> _ from read_file_ty =
+            Lower::Custom(crate::build::lower::fs::fh_read_file);
+        opt1 writeFile(_, _) -> _ from write_file_ty =
+            Lower::Custom(crate::build::lower::fs::fh_write_file);
+        opt1 appendFile(_, _) -> _ from write_file_ty =
+            Lower::Custom(crate::build::lower::fs::fh_append_file);
 
         fn stat() -> (Promise<Stats>) = Lower::Rt("ts_fh_stat", &[Recv]);
         fn truncate(Num) -> (Promise<Void>) =
@@ -54,4 +60,20 @@ members! {
         fn readLines() -> (Promise<Void>) = Lower::Todo;
         fn readableWebStream() -> (Promise<Void>) = Lower::Todo;
     }
+}
+
+/// The same rules as the two halves of `fs`, one argument to the left: a
+/// `FileHandle` is the path, so `readFile()` takes only the encoding and
+/// `writeFile(data)` only the data.
+fn read_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let inner = match super::fs::encoding_arg(r, 0, "readFile")? {
+        None => Ty::TypedArray(crate::ty::Prim::U8B),
+        Some(_) => Ty::Str,
+    };
+    Ok(Ty::Promise(Box::new(inner)))
+}
+
+fn write_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    super::fs::write_data_at(r, 0, "writeFile")?;
+    Ok(Ty::Promise(Box::new(Ty::Void)))
 }

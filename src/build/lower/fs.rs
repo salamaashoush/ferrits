@@ -1,7 +1,147 @@
-//! The two `fs` members whose options decide which behaviour they are.
+//! The `fs` members whose arguments decide which behaviour they are.
+//!
+//! Two kinds. `mkdirSync` and `rmSync` read a flag out of an options object,
+//! because it picks between behaviours the runtime already has. The read and
+//! write pair are the other kind: node answers a `Buffer` where no encoding
+//! was asked for and a string where one was, and takes a string or any typed
+//! array to write, so one member is three helpers and which one is a question
+//! about what was written rather than about a value.
 
 use super::super::*;
 use super::Cx;
+
+fn arg_at<'a>(cx: &Cx<'a>, i: usize) -> Option<&'a Expression<'a>> {
+    cx.call.arguments.get(i).and_then(|a| a.as_expression())
+}
+
+/// The path every one of these starts with.
+fn path_of<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, what: &str) -> R<Operand> {
+    let Some(e) = arg_at(cx, 0) else {
+        return err(b.file, cx.span, format!("`{what}` needs a path"));
+    };
+    let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
+    Ok(b.materialise(rv, t, r))
+}
+
+/// Whether an expression is a string rather than bytes, which is the whole of
+/// what decides between the two helpers behind a write.
+fn is_string(b: &Builder<'_>, e: &Expression<'_>) -> bool {
+    matches!(b.node_ty(e.node_id()).inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+}
+
+/// The encoding written at the call, as node spells it: the string itself, or
+/// the `encoding` of an options object. `None` means bytes.
+///
+/// It has to be **written out**, and that is not a limitation this could lift:
+/// the encoding decides whether the call answers a string or a `Buffer`, so a
+/// variable there is a result type that is not known until the program runs.
+/// TypeScript's own declarations say the same thing with an overload per
+/// literal. `crate::api::fs::read_file_ty` refuses the same thing with the
+/// same words, so the two halves agree.
+fn encoding_at<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, i: usize) -> R<Option<String>> {
+    let Some(e) = arg_at(cx, i) else { return Ok(None) };
+    match e.without_parentheses() {
+        Expression::StringLiteral(s) => Ok(Some(s.value.to_string())),
+        Expression::ObjectExpression(_) => b.literal_str(Some(e), "encoding", cx.span),
+        Expression::NullLiteral(_) => Ok(None),
+        _ => err(
+            b.file,
+            cx.span,
+            format!(
+                "`{}` needs its encoding written out at the call, as `\"utf8\"` or \
+                 `{{ encoding: \"utf8\" }}`: it decides whether this answers a string \
+                 or a Buffer, which is not a question a value can answer",
+                cx.name()
+            ),
+        ),
+    }
+}
+
+/// Whether an encoding is UTF-8, which is the one a `TsString` already holds
+/// and so the one with a helper that needs no conversion at either end.
+fn is_utf8(enc: &str) -> bool {
+    matches!(enc, "utf8" | "utf-8" | "UTF8" | "UTF-8")
+}
+
+/// `readFileSync(path)`, `readFileSync(path, "utf8")` and the options-object
+/// spelling of the second.
+///
+/// Three helpers because there are three answers, and picking between them
+/// here rather than in the runtime is what keeps the common two free of any
+/// conversion: bytes are read into the array's own payload, and UTF-8 is
+/// measured and validated by the pass that reads it.
+pub fn read_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path_of(b, &cx, cx.name())?;
+    let enc = encoding_at(b, &cx, 1)?;
+    match enc {
+        None => {
+            let out = Ty::TypedArray(crate::ty::Prim::U8B);
+            let rv = b.rt_call("ts_read_file_bytes", vec![path], out.clone(), Repr::F64);
+            Ok((rv, out, Repr::F64))
+        }
+        Some(e) if is_utf8(&e) => {
+            let rv = b.rt_call("ts_read_file", vec![path], Ty::Str, Repr::F64);
+            Ok((rv, Ty::Str, Repr::F64))
+        }
+        Some(e) => {
+            let name = Operand::Const(Const::Str(b.intern(&e)));
+            let rv = b.rt_call("ts_read_file_enc", vec![path, name], Ty::Str, Repr::F64);
+            Ok((rv, Ty::Str, Repr::F64))
+        }
+    }
+}
+
+/// `writeFileSync` and `appendFileSync`, which differ by one flag.
+pub fn write_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    write_or_append(b, cx, false)
+}
+
+pub fn append_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    write_or_append(b, cx, true)
+}
+
+fn write_or_append<'a>(
+    b: &mut Builder<'a>,
+    cx: Cx<'a>,
+    append: bool,
+) -> R<(RValue, Ty, Repr)> {
+    let path = path_of(b, &cx, cx.name())?;
+    let Some(data) = arg_at(&cx, 1) else {
+        return err(b.file, cx.span, format!("`{}` needs something to write", cx.name()));
+    };
+    let flag = Operand::Const(Const::Bool(append));
+    if !is_string(b, data) {
+        // Bytes, whatever the encoding argument says: node ignores it for a
+        // typed array, because there is nothing to encode.
+        let (rv, t, r) = b.expr_as(data, &Ty::TypedArray(crate::ty::Prim::U8), Repr::F64)?;
+        let bytes = b.materialise(rv, t, r);
+        let rv =
+            b.rt_call("ts_write_file_bytes", vec![path, bytes, flag], Ty::Void, Repr::Int);
+        return Ok((rv, Ty::Void, Repr::Int));
+    }
+    let (rv, t, r) = b.expr_as(data, &Ty::Str, Repr::F64)?;
+    let text = b.materialise(rv, t, r);
+    match encoding_at(b, &cx, 2)? {
+        None => {
+            let rv = b.rt_call("ts_write_file", vec![path, text, flag], Ty::Void, Repr::Int);
+            Ok((rv, Ty::Void, Repr::Int))
+        }
+        Some(e) if is_utf8(&e) => {
+            let rv = b.rt_call("ts_write_file", vec![path, text, flag], Ty::Void, Repr::Int);
+            Ok((rv, Ty::Void, Repr::Int))
+        }
+        Some(e) => {
+            let name = Operand::Const(Const::Str(b.intern(&e)));
+            let rv = b.rt_call(
+                "ts_write_file_enc",
+                vec![path, text, name, flag],
+                Ty::Void,
+                Repr::Int,
+            );
+            Ok((rv, Ty::Void, Repr::Int))
+        }
+    }
+}
 
 /// `mkdirSync(path, { recursive })`.
 ///
@@ -50,4 +190,162 @@ pub fn rm<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         Repr::Int,
     );
     Ok((rv, Ty::Void, Repr::Int))
+}
+
+// ------------------------------------------------------- the promised half
+//
+// The same three answers as above, from the same reading of the call, with the
+// async helpers behind them. Written out rather than parameterised on the
+// helper names: four `&'static str`s threaded through two functions read worse
+// than the two functions.
+
+/// `readFile(path)`, `readFile(path, "utf8")` and the options-object spelling.
+pub fn read_file_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path_of(b, &cx, cx.name())?;
+    let (helper, args, inner) = match encoding_at(b, &cx, 1)? {
+        None => (
+            "ts_read_file_bytes_async",
+            vec![path],
+            Ty::TypedArray(crate::ty::Prim::U8B),
+        ),
+        Some(e) if is_utf8(&e) => ("ts_read_file_async", vec![path], Ty::Str),
+        Some(e) => {
+            let name = Operand::Const(Const::Str(b.intern(&e)));
+            ("ts_read_file_enc_async", vec![path, name], Ty::Str)
+        }
+    };
+    let out = Ty::Promise(Box::new(inner));
+    let rv = b.rt_call(helper, args, out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}
+
+pub fn write_file_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    write_or_append_async(b, cx, false)
+}
+
+pub fn append_file_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    write_or_append_async(b, cx, true)
+}
+
+fn write_or_append_async<'a>(
+    b: &mut Builder<'a>,
+    cx: Cx<'a>,
+    append: bool,
+) -> R<(RValue, Ty, Repr)> {
+    let path = path_of(b, &cx, cx.name())?;
+    let Some(data) = arg_at(&cx, 1) else {
+        return err(b.file, cx.span, format!("`{}` needs something to write", cx.name()));
+    };
+    let flag = Operand::Const(Const::Bool(append));
+    let out = Ty::Promise(Box::new(Ty::Void));
+    if !is_string(b, data) {
+        let (rv, t, r) = b.expr_as(data, &Ty::TypedArray(crate::ty::Prim::U8), Repr::F64)?;
+        let bytes = b.materialise(rv, t, r);
+        let rv =
+            b.rt_call("ts_write_file_bytes_async", vec![path, bytes, flag], out.clone(), Repr::F64);
+        return Ok((rv, out, Repr::F64));
+    }
+    let (rv, t, r) = b.expr_as(data, &Ty::Str, Repr::F64)?;
+    let text = b.materialise(rv, t, r);
+    // A string in an encoding that is not UTF-8 is that encoding's bytes, and
+    // turning it into them is not a syscall, so it happens here and the
+    // promise is over the write alone.
+    match encoding_at(b, &cx, 2)? {
+        Some(e) if !is_utf8(&e) => {
+            let name = Operand::Const(Const::Str(b.intern(&e)));
+            let bytes =
+                b.rt_call("ts_buf_from_str", vec![text, name], Ty::TypedArray(crate::ty::Prim::U8B), Repr::F64);
+            let bytes = b.materialise(bytes, Ty::TypedArray(crate::ty::Prim::U8B), Repr::F64);
+            let rv = b.rt_call(
+                "ts_write_file_bytes_async",
+                vec![path, bytes, flag],
+                out.clone(),
+                Repr::F64,
+            );
+            Ok((rv, out, Repr::F64))
+        }
+        _ => {
+            let rv =
+                b.rt_call("ts_write_file_async", vec![path, text, flag], out.clone(), Repr::F64);
+            Ok((rv, out, Repr::F64))
+        }
+    }
+}
+
+// ------------------------------------------------------- from a descriptor
+//
+// The same three answers again, with the receiver where the path was. A
+// `FileHandle` is the path, so every argument index is one to the left.
+
+pub fn fh_read_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let (helper, args, inner) = match encoding_at(b, &cx, 0)? {
+        None => ("ts_fh_read_file_bytes", vec![recv], Ty::TypedArray(crate::ty::Prim::U8B)),
+        Some(e) if is_utf8(&e) => ("ts_fh_read_file", vec![recv], Ty::Str),
+        Some(e) => {
+            let name = Operand::Const(Const::Str(b.intern(&e)));
+            ("ts_fh_read_file_enc", vec![recv, name], Ty::Str)
+        }
+    };
+    let out = Ty::Promise(Box::new(inner));
+    let rv = b.rt_call(helper, args, out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}
+
+pub fn fh_write_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    fh_write_or_append(b, cx, false)
+}
+
+pub fn fh_append_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    fh_write_or_append(b, cx, true)
+}
+
+fn fh_write_or_append<'a>(
+    b: &mut Builder<'a>,
+    cx: Cx<'a>,
+    append: bool,
+) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(data) = arg_at(&cx, 0) else {
+        return err(b.file, cx.span, format!("`{}` needs something to write", cx.name()));
+    };
+    let flag = Operand::Const(Const::Bool(append));
+    let out = Ty::Promise(Box::new(Ty::Void));
+    if !is_string(b, data) {
+        let (rv, t, r) = b.expr_as(data, &Ty::TypedArray(crate::ty::Prim::U8), Repr::F64)?;
+        let bytes = b.materialise(rv, t, r);
+        let rv = b.rt_call(
+            "ts_fh_write_file_bytes",
+            vec![recv, bytes, flag],
+            out.clone(),
+            Repr::F64,
+        );
+        return Ok((rv, out, Repr::F64));
+    }
+    let (rv, t, r) = b.expr_as(data, &Ty::Str, Repr::F64)?;
+    let text = b.materialise(rv, t, r);
+    match encoding_at(b, &cx, 1)? {
+        Some(e) if !is_utf8(&e) => {
+            let name = Operand::Const(Const::Str(b.intern(&e)));
+            let bytes = b.rt_call(
+                "ts_buf_from_str",
+                vec![text, name],
+                Ty::TypedArray(crate::ty::Prim::U8B),
+                Repr::F64,
+            );
+            let bytes = b.materialise(bytes, Ty::TypedArray(crate::ty::Prim::U8B), Repr::F64);
+            let rv = b.rt_call(
+                "ts_fh_write_file_bytes",
+                vec![recv, bytes, flag],
+                out.clone(),
+                Repr::F64,
+            );
+            Ok((rv, out, Repr::F64))
+        }
+        _ => {
+            let rv =
+                b.rt_call("ts_fh_write_file", vec![recv, text, flag], out.clone(), Repr::F64);
+            Ok((rv, out, Repr::F64))
+        }
+    }
 }
