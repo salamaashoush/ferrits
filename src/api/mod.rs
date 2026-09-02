@@ -457,6 +457,7 @@ macro_rules! t {
     ($r:expr, Never) => { Ty::Never };
     ($r:expr, Stats) => { Ty::Stats };
     ($r:expr, Dirent) => { Ty::Dirent };
+    ($r:expr, PerfEntry) => { Ty::PerfEntry };
     ($r:expr, Dir) => { Ty::Dir };
     ($r:expr, Stdio) => { Ty::Stdio };
     ($r:expr, Console) => { Ty::Console };
@@ -701,6 +702,10 @@ use Lit::Bool as B;
 use Lit::F64 as F;
 use Lit::Int as I;
 use Lit::Str as S;
+// The absent argument, for a member whose optional one means "every one of
+// them" rather than a default value: `performance.clearMarks()` clears the
+// lot and the runtime reads the null as saying so.
+use Lit::Undef as U;
 
 mod array;
 mod arraybuffer;

@@ -974,6 +974,220 @@ double ts_perf_now(void) { return ts_process_uptime() * 1e3; }
 
 double ts_perf_time_origin(void) { return start_wall_ms(); }
 
+// --------------------------------------------------------- the user timing
+//
+// `performance.mark` and `performance.measure`, and the buffer they go into.
+//
+// A `PerformanceEntry` is a counted object rather than a record for one
+// reason: node prints `PerformanceMark { name: 'a', ... }` and a record here
+// prints as a plain object, so a record would be a divergence in the one
+// printing that shows it. A builtin type is refused by `console.log` instead,
+// which is what `Dirent` already does and is the honest answer.
+//
+// The buffer is a singly linked list in the order the entries were made, and
+// `getEntries` sorts a copy of it by `startTime`, which is what node answers:
+// a measure takes its start mark's instant, so it comes out ahead of a mark
+// made after that one.
+enum { TS_PERF_MARK = 0, TS_PERF_MEASURE = 1 };
+
+typedef struct TsPerfEntry {
+  int32_t rc;
+  int32_t kind;
+  TsString *name;
+  int32_t what;
+  double start;
+  double duration;
+  struct TsPerfEntry *next;
+} TsPerfEntry;
+
+// Held by the buffer as well as by whatever the program kept, so an entry
+// cleared while a program is still holding one stays alive.
+static TsPerfEntry *perf_head;
+static TsPerfEntry *perf_tail;
+
+void ts_perf_entry_dup(void *p) {
+  TsPerfEntry *e = p;
+  if (!e || e->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (e->rc < 0) rc_fail("dup of a PerformanceEntry whose count is already negative", e);
+  if (e->kind != TS_OBJ_PERF_ENTRY)
+    rc_fail("dup of a PerformanceEntry with a corrupt kind, probably already freed", e);
+#endif
+  e->rc++;
+}
+
+void ts_perf_entry_drop(void *p) {
+  TsPerfEntry *e = p;
+  if (!e || e->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (e->rc < 0) rc_fail("drop of a PerformanceEntry whose count is already negative", e);
+  if (e->kind != TS_OBJ_PERF_ENTRY)
+    rc_fail("drop of a PerformanceEntry with a corrupt kind, probably already freed", e);
+#endif
+  if (--e->rc > 0) return;
+  if (e->name) ts_str_drop(e->name);
+  ts_free(e, (int64_t)sizeof(TsPerfEntry));
+}
+
+TS_ELEM_OPS(ts_elem_perf_entry, void, ts_perf_entry_dup, ts_perf_entry_drop);
+
+static TsPerfEntry *perf_new(TsString *name, int what, double start,
+                             double duration) {
+  TsPerfEntry *e = ts_alloc((int64_t)sizeof(TsPerfEntry));
+  memset(e, 0, sizeof *e);
+  e->rc = 1;
+  e->kind = TS_OBJ_PERF_ENTRY;
+  if (name) ts_str_dup(name);
+  e->name = name;
+  e->what = what;
+  e->start = start;
+  e->duration = duration;
+  // The buffer's own reference, given back by `clearMarks` and
+  // `clearMeasures`.
+  ts_perf_entry_dup(e);
+  if (perf_tail) perf_tail->next = e;
+  else perf_head = e;
+  perf_tail = e;
+  return e;
+}
+
+TsString *ts_perf_entry_name(TsPerfEntry *e) {
+  ts_str_dup(e->name);
+  return e->name;
+}
+
+// `"mark"` or `"measure"`, which is what tells the two apart: node has a class
+// each and one surface, and the type is the only thing a program can ask.
+TsString *ts_perf_entry_type(TsPerfEntry *e) {
+  return ts_str_new_lit(e->what == TS_PERF_MEASURE ? "measure" : "mark");
+}
+
+double ts_perf_entry_start(TsPerfEntry *e) { return e->start; }
+double ts_perf_entry_duration(TsPerfEntry *e) { return e->duration; }
+
+TsPerfEntry *ts_perf_mark(TsString *name) {
+  return perf_new(name, TS_PERF_MARK, ts_perf_now(), 0.0);
+}
+
+// The last mark of that name, which is node's answer where a name was marked
+// twice: `measure(m, "d")` after two `d`s takes the second.
+static TsPerfEntry *perf_mark_named(TsString *name) {
+  TsPerfEntry *found = NULL;
+  for (TsPerfEntry *e = perf_head; e; e = e->next) {
+    if (e->what == TS_PERF_MARK && ts_str_eq(e->name, name)) found = e;
+  }
+  return found;
+}
+
+// Node's words, and its `SyntaxError`: there being one `Error` class here, the
+// name is what tells a program which it caught.
+[[noreturn]] static void perf_no_mark(TsString *name) {
+  char msg[512];
+  snprintf(msg, sizeof msg, "The \"%s\" performance mark has not been set",
+           tsi_cstr(name));
+  tsi_throw_named("SyntaxError", msg);
+}
+
+// `measure(name)` spans the whole process, `measure(name, start)` from that
+// mark until now, and `measure(name, start, end)` between the two. All three
+// are node's.
+TsPerfEntry *ts_perf_measure(TsString *name, TsString *from, TsString *to) {
+  double start = 0.0;
+  double end = ts_perf_now();
+  if (from) {
+    TsPerfEntry *a = perf_mark_named(from);
+    if (!a) perf_no_mark(from);
+    start = a->start;
+  }
+  if (to) {
+    TsPerfEntry *b = perf_mark_named(to);
+    if (!b) perf_no_mark(to);
+    end = b->start;
+  }
+  return perf_new(name, TS_PERF_MEASURE, start, end - start);
+}
+
+// Whether an entry answers a `getEntries*` question. `-1` for the type is
+// every type, and a null name is every name.
+static int perf_wanted(const TsPerfEntry *e, TsString *name, int what) {
+  if (what >= 0 && e->what != what) return 0;
+  if (name && !ts_str_eq(e->name, name)) return 0;
+  return 1;
+}
+
+// Sorted by `startTime`, which is what node answers rather than the order the
+// entries were made in: a measure takes its start mark's instant, so it comes
+// out ahead of a mark made after that one. Insertion sort over a list that is
+// short by construction, and stable, so two entries at the same instant keep
+// the order they were made in.
+static TsArray *perf_collect(TsString *name, int what) {
+  int64_t n = 0;
+  for (TsPerfEntry *e = perf_head; e; e = e->next) {
+    if (perf_wanted(e, name, what)) n++;
+  }
+  TsArray *out = ts_array_new(8, n, &ts_elem_perf_entry);
+  int64_t at = 0;
+  for (TsPerfEntry *e = perf_head; e; e = e->next) {
+    if (!perf_wanted(e, name, what)) continue;
+    int64_t i = at;
+    while (i > 0) {
+      TsPerfEntry *before = NULL;
+      memcpy(&before, out->data + (i - 1) * 8, sizeof before);
+      if (before->start <= e->start) break;
+      memcpy(out->data + i * 8, &before, sizeof before);
+      i--;
+    }
+    ts_perf_entry_dup(e);
+    memcpy(out->data + i * 8, &e, sizeof e);
+    at++;
+  }
+  return out;
+}
+
+TsArray *ts_perf_entries(void) { return perf_collect(NULL, -1); }
+
+TsArray *ts_perf_entries_by_name(TsString *name, TsString *type) {
+  int what = -1;
+  if (type) {
+    const char *s = tsi_cstr(type);
+    what = strcmp(s, "measure") == 0 ? TS_PERF_MEASURE : TS_PERF_MARK;
+    // A type node has and this does not is nothing rather than every mark.
+    if (strcmp(s, "measure") != 0 && strcmp(s, "mark") != 0) what = -2;
+  }
+  return perf_collect(name, what);
+}
+
+TsArray *ts_perf_entries_by_type(TsString *type) {
+  const char *s = tsi_cstr(type);
+  int what = strcmp(s, "measure") == 0 ? TS_PERF_MEASURE : TS_PERF_MARK;
+  if (strcmp(s, "measure") != 0 && strcmp(s, "mark") != 0) what = -2;
+  return perf_collect(NULL, what);
+}
+
+// The buffer gives its reference back; whatever the program kept stays alive,
+// which is node's behaviour too.
+static void perf_clear(TsString *name, int what) {
+  TsPerfEntry **link = &perf_head;
+  perf_tail = NULL;
+  while (*link) {
+    TsPerfEntry *e = *link;
+    if (perf_wanted(e, name, what)) {
+      *link = e->next;
+      e->next = NULL;
+      ts_perf_entry_drop(e);
+      continue;
+    }
+    perf_tail = e;
+    link = &e->next;
+  }
+}
+
+void ts_perf_clear_marks(TsString *name) { perf_clear(name, TS_PERF_MARK); }
+
+void ts_perf_clear_measures(TsString *name) {
+  perf_clear(name, TS_PERF_MEASURE);
+}
+
 // `tty.isatty`, which is the one member of `node:tty` that is not a stream.
 // Node answers false for a descriptor that is not open at all rather than
 // raising, which is what `isatty` already does.

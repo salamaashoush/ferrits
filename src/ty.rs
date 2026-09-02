@@ -330,6 +330,15 @@ pub enum Ty {
     /// `Dirent` costs nothing beyond the name, where a `Stats` for each would
     /// be a syscall per entry for something the directory already said.
     Dirent,
+    /// What `performance.mark` and `performance.measure` answer, and what the
+    /// three `getEntries` members hand back.
+    ///
+    /// A type rather than a record because node prints
+    /// `PerformanceMark { name: 'a', ... }` and a record here prints as a
+    /// plain object, so a record would be a divergence in the one printing
+    /// that shows it. A builtin type is refused by `console.log` instead,
+    /// which is what `Dirent` already does.
+    PerfEntry,
     /// What `opendir` answers: a directory read one entry at a time rather
     /// than all at once. `readdir` builds the whole list, which is what a
     /// program that wants the names should ask for; this is what a program
@@ -1198,6 +1207,7 @@ impl Ty {
             | Ty::Date
             | Ty::Stats
             | Ty::Dirent
+            | Ty::PerfEntry
             | Ty::Dir
             | Ty::FileHandle
             | Ty::Socket
@@ -1339,6 +1349,7 @@ impl std::fmt::Display for Ty {
             Ty::Signal => f.write_str("AbortSignal"),
             Ty::Stats => f.write_str("Stats"),
             Ty::Dirent => f.write_str("Dirent"),
+            Ty::PerfEntry => f.write_str("PerformanceEntry"),
             Ty::Dir => f.write_str("Dir"),
             Ty::Date => f.write_str("Date"),
             Ty::Stdio => f.write_str("WriteStream"),
@@ -1510,6 +1521,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Date, Some("Date.prototype"), ("ts_date_dup", "ts_date_drop"), "@ts_elem_date"),
     b(Ty::Stats, Some("Stats.prototype"), ("ts_stats_dup", "ts_stats_drop"), "@ts_elem_stats"),
     b(Ty::Dirent, Some("Dirent.prototype"), ("ts_dirent_dup", "ts_dirent_drop"), "@ts_elem_dirent"),
+    b(Ty::PerfEntry, Some("PerformanceEntry.prototype"), ("ts_perf_entry_dup", "ts_perf_entry_drop"), "@ts_elem_perf_entry"),
     b(Ty::Dir, Some("Dir.prototype"), ("ts_dir_dup", "ts_dir_drop"), "@ts_elem_dir"),
     b(Ty::FileHandle, Some("FileHandle.prototype"), ("ts_fh_dup", "ts_fh_drop"), "@ts_elem_fh"),
     b(Ty::Socket, Some("Socket.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),

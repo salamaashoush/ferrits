@@ -3219,6 +3219,12 @@ impl<'a> Infer<'a> {
                 // comes from, so naming it in an annotation is all a
                 // program can do with the name.
                 "Dirent" => return Ty::Dirent,
+                // The three of node's classes that share one surface here:
+                // `entryType` is what tells a mark from a measure, and it is
+                // the only thing a program can ask.
+                "PerformanceEntry" | "PerformanceMark" | "PerformanceMeasure" => {
+                    return Ty::PerfEntry
+                }
                 "Date" => return Ty::Date,
                 "WriteStream" | "ReadStream" => return Ty::Stdio,
                 "Console" => return Ty::Console,

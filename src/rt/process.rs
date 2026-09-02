@@ -38,6 +38,22 @@ pub(super) static MEMBERS: &[Rt] = &[
     // timing standard gives them.
     rt("ts_perf_now", "double", &[], Flag::NOUNWIND),
     rt("ts_perf_time_origin", "double", &[], Flag::NOUNWIND),
+    // The user timing half: the entries a program marks and measures, and the
+    // buffer they go into. `measure` names a mark that was never set the way
+    // node does, which is a `SyntaxError` and so the one of these that throws.
+    rt("ts_perf_entry_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_perf_entry_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_perf_entry_name", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_perf_entry_type", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_perf_entry_start", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_perf_entry_duration", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_perf_mark", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_perf_measure", "ptr", &["ptr", "ptr", "ptr"], Flag::NONE),
+    rt("ts_perf_entries", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_perf_entries_by_name", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_perf_entries_by_type", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_perf_clear_marks", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_perf_clear_measures", "void", &["ptr"], Flag::NOUNWIND),
     // `node:tty`'s one member that is not a stream.
     rt("ts_isatty", "i32", &["double"], Flag::NOUNWIND),
     rt("ts_hrtime_ns", "i64", &[], Flag::NOUNWIND),

@@ -11,10 +11,19 @@
 //! `path` and `path.posix` are the same shape of thing and are written out
 //! twice for the same reason.
 //!
-//! Everything past the clock is `Todo` and says why on its line. `mark`,
-//! `measure` and the three `getEntries` members are one mechanism, a buffer of
-//! entry objects with an observer over it, which is a type rather than a
-//! member that happens to be missing.
+//! The user timing half is a buffer of entries and seven members over it.
+//! `PerformanceEntry` is a builtin type rather than a record because node
+//! prints `PerformanceMark { name: 'a', ... }` and a record here prints as a
+//! plain object: a record would be a divergence in the one printing that shows
+//! it, and a type is refused by `console.log` instead, which is what `Dirent`
+//! already does.
+//!
+//! Node has three classes, `PerformanceEntry`, `PerformanceMark` and
+//! `PerformanceMeasure`, with one surface between them; `entryType` is what
+//! tells a mark from a measure and is the only thing a program can ask, so
+//! there is one type here and all three names resolve to it.
+//!
+//! What is left is `Todo` and says why on its line.
 
 use super::*;
 
@@ -23,18 +32,40 @@ members! {
         fn now() -> Num = Lower::Rt("ts_perf_now", &[]);
         prop timeOrigin() -> Num = Lower::Rt("ts_perf_time_origin", &[]);
 
-        opt1 mark(Str, Opts) -> _ = Lower::Todo;
-        opt1 measure(Str, Str, Str) -> _ = Lower::Todo;
-        fn clearMarks(Str) -> Void = Lower::Todo;
-        fn clearMeasures(Str) -> Void = Lower::Todo;
-        fn getEntries() -> _ = Lower::Todo;
-        fn getEntriesByName(Str) -> _ = Lower::Todo;
-        fn getEntriesByType(Str) -> _ = Lower::Todo;
+        // The instant, and a name for it. Node answers the entry, so a
+        // program may read the `startTime` it was given without going back to
+        // the buffer for it.
+        //
+        // `detail` is refused: it carries a value of the program's own into
+        // an entry, and what would read it back out is a `detail` property
+        // whose type is whatever was written at some other call.
+        fn mark(Str) -> PerfEntry = Lower::Rt("ts_perf_mark", &[At(0)]);
+        // The span between two marks, or from one until now, or the whole
+        // process where neither was named. All three are node's, and a mark
+        // that was never set is node's `SyntaxError` naming it.
+        opt1 measure(Str, Str, Str) -> PerfEntry =
+            Lower::Rt("ts_perf_measure", &[At(0), AtOr(1, U), AtOr(2, U)]);
+        // The name is optional and its absence means every one of them,
+        // which is what the null the runtime reads says.
+        opt0 clearMarks(Str) -> Void =
+            Lower::Rt("ts_perf_clear_marks", &[AtOr(0, U)]);
+        opt0 clearMeasures(Str) -> Void =
+            Lower::Rt("ts_perf_clear_measures", &[AtOr(0, U)]);
+        // Sorted by `startTime` rather than by when they were made, which is
+        // node's answer: a measure takes its start mark's instant, so it comes
+        // out ahead of a mark made after that one.
+        fn getEntries() -> [PerfEntry] = Lower::Rt("ts_perf_entries", &[]);
+        opt1 getEntriesByName(Str, Str) -> [PerfEntry] =
+            Lower::Rt("ts_perf_entries_by_name", &[At(0), AtOr(1, U)]);
+        fn getEntriesByType(Str) -> [PerfEntry] =
+            Lower::Rt("ts_perf_entries_by_type", &[At(0)]);
         // The loop's own accounting, which this loop does not keep:
         // `pump_once` measures nothing about how long it spent idle, and
         // answering a made-up utilisation would be worse than saying so.
         opt0 eventLoopUtilization(_, _) -> _ = Lower::Todo;
         prop nodeTiming() -> _ = Lower::Todo;
+        // Node's answer carries `nodeTiming`, so this waits on that one rather
+        // than on anything of its own.
         fn toJSON() -> _ = Lower::Todo;
     }
 
@@ -42,16 +73,38 @@ members! {
         fn now() -> Num = Lower::Rt("ts_perf_now", &[]);
         prop timeOrigin() -> Num = Lower::Rt("ts_perf_time_origin", &[]);
 
-        opt1 mark(Str, Opts) -> _ = Lower::Todo;
-        opt1 measure(Str, Str, Str) -> _ = Lower::Todo;
-        fn clearMarks(Str) -> Void = Lower::Todo;
-        fn clearMeasures(Str) -> Void = Lower::Todo;
-        fn getEntries() -> _ = Lower::Todo;
-        fn getEntriesByName(Str) -> _ = Lower::Todo;
-        fn getEntriesByType(Str) -> _ = Lower::Todo;
+        fn mark(Str) -> PerfEntry = Lower::Rt("ts_perf_mark", &[At(0)]);
+        opt1 measure(Str, Str, Str) -> PerfEntry =
+            Lower::Rt("ts_perf_measure", &[At(0), AtOr(1, U), AtOr(2, U)]);
+        // The name is optional and its absence means every one of them,
+        // which is what the null the runtime reads says.
+        opt0 clearMarks(Str) -> Void =
+            Lower::Rt("ts_perf_clear_marks", &[AtOr(0, U)]);
+        opt0 clearMeasures(Str) -> Void =
+            Lower::Rt("ts_perf_clear_measures", &[AtOr(0, U)]);
+        fn getEntries() -> [PerfEntry] = Lower::Rt("ts_perf_entries", &[]);
+        opt1 getEntriesByName(Str, Str) -> [PerfEntry] =
+            Lower::Rt("ts_perf_entries_by_name", &[At(0), AtOr(1, U)]);
+        fn getEntriesByType(Str) -> [PerfEntry] =
+            Lower::Rt("ts_perf_entries_by_type", &[At(0)]);
         opt0 eventLoopUtilization(_, _) -> _ = Lower::Todo;
         prop nodeTiming() -> _ = Lower::Todo;
         fn toJSON() -> _ = Lower::Todo;
+    }
+
+    // What the two answer, and what the three `getEntries` members hand back.
+    // Four properties and nothing else: node's `detail` carries a value of the
+    // program's own, which is a type written at some other call, and node's
+    // `toJSON` on an entry is that object.
+    "PerformanceEntry.prototype" {
+        prop name() -> Str = Lower::Rt("ts_perf_entry_name", &[Recv]);
+        // `"mark"` or `"measure"`, which is what tells node's two classes
+        // apart and is the only thing a program can ask about which it is.
+        prop entryType() -> Str = Lower::Rt("ts_perf_entry_type", &[Recv]);
+        // Milliseconds since `timeOrigin`, on the same clock `now()` reads.
+        prop startTime() -> Num = Lower::Rt("ts_perf_entry_start", &[Recv]);
+        // Zero for a mark, which is node's answer rather than an absence.
+        prop duration() -> Num = Lower::Rt("ts_perf_entry_duration", &[Recv]);
     }
 
     "perf_hooks" {
