@@ -170,6 +170,13 @@ const NODE_BUILTINS: &[&str] = &[
     "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib",
 ];
 
+/// A file's name with every extension taken off, so that `index.js` and
+/// `index.d.ts` are the same name and `router.js` and `index.d.ts` are not.
+fn stem(p: &Path) -> String {
+    let name = p.file_name().unwrap_or_default().to_string_lossy();
+    name.split('.').next().unwrap_or_default().to_string()
+}
+
 /// Whether a path is a declaration file, which decides whether TypeScript's
 /// own resolution is the right question to ask from it.
 fn declaration_file(p: &Path) -> bool {
@@ -259,10 +266,52 @@ fn resolver() -> oxc_resolver::Resolver {
     })
 }
 
+/// The same resolver asking for the other half of the pair.
+///
+/// `resolve_dts` walks `condition_names` for an `exports` map exactly as
+/// `resolve_file` does, so a resolver configured to find code finds code with
+/// both calls: `{"types": "./dist/types/index.d.ts", "import":
+/// "./dist/index.js"}` answered the `.js` twice and the declaration was never
+/// paired with anything. The crate's own documentation says `"types"` is
+/// always added there and no code adds it; the string appears once in the
+/// crate, in that sentence.
+///
+/// Two resolvers rather than one list with `types` in it, because the two
+/// calls want opposite answers from the same object, and a single list that
+/// prefers `types` is what made a declaration arrive where the implementation
+/// belonged. The cache is shared, so this costs a struct and no filesystem
+/// work.
+fn dts_resolver(code: &oxc_resolver::Resolver) -> oxc_resolver::Resolver {
+    code.clone_with_options(oxc_resolver::ResolveOptions {
+        extensions: SOURCE_EXTS
+            .iter()
+            .map(|e| format!(".{e}"))
+            .chain([".d.ts".into(), ".d.mts".into(), ".d.cts".into()])
+            .collect(),
+        extension_alias: vec![
+            (".js".into(), vec![".d.ts".into(), ".ts".into(), ".tsx".into(), ".js".into()]),
+            (".mjs".into(), vec![".d.mts".into(), ".mts".into(), ".mjs".into()]),
+            (".cjs".into(), vec![".d.cts".into(), ".cts".into(), ".cjs".into()]),
+        ],
+        main_fields: vec!["source".into(), "types".into(), "typings".into(), "module".into()],
+        condition_names: vec![
+            "source".into(),
+            "types".into(),
+            "import".into(),
+            "node".into(),
+            "default".into(),
+        ],
+        tsconfig: Some(oxc_resolver::TsconfigDiscovery::Auto),
+        ..oxc_resolver::ResolveOptions::default()
+    })
+}
+
 /// Reads the entry file and everything it reaches. The graph comes back even
 /// when something failed, because the errors name files and the caller needs
 /// their text to print a line under each one.
 pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
+    let code = resolver();
+    let dts = dts_resolver(&code);
     let mut l = Loader {
         alloc,
         units: Vec::new(),
@@ -276,7 +325,9 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         node_base: 1,
         sym_base: 0,
         timing: Timing::default(),
-        resolver: resolver(),
+        resolver: code,
+        dts,
+        dts_roots: Vec::new(),
     };
 
     let entry = absolute(entry);
@@ -342,6 +393,14 @@ struct Loader<'a> {
     sym_base: usize,
     timing: Timing,
     resolver: oxc_resolver::Resolver,
+    /// The same resolver asking for the declaration half. See `dts_resolver`.
+    dts: oxc_resolver::Resolver,
+    /// Where a package keeps its code and where it keeps the declarations for
+    /// it, when those are two directories rather than one.
+    ///
+    /// One entry per package that ships a parallel tree, recorded from the
+    /// pair its entry resolved to. See `parallel_dts`.
+    dts_roots: Vec<(PathBuf, PathBuf)>,
 }
 
 impl<'a> Loader<'a> {
@@ -391,7 +450,7 @@ impl<'a> Loader<'a> {
         // the one place it is the right question, so it is asked only there
         // and only after the ordinary one has failed.
         if resolved.is_err() && declaration_file(file) {
-            if let Ok(r) = self.resolver.resolve_dts(file, spec) {
+            if let Ok(r) = self.dts.resolve_dts(file, spec) {
                 resolved = Ok(r);
             }
         }
@@ -457,20 +516,89 @@ impl<'a> Loader<'a> {
             return;
         }
         let t = Instant::now();
-        let found = self.resolver.resolve_dts(file, spec);
+        let found = self.dts.resolve_dts(file, spec);
         self.timing.resolve += t.elapsed();
-        let Ok(r) = found else { return };
-        let decl = absolute(r.path());
-        // The same file answering twice is a `.ts`, which types itself.
-        if decl == self.units[id as usize].path {
-            return;
-        }
-        if !decl.extension().is_some_and(|e| e == "ts" || e == "mts" || e == "cts") {
-            return;
-        }
+        // What was imported, which is not `file`: that is the importer, and it
+        // is what the specifier is resolved *from*.
+        let code = self.units[id as usize].path.clone();
+        // A declaration, and not this file answering itself. A `.js` resolves
+        // to itself through the extension alias, which is the shape a package
+        // with no declaration beside its code has and is not the `.ts` the
+        // guard was written for.
+        let usable = |p: &PathBuf| {
+            *p != code && p.extension().is_some_and(|e| e == "ts" || e == "mts" || e == "cts")
+        };
+        let decl = match found.ok().map(|r| absolute(r.path())).filter(&usable) {
+            Some(p) => p,
+            // TypeScript's algorithm looks beside the file, and a package may
+            // keep its declarations somewhere else entirely. `tsc` never needs
+            // that answer, because it reads the entry declaration and never
+            // opens the `.js` at all; a compiler that has to compile the `.js`
+            // does.
+            None => match self.parallel_dts(&code) {
+                Some(p) => p,
+                None => return,
+            },
+        };
+        self.record_dts_root(&code, &decl);
         if let Some(d) = self.add(&decl, Some((from, span))) {
             self.units[id as usize].types = Some(d);
         }
+    }
+
+    /// Remembers that this package keeps its declarations in a tree of their
+    /// own, from the one pair that resolved without help.
+    ///
+    /// A specifier naming a package reaches its `exports` map, which spells
+    /// both halves out, so `hono` answers `dist/index.js` and
+    /// `dist/types/index.d.ts` and the two differ by one directory. Every file
+    /// inside the package differs by the same one, and nothing inside it is
+    /// named by a specifier the map can answer: 9 of the 13 files behind
+    /// Hono's published surface are internals it does not export at all.
+    ///
+    /// Recorded only where the two names match and the directories do not,
+    /// which is what makes it a rewrite rather than a guess.
+    fn record_dts_root(&mut self, code: &Path, decl: &Path) {
+        let (Some(code_dir), Some(decl_dir)) = (code.parent(), decl.parent()) else {
+            return;
+        };
+        if code_dir == decl_dir || !decl_dir.starts_with(code_dir) {
+            return;
+        }
+        if stem(code) != stem(decl) {
+            return;
+        }
+        let pair = (code_dir.to_path_buf(), decl_dir.to_path_buf());
+        if !self.dts_roots.contains(&pair) {
+            self.dts_roots.push(pair);
+        }
+    }
+
+    /// The declaration for a file in a package whose declarations are a tree of
+    /// their own, at the same path under the other root.
+    ///
+    /// Only where the file is under a recorded code root and not under the
+    /// declaration root beside it, which a `.d.ts` in `dist/types` would
+    /// otherwise be, `dist/types` being under `dist`. It fails closed: no file
+    /// at the rewritten path is the answer this had before.
+    fn parallel_dts(&self, code: &Path) -> Option<PathBuf> {
+        let want = match code.extension()?.to_str()? {
+            "js" | "jsx" => "d.ts",
+            "mjs" => "d.mts",
+            "cjs" => "d.cts",
+            _ => return None,
+        };
+        for (code_root, decl_root) in &self.dts_roots {
+            if code.starts_with(decl_root) {
+                continue;
+            }
+            let Ok(rel) = code.strip_prefix(code_root) else { continue };
+            let at = decl_root.join(rel).with_extension("").with_extension(want);
+            if at.is_file() {
+                return Some(at);
+            }
+        }
+        None
     }
 
     fn add_wasm(&mut self, path: &Path, from: FileId, span: Span) -> Option<u32> {
