@@ -886,12 +886,25 @@ impl<'a> Infer<'a> {
         // demotions, so an instantiation whose `T` is a `number` is held as a
         // double where either instantiation needs one and never the other way
         // round.
+        //
+        // Only where the syntax is a generic one, though. `build_functions`
+        // skips a declaration that has type parameters and builds it from this
+        // list instead, so scope 0 has nothing else in it; a body with no type
+        // parameters is built from its own syntax as well, and an overload or
+        // a layout specialisation of one then shares scope 0 with it. What
+        // collides there is `lambdas`, which is keyed on the scope and the
+        // node: the two walks register the same arrow under one key, the
+        // second overwrites the first, and both bodies emit a function with
+        // the name the survivor holds. That is a redefinition clang rejects,
+        // and it is the whole of what a second `test(name, fn)` overload
+        // carrying a closure used to produce.
         let seen = self
             .fn_instances
             .keys()
             .filter(|(f, n, _)| *f == g.file && *n == g.name)
             .count();
-        let scope = if seen == 0 { 0 } else { self.fresh_scope() };
+        let plain_is_built = g.code().1.type_parameters.is_none();
+        let scope = if seen == 0 && !plain_is_built { 0 } else { self.fresh_scope() };
         let mangled = format!(
             "{}${}",
             g.name,
