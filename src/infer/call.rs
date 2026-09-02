@@ -2147,10 +2147,16 @@ impl<'a> Infer<'a> {
                 return match got.inner() {
                     Ty::Array(e) => Ty::Set(e.clone()),
                     Ty::Set(e) => Ty::Set(e.clone()),
+                    // A string is iterable and iterates by code point, so
+                    // `new Set(".\\+*")` is the set of its characters. That is
+                    // what node does and what the builder walks with
+                    // `ts_str_chars`, the array `for...of` over a string
+                    // already answers with.
+                    Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Ty::Set(Box::new(Ty::Str)),
                     other => {
                         self.err(
                             span,
-                            format!("`new Set` reads its entries from an array or another `Set`, not from `{}`", self.a.show(other)),
+                            format!("`new Set` reads its entries from an array, a string or another `Set`, not from `{}`", self.a.show(other)),
                         );
                         Ty::Set(Box::new(Ty::Num))
                     }

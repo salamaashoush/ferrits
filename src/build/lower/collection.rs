@@ -179,6 +179,17 @@ impl<'a> Builder<'a> {
             self.emit(StmtKind::Eval(call));
             return Ok(());
         }
+        // `new Set("abc")` is three entries, because a string is iterable and
+        // iterates by code point. `ts_str_chars` is what `for...of` and `[...s]`
+        // already answer with, so this is the array path with the array the
+        // runtime makes rather than a second way to walk a string.
+        let (src, got) = if *got.inner() == Ty::Str {
+            let chars = Ty::Array(Box::new(Ty::Str));
+            let rv = self.rt_call("ts_str_chars", vec![src], chars.clone(), Repr::F64);
+            (self.materialise(rv, chars.clone(), Repr::F64), chars)
+        } else {
+            (src, got)
+        };
         let Ty::Array(elem) = got.inner().clone() else {
             return err(
                 self.file,
