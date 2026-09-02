@@ -679,13 +679,11 @@ impl<'a> Infer<'a> {
                     }
                 }
                 let lt = self.tc_expr(&l.left, hint);
-                if !(matches!(lt, Ty::Bool | Ty::Num | Ty::Str) || lt.is_opt() || lt.is_ptr()) {
-                    if lt != Ty::Error {
-                        self.err(
-                            l.left.span(),
-                            format!("`{}` is not usable as a condition", self.a.show(&lt)),
-                        );
-                    }
+                if !(matches!(lt, Ty::Bool | Ty::Num | Ty::Str) || lt.is_opt() || lt.is_ptr())
+                    && lt != Ty::Error
+                {
+                    let shown = self.a.show(&lt).to_string();
+                    self.err(l.left.span(), format!("`{shown}` is not usable as a condition"));
                 }
                 // The left operand of `??` and the true branch of `||` have
                 // already been tested, so the result cannot be nullish there.
