@@ -3817,6 +3817,62 @@ impl<'a> Infer<'a> {
         t
     }
 
+    /// The type of a function expression that writes its own signature down.
+    ///
+    /// A class property holding an arrow is how TypeScript writes a method
+    /// that keeps its receiver, and half of Hono's `Context` is that shape.
+    /// The comment beside `literal_ty` is why an arbitrary initialiser cannot
+    /// be typed here: this pass runs before the one that types a body. A
+    /// function whose parameters and result are all annotated needs no body
+    /// read, so it is not an arbitrary initialiser at all; it is a signature
+    /// written in the other syntax, and `TSFunctionType` above resolves the
+    /// same three things from the same three places.
+    ///
+    /// Generic, because a type parameter has no scope here to be bound in, and
+    /// unannotated, because either half missing is a body to type.
+    fn self_describing_fn(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
+        let (params, ret, generic) = match e {
+            Expression::ArrowFunctionExpression(a) => {
+                (&a.params, &a.return_type, a.type_parameters.is_some())
+            }
+            Expression::FunctionExpression(f) => {
+                (&f.params, &f.return_type, f.type_parameters.is_some())
+            }
+            _ => return None,
+        };
+        // A rest parameter is declined rather than read. A call through a
+        // class field does not pack one, and `all()` on a field holding
+        // `(...xs: number[]) => number` segfaults whether the field is
+        // annotated or read from here. Reading it would widen that to a shape
+        // the program never spelled; the refusal is what the field message
+        // already says.
+        if generic || params.rest.is_some() {
+            return None;
+        }
+        let ret = ret.as_ref()?;
+        let mut missing = Vec::new();
+        let mut ps = self.param_types_where(params, &mut missing);
+        if !missing.is_empty() || ps.contains(&PENDING) {
+            return None;
+        }
+        // A default makes the parameter absent-able in the ABI, because that
+        // is what the caller pads with and what the body tests before
+        // replacing it. `tc_lambda` writes the same thing for the same reason,
+        // and the two have to agree or the caller pads a slot the callee reads
+        // as a number: `add(1)` over `(a: number, b: number = 10)` answered
+        // `1` where node answers `11`.
+        for (i, p) in params.items.iter().enumerate() {
+            if p.initializer.is_some() {
+                if let Some(t) = ps.get_mut(i) {
+                    *t = t.clone().opt_with(crate::ty::Nullish::UNDEF);
+                }
+            }
+        }
+        let ret = self.resolve(&ret.type_annotation);
+        let min = required_args(params);
+        Some(Ty::Fn(Box::new(crate::ty::FnTy::with_rest(ps, ret, min, false))))
+    }
+
     pub(super) fn param_types(&mut self, params: &'a FormalParameters<'a>) -> Vec<Ty> {
         let mut missing = Vec::new();
         let mut out = self.param_types_where(params, &mut missing);
@@ -4337,14 +4393,21 @@ impl<'a> Infer<'a> {
                             // this pass has not reached yet.
                             (None, None) => match p.value.as_ref().and_then(literal_ty) {
                                 Some(t) => t,
-                                None => {
-                                    self.err(
-                                        p.span,
-                                        "a field needs a type annotation, or an initialiser \
-                                         simple enough to read one from",
-                                    );
-                                    Ty::Error
-                                }
+                                None => match p
+                                    .value
+                                    .as_ref()
+                                    .and_then(|v| self.self_describing_fn(v))
+                                {
+                                    Some(t) => t,
+                                    None => {
+                                        self.err(
+                                            p.span,
+                                            "a field needs a type annotation, or an initialiser \
+                                             simple enough to read one from",
+                                        );
+                                        Ty::Error
+                                    }
+                                },
                             },
                         };
                         // `label?: string` on a class is `string | undefined`,
