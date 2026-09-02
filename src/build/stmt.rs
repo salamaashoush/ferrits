@@ -1068,6 +1068,35 @@ impl<'a> Builder<'a> {
         if subject_ty.inner() == &Ty::Readline {
             return self.for_of_async_generator(s, d, subject, Ty::Str, StepPair::READLINE);
         }
+        // A class of the program's own, iterable because it declared
+        // `[Symbol.iterator]`. Calling that member answers the same state
+        // machine a `function*` does, so what follows is the loop a generator
+        // already gets and iteration stays one mechanism.
+        if let Ty::Class(cname) = subject_ty.inner().clone() {
+            let member = crate::infer::VSlot::Method(crate::infer::ITERATOR.to_string());
+            let Some(sig) =
+                self.a.classes.get(&cname).and_then(|ci| ci.methods.get(crate::infer::ITERATOR)).cloned()
+            else {
+                return err(
+                    self.file,
+                    s.span,
+                    format!("`{cname}` has no `[Symbol.iterator]` to walk it with"),
+                );
+            };
+            let elem = sig.yields.clone();
+            let gen_ty = Ty::Gen(Box::new(elem.clone()));
+            let func = match self.virtual_slot(&cname, &member) {
+                Some(slot) => {
+                    Callee::Virtual { recv: subject.clone(), class: cname.clone(), slot }
+                }
+                None => Callee::Static(
+                    self.exact_impl(&cname, &member).unwrap_or_else(|| sig.ll_name.clone()),
+                ),
+            };
+            let rv = self.call_with(func, vec![subject], gen_ty.clone(), Repr::F64);
+            let held = self.materialise(rv, gen_ty, Repr::F64);
+            return self.for_of_generator(s, d, held, elem);
+        }
         let (subject, subject_ty) = match subject_ty.inner().clone() {
             Ty::Iter(e) => {
                 self.runtime_array(&e, "iterating", s.span)?;

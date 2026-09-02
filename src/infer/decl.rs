@@ -3281,6 +3281,28 @@ impl<'a> Infer<'a> {
         out
     }
 
+    /// What a generator member hands over, off the return type it declared.
+    ///
+    /// `Ty::Void` for anything that is not a generator, which is what a
+    /// signature carries when nothing yields: the field is read only where
+    /// `is_generator` says to.
+    fn yields_of(&mut self, declared: &Ty, f: &Function<'a>, span: Span) -> Ty {
+        if !f.generator {
+            return Ty::Void;
+        }
+        match (declared, f.r#async) {
+            (Ty::Gen(t), false) | (Ty::AsyncGen(t), true) => (**t).clone(),
+            (_, false) => {
+                self.err(span, "a generator method needs a `Generator<T>` return type");
+                Ty::Num
+            }
+            (_, true) => {
+                self.err(span, "an `async` generator method needs an `AsyncGenerator<T>` return type");
+                Ty::Num
+            }
+        }
+    }
+
     /// `Error` exists unless the program declares one, so `throw new
     /// Error("...")` and `e.message` work without a prelude file.
     pub(super) fn builtin_error(&mut self) {
@@ -3726,7 +3748,7 @@ impl<'a> Infer<'a> {
                             continue;
                         }
                         let Some(mname) = prop_name(&m.key) else {
-                            self.err(m.span, "computed method names are not supported");
+                            self.err(m.span, COMPUTED_NAME);
                             continue;
                         };
                         // Type parameters of its own make it a generic
@@ -3768,22 +3790,17 @@ impl<'a> Infer<'a> {
                         // `fns` like any other function's, which is what makes
                         // the representation fixpoint reach it.
                         let key = format!("{name}.static.{mname}");
-                        if f.generator {
-                            self.err(
-                                m.span,
-                                "a generator method is not supported yet: write it as a `function*` or an `async function*` and call that",
-                            );
-                        }
                         static_methods.insert(mname.clone(), key.clone());
-                        let ret = unwrap_async(ret, f.r#async);
+                        let yields = self.yields_of(&ret, f, m.span);
+                        let ret = if f.generator { Ty::Void } else { unwrap_async(ret, f.r#async) };
                         self.a.fns.insert(
                             key.clone(),
                             FnSig {
                                 min_args: required_args(&f.params),
                                 rest: f.params.rest.is_some(),
                                 is_async: f.r#async,
-                                is_generator: false,
-                                yields: Ty::Void,
+                                is_generator: f.generator,
+                                yields,
                                 ll_name: format!("@ts.{key}"),
                                 params,
                                 ret,
@@ -3809,7 +3826,7 @@ impl<'a> Infer<'a> {
                                     (self.file, &**m),
                                 );
                             } else {
-                                self.err(m.span, "computed method names are not supported");
+                                self.err(m.span, COMPUTED_NAME);
                             }
                             continue;
                         }
@@ -3866,19 +3883,20 @@ impl<'a> Infer<'a> {
                                 // it, which is what makes `this.#m()` find it
                                 // and an ordinary `m` a different member.
                                 let Some(mname) = field_name(&m.key) else {
-                                    self.err(m.span, "computed method names are not supported");
+                                    self.err(m.span, COMPUTED_NAME);
                                     continue;
                                 };
-                                let ret = ret_ann.unwrap_or(Ty::Void);
+                                let declared = ret_ann.unwrap_or(Ty::Void);
+                                let yields = self.yields_of(&declared, f, m.span);
                                 // The body returns `T`; callers see
-                                // `Promise<T>`, exactly as for a function.
-                                let ret = unwrap_async(ret, f.r#async);
-                                if f.generator {
-                                    self.err(
-                                        m.span,
-                                        "a generator method is not supported yet: write it as a `function*` or an `async function*` and call that",
-                                    );
-                                }
+                                // `Promise<T>`, exactly as for a function. A
+                                // generator's body returns nothing at all:
+                                // what it hands over goes through `yield`.
+                                let ret = if f.generator {
+                                    Ty::Void
+                                } else {
+                                    unwrap_async(declared, f.r#async)
+                                };
                                 let n = params.len();
                                 if f.body.is_none() {
                                     if implemented.contains(&mname) {
@@ -3905,8 +3923,8 @@ impl<'a> Infer<'a> {
                                         min_args: required_args(&f.params),
                                         rest: f.params.rest.is_some(),
                                         is_async: f.r#async,
-                                        is_generator: false,
-                                        yields: Ty::Void,
+                                        is_generator: f.generator,
+                                        yields,
                                         ll_name: format!("@ts.{name}.{}", symbolic(&mname)),
                                         params,
                                         ret,
@@ -4537,6 +4555,12 @@ impl<'a> Infer<'a> {
     }
 }
 
+/// A member whose name is not known until the program runs has no slot to be
+/// at, so the one computed name this compiler reads is the one whose slot is
+/// settled by what it says.
+pub(super) const COMPUTED_NAME: &str =
+    "computed method names are not supported, other than `[Symbol.iterator]`";
+
 /// The number an array-index-like key names, if it is one.
 fn key_index(s: &str) -> Option<u64> {
     if s.is_empty() || s.len() > 19 || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -4589,6 +4613,9 @@ fn own_slots(c: &ClassInfo) -> Vec<VSlot> {
 /// `#` is not a character an unquoted LLVM identifier may hold, and a private
 /// member is the only name that has one.
 pub fn symbolic(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix("@@") {
+        return format!("sym${rest}");
+    }
     match name.strip_prefix('#') {
         Some(rest) => format!("priv${rest}"),
         None => name.to_string(),
@@ -4849,9 +4876,24 @@ pub fn prop_name(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().to_string()),
         PropertyKey::StringLiteral(s) => Some(s.value.as_str().to_string()),
+        // `[Symbol.iterator]`, and only that one. A symbol is not a value
+        // here, so this is not a computed name being evaluated: it is the one
+        // spelling the specification gives a member whose slot is known, read
+        // off the expression the way `compression_format` reads its own. The
+        // name it takes is the specification's `@@iterator`, which no
+        // identifier and no string key can collide with.
+        //
+        // Every other computed name is refused, and has to be: a member whose
+        // name is not known until the program runs has no slot to be at.
+        PropertyKey::StaticMemberExpression(m) => (m.object.is_specific_id("Symbol")
+            && m.property.name == "iterator")
+            .then(|| ITERATOR.to_string()),
         _ => None,
     }
 }
+
+/// The name `[Symbol.iterator]` is declared and looked up under.
+pub const ITERATOR: &str = "@@iterator";
 
 pub fn is_integral(v: f64) -> bool {
     v.fract() == 0.0 && v.abs() < 9.007_199_254_740_992e15 && v.is_finite()

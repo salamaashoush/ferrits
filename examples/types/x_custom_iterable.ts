@@ -1,9 +1,9 @@
-// tsllvm-refuses: computed method names are not supported
-// A class that is iterable. Two things it needs are refused on their own: a
-// computed method name, so `[Symbol.iterator]` cannot be declared, and a
-// generator method, which `*items()` is. Either one alone is a named refusal
-// today; both together are what a custom iterable is. A `function*` outside
-// the class, called for its values, is what works.
+// A class that is iterable. `[Symbol.iterator]` is the one computed name this
+// compiler reads, because a symbol is not a value here and the specification's
+// spelling settles which member it is; every other computed name has no slot
+// and is still refused. A generator method is the coroutine a `function*`
+// already builds, with a receiver in the frame like an `async` method's, so
+// `for...of` over the class is the loop a generator already gets.
 class Range {
   constructor(private n: number) {}
   *[Symbol.iterator](): Generator<number> {
@@ -13,3 +13,50 @@ class Range {
 let t = 0;
 for (const v of new Range(4)) t += v;
 console.log(t);
+
+// A generator method under an ordinary name, and a static one, and one
+// delegating to another with `yield*`.
+class Bag {
+  private xs: string[] = [];
+  add(s: string): void { this.xs.push(s); }
+  *items(): Generator<string> { for (const x of this.xs) yield x; }
+  *[Symbol.iterator](): Generator<string> { yield* this.items(); }
+  static *upTo(n: number): Generator<number> { for (let i = 0; i < n; i++) yield i * 2; }
+}
+const b = new Bag();
+b.add("a");
+b.add("b");
+const seen: string[] = [];
+for (const x of b) seen.push(x);
+for (const x of b.items()) seen.push(x.toUpperCase());
+const ns: number[] = [];
+for (const n of Bag.upTo(3)) ns.push(n);
+console.log(seen.join(","), ns.join(","));
+
+// Overridden, so which body the loop reaches is the receiver's rather than the
+// declared type's.
+class Names {
+  *[Symbol.iterator](): Generator<string> { yield "x"; yield "y"; }
+}
+class Loud extends Names {
+  *[Symbol.iterator](): Generator<string> { yield "X"; }
+}
+function walk(n: Names): string {
+  let out = "";
+  for (const s of n) out += s;
+  return out;
+}
+console.log(walk(new Names()), walk(new Loud()));
+
+// An `async` generator method is the same machine, stepped a promise at a time.
+class Feed {
+  async *tick(n: number): AsyncGenerator<number> {
+    for (let i = 0; i < n; i++) yield i;
+  }
+}
+async function main(): Promise<void> {
+  let total = 0;
+  for await (const v of new Feed().tick(3)) total += v;
+  console.log(total);
+}
+main();

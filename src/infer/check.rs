@@ -366,6 +366,11 @@ impl<'a> Infer<'a> {
         let prev = self
             .cur_fn
             .replace(FnKey::Method(cname.to_string(), member.to_string()));
+        let prev_yield = std::mem::replace(
+            &mut self.yield_ty,
+            sig.is_generator.then(|| sig.yields.clone()),
+        );
+        let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
         self.tc_seq(&b.statements);
         let answered = {
             let ex = self.exhaustive_in(self.file);
@@ -374,6 +379,8 @@ impl<'a> Infer<'a> {
         if !voidable_ret(&sig.ret) && !answered {
             self.err(m.span, "not all code paths return a value");
         }
+        self.yield_ty = prev_yield;
+        self.in_async = prev_async;
         self.cur_fn = prev;
         self.cur_class = None;
         self.this_sym.pop();
@@ -448,6 +455,11 @@ impl<'a> Infer<'a> {
                 let Some(sig) = self.a.fns.get(&key).cloned() else { return };
                 self.bind_params(&f.params, &sig.params);
                 let prev = self.cur_fn.replace(FnKey::Free(key));
+                let prev_yield = std::mem::replace(
+                    &mut self.yield_ty,
+                    sig.is_generator.then(|| sig.yields.clone()),
+                );
+                let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
                 if let Some(b) = &f.body {
                     self.tc_seq(&b.statements);
                     let answered = {
@@ -458,6 +470,8 @@ impl<'a> Infer<'a> {
                         self.err(m.span, "not all code paths return a value");
                     }
                 }
+                self.yield_ty = prev_yield;
+                self.in_async = prev_async;
                 self.cur_fn = prev;
                 return;
             }
@@ -487,6 +501,14 @@ impl<'a> Infer<'a> {
                     };
                     self.bind_params(&f.params, &sig.params);
                     let prev = self.cur_fn.replace(FnKey::Method(cname, mname));
+                    // What a generator member hands over, which is what its
+                    // `yield` is checked against. Without it a `yield` in a
+                    // method was outside every generator there was.
+                    let prev_yield = std::mem::replace(
+                        &mut self.yield_ty,
+                        sig.is_generator.then(|| sig.yields.clone()),
+                    );
+                    let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
                     if let Some(b) = &f.body {
                         self.tc_seq(&b.statements);
                         let answered = {
@@ -497,6 +519,8 @@ impl<'a> Infer<'a> {
                             self.err(m.span, "not all code paths return a value");
                         }
                     }
+                    self.yield_ty = prev_yield;
+                    self.in_async = prev_async;
                     self.cur_fn = prev;
                 }
                 MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
@@ -756,6 +780,14 @@ impl<'a> Infer<'a> {
                 None => f.ty.is_opt() && !self.declares(got, &f.name),
             }
         })
+    }
+
+    /// The `[Symbol.iterator]` a class declares, where it is a generator this
+    /// loop can drive. A member under that name that is not one is no answer:
+    /// what a `for...of` needs is a state machine to step.
+    pub(super) fn iterator_of(&self, class: &str) -> Option<&FnSig> {
+        let sig = self.a.classes.get(class)?.methods.get(crate::infer::ITERATOR)?;
+        (sig.is_generator && !sig.is_async && sig.params.is_empty()).then_some(sig)
     }
 
     /// Whether a value declares anything at all under this name, in whatever
@@ -1118,6 +1150,29 @@ impl<'a> Infer<'a> {
                         Ty::Str
                     }
                     Ty::Str => Ty::Str,
+                    // A class of the program's own, iterable because it wrote
+                    // `[Symbol.iterator]`. What that member hands over is what
+                    // the loop binds, and the loop drives the generator it
+                    // answers with exactly as it drives one written as a
+                    // `function*`.
+                    Ty::Class(c) => match self.iterator_of(c) {
+                        Some(sig) => sig.yields.clone(),
+                        None => {
+                            let why = if self.a.classes.get(c).is_some_and(|ci| {
+                                ci.methods.contains_key(crate::infer::ITERATOR)
+                            }) {
+                                "whose `[Symbol.iterator]` is not a `Generator<T>` of no \
+                                 arguments, which is the only shape this walks"
+                            } else {
+                                "which has no `[Symbol.iterator]`"
+                            };
+                            self.err(
+                                s.right.span(),
+                                format!("`for...of` cannot walk a `{c}`, {why}"),
+                            );
+                            Ty::Num
+                        }
+                    },
                     Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
                     // The same pairs a `Map` walks, and for the same reason:
                     // a query is a list of name and value.

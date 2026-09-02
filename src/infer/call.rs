@@ -2690,7 +2690,11 @@ impl<'a> Infer<'a> {
                         format!("{what} takes {}..{} argument(s)", sg.min_args, sg.params.len()),
                     );
                 }
-                return self.tc_call_args_min(c, &sg.params, sg.min_args, sg.ret, &what);
+                // `sig_result` rather than `sg.ret`: a generator's body
+                // returns nothing and what a call to one answers is the state
+                // machine, exactly as for a free `function*`.
+                let out = sig_result(&sg);
+                return self.tc_call_args_min(c, &sg.params, sg.min_args, out, &what);
             }
             if let Some(g) = self.global_name(&m.object) {
                 // The table is the inventory of the whole surface, including

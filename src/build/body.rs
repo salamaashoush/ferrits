@@ -632,7 +632,7 @@ impl<'a> Builder<'a> {
         out: bool,
     ) -> R<Body> {
         let name = sig.ll_name.trim_start_matches('@').to_string();
-        if sig.is_async {
+        if sig.is_async || sig.is_generator {
             return self.build_coroutine(sig, &name, params, fbody, span, Some(cname));
         }
         let optional = out && matches!(&sig.ret, Ty::Opt(..));
