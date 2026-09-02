@@ -1507,13 +1507,26 @@ impl<'a> Infer<'a> {
         let r = self.tc_expr(&b.right, Some(&l));
         let printable =
             |t: &Ty| !matches!(t, Ty::Array(_) | Ty::TypedArray(_) | Ty::Class(_) | Ty::Void);
+        let str_like = |t: &Ty| matches!(t, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_));
         match b.operator {
             // JS string coercion: `"n=" + 1` is a string. Kept because every
             // benchmark and every console.log in the wild relies on it.
-            B::Addition if l == Ty::Str || r == Ty::Str => {
+            // A literal string type is a `string`, held exactly as one, so it
+            // concatenates like one. Reading only `Ty::Str` here sent `"x" +
+            // "y"` to the arithmetic arm below, which reported that `+` is not
+            // defined for two strings; a discriminant read off an interface is
+            // the ordinary way to have one.
+            B::Addition if str_like(&l) || str_like(&r) => {
                 if !printable(&l) || !printable(&r) {
                     self.err(b.span, format!("cannot concatenate `{l}` and `{r}`"));
                 }
+                // `string`, and not the literal `tsc` answers where both
+                // sides are known. The builder decides to concatenate by the
+                // result type, and a literal answer here is also a member a
+                // sum tags, so answering one would be a value built untagged
+                // and read back as the tag reserved for what is not there.
+                // What it costs is `const t: "xy" = a + b`, which stays
+                // refused; what it would cost is a wrong answer.
                 Ty::Str
             }
             // A `bigint` is arithmetic with a `bigint` and with nothing else.
