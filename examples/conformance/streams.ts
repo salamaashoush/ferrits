@@ -1,3 +1,7 @@
+// bun-diverges: bun writes its own sentence for each of the four terminal-state
+// refusals at the end of this file, where node writes one for all of them.
+// Node is the reference the contract names.
+//
 // `ReadableStream`, which WinterTC requires and which four surfaces are
 // defined in terms of rather than merely returning: `Request.body` and
 // `Response.body`, the encoding streams, `fetch`, and TC55's `Socket`.
@@ -288,5 +292,30 @@ const bareBody = new Response(
   }),
 );
 console.log("bare stream body:", await bareBody.text());
+
+// A writable that has reached a terminal state refuses everything, and it is
+// one sentence for all of them: a second close, a close after an abort, and a
+// write to either. Node answers a `TypeError`, and the name is what tells a
+// program which error it caught.
+const spent = new WritableStream<Uint8Array>({ write(): void {} });
+const spentWriter = spent.getWriter();
+await spentWriter.close();
+async function refused(what: () => Promise<void>): Promise<string> {
+  try {
+    await what();
+    return "resolved";
+  } catch (e) {
+    return (e as Error).name + ": " + (e as Error).message;
+  }
+}
+console.log("close twice:", await refused(() => spentWriter.close()));
+console.log("write after close:", await refused(() => spentWriter.write(new Uint8Array(1))));
+const aborted = new WritableStream<Uint8Array>({ write(): void {} });
+const abortedWriter = aborted.getWriter();
+await abortedWriter.abort();
+console.log("close after abort:", await refused(() => abortedWriter.close()));
+const closedStream = new WritableStream<Uint8Array>({ write(): void {} });
+await closedStream.close();
+console.log("stream close twice:", await refused(() => closedStream.close()));
 
 export {};

@@ -1922,6 +1922,15 @@ that nobody wrote down is the failure mode, not the approximation.
   which is a second word beside the presence one and a write on every store;
   the set of names is exact either way, and so is the order for every object
   whose properties were all written where it was built.
+- **`Readable.toWeb` and `Writable.toWeb` hand over the stream that was
+  underneath rather than wrapping it**, so calling one twice on the same
+  stream answers the same object where node answers two. That is the whole of
+  what makes them free: node's shape here *is* an adapter over a web stream,
+  and there is nothing to wrap. What a program can see is the identity alone,
+  and only where it calls `toWeb` twice on one stream, which is already two
+  consumers racing for the same chunks under node. Everything else is node's:
+  the chunks, their boundaries, `done`, the cancel, and that a `Buffer` comes
+  out as a `Uint8Array`.
 - **A source that is piped emits no `end` and no `close` of its own.**
   `rs.pipe(ws)` and `pipeline(rs, ws, cb)` both write every byte and both end
   the destination, so `finish` and `close` there are node's; what a program

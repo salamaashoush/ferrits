@@ -2281,6 +2281,12 @@ static const char *env_skip_blanks(const char *p, const char *end) {
   return p;
 }
 
+// Past the newline this line ended at, or the end of the text where it ended
+// there: the step every one of the parser's early exits takes.
+static const char *env_next(const char *line, const char *end) {
+  return line < end ? line + 1 : end;
+}
+
 static const char *env_rtrim(const char *from, const char *to) {
   while (to > from && (to[-1] == ' ' || to[-1] == '\t' || to[-1] == '\r')) to--;
   return to;
@@ -2334,13 +2340,13 @@ TsMap *ts_parse_env(TsString *text) {
     const char *line = env_line_end(p, end);
     const char *k = env_skip_blanks(p, line);
     if (k == line || *k == '#') {
-      p = line < end ? line + 1 : end;
+      p = env_next(line, end);
       continue;
     }
     const char *eq = k;
     while (eq < line && *eq != '=') eq++;
     if (eq == line) {
-      p = line < end ? line + 1 : end;
+      p = env_next(line, end);
       continue;
     }
     const char *ke = env_rtrim(k, eq);
@@ -2352,7 +2358,7 @@ TsMap *ts_parse_env(TsString *text) {
       k = env_skip_blanks(k + 6, ke);
     }
     if (k >= ke) {
-      p = line < end ? line + 1 : end;
+      p = env_next(line, end);
       continue;
     }
     const char *v = env_skip_blanks(eq + 1, line);
@@ -2374,14 +2380,14 @@ TsMap *ts_parse_env(TsString *text) {
       // is the rest of the line, `#` included.
       const char *ve = env_rtrim(v, line);
       env_put(out, k, (size_t)(ke - k), env_str(v, (size_t)(ve - v)));
-      p = line < end ? line + 1 : end;
+      p = env_next(line, end);
       continue;
     }
     const char *hash = v;
     while (hash < line && *hash != '#') hash++;
     const char *ve = env_rtrim(v, hash);
     env_put(out, k, (size_t)(ke - k), env_str(v, (size_t)(ve - v)));
-    p = line < end ? line + 1 : end;
+    p = env_next(line, end);
   }
   return out;
 }

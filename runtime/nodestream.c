@@ -385,13 +385,27 @@ int32_t ts_readable_step_done(TsPromise *p) { return ts_stream_read_done(p); }
 // A descriptor behind node's shape, reading from wherever it is. The two
 // constructors differ in nothing else: one opens the file and the other is
 // handed a descriptor a `FileHandle` was holding.
-static TsReadable *readable_over(int fd, int64_t at, const char *path,
-                                 FileSource **out) {
+// A handle whose descriptor has already gone, which is what a second stream
+// over one is. Node's own words, and its `RangeError`.
+[[noreturn]] static void fh_descriptor_gone(void) {
+  tsi_throw_named("RangeError",
+                  "The value of \"fd\" is out of range. It must be >= 0 && <= "
+                  "2147483647. Received -1");
+}
+
+// An empty one, for the two that build a `Readable` over different sources.
+static TsReadable *readable_new(const TsElemOps *chunk_ops) {
   TsReadable *r = ts_alloc((int64_t)sizeof(TsReadable));
   memset(r, 0, sizeof *r);
   r->rc = 1;
   r->kind = TS_OBJ_READABLE;
-  r->chunk_ops = &ts_elem_array;
+  r->chunk_ops = chunk_ops;
+  return r;
+}
+
+static TsReadable *readable_over(int fd, int64_t at, const char *path,
+                                 FileSource **out) {
+  TsReadable *r = readable_new(&ts_elem_array);
   FileSource *s = calloc(1, sizeof *s);
   if (!s) trap("out of memory opening a read stream");
   s->fd = fd;
@@ -439,13 +453,7 @@ TsReadable *ts_create_read_stream(TsString *path) {
 // too.
 TsReadable *ts_fh_create_read_stream(TsFileHandle *h) {
   int fd = tsi_fh_take(h);
-  if (fd < 0) {
-    // Node's own words for a handle whose descriptor has already gone, which
-    // is what a second one of these on the same handle is.
-    tsi_throw_named("RangeError",
-                    "The value of \"fd\" is out of range. It must be >= 0 && <= "
-                    "2147483647. Received -1");
-  }
+  if (fd < 0) fh_descriptor_gone();
   off_t at = lseek(fd, 0, SEEK_CUR);
   FileSource *s = NULL;
   return readable_over(fd, at > 0 ? (int64_t)at : 0, NULL, &s);
@@ -462,11 +470,8 @@ TsReadable *ts_fh_create_read_stream(TsFileHandle *h) {
 // reached through `tsi_emit1`, whose argument travels in the register a
 // pointer does and not the one a double does.
 TsReadable *ts_readable_from(TsArray *items) {
-  TsReadable *r = ts_alloc((int64_t)sizeof(TsReadable));
-  memset(r, 0, sizeof *r);
-  r->rc = 1;
-  r->kind = TS_OBJ_READABLE;
-  r->chunk_ops = items && items->eops ? items->eops : &ts_elem_array;
+  TsReadable *r =
+      readable_new(items && items->eops ? items->eops : &ts_elem_array);
   r->inner = tsi_stream_new_of(NULL, NULL, 1, r->chunk_ops);
   if (items) {
     for (int64_t i = 0; i < items->len; i++) {
@@ -899,11 +904,7 @@ TsNodeWritable *ts_create_write_stream(TsString *path) {
 // the stream starts, which is node's answer.
 TsNodeWritable *ts_fh_create_write_stream(TsFileHandle *h) {
   int fd = tsi_fh_take(h);
-  if (fd < 0) {
-    tsi_throw_named("RangeError",
-                    "The value of \"fd\" is out of range. It must be >= 0 && <= "
-                    "2147483647. Received -1");
-  }
+  if (fd < 0) fh_descriptor_gone();
   FileSink *s = NULL;
   return writable_over(fd, NULL, &s);
 }

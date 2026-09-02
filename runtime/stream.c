@@ -1032,6 +1032,19 @@ void ts_writable_unlock(TsWritable *w) {
   if (w) w->locked = 0;
 }
 
+// What the standard answers for every operation on a writable that has reached
+// a terminal state, and it is one sentence for all of them: a close on a
+// closed stream, a close on an aborted one, and a write to either. `name` is
+// what tells a program which error it caught, there being one `Error` class
+// here, and node answers a `TypeError` for each.
+static TsPromise *writable_invalid(TsPromise *p) {
+  static const char *why = "Invalid state: WritableStream is closed";
+  void *err = tsi_error_named("TypeError", why);
+  if (err) tsi_promise_reject_owned(p, err);
+  else tsi_promise_settle_error(p, why);
+  return p;
+}
+
 // What both spellings of a close settle on: whatever the sink has not taken
 // yet, and then the sink's own close. A close behind parked writes waits for
 // them, which is what the standard says and what makes closing a transform
@@ -1049,9 +1062,10 @@ static TsPromise *writable_close_with(TsWritable *s, TsPromise *p) {
     writable_flush(s);
     return p;
   }
-  tsi_writable_finish(s);
-  tsi_promise_settle_void(p);
-  return p;
+  // One that has already reached a terminal state is the standard's error
+  // rather than a second close. This used to resolve, so `await w.close()`
+  // twice said nothing where node rejects both times over.
+  return writable_invalid(p);
 }
 
 TsPromise *ts_writable_close(TsWritable *w) {
@@ -1150,9 +1164,7 @@ TsPromise *ts_writer_write(TsWriter *w, void *chunk) {
     return p;
   }
   if (s->state != WRITABLE_OPEN || s->closing) {
-    tsi_promise_settle_error(
-        p, "The stream is closing or closed and cannot be written to");
-    return p;
+    return writable_invalid(p);
   }
   // Parked and then flushed rather than written here, because whether the sink
   // has room is not this call's to decide: the flush is the one place that
