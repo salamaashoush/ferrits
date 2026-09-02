@@ -510,16 +510,21 @@ fn main() {
     }
     let runtime = runtime_objects(&cflags, &opt, sanitize, sanitize_flags, fips_module);
 
-    let mut cc = Command::new(clang());
-    cc.arg(&opt).arg("-Wno-override-module");
+    // Everything that reaches the program's own module, which is the key of
+    // the object cache as well as the command that fills it.
+    let mut asm_flags: Vec<String> = vec![opt, "-Wno-override-module".into()];
     if sanitize {
-        cc.args(sanitize_flags);
+        asm_flags.extend(sanitize_flags.iter().map(|s| (*s).to_string()));
     }
     if lto {
-        cc.arg("-flto");
+        asm_flags.push("-flto".into());
     }
+    let object = program_object(&ll, &ir, &asm_flags);
+
+    let mut cc = Command::new(clang());
+    cc.args(&asm_flags);
     let status = cc
-        .arg(&ll)
+        .arg(&object)
         .args(&runtime)
         .arg("-lm")
         // The display and the driver, for a program that reached `tsllvm:gfx`.
@@ -1079,6 +1084,91 @@ fn runtime_objects(
     }
     vec![archive]
 }
+
+/// The program's own module, assembled once per distinct module.
+///
+/// This compiler is whole program on purpose: escape analysis, the
+/// representation fixpoint and devirtualisation each need every call site, so
+/// there is no per-file object to cache and this is not one. What it is keyed
+/// on is the module the emitter produced, which is the only thing the assembly
+/// depends on. Editing a comment, a type annotation, a piece of formatting or
+/// a body nothing reaches leaves that module identical, and the whole-program
+/// cache above it does not: that one is keyed on every source the loader
+/// reached, so any of those rebuilds and relinks.
+///
+/// It is worth having because assembling is where a build's time goes.
+/// Measured on a twenty-file suite against `node:test`, 250 ms of a 300 ms
+/// build; the link that follows is 34.
+///
+/// Content addressed, so there is no lock. Two builds racing on one key write
+/// the same bytes and the rename settles which copy stays; what a lock would
+/// save is one duplicated assembly, and what it would cost is every build in
+/// every worktree waiting out a directory some cancelled run left behind.
+fn program_object(ll: &Path, ir: &str, flags: &[String]) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    // The same three parts `object_cache` keys on and for the same reason: a
+    // toolchain upgrade has to move the key, or a build links an object an
+    // older clang produced.
+    let cc = clang_path();
+    cc.hash(&mut h);
+    if let Ok(m) = std::fs::metadata(&cc) {
+        m.len().hash(&mut h);
+        if let Ok(t) = m.modified() {
+            t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).ok().hash(&mut h);
+        }
+    }
+    flags.hash(&mut h);
+    ir.len().hash(&mut h);
+    ir.hash(&mut h);
+    let key = format!("m-{:016x}", h.finish());
+
+    let dir = cache_root().join("modules");
+    // Whatever a previous run abandoned, and whatever nobody has wanted for an
+    // hour. One object is up to a few megabytes and a session compiles
+    // hundreds of distinct modules, so this is bounded by age the way the
+    // runtime's objects are.
+    sweep_stale(&dir, MODULE_STALE);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        fail(&format!("creating {}: {e}", dir.display()));
+    }
+    let object = dir.join(format!("{key}.o"));
+    if object.is_file() {
+        // A hit does not touch the file, and the sweep above goes by age, so
+        // without this the module a watch loop has been rebuilding all
+        // afternoon is collected out from under the loop it is serving.
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&object) {
+            let times = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now());
+            let _ = f.set_times(times);
+        }
+        return object;
+    }
+
+    let staging = dir.join(format!("{key}.{}.o", std::process::id()));
+    let status = Command::new(clang())
+        .args(flags)
+        .arg("-c")
+        .arg(ll)
+        .arg("-o")
+        .arg(&staging)
+        .status();
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(_) => fail("clang failed to assemble the module"),
+        Err(e) => fail(&format!("could not run clang: {e}")),
+    }
+    // Another build may have won the race, in which case its object is as good
+    // as this one: the key is the content. A rename that fails leaves this
+    // copy where the sweep will find it, and the link uses it as it stands.
+    if std::fs::rename(&staging, &object).is_err() && !object.is_file() {
+        return staging;
+    }
+    object
+}
+
+/// How long a program object nobody has asked for is kept.
+const MODULE_STALE: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// The runtime, as one archive. Named here because the cache checks for it and
 /// the build writes it.
