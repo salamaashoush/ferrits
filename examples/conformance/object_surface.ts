@@ -95,3 +95,23 @@ console.log(one.host, one.port, two.host, two.port);
 const pairs: [string, number][] = [["k", 1], ["j", 2], ["k", 3]];
 console.log(JSON.stringify(Object.fromEntries(pairs)));
 console.log(JSON.stringify(Object.fromEntries(Object.entries(base))));
+
+// `Reflect`, which here is the same questions asked with the name as a value.
+// An own property is the only kind there is, so `has` and `ownKeys` are
+// `Object.hasOwn` and `Object.keys` rather than a second answer to each.
+const held = { a: 1, b: 2 };
+console.log(Reflect.get(held, "a"), Reflect.has(held, "a"), Reflect.has(held, "z"));
+console.log(Reflect.ownKeys(held).join(","), Reflect.set(held, "a", 9), held.a);
+
+const maybe: { x?: number; y: number } = { y: 2 };
+console.log(Reflect.get(maybe, "x"), Reflect.has(maybe, "x"));
+console.log(Reflect.set(maybe, "x", 7), Reflect.get(maybe, "x"), Reflect.has(maybe, "x"));
+console.log(Reflect.deleteProperty(maybe, "x"), Reflect.has(maybe, "x"));
+
+// Over a record the name may be computed: every entry holds the same type, so
+// which one was asked for does not change what the answer is.
+const counts: Record<string, number> = { p: 1, q: 2 };
+const which2 = "p";
+console.log(Reflect.get(counts, which2), Reflect.has(counts, which2));
+console.log(Reflect.set(counts, "r", 3), Reflect.get(counts, "r"));
+console.log(Reflect.deleteProperty(counts, "p"), Reflect.ownKeys(counts).join(","));
