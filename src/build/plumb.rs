@@ -24,6 +24,8 @@ impl<'a> Builder<'a> {
             reachable: HashSet::default(),
             this_local: None,
             ret_slot: None,
+            ret_slot_optional: false,
+            into_ret_slot: None,
             unwind: Vec::new(),
             unwind_entry: Vec::new(),
             fn_thunks: std::collections::BTreeSet::new(),

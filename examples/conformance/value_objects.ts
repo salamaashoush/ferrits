@@ -181,3 +181,112 @@ async function suspended(): Promise<number> {
   return p.x + p.y;
 }
 suspended().then((v) => console.log("await", v));
+
+// The shapes a chain is written in once it is more than two links.
+
+// A branch in the answer, written both ways round. Both arms build, so both
+// build into whatever storage the caller offered.
+class Clamped {
+  x: number;
+  constructor(x: number) {
+    this.x = x;
+  }
+  byIf(k: number): Clamped {
+    if (this.x > k) {
+      return new Clamped(k);
+    }
+    return new Clamped(this.x);
+  }
+  byTernary(k: number): Clamped {
+    return this.x > k ? new Clamped(k) : new Clamped(this.x);
+  }
+}
+let clamped = "";
+for (let i = 0; i < 6; i++) {
+  clamped += new Clamped(i).byIf(3).x + "/" + new Clamped(i).byTernary(3).x + ",";
+}
+console.log("branch", clamped);
+
+// An answer handed on from another body, three deep. The innermost is the only
+// one that builds anything.
+class Step {
+  x: number;
+  constructor(x: number) {
+    this.x = x;
+  }
+  add(k: number): Step {
+    return new Step(this.x + k);
+  }
+  twice(): Step {
+    return this.add(this.x);
+  }
+  quad(): Step {
+    return this.twice().twice();
+  }
+}
+let deep = 0;
+for (let i = 0; i < 5; i++) deep += new Step(i).quad().x;
+console.log("delegate", deep);
+
+// A static, which has no receiver, and a free function that hands on to one.
+class Pt {
+  x: number;
+  constructor(x: number) {
+    this.x = x;
+  }
+  static of(k: number): Pt {
+    return new Pt(k);
+  }
+  static maybe(k: number): Pt | undefined {
+    return k > 0 ? new Pt(k * 10) : undefined;
+  }
+}
+function doubled(k: number): Pt {
+  return Pt.of(k * 2);
+}
+let statics = "";
+for (let i = -1; i < 3; i++) {
+  const m = Pt.maybe(i);
+  statics += (m === undefined ? "-" : String(m.x)) + ":" + doubled(i).x + ",";
+}
+console.log("static", statics);
+
+// An answer that may be absent, kept rather than read, so the caller's storage
+// is not where it can live.
+const keptMaybe: (Pt | undefined)[] = [];
+for (let i = -1; i < 3; i++) keptMaybe.push(Pt.maybe(i));
+console.log("optional", keptMaybe.map((p) => (p === undefined ? -1 : p.x)).join(","));
+
+// A getter that keeps its receiver, next to one that does not. Reading the
+// first has to put the object somewhere the array can still reach.
+const seen: Held[] = [];
+class Held {
+  x: number;
+  constructor(x: number) {
+    this.x = x;
+  }
+  get kept(): number {
+    seen.push(this);
+    return this.x;
+  }
+  get plain(): number {
+    return this.x * 2;
+  }
+}
+function readBoth(): number {
+  const a = new Held(3);
+  const b = new Held(4);
+  return a.kept + b.plain;
+}
+console.log("accessor", readBoth(), seen.map((h) => h.x).join(","));
+
+// Inside a lambda, which is a frame of its own. The block form declares its
+// own local and the concise form answers with a field of what it built.
+const src: Step[] = [];
+for (let i = 0; i < 5; i++) src.push(new Step(i));
+let folded = 0;
+src.forEach((p) => {
+  const t = p.add(1);
+  folded += t.x;
+});
+console.log("lambda", folded, src.map((p) => p.twice().x).join(","));

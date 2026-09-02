@@ -1301,4 +1301,42 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+
+    /// Every field of one object into another of the same class.
+    ///
+    /// The reads are borrowed and the stores are not, so `rc.rs` puts the
+    /// increment on each counted field exactly where storing into a place
+    /// always puts one. Only reached where a callee could not be told to build
+    /// into the slot in the first place.
+    pub(in crate::build) fn copy_fields_into(
+        &mut self,
+        slot: LocalId,
+        src: &Operand,
+        ty: &Ty,
+        span: Span,
+    ) -> R<()> {
+        let Ty::Class(cname) = ty.inner().clone() else {
+            return err(self.file, span, "a result slot has to be a class");
+        };
+        let Some(info) = self.a.classes.get(&cname).cloned() else {
+            return err(self.file, span, format!("`{cname}` has no layout"));
+        };
+        let Some(base) = src.local() else {
+            return err(self.file, span, "this answer is not supported yet in the MIR builder");
+        };
+        let owner = FieldOwner::Class(cname);
+        for (i, f) in info.fields.iter().enumerate() {
+            let load = self.into_temp(
+                RValue::Load(Place::Field { base, index: i as u32, owner: owner.clone() }),
+                f.ty.clone(),
+                f.repr,
+            );
+            self.emit(StmtKind::Assign(
+                Place::Field { base: slot, index: i as u32, owner: owner.clone() },
+                RValue::Use(load),
+            ));
+        }
+        Ok(())
+    }
+
 }

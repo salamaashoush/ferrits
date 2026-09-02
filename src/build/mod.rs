@@ -56,6 +56,8 @@ struct SavedState<'a> {
     cleanups: Vec<Cleanup<'a>>,
     this_local: Option<LocalId>,
     ret_slot: Option<LocalId>,
+    ret_slot_optional: bool,
+    into_ret_slot: Option<(NodeId, LocalId)>,
     reachable: HashSet<BlockId>,
     dead: bool,
 }
@@ -203,6 +205,13 @@ pub struct Builder<'a> {
     /// first parameter. Set only while an `.out` variant is being built; see
     /// `Analysis::stack_call`.
     ret_slot: Option<LocalId>,
+    /// The body may answer with nothing, so its variant returns whether it
+    /// wrote the storage rather than nothing at all.
+    ret_slot_optional: bool,
+    /// The one call whose answer belongs in `ret_slot` rather than anywhere of
+    /// its own, named by its node so a call nested in its arguments cannot take
+    /// the slot instead.
+    into_ret_slot: Option<(NodeId, LocalId)>,
     /// Top-level bindings some function body reads, which live at module scope
     /// rather than in main's frame.
     globals: HashMap<SymbolId, (String, Ty, Repr)>,

@@ -722,6 +722,8 @@ impl<'a> Builder<'a> {
             cleanups: std::mem::take(&mut self.cleanups),
             this_local: self.this_local.take(),
             ret_slot: self.ret_slot.take(),
+            ret_slot_optional: std::mem::take(&mut self.ret_slot_optional),
+            into_ret_slot: self.into_ret_slot.take(),
         }
     }
 
@@ -736,6 +738,8 @@ impl<'a> Builder<'a> {
         self.cleanups = s.cleanups;
         self.this_local = s.this_local;
         self.ret_slot = s.ret_slot;
+        self.ret_slot_optional = s.ret_slot_optional;
+        self.into_ret_slot = s.into_ret_slot;
         self.reachable = s.reachable;
         self.dead = s.dead;
     }

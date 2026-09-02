@@ -1430,12 +1430,17 @@ impl<'a> Builder<'a> {
 
     fn return_stmt(&mut self, s: &'a ReturnStatement<'a>) -> R<()> {
         // A body whose answer the caller supplied storage for builds it there
-        // rather than anywhere of its own. Only a `new` reaches this, which is
-        // what `Escapes::fresh` established before the slot was added.
-        if let (Some(slot), Some(Expression::NewExpression(n))) = (self.ret_slot, &s.argument) {
-            self.new_class_into(slot, n)?;
+        // rather than anywhere of its own. What reaches this is the grammar
+        // `Escapes::fresh` established before the slot was added.
+        if let (Some(slot), Some(e)) = (self.ret_slot, &s.argument) {
+            // A variant whose answer may be absent says whether it wrote, and
+            // one arm of a choice may write where the other does not, so the
+            // word is a local each leaf sets rather than a constant here.
+            let flag = self.ret_slot_optional.then(|| self.temp(Ty::Bool, Repr::Int));
+            self.return_into(slot, e, flag)?;
             self.run_cleanups(0)?;
-            self.terminate(Term::Return(None));
+            let answer = flag.map(|l| Operand::Copy(Place::Local(l)));
+            self.terminate(Term::Return(answer));
             self.stop();
             return Ok(());
         }
@@ -1508,4 +1513,88 @@ impl<'a> Builder<'a> {
     fn pop_loop(&mut self) {
         self.loops.pop();
     }
+
+    /// An answer built into storage the caller supplied.
+    ///
+    /// Three shapes, which are the three `Escapes::fresh` admits. A `new` is
+    /// constructed in the slot outright. A choice between two of them is a
+    /// branch, each arm building into the same slot. A call to a body that
+    /// answers freshly too is handed the slot to build into, which is what
+    /// makes a method written as `return this.add(o.neg())` cost nothing.
+    fn return_into(
+        &mut self,
+        slot: LocalId,
+        e: &'a Expression<'a>,
+        flag: Option<LocalId>,
+    ) -> R<()> {
+        match e {
+            Expression::NewExpression(n) => {
+                self.new_class_into(slot, n)?;
+                self.set_wrote(flag, true);
+                Ok(())
+            }
+            Expression::ParenthesizedExpression(p) => self.return_into(slot, &p.expression, flag),
+            Expression::TSAsExpression(p) => self.return_into(slot, &p.expression, flag),
+            Expression::TSSatisfiesExpression(p) => self.return_into(slot, &p.expression, flag),
+            Expression::TSNonNullExpression(p) => self.return_into(slot, &p.expression, flag),
+            Expression::TSTypeAssertion(p) => self.return_into(slot, &p.expression, flag),
+            // `undefined`, where the declared answer admits it. Nothing is
+            // written and the variant says so.
+            Expression::Identifier(id)
+                if flag.is_some()
+                    && id.name == "undefined"
+                    && self.sym_of_ref(id).is_none() =>
+            {
+                self.set_wrote(flag, false);
+                Ok(())
+            }
+            Expression::ConditionalExpression(c) => {
+                let (rv, ty, repr) = self.expr(&c.test)?;
+                let v = self.materialise(rv, ty.clone(), repr);
+                let cond = self.truthy(v, &ty);
+                let then_b = self.fresh();
+                let else_b = self.fresh();
+                let join = self.fresh();
+                self.terminate(Term::If { cond, then: then_b, else_: else_b });
+                self.start(then_b);
+                self.return_into(slot, &c.consequent, flag)?;
+                self.terminate(Term::Goto(join));
+                self.start(else_b);
+                self.return_into(slot, &c.alternate, flag)?;
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                Ok(())
+            }
+            // The callee builds into this slot where it can be told to. Where
+            // it cannot, it built its answer somewhere of its own and the
+            // fields are copied over: correct either way, and the copy is two
+            // loads and two stores that SROA removes once both ends are in the
+            // frame.
+            Expression::CallExpression(c) => {
+                self.into_ret_slot = Some((c.node_id(), slot));
+                let (rv, ty, repr) = self.expr(e)?;
+                let handed = self.into_ret_slot.take().is_none();
+                self.set_wrote(flag, true);
+                if handed {
+                    return Ok(());
+                }
+                let src = self.materialise(rv, ty.clone(), repr);
+                self.copy_fields_into(slot, &src, &ty, e.span())
+            }
+            other => err(
+                self.file,
+                other.span(),
+                "this answer cannot be built into the caller's storage",
+            ),
+        }
+    }
+
+    fn set_wrote(&mut self, flag: Option<LocalId>, wrote: bool) {
+        let Some(l) = flag else { return };
+        self.emit(StmtKind::Assign(
+            Place::Local(l),
+            RValue::Use(Operand::Const(Const::Bool(wrote))),
+        ));
+    }
+
 }

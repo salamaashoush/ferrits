@@ -1618,7 +1618,7 @@ impl<'a> Infer<'a> {
 
     /// The class an expression names, when it is the class itself rather than
     /// an instance of one.
-    pub(super) fn class_value(&self, e: &'a Expression<'a>) -> Option<String> {
+    pub(super) fn class_value(&self, e: &Expression<'a>) -> Option<String> {
         let Expression::Identifier(id) = e else { return None };
         if self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) {
             return None;

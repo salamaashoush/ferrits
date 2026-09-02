@@ -2505,31 +2505,79 @@ impl<'a> Builder<'a> {
         func: &Callee,
         args: &[Operand],
     ) -> R<Option<RValue>> {
-        let Some(sc) = self.a.stack_call.get(&c.node_id()).cloned() else { return Ok(None) };
         let Callee::Static(resolved) = func else { return Ok(None) };
+        // The enclosing body was given storage for its answer and this is the
+        // call that answers. Nothing is made here at all.
+        let handed = match self.into_ret_slot {
+            Some((node, slot)) if node == c.node_id() => {
+                let name = resolved.trim_start_matches('@').to_string();
+                if !self.a.out_bodies.contains(resolved)
+                    && !self.a.out_bodies.contains(&format!("@{name}"))
+                {
+                    return Ok(None);
+                }
+                self.into_ret_slot = None;
+                Some(Operand::Copy(Place::Local(slot)))
+            }
+            _ => None,
+        };
+        if let Some(o) = handed {
+            self.call_out(resolved, &o, args, false);
+            return Ok(Some(RValue::Use(o)));
+        }
+        let Some(sc) = self.a.stack_call.get(&c.node_id()).cloned() else { return Ok(None) };
         if resolved.trim_start_matches('@') != sc.func.trim_start_matches('@') {
             return Ok(None);
         }
+        let ty = Ty::Class(sc.class.clone());
         let slot = self.into_temp(
-            RValue::New {
-                class: sc.class.clone(),
-                args: Vec::new(),
-                on_stack: true,
-                ctor: false,
-            },
-            Ty::Class(sc.class),
+            RValue::New { class: sc.class, args: Vec::new(), on_stack: true, ctor: false },
+            ty.clone(),
             Repr::F64,
         );
+        let wrote = self.call_out(resolved, &slot, args, sc.optional);
+        let Some(wrote) = wrote else { return Ok(Some(RValue::Use(slot))) };
+        // The callee may have written nothing, and what the caller holds then
+        // is `undefined` rather than the storage it offered.
+        let want = self.node_ty(c.node_id());
+        let answer = self.temp(want.clone(), Repr::F64);
+        let some = self.fresh();
+        let none = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond: wrote, then: some, else_: none });
+        self.start(some);
+        let (v, _, _) = self.convert(RValue::Use(slot), ty, Repr::F64, &want, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(answer), v));
+        self.terminate(Term::Goto(join));
+        self.start(none);
+        self.emit(StmtKind::Assign(
+            Place::Local(answer),
+            RValue::Use(Operand::Const(Const::Undef)),
+        ));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(Some(RValue::Use(Operand::Copy(Place::Local(answer)))))
+    }
+
+    /// The call that hands a body storage for its answer. Where that body may
+    /// answer with nothing, what comes back is the word saying whether it did.
+    fn call_out(
+        &mut self,
+        resolved: &str,
+        slot: &Operand,
+        args: &[Operand],
+        optional: bool,
+    ) -> Option<Operand> {
         let mut cargs = vec![slot.clone()];
         cargs.extend(args.iter().cloned());
-        let call = self.call_with(
-            Callee::Static(format!("{}.out", resolved.trim_start_matches('@'))),
-            cargs,
-            Ty::Void,
-            Repr::Int,
-        );
-        self.emit(StmtKind::Eval(call));
-        Ok(Some(RValue::Use(slot)))
+        let name = Callee::Static(format!("{}.out", resolved.trim_start_matches('@')));
+        if !optional {
+            let call = self.call_with(name, cargs, Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+            return None;
+        }
+        let call = self.call_with(name, cargs, Ty::Bool, Repr::Int);
+        Some(self.into_temp(call, Ty::Bool, Repr::Int))
     }
 
 }

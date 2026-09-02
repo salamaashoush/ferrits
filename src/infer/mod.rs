@@ -181,6 +181,9 @@ pub struct StackCall {
     pub func: String,
     /// The class of the storage the caller supplies.
     pub class: String,
+    /// The callee may answer with nothing, so it says whether it wrote and the
+    /// caller ends up holding either the storage or `undefined`.
+    pub optional: bool,
 }
 
 #[derive(Clone)]

@@ -408,6 +408,9 @@ impl<'a> Builder<'a> {
                 // A static method has no receiver, so it is an ordinary
                 // function under a name only the class can reach.
                 out.push(self.build_one(&sig, &m.value.params, fbody, m.span)?);
+                if self.a.out_bodies.contains(&sig.ll_name) {
+                    out.push(self.build_one_out(&sig, &m.value.params, fbody, m.span)?);
+                }
             }
 
             if info.has_ctor {
@@ -618,8 +621,11 @@ impl<'a> Builder<'a> {
         if sig.is_async {
             return self.build_coroutine(sig, &name, params, fbody, span, Some(cname));
         }
+        let optional = out && matches!(&sig.ret, Ty::Opt(..));
         let (name, ret) = if out {
-            (format!("{name}.out"), (Ty::Void, Repr::Int))
+            let answer =
+                if optional { (Ty::Bool, Repr::Int) } else { (Ty::Void, Repr::Int) };
+            (format!("{name}.out"), answer)
         } else {
             (name, (sig.ret.clone(), sig.ret_repr))
         };
@@ -633,8 +639,9 @@ impl<'a> Builder<'a> {
         self.unwind_entry.clear();
         self.ret_slot = None;
 
+        self.ret_slot_optional = optional;
         if out {
-            let Ty::Class(d) = sig.ret.clone() else {
+            let Ty::Class(d) = sig.ret.inner().clone() else {
                 return err(self.file, span, "an out-parameter body must answer with a class");
             };
             let slot = self.body.new_local(Ty::Class(d), Repr::F64, Some("out".into()));
@@ -673,7 +680,14 @@ impl<'a> Builder<'a> {
         for st in &fbody.statements {
             self.stmt(st)?;
         }
-        if out || sig.ret == Ty::Void {
+        if out && optional {
+            let no = self.into_temp(
+                RValue::Use(Operand::Const(Const::Bool(false))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            self.terminate(Term::Return(Some(no)));
+        } else if out || sig.ret == Ty::Void {
             self.terminate(Term::Return(None));
         } else if crate::infer::check::voidable_ret(&sig.ret) {
             // A declared return that admits the absence is one a body may
@@ -691,6 +705,7 @@ impl<'a> Builder<'a> {
         }
         self.this_local = None;
         self.ret_slot = None;
+        self.ret_slot_optional = false;
         let _ = span;
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
@@ -806,8 +821,11 @@ impl<'a> Builder<'a> {
         if sig.is_async || sig.is_generator {
             return self.build_coroutine(sig, &name, params, fbody, span, None);
         }
+        let optional = out && matches!(&sig.ret, Ty::Opt(..));
         let (name, ret) = if out {
-            (format!("{name}.out"), (Ty::Void, Repr::Int))
+            let answer =
+                if optional { (Ty::Bool, Repr::Int) } else { (Ty::Void, Repr::Int) };
+            (format!("{name}.out"), answer)
         } else {
             (name, (sig.ret.clone(), sig.ret_repr))
         };
@@ -820,8 +838,9 @@ impl<'a> Builder<'a> {
         self.unwind_entry.clear();
         self.ret_slot = None;
 
+        self.ret_slot_optional = optional;
         if out {
-            let Ty::Class(d) = sig.ret.clone() else {
+            let Ty::Class(d) = sig.ret.inner().clone() else {
                 return err(self.file, span, "an out-parameter body must answer with a class");
             };
             let slot = self.body.new_local(Ty::Class(d), Repr::F64, Some("out".into()));
@@ -855,7 +874,14 @@ impl<'a> Builder<'a> {
             self.stmt(st)?;
         }
         // Falling off the end is only legal when nothing was promised.
-        if out || sig.ret == Ty::Void {
+        if out && optional {
+            let no = self.into_temp(
+                RValue::Use(Operand::Const(Const::Bool(false))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            self.terminate(Term::Return(Some(no)));
+        } else if out || sig.ret == Ty::Void {
             self.terminate(Term::Return(None));
         } else if crate::infer::check::voidable_ret(&sig.ret) {
             // A declared return that admits the absence is one a body may
@@ -872,6 +898,7 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Unreachable);
         }
         self.ret_slot = None;
+        self.ret_slot_optional = false;
         let _ = span;
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
