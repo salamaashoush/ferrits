@@ -428,7 +428,7 @@ raygui over that, and a sound and music underneath.
 writes byte by byte and hands to raylib's own decoder, the textures are
 generated, and the rigged model is an IQM that `examples/gfx/rig.ts` writes from
 flat arrays and a table of keyframe poses. An example runs from a clone with no
-assets beside it. `benchmarks/gfx/golden.sh` is what holds all of it: 189 checks
+assets beside it. `benchmarks/gfx/golden.sh` is what holds all of it: 193 checks
 on the pixels, the maths and the interaction, plus the allocation count and a
 type-check of every example. `NEXT-GFX.md` is the rest of it: what is refused
 and why, and which traps have already been paid for.

@@ -590,7 +590,7 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       of writing the gate for it: a sound alias unloaded samples that belonged
       to the sound it came from, a shader that failed to link was raylib's own
       default rather than an error, and `Image.alphaClear` fills in what is
-      already transparent rather than clearing anything. `golden.ts` is 189
+      already transparent rather than clearing anything. `golden.ts` is 193
       checks against 107, over 3D collision, model drawing, mesh generation, a
       render target under a shader, rlgl in immediate mode, a skeleton with two
       animations on it, the image chain and the audio device

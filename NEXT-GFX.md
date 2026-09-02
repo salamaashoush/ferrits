@@ -277,7 +277,7 @@ default build is sized for a demo.
 ```
 the allocation count      chaining Vector2 and Color adds nothing to a baseline
 103 maths identities      lib/gfx/math.ts is a port of raymath, not a binding
-189 pixel checks          golden.ts: 2D, 3D, collision, shaders, rlgl, audio
+193 pixel checks          golden.ts: 2D, 3D, collision, shaders, rlgl, audio
 the frame loop            coexist.ts: 60 fps beside a timer and a socket
 33 interaction checks     interact.ts: raygui clicked by automation events
 every example type-checks
