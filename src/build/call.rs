@@ -831,18 +831,14 @@ impl<'a> Builder<'a> {
                     let (rv, t, r) = self.expr(&c.callee)?;
                     let Ty::Fn(f) = t.inner().clone() else { unreachable!("just matched") };
                     let held = self.materialise(rv, t, r);
-                    let mut args =
-                        self.args_as(c, &f.params, &vec![Repr::F64; f.params.len()])?;
-                    self.pad_closure_args(&mut args, &f.params);
+                    let args = self.closure_args(c, &f)?;
                     let rv =
                         self.indirect_call(Callee::Closure(held), args, f.ret.clone(), Repr::F64);
                     return Ok((rv, f.ret.clone(), Repr::F64));
                 }
                 if matches!(self.body.ty_of(l).inner(), Ty::Fn(_)) {
                     let Ty::Fn(f) = self.body.ty_of(l).inner().clone() else { unreachable!() };
-                    let mut args =
-                        self.args_as(c, &f.params, &vec![Repr::F64; f.params.len()])?;
-                    self.pad_closure_args(&mut args, &f.params);
+                    let args = self.closure_args(c, &f)?;
                     // A captured local lives in a cell, and the closure is
                     // what the cell holds rather than the cell itself.
                     // Calling the cell read its one word as the code pointer
@@ -880,8 +876,7 @@ impl<'a> Builder<'a> {
         if let Ty::Fn(f) = self.node_ty(c.callee.node_id()).inner().clone() {
             let (rv, t, r) = self.expr(&c.callee)?;
             let held = self.materialise(rv, t, r);
-            let mut args = self.args_as(c, &f.params, &vec![Repr::F64; f.params.len()])?;
-            self.pad_closure_args(&mut args, &f.params);
+            let args = self.closure_args(c, &f)?;
             let rv = self.indirect_call(Callee::Closure(held), args, f.ret.clone(), Repr::F64);
             return Ok((rv, f.ret.clone(), Repr::F64));
         }
@@ -1170,6 +1165,84 @@ impl<'a> Builder<'a> {
     /// parameter the type marked `?` and the call left off is `undefined`,
     /// which is what node binds it to. There is no count to append, because a
     /// closure's ABI has none.
+    /// The operands a call through a function *type* passes.
+    ///
+    /// The packing `args_for` does for a named function, over a `FnTy` rather
+    /// than a signature. Without it a call handed the closure one argument per
+    /// parameter, so `join("-", "a", "b")` put a string where the array was and
+    /// `ts_array_join` walked its length word: the two-argument case printed a
+    /// plausible answer and the three-argument case segfaulted.
+    pub(in crate::build) fn closure_args(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        f: &crate::ty::FnTy,
+    ) -> R<Vec<Operand>> {
+        let reprs = vec![Repr::F64; f.params.len()];
+        if !f.rest {
+            let mut args = self.args_as(c, &f.params, &reprs)?;
+            self.pad_closure_args(&mut args, &f.params);
+            return Ok(args);
+        }
+        let fixed = f.params.len() - 1;
+        let one = |me: &mut Self, i: usize, want: &Ty, wr: Repr| -> R<Operand> {
+            let Some(e) = c.arguments[i].as_expression() else {
+                return err(
+                    me.file,
+                    c.span,
+                    "spread arguments are not supported yet in the MIR builder",
+                );
+            };
+            let (rv, t, r) = me.expr_as(e, want, wr)?;
+            let o = me.materialise(rv, t.clone(), r);
+            let later =
+                me.rest_impure(c.arguments[i + 1..].iter().map(|a| a.as_expression()));
+            Ok(me.snapshot(o, &t, r, later))
+        };
+        let mut out = Vec::new();
+        for i in 0..fixed.min(c.arguments.len()) {
+            let want = f.params[i].clone();
+            out.push(one(self, i, &want, Repr::F64)?);
+        }
+        // A fixed parameter the call left off, which the minimum allows where
+        // it has a default or a `?`.
+        for t in f.params.iter().take(fixed).skip(out.len()) {
+            out.push(zero_of(t, Repr::F64));
+        }
+        // A tuple rest is a fixed arity wearing a rest's syntax, so what goes
+        // in is the tuple a literal would build.
+        if let Some(Ty::Tuple(parts)) = f.params.last().cloned() {
+            let Some(&shape) = self.a.tuple_shape.get(&parts) else {
+                return err(self.file, c.span, "unknown tuple layout for a rest parameter");
+            };
+            let mut items = Vec::new();
+            for i in fixed..c.arguments.len() {
+                let want = parts.get(i - fixed).cloned().unwrap_or(Ty::Void);
+                items.push(one(self, i, &want, Repr::F64)?);
+            }
+            let tup =
+                self.into_temp(RValue::Tuple { shape, items }, Ty::Tuple(parts), Repr::F64);
+            out.push(tup);
+            return Ok(out);
+        }
+        let Some(Ty::Array(elem)) = f.params.last().cloned() else {
+            return err(self.file, c.span, "a rest parameter should be an array");
+        };
+        let elem = (*elem).clone();
+        let elem_repr = self.elem_r(&elem);
+        let mut items = Vec::new();
+        for i in fixed..c.arguments.len() {
+            items.push(one(self, i, &elem, elem_repr)?);
+        }
+        let arr_ty = Ty::Array(Box::new(elem.clone()));
+        let arr = self.into_temp(
+            RValue::Array { elem, elem_repr, items },
+            arr_ty,
+            Repr::F64,
+        );
+        out.push(arr);
+        Ok(out)
+    }
+
     pub(in crate::build) fn pad_closure_args(&mut self, args: &mut Vec<Operand>, params: &[Ty]) {
         for t in params.iter().skip(args.len()) {
             args.push(zero_of(t, Repr::F64));

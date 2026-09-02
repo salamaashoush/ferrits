@@ -559,6 +559,26 @@ pub enum Ty {
     /// for them, and an error in one cancels the rest, so no task outlives the
     /// `taskGroup` that started it.
     Group(Box<Ty>),
+    /// What a construct that has already been refused answers.
+    ///
+    /// Not a type a program can write and not one any value has: reaching it
+    /// means an error was reported at the declaration, so the build stops
+    /// whatever is done with it afterwards. Its only job is to say nothing
+    /// more, which is why it is assignable in both directions and why every
+    /// operation on it answers itself.
+    ///
+    /// `Ty::Num` used to be this, and a `number` that is not one is an error
+    /// per use naming a type nobody wrote: 58 of the 240 sites Hono reported
+    /// were that, 42 of them saying `number`. `tsc` reached the same shape and
+    /// spells it `c.errorType = c.newIntrinsicType(TypeFlagsAny, "error")`, an
+    /// `any` under a name, for the same reason.
+    ///
+    /// `Ty::Never` is not a substitute. It is a type a program writes and it
+    /// means something: it absorbs the direction a value flows out of, being
+    /// assignable to everything, and not the direction one flows in, so
+    /// `cannot throw a never` and `never is not usable as a condition` are the
+    /// cascade under another name.
+    Error,
 }
 
 /// A typed array's element width, which decides three things: how many bytes
@@ -783,23 +803,40 @@ pub struct FnTy {
     /// differing only in their minimum have to intern as one or every layout
     /// they key splits in two.
     pub min_args: usize,
+    /// Whether the last parameter is a rest, so the call site packs whatever
+    /// is left into it.
+    ///
+    /// Inside the comparisons below where `min_args` is outside them, because
+    /// this one is part of what the type accepts rather than a note about it:
+    /// `(a: string, ...r: string[]) => void` takes two arguments and
+    /// `(a: string, r: string[]) => void` does not, so a value of one is not a
+    /// value of the other and interning them together would let a call pass
+    /// through the wrong arity.
+    pub rest: bool,
 }
 
 impl FnTy {
     /// Every parameter required, which is what a type says where nothing has
     /// told it which ones were written with a `?`.
     pub fn new(params: Vec<Ty>, ret: Ty) -> FnTy {
-        FnTy { min_args: params.len(), params, ret }
+        FnTy { min_args: params.len(), params, ret, rest: false }
     }
 
     pub fn with_min(params: Vec<Ty>, ret: Ty, min_args: usize) -> FnTy {
-        FnTy { params, ret, min_args }
+        FnTy { params, ret, min_args, rest: false }
+    }
+
+    /// The same, for a parameter list whose last entry is a rest. Written out
+    /// at the three places that read a `FormalParameters`, so nothing else has
+    /// to know the flag exists.
+    pub fn with_rest(params: Vec<Ty>, ret: Ty, min_args: usize, rest: bool) -> FnTy {
+        FnTy { params, ret, min_args, rest }
     }
 }
 
 impl PartialEq for FnTy {
     fn eq(&self, o: &FnTy) -> bool {
-        self.params == o.params && self.ret == o.ret
+        self.params == o.params && self.ret == o.ret && self.rest == o.rest
     }
 }
 
@@ -809,6 +846,7 @@ impl std::hash::Hash for FnTy {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
         self.params.hash(h);
         self.ret.hash(h);
+        self.rest.hash(h);
     }
 }
 
@@ -820,7 +858,10 @@ impl PartialOrd for FnTy {
 
 impl Ord for FnTy {
     fn cmp(&self, o: &FnTy) -> std::cmp::Ordering {
-        self.params.cmp(&o.params).then_with(|| self.ret.cmp(&o.ret))
+        self.params
+            .cmp(&o.params)
+            .then_with(|| self.ret.cmp(&o.ret))
+            .then_with(|| self.rest.cmp(&o.rest))
     }
 }
 
@@ -1054,6 +1095,14 @@ impl Ty {
         if self == want || *self == Ty::Never {
             return true;
         }
+        // A construct already refused says nothing about what may be stored in
+        // it or read out of it, in either direction. `tsc`'s own recovery type
+        // is an `any` for this reason: an error type that took part in the
+        // lattice would report a second error at every use, naming a type
+        // nobody wrote.
+        if *self == Ty::Error || *want == Ty::Error {
+            return true;
+        }
         match (self, want) {
             (Ty::Null, w) => w.nullish().is_some_and(|n| n.null),
             (Ty::Undef, w) => w.nullish().is_some_and(|n| n.undef),
@@ -1102,6 +1151,11 @@ impl std::fmt::Display for Ty {
             Ty::Null => f.write_str("null"),
             Ty::Undef => f.write_str("undefined"),
             Ty::Never => f.write_str("never"),
+            // It should never reach a message: every operation on it answers
+            // itself, so nothing downstream has anything to report. Spelled
+            // out rather than left to a catch-all so that one which does reach
+            // a message says where it came from.
+            Ty::Error => f.write_str("<refused>"),
             Ty::Array(t) => write!(f, "{t}[]"),
             Ty::TypedArray(p) => f.write_str(p.name()),
             Ty::Class(n) => f.write_str(n),
@@ -1239,9 +1293,13 @@ impl std::fmt::Display for Ty {
             }
             Ty::Fn(ft) => {
                 f.write_str("(")?;
+                let last = ft.params.len().saturating_sub(1);
                 for (i, p) in ft.params.iter().enumerate() {
                     if i > 0 {
                         f.write_str(", ")?;
+                    }
+                    if ft.rest && i == last {
+                        f.write_str("...")?;
                     }
                     write!(f, "{p}")?;
                 }

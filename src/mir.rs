@@ -926,6 +926,10 @@ impl Term {
 /// is left is everything the allocator hands out.
 pub fn rc_managed(ty: &Ty) -> bool {
     match ty {
+        // No value ever has it: the declaration it came from was refused and
+        // the build stopped there. Answering false is what a type with no
+        // values means, and the counting pass never sees one.
+        Ty::Error => false,
         // A literal string type and a union of them are held exactly as a
         // `string` is, so they are counted the same way.
         Ty::Str

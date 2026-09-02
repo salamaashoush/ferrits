@@ -273,6 +273,39 @@ impl<'a> Infer<'a> {
             };
             ptys.push(t);
         }
+        // The rest, which is a field of its own on the parameter list rather
+        // than the last of `items`, so a loop over those alone never saw it.
+        // The body then read the name against no binding at all and got the
+        // `number` an unknown symbol answers: `(a, ...rest: string[]) => rest.length`
+        // reported "`number` has no property `length`" where the same
+        // parameters on a `function` had always worked. This is `param_types`'
+        // rest arm, said for a lambda.
+        if let Some(rest) = &params.rest {
+            if ptys.len() != crate::infer::decl::required_args(params) {
+                self.err(params.span, "a rest parameter cannot follow an optional one");
+            }
+            let t = match &rest.type_annotation {
+                Some(a) => self.resolve(&a.type_annotation),
+                None => match hint_fn.as_ref().and_then(|f| f.params.get(ptys.len())) {
+                    Some(t) => t.clone(),
+                    None => {
+                        self.err(rest.span, "a rest parameter needs a type annotation");
+                        Ty::Array(Box::new(Ty::Error))
+                    }
+                },
+            };
+            // A tuple rest is a fixed arity wearing a rest's syntax, and the
+            // callee still sees one parameter either way.
+            if !matches!(t, Ty::Array(_) | Ty::Tuple(_) | Ty::Error) {
+                let shown = self.a.show(&t).to_string();
+                self.err(
+                    rest.span,
+                    format!("a rest parameter is an array or a tuple, not `{shown}`"),
+                );
+            }
+            binds.push(t.clone());
+            ptys.push(t);
+        }
         // JavaScript callbacks routinely ignore trailing parameters. The
         // lifted function keeps the full arity so the indirect call site and
         // the callee always agree; the extra parameters are simply unnamed.
@@ -419,6 +452,7 @@ impl<'a> Infer<'a> {
         // answered `params.len()`, so `f()` on `(n: number = 5) => n * 2` was
         // refused for taking too few.
         let min = crate::infer::decl::type_min_args(params, ptys.len());
-        Ty::Fn(Box::new(crate::ty::FnTy::with_min(ptys, outer_ret, min)))
+        let rest = params.rest.is_some();
+        Ty::Fn(Box::new(crate::ty::FnTy::with_rest(ptys, outer_ret, min, rest)))
     }
 }

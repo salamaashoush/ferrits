@@ -3919,8 +3919,17 @@ impl<'a> Infer<'a> {
         if callee.is_opt() && !c.optional {
             self.err(c.span, "this value may be null; narrow it before calling");
         }
-        let ret =
-            self.tc_call_args_min(c, &ft.params, ft.min_args, ft.ret.clone(), "this function");
+        // A function type carries whether its last parameter is a rest, so a
+        // call through one packs what is left into it exactly as a call to a
+        // named function does. Checking argument against parameter by position
+        // instead read `f("x", "y")` on a `(...paths: string[]) => string` as
+        // a `string` where a `string[]` was wanted.
+        let ret = if ft.rest {
+            self.tc_call_args_rest(c, &ft.params, ft.min_args, true, "this function");
+            ft.ret.clone()
+        } else {
+            self.tc_call_args_min(c, &ft.params, ft.min_args, ft.ret.clone(), "this function")
+        };
         if c.optional && callee.is_opt() { ret.opt() } else { ret }
     }
 
@@ -4045,8 +4054,32 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn tc_sig_call(&mut self, c: &'a CallExpression<'a>, sig: &FnSig, what: &str) -> Ty {
+        self.tc_call_args_rest(c, &sig.params, sig.min_args, sig.rest, what);
+        sig_result(sig)
+    }
+
+    /// A call checked against a parameter list whose last entry may be a rest.
+    ///
+    /// Shared with the function *type* rather than written twice: a lambda and
+    /// a `(...paths: string[]) => string` annotation pack their arguments the
+    /// same way, and the two disagreeing is how `f("x", "y")` through a
+    /// function-typed slot read the second argument against `string[]`.
+    pub(super) fn tc_call_args_rest(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        sig_params: &[Ty],
+        sig_min_args: usize,
+        sig_rest: bool,
+        what: &str,
+    ) {
+        struct S<'x> {
+            params: &'x [Ty],
+            min_args: usize,
+            rest: bool,
+        }
+        let sig = S { params: sig_params, min_args: sig_min_args, rest: sig_rest };
         let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
-        let Some(flat) = self.flat_args(c) else { return sig.ret.clone() };
+        let Some(flat) = self.flat_args(c) else { return };
         let n = flat.len();
         // A spread of an array stands for however many arguments it holds, so
         // the count is not known and only the rule about where it may land is
@@ -4135,7 +4168,6 @@ impl<'a> Infer<'a> {
                 }
             }
         }
-        sig_result(sig)
     }
 
     /// `taskGroup<T>(async (group) => { ... })`.

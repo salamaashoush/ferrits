@@ -581,7 +581,7 @@ impl<'a> Infer<'a> {
                 Some(t) => t,
                 None => {
                     self.err(span, format!("`{m}.{prop}` is not supported"));
-                    Ty::Num
+                    Ty::Error
                 }
             },
             Dep::Wasm(w) => self.wasm_member_ty(w, prop, span),
@@ -595,7 +595,7 @@ impl<'a> Infer<'a> {
                     return Ty::Fn(Box::new(crate::ty::FnTy::new(sig.params, sig.ret)));
                 }
                 self.err(span, format!("`{prop}` has to be imported by name to be used here"));
-                Ty::Num
+                Ty::Error
             }
         }
     }
@@ -1025,7 +1025,8 @@ impl<'a> Infer<'a> {
             None => Ty::Void,
         };
         let min = type_min_args(&c.params, params.len());
-        Some(crate::ty::FnTy::with_min(params, ret, min))
+        let rest = c.params.rest.is_some();
+        Some(crate::ty::FnTy::with_rest(params, ret, min, rest))
     }
 
     fn signature_fields(&mut self, members: &'a [TSSignature<'a>]) -> Vec<Field> {
@@ -1055,10 +1056,12 @@ impl<'a> Infer<'a> {
                         None => Ty::Void,
                     };
                     let min = type_min_args(&m2.params, params.len());
+                    let rest = m2.params.rest.is_some();
                     // `setup?(ctx): void` is optional the same way
                     // `setup?: (ctx) => void` is. Dropping the mark made every
                     // literal that left one out miss a required property.
-                    let mut ty = Ty::Fn(Box::new(crate::ty::FnTy::with_min(params, ret, min)));
+                    let mut ty =
+                        Ty::Fn(Box::new(crate::ty::FnTy::with_rest(params, ret, min, rest)));
                     if m2.optional {
                         ty = ty.opt_with(Nullish::UNDEF);
                     }
@@ -2644,7 +2647,7 @@ impl<'a> Infer<'a> {
                         // rather than silently taking the element type.
                         None => {
                             self.err(m.span, "unsupported tuple element");
-                            Ty::Num
+                            Ty::Error
                         }
                     },
                 };
@@ -2670,7 +2673,8 @@ impl<'a> Infer<'a> {
                 let params = self.param_types(&f.params);
                 let ret = self.resolve(&f.return_type.type_annotation);
                 let min = type_min_args(&f.params, params.len());
-                Ty::Fn(Box::new(crate::ty::FnTy::with_min(params, ret, min)))
+                let rest = f.params.rest.is_some();
+                Ty::Fn(Box::new(crate::ty::FnTy::with_rest(params, ret, min, rest)))
             }
             // Every union goes through one place. `T | null`, a set of
             // string literals and a discriminated union of object types each
@@ -2991,7 +2995,7 @@ impl<'a> Infer<'a> {
                             Some(t) => t,
                             None => {
                                 self.err(r.span, format!("`{of}` is not a record here"));
-                                Ty::Num
+                                Ty::Error
                             }
                         };
                     }
@@ -3130,7 +3134,7 @@ impl<'a> Infer<'a> {
                     _ => {}
                 }
                 self.err(r.span, format!("unknown type `{n}`"));
-                Ty::Num
+                Ty::Error
             }
             // `typeof f` in a type position: the type of the value that name
             // holds. A function, whether it was declared here, bound to a
@@ -3150,7 +3154,7 @@ impl<'a> Infer<'a> {
                     Some(c) => Ty::Class(c),
                     None => {
                         self.err(t.span, "`this` is a type only inside a class");
-                        Ty::Num
+                        Ty::Error
                     }
                 }
             }
@@ -3180,7 +3184,7 @@ impl<'a> Infer<'a> {
                     )));
                 }
                 self.err(q.span, format!("`typeof {name}` names nothing this file declares"));
-                Ty::Num
+                Ty::Error
             }
             // `readonly` says who may write, not how it is laid out.
             TSType::TSTypeOperatorType(o)
@@ -3258,7 +3262,7 @@ impl<'a> Infer<'a> {
                                         format!("this tuple has {} members, so there is no {i}",
                                                 items.len()),
                                     );
-                                    Ty::Num
+                                    Ty::Error
                                 }
                             };
                         }
@@ -3383,7 +3387,7 @@ impl<'a> Infer<'a> {
                              in a set of them is an equality between doubles, and two \
                              spellings of the same fraction are not always the same one",
                         );
-                        Ty::Num
+                        Ty::Error
                     }
                 },
                 // `-1` parses as a unary minus over a literal rather than as
@@ -3399,12 +3403,12 @@ impl<'a> Infer<'a> {
                                     ue.span,
                                     "a numeric literal type here is a whole number",
                                 );
-                                Ty::Num
+                                Ty::Error
                             }
                         },
                         _ => {
                             self.err(ue.span, "this literal type is not supported");
-                            Ty::Num
+                            Ty::Error
                         }
                     }
                 }
@@ -3414,7 +3418,7 @@ impl<'a> Infer<'a> {
                         "only a string, boolean or whole-number literal type is \
                          supported here",
                     );
-                    Ty::Num
+                    Ty::Error
                 }
             },
             // `object` says only that a value is not a primitive, which is
@@ -3550,7 +3554,7 @@ impl<'a> Infer<'a> {
             }
             other => {
                 self.err(other.span(), "this type is outside the supported subset");
-                Ty::Num
+                Ty::Error
             }
         }
     }
@@ -3708,11 +3712,11 @@ impl<'a> Infer<'a> {
             (Ty::Gen(t), false) | (Ty::AsyncGen(t), true) => (**t).clone(),
             (_, false) => {
                 self.err(span, "a generator method needs a `Generator<T>` return type");
-                Ty::Num
+                Ty::Error
             }
             (_, true) => {
                 self.err(span, "an `async` generator method needs an `AsyncGenerator<T>` return type");
-                Ty::Num
+                Ty::Error
             }
         }
     }
@@ -4145,7 +4149,7 @@ impl<'a> Infer<'a> {
                                         "a field needs a type annotation, or an initialiser \
                                          simple enough to read one from",
                                     );
-                                    Ty::Num
+                                    Ty::Error
                                 }
                             },
                         };
@@ -4371,7 +4375,7 @@ impl<'a> Infer<'a> {
                                     Some(t) => t,
                                     None if is_get => {
                                         self.err(m.span, "a getter needs a return type");
-                                        Ty::Num
+                                        Ty::Error
                                     }
                                     None => Ty::Void,
                                 };
@@ -5105,14 +5109,14 @@ impl<'a> Infer<'a> {
                 (Ty::AsyncGen(t), true, true) => (**t).clone(),
                 (_, true, false) => {
                     self.err(f.span, "a generator function needs a `Generator<T>` return type");
-                    Ty::Num
+                    Ty::Error
                 }
                 (_, true, true) => {
                     self.err(
                         f.span,
                         "an `async function*` needs an `AsyncGenerator<T>` return type",
                     );
-                    Ty::Num
+                    Ty::Error
                 }
                 _ => Ty::Void,
             };
@@ -5467,13 +5471,17 @@ pub(super) fn required_args(params: &FormalParameters<'_>) -> usize {
 
 /// The fewest arguments a call through a written function *type* may pass.
 ///
-/// `total` is what `param_types` answered, which is one longer than the items
-/// where a rest was written: a rest is a parameter here rather than a variadic
-/// tail, and what a call may pack into it is a different question from which
-/// parameters carry a `?`. So a type with one keeps the answer it has always
-/// had, and the failure mode there stays a refusal.
-pub(super) fn type_min_args(params: &FormalParameters<'_>, total: usize) -> usize {
-    if params.rest.is_some() { total } else { required_args(params) }
+/// The required items and nothing else. A rest collects whatever is left, so
+/// it adds nothing to the minimum: `(sep: string, ...parts: string[]) => string`
+/// takes one argument and up.
+///
+/// It used to answer `total` where a rest was written, which counted the rest
+/// itself as required, because a function type carried no way to say it had
+/// one and a call through it checked argument against parameter by position.
+/// `FnTy::rest` is that way, so the minimum is now the ordinary one and
+/// `join("-")` compiles.
+pub(super) fn type_min_args(params: &FormalParameters<'_>, _total: usize) -> usize {
+    required_args(params)
 }
 
 /// A field's name, including a `#private` one, which is an ordinary field
@@ -5721,7 +5729,7 @@ impl Infer<'_> {
                 Ok(s) => Ty::Fn(Box::new(crate::ty::FnTy::new(s.params, s.ret))),
                 Err(e) => {
                     self.err(span, e);
-                    Ty::Num
+                    Ty::Error
                 }
             };
         }
@@ -5729,7 +5737,7 @@ impl Infer<'_> {
             Ok((t, _, _)) => t,
             Err(e) => {
                 self.err(span, e);
-                Ty::Num
+                Ty::Error
             }
         }
     }

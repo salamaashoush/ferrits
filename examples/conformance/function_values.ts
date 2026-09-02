@@ -87,3 +87,40 @@ function scoped(): string {
   return both[0]!(1) + both[1]!(2);
 }
 console.log(scoped(), scoped());
+
+// A rest parameter on a function that is not a `function`.
+//
+// The parameter list carries it as a field of its own rather than as the last
+// of the items, so a walk over those alone never bound it: an arrow's `rest`
+// read against nothing at all and answered the `number` an unknown symbol
+// gives, where the same parameters on a `function` had always worked. Once the
+// name was bound the call site still had to pack, and until it did
+// `join("-", "a", "b")` handed the closure a string where the array goes and
+// `ts_array_join` walked its length word. The two-argument case printed a
+// plausible answer, which is the half worth remembering.
+const join = (sep: string, ...parts: string[]): string => parts.join(sep);
+console.log(join("-"), join("-", "a"), join("-", "a", "b", "c"));
+
+// Written as a type, where a rest is not a parameter taking an array: the
+// minimum is the fixed ones and the call packs the remainder.
+const addAll: (...ns: number[]) => number = (...ns) => {
+  let t = 0;
+  for (const n of ns) {
+    t = t + n;
+  }
+  return t;
+};
+console.log(addAll(), addAll(1), addAll(1, 2, 3));
+
+// And through a slot, where the callee is an expression rather than a name.
+const ops: Record<string, (...ns: number[]) => number> = { addAll };
+console.log(ops["addAll"]!(4, 5));
+
+function applyTwo(f: (...ns: number[]) => number, a: number, b: number): number {
+  return f(a, b);
+}
+console.log(applyTwo(addAll, 7, 8));
+
+// A rest that collects nothing still arrives as an array.
+const howMany = (first: string, ...others: string[]): number => others.length;
+console.log(howMany("x"), howMany("x", "y", "z"));

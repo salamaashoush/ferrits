@@ -276,6 +276,16 @@ impl<'a> Builder<'a> {
                     let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
                     self.bind_param(&p.pattern, ty, repr);
                 }
+                // The rest, which is a field of its own on the parameter list
+                // and so is not one of the items above. Without it the loop
+                // below gave the array the call site packed a slot with no
+                // name, and the body read `rest` against nothing at all.
+                if let Some(rest) = &params.rest {
+                    let i = params.items.len();
+                    let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
+                    let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
+                    self.bind_param(&rest.rest.argument, ty, repr);
+                }
                 // A callback routinely ignores trailing parameters and the
                 // type it was checked against keeps them, so the lifted
                 // function takes them too and gives them no name. The caller
@@ -285,7 +295,8 @@ impl<'a> Builder<'a> {
                 // `write` is handed a chunk and a controller is the shape that
                 // walks it. The coroutine half was already right, because a
                 // spawner's arity comes from the same list this now reads.
-                for i in params.items.len()..lam.params.len() {
+                let named = params.items.len() + usize::from(params.rest.is_some());
+                for i in named..lam.params.len() {
                     let ty = lam.params[i].clone();
                     let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
                     let l = self.body.new_local(ty, repr, Some(format!("unnamed{i}")));
