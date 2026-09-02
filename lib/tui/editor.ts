@@ -20,6 +20,11 @@ import { Highlighter, Markdown, Theme, defaultTheme, languageOf, paint } from ".
 import { Dir, Splits } from "./split.ts";
 import { CommandLine } from "./input.ts";
 import { Menu, MenuBar, MenuItem } from "./menu.ts";
+import { Block, BorderSet } from "./block.ts";
+import { VtScreen, keyBytes } from "./vt.ts";
+import { Tree, TreeNode, Icons } from "./tree.ts";
+import * as pty from "tsllvm:pty";
+export { VtScreen, keyBytes } from "./vt.ts";
 
 export const Mode = {
   normal: 0,
@@ -1329,6 +1334,15 @@ export class Editor {
   theme: Theme;
   showNumbers: boolean;
   relativeNumbers: boolean;
+  /// Windows showing a child on a pseudoterminal rather than a document. A
+  /// second map and not a field on the window, because a window is a name here
+  /// and what it shows is what a lookup answers.
+  shells: Map<string, Shell>;
+  explorer: Explorer;
+  /// Whether the keyboard is in the file tree rather than in a window.
+  onExplorer: boolean;
+  /// What `:term` runs, which a program sets from `$SHELL`.
+  shellCommand: string;
 
   read: (path: string) => string | undefined;
   write: (path: string, text: string) => boolean;
@@ -1351,6 +1365,10 @@ export class Editor {
     this.theme = defaultTheme();
     this.showNumbers = true;
     this.relativeNumbers = false;
+    this.shells = new Map<string, Shell>();
+    this.explorer = new Explorer(".");
+    this.onExplorer = false;
+    this.shellCommand = "/bin/sh";
     this.#nextWindow = 1;
     this.read = (_path: string) => undefined;
     this.write = (_path: string, _text: string) => false;
@@ -1444,6 +1462,9 @@ export class Editor {
       this.bar.openAt(0);
       return true;
     }
+    // `ctrl-w` before anything else that could swallow it, because it is what
+    // gets the keyboard *out* of a terminal pane: every other key in one goes
+    // to the child, so a window command that came after would be unreachable.
     if (e.binding === "ctrl-w") {
       this.#pendingWindow = true;
       return true;
@@ -1453,6 +1474,21 @@ export class Editor {
       this.#window(e);
       return true;
     }
+    if (this.onExplorer && this.explorer.visible) {
+      const picked = this.explorer.onKey(e);
+      if (picked !== "") {
+        const text = this.read(picked);
+        if (text === undefined) this.message = `cannot read "${picked}"`;
+        else {
+          this.open(picked, text);
+          this.onExplorer = false;
+        }
+      }
+      if (e.name === "escape") this.onExplorer = false;
+      return true;
+    }
+    const shell = this.shells.get(this.current);
+    if (shell !== undefined) return shell.key(e);
     if (this.vim.mode === Mode.normal && e.ch === "n" && this.search !== "") {
       this.#next(this.searchBack);
       return true;
@@ -1485,8 +1521,17 @@ export class Editor {
     const at = this.pane.body(area);
     const x = at.x + Math.max(0, v.col - v.scrollX);
     const y = at.y + Math.max(0, v.row - v.scrollY);
-    if (ch === "h" || e.name === "left") this.#go(this.splits.neighbour(this.current, Dir.left, x, y));
-    else if (ch === "l" || e.name === "right") this.#go(this.splits.neighbour(this.current, Dir.right, x, y));
+    if (ch === "h" || e.name === "left") {
+      const to = this.splits.neighbour(this.current, Dir.left, x, y);
+      // Nothing to the left of the leftmost window is the file tree, where
+      // there is one. Vim's own `ctrl-w h` into a sidebar is the same rule.
+      if (to === "" && this.explorer.visible) this.onExplorer = true;
+      else this.#go(to);
+    }
+    else if (ch === "l" || e.name === "right") {
+      if (this.onExplorer) this.onExplorer = false;
+      else this.#go(this.splits.neighbour(this.current, Dir.right, x, y));
+    }
     else if (ch === "k" || e.name === "up") this.#go(this.splits.neighbour(this.current, Dir.up, x, y));
     else if (ch === "j" || e.name === "down") this.#go(this.splits.neighbour(this.current, Dir.down, x, y));
     else if (ch === "w") this.#go(this.splits.next(this.current));
@@ -1496,6 +1541,8 @@ export class Editor {
     else if (ch === "c" || ch === "q") this.closeWindow();
     else if (ch === "o") this.splits.only(this.current);
     else if (ch === "=") this.splits.balance();
+    else if (ch === "e") this.#toggleExplorer();
+    else if (ch === "t") this.terminal(true);
     else if (ch === "+") this.splits.resize(this.current, true, 1);
     else if (ch === "-") this.splits.resize(this.current, true, -1);
     else if (ch === ">") this.splits.resize(this.current, false, 1);
@@ -1503,7 +1550,39 @@ export class Editor {
   }
 
   #go(id: string): void {
-    if (id !== "" && this.splits.has(id)) this.current = id;
+    if (id !== "" && this.splits.has(id)) {
+      this.current = id;
+      this.onExplorer = false;
+    }
+  }
+
+  #toggleExplorer(): void {
+    this.explorer.toggle();
+    this.onExplorer = this.explorer.visible;
+  }
+
+  /// A shell in a new window. What `:term` is.
+  terminal(vertical: boolean): void {
+    const id = `w${this.#nextWindow}`;
+    this.#nextWindow++;
+    if (!this.splits.split(this.current, vertical, id)) return;
+    this.windows.set(id, this.windows.get(this.current) ?? 0);
+    // Not started here. A split does not know how large its panes are until
+    // the layout has run, so a child started now is told 1x1 and draws its
+    // first prompt into a cell; `render` starts it with the size it can see.
+    this.shells.set(id, new Shell(this.shellCommand));
+    this.current = id;
+    this.onExplorer = false;
+  }
+
+  /// Everything the children have written since the last frame. Answers
+  /// whether anything changed, which is what lets a loop skip a frame.
+  poll(): boolean {
+    let changed = false;
+    for (const shell of this.shells.values()) {
+      if (shell.poll()) changed = true;
+    }
+    return changed;
   }
 
   mouse(e: Event): boolean {
@@ -1517,6 +1596,11 @@ export class Editor {
     const hit = this.splits.at(e.x, e.y);
     if (hit === "") return false;
     if (e.isPress) this.current = hit;
+    const shell = this.shells.get(hit);
+    if (shell !== undefined) {
+      if (e.isWheel) shell.scroll(-e.wheel * 3);
+      return true;
+    }
     const p = this.panes.get(hit);
     if (p === undefined) return false;
     return p.onMouse(e, this.splits.area(hit));
@@ -1564,6 +1648,11 @@ export class Editor {
     const gone = this.current;
     const next = this.splits.next(gone);
     if (!this.splits.close(gone)) return;
+    const shell = this.shells.get(gone);
+    if (shell !== undefined) {
+      shell.close();
+      this.shells.delete(gone);
+    }
     this.windows.delete(gone);
     this.views.delete(gone);
     this.panes.delete(gone);
@@ -1708,6 +1797,14 @@ export class Editor {
       this.#set(rest);
       return;
     }
+    if (verb === "term" || verb === "terminal" || verb === "vterm") {
+      this.terminal(verb !== "vterm");
+      return;
+    }
+    if (verb === "Ex" || verb === "Explore" || verb === "tree") {
+      this.#toggleExplorer();
+      return;
+    }
     if (verb === "noh" || verb === "nohlsearch") {
       this.search = "";
       this.message = "";
@@ -1797,16 +1894,40 @@ export class Editor {
     const bottom = new Rect(area.x, area.bottom - 1, area.w, 1);
     const body = new Rect(area.x, area.y + 1, area.w, area.h - 2);
 
-    this.splits.layout(body);
+    let rest = body;
+    if (this.explorer.visible) {
+      const w = Math.min(this.explorer.width, Math.max(10, Math.floor(area.w / 3)));
+      this.explorer.render(s.sub(new Rect(body.x, body.y, w, body.h)), this.onExplorer);
+      rest = new Rect(body.x + w, body.y, Math.max(0, body.w - w), body.h);
+    }
+    this.splits.layout(rest);
     for (const gap of this.splits.separators) {
       s.sub(gap).fill(gap.w === 1 ? "│" : "─", Style.fore(Color.darkGrey));
     }
     for (const id of this.splits.windows) {
       const at = this.splits.area(id);
+      const focused = id === this.current && !this.onExplorer;
+      const text = new Rect(at.x, at.y, at.w, Math.max(0, at.h - 1));
+      // The shell first: a window showing a child has no `Pane` at all, and
+      // looking one up before asking would skip the window entirely.
+      const shell = this.shells.get(id);
+      if (shell !== undefined) {
+        const rows = Math.max(1, text.h);
+        const cols = Math.max(1, text.w);
+        if (shell.fd < 0) {
+          if (!shell.start(this.shellCommand, [], rows, cols)) {
+            this.message = `cannot start ${this.shellCommand}`;
+            this.shells.delete(id);
+            continue;
+          }
+        }
+        shell.resize(rows, cols);
+        shell.render(s.sub(text));
+        this.#shellStatus(s.sub(new Rect(at.x, at.bottom - 1, at.w, 1)), shell, focused);
+        continue;
+      }
       const pane = this.panes.get(id);
       if (pane === undefined) continue;
-      const focused = id === this.current;
-      const text = new Rect(at.x, at.y, at.w, Math.max(0, at.h - 1));
       const want = focused ? this.vim.scrollWanted : "";
       if (want !== "") {
         pane.place(want, text);
@@ -1836,6 +1957,18 @@ export class Editor {
     if (w + widthOf(left) < s.area.w) s.textIn(s.area.w - w, 0, w, right, style);
   }
 
+  #shellStatus(s: Surface, shell: Shell, focused: boolean): void {
+    const style = focused
+      ? Style.fore(Color.black).on(Color.green)
+      : Style.fore(Color.grey).on(Color.darkGrey);
+    s.fill(" ", style);
+    const title = shell.screen.title === "" ? shell.name : shell.screen.title;
+    s.textIn(0, 0, s.area.w, ` ${title}${shell.running ? "" : " [exited]"}`, style);
+    const right = `terminal  ${shell.screen.cols}x${shell.screen.rows} `;
+    const w = widthOf(right);
+    if (w + 2 < s.area.w) s.textIn(s.area.w - w, 0, w, right, style);
+  }
+
   #bottom(s: Surface): void {
     if (this.vim.mode === Mode.command && this.command.active) {
       this.command.render(s);
@@ -1863,6 +1996,11 @@ export class Editor {
     if (this.vim.mode === Mode.command && this.command.active) {
       return [-1, -1];
     }
+    const shell = this.shells.get(this.current);
+    if (shell !== undefined && !this.onExplorer) {
+      const at = this.splits.area(this.current);
+      return shell.screen.cursorAt(new Rect(at.x, at.y, at.w, Math.max(0, at.h - 1)), shell.back);
+    }
     if (this.vim.mode !== Mode.insert && this.vim.mode !== Mode.replace) return [-1, -1];
     const at = this.splits.area(this.current);
     const pane = this.pane;
@@ -1879,4 +2017,207 @@ function replaceFirst(line: string, from: string, to: string): string {
   const at = line.indexOf(from);
   if (at < 0) return line;
   return line.slice(0, at) + to + line.slice(at + from.length);
+}
+
+// ------------------------------------------------------------------ shell
+
+/// A child on a pseudoterminal, and the screen its bytes are parsed onto.
+///
+/// The two halves are `tsllvm:pty`, which is C because a controlling terminal
+/// has to be, and `vt.ts`, which is TypeScript because it is a loop over a
+/// grid. Nothing here is a widget: it is polled between frames and drawn like
+/// anything else.
+export class Shell {
+  screen: VtScreen;
+  fd: number;
+  pid: number;
+  running: boolean;
+  /// How many scrollback lines are showing above the live screen.
+  back: number;
+  /// The command it was started with, for a status line to name.
+  name: string;
+  #seen: number;
+
+  constructor(name: string) {
+    this.screen = new VtScreen(80, 24);
+    this.fd = -1;
+    this.pid = -1;
+    this.running = false;
+    this.back = 0;
+    this.name = name;
+    this.#seen = 0;
+  }
+
+  start(cmd: string, args: string[], rows: number, cols: number): boolean {
+    this.screen.resize(cols, rows);
+    const s = pty.open(cmd, args, rows, cols);
+    this.fd = s.fd;
+    this.pid = s.pid;
+    this.running = this.fd > 0;
+    return this.running;
+  }
+
+  /// Whatever arrived, applied. Answers whether the screen changed, which is
+  /// what lets a loop skip a frame nothing happened in.
+  poll(): boolean {
+    if (!this.running) return false;
+    let changed = false;
+    // Several reads a frame, because one read is one buffer and a build
+    // scrolling past fills more than that between two frames.
+    for (let k = 0; k < 8; k++) {
+      const chunk = pty.read(this.fd);
+      if (chunk === "") break;
+      this.screen.write(chunk);
+      changed = true;
+    }
+    const reply = this.screen.takeReply();
+    if (reply !== "") pty.write(this.fd, reply);
+    if (!pty.alive(this.pid)) {
+      this.running = false;
+      changed = true;
+    }
+    if (this.screen.version !== this.#seen) {
+      this.#seen = this.screen.version;
+      changed = true;
+    }
+    return changed;
+  }
+
+  send(text: string): void {
+    if (this.running) pty.write(this.fd, text);
+  }
+
+  /// A key, as the bytes a child expects. Answers whether it was sent.
+  key(e: Event): boolean {
+    if (!this.running) return false;
+    const bytes = keyBytes(e, false);
+    if (bytes === "") return false;
+    // Typing puts the view back at the bottom, which is what every terminal
+    // does and what leaving it scrolled up would not.
+    this.back = 0;
+    this.send(bytes);
+    return true;
+  }
+
+  scroll(by: number): void {
+    this.back = Math.max(0, Math.min(this.screen.scrollback.length, this.back + by));
+  }
+
+  resize(rows: number, cols: number): void {
+    if (rows === this.screen.rows && cols === this.screen.cols) return;
+    this.screen.resize(cols, rows);
+    if (this.running) pty.resize(this.fd, rows, cols);
+  }
+
+  close(): void {
+    if (this.fd > 0) pty.close(this.fd, this.pid);
+    this.fd = -1;
+    this.running = false;
+  }
+
+  render(s: Surface): void {
+    this.screen.render(s, this.back);
+    if (!this.running) {
+      const note = "[process exited]";
+      const y = Math.min(s.area.h - 1, this.screen.cursorY + 1);
+      s.textIn(0, y, s.area.w, note, Style.fore(Color.grey));
+    }
+  }
+}
+
+// --------------------------------------------------------------- explorer
+
+/// A file tree beside the editor.
+///
+/// It knows nothing about `node:fs` either: `list` and `isDir` are the
+/// program's, which is what lets a scene drive it over a directory that was
+/// never on a disk and what keeps `lib/tui/` free of an import it has no
+/// business having.
+export class Explorer {
+  tree: Tree;
+  /// Cells wide when it is showing.
+  width: number;
+  visible: boolean;
+  root: string;
+  list: (path: string) => string[];
+  isDir: (path: string) => boolean;
+
+  constructor(root: string) {
+    this.root = root;
+    this.width = 30;
+    this.visible = false;
+    this.list = (_p: string) => [];
+    this.isDir = (_p: string) => false;
+    const node = TreeNode.branch(basename(root), root);
+    this.tree = new Tree(node);
+    this.tree.load = (n: TreeNode) => this.#children(n);
+    this.tree.icons = Icons.ascii();
+  }
+
+  /// Nerd Font glyphs, for a terminal that has the font. Off by default: a
+  /// terminal without it draws a replacement box for every icon, which is
+  /// worse than no icon at all.
+  useNerdFont(on: boolean): void {
+    this.tree.icons = on ? Icons.nerd() : Icons.ascii();
+    this.tree.touch();
+  }
+
+  #children(node: TreeNode): TreeNode[] {
+    const names = this.list(node.key);
+    const dirs: TreeNode[] = [];
+    const files: TreeNode[] = [];
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i]!;
+      const path = node.key === "" ? name : `${node.key}/${name}`;
+      if (this.isDir(path)) dirs.push(TreeNode.branch(name, path));
+      else files.push(TreeNode.leaf(name, path));
+    }
+    // Directories first and each half in name order, which is what every file
+    // tree does and what the order a directory happens to be stored in is not.
+    dirs.sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
+    files.sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
+    return dirs.concat(files);
+  }
+
+  open(): void {
+    this.visible = true;
+    if (!this.tree.root.expanded) this.tree.expand(this.tree.root);
+  }
+
+  toggle(): void {
+    this.visible = !this.visible;
+    if (this.visible && !this.tree.root.expanded) this.tree.expand(this.tree.root);
+  }
+
+  /// The file a keystroke chose, or the empty string. `enter` on a directory
+  /// opens it and answers nothing, which is why this is one method and not a
+  /// boolean plus a getter.
+  onKey(e: Event): string {
+    if (!e.isKey) return "";
+    if (e.name === "enter" || e.name === "space") {
+      const at = this.tree.current;
+      if (at === undefined) return "";
+      if (at.branch) {
+        this.tree.toggle(at);
+        return "";
+      }
+      return at.key;
+    }
+    this.tree.onKey(e);
+    return "";
+  }
+
+  render(s: Surface, focused: boolean): void {
+    const block = Block.bordered()
+      .withSet(BorderSet.rounded())
+      .withTitle(` ${basename(this.root)} `)
+      .withBorderStyle(focused ? Style.fore(Color.cyan) : Style.fore(Color.darkGrey));
+    block.render(s);
+    this.tree.render(s.sub(block.inner(s.area)));
+  }
+}
+
+function basename(path: string): string {
+  const at = path.lastIndexOf("/");
+  return at < 0 ? path : path.slice(at + 1);
 }
