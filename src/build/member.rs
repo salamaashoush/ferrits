@@ -422,15 +422,67 @@ impl<'a> Builder<'a> {
         // table for the constant the emitter indexes.
         if let Ty::Union(u) = &base {
             let info = self.a.unions[*u as usize].clone();
+            // A field every member declares at one type: the offsets differ,
+            // so this is a switch over the tag the object already carries and
+            // one read per arm. What comes out is the same type whichever ran,
+            // which is what checking established before it got here.
             if prop != info.tag {
-                return err(
-                    self.file,
-                    span,
-                    format!(
-                        "`{prop}` needs `{}` narrowed to one member first",
-                        info.tag
-                    ),
-                );
+                let mut arms: Vec<(Const, BlockId)> = Vec::new();
+                let mut bodies: Vec<(BlockId, u32, usize, crate::infer::Field)> = Vec::new();
+                for (_, sh) in &info.members {
+                    let Some(shape) = self.a.shapes.get(*sh as usize).cloned() else {
+                        return err(self.file, span, "unknown object layout");
+                    };
+                    let Some(at) = shape.fields.iter().position(|f| f.name == prop) else {
+                        return err(
+                            self.file,
+                            span,
+                            format!(
+                                "`{prop}` needs `{}` narrowed to one member first",
+                                info.tag
+                            ),
+                        );
+                    };
+                    let b = self.fresh();
+                    arms.push((Const::Int(i64::from(*sh)), b));
+                    bodies.push((b, *sh, at, shape.fields[at].clone()));
+                }
+                let Some(l) = o.local() else {
+                    return err(self.file, span, "this field access is not supported yet in the MIR builder");
+                };
+                let idx = self.into_temp(RValue::UnionIndex(o.clone()), Ty::Num, Repr::Int);
+                let out = self.temp(ty.clone(), repr);
+                let join = self.fresh();
+                let default = self.fresh();
+                self.terminate(Term::Switch { scrutinee: idx, arms, default });
+                for (b, sh, at, f) in bodies {
+                    self.start(b);
+                    let place = Place::Field {
+                        base: l,
+                        index: at as u32,
+                        owner: FieldOwner::Shape(sh),
+                    };
+                    let (rv, _, _) =
+                        self.convert(RValue::Load(place), f.ty, f.repr, &ty, repr);
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                    self.terminate(Term::Goto(join));
+                }
+                // Every tag was written by a member of this union, so the
+                // default cannot be reached; it answers the type's zero rather
+                // than trapping, which is what an unreachable arm has to do to
+                // stay well formed.
+                self.start(default);
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(zero_of(&ty, repr)),
+                ));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                return Ok((
+                    RValue::Use(Operand::Copy(Place::Local(out))),
+                    ty,
+                    repr,
+                ));
             }
             // A whole-number discriminant is not in the string table, so the
             // read is the member's own literal picked by which member it is.
@@ -477,6 +529,52 @@ impl<'a> Builder<'a> {
             }
             let rv = RValue::UnionTag { value: o, union: *u };
             return Ok(self.convert(rv, Ty::Str, Repr::F64, &ty, repr));
+        }
+
+        // A member every one of a sum's members answers: the cell carries the
+        // tag, so this is a switch over it and each arm reads the member it
+        // untagged to. What comes out is one type, which is what checking
+        // established before it got here.
+        if let Ty::Sum(_) = &base {
+            let members = self.a.tagged_members(&base).unwrap_or_default();
+            let mut arms: Vec<(Const, BlockId)> = Vec::new();
+            let mut bodies: Vec<(BlockId, Ty)> = Vec::new();
+            for m in &members {
+                let Some((slot, tag)) = self.a.slot_of(&base, m) else { continue };
+                let _ = slot;
+                let b = self.fresh();
+                arms.push((Const::Int(i64::from(tag)), b));
+                bodies.push((b, m.clone()));
+            }
+            if arms.is_empty() {
+                return err(self.file, span, format!("reading `{prop}` off {base} is not supported yet in the MIR builder"));
+            }
+            let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
+            let out = self.temp(ty.clone(), repr);
+            let join = self.fresh();
+            let default = self.fresh();
+            self.terminate(Term::Switch { scrutinee: tag, arms, default });
+            for (b, m) in bodies {
+                self.start(b);
+                let Some((slot, _)) = self.a.slot_of(&base, &m) else { continue };
+                let one = self.into_temp(
+                    RValue::SumGet { value: o.clone(), ty: m.clone(), slot },
+                    m.clone(),
+                    Repr::F64,
+                );
+                let (rv, mt, mr) = self.member_on((one, m, Repr::F64), prop, node, span)?;
+                let (rv, _, _) = self.convert(rv, mt, mr, &ty, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+            }
+            // Every tag in the cell was written by a value of this sum, so the
+            // default cannot be reached; it answers the type's zero rather
+            // than trapping, to stay well formed.
+            self.start(default);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(zero_of(&ty, repr))));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr));
         }
 
         if let Ty::Shape(idx) = &base {

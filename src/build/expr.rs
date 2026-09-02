@@ -1237,6 +1237,12 @@ impl<'a> Builder<'a> {
                     Repr::Int,
                 ));
             }
+            // A sum of classes is decided by the tag it already carries, the
+            // same machinery a builtin target uses. Reading it as a class
+            // pointer walked the tag bits and segfaulted.
+            if matches!(lt.inner(), Ty::Sum(_)) {
+                return self.instance_tag_test(&b.left, &Ty::Class(target));
+            }
             let Ty::Class(base) = lt.inner().clone() else {
                 return Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int));
             };
@@ -1996,6 +2002,18 @@ impl<'a> Builder<'a> {
     /// member a tagged value holds is its tag, so the question is a comparison
     /// against the tags whose member is the named type. What differs is the
     /// predicate, `typeof` having answered "object" for every one of them.
+    /// Whether one member of a tagged type is an instance of what the test
+    /// named. A class target asks the hierarchy; everything else asks the
+    /// builtin table, which is what this used to do for all of them.
+    fn member_is(a: &Analysis, m: &Ty, named: &Ty) -> bool {
+        match (m, named) {
+            (Ty::Class(c), Ty::Class(to)) => {
+                c == to || crate::infer::Infer::derives_from(a, c, to)
+            }
+            _ => crate::ty::is_builtin_instance(m, named),
+        }
+    }
+
     fn instance_tag_test(
         &mut self,
         arg: &'a Expression<'a>,
@@ -2028,7 +2046,7 @@ impl<'a> Builder<'a> {
             }
             // Nothing tagged, so the declared type settles it. The value is
             // still read, because the left of an `instanceof` may be a call.
-            let yes = crate::ty::is_builtin_instance(&of, named);
+            let yes = Self::member_is(self.a, &of, named);
             if !yes || !t.is_opt() {
                 return Ok((
                     RValue::Use(Operand::Const(Const::Bool(yes))),
@@ -2043,7 +2061,7 @@ impl<'a> Builder<'a> {
         };
         let tags: Vec<i64> = members
             .iter()
-            .filter(|m| **m != Ty::Described && crate::ty::is_builtin_instance(m, named))
+            .filter(|m| **m != Ty::Described && Self::member_is(self.a, m, named))
             .filter_map(|m| self.a.slot_of(&of, m).map(|(_, t)| i64::from(t)))
             .collect();
         // One tag stands for every type outside the six, so whether it is this
@@ -2080,7 +2098,10 @@ impl<'a> Builder<'a> {
             acc = Some(self.into_temp(
                 RValue::DescIs {
                     value: v.clone(),
-                    ask: crate::mir::DescAsk::Builtin(named.clone()),
+                    ask: match named {
+                        Ty::Class(c) => crate::mir::DescAsk::Class(c.clone()),
+                        other => crate::mir::DescAsk::Builtin(other.clone()),
+                    },
                 },
                 Ty::Bool,
                 Repr::Int,

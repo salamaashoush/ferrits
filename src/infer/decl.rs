@@ -3170,11 +3170,22 @@ impl<'a> Infer<'a> {
         params: &'a FormalParameters<'a>,
     ) -> Option<crate::infer::Predicate> {
         let TSType::TSTypePredicate(p) = &ret?.type_annotation else { return None };
+        // `this is T` proves something about the receiver, which a method has
+        // and a function does not. The narrowing is the same one a parameter
+        // guard makes, applied to the object the call was made on.
         let TSTypePredicateName::Identifier(id) = &p.parameter_name else {
-            // `this is T`, which needs a receiver to narrow and there is no
-            // shape here that has one.
-            self.err(p.span, "`this is T` is not supported; name a parameter");
-            return None;
+            let bare = p.type_annotation.is_none();
+            let ty = match &p.type_annotation {
+                Some(a) => self.resolve(&a.type_annotation),
+                None => Ty::Unknown,
+            };
+            return Some(crate::infer::Predicate {
+                param: 0,
+                ty,
+                asserts: p.asserts,
+                bare,
+                on_this: true,
+            });
         };
         let at = params.items.iter().position(|it| match &it.pattern {
             BindingPattern::BindingIdentifier(b) => b.name == id.name,
@@ -3194,7 +3205,7 @@ impl<'a> Infer<'a> {
             Some(a) => self.resolve(&a.type_annotation),
             None => Ty::Unknown,
         };
-        Some(crate::infer::Predicate { param: at, ty, asserts: p.asserts, bare })
+        Some(crate::infer::Predicate { param: at, ty, asserts: p.asserts, bare, on_this: false })
     }
 
     pub(super) fn param_types(&mut self, params: &'a FormalParameters<'a>) -> Vec<Ty> {
@@ -4352,12 +4363,25 @@ impl<'a> Infer<'a> {
             // not a value here, and giving one a receiver would be a second
             // calling convention rather than an annotation.
             if let Some(tp) = &f.this_param {
-                self.err(
-                    tp.span,
-                    "a `this` parameter needs a receiver, and a function held in a field \
-                     is a closure here: it carries its captures and not the object it \
-                     was read from. Write it as a method on a class",
-                );
+                // `this: void` declares that the function takes no receiver,
+                // which is what a function here already is. It is a promise
+                // about the caller rather than a parameter, so it is read and
+                // nothing else: refusing it turned an annotation that agrees
+                // with this compiler into an error.
+                let takes_none = tp
+                    .type_annotation
+                    .as_ref()
+                    .map(|a| self.resolve(&a.type_annotation) == Ty::Void)
+                    .unwrap_or(false);
+                if !takes_none {
+                    self.err(
+                        tp.span,
+                        "a `this` parameter needs a receiver, and a function held in a \
+                         field is a closure here: it carries its captures and not the \
+                         object it was read from. Write it as a method on a class, or \
+                         declare `this: void`",
+                    );
+                }
             }
             let local = id.name.as_str().to_string();
             // An overload signature: recorded as one of the call shapes the

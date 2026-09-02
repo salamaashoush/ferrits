@@ -102,6 +102,64 @@ impl<'a> Infer<'a> {
                 return Some(m.clone());
             }
         }
+        // The same question for an array literal: several array members and
+        // one literal, and what it wrote is what says which. Taking the first
+        // typed `["a"]` in a `string[] | number[]` against `number[]`.
+        //
+        // Read from the syntax rather than by typing the elements, because
+        // this runs before the expression is typed and typing it here is what
+        // the hint is for.
+        if let Expression::ArrayExpression(a) = e {
+            let kind = |x: &Expression<'a>| match x {
+                Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => Some("string"),
+                Expression::NumericLiteral(_) => Some("number"),
+                Expression::BooleanLiteral(_) => Some("boolean"),
+                _ => None,
+            };
+            let mut kinds = a.elements.iter().filter_map(|el| el.as_expression()).map(kind);
+            if let Some(Some(first)) = kinds.next() {
+                if kinds.all(|k| k == Some(first)) {
+                    let fits = |el: &Ty| {
+                        matches!(
+                            (first, el),
+                            ("string", Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+                                | ("number", Ty::Num | Ty::NumSet(_))
+                                | ("boolean", Ty::Bool | Ty::BoolLit(_))
+                        )
+                    };
+                    let hit = members
+                        .iter()
+                        .find(|m| matches!(m, Ty::Array(el) if fits(el)));
+                    if let Some(m) = hit {
+                        return Some(m.clone());
+                    }
+                }
+                // A tuple member is picked by its length as well: two of them
+                // in one sum differ by how many elements they hold, which is
+                // exactly what the literal wrote.
+                let n = a.elements.len();
+                let kinds: Vec<Option<&str>> =
+                    a.elements.iter().filter_map(|el| el.as_expression()).map(kind).collect();
+                let tuple = members.iter().find(|m| match m {
+                    Ty::Tuple(items) => {
+                        items.len() == n
+                            && items.iter().zip(&kinds).all(|(want, got)| {
+                                matches!(
+                                    (got, want),
+                                    (Some("string"), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+                                        | (Some("number"), Ty::Num | Ty::NumSet(_))
+                                        | (Some("boolean"), Ty::Bool | Ty::BoolLit(_))
+                                        | (None, _)
+                                )
+                            })
+                    }
+                    _ => false,
+                });
+                if let Some(m) = tuple {
+                    return Some(m.clone());
+                }
+            }
+        }
         members.into_iter().find(want)
     }
 
@@ -1208,7 +1266,10 @@ impl<'a> Infer<'a> {
                 // An `unknown` is asked which class it holds through the id
                 // its described box carries, and every other member answers
                 // false: a string is not an instance of anything.
-                Ty::Class(_) | Ty::Unknown => {}
+                // A sum answers from the tag it already carries, the same way
+                // `in` does: which members are the class named is decided
+                // there, and both branches say something.
+                Ty::Class(_) | Ty::Unknown | Ty::Sum(_) => {}
                 other => {
                     let shown = self.a.show(other);
                     self.err(
@@ -2109,6 +2170,28 @@ impl<'a> Infer<'a> {
                 // and reading one without knowing the member would need the
                 // tag to pick an offset at run time. Narrowing settles it at
                 // compile time instead, and costs nothing.
+                // A field every member declares at one type is readable
+                // without narrowing: the offsets differ, so the read is a
+                // switch over the tag the object already carries rather than a
+                // single load, and what comes out is the same type whichever
+                // arm ran.
+                let mut common: Option<Ty> = None;
+                let mut all = true;
+                for (_, sh) in &info.members {
+                    match self.a.shapes[*sh as usize].field(prop) {
+                        Some((_, f)) => match &common {
+                            None => common = Some(f.ty.clone()),
+                            Some(t) if *t == f.ty => {}
+                            Some(_) => all = false,
+                        },
+                        None => all = false,
+                    }
+                }
+                if all {
+                    if let Some(t) = common {
+                        return t;
+                    }
+                }
                 let shared = info
                     .members
                     .iter()
@@ -2171,6 +2254,26 @@ impl<'a> Infer<'a> {
                         Ty::Num
                     }
                 }
+            }
+            // `length` on a sum of things that all have one. Every member
+            // answers it as a `number`, so the read is a switch over the tag
+            // the cell already carries and one read per arm. Restricted to the
+            // members whose answer is decidable here rather than asked of each
+            // in turn, because asking would report the ones that cannot.
+            (Ty::Sum(u), "length")
+                if self.a.sums[*u as usize].members.iter().all(|m| {
+                    matches!(
+                        m,
+                        Ty::Array(_)
+                            | Ty::TypedArray(_)
+                            | Ty::Tuple(_)
+                            | Ty::Str
+                            | Ty::StrLit(_)
+                            | Ty::StrSet(_)
+                    )
+                }) =>
+            {
+                Ty::Num
             }
             // A receiver an error has already been reported for. Saying so
             // again at every use is how one undefined name produced four
@@ -2674,15 +2777,35 @@ impl<'a> Infer<'a> {
                         })
                         .unwrap_or_default();
                 }
-                if !positive {
-                    return Vec::new();
-                }
                 let Some(to) = self.class_value(&b.right) else { return Vec::new() };
                 let Some(key) = self.path_key(&b.left) else { return Vec::new() };
                 let cur = match self.narrowed.get(&key) {
                     Some(t) => t.clone(),
                     None => self.path_ty(&b.left),
                 };
+                // A sum of classes is decided by its tag, so both branches
+                // narrow: the members that are the class named, or derive from
+                // it, are the ones a `true` leaves and a `false` removes.
+                if matches!(cur.inner(), Ty::Sum(_)) {
+                    let of = cur.inner().clone();
+                    let members = self.a.tagged_members(&of).unwrap_or_default();
+                    let hits: Vec<Ty> = members
+                        .iter()
+                        .filter(|m| match m {
+                            Ty::Class(c) => {
+                                *c == to || Self::derives_from(&self.a, c, &to)
+                            }
+                            _ => false,
+                        })
+                        .cloned()
+                        .collect();
+                    return self
+                        .narrow_shape(&b.left, positive, move |m| hits.contains(m))
+                        .unwrap_or_default();
+                }
+                if !positive {
+                    return Vec::new();
+                }
                 // An `unknown` narrows to the class outright: what the test
                 // asked is exactly what the box records, so there is no
                 // hierarchy to walk and no declared type to compare against.
@@ -3079,6 +3202,12 @@ impl<'a> Infer<'a> {
         if p.asserts {
             return None;
         }
+        // `this is T` proves something about the object the call was made on
+        // rather than about an argument, so what it narrows is the receiver.
+        if p.on_this {
+            let Expression::StaticMemberExpression(m) = &c.callee else { return None };
+            return self.narrow_to(&m.object, &p.ty, keep);
+        }
         let arg = c.arguments.get(p.param)?.as_expression()?;
         // Typed before it is narrowed, because the call is an ordinary one and
         // its arguments are checked wherever this test appears.
@@ -3129,8 +3258,18 @@ impl<'a> Infer<'a> {
         if !p.asserts {
             return Vec::new();
         }
-        let Some(arg) = c.arguments.get(p.param).and_then(|a| a.as_expression()) else {
-            return Vec::new();
+        let recv = match &c.callee {
+            Expression::StaticMemberExpression(m) if p.on_this => Some(&m.object),
+            _ => None,
+        };
+        let arg = match recv {
+            Some(o) => o,
+            None => {
+                let Some(a) = c.arguments.get(p.param).and_then(|a| a.as_expression()) else {
+                    return Vec::new();
+                };
+                a
+            }
         };
         if p.bare {
             return self.narrow_present(arg);

@@ -72,6 +72,9 @@ pub struct Predicate {
     /// `asserts v` with no type at all, which asserts only that the value is
     /// there. `ty` says nothing for one of these.
     pub bare: bool,
+    /// `this is T` rather than `v is T`: what it proves is about the receiver
+    /// of the call and not about an argument, so `param` names nothing.
+    pub on_this: bool,
 }
 
 #[derive(Clone)]
