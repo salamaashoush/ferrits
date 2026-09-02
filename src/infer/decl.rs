@@ -4637,21 +4637,59 @@ impl<'a> Infer<'a> {
                             None
                         }
                     }
-                    None => match &d.init {
-                        Some(Expression::NewExpression(n)) => match &n.callee {
-                            Expression::Identifier(c) => {
-                                self.class_key(c.name.as_str()).cloned().map(Ty::Class)
-                            }
-                            _ => None,
-                        },
-                        _ => None,
-                    },
+                    // No annotation, so the initialiser answers where it can
+                    // do so by being looked at rather than typed. A name
+                    // referred to from a body above its own declaration has
+                    // only this: without it the reference fell through to the
+                    // `number` an unknown symbol answers, and what the reader
+                    // was told was "cannot index into `number`" about a
+                    // `Float32Array`. Anything needing real inference waits
+                    // for `tc_var_decl`, which overwrites whatever is put here.
+                    None => d.init.as_ref().and_then(|e| self.const_init_ty(e)),
                 };
                 if let Some(t) = t {
                     self.a.var_ty.insert(sym, t);
                 }
             }
         }
+    }
+
+    /// The type an initialiser settles on by being looked at, before the file
+    /// has been walked.
+    ///
+    /// Deliberately only what a name decides: a class the program declared, a
+    /// typed array whose element width *is* its constructor, a literal, and an
+    /// array of literals that agree. Everything else is an expression, and
+    /// typing one here is what the annotation half of `declare_consts` already
+    /// paid for: it runs before the file is read, so anything it reaches for
+    /// may not be there yet.
+    fn const_init_ty(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
+        if let Expression::NewExpression(n) = e {
+            let Expression::Identifier(c) = &n.callee else { return None };
+            let name = c.name.as_str();
+            // A class of the program's own first, so a program that declares
+            // its own `Float32Array` gets that one.
+            if let Some(k) = self.class_key(name).cloned() {
+                return Some(Ty::Class(k));
+            }
+            return crate::ty::Prim::ALL
+                .iter()
+                .find(|p| p.name() == name)
+                .map(|p| Ty::TypedArray(*p));
+        }
+        if let Expression::ArrayExpression(a) = e {
+            let mut elem: Option<Ty> = None;
+            for el in &a.elements {
+                let t = literal_ty(el.as_expression()?)?;
+                match &elem {
+                    Some(w) if *w != t => return None,
+                    Some(_) => {}
+                    None => elem = Some(t),
+                }
+            }
+            return elem.map(|t| Ty::Array(Box::new(t)));
+        }
+        literal_ty(e)
     }
 
     pub(super) fn collect_fns(&mut self, body: &'a [Statement<'a>]) {
