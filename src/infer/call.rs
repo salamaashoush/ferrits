@@ -244,7 +244,7 @@ impl<'a> Infer<'a> {
                 // stack, so the depth it can write is the depth `JSON.parse`
                 // can read. Nothing else is made of itself, and a `Sum` that
                 // somehow were would be named here rather than emitted.
-                if inner == Ty::Unknown {
+                if inner == Ty::Unknown || Some(&inner) == self.a.cell_sum.map(Ty::Sum).as_ref() {
                     return None;
                 }
                 if members.iter().any(|m| Self::mentions(m, &inner)) {

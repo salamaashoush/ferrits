@@ -577,7 +577,7 @@ impl<'a> Emitter<'a> {
                     "ts_obj_dup".to_string()
                 }
             };
-            let any = crate::rt::any_kind(&ty, false);
+            let any = self.elem_any_kind(&ty, false);
             // Where an element keeps its count, for the cycle collector. An
             // array of a layout the walk can follow is itself something the
             // walk can follow, and this is what says so.
@@ -1528,12 +1528,32 @@ impl<'a> Emitter<'a> {
     /// `dup` nor `drop`, which is what keeps the payload unwalked, and they go
     /// only to a container: a promise or a stream handed one would call
     /// through the null it holds.
+    /// The word a container of this element carries, so the runtime can read a
+    /// slot back at the type it holds.
+    ///
+    /// `rt::any_kind` answers it off the type alone and has no word for a sum,
+    /// there being nothing general to say about one. The cell a recursive alias
+    /// settles on is the exception: it is `unknown`'s six shapes under
+    /// `unknown`'s own tags, so a record of them reads back exactly as a record
+    /// of `unknown` does and `ts_json_unknown` walks it unchanged.
+    ///
+    /// This is the run-time question and `ty::describable` is the type-system
+    /// one; they are allowed to differ here. A container of cells carries the
+    /// word, and widening one into an `unknown` is still refused, because
+    /// `unknown` admits a seventh shape the cell does not.
+    fn elem_any_kind(&self, elem: &Ty, int_repr: bool) -> i32 {
+        match elem {
+            Ty::Sum(i) if self.a.cell_sum == Some(*i) => 1,
+            other => crate::rt::any_kind(other, int_repr),
+        }
+    }
+
     fn any_ops_symbol(&mut self, elem: &Ty) -> String {
         let sym = self.elem_ops_symbol(elem);
         if sym != "null" {
             return sym;
         }
-        match crate::rt::any_kind(elem, self.a.elem_repr(elem) == Repr::Int) {
+        match self.elem_any_kind(elem, self.a.elem_repr(elem) == Repr::Int) {
             3 => self.rt_eops("@ts_elem_f64"),
             4 => self.rt_eops("@ts_elem_int"),
             5 => self.rt_eops("@ts_elem_bool"),

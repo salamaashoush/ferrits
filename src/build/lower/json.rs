@@ -221,7 +221,16 @@ impl<'a> Builder<'a> {
             // The runtime walks it instead, over the same explicit stack the
             // reader uses, which is what lets a document go back out as deep
             // as it came in.
+            // The cell a recursive alias settles on goes here too: it is
+            // `unknown`'s six shapes under `unknown`'s own tags, so the loop
+            // with the explicit stack walks it unchanged. What it is not is
+            // `unknown`, and the described box is the whole of the difference.
             Ty::Unknown => {
+                let call = self.rt_call("ts_json_unknown", vec![w.clone(), v], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
+                return Ok(());
+            }
+            Ty::Sum(i) if self.a.cell_sum == Some(*i) => {
                 let call = self.rt_call("ts_json_unknown", vec![w.clone(), v], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(call));
                 return Ok(());

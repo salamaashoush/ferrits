@@ -398,6 +398,12 @@ impl Analysis {
     fn write_ty(&self, f: &mut std::fmt::Formatter<'_>, t: &Ty, d: u32) -> std::fmt::Result {
         let inner = |f: &mut std::fmt::Formatter<'_>, t: &Ty| self.write_ty(f, t, d + 1);
         match t {
+            // The cell a recursive alias settles on holds an array of itself
+            // and a record of itself, so expanding it inside itself prints the
+            // whole type twice and says nothing the first spelling did not.
+            // The depth bound alone stopped at three levels of that, which for
+            // one `found Date` was two hundred characters of context.
+            Ty::Sum(i) if self.cell_sum == Some(*i) && d > 0 => f.write_str("..."),
             Ty::Sum(i) => match self.sums.get(*i as usize) {
                 Some(s) if d < 3 => {
                     for (n, m) in s.members.iter().enumerate() {
@@ -631,6 +637,15 @@ pub struct Analysis {
     pub described: Vec<Ty>,
     /// Unions with no layout in common, indexed by `Ty::Sum`.
     pub sums: Vec<SumInfo>,
+    /// The one sum whose members name it: what an alias that expands into
+    /// itself settles on, where the shapes it holds are the ones `unknown`
+    /// tags. `None` for a program with no such alias.
+    ///
+    /// It is `unknown`'s six shapes under `unknown`'s own tags, so a value of
+    /// it is one the runtime already knows how to walk; what it is not is
+    /// `unknown`, which is those six plus the described box and would take a
+    /// `Date` where a JSON document will not.
+    pub cell_sum: Option<u32>,
     /// One entry per arrow function or function expression, under the
     /// instantiation it was typed in.
     ///
@@ -1328,6 +1343,19 @@ pub struct Infer<'a> {
     /// that wrote each. An alias reached while it is already in here names
     /// itself, which is the refusal rather than the depth bound.
     expanding: HashSet<(FileId, String)>,
+    /// How many unions have settled on `unknown` since the pass began.
+    ///
+    /// A union holding `unknown` beside shapes `unknown` already holds is
+    /// `unknown`, which is an ordinary simplification and also the one thing
+    /// that can close a cycle of aliases: `JSONValue` names itself through a
+    /// record and an array, and what it settles on is the cell `unknown` is.
+    /// Reading this either side of an alias body is how the refusal tells that
+    /// cycle from `type Loop = Loop[]`, which settles on nothing.
+    cells: u32,
+    /// The aliases that named themselves during the expansion running now, so
+    /// the exit knows to check what the cycle settled on rather than answering
+    /// whatever the body happened to rewrite to.
+    recursed: HashSet<(FileId, String)>,
     shape_by_name: Vec<HashMap<String, u32>>,
     /// An interface whose whole body is a call signature, which is a function
     /// type written the long way. It has no layout, so the name answers the
@@ -1540,6 +1568,8 @@ fn analyze_once<'a>(
         type_params: Vec::new(),
         alias_depth: 0,
         expanding: HashSet::default(),
+        cells: 0,
+        recursed: HashSet::default(),
         shape_by_name: vec![HashMap::default(); n],
         call_ifaces: vec![HashMap::default(); n],
         exports: vec![HashMap::default(); n],

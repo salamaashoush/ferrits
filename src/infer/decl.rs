@@ -1227,6 +1227,53 @@ impl<'a> Infer<'a> {
                 members.push(Ty::NumSet(nums));
             }
         }
+        // A union holding `unknown` beside shapes `unknown` already holds is
+        // `unknown`: the cell tags every one of them, so there is nothing the
+        // union says that the cell does not. It is an ordinary simplification
+        // and it is also what closes a cycle of aliases, `JSONValue` naming
+        // itself through a record and an array and settling here.
+        //
+        // Only where every member fits. A member with no tag in that space
+        // stays a union of its own, because widening it into the cell is the
+        // refusal `describable` already gives.
+        // A union that names every shape the tagged cell holds and no others is
+        // that cell. Only inside an alias that named itself: written out by
+        // hand it is a union of six things and stays one, because the cell
+        // admits a seventh, the described box, and answering it would take a
+        // `Date` where `tsc` will not.
+        //
+        // Every member here is a resolved type, the occurrences of the aliases
+        // in the cycle included: each of those stood for its own shape rather
+        // than for the cell, so a cycle missing one of the six is missing a
+        // member here and is refused. `type JsonArray = (JsonPrimitive |
+        // JsonArray)[]` is the one that catches, having no record in it.
+        //
+        // `null` is not in `members` at this point: it is one of the two the
+        // nullish part carries, and it is a member of the cell, so it is put
+        // back before the two lists are compared.
+        let is_cell = !self.recursed.is_empty() && {
+            let mut ms = members.clone();
+            if n.null {
+                ms.push(Ty::Null);
+            }
+            let mut want = crate::ty::unknown_members();
+            ms.sort();
+            want.sort();
+            ms == want
+        };
+        if is_cell {
+            // The cell's own member list rather than `unknown`, which is that
+            // list plus the described box. The box is why the two cannot be the
+            // same type here: `unknown` takes a `Date` and a JSON document does
+            // not, and answering `unknown` compiles `const j: JSONValue = new
+            // Date()`, which `tsc` rejects.
+            //
+            // `null` goes back in as a member because a sum holds it at tag
+            // zero; wrapping the rest in an option instead would be a second
+            // representation of the same set.
+            self.cells += 1;
+            return Ty::Sum(self.cell_sum());
+        }
         match members.len() {
             0 => match (n.null, n.undef) {
                 (true, false) => Ty::Null,
@@ -1936,6 +1983,72 @@ impl<'a> Infer<'a> {
     /// tags. Everything downstream reads the interned order: the tag a value
     /// is built with, the arm a narrowing selects and the switch the drop
     /// emits all index this list.
+    /// The tagged cell a recursive alias settles on: `unknown`'s six shapes
+    /// with each container holding the cell rather than an `unknown`.
+    ///
+    /// It is `unknown`'s member list and not `unknown`, because `unknown` is
+    /// that list plus the described box: the box takes a `Date` and a JSON
+    /// document does not, so answering `unknown` compiles
+    /// `const j: JSONValue = new Date()`, which `tsc` rejects.
+    ///
+    /// The members name the sum itself, which is why it is pushed before they
+    /// are built and why the index is kept: `intern_sum` matches on the list,
+    /// and a list that mentions its own index cannot be looked up by one that
+    /// does not. Nothing walks a member list without a bound, `write_ty`
+    /// stopping at three and everything else asking a question of the member
+    /// rather than of what is inside it.
+    /// What an alias contributes to the cycle it is in, read off its own body.
+    ///
+    /// An occurrence reached while the alias is already being expanded has no
+    /// answer yet, and the shape it will have is the head of its body: a
+    /// record for an index signature, an array for `T[]`, and the cell itself
+    /// for a union, which is the alias the knot is tied at. That is the whole
+    /// of what `assemble_union` needs, because what it asks is which of the six
+    /// shapes are present.
+    ///
+    /// Answering `unknown` for all three was the first attempt and it accepts
+    /// too much: `type JsonArray = (JsonPrimitive | JsonArray)[]` has no record
+    /// in it, and a union of the primitives beside an `unknown` looked like the
+    /// cell, so `const a: JsonArray = [{}]` compiled where `tsc` refuses it.
+    fn cycle_shape(body: &TSType<'a>) -> Ty {
+        let cell = || Box::new(Ty::Unknown);
+        match body {
+            TSType::TSArrayType(_) => Ty::Array(cell()),
+            TSType::TSTypeLiteral(l)
+                if l.members.iter().any(|m| matches!(m, TSSignature::TSIndexSignature(_))) =>
+            {
+                Ty::Dict(cell())
+            }
+            TSType::TSTypeReference(r) => match &r.type_name {
+                TSTypeName::IdentifierReference(id) if id.name == "Array" => Ty::Array(cell()),
+                TSTypeName::IdentifierReference(id) if id.name == "Record" => Ty::Dict(cell()),
+                _ => Ty::Unknown,
+            },
+            _ => Ty::Unknown,
+        }
+    }
+
+    pub(super) fn cell_sum(&mut self) -> u32 {
+        if let Some(i) = self.a.cell_sum {
+            return i;
+        }
+        let i = self.a.sums.len() as u32;
+        self.a.sums.push(crate::infer::SumInfo { members: Vec::new() });
+        let me = Ty::Sum(i);
+        let mut members: Vec<Ty> = crate::ty::unknown_members()
+            .into_iter()
+            .map(|m| match m {
+                Ty::Array(_) => Ty::Array(Box::new(me.clone())),
+                Ty::Dict(_) => Ty::Dict(Box::new(me.clone())),
+                other => other,
+            })
+            .collect();
+        members.sort();
+        self.a.sums[i as usize].members = members;
+        self.a.cell_sum = Some(i);
+        i
+    }
+
     pub(super) fn intern_sum(&mut self, mut members: Vec<Ty>) -> u32 {
         // `true | false` is `boolean`, and so is `boolean | true`. Both
         // spellings would otherwise want two tags for one slot: a literal
@@ -2676,23 +2789,67 @@ impl<'a> Infer<'a> {
                     // `JSONPrimitive` is `string | boolean | number | null`
                     // and was reported four times for the recursion in
                     // `JSONArray` beside it.
+                    // The occurrence stands for the cell and the exit below
+                    // decides whether the cycle earned one. `unknown` is a set
+                    // of shapes that already contains an array of itself and a
+                    // record of itself, so an alias whose expansion is exactly
+                    // those shapes is that cell and needs no fixed point of its
+                    // own; anything else is the refusal this used to be here.
                     if !self.expanding.insert((from, n.clone())) {
-                        self.err(
-                            r.span,
-                            format!(
-                                "`{n}` expands into itself: an alias is a rewrite \
-                                 rather than a layout, so one that names itself has \
-                                 no answer to settle on"
-                            ),
-                        );
-                        return Ty::Void;
+                        self.recursed.insert((from, n.clone()));
+                        return Self::cycle_shape(body);
                     }
                     let save = self.file;
+                    let cells = self.cells;
                     self.file = from;
                     let t = self.resolve(body);
                     self.file = save;
-                    self.expanding.remove(&(from, n));
-                    return t;
+                    self.expanding.remove(&(from, n.clone()));
+                    if !self.recursed.remove(&(from, n.clone())) {
+                        return t;
+                    }
+                    // Named itself, so what it settled on decides it. A union
+                    // in the cycle reaching `unknown` is what says the shapes
+                    // are the ones the cell tags, and this alias's own answer
+                    // is then the cell or one of the two containers over it.
+                    // `type Loop = Loop[]` closes no union and settles on
+                    // nothing, and answering `unknown[]` for it would accept
+                    // `[5]`, which `tsc` rejects.
+                    let cell = self.cell_sum();
+                    let is_cell = |x: &Ty| *x == Ty::Unknown || *x == Ty::Sum(cell);
+                    let settled = self.cells > cells
+                        && match &t {
+                            Ty::Unknown => true,
+                            Ty::Sum(i) => *i == cell,
+                            Ty::Array(e) | Ty::Dict(e) => is_cell(e),
+                            _ => false,
+                        };
+                    if settled {
+                        // The occurrence that stood for the cell was answered
+                        // `unknown` before the cycle had settled, so the answer
+                        // is written back at the type it turned out to be. The
+                        // two differ by the described box and that difference
+                        // is the whole point.
+                        return match t {
+                            Ty::Unknown => Ty::Sum(cell),
+                            Ty::Array(e) if *e == Ty::Unknown => {
+                                Ty::Array(Box::new(Ty::Sum(cell)))
+                            }
+                            Ty::Dict(e) if *e == Ty::Unknown => {
+                                Ty::Dict(Box::new(Ty::Sum(cell)))
+                            }
+                            other => other,
+                        };
+                    }
+                    self.err(
+                        r.span,
+                        format!(
+                            "`{n}` expands into itself: an alias is a rewrite \
+                             rather than a layout, so one that names itself has \
+                             no answer to settle on"
+                        ),
+                    );
+                    return Ty::Void;
                 }
                 // The names this compiler gives types of its own, after every
                 // name the program declared: a `type Event = ...` of its own is
