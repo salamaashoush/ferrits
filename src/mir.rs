@@ -737,6 +737,13 @@ pub enum RValue {
     /// Reading it is what makes `sink === process.stdout` the comparison it
     /// looks like, TypeScript's coercion being nothing at run time.
     IfaceData(Operand),
+    /// One entry of a witness's table, as a value rather than as a call.
+    ///
+    /// An optional member is a null in the slot, so `s.flush?.()` is this read
+    /// and a test on it. Nothing counts what comes back: a witness table is a
+    /// module constant and the entry is a bare function pointer, which is why
+    /// this is an `RValue` and not a `Place` behind a `FieldOwner`.
+    IfaceSlot { witness: Operand, slot: u32 },
     /// The member out of the word, read as the type a tag test has proved it
     /// is. Only valid where that test has already happened.
     SumGet { value: Operand, ty: Ty, slot: crate::ty::SumSlot },
@@ -1155,6 +1162,7 @@ impl std::fmt::Display for RValue {
             RValue::SumTag(o) => write!(f, "sumtag {o}"),
             RValue::IfaceNew { value, vtable } => write!(f, "witness {value} : {vtable}"),
             RValue::IfaceData(o) => write!(f, "witnessed {o}"),
+            RValue::IfaceSlot { witness, slot } => write!(f, "witness {witness}.{slot}"),
             RValue::SumGet { value, ty, .. } => write!(f, "sumget {value} as {ty}"),
             RValue::SumRetag { value, .. } => write!(f, "retag {value}"),
             RValue::Tuple { items, .. } => write!(f, "({})", join(items)),

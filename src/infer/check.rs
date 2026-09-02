@@ -746,10 +746,33 @@ impl<'a> Infer<'a> {
             match self.bound_method(got, &f.name) {
                 Some(sig) => self.compatible(&Ty::Fn(Box::new(sig)), f.ty.inner()),
                 // A member the interface declared optional need not be there,
-                // which is the whole of what `flush?(): void` says.
-                None => f.ty.is_opt(),
+                // which is the whole of what `flush?(): void` says. What it
+                // does not say is that something else may stand under the
+                // name: a field of function type is a member a witness slot
+                // cannot hold, and calling it absent put a null in the slot
+                // and skipped a `?.()` the value should have taken. The same
+                // member declared required is already refused here, so this
+                // only makes the two agree.
+                None => f.ty.is_opt() && !self.declares(got, &f.name),
             }
         })
+    }
+
+    /// Whether a value declares anything at all under this name, in whatever
+    /// shape. A method is what a witness slot holds; anything else there is a
+    /// member the witness cannot reach and must not report as absent.
+    fn declares(&self, got: &Ty, name: &str) -> bool {
+        match got.inner() {
+            Ty::Class(c) => self.a.classes.get(c).is_some_and(|ci| {
+                ci.field(name).is_some()
+                    || ci.getters.contains_key(name)
+                    || ci.methods.contains_key(name)
+            }),
+            Ty::Shape(s) => {
+                self.a.shapes.get(*s as usize).is_some_and(|sh| sh.field(name).is_some())
+            }
+            other => crate::api::method(other, name).is_some(),
+        }
     }
 
     /// The signature of a method on a value, where a witness can call it.

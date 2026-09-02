@@ -1081,10 +1081,19 @@ impl<'a> Emitter<'a> {
             None => slots.push("ptr null".to_string()),
         }
         for (k, f) in sh.fields.iter().enumerate() {
-            let Ty::Fn(sig) = &f.ty else {
+            // An optional method is a `T | undefined` in the shape and a
+            // method in the table, so the signature is read through the
+            // option. What makes it optional at run time is the slot: a value
+            // that does not have the member leaves a null there, which is what
+            // `s.flush?.()` tests before it calls.
+            let Ty::Fn(sig) = f.ty.inner() else {
                 slots.push("ptr null".to_string());
                 continue;
             };
+            if f.ty.is_opt() && !self.has_member(recv, &f.name) {
+                slots.push("ptr null".to_string());
+                continue;
+            }
             let entry = format!("{sym}.{k}");
             bodies.push_str(&self.bound_entry(&entry, recv, &f.name, sig, shape));
             slots.push(format!("ptr @{entry}"));
@@ -1094,6 +1103,19 @@ impl<'a> Emitter<'a> {
             slots.len(),
             slots.join(", ")
         )
+    }
+
+    /// Whether a witnessed value has this member at all, which is the whole of
+    /// what an optional one on an interface means: a class that declares it
+    /// gets an entry, and one that does not gets the null `?.()` tests.
+    fn has_member(&self, recv: &Ty, name: &str) -> bool {
+        match recv.inner() {
+            Ty::Shape(s) => {
+                self.a.shapes.get(*s as usize).is_some_and(|sh| sh.field(name).is_some())
+            }
+            Ty::Class(c) => self.a.classes.get(c).is_some_and(|ci| ci.methods.contains_key(name)),
+            other => crate::api::method(other, name).is_some(),
+        }
     }
 
     /// Whether the parameter at this position arrived absent, which is what a
@@ -3266,6 +3288,21 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_iface_data");
                 let t = self.t();
                 self.line(format!("{t} = call ptr @ts_iface_data(ptr {v})"));
+                (t, "ptr".into())
+            }
+            // The same walk `Callee::Bound` makes, stopping at the entry
+            // rather than calling it: the table out of field 1 of the witness,
+            // and the slot one past the release the table leads with.
+            RValue::IfaceSlot { witness, slot } => {
+                let (w, _) = self.operand(b, witness);
+                let tp = self.t();
+                self.line(format!("{tp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 1"));
+                let vt = self.t();
+                self.line(format!("{vt} = load ptr, ptr {tp}"));
+                let ep = self.t();
+                self.line(format!("{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {}", slot + 1));
+                let t = self.t();
+                self.line(format!("{t} = load ptr, ptr {ep}"));
                 (t, "ptr".into())
             }
             RValue::Tuple { shape, items } => {

@@ -235,8 +235,10 @@ fn produces_owned(rv: &RValue) -> bool {
         // The box still owns what it describes, so asking which type that is
         // or what `typeof` calls it takes nothing.
         | RValue::DescIs { .. } | RValue::DescWord(_) | RValue::DescId(_)
-        // The value is still the witness's; reading it back takes nothing.
-        | RValue::IfaceData(_)
+        // The value is still the witness's; reading it back takes nothing, and
+        // neither does reading a table entry: the table is a module constant
+        // and the entry a bare function pointer nothing holds a reference to.
+        | RValue::IfaceData(_) | RValue::IfaceSlot { .. }
         | RValue::Unbox(..) | RValue::ToBits(_) => false,
     }
 }
@@ -376,6 +378,7 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::SumNew { value: o, .. }
         | RValue::IfaceNew { value: o, .. }
         | RValue::IfaceData(o)
+        | RValue::IfaceSlot { witness: o, .. }
         | RValue::NewCell(o)
         | RValue::Box(o, _)
         | RValue::Unbox(o, _)

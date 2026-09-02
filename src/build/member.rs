@@ -103,6 +103,9 @@ impl<'a> Builder<'a> {
     ) -> R<Option<(RValue, Ty, Repr)>> {
         let (recv, bty, _) = base;
         let prop = m.property.name.as_str();
+        if let Ty::Iface(i) = bty.inner() {
+            return self.optional_witness_call(recv.clone(), *i, prop, call, bail);
+        }
         let field = match bty.inner() {
             Ty::Shape(i) => self
                 .a
@@ -139,6 +142,54 @@ impl<'a> Builder<'a> {
         };
         let args = self.args_as(call, &f.params, &vec![Repr::F64; f.params.len()])?;
         let rv = self.indirect_call(Callee::Closure(held), args, f.ret.clone(), Repr::F64);
+        Ok(Some((rv, f.ret.clone(), Repr::F64)))
+    }
+
+    /// `s.flush?.()`, where `s` is a witness and `flush` an optional method.
+    ///
+    /// A witness keeps its methods in a table rather than at an offset in the
+    /// value it carries, so an absent member is a null in the slot and the
+    /// test is on what the slot holds. What is in it is the method already
+    /// bound to the value rather than a closure, so the call is the ordinary
+    /// `Callee::Bound`; the read below only decides whether to make it.
+    fn optional_witness_call(
+        &mut self,
+        recv: Operand,
+        shape: u32,
+        prop: &str,
+        call: &'a CallExpression<'a>,
+        bail: BlockId,
+    ) -> R<Option<(RValue, Ty, Repr)>> {
+        let Some((slot, fty)) = self
+            .a
+            .shapes
+            .get(shape as usize)
+            .and_then(|sh| sh.field(prop).map(|(k, f)| (k as u32, f.ty.clone())))
+        else {
+            return Ok(None);
+        };
+        if !fty.is_opt() || !matches!(fty.inner(), Ty::Fn(_)) {
+            return Ok(None);
+        }
+        // Nothing counts a table entry: the table is a module constant and the
+        // entry a bare function pointer. `Ty::Undef` is what this builder
+        // already calls an opaque pointer, and holding it as one keeps the
+        // reference-counting walk from taking a reference to something there
+        // is no reference to.
+        let held = self.into_temp(
+            RValue::IfaceSlot { witness: recv.clone(), slot },
+            Ty::Undef,
+            Repr::F64,
+        );
+        let nullish = self.is_nullish(held, &Ty::Undef);
+        let present = self.fresh();
+        self.terminate(Term::If { cond: nullish, then: bail, else_: present });
+        self.start(present);
+        let Ty::Fn(f) = fty.inner().clone() else { unreachable!("just matched") };
+        let mut args = self.args_as(call, &f.params, &vec![Repr::F64; f.params.len()])?;
+        self.pad_closure_args(&mut args, &f.params);
+        let rv =
+            self.call_with(Callee::Bound { witness: recv, slot }, args, f.ret.clone(), Repr::F64);
         Ok(Some((rv, f.ret.clone(), Repr::F64)))
     }
 

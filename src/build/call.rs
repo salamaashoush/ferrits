@@ -1141,7 +1141,7 @@ impl<'a> Builder<'a> {
     /// parameter the type marked `?` and the call left off is `undefined`,
     /// which is what node binds it to. There is no count to append, because a
     /// closure's ABI has none.
-    fn pad_closure_args(&mut self, args: &mut Vec<Operand>, params: &[Ty]) {
+    pub(in crate::build) fn pad_closure_args(&mut self, args: &mut Vec<Operand>, params: &[Ty]) {
         for t in params.iter().skip(args.len()) {
             args.push(zero_of(t, Repr::F64));
         }
@@ -2523,20 +2523,18 @@ impl<'a> Builder<'a> {
                 else {
                     return err(self.file, m_span, format!("`{base}` has no method `{prop}`"));
                 };
-                // A witness slot is a function pointer and nothing else, so
-                // an absent optional member is a null in it. Calling one would
-                // jump through that null, and there is no place here to test
-                // it first: a witness is not a `FieldOwner`, so `?.()` has
-                // nothing to load the slot as a value. Refused rather than
-                // jumped through.
+                // An optional member is a null in the slot where the value
+                // does not have it, so the call has to test the slot first.
+                // `optional_witness_call` is where that happens, and it is
+                // reached through `?.()`; the checker asks for one, so this is
+                // what a call that got past it without one would be.
                 if f.ty.is_opt() {
                     return err(
                         self.file,
                         m_span,
                         format!(
-                            "`{base}.{prop}` is an optional method on an interface, and \
-                             a witness slot has no absent case to test; declare it \
-                             required, or hold it as a field of function type"
+                            "`{base}.{prop}` is an optional method and may be absent; \
+                             call it with `?.()`"
                         ),
                     );
                 }
