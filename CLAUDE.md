@@ -128,7 +128,13 @@ binary beside `runtime/`, the loader resolves the specifier to the unpacked
 copy, and what a program imports is compiled with it. That is the right shape
 wherever the surface is a data structure and not a syscall: `lib/tui/` is a
 widget tree, which as a table would have been a line per method and a call
-boundary in the middle of every render pass.
+boundary in the middle of every render pass, and `lib/test/` is `node:test`,
+where a suite is a tree of closures and a run is a walk over it.
+
+`node:test` is also the one entry there that is node's name rather than this
+project's, and it carries the prefix because node's does: `require("test")` is
+`MODULE_NOT_FOUND`, so the bare name stays a program's own. `PREFIX_ONLY` is
+where that asymmetry is written down, and `module.isBuiltin` reads it.
 
 **A new builtin type** that carries no type of its own, which is most of them,
 is one row in `ty::BUILTINS` holding its surface, its `dup`/`drop` pair and its

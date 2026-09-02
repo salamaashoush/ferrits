@@ -1490,12 +1490,115 @@ only against another `var`. An overload set is not one: its signatures have no
 body, node never sees them, and counting them made every overload in the corpus
 an error.
 
+## The test runner decisions
+
+These settled `node:assert`, `node:test` and `tsllvm test`. They are here
+rather than in a comment because the next change to any of them starts from
+them.
+
+**The comparison is emitted at the call and not walked at run time.** The two
+argument types are known there, so `strictEqual` on two numbers is one
+instruction and `deepStrictEqual` on a layout is that layout's fields in
+order. `JSON.stringify` made the same decision and `json.rs` is the model for
+the walk. What it buys beyond speed is reach: an `unknown` holds six shapes and
+a class instance, a `Map` and a `Date` are none of them, so a comparison
+written over `unknown` would have refused exactly the values a test asserts
+on. The runtime keeps one function for the pair that describes itself, because
+two of those six shapes are made of `unknown` and the emitted switch would have
+no end.
+
+**One deep-equality implementation.** `util.isDeepStrictEqual` is
+`assert.deepStrictEqual`'s walk answering instead of throwing, reached through
+the same `Lower::Custom`. Two of them is the mistake `crypto::is_secret` exists
+to remember.
+
+**`strictEqual` compares two numbers with `Object.is`.** So `NaN` is equal to
+itself and `0` is not equal to `-0`, which is what node answers and not what
+its documentation says. One `node -e` settled it, and the same command settled
+that a custom message replaces the headline of a strict comparison while
+keeping the values under it, and replaces the whole message for every other
+member.
+
+**`node:test` is TypeScript and `node:assert` is a table.** A suite is a tree
+of closures, a run is a walk over it and a report is a fold of that walk: a
+data structure, which is what `CLAUDE.md` says belongs under `lib/`. As a table
+it would have been a line per method and a call boundary in the middle of every
+assertion, and `t.assert.strictEqual` could not have been the comparison the
+compiler emits from the argument types. The assertions themselves cannot be
+TypeScript for the reason above: they are emitted, not called.
+
+**Every registration is an overload pair.** `void | Promise<void>` is one type
+in TypeScript and two here, so `test(name, fn)` is declared once for a body
+that answers and once for one that does not. That is also what checks them: the
+body is compiled per signature, so a signature its own implementation cannot
+satisfy is an error rather than a promise nothing verifies. Two compiler bugs
+came out of it, both fixed: an overload's first specialisation shared scope 0
+with the plain body and so shared its lambda names, and a callback argument in
+an overload set had no position to take its parameter types from.
+
+**The options bag is not built.** `test(name, { skip: true }, fn)` needs a
+parameter that is an object in one overload and a function in another, and the
+body is one body: it cannot read position one both ways. What node also has and
+this does have is the top-level `skip`, `todo` and `only`, `t.skip()` and
+`t.todo()` inside a body, and the `--test-concurrency` and `--test-timeout`
+flags, which is every option that bag carries. `{ skip: "a reason" }` wants
+`boolean | string` besides, which is a union this does not express.
+
+**`test.skip` and `it.only` are not built either.** Node's `test` is a function
+object with properties on it, and a function is not an object here. The
+top-level `skip`, `todo` and `only` are the same three registrations under the
+names node also gives them.
+
+**The parallelism is processes, not threads.** Every count here is
+thread-local, so a runner that ran tests on threads would have to solve that
+first. One binary run once per shard costs a spawn and nothing else, because
+what is being started is not an engine: 3 ms for twenty files against bun's 13
+and node's 108. Inside a shard the order is node's, a suite's children running
+one at a time unless something asks for more.
+
+**A shard is a contiguous block of files, where node's `--test-shard` takes
+every n-th.** Blocks are what make the sharded report identical to the
+unsharded one: concatenating them is the file order a single run would have
+used, so a test's own `console.log` lands where node puts it. Round-robin
+exists to balance a CI matrix across machines and blocks balance as well for
+files of the same order of size on one machine.
+
+**The report is written per file rather than per run.** Node runs each file in
+a process of its own and prints what that file said before starting the next,
+so a suite whose tests print reads the same under both only if the lines go out
+in that order. One process running every file has to group them itself.
+
 ## Divergences, named
 
 Every one of these is a place where the observable result is not node's. They
 are here rather than in a comment because the contract says an approximation
 that nobody wrote down is the failure mode, not the approximation.
 
+- **An assertion message that embeds an object is written differently.** Node
+  inspects the two values with `compact: false` and `sorted: true`, which is a
+  layout of its own rather than the one `console.log` uses, and where they
+  differ it prints a Myers diff between the two renderings. This prints the
+  same headline and then both values as `util.inspect` writes them:
+  `+ { a: 1 }` and `- { a: 2 }` against node's four lines with the differing
+  field marked inside the braces. Every message whose values fit on one line
+  is exact, which is `strictEqual`, `equal`, `notEqual`, `notStrictEqual`,
+  `ok`, `fail`, `ifError`, `match`, `doesNotMatch`, `throws` and
+  `doesNotThrow`, and `examples/conformance/assert.ts` holds all of those
+  against node word for word.
+- **A failing test reports no stack and no assertion properties.** Node prints
+  the stack under the message and then `actual`, `expected`, `operator` and
+  `code` as an object; the spec reporter here prints the message and stops,
+  and the TAP one writes `error`, `code` and `name` and not `stack`,
+  `expected`, `actual` or `operator`. There are no JavaScript frames to walk
+  here, every one having been compiled away, and an `AssertionError` is the
+  program's own `Error` with its `name` set: the class is not a value, so
+  there is nothing to hang the other four on. `testrunner.sh` normalises
+  exactly this and compares everything else exactly.
+- **Under the TAP reporter a test's own output is not commented out.** Node
+  forwards it as a `test:stdout` event and the reporter writes `# ` in front
+  of each line; here a test's `console.log` goes straight to the descriptor
+  and there is no point between the two to put the prefix in. The spec
+  reporter is unaffected, that one printing the output raw in both.
 - **`getPackedSettings` does not warn where `maxHeaderSize` overwrites
   `maxHeaderListSize`.** The two are one setting on the wire, id 6, and node
   packs `maxHeaderSize` over the other, which this does too: the bytes are
@@ -1688,6 +1791,28 @@ that nobody wrote down is the failure mode, not the approximation.
   `ty_at`, `var_ty_of`, `var_r` or the builder's `node_ty` gets the first
   instantiation's answer. That is a wrong type or a wrong width, not an error.
 - `ts_array_new` takes the element size first, not a capacity.
+- An overload's body is compiled once per signature, and the first
+  instantiation used to share scope 0 with the plain body. `build_functions`
+  skips a declaration that has type parameters and builds a generic one only
+  from the instantiation list, so scope 0 has nothing else in it there; a body
+  with no type parameters is built from its own syntax as well. What collided
+  was `lambdas`, keyed on the scope and the node: two walks registered the same
+  arrow under one key and both bodies emitted a function under the surviving
+  name, which clang rejects.
+- Overload resolution types every argument to decide which signature fits, and
+  doing that with no hint gives a lambda parameter nothing to be. `(t) => ...`
+  came out taking a `number` and every member on it was an error. Each
+  candidate's own parameters have to stand as the hint while that candidate is
+  tried.
+- A hinted return of `void | Promise<void>` is `Promise<void> | undefined`
+  here, and an `async` body written into that position was given the whole
+  union as what it resolves to: `Promise<Promise<void> | undefined>`, fitting
+  neither signature it was written for. The hint has to be read through its
+  wrapper.
+- A generated entry in a directory named for the process is a new path in the
+  graph every run, so a build keyed on that graph never hits. `tsllvm test`
+  names the directory for the file list instead, which took its warm run from
+  311 ms to 3.
 - The `tsc` half of the conformance gate is only real if `@types/node`
   resolves. Without it tsc stops at `TS2688`, says nothing about the file, and
   that counts as a pass.

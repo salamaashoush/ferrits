@@ -72,6 +72,7 @@ alias tsllvm=./target/release/tsllvm
 tsllvm build app.ts -o app     # compile to a native executable
 tsllvm run   app.ts a b c      # compile and run, forwarding arguments
 tsllvm check app.ts            # type check only
+tsllvm test                    # compile every test found and run it
 tsllvm emit  app.ts            # print the LLVM IR
 
 tsllvm app.ts                  # same as `build`
@@ -98,6 +99,7 @@ sanitisers and stops at the first thing either finds.
 just ready             # the gate: everything below, and what a commit needs
 just test              # differential test against node, in both repr modes
 just conformance       # every example vs bun AND node AND `tsc --strict`
+just testrunner        # `node:test` and `tsllvm test`, against node's own
 just rc                # every program with and without --rc-check
 just abi               # the runtime's C surface against what declares it
 just sanitize          # every example under the address and UB sanitisers
@@ -131,6 +133,66 @@ compiler can prove the index in range, the type stays `T`, so the ordinary
 more precise than `tsc`, which flags that loop. `--unchecked-index` selects
 TypeScript's default typing instead, where `a[i]` is `T` and an out-of-range
 read traps; the vendored benchmarks are written for that mode.
+
+## Running tests
+
+`node:assert` and `node:test` are built, and `tsllvm test` runs a suite written
+against them. Twenty files and forty tests, two assertions each, on this
+machine:
+
+```
+node --test          108 ms
+bun test              13 ms
+tsllvm test            3 ms      warm; the first build is 361 ms
+```
+
+Most of node's figure is the boot: `node -e ''` alone is 10 ms and node spawns
+a process per test file. Bun does not spawn. This does neither. Every
+discovered file is compiled into **one** binary, so there is no per-file
+process and no engine in any of them, and that binary is then run once per
+shard with the files divided between the shards. Sharding is nearly free
+precisely because the thing being started is not an engine: a shard that starts
+in under a millisecond can be made per core without the spawn costing more than
+the tests it runs.
+
+The binary is cached under `~/.cache/tsllvm/test`, keyed on every source the
+loader reached plus the compiler's own runtime stamp. A second run pays the
+load, which is 0.7 ms for those 44 files, and nothing else; a watch loop pays
+the tests.
+
+Discovery is node's own pattern, out of `lib/internal/test_runner/utils.js`
+rather than invented, so a project that runs under both finds the same files:
+`*.test.ts`, `*-test.ts`, `*_test.ts`, `test-*.ts`, `test.ts`, and anything
+under a `test/` directory. A `.js` file it matches is refused by name, this
+compiler building TypeScript, because a test that silently did not run is the
+one outcome a runner may not have.
+
+**The surface is node's and the output is node's.** `test`, `it`, `describe`,
+`suite`, the four hooks, `skip`, `todo`, `only`, and a context carrying `name`,
+`fullName`, `diagnostic`, `skip`, `todo`, `plan` and the whole of `assert`. The
+`spec`, `tap` and `dot` reporters write what node writes: `testrunner.sh`
+compares them line by line against `node --test` on the same files and
+normalises exactly two things, the durations and the block node prints under a
+failure. That block is a stack trace and the assertion's own `actual`,
+`expected` and `operator`; there is no stack here and an `AssertionError`
+carries its message alone. Everything else is exact, including the exit status.
+
+`node:test` is TypeScript, under `lib/`, compiled into the program that imports
+it. A suite is a tree of closures, a run is a walk over that tree and a report
+is a fold of it, which is a data structure and not a syscall.
+
+`node:assert` is not, and could not be. `deepStrictEqual` is emitted where the
+call is, from the two argument types, so comparing two shapes is those fields
+in order and comparing two numbers is one instruction. That is the same
+decision `JSON.stringify` makes and it is what lets the comparison reach a
+class instance or a `Map`, neither of which an `unknown` can hold. The runtime
+keeps one function for the pair that describes itself, because two of an
+`unknown`'s six shapes are made of `unknown` and the emitted switch would have
+no end. `util.isDeepStrictEqual` is that same walk answering instead of
+throwing, and it is the same function: the list of what counts as equal lived
+in three places once, in `crypto`, and what the disagreement between them
+produced was a segmentation fault several statements after the call that was
+wrong.
 
 ## Modules
 

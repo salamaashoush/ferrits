@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+#
+# `node:test` and `tsllvm test`, held against node running the same files.
+#
+# `conformance.sh` compares this compiler's output with node's byte for byte,
+# which a test runner cannot be held to: every line carries a duration and no
+# two runs agree about those. So the comparison is here instead and it is
+# normalised in exactly two places, both of them written down:
+#
+#   * durations, which are what they are;
+#   * the block node prints under a failure, which is a stack trace and the
+#     assertion's own `actual`, `expected` and `operator`. There is no stack
+#     here and an `AssertionError` carries the message alone, both of which
+#     `ROADMAP.md` names as divergences.
+#
+# Everything else is compared exactly: every ✔, ✖, ﹣, ▶, every `# SKIP` and
+# `# TODO`, the summary counts, the TAP `ok`/`not ok` lines and plan, the
+# failure headings, and the exit status. A change to any of those fails here.
+#
+# It does not test this compiler with the thing under test. The gate for the
+# compiler is `test.sh` and `conformance.sh`; this is the gate for the runner,
+# and node is the reference either way.
+
+set -uo pipefail
+cd "$(dirname "$0")"
+
+TSLLVM=${TSLLVM:-./target/release/tsllvm}
+[ -x "$TSLLVM" ] || { echo "no $TSLLVM: run \`just build\`" >&2; exit 1; }
+
+NODE=${NODE:-$(command -v node)}
+[ -n "$NODE" ] || { echo "no node: this gate is a comparison against it" >&2; exit 1; }
+
+DIR=examples/testrunner
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+fail=0
+
+# Durations, and the absolute path a failure is reported at.
+norm() {
+  sed -E "s/\(([0-9.e+-]+)ms\)/(Nms)/g
+          s/duration_ms:? [0-9.e+-]+/duration_ms N/g
+          s#^test at .*#test at F#
+          s#^ *location: .*#  location: F#"
+}
+
+# Everything before the failure block, which is compared exactly.
+head_of() { sed -n '1,/^✖ failing tests:$/p'; }
+
+# The headings inside it: which test, and the first line of what it said.
+# The lines under that are the stack and the assertion's own properties.
+headings() {
+  sed -n '/^✖ failing tests:$/,$p' |
+    grep -E '^(test at |✖ |  [A-Za-z]+ ?(\[[A-Z_]+\])?: )' || true
+}
+
+# ------------------------------------------------------------------- spec
+
+"$NODE" --no-warnings --test "$DIR" 2>&1 | norm > "$work/node.spec"
+node_code=${PIPESTATUS[0]}
+"$TSLLVM" test "$DIR" 2>&1 | norm > "$work/ours.spec"
+ours_code=${PIPESTATUS[0]}
+
+if ! diff -u <(head_of < "$work/node.spec") <(head_of < "$work/ours.spec") > "$work/d"; then
+  echo "FAIL  spec reporter differs from node"
+  head -30 "$work/d"
+  fail=1
+else
+  echo "ok    spec: every line before the failure block is node's"
+fi
+
+if ! diff -u <(headings < "$work/node.spec") <(headings < "$work/ours.spec") > "$work/d"; then
+  echo "FAIL  the failing-test headings differ from node"
+  head -20 "$work/d"
+  fail=1
+else
+  echo "ok    spec: every failure is reported under node's own heading"
+fi
+
+if [ "$node_code" != "$ours_code" ]; then
+  echo "FAIL  exit status $ours_code, node exits $node_code"
+  fail=1
+else
+  echo "ok    exit status $ours_code, which is what CI reads"
+fi
+
+# -------------------------------------------------------------------- tap
+#
+# The format with a specification behind it, so the lines that carry the
+# result are compared and the YAML body under a failure is not.
+tap_lines() { grep -E '^ *(ok |not ok |1\.\.[0-9]|# (tests|suites|pass|fail|cancelled|skipped|todo) [0-9])' || true; }
+
+"$NODE" --no-warnings --test --test-reporter=tap "$DIR" 2>&1 | norm | tap_lines > "$work/node.tap"
+"$TSLLVM" test "$DIR" --test-reporter=tap 2>&1 | norm | tap_lines > "$work/ours.tap"
+if ! diff -u "$work/node.tap" "$work/ours.tap" > "$work/d"; then
+  echo "FAIL  tap reporter differs from node"
+  head -30 "$work/d"
+  fail=1
+else
+  echo "ok    tap: every result line and the plan are node's"
+fi
+
+# ----------------------------------------------------------------- shards
+#
+# The report is the same however many processes wrote it. That is the whole
+# claim the sharding makes, and it is the one thing about it a reader cannot
+# check by looking.
+"$TSLLVM" test "$DIR" --shards=1 2>&1 | norm > "$work/one"
+"$TSLLVM" test "$DIR" --shards=3 2>&1 | norm > "$work/three"
+if ! diff -u "$work/one" "$work/three" > "$work/d"; then
+  echo "FAIL  the report depends on how many shards wrote it"
+  head -20 "$work/d"
+  fail=1
+else
+  echo "ok    one shard and three write the same report"
+fi
+
+# ------------------------------------------------------------- the counting
+#
+# A test runner holds a tree of closures for the whole run, which is exactly
+# the shape `ts_set_timeout`'s note is about. `--rc-check` traps at the
+# mistake rather than several seconds later.
+for f in "$DIR"/*.test.ts; do
+  if ! "$TSLLVM" build --rc-check "$f" -o "$work/rc" >/dev/null 2>"$work/err"; then
+    echo "FAIL  $f (compile under --rc-check)"; head -3 "$work/err"; fail=1; continue
+  fi
+  out=$("$work/rc" 2>&1)
+  if grep -qE 'rc-check|reference count' <<<"$out"; then
+    echo "FAIL  $f: a counting mistake under --rc-check"
+    grep -E 'rc-check|reference count' <<<"$out" | head -3
+    fail=1
+  fi
+done
+[ $fail -eq 0 ] && echo "ok    every fixture is clean under --rc-check"
+
+[ $fail -eq 0 ] && echo "the runner matches node"
+exit $fail

@@ -52,6 +52,17 @@ conformance:
 types:
     ./types.sh
 
+# `conformance.sh` compares byte for byte, which a test runner cannot be held
+# to: every line it writes carries a duration and no two runs agree about
+# those. So `node:test` and `tsllvm test` are compared here instead, with the
+# durations and the two named divergences normalised and everything else exact.
+#
+# It does not test this compiler with the thing under test. The gate for the
+# compiler is `test` and `conformance`; this is the gate for the runner.
+[doc("`node:test` and `tsllvm test`, against node running the same files")]
+testrunner: build
+    ./testrunner.sh
+
 # Nothing else here notices a pass that walks a hash map: the order it emits in
 # varies, the programs behave the same, and every other gate passes. What it
 # costs is comparing two builds at all, which is what a refactor needs.
@@ -213,7 +224,7 @@ soak minutes="2":
     MINUTES={{minutes}} ./benchmarks/todo/soak.sh
 
 [doc("The gate: everything that must pass before a commit")]
-ready: clippy abi test conformance types reproducible rc runtime _linux verify values sanitize tui gfx
+ready: clippy abi test conformance types testrunner reproducible rc runtime _linux verify values sanitize tui gfx
     @echo "ready"
 
 [doc("Delete build output")]
