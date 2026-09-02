@@ -98,6 +98,17 @@ pub struct FnSig {
     pub predicate: Option<Predicate>,
 }
 
+/// One signature of an overload set: what a call site may write.
+#[derive(Clone)]
+pub struct Overload {
+    pub params: Vec<Ty>,
+    /// Parameters before the first optional one, which is the fewest arguments
+    /// this signature accepts.
+    pub min_args: usize,
+    pub ret: Ty,
+    pub span: Span,
+}
+
 #[derive(Clone)]
 pub struct Field {
     pub name: String,
@@ -620,6 +631,15 @@ pub struct Analysis {
     /// it stays in the plain maps so that nothing else pays for this.
     pub scoped_ty: HashMap<(u32, NodeId), Ty>,
     pub scoped_repr: HashMap<(u32, NodeId), Repr>,
+    /// The signatures an overload set declares, under the key its
+    /// implementation is registered as.
+    ///
+    /// TypeScript checks a call against these and never against the
+    /// implementation, whose parameter list is the union of theirs and is not
+    /// callable. Here the implementation is still the only body, so what these
+    /// add is which argument lists a call may write: an arity the signatures
+    /// do not name is a call the implementation would otherwise accept.
+    pub overloads: HashMap<String, Vec<Overload>>,
     /// The field a computed index names, where checking settled which one.
     ///
     /// `o[k]` reaches a fixed offset whenever `k`'s type is one literal, which

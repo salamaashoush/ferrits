@@ -1253,19 +1253,73 @@ impl<'a> Infer<'a> {
                 }
                 _ => false,
             },
-            TSType::TSTupleType(t) => match got.inner() {
-                Ty::Tuple(items) if items.len() == t.element_types.len() => {
-                    let items = items.clone();
-                    t.element_types
-                        .iter()
-                        .zip(&items)
-                        .all(|(w, g)| match w.as_ts_type() {
+            TSType::TSTupleType(t) => {
+                let Ty::Tuple(items) = got.inner() else { return false };
+                let items = items.clone();
+                // A rest splits the pattern in three: the elements before it
+                // match from the front, the ones after it match from the back,
+                // and it takes whatever is between. `[infer A, ...unknown[]]`
+                // is the head of a tuple of any length, which is what that
+                // idiom is for, and without it every pattern had to name the
+                // whole tuple.
+                let at = t
+                    .element_types
+                    .iter()
+                    .position(|e| matches!(e, TSTupleElement::TSRestType(_)));
+                let Some(at) = at else {
+                    if items.len() != t.element_types.len() {
+                        return false;
+                    }
+                    return t.element_types.iter().zip(&items).all(|(w, g)| {
+                        match w.as_ts_type() {
                             Some(w) => self.infer_match(w, g, out),
                             None => false,
-                        })
+                        }
+                    });
+                };
+                let head = &t.element_types[..at];
+                let tail = &t.element_types[at + 1..];
+                if items.len() < head.len() + tail.len() {
+                    return false;
                 }
-                _ => false,
-            },
+                for (w, g) in head.iter().zip(&items) {
+                    let Some(w) = w.as_ts_type() else { return false };
+                    if !self.infer_match(w, g, out) {
+                        return false;
+                    }
+                }
+                let from = items.len() - tail.len();
+                for (w, g) in tail.iter().zip(&items[from..]) {
+                    let Some(w) = w.as_ts_type() else { return false };
+                    if !self.infer_match(w, g, out) {
+                        return false;
+                    }
+                }
+                let TSTupleElement::TSRestType(rest) = &t.element_types[at] else {
+                    return false;
+                };
+                let middle = &items[head.len()..from];
+                match &rest.type_annotation {
+                    // `...infer R` is the rest as a tuple of its own, which is
+                    // how a pattern takes a tail and hands it on.
+                    TSType::TSInferType(i) => {
+                        out.insert(
+                            i.type_parameter.name.name.to_string(),
+                            Ty::Tuple(middle.to_vec()),
+                        );
+                        true
+                    }
+                    // `...unknown[]` and every other array: each element it
+                    // covers has to be one of those.
+                    TSType::TSArrayType(a) => {
+                        middle.to_vec().iter().all(|g| {
+                            let g = g.clone();
+                            self.infer_match(&a.element_type, &g, out)
+                        })
+                    }
+                    _ => false,
+                }
+            }
             // `(...args: never[]) => infer R`, which is what `ReturnType` is
             // written as. The parameters are matched where they were written
             // and ignored where the pattern used a rest, that being the idiom
@@ -2078,6 +2132,32 @@ impl<'a> Infer<'a> {
                         TSTupleElement::TSOptionalType(o) => {
                             let e = self.resolve(&o.type_annotation);
                             elems.push(e.opt());
+                        }
+                        // `[...T, V]`, which is how a tuple is extended
+                        // without writing its elements again. Spliced here, so
+                        // the result is an ordinary fixed-length tuple with an
+                        // ordinary layout and nothing downstream knows a rest
+                        // was written.
+                        //
+                        // The spliced type has to be a tuple: a rest over an
+                        // array has no length, and a tuple whose length is not
+                        // known has no offsets to read its elements at.
+                        TSTupleElement::TSRestType(r) => {
+                            let e = self.resolve(&r.type_annotation);
+                            match e.inner() {
+                                Ty::Tuple(items) => elems.extend(items.iter().cloned()),
+                                other => {
+                                    let shown = self.a.show(other).to_string();
+                                    self.err(
+                                        r.span,
+                                        format!(
+                                            "a tuple spread needs a tuple; `{shown}` has \
+                                             no length, so the elements after it are at \
+                                             no fixed offset"
+                                        ),
+                                    );
+                                }
+                            }
                         }
                         other => match other.as_ts_type() {
                             Some(x) => {
@@ -3913,12 +3993,43 @@ impl<'a> Infer<'a> {
         let file = self.file as usize;
         let fns: Vec<&'a Function<'a>> =
             crate::loader::top_level(body).iter().filter_map(|t| t.as_fn()).collect();
+        // A name with a body among these is an implementation, and any
+        // bodyless declaration of it beside it is one of its overload
+        // signatures rather than a function missing its body. A `.d.ts` has
+        // bodyless declarations too and no implementation next to them, which
+        // is what tells the two apart.
+        let implemented: HashSet<String> = fns
+            .iter()
+            .filter(|f| f.body.is_some())
+            .filter_map(|f| f.id.as_ref())
+            .map(|id| id.name.as_str().to_string())
+            .collect();
         for f in fns {
             let Some(id) = &f.id else {
                 self.err(f.span, "function needs a name");
                 continue;
             };
             let local = id.name.as_str().to_string();
+            // An overload signature: recorded as one of the call shapes the
+            // name accepts, and deliberately not registered as a function.
+            // Registering it would overwrite the implementation, which is the
+            // only one of them with a body to call.
+            if f.body.is_none() && implemented.contains(&local) {
+                let params = self.param_types(&f.params);
+                let ret = match &f.return_type {
+                    Some(a) => unwrap_async(self.resolve(&a.type_annotation), f.r#async),
+                    None => Ty::Void,
+                };
+                let over = Overload {
+                    params,
+                    min_args: required_args(&f.params),
+                    ret,
+                    span: f.span,
+                };
+                let key = self.fn_key(&local).cloned().unwrap_or(local);
+                self.a.overloads.entry(key).or_default().push(over);
+                continue;
+            }
             // A generic function has no signature until a call site says what
             // its parameters are, so what is kept is the declaration and the
             // signature is built once per set of arguments.
@@ -4052,6 +4163,29 @@ impl<'a> Infer<'a> {
                     predicate,
                 },
             );
+            // The implementation is the only body, so what a call answers is
+            // its return type. A signature promising a narrower one is asking
+            // for the value to be narrowed where the call is, which is a test
+            // nothing here emits, and trusting the promise instead would hand
+            // the call site a layout the callee never returned.
+            let overloads = self.a.overloads.get(&name).cloned().unwrap_or_default();
+            for o in &overloads {
+                if o.ret == self.a.fns[&name].ret {
+                    continue;
+                }
+                let (want, got) = (
+                    self.a.show(&o.ret).to_string(),
+                    self.a.show(&self.a.fns[&name].ret.clone()).to_string(),
+                );
+                self.err(
+                    o.span,
+                    format!(
+                        "this overload of `{local}` answers `{want}` and its \
+                         implementation answers `{got}`; one body cannot return both, \
+                         and narrowing the result at the call is a test nothing emits"
+                    ),
+                );
+            }
         }
     }
 }
@@ -4354,9 +4488,14 @@ fn has_infer(t: &TSType<'_>) -> bool {
         TSType::TSInferType(_) => true,
         TSType::TSParenthesizedType(p) => has_infer(&p.type_annotation),
         TSType::TSArrayType(a) => has_infer(&a.element_type),
-        TSType::TSTupleType(t) => {
-            t.element_types.iter().filter_map(|e| e.as_ts_type()).any(has_infer)
-        }
+        // Through a rest as well: `[...infer R]` puts the only `infer` in the
+        // pattern where `as_ts_type` does not reach, and missing it sent the
+        // conditional down the plain comparison instead of the match.
+        TSType::TSTupleType(t) => t.element_types.iter().any(|e| match e {
+            TSTupleElement::TSRestType(r) => has_infer(&r.type_annotation),
+            TSTupleElement::TSOptionalType(o) => has_infer(&o.type_annotation),
+            other => other.as_ts_type().is_some_and(has_infer),
+        }),
         TSType::TSFunctionType(f) => {
             has_infer(&f.return_type.type_annotation)
                 || f.params

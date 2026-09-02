@@ -276,6 +276,11 @@ impl<'a> Infer<'a> {
             return;
         }
         let Some(name) = self.fn_key(id.name.as_str()).cloned() else { return };
+        // An overload signature has no body on purpose: what runs is the
+        // implementation beside it, which is walked in its own turn.
+        if f.body.is_none() && self.a.overloads.contains_key(&name) {
+            return;
+        }
         // Same rule while parameters are being settled: what this body's calls
         // pass on is only worth hearing once the body's own parameters are
         // decided. It is walked on the round after that.

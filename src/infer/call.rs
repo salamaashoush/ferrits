@@ -3452,6 +3452,7 @@ impl<'a> Infer<'a> {
                     }
                 }
                 let what = format!("`{name}`");
+                self.check_overloads(c, &name);
                 return self.tc_sig_call(c, &sig, &what);
             }
         }
@@ -3486,6 +3487,72 @@ impl<'a> Infer<'a> {
     /// Checks a call against a signature. Everything past the fixed parameters
     /// goes to the rest, so `f(a, b, c)` against `f(a, ...more)` checks `b`
     /// and `c` against the element type rather than against nothing.
+    /// A call against the signatures an overload set declares.
+    ///
+    /// The implementation still governs what runs and what the call answers:
+    /// its parameter list is the union of theirs, so a call one of these
+    /// accepts is one it accepts too. What this adds is the other direction,
+    /// which is the whole reason a program writes overloads: the
+    /// implementation takes `(a: number | string, b?: number)` and `f(1, 2)`
+    /// fits it, while no signature above it says a `number` comes with a
+    /// second argument. TypeScript rejects that call and so must this.
+    ///
+    /// Quiet, and reported once against the call rather than per signature: a
+    /// failed match is not a type error inside an argument, it is the absence
+    /// of a signature for the argument list as a whole.
+    fn check_overloads(&mut self, c: &'a CallExpression<'a>, name: &str) {
+        let Some(key) = self.fn_key(name).cloned() else { return };
+        let Some(overloads) = self.a.overloads.get(&key).cloned() else { return };
+        let Some(flat) = self.flat_args(c) else { return };
+        // A spread stands for however many arguments it holds, so there is no
+        // count here to match a signature against.
+        if flat.iter().any(|f| matches!(f, Flat::Rest(..))) {
+            return;
+        }
+        let args: Vec<&'a Expression<'a>> = flat
+            .iter()
+            .filter_map(|f| match f {
+                Flat::Expr(e) => Some(*e),
+                _ => None,
+            })
+            .collect();
+        if args.len() != flat.len() {
+            return;
+        }
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let got: Vec<Ty> = args.iter().map(|e| self.tc_expr(e, None)).collect();
+        let fits = overloads.iter().any(|o| {
+            if got.len() < o.min_args || got.len() > o.params.len() {
+                return false;
+            }
+            o.params
+                .iter()
+                .zip(&got)
+                .all(|(want, g)| self.compatible(g, want))
+        });
+        self.quiet = quiet;
+        if fits {
+            return;
+        }
+        let shapes: Vec<String> = overloads
+            .iter()
+            .map(|o| {
+                let ps: Vec<String> =
+                    o.params.iter().map(|p| self.a.show(p).to_string()).collect();
+                format!("({})", ps.join(", "))
+            })
+            .collect();
+        let shown: Vec<String> = got.iter().map(|g| self.a.show(g).to_string()).collect();
+        self.err(
+            c.span,
+            format!(
+                "no overload of `{name}` takes ({}); it is declared as {}",
+                shown.join(", "),
+                shapes.join(" and ")
+            ),
+        );
+    }
+
     pub(super) fn tc_sig_call(&mut self, c: &'a CallExpression<'a>, sig: &FnSig, what: &str) -> Ty {
         let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
         let Some(flat) = self.flat_args(c) else { return sig.ret.clone() };
