@@ -63,15 +63,20 @@ while (editor.running) {
   // The children first, so a frame draws what they wrote rather than showing
   // it one frame late.
   editor.poll();
-  t.draw((s: Surface) => editor.render(s));
   const want = editor.cursorShape;
   if (want !== shape) {
     t.cursorStyle(want);
     shape = want;
   }
-  const at = editor.cursorAt();
-  if (at[0]! >= 0) t.cursor(at[0]!, at[1]!);
-  else t.noCursor();
+  // Inside the frame, because `setCursor` is a note termbox acts on when it
+  // presents: placed after the draw it is where the cursor *was*, so it
+  // trailed a keystroke behind the letters and the `:` line looked dead.
+  t.draw((s: Surface) => {
+    editor.render(s);
+    const at = editor.cursorAt();
+    if (at[0]! >= 0) t.cursor(at[0]!, at[1]!);
+    else t.noCursor();
+  });
 
   // A deadline rather than a wait: a shell writes when it likes and a loop
   // that blocked on the keyboard would not draw until the next keystroke.

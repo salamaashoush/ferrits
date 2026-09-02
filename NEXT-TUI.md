@@ -16,7 +16,14 @@ that chose it and the two patches the vendored copy carries.
 one line of `src/api/tui.rs`. It is the part that has to be C.
 
 **`lib/tui/`** is TypeScript, compiled with the program that imports it. Every
-widget, the layout solver, the text wrapping, the styles and the event shape.
+widget, the layout solver, the text wrapping, the styles and the event shape,
+and above them the document, the window tree, the tokeniser and the modes.
+
+**`runtime/pty.c`** is the second thing that has to be C, and it arrived with
+the terminal pane: seven `ts_pty_*` helpers over `posix_openpt` and a fork,
+under `tsllvm:pty`. node has no surface for this at all -- `child_process`
+cannot give a child a controlling terminal, and without one a shell runs no job
+control, draws no prompt and answers `isatty` with a no.
 
 ## Decided, and not open
 
@@ -177,6 +184,153 @@ there is no kitty keyboard protocol, so a key *release* is not reported at all
 and ctrl-arrow arrives without its modifier, which is why word motion is bound
 to alt-arrow as well.
 
-**`tsllvm:` has one entry.** The namespace is the mechanism and `tui` is its
-first user. `src/api/mod.rs`'s `LIBRARIES` is where a second TypeScript one goes
-and `MODULES` where a second table one does.
+**`tsllvm:` has four entries now.** `tsllvm:tui` and `tsllvm:pty` are tables in
+`MODULES`; `tsllvm:tui/widgets` and `tsllvm:tui/editor` are TypeScript in
+`LIBRARIES`. The editor is a surface of its own rather than more of `widgets`
+because a program that wants a form should not compile a mode machine into
+itself to get one.
+
+## The editor, and what it needed underneath
+
+Built against this layer, as the proof it can carry one: `examples/tui/vim.ts`.
+Splits, a file tree, syntax highlighting, modal editing, a menu bar, a command
+line, and a shell in a pane. What it needed that was not here:
+
+**A document that is not `TextArea`.** `lib/tui/rope.ts`. A balanced tree whose
+leaves hold a run of lines, so an edit is a walk of the depth and a copy of one
+leaf. `TextArea` held `string[][]` and rebuilt it, which is right for a form
+field and is 212 us a keystroke on fifty thousand lines wherever in the file the
+keystroke was. `benchmarks/tui/rope.ts` runs both shapes over the same document:
+
+```
+load 50,000 lines       64.0 ms    ->   0.6 ms
+an edit at the top     143.4 us    ->   0.92 us
+an edit at the bottom  159.0 us    ->   2.75 us
+two cursors at opposite ends       ->   1.94 us
+one line read                      ->   0.05 us
+a forty-line viewport              ->   0.26 us
+```
+
+**Lines are strings and not cluster arrays.** Splitting fifty thousand lines
+into their graphemes at load is two million strings and most of that 64 ms. The
+walk is 0.85 us a line and is only needed where a *cursor* is, which is three
+lines a frame, so it happens there behind a four-entry cache. `TextArea` keeps a
+second cache of the rows it draws, because it draws a cell at a time.
+
+**A gap buffer would have answered the same benchmark** and was not taken.
+Splits put two cursors on one buffer, and two cursors far apart is exactly what
+turns a gap buffer back into a copy of the file per keystroke.
+
+**Windows are a tree over the layout solver**, `lib/tui/split.ts`. `ctrl-w
+hjkl` is geometry and not the tree: two panes can be siblings and not touch,
+and two that touch can be cousins. Found by walking the tree it also answered
+nothing when the cursor sat on the row a separator occupies.
+
+**A view is not a document.** The buffer holds the cursor an edit happens at
+and a `View` holds a remembered one, so two windows on one file each stay where
+they were looking. That is vim's own model and it is why `focus`/`sync` exist.
+
+**The tokeniser is a table per language**, `lib/tui/syntax.ts`, with a state
+number carried from one line to the next for what a block comment and a
+template literal leave open. Rust's comments nest and C's do not, which is why
+the state is a depth. Five languages, one pass, no backtracking.
+
+**Not tree-sitter**, which is a C library and a build system on a link line
+this project cleared. **Not `RegExp` either, and that one was a gap**: a sticky
+pattern is what a tokeniser wants, and `y` was refused at construction. It is
+built now, so a regex-driven tokeniser is possible; the hand-written scanner
+stayed because it is one pass and needs no matcher call per pattern per
+position.
+
+**A terminal inside a terminal** is `lib/tui/vt.ts` over `tsllvm:pty`. The
+parser opens nothing, which is what makes it testable: a scene feeding it a
+fixed string records the same frame every time, where one that spawned a shell
+would record that machine's hostname. Real neovim runs in a pane, takes the
+alternate screen and reports its buffer modified.
+
+**A tree widget and its icons** are `lib/tui/tree.ts`. Nerd Font glyphs are one
+Private Use Area codepoint and `widthOf` measures them as one cell, so a tree
+drawn with them lines up; the ASCII set is the default, because a terminal
+without the font draws a replacement box for every icon.
+
+## What that cost the compiler, which is the part worth keeping
+
+Four bugs, none of them in the TUI, all found by writing a program against it.
+
+**A closure keeps what it names.** Escape analysis walked the statements a
+`const` was declared among and nothing else, so `const p = new C(); return () =>
+p.n` put `p` in the frame and handed the closure a pointer into it: a confirmed
+heap-use-after-free. A top-level `const` read from any function is worse, being
+a module global holding a frame address whose fields nothing releases.
+
+**A body that owns nothing counted can still overwrite something.** The
+counting pass returns early where no local of its own is counted. `n.kids = []`
+is one statement with no local, and the array the field held was dropped on the
+floor.
+
+**`exec` answers `null` as well.** The table declared a `MatchResult`, so
+`console.log` of a failed one walked the sentinel as an array and segfaulted.
+
+**An undo stack needs a depth and not a flag.** The buffer's own `insert` opens
+a step, so an editor operator that opened one had it closed underneath: four
+typed characters undid one at a time.
+
+## What a keystroke costs
+
+Measured at line 25,000 of a 50,000-line file, insert plus a full frame:
+
+```
+before   13.7 ms      the highlighter rescanned from line one on every edit
+after    50 us
+```
+
+The frontier of known line states is right above an edit and unknown below it,
+and the buffer is the only thing that knows which row that was.
+
+## The gaps a program written against this actually hit
+
+Each one is a refusal or a crash reached by writing the editor, and each is a
+line to delete when it is closed. `examples/types/` is where a *type* gap goes,
+countable by `types.sh`; these are the rest.
+
+- **`a.length = 0`** on an array: "assigning to a field of `number[]` is not
+  supported yet in the MIR builder". Truncating in place has no spelling, so
+  everything here rebuilds or splices.
+- **`readFileSync(0, "utf8")`** on a descriptor: the signature takes a path.
+- **`(void)expr`** as a statement is a parse error. Harmless, and the
+  workaround is to not write the parameter.
+- **`x as "a" | "b"`** cannot narrow a `string`: "cannot reinterpret `string`
+  as ...". The function has to answer the union type in the first place, which
+  is what `Editor.cursorShape` does.
+- **`new RegExp(p)` from a variable** builds and matches, and is interpreted
+  rather than compiled. A pattern written down gets the emitted matcher.
+- **A `y` pattern written down** has no `lastIndex` to carry, so the sticky
+  loop is written against `new RegExp(src, "y")` rather than `/src/y`.
+
+## What is still left
+
+**Colour quantisation for a terminal that is not truecolor.** `setOutputMode`
+takes `"256"`, `"216"` and `"grayscale"`, and the styles are 24-bit. A terminal
+in one of the narrower modes gets the low bits of an RGB value rather than the
+nearest colour it has, which is wrong and is a table.
+
+**Bracketed paste, focus events and the kitty keyboard protocol.** Still none
+of them: termbox's parser would have to learn `\x1b[200~` first, and a key
+*release* is not reported at all. `DECSCUSR` went the other way and needed no
+parser change, being something written rather than read.
+
+**A system clipboard.** `cut` and `copy` answer the text. OSC 52 would write to
+the real one and cannot read it back, which is why `"+` is an ordinary register
+with a name people recognise.
+
+**The VT parser is a subset.** Enough for a shell, `less`, `htop` and neovim:
+the alternate screen, scroll regions, insert and delete of lines and
+characters, SGR including 256 and truecolor, OSC titles, cursor reports.
+Not sixel, not mouse reports forwarded to the child, not double-width lines.
+
+**Reading keys through the event loop.** `pollEvent` blocks, which is what a
+render-present-wait loop wants. A program with a terminal pane already has to
+choose, and picks a deadline: `waitFor(16)` while a child is running. `tb_get_fds`
+hands out the tty descriptor and the resize pipe, so the poller in
+`runtime/poll.c` could watch both and an `onKey` registration would be an
+ordinary event member.
