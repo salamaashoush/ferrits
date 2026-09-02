@@ -141,9 +141,9 @@ against them. Twenty files and forty tests, two assertions each, on this
 machine:
 
 ```
-node --test          109 ms
-bun test              13 ms
-tsllvm test            3 ms      warm; the first build is 405 ms
+node --test          111 ms
+bun test              14 ms
+tsllvm test            3 ms      warm; the first build is 302 ms
 ```
 
 Most of node's figure is the boot: `node -e ''` alone is 10 ms and node spawns
@@ -171,6 +171,34 @@ The binary is cached under `~/.cache/tsllvm/test`, keyed on every source the
 loader reached plus the compiler's own runtime stamp. A second run pays the
 load, which is 0.7 ms for those 44 files, and nothing else; a watch loop pays
 the tests.
+
+**An edit pays the compile, and the compile is the backend.** For that suite:
+1.1 ms to load, 3 to check, 12 to build the intermediate form and write 891 KB
+of LLVM IR, and 250 for clang to turn it into an object. The link after it is
+34, the runtime archive being 12.5 MB of members the linker mostly does not
+take. `-O0`, `-O1` and `-O2` all measure within noise of each other, so what
+that 250 buys is not optimisation; it is volume.
+
+So volume is what is worth removing, and two things do. Nothing unreachable is
+emitted: `node:test` is a runner and four reporters, and a suite that uses one
+of them used to carry all five. And the object is cached on the module it came
+from, under `~/.cache/tsllvm/modules`, so an edit that leaves the emitted
+module identical (a comment, a type annotation, a body nothing calls) links
+what it built last time.
+
+```
+                                   before    after
+tsllvm test, warm                    3 ms     3 ms
+tsllvm test, after an edit         452 ms   302 ms
+tsllvm test, edit that emits the same    -    71 ms
+examples/gfx/tetris.ts            1118 ms   311 ms
+benchmarks/tui/vt.ts              1535 ms   490 ms
+```
+
+The two graphics numbers are the point: those programs import a library of
+several thousand lines and reach a fraction of it. Their binaries shrink with
+their build times, `tetris` from 2,791,632 bytes to 1,290,632, because the
+program's own object is one section and the linker takes it whole.
 
 Discovery is node's own pattern, out of `lib/internal/test_runner/utils.js`
 rather than invented, so a project that runs under both finds the same files:

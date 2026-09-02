@@ -1542,13 +1542,22 @@ came out of it, both fixed: an overload's first specialisation shared scope 0
 with the plain body and so shared its lambda names, and a callback argument in
 an overload set had no position to take its parameter types from.
 
-**The options bag is not built.** `test(name, { skip: true }, fn)` needs a
-parameter that is an object in one overload and a function in another, and the
-body is one body: it cannot read position one both ways. What node also has and
-this does have is the top-level `skip`, `todo` and `only`, `t.skip()` and
-`t.todo()` inside a body, and the `--test-concurrency` and `--test-timeout`
-flags, which is every option that bag carries. `{ skip: "a reason" }` wants
-`boolean | string` besides, which is a union this does not express.
+**The options bag is not built**, and what stops it is not the union. A
+parameter of `(() => void) | { skip: boolean }` compiles, narrows on `typeof`
+and calls the function arm, which was measured rather than assumed. Two other
+things stop it. An overload set compiles its body once per signature, so what
+the body sees at position one is that signature's type and never the union: in
+the `(name, fn)` specialisation `a` is `() => void` and reading `a.skip` off it
+is an error in a branch nothing can reach. And `void | Promise<void>` is what
+forces the overload pair in the first place, while a union of two function
+types is a sum that is not callable, so the two cannot be folded into one
+signature either.
+
+What node also has and this does have is the top-level `skip`, `todo` and
+`only`, `t.skip()` and `t.todo()` inside a body, and the `--test-concurrency`
+and `--test-timeout` flags, which is every option that bag carries.
+`{ skip: "a reason" }` wants `boolean | string` besides, which is a union this
+does not express.
 
 **`test.skip` and `it.only` are not built either.** Node's `test` is a function
 object with properties on it, and a function is not an object here. The
@@ -1642,23 +1651,98 @@ a process of its own and prints what that file said before starting the next,
 so a suite whose tests print reads the same under both only if the lines go out
 in that order. One process running every file has to group them itself.
 
+## The build speed decisions
+
+A rebuild after an edit was 452 ms on a twenty-file suite, of which 1 ms was
+reading, 3 checking, 12 building the intermediate form and 435 clang. These
+settled where that went.
+
+**What nothing can reach is not emitted.** `build_functions` walks declarations
+and `classes_of` walks members, so a program importing one member of
+`node:test` was handed the runner, the four reporters and the snapshot store as
+well. They are external symbols, so nothing downstream took them out and the
+backend had to codegen each one first. `mir::reachable_bodies` is a fixpoint
+over `Body` operands, and over operands rather than over syntax because a
+reference is as often an argument as a callee: a lifted lambda is a
+`Const::FnRef` inside a `Closure`, a coroutine body is one inside the call its
+spawner makes to `ts_spawn`. It kept 112 of 219 bodies on that suite and 452 ms
+became 302; on `examples/gfx/tetris.ts`, which imports a library of several
+thousand lines and reaches a fraction of it, 1118 became 311.
+
+**The roots are the whole of the argument.** They are the symbols the module
+names from outside a body, because the module is what the linker resolves:
+`main`, every entry of every vtable, every method of every class a witness
+table was made over, and the target of every closure thunk. Two of those are
+deliberately wider than they need to be. `emit::module` writes a vtable for
+each polymorphic class whether the program instantiates it or not, so every
+slot of every table is a root; and a witness table's entries are decided by
+`bound_entry` reading a shape and a receiver, so every method of a witnessed
+class is one rather than the subset that file would pick. Narrowing either
+means a second copy of the emitter's rules to keep in step, and the saving is
+nothing: the suite above has two vtables and no witnesses. Being wrong in this
+direction costs assembly time and being wrong in the other is a symbol the
+module names and does not define, which is a link error.
+
+**The program's own object is cached on the module it came from.** This is a
+whole-program compiler on purpose, so there is no per-file object to cache and
+this is not one. The key is the emitted module, which is the only thing the
+assembly depends on, and what that buys is every rebuild whose module is
+unchanged: a comment, a type annotation, a formatting pass, an edit to a body
+nothing reaches. 302 ms becomes 71, which is the link and nothing else. It
+costs nothing when it misses, the two clang invocations measuring the same as
+the one they replaced. Content addressed, so it needs no lock: two builds
+racing on one key write the same bytes.
+
+**The archive is asked for before the objects it is made of.** It used to be
+asked after, and the object cache sweeps itself hourly, so an hour of quiet
+cost 16 seconds recompiling 449 units to rebuild an archive that was on disk
+the whole time. The archive's name is made of the two object-cache keys and
+nothing else, so it is knowable without building anything: 16,043 ms became 50.
+The lock goes with it, that path no longer reaching the builder. The archives
+and the unpacked runtime trees are swept too, on a week rather than an hour and
+touched when used, because they are what a build answers from; unswept they had
+reached 64 GB and 12 GB.
+
+**Optimisation is not where the time is.** `-O0`, `-O1` and `-O2` all build
+within noise of each other, so the 250 ms clang spends on 891 KB of IR is
+volume rather than passes. That is what rules out the two obvious answers:
+choosing the reporter at compile time is 7% of the module for a change to the
+public surface, and dropping `--gc-sections` gives back the whole reason a
+program that imports `node:fs` is 80 bytes larger than one that does not.
+
+**Splitting the module in two, so `lib/` compiles once, is a design change and
+not a patch.** The library half is 744 KB of the 891 and does not change when a
+test file does, so the prize is real. Escape analysis is not the obstacle: it
+already works from summaries, `Escapes` carrying what a body keeps and
+`Escapes::unknown` being the sound answer for a body it did not read. Two other
+things are. `repr.rs` demotes for the whole program, `num_elem` being one
+choice and a signature's parameter representations being decided over every
+call site including the user's, so a separately compiled library would have to
+be built at the most demoted assumption and give back what whole-program
+compilation is for. And `devirt.rs` resolves a call through `method_impls` over
+the whole class table, so a user subclass changes the answer inside library code
+that was already compiled, which is a miscompile rather than a slow path.
+Underneath both, `Ty::Shape(u32)` is an index into a vector filled by walking
+the whole program, so the two halves would have to agree about numbering before
+they could agree about anything else.
+
 ## Divergences, named
 
 Every one of these is a place where the observable result is not node's. They
 are here rather than in a comment because the contract says an approximation
 that nobody wrote down is the failure mode, not the approximation.
 
-- **An assertion message that embeds an object is written differently.** Node
-  inspects the two values with `compact: false` and `sorted: true`, which is a
-  layout of its own rather than the one `console.log` uses, and where they
-  differ it prints a Myers diff between the two renderings. This prints the
-  same headline and then both values as `util.inspect` writes them:
-  `+ { a: 1 }` and `- { a: 2 }` against node's four lines with the differing
-  field marked inside the braces. Every message whose values fit on one line
-  is exact, which is `strictEqual`, `equal`, `notEqual`, `notStrictEqual`,
-  `ok`, `fail`, `ifError`, `match`, `doesNotMatch`, `throws` and
-  `doesNotThrow`, and `examples/conformance/assert.ts` holds all of those
-  against node word for word.
+- **An assertion message stops at the depth `console.log` stops at.** The
+  layout and the diff are node's: `ts_ins_expand` is `compact: false` and
+  `sorted: true`, `runtime/assert.c` carries node's own Myers diff with its
+  five-line collapse, and `maxArrayLength` is unbounded for the two sides of a
+  comparison as it is there. What is still this compiler's is `depth`. Node's
+  assertions inspect at 1000 and this walk is emitted from the type rather than
+  discovered from the value, so a type that mentions itself would unroll
+  forever; the cap is `console.log`'s 2, and a fourth level of nesting reads
+  `[Object]` where node keeps going. `examples/conformance/assert.ts` holds
+  every message against node word for word and `testrunner.sh` compares the
+  whole failure block.
 - **A failing test reports no stack and no assertion properties.** Node prints
   the stack under the message and then `actual`, `expected`, `operator` and
   `code` as an object; the spec reporter here prints the message and stops,
@@ -1840,6 +1924,20 @@ that nobody wrote down is the failure mode, not the approximation.
 
 ## Traps that have already cost a day
 
+- A reachability walk keeps only what the module names from outside a body, so
+  a new thing the emitter writes by name is a new root. `emit.rs` reads
+  `sig.ll_name` in three places and nowhere else: the vtable, `bound_entry`
+  and `fn_thunk`. A fourth without a root beside it is a link error naming the
+  symbol, which is loud, and `just testrunner` and the sweep over `examples`
+  and `lib` are where it shows up.
+- Myers backtracking is signed. `prev_y` is `-1` on the diagonal below the
+  first, and read as an unsigned quantity that is the largest number there is,
+  so the loop under it never ran and the leading run of identical lines was
+  dropped from every diff.
+- A mode set on the inspection walk has to be cleared on the same straight
+  line. `ts_ins_expand` is turned on for the two sides of a comparison and off
+  before the throw, because the throw does not come back and a `try` around a
+  failing assertion would otherwise leave every later `console.log` expanded.
 - A crypto helper answering its receiver must take a reference. `ts_hash_update`
   and `ts_crypto_random_fill` both answer what they were given, and without the
   dup the caller's release frees what the caller still holds.
