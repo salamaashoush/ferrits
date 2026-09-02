@@ -16,6 +16,7 @@
 #include "collections.h"
 #include "emitter.h"
 #include "except.h"
+#include "fs.h"
 #include "pool.h"
 #include "rt.h"
 #include "stream.h"
@@ -31,8 +32,6 @@
 // what a `data` listener sees, and a file of 200,000 bytes arrives as
 // 65536, 65536, 65536, 3392 under node and has to here.
 #define TS_FS_CHUNK 65536
-
-void tsi_uv_error(int err, const char **code, const char **text);
 
 // ----------------------------------------------------------- the file source
 
@@ -375,11 +374,11 @@ void ts_readable_destroy(TsReadable *r) {
 TsPromise *ts_readable_step(TsReadable *r) { return ts_stream_read(r->inner); }
 int32_t ts_readable_step_done(TsPromise *p) { return ts_stream_read_done(p); }
 
-// The one this unit exists for: a file, read a chunk at a time, behind node's
-// shape. The open is synchronous because node's own is: `createReadStream`
-// answers a stream and reports a missing file through it rather than throwing,
-// but the descriptor is taken before the first turn either way.
-TsReadable *ts_create_read_stream(TsString *path) {
+// A descriptor behind node's shape, reading from wherever it is. The two
+// constructors differ in nothing else: one opens the file and the other is
+// handed a descriptor a `FileHandle` was holding.
+static TsReadable *readable_over(int fd, int64_t at, const char *path,
+                                 FileSource **out) {
   TsReadable *r = ts_alloc((int64_t)sizeof(TsReadable));
   memset(r, 0, sizeof *r);
   r->rc = 1;
@@ -387,15 +386,30 @@ TsReadable *ts_create_read_stream(TsString *path) {
   r->chunk_ops = &ts_elem_array;
   FileSource *s = calloc(1, sizeof *s);
   if (!s) trap("out of memory opening a read stream");
-  s->fd = open(tsi_cstr(path), O_RDONLY | O_CLOEXEC);
-  s->path = strdup(tsi_cstr(path));
+  s->fd = fd;
+  s->pos = at;
+  s->path = path ? strdup(path) : NULL;
   r->inner = tsi_stream_new_idle(s, &file_source_ops, TS_FS_CHUNK);
   s->stream = r->inner;
   tsi_stream_hold(r->inner, s, file_source_drop);
-  if (s->fd < 0) {
+  *out = s;
+  return r;
+}
+
+// The one this unit exists for: a file, read a chunk at a time, behind node's
+// shape. The open is synchronous because node's own is: `createReadStream`
+// answers a stream and reports a missing file through it rather than throwing,
+// but the descriptor is taken before the first turn either way.
+TsReadable *ts_create_read_stream(TsString *path) {
+  const char *name = tsi_cstr(path);
+  int fd = open(name, O_RDONLY | O_CLOEXEC);
+  int why = errno;
+  FileSource *s = NULL;
+  TsReadable *r = readable_over(fd, 0, name, &s);
+  if (fd < 0) {
     const char *code;
     const char *text;
-    tsi_uv_error(errno, &code, &text);
+    tsi_uv_error(why, &code, &text);
     char msg[4300];
     snprintf(msg, sizeof msg, "%s: %s, open '%s'", code, text, s->path);
     s->done = 1;
@@ -408,6 +422,25 @@ TsReadable *ts_create_read_stream(TsString *path) {
     tsi_defer(readable_open_failed, r, readable_failed_drop);
   }
   return r;
+}
+
+// The same over the descriptor a `FileHandle` was holding, which is **taken**
+// rather than borrowed: `fs.h` says why, and node's own answer is what settles
+// it. Reading starts where the handle is rather than at the beginning, so a
+// `fh.read` before this one moves what the stream sees, which is node's answer
+// too.
+TsReadable *ts_fh_create_read_stream(TsFileHandle *h) {
+  int fd = tsi_fh_take(h);
+  if (fd < 0) {
+    // Node's own words for a handle whose descriptor has already gone, which
+    // is what a second one of these on the same handle is.
+    tsi_throw_named("RangeError",
+                    "The value of \"fd\" is out of range. It must be >= 0 && <= "
+                    "2147483647. Received -1");
+  }
+  off_t at = lseek(fd, 0, SEEK_CUR);
+  FileSource *s = NULL;
+  return readable_over(fd, at > 0 ? (int64_t)at : 0, NULL, &s);
 }
 
 // `Readable.from(xs)`, which is node's shape over an array that is already in
@@ -813,24 +846,34 @@ static void writable_open_failed(void *ctx) {
   writable_done(w, w->open_error);
 }
 
-TsNodeWritable *ts_create_write_stream(TsString *path) {
+static TsNodeWritable *writable_over(int fd, const char *path, FileSink **out) {
   TsNodeWritable *w = ts_alloc((int64_t)sizeof(TsNodeWritable));
   memset(w, 0, sizeof *w);
   w->rc = 1;
   w->kind = TS_OBJ_NODE_WRITABLE;
   FileSink *s = calloc(1, sizeof *s);
   if (!s) trap("out of memory opening a write stream");
-  s->fd = open(tsi_cstr(path), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
-  s->path = strdup(tsi_cstr(path));
+  s->fd = fd;
+  s->path = path ? strdup(path) : NULL;
   s->owner = w;
   w->sink = s;
   w->inner = tsi_writable_new(s, &file_sink_ops, &ts_elem_array);
   s->inner = w->inner;
   tsi_writable_hold(w->inner, file_sink_drop);
-  if (s->fd < 0) {
+  *out = s;
+  return w;
+}
+
+TsNodeWritable *ts_create_write_stream(TsString *path) {
+  const char *name = tsi_cstr(path);
+  int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+  int why = errno;
+  FileSink *s = NULL;
+  TsNodeWritable *w = writable_over(fd, name, &s);
+  if (fd < 0) {
     const char *code;
     const char *text;
-    tsi_uv_error(errno, &code, &text);
+    tsi_uv_error(why, &code, &text);
     char msg[4300];
     snprintf(msg, sizeof msg, "%s: %s, open '%s'", code, text, s->path);
     s->failed = 1;
@@ -840,6 +883,21 @@ TsNodeWritable *ts_create_write_stream(TsString *path) {
     tsi_defer(writable_open_failed, w, writable_failed_drop);
   }
   return w;
+}
+
+// The write half over a `FileHandle`'s descriptor, taken the way the read
+// half's is. The writes go through the descriptor's own offset rather than a
+// position of their own, so a `fh.write` before this one is what decides where
+// the stream starts, which is node's answer.
+TsNodeWritable *ts_fh_create_write_stream(TsFileHandle *h) {
+  int fd = tsi_fh_take(h);
+  if (fd < 0) {
+    tsi_throw_named("RangeError",
+                    "The value of \"fd\" is out of range. It must be >= 0 && <= "
+                    "2147483647. Received -1");
+  }
+  FileSink *s = NULL;
+  return writable_over(fd, NULL, &s);
 }
 
 // `Writable.toWeb(ws)`, the mirror of the read half's and the same argument:

@@ -507,6 +507,14 @@ static TsFileHandle *fh_new(int fd) {
 
 double ts_fh_fd(TsFileHandle *h) { return (double)h->fd; }
 
+// The descriptor, handed over. `fs.h` says why this and not a `dup`.
+int tsi_fh_take(TsFileHandle *h) {
+  if (!h) return -1;
+  int fd = h->fd;
+  h->fd = -1;
+  return fd;
+}
+
 void ts_fh_dup(TsFileHandle *h) {
   if (!h || h->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK

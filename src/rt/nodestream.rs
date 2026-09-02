@@ -48,4 +48,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // reference of its own.
     rt("ts_readable_to_web", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_node_writable_to_web", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The same two over the descriptor a `FileHandle` holds. Each takes it,
+    // and each throws where the handle has already given it up, which is
+    // node's own answer for both.
+    rt("ts_fh_create_read_stream", "ptr", &["ptr"], Flag::LOOP),
+    rt("ts_fh_create_write_stream", "ptr", &["ptr"], Flag::LOOP),
 ];

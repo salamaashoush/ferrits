@@ -25,6 +25,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { open } from "node:fs/promises";
 
 const TURNS = Number(process.argv[2] ?? "200");
 
@@ -48,6 +49,19 @@ async function main(): Promise<void> {
 
     seen += await copied();
     seen += await abandoned();
+
+    // The same two over a descriptor a `FileHandle` was holding. The handle
+    // gives the descriptor up rather than sharing it, so what has to balance
+    // is the handle itself: it is still a counted value with nothing left in
+    // it, and its `close` is what runs against a descriptor that has gone.
+    seen += await fromHandle();
+    seen += await toHandle();
+    // Taken and never read. The descriptor is the stream's now, and the
+    // handle's own release must not close it a second time.
+    const opened = await open(path, "r");
+    const taken = opened.createReadStream();
+    seen += taken === null ? 1 : 0;
+    await opened.close();
   }
   console.log("seen:", seen > 0);
 }
@@ -90,6 +104,28 @@ function copied(): Promise<number> {
     const ws = createWriteStream(root + "/copy.bin");
     ws.on("finish", () => resolve(1));
     rs.pipe(ws);
+  });
+}
+
+async function fromHandle(): Promise<number> {
+  const fh = await open(path, "r");
+  const rs = fh.createReadStream();
+  let n = 0;
+  for await (const chunk of rs) n += chunk.length;
+  await fh.close();
+  return n;
+}
+
+function toHandle(): Promise<number> {
+  return new Promise<number>((resolve) => {
+    open(root + "/handle.bin", "w").then((fh) => {
+      const ws = fh.createWriteStream();
+      ws.on("finish", () => {
+        fh.close().then(() => resolve(1));
+      });
+      ws.write(Buffer.alloc(4096));
+      ws.end();
+    });
   });
 }
 

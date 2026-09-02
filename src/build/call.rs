@@ -2051,13 +2051,16 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<()> {
         let Expression::ObjectExpression(o) = e.without_parentheses() else {
+            // The example is only written where there is one to write. A
+            // member every one of whose options is refused has an empty list,
+            // and indexing it here was a compiler panic rather than a message.
+            let shown = allowed
+                .first()
+                .map_or(String::new(), |a| format!(", as `{{ {a}: true }}`"));
             return err(
                 self.file,
                 span,
-                format!(
-                    "the options have to be written out at the call here, as `{{ {}: true }}`",
-                    allowed[0]
-                ),
+                format!("the options have to be written out at the call here{shown}"),
             );
         };
         for p in &o.properties {

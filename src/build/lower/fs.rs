@@ -782,19 +782,10 @@ fn no_dir_options<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, what: &str) -> R<()> {
 }
 
 /// `createReadStream(path, options)`, whose options are each refused by name.
-///
-/// `encoding` decides what a chunk is, from a `Buffer` to a string, which is a
-/// result type here and not an option; `start` and `end` are a range this
-/// reader does not have separately from the file; `highWaterMark` is the mark
-/// the stream underneath already sets, and node's is what the chunk boundaries
-/// a `data` listener sees are; `autoClose`, `emitClose` and `fd` each describe
-/// a descriptor this one owns for the length of the stream and no longer.
 pub fn create_read_stream<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let path = path_of(b, &cx, "createReadStream")?;
-    if let Some(e) = arg_at(&cx, 1) {
-        b.reject_unknown_options(e, &[], "createReadStream", cx.span)?;
-    }
-    let out = Ty::Readable(Box::new(Ty::TypedArray(crate::ty::Prim::U8B)));
+    no_stream_options(b, arg_at(&cx, 1), &cx, "createReadStream")?;
+    let out = read_stream_ty();
     let rv = b.rt_call("ts_create_read_stream", vec![path], out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
 }
@@ -803,10 +794,97 @@ pub fn create_read_stream<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty,
 /// `createReadStream`'s are.
 pub fn create_write_stream<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let path = path_of(b, &cx, "createWriteStream")?;
-    if let Some(e) = arg_at(&cx, 1) {
-        b.reject_unknown_options(e, &[], "createWriteStream", cx.span)?;
-    }
-    let out = Ty::Writable(Box::new(Ty::TypedArray(crate::ty::Prim::U8B)));
+    no_stream_options(b, arg_at(&cx, 1), &cx, "createWriteStream")?;
+    let out = write_stream_ty();
     let rv = b.rt_call("ts_create_write_stream", vec![path], out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
+}
+
+/// The same two over a descriptor a `FileHandle` already has.
+///
+/// The handle's descriptor is **taken**, which is node's own answer: after
+/// `fh.createReadStream()` node's `fh.fd` is `-1`, every later operation on it
+/// is node's "file closed", a second `createReadStream` is a `RangeError`
+/// naming the `-1`, and `fh.close()` resolves having nothing left to close. A
+/// `dup(2)` would leave the handle usable and diverge from all four.
+pub fn fh_read_stream<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let h = cx.receiver(b)?;
+    no_stream_options(b, arg_at(&cx, 0), &cx, "createReadStream")?;
+    let out = read_stream_ty();
+    let rv = b.rt_call("ts_fh_create_read_stream", vec![h], out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}
+
+pub fn fh_write_stream<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let h = cx.receiver(b)?;
+    no_stream_options(b, arg_at(&cx, 0), &cx, "createWriteStream")?;
+    let out = write_stream_ty();
+    let rv = b.rt_call("ts_fh_create_write_stream", vec![h], out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}
+
+fn read_stream_ty() -> Ty {
+    Ty::Readable(Box::new(Ty::TypedArray(crate::ty::Prim::U8B)))
+}
+
+fn write_stream_ty() -> Ty {
+    Ty::Writable(Box::new(Ty::TypedArray(crate::ty::Prim::U8B)))
+}
+
+/// The options node's four stream constructors take, each refused with its own
+/// reason.
+///
+/// Not `reject_unknown_options` with an empty list, for the reason
+/// `no_dir_options` gives: nine options refused for six different reasons is
+/// six sentences, and a program author reading one wants the reason rather
+/// than the list it is missing from.
+fn no_stream_options<'a>(
+    b: &mut Builder<'a>,
+    arg: Option<&'a Expression<'a>>,
+    cx: &Cx<'a>,
+    what: &str,
+) -> R<()> {
+    let Some(e) = arg else { return Ok(()) };
+    let Expression::ObjectExpression(o) = e.without_parentheses() else {
+        return err(b.file, cx.span, format!("`{what}`'s options have to be written out here"));
+    };
+    // The first is enough: every one of them is refused, so there is nothing
+    // the rest could add but a second sentence about the same call.
+    let Some(p) = o.properties.first() else { return Ok(()) };
+    let ObjectPropertyKind::ObjectProperty(prop) = p else {
+        return err(b.file, cx.span, format!("`{what}`'s options have to be written out here"));
+    };
+    let Some(name) = crate::infer::prop_name(&prop.key) else {
+        return err(b.file, cx.span, format!("`{what}`'s options have to be written out here"));
+    };
+    let why = match name.as_str() {
+        "encoding" => {
+            "what a chunk is, from a `Buffer` to a string, which is a result \
+             type here and not an option"
+        }
+        "start" | "end" => {
+            "a range this reader does not have separately from the file; read \
+             the descriptor with `fh.read` where a range is what you want"
+        }
+        "highWaterMark" => {
+            "the mark the stream underneath already sets, and node's is what \
+             the chunk boundaries a `data` listener sees are"
+        }
+        "autoClose" | "emitClose" | "fd" => {
+            "a descriptor this stream owns for its own length and no longer, \
+             which is not a thing a flag can change here"
+        }
+        "flags" | "mode" => {
+            "how the file is opened, and this one opens it the single way \
+             node's does; `fs.open` is where a program chooses"
+        }
+        "signal" | "fs" => {
+            "a cancellation and a file system implementation of the program's \
+             own, neither of which the runtime reaches back into"
+        }
+        other => {
+            return err(b.file, cx.span, format!("`{what}` has no `{other}` option"));
+        }
+    };
+    err(b.file, cx.span, format!("`{what}`'s `{name}` is {why}, and is not built"))
 }
